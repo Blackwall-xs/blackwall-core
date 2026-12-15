@@ -23,7 +23,12 @@
 //     re-arm puts the probe byte back, without detaching, and a call in the
 //     quiesced window goes uncounted;
 //   * the shipped bytes come back on RemoveGuestRegProbe and the site keeps
-//     running with no watcher in the way.
+//     running with no watcher in the way;
+//   * the i409 offset-list mode reads what it was asked for at a hit (live
+//     qwords through a real base register), prints the guard miss as `?0x0`
+//     with the pointer raw when the read crosses into uncommitted memory,
+//     refuses a malformed list or spec at install time without patching a
+//     byte, and leaves the three historical forms parsing as they did.
 
 #include "blackwall/runtime/guest_reg_probe.h"
 
@@ -183,6 +188,135 @@ int main() {
     reinterpret_cast<SiteFn>(code)();
     reinterpret_cast<SiteFn>(code)();
 
+    // ---------------------------------------------------------------------
+    // i409: the offset-list read mode.
+    //
+    // A second site: `mov r8, imm64` then `ret`, patched on the ret, so a hit
+    // carries r8 as a real page pointer the test chose. The region is two
+    // pages, only the first committed, and r8 aims at its last qwords, so the
+    // list can read two live qwords and one that crosses into reserved memory.
+    // That is the guard-failure shape a mis-based read produces in a boot.
+    void* region = VirtualAlloc(nullptr, 8192, MEM_RESERVE, PAGE_NOACCESS);
+    SX_REQUIRE(region != nullptr);
+    unsigned char* page2 = static_cast<unsigned char*>(
+        VirtualAlloc(region, 4096, MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    SX_REQUIRE(page2 != nullptr);
+    const uintptr_t r8_value = reinterpret_cast<uintptr_t>(page2 + 0xFF0);
+    page2[0] = 0x49;  // mov r8, imm64
+    page2[1] = 0xB8;
+    std::memcpy(page2 + 2, &r8_value, sizeof(r8_value));
+    page2[10] = 0xC3;  // ret, the patched site
+    *reinterpret_cast<uint64_t*>(page2 + 0xFF0) = 0xAABBCCDDEEFF0011ull;
+    *reinterpret_cast<uint64_t*>(page2 + 0xFF8) = 0x1122334455667788ull;
+
+    const uintptr_t site2_rva = 0x22334455ull;
+    const uintptr_t base2 = reinterpret_cast<uintptr_t>(page2 + 10) - site2_rva;
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=22334455:1:0:r8+0x0;r8+0x8;r8+0x10") == 0);
+    const std::string list_line = CaptureStderr([&] {
+        SX_REQUIRE(blackwall::runtime::InstallGuestRegProbe(base2));
+    });
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=") == 0);
+    // The arm line states the read set the probe actually took, one line per
+    // pair, so a boot cannot run with reads the caller did not send.
+    SX_REQUIRE(list_line.find("[Blackwall][grp] armed guest+0x22334455 from=1 dump=0 reads=3") !=
+               std::string::npos);
+    SX_REQUIRE(list_line.find("[Blackwall][grp] read 1: r8+0x0") != std::string::npos);
+    SX_REQUIRE(list_line.find("[Blackwall][grp] read 2: r8+0x8") != std::string::npos);
+    SX_REQUIRE(list_line.find("[Blackwall][grp] read 3: r8+0x10") != std::string::npos);
+    SX_REQUIRE(page2[10] == 0xCC);
+
+    const std::string rd_text = CaptureStderr([&] { reinterpret_cast<SiteFn>(page2)(); });
+    // Live reads through the base register.
+    SX_REQUIRE(rd_text.find("r8+0x0=0xAABBCCDDEEFF0011") != std::string::npos);
+    SX_REQUIRE(rd_text.find("r8+0x8=0x1122334455667788") != std::string::npos);
+    // Guard failure: the value prints as a marked 0 and the pointer stays raw.
+    SX_REQUIRE(rd_text.find("r8+0x10=?0x0 ptr=") != std::string::npos);
+    // The reads print even with the dump flag off: they are their own mode.
+    SX_REQUIRE(rd_text.find("[Blackwall][grp] mgr=") == std::string::npos);
+    blackwall::runtime::RemoveGuestRegProbe();
+    SX_REQUIRE(page2[10] == 0xC3);
+
+    // A bare offset continues the previous entry's register, so the same two
+    // live reads are expressible as one register plus two offsets.
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=22334455::0:r8+0x0,+0x8") == 0);
+    const std::string shorthand = CaptureStderr([&] {
+        SX_REQUIRE(blackwall::runtime::InstallGuestRegProbe(base2));
+        reinterpret_cast<SiteFn>(page2)();
+    });
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=") == 0);
+    SX_REQUIRE(shorthand.find("reads=2") != std::string::npos);
+    SX_REQUIRE(shorthand.find("r8+0x0=0xAABBCCDDEEFF0011") != std::string::npos);
+    SX_REQUIRE(shorthand.find("r8+0x8=0x1122334455667788") != std::string::npos);
+    blackwall::runtime::RemoveGuestRegProbe();
+    SX_REQUIRE(page2[10] == 0xC3);
+
+    // Parse refusals. Each one must refuse the install, name the reason, and
+    // leave the byte shipped: validation runs before the patch, so a bad spec
+    // can never arm a site with half a read set.
+    struct BadSpec {
+        const char* spec;
+        const char* reason;
+    };
+    const BadSpec bad[] = {
+        {"zzz", "RVA field is missing or not hex"},
+        {"22334455:1:1:r9+0x10,qtx+0x20", "unknown register"},
+        {"22334455:1:1:r9+0x10,,r9+0x18", "empty entry"},
+        {"22334455:1:2", "dump field is not 0 or 1"},
+        {"22334455:1:1:r8+0x1000000", "past the 0x100000 cap"},
+        {"22334455:1:1:r8+0xZZ", "is not hex"},
+        {"22334455:1:1:0x10", "has no register"},
+        {"22334455:1:1:r8+0x10:extra", "at most"},
+        {"22334455:1:1:r8+0x10,r8+0x10,r8+0x10,r8+0x10,r8+0x10,r8+0x10,r8+0x10,"
+         "r8+0x10,r8+0x10,r8+0x10,r8+0x10,r8+0x10,r8+0x10,r8+0x10,r8+0x10,"
+         "r8+0x10,r8+0x10",
+         "more than 16 entries"},
+    };
+    for (const BadSpec& b : bad) {
+        std::string assignment = "BLACKWALL_GUEST_REGPROBE=";
+        assignment += b.spec;
+        // _putenv takes a mutable buffer; the copy dies with this iteration.
+        std::string mutable_copy = assignment;
+        SX_REQUIRE(_putenv(&mutable_copy[0]) == 0);
+        bool refused_install = true;
+        const std::string refusal = CaptureStderr([&] {
+            refused_install = blackwall::runtime::InstallGuestRegProbe(base2);
+        });
+        SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=") == 0);
+        SX_REQUIRE(refused_install == false);
+        SX_REQUIRE(refusal.find("[Blackwall][grp] refused: ") != std::string::npos);
+        SX_REQUIRE(refusal.find(b.reason) != std::string::npos);
+        SX_REQUIRE(page2[10] == 0xC3);
+    }
+
+    // Backward compatibility of the historical forms on a real site.
+    // Form 1, <rva> alone: dumps default on, no reads, capture from hit 1.
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=22334455") == 0);
+    const std::string form1 = CaptureStderr([&] {
+        SX_REQUIRE(blackwall::runtime::InstallGuestRegProbe(base2));
+        reinterpret_cast<SiteFn>(page2)();
+    });
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=") == 0);
+    SX_REQUIRE(form1.find("armed guest+0x22334455 from=1 dump=1 reads=0") !=
+               std::string::npos);
+    // r8 is not a manager, so the dump helper reports it unreadable: proof the
+    // dump path still runs by default.
+    SX_REQUIRE(form1.find("[Blackwall][grp] mgr=0x") != std::string::npos);
+    blackwall::runtime::RemoveGuestRegProbe();
+
+    // Form 3, <rva>:<from-hit>:<dump> with dumps off.
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=22334455:1:0") == 0);
+    const std::string form3 = CaptureStderr([&] {
+        SX_REQUIRE(blackwall::runtime::InstallGuestRegProbe(base2));
+        reinterpret_cast<SiteFn>(page2)();
+    });
+    SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=") == 0);
+    SX_REQUIRE(form3.find("armed guest+0x22334455 from=1 dump=0 reads=0") !=
+               std::string::npos);
+    SX_REQUIRE(form3.find("[Blackwall][grp] mgr=") == std::string::npos);
+    blackwall::runtime::RemoveGuestRegProbe();
+    SX_REQUIRE(page2[10] == 0xC3);
+
+    VirtualFree(region, 0, MEM_RELEASE);
     VirtualFree(code, 0, MEM_RELEASE);
     return 0;
 }

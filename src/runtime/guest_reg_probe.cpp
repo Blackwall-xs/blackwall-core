@@ -17,12 +17,94 @@
 #endif
 #include <windows.h>
 
+#include <cctype>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 
 namespace blackwall::runtime {
 
 namespace {
+
+// The offset-list read mode (i409): a bounded list of <reg>+<off> pairs read
+// at every hit, one guarded qword each, printed after the register line. The
+// cap is small on purpose: the list is a forensic probe, not a memory walker,
+// and a long list multiplies the per-hit line count on a hot site.
+constexpr unsigned kMaxOffsetReads = 16;
+constexpr unsigned long long kMaxOffsetRead = 0x100000ull;
+
+// The 64-bit registers the list may name. A base pointer the guest holds at a
+// probed site lives in one of these.
+enum class RegId : uint8_t {
+    Rax, Rbx, Rcx, Rdx, Rsi, Rdi, Rbp, Rsp,
+    R8, R9, R10, R11, R12, R13, R14, R15,
+};
+
+struct RegName {
+    const char* name;
+    RegId id;
+};
+
+const RegName kRegNames[] = {
+    {"rax", RegId::Rax}, {"rbx", RegId::Rbx}, {"rcx", RegId::Rcx}, {"rdx", RegId::Rdx},
+    {"rsi", RegId::Rsi}, {"rdi", RegId::Rdi}, {"rbp", RegId::Rbp}, {"rsp", RegId::Rsp},
+    {"r8", RegId::R8},   {"r9", RegId::R9},   {"r10", RegId::R10}, {"r11", RegId::R11},
+    {"r12", RegId::R12}, {"r13", RegId::R13}, {"r14", RegId::R14}, {"r15", RegId::R15},
+};
+
+struct OffsetRead {
+    RegId reg;
+    uint64_t off;
+};
+
+bool ResolveReg(const char* text, size_t len, RegId* out) {
+    if (len == 0 || len > 3) return false;
+    for (const RegName& r : kRegNames) {
+        if (std::strlen(r.name) != len) continue;
+        bool same = true;
+        for (size_t i = 0; i < len; ++i) {
+            const int lower = std::tolower(static_cast<unsigned char>(text[i]));
+            if (lower != r.name[i]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            *out = r.id;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char* RegNameOf(RegId id) {
+    for (const RegName& r : kRegNames) {
+        if (r.id == id) return r.name;
+    }
+    return "?";
+}
+
+uintptr_t ReadNamedReg(const CONTEXT& c, RegId id) {
+    switch (id) {
+        case RegId::Rax: return static_cast<uintptr_t>(c.Rax);
+        case RegId::Rbx: return static_cast<uintptr_t>(c.Rbx);
+        case RegId::Rcx: return static_cast<uintptr_t>(c.Rcx);
+        case RegId::Rdx: return static_cast<uintptr_t>(c.Rdx);
+        case RegId::Rsi: return static_cast<uintptr_t>(c.Rsi);
+        case RegId::Rdi: return static_cast<uintptr_t>(c.Rdi);
+        case RegId::Rbp: return static_cast<uintptr_t>(c.Rbp);
+        case RegId::Rsp: return static_cast<uintptr_t>(c.Rsp);
+        case RegId::R8: return static_cast<uintptr_t>(c.R8);
+        case RegId::R9: return static_cast<uintptr_t>(c.R9);
+        case RegId::R10: return static_cast<uintptr_t>(c.R10);
+        case RegId::R11: return static_cast<uintptr_t>(c.R11);
+        case RegId::R12: return static_cast<uintptr_t>(c.R12);
+        case RegId::R13: return static_cast<uintptr_t>(c.R13);
+        case RegId::R14: return static_cast<uintptr_t>(c.R14);
+        case RegId::R15: return static_cast<uintptr_t>(c.R15);
+    }
+    return 0;
+}
 
 // The one site the probe patches, and the capture threshold. The i338 run
 // points the site at the fence-wait entry (guest+0x24771A0) and the threshold
@@ -44,6 +126,9 @@ struct ProbeState {
     // single-step re-arm must not write a 0xCC back over it, or the minidump
     // the quiesce was taken for captures a probe byte.
     volatile long bytes_down = 0;
+    // The i409 offset list: read at every hit, after the register line.
+    OffsetRead reads[kMaxOffsetReads] = {};
+    unsigned read_count = 0;
 };
 
 ProbeState g_probe;
@@ -61,6 +146,158 @@ bool WriteByte(uint8_t* address, uint8_t value) {
     *address = value;
     FlushInstructionCache(GetCurrentProcess(), address, 1);
     VirtualProtect(address, 1, old, &old);
+    return true;
+}
+
+// One ':'-separated field of the spec: its text, its length, and whether the
+// spec carries it at all.
+struct SpecField {
+    const char* text = "";
+    size_t len = 0;
+    bool present = false;
+};
+
+// Splits the spec on ':' into at most `capacity` fields. False when the spec
+// carries more fields than the shape allows.
+bool SplitSpec(const char* spec, SpecField* fields, unsigned capacity, unsigned* count) {
+    unsigned n = 0;
+    const char* start = spec;
+    for (const char* p = spec;; ++p) {
+        if (*p != ':' && *p != '\0') continue;
+        if (n == capacity) return false;
+        fields[n].text = start;
+        fields[n].len = static_cast<size_t>(p - start);
+        fields[n].present = true;
+        ++n;
+        if (*p == '\0') break;
+        start = p + 1;
+    }
+    *count = n;
+    return true;
+}
+
+// Whole-field parses: the field must parse in full, so trailing junk is a
+// refusal and not a silently shortened number.
+bool ParseHexField(const SpecField& f, unsigned long long* out) {
+    char buf[32];
+    if (!f.present || f.len == 0 || f.len >= sizeof(buf)) return false;
+    std::memcpy(buf, f.text, f.len);
+    buf[f.len] = '\0';
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(buf, &end, 16);
+    if (end == buf || *end != '\0') return false;
+    *out = value;
+    return true;
+}
+
+bool ParseDecField(const SpecField& f, long long* out) {
+    char buf[24];
+    if (!f.present || f.len == 0 || f.len >= sizeof(buf)) return false;
+    std::memcpy(buf, f.text, f.len);
+    buf[f.len] = '\0';
+    char* end = nullptr;
+    const long long value = std::strtoll(buf, &end, 10);
+    if (end == buf || *end != '\0') return false;
+    *out = value;
+    return true;
+}
+
+// One refusal line for every malformed spec, so a boot's stderr carries the
+// reason the probe did not arm instead of a bare silence.
+void WriteLine(const char* line, int len);
+
+void RefuseSpec(const char* fmt, ...) {
+    char body[224];
+    va_list args;
+    va_start(args, fmt);
+    const int used = std::vsnprintf(body, sizeof(body), fmt, args);
+    va_end(args);
+    if (used <= 0) return;
+    char line[288];
+    const int len = std::snprintf(line, sizeof(line), "[Blackwall][grp] refused: %s\n", body);
+    WriteLine(line, len);
+}
+
+// The offset list, parsed once at install: entries separated by `,` or `;`,
+// each `<reg>+<off>` with the offset in hex (`0x` optional), or a bare `<off>`
+// that continues the previous entry's register. Every entry is validated here,
+// so a malformed list refuses the install instead of arming a site and
+// printing half a read set. Returns false with `err` set to the reason.
+bool ParseOffsetList(const char* list, OffsetRead* out, unsigned* count, char* err,
+                     size_t err_cap) {
+    unsigned n = 0;
+    bool have_reg = false;
+    RegId last = RegId::Rax;
+    const char* p = list;
+    if (*p == '\0') {
+        std::snprintf(err, err_cap, "empty offset list");
+        return false;
+    }
+    while (*p) {
+        const char* tok = p;
+        while (*p && *p != ',' && *p != ';') ++p;
+        const size_t len = static_cast<size_t>(p - tok);
+        if (len == 0) {
+            std::snprintf(err, err_cap, "empty entry in the offset list");
+            return false;
+        }
+        if (n >= kMaxOffsetReads) {
+            std::snprintf(err, err_cap, "more than %u entries", kMaxOffsetReads);
+            return false;
+        }
+        RegId reg = last;
+        const char* off_text = tok;
+        size_t off_len = len;
+        const char* plus = static_cast<const char*>(std::memchr(tok, '+', len));
+        if (plus) {
+            const size_t reg_len = static_cast<size_t>(plus - tok);
+            if (reg_len == 0) {
+                // "+<off>": the previous entry's register continues.
+                if (!have_reg) {
+                    std::snprintf(err, err_cap,
+                                  "entry %.16s has no register and no previous one", tok);
+                    return false;
+                }
+            } else if (!ResolveReg(tok, reg_len, &reg)) {
+                std::snprintf(err, err_cap, "entry %.16s names an unknown register", tok);
+                return false;
+            }
+            off_text = plus + 1;
+            off_len = len - reg_len - 1;
+        } else if (!have_reg) {
+            std::snprintf(err, err_cap, "entry %.16s has no register", tok);
+            return false;
+        }
+        char buf[24];
+        if (off_len == 0 || off_len >= sizeof(buf)) {
+            std::snprintf(err, err_cap, "entry %.16s has no usable offset", tok);
+            return false;
+        }
+        std::memcpy(buf, off_text, off_len);
+        buf[off_len] = '\0';
+        char* end = nullptr;
+        const unsigned long long off = std::strtoull(buf, &end, 16);
+        if (end == buf || *end != '\0') {
+            std::snprintf(err, err_cap, "offset %.16s is not hex", buf);
+            return false;
+        }
+        if (off > kMaxOffsetRead) {
+            std::snprintf(err, err_cap, "offset 0x%llX is past the 0x%llX cap", off,
+                          kMaxOffsetRead);
+            return false;
+        }
+        out[n].reg = reg;
+        out[n].off = off;
+        ++n;
+        have_reg = true;
+        last = reg;
+        if (*p) ++p;
+    }
+    if (n == 0) {
+        std::snprintf(err, err_cap, "empty offset list");
+        return false;
+    }
+    *count = n;
     return true;
 }
 
@@ -301,6 +538,23 @@ LONG NTAPI ProbeFilter(struct _EXCEPTION_POINTERS* info) {
         static_cast<unsigned long long>(rec_tag), static_cast<unsigned long long>(rec_word),
         r14);
     WriteLine(line, len);
+    // The i409 offset list, one guarded qword per entry, on every hit from the
+    // first (the same reach as the register line): a failed read prints 0 with
+    // the pointer raw and the `?` marker, so a base that is not a valid object
+    // leaves evidence instead of a second crash.
+    for (unsigned i = 0; i < g_probe.read_count; ++i) {
+        const OffsetRead& r = g_probe.reads[i];
+        const uintptr_t addr = ReadNamedReg(*c, r.reg) + static_cast<uintptr_t>(r.off);
+        bool ok = false;
+        const uint64_t value = ReadQwordGuarded(addr, &ok);
+        const int rlen = std::snprintf(
+            line, sizeof(line),
+            "[Blackwall][grp] rd guest+0x%llX hit=%lld %s+0x%llX=%s0x%llX ptr=0x%llX\n",
+            static_cast<unsigned long long>(g_probe.rva), hits, RegNameOf(r.reg),
+            static_cast<unsigned long long>(r.off), ok ? "" : "?",
+            static_cast<unsigned long long>(value), static_cast<unsigned long long>(addr));
+        WriteLine(line, rlen);
+    }
     if (hits >= g_probe.from_hit && g_probe.dump) {
         ++g_probe.captured;
         DumpMgrRaw(rcx);
@@ -324,22 +578,62 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
     const char* spec = std::getenv("BLACKWALL_GUEST_REGPROBE");
     if (!spec || spec[0] == '\0') return false;
     if (g_probe.veh) return true;
-    // <rva-hex>:<from-hit-decimal>; the threshold may be omitted, which means
-    // capture from the first hit.
-    char* end = nullptr;
-    const unsigned long long rva = std::strtoull(spec, &end, 16);
-    if (end == spec || rva == 0) return false;
+    // <rva-hex>[:<from-hit-decimal>[:<dump-0-or-1>[:<offset-list>]]]
+    //
+    // Fields are positional and every one is validated here, before the byte
+    // is touched, so a malformed spec refuses the install and names the field
+    // instead of arming a site with half a configuration. An empty field keeps
+    // its default (from-hit 1, dumps on, no reads), and the three historical
+    // forms - <rva>, <rva>:<from-hit> and <rva>:<from-hit>:<dump> - parse
+    // exactly as they did. The dump field is the one that used to swallow
+    // anything but 1 and turn dumps off in silence; it now accepts only 0 or 1
+    // and refuses the rest by name.
+    SpecField fields[4];
+    unsigned field_count = 0;
+    if (!SplitSpec(spec, fields, 4, &field_count)) {
+        RefuseSpec("the spec takes at most <rva>[:<from-hit>[:<dump>[:<reg>+<off>,...]]]");
+        return false;
+    }
+    unsigned long long rva = 0;
+    if (!ParseHexField(fields[0], &rva) || rva == 0) {
+        RefuseSpec("the RVA field is missing or not hex");
+        return false;
+    }
     long long from_hit = 1;
+    if (fields[1].present && fields[1].len > 0 && !ParseDecField(fields[1], &from_hit)) {
+        RefuseSpec("the from-hit field is not a decimal number");
+        return false;
+    }
     long long dump = 1;
-    if (*end == ':') {
-        from_hit = std::strtoll(end + 1, nullptr, 10);
-        char* end2 = nullptr;
-        const char* dump_spec = std::strchr(end + 1, ':');
-        if (dump_spec) dump = std::strtoll(dump_spec + 1, &end2, 10);
-        if (dump != 1) dump = 0;
+    if (fields[2].present && fields[2].len > 0) {
+        if (fields[2].len != 1 || (fields[2].text[0] != '0' && fields[2].text[0] != '1')) {
+            RefuseSpec("the dump field is not 0 or 1 (dumps default to on)");
+            return false;
+        }
+        dump = fields[2].text[0] == '1' ? 1 : 0;
     }
     if (from_hit < 1) from_hit = 1;
+    OffsetRead reads[kMaxOffsetReads] = {};
+    unsigned read_count = 0;
+    if (fields[3].present && fields[3].len > 0) {
+        char list[256];
+        char err[160] = {};
+        if (fields[3].len >= sizeof(list)) {
+            RefuseSpec("the offset list is too long");
+            return false;
+        }
+        std::memcpy(list, fields[3].text, fields[3].len);
+        list[fields[3].len] = '\0';
+        if (!ParseOffsetList(list, reads, &read_count, err, sizeof(err))) {
+            RefuseSpec("offset list \"%.100s\": %.80s", list, err);
+            return false;
+        }
+    }
     g_probe.dump = dump;
+    g_probe.read_count = read_count;
+    for (unsigned i = 0; i < read_count; ++i) {
+        g_probe.reads[i] = reads[i];
+    }
 
     uint8_t* address = reinterpret_cast<uint8_t*>(guest_base + rva);
     // The one cross-tool guard: a byte the hit-count watcher already patched
@@ -380,11 +674,22 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
         return false;
     }
     InterlockedExchange(&g_probe.armed, 1);
-    char line[96];
+    char line[112];
     const int len = std::snprintf(
-        line, sizeof(line), "[Blackwall][grp] armed guest+0x%llX from=%lld dump=%lld\n",
-        static_cast<unsigned long long>(rva), from_hit, dump);
+        line, sizeof(line),
+        "[Blackwall][grp] armed guest+0x%llX from=%lld dump=%lld reads=%u\n",
+        static_cast<unsigned long long>(rva), from_hit, dump, read_count);
     WriteLine(line, len);
+    // One line per requested pair, so a boot's log proves the read set the
+    // probe actually armed with rather than the one the caller meant to send.
+    for (unsigned i = 0; i < read_count; ++i) {
+        const int rlen = std::snprintf(line, sizeof(line),
+                                       "[Blackwall][grp] read %u: %s+0x%llX\n", i + 1,
+                                       RegNameOf(g_probe.reads[i].reg),
+                                       static_cast<unsigned long long>(
+                                           g_probe.reads[i].off));
+        WriteLine(line, rlen);
+    }
     return true;
 }
 
