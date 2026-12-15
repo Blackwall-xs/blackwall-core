@@ -434,9 +434,11 @@ void TestCommandQueue() {
     CHECK_EQ(XApuDisconnect(apu), 0);
 }
 
-// The result queue's slot tracking is lock-free: two producer threads enqueue
-// at once and every result comes back exactly once.
+// The result queue's bounded ring: a full ring refuses work without blocking,
+// draining frees a slot for wrap-around reuse, and the reported count only ever
+// names results that are published and ready at the head.
 void TestLockFreeQueueTracking() {
+    constexpr int32_t kOutOfMemory = static_cast<int32_t>(0x8007000Eu);
     XAPU_CONNECT_INPUT in{};
     in.Size = sizeof(in);
     in.MaxPendingCommands = 64u;
@@ -446,9 +448,65 @@ void TestLockFreeQueueTracking() {
     CHECK_EQ(XApuConnect(&in, &out, &apu), 0);
     CHECK(apu != nullptr);
 
+    // 1. Fill the ring with no consumer running: enqueue must fail fast instead
+    //    of spinning on a queue that nobody drains.
+    uint32_t capacity = 0;
+    for (;;) {
+        XAPU_COMMAND_ID command{};
+        command.CommandType = XAPU_COMMAND_NOP;
+        command.UserContext = capacity;
+        const int32_t hr = XApuEnqueueCommand(apu, &command, nullptr);
+        if (hr != 0) {
+            CHECK_EQ(hr, kOutOfMemory);
+            break;
+        }
+        ++capacity;
+        if (capacity > (1u << 20)) break;  // guard against an unbounded loop
+    }
+    CHECK(capacity >= 1024u);
+    uint32_t count = 0;
+    CHECK_EQ(XApuGetResultCount(apu, &count), capacity);
+    CHECK_EQ(count, capacity);
+    {
+        XAPU_COMMAND_ID command{};
+        command.CommandType = XAPU_COMMAND_NOP;
+        CHECK_EQ(XApuEnqueueCommand(apu, &command, nullptr), kOutOfMemory);
+    }
+    CHECK_EQ(XApuGetResultCount(apu, &count), capacity);
+
+    // 2. Drain one, refill it: the enqueue wraps around to the freed slot and
+    //    every result still comes back in submission order.
+    XAPU_RESULT result{};
+    CHECK_EQ(XApuDequeueResult(apu, &result), 0);
+    CHECK_EQ(result.UserContext, 0ull);
+    CHECK_EQ(XApuGetResultCount(apu, &count), capacity - 1u);
+    {
+        XAPU_COMMAND_ID command{};
+        command.CommandType = XAPU_COMMAND_NOP;
+        command.UserContext = capacity;
+        uint32_t total = 0;
+        CHECK_EQ(XApuEnqueueCommand(apu, &command, &total), 0);
+        CHECK_EQ(total, capacity);
+    }
+    for (uint32_t i = 1; i <= capacity; ++i) {
+        CHECK_EQ(XApuDequeueResult(apu, &result), 0);
+        CHECK_EQ(result.UserContext, static_cast<uint64_t>(i));
+    }
+    CHECK_EQ(XApuDequeueResult(apu, &result), 1);  // S_FALSE
+    CHECK_EQ(XApuGetResultCount(apu, &count), 0u);
+    CHECK_EQ(XApuDisconnect(apu), 0);
+
+    // 3. Two producers and one consumer push more results than the ring holds,
+    //    so slots wrap and are reused while both sides run. With a single
+    //    consumer, any non-zero reported count must be dequeueable immediately.
+    CHECK_EQ(XApuConnect(&in, &out, &apu), 0);
+    CHECK(apu != nullptr);
     constexpr int kThreads = 2;
-    constexpr int kPerThread = 64;
+    constexpr int kPerThread = 1024;
+    constexpr int kTotal = kThreads * kPerThread;
     std::atomic<int> ready{0};
+    std::atomic<int> produced{0};
+    std::atomic<int> unexpected{0};
     std::vector<std::thread> producers;
     for (int t = 0; t < kThreads; ++t) {
         producers.emplace_back([&, t] {
@@ -459,30 +517,44 @@ void TestLockFreeQueueTracking() {
                 command.CommandType = XAPU_COMMAND_NOP;
                 command.StreamId = static_cast<uint32_t>(i);
                 command.UserContext = (static_cast<uint64_t>(t) << 32) | static_cast<uint64_t>(i);
-                XApuEnqueueCommand(apu, &command, nullptr);
+                for (;;) {
+                    const int32_t hr = XApuEnqueueCommand(apu, &command, nullptr);
+                    if (hr == 0) break;
+                    if (hr != kOutOfMemory) {
+                        unexpected.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    std::this_thread::yield();  // ring full: wait for the consumer
+                }
+                produced.fetch_add(1, std::memory_order_relaxed);
             }
         });
     }
 
-    const int total = kThreads * kPerThread;
-    std::vector<int> seen(static_cast<size_t>(total), 0);
+    std::vector<int> seen(static_cast<size_t>(kTotal), 0);
     int received = 0;
-    for (int spins = 0; received < total && spins < 2000000; ++spins) {
-        XAPU_RESULT result{};
-        if (XApuDequeueResult(apu, &result) != 0) {
+    for (int spins = 0; received < kTotal && spins < 20000000; ++spins) {
+        uint32_t pending = 0;
+        const uint32_t reported = XApuGetResultCount(apu, &pending);
+        CHECK_EQ(reported, pending);
+        if (reported > 0) {
+            XAPU_RESULT dequeued{};
+            CHECK_EQ(XApuDequeueResult(apu, &dequeued), 0);
+            const uint32_t t = static_cast<uint32_t>(dequeued.UserContext >> 32);
+            const uint32_t i = static_cast<uint32_t>(dequeued.UserContext & 0xFFFFFFFFu);
+            if (t < static_cast<uint32_t>(kThreads) && i < static_cast<uint32_t>(kPerThread)) {
+                ++seen[static_cast<size_t>(t) * kPerThread + i];
+            }
+            ++received;
+        } else {
             std::this_thread::yield();
-            continue;
         }
-        const uint32_t t = static_cast<uint32_t>(result.UserContext >> 32);
-        const uint32_t i = static_cast<uint32_t>(result.UserContext & 0xFFFFFFFFu);
-        if (t < static_cast<uint32_t>(kThreads) && i < static_cast<uint32_t>(kPerThread)) {
-            ++seen[static_cast<size_t>(t) * kPerThread + i];
-        }
-        ++received;
     }
     for (auto& thread : producers) thread.join();
-    CHECK_EQ(received, total);
-    for (int count : seen) CHECK_EQ(count, 1);
+    CHECK_EQ(unexpected.load(), 0);
+    CHECK_EQ(produced.load(), kTotal);
+    CHECK_EQ(received, kTotal);
+    for (int seen_count : seen) CHECK_EQ(seen_count, 1);
     uint32_t pending = 0;
     CHECK_EQ(XApuGetResultCount(apu, &pending), 0u);
     CHECK_EQ(XApuDisconnect(apu), 0);

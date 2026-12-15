@@ -11097,26 +11097,26 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyGetDesc(void* self, uintptr_t sret_ptr
 constexpr UINT kMsgDestroyPresentWindow = WM_APP + 1;
 
 // The placement a borderless fullscreen transition saved, so the exit can put
-// the window back where it was. The window has one presenting thread, so the
-// state needs no lock; it is invalidated with the window.
+// the window back where it was. Each present window owns one of these through
+// its window user data, so two presenting windows never share placement state;
+// the window's own message thread is the only one that reads or writes it.
 struct FullscreenRestore {
     WINDOWPLACEMENT placement = {sizeof(WINDOWPLACEMENT)};
     bool valid = false;
 };
 
-FullscreenRestore& PresentFullscreenRestore() {
-    static FullscreenRestore restore;
-    return restore;
+FullscreenRestore* WindowFullscreenRestore(HWND hwnd) {
+    return reinterpret_cast<FullscreenRestore*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
 }
-
-void ResetFullscreenRestore() { PresentFullscreenRestore() = FullscreenRestore{}; }
 
 // Borderless fullscreen on the window's monitor; the swap chain stretches.
 // Every window call is checked: a refused move rolls the style back so the
 // window is never left frameless at the old size, and a repeat Alt+Enter cannot
 // overwrite the saved placement while already fullscreen.
 void ToggleFullscreen(HWND hwnd) {
-    FullscreenRestore& restore = PresentFullscreenRestore();
+    FullscreenRestore* state = WindowFullscreenRestore(hwnd);
+    if (!state) return;
+    FullscreenRestore& restore = *state;
     const LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
     if ((style & WS_OVERLAPPEDWINDOW) != 0) {
         MONITORINFO mi = {sizeof(mi)};
@@ -11166,10 +11166,13 @@ LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
     case kMsgDestroyPresentWindow:
         DestroyWindow(hwnd);
         return 0;
-    case WM_DESTROY:
-        ResetFullscreenRestore();
+    case WM_DESTROY: {
+        FullscreenRestore* restore = WindowFullscreenRestore(hwnd);
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, 0);
+        delete restore;
         PostQuitMessage(0);
         return 0;
+    }
     case WM_SYSCOMMAND:
         // Alt and F10 would put the window into menu mode and take the
         // keyboard. Alt+Space, the system menu, is left alone.
@@ -11209,6 +11212,8 @@ DWORD WINAPI PresentWindowThread(void* param) {
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (hwnd) {
+        FullscreenRestore* restore = new FullscreenRestore{};
+        SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(restore));
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
     }
@@ -12082,8 +12087,24 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                                     BOOL fullscreen = FALSE;
                                     if (SUCCEEDED(obj->swapchain->GetFullscreenState(&fullscreen, nullptr)) &&
                                         fullscreen) {
-                                        obj->swapchain->SetFullscreenState(FALSE, nullptr);
+                                        const HRESULT exit_hr =
+                                            obj->swapchain->SetFullscreenState(FALSE, nullptr);
+                                        if (FAILED(exit_hr)) {
+                                            static std::atomic<uint64_t> exit_failures{0};
+                                            const uint64_t f =
+                                                exit_failures.fetch_add(1, std::memory_order_relaxed) + 1;
+                                            if (f == 1 || (f % 1000) == 0) {
+                                                std::cerr << "[Blackwall][d3d12_xs] SetFullscreenState(FALSE) "
+                                                          << "failed 0x" << std::hex
+                                                          << static_cast<uint32_t>(exit_hr) << std::dec
+                                                          << " (" << f << " so far)\n";
+                                            }
+                                        }
                                     }
+                                } else if (recovery == blackwall::gpu::PresentRecovery::kRetryPresent) {
+                                    // A mode change still in progress: pause briefly before
+                                    // presenting again, bounded by the retry cap.
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
                                 }
                                 present_hr = obj->swapchain->Present(0, 0);
                                 if (present_hr == S_OK) {

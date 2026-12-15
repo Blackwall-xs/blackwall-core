@@ -385,6 +385,9 @@ int RunXma2VoiceAndEffects() {
     SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) == 0);
     SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(voice, 19, 0u, 0u) == 0);
     SX_CHECK(WaitFor([&] { return cb.buffer_end >= 1; }));
+    // The title's own context comes back through the callback even though the
+    // host voice carries the shim's decoded-block handle.
+    SX_CHECK(cb.last_context.load() == buffer.context);
 
     // The packet was decoded and played: the voice moved the 768 samples the
     // packet carries, which is only possible if the shim decoded it first.
@@ -400,14 +403,20 @@ int RunXma2VoiceAndEffects() {
     SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &short_buffer, nullptr) ==
              static_cast<int32_t>(0x88960001u));
 
-    // Strict overlapping-buffer rejection: the packet's guest bytes are still
-    // the live source range of a decoded block, so submitting the same bytes
-    // again is refused before the decoder touches them.
+    // Stop the voice so the next submission stays queued on the host while the
+    // overlap checks run.
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(voice, 20, 0u, 0u) == 0);
+
+    // The played block was reported finished by the voice callback and its slot
+    // reclaimed, so reusing the same guest buffer address is accepted. While
+    // the host still holds that buffer, a second submission overlapping its
+    // guest bytes is refused before the decoder touches them.
+    SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) == 0);
     SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) ==
              static_cast<int32_t>(0x88960001u));
 
-    // Flushing drops the decoded blocks the host no longer reads, and with them
-    // the recorded source ranges, so the same bytes are accepted again.
+    // Flushing reports the queued buffer finished, which reclaims its slot, so
+    // the same bytes are accepted again.
     SX_CHECK(VCall<int32_t>(voice, 22) == 0);
     SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) == 0);
     SX_CHECK(VCall<int32_t>(voice, 22) == 0);

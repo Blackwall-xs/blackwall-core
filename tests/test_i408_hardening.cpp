@@ -160,11 +160,18 @@ void TestMemoryTelemetryFormatting() {
                "ram_mb=0 committed_mb=0 pc_ram_free_mb=0 pc_commit_free_mb=0");
 
     const blackwall::MemoryTelemetry sampled = blackwall::SampleMemoryTelemetry();
+#if defined(_WIN32)
+    // Only the Windows sampler answers figures; elsewhere every field stays
+    // zero by contract (see memory_telemetry.h), so only formatting is checked.
     SX_REQUIRE(sampled.ram_mb > 0);
     SX_REQUIRE(sampled.committed_mb > 0);
-#if defined(_WIN32)
     SX_REQUIRE(sampled.pc_ram_free_mb > 0);
     SX_REQUIRE(sampled.pc_commit_free_mb > 0);
+#else
+    SX_REQUIRE(sampled.ram_mb == 0);
+    SX_REQUIRE(sampled.committed_mb == 0);
+    SX_REQUIRE(sampled.pc_ram_free_mb == 0);
+    SX_REQUIRE(sampled.pc_commit_free_mb == 0);
 #endif
 }
 

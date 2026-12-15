@@ -129,47 +129,6 @@ constexpr uint32_t kMaxEffectSlots = 8;
 constexpr size_t kMaxDecodedBlocks = 256;
 constexpr size_t kMaxDecodedBytes = 8u * 1024u * 1024u;
 
-// ---- bridges: host -> title callback objects --------------------------------
-
-struct CallbackBridge {
-    void* const* vtbl;  // what the host calls
-    void* guest;        // the title's callback object
-};
-
-void WINAPI VoiceCbPassStart(CallbackBridge* b, uint32_t bytes) {
-    XA2_TRACE(4, "voice callback %p: processing pass start, %u bytes required", b->guest, bytes);
-    VCall<void>(b->guest, 0, bytes);
-}
-void WINAPI VoiceCbPassEnd(CallbackBridge* b) { VCall<void>(b->guest, 1); }
-void WINAPI VoiceCbStreamEnd(CallbackBridge* b) {
-    XA2_TRACE(4, "voice callback %p: stream end", b->guest);
-    VCall<void>(b->guest, 2);
-}
-void WINAPI VoiceCbBufferStart(CallbackBridge* b, void* ctx) {
-    XA2_TRACE(4, "voice callback %p: buffer start, context %p", b->guest, ctx);
-    VCall<void>(b->guest, 3, ctx);
-}
-void WINAPI VoiceCbBufferEnd(CallbackBridge* b, void* ctx) {
-    XA2_TRACE(4, "voice callback %p: buffer end, context %p", b->guest, ctx);
-    VCall<void>(b->guest, 4, ctx);
-}
-void WINAPI VoiceCbLoopEnd(CallbackBridge* b, void* ctx) { VCall<void>(b->guest, 5, ctx); }
-void WINAPI VoiceCbError(CallbackBridge* b, void* ctx, int32_t hr) { VCall<void>(b->guest, 6, ctx, hr); }
-void* const kVoiceCallbackVtbl[] = {
-    reinterpret_cast<void*>(&VoiceCbPassStart), reinterpret_cast<void*>(&VoiceCbPassEnd),
-    reinterpret_cast<void*>(&VoiceCbStreamEnd), reinterpret_cast<void*>(&VoiceCbBufferStart),
-    reinterpret_cast<void*>(&VoiceCbBufferEnd), reinterpret_cast<void*>(&VoiceCbLoopEnd),
-    reinterpret_cast<void*>(&VoiceCbError),
-};
-
-void WINAPI EngineCbPassStart(CallbackBridge* b) { VCall<void>(b->guest, 0); }
-void WINAPI EngineCbPassEnd(CallbackBridge* b) { VCall<void>(b->guest, 1); }
-void WINAPI EngineCbCriticalError(CallbackBridge* b, int32_t hr) { VCall<void>(b->guest, 2, hr); }
-void* const kEngineCallbackVtbl[] = {
-    reinterpret_cast<void*>(&EngineCbPassStart), reinterpret_cast<void*>(&EngineCbPassEnd),
-    reinterpret_cast<void*>(&EngineCbCriticalError),
-};
-
 // ---- objects -----------------------------------------------------------------
 
 enum class VoiceKind { kSource, kSubmix, kMastering };
@@ -196,28 +155,46 @@ bool RangesOverlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes)
 }
 
 // What an XMA2 source voice needs beyond the host voice it forwards to: the
-// stream layout, the PCM blocks the decoder produced that the host may still be
-// reading, and the counters a run reports.
+// stream layout, the decoded PCM blocks the host voice may still be reading, and
+// the counters a run reports.
 //
 // The decoded PCM lives in a shared-read XMA heap: a fixed array of slots, each
 // holding an immutable block through a shared_ptr, so a block the host voice is
-// reading is never moved or reallocated underneath it. The active-slot bitset
-// (one 64-bit word per 64 slots) names which slots are live, and the FIFO of
-// live entries records the guest input range each block was decoded from so a
-// second submission that overlaps it is refused instead of racing the decoder.
+// reading is never moved or reallocated underneath it. A slot belongs to the
+// host from the moment its buffer is submitted until the host voice reports the
+// buffer finished through its buffer end callback, or until the voice is
+// destroyed and the host call returns. Only then is the slot reclaimed and its
+// bit cleared, so the heap never frees memory out from under the system
+// XAudio2 engine while it is still reading. The active-slot bitset (one 64-bit
+// word per 64 slots) names which slots are live, and the FIFO of live entries
+// records the guest input range each block was decoded from so a second
+// submission that overlaps a block the host still holds is refused.
 constexpr size_t kDecodedSlotWords = (kMaxDecodedBlocks + 63) / 64;
 
 struct Xma2DecodeState {
+    // One decoded block and the handle the host voice carries back to the
+    // callback. The slot array is fixed and an entry is not reused until the
+    // host reports its buffer finished, so the entry address handed to the host
+    // stays valid for as long as the host holds the buffer.
+    struct DecodedBlock {
+        std::shared_ptr<const std::vector<float>> pcm;
+        std::atomic<void*> guest_context{nullptr};
+        // Set by the voice callback once the host voice is done with the
+        // buffer; read by the submitting thread before it reclaims the slot.
+        std::atomic<bool> host_done{false};
+    };
+
     struct LiveBlock {
         size_t slot = 0;
         const uint8_t* guest_data = nullptr;
         size_t guest_bytes = 0;
+        size_t bytes = 0;
     };
 
     uint16_t channels = 0;
     uint32_t sample_rate = 48000;
     std::mutex mu;
-    std::array<std::shared_ptr<const std::vector<float>>, kMaxDecodedBlocks> slots{};
+    std::array<DecodedBlock, kMaxDecodedBlocks> slots{};
     std::array<std::atomic<uint64_t>, kDecodedSlotWords> active_bits{};
     std::deque<LiveBlock> live;
     size_t live_bytes = 0;
@@ -263,20 +240,70 @@ struct Xma2DecodeState {
         return live.size() < kMaxDecodedBlocks && live_bytes + bytes <= kMaxDecodedBytes;
     }
 
-    void RetireOldest() {
-        if (live.empty()) return;
-        const LiveBlock oldest = live.front();
-        live.pop_front();
-        const std::shared_ptr<const std::vector<float>>& block = slots[oldest.slot];
-        if (block) live_bytes -= block->size() * sizeof(float);
-        slots[oldest.slot].reset();
-        ReleaseSlot(oldest.slot);
+    // The block whose handle the host passed back, or null when the handle is
+    // not one of this voice's slots.
+    DecodedBlock* BlockForHostHandle(const void* handle) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(slots.data());
+        const uintptr_t p = reinterpret_cast<uintptr_t>(handle);
+        if (p < base || p >= base + sizeof(slots)) return nullptr;
+        const uintptr_t offset = p - base;
+        if (offset % sizeof(DecodedBlock) != 0) return nullptr;
+        return &slots[offset / sizeof(DecodedBlock)];
+    }
+
+    // The title's own context for a handle the host carries back.
+    void* GuestContextOf(void* host_handle) {
+        DecodedBlock* entry = BlockForHostHandle(host_handle);
+        if (!entry) return host_handle;
+        return entry->guest_context.load(std::memory_order_relaxed);
+    }
+
+    // The title's context for a buffer the host is still working with. Returns
+    // null when the block was already reported finished and reclaimed.
+    void* ActiveGuestContext(void* host_handle) {
+        DecodedBlock* entry = BlockForHostHandle(host_handle);
+        if (!entry) return host_handle;
+        if (entry->host_done.load(std::memory_order_acquire)) return nullptr;
+        return entry->guest_context.load(std::memory_order_relaxed);
+    }
+
+    // Called by the voice callback when the host voice reports a buffer ended.
+    // Runs on the host audio thread and takes no lock, so it cannot deadlock
+    // with a submitting thread that is waiting on the host engine. The title's
+    // context is read before the block is released, so a slot reused right
+    // after this call cannot change what the title receives.
+    void* CompleteHostBuffer(void* host_handle) {
+        DecodedBlock* entry = BlockForHostHandle(host_handle);
+        if (!entry) return host_handle;
+        if (entry->host_done.load(std::memory_order_acquire)) return nullptr;
+        void* guest_context = entry->guest_context.load(std::memory_order_relaxed);
+        entry->host_done.store(true, std::memory_order_release);
+        return guest_context;
+    }
+
+    // Frees every slot whose host buffer has been reported finished. Blocks the
+    // host has not reported on yet stay live, so the heap keeps every block the
+    // system engine may still be reading.
+    void ReclaimFinished() {
+        for (auto it = live.begin(); it != live.end();) {
+            DecodedBlock& entry = slots[it->slot];
+            if (!entry.host_done.load(std::memory_order_acquire)) {
+                ++it;
+                continue;
+            }
+            entry.pcm.reset();
+            entry.guest_context.store(nullptr, std::memory_order_relaxed);
+            entry.host_done.store(false, std::memory_order_relaxed);
+            live_bytes -= it->bytes;
+            ReleaseSlot(it->slot);
+            it = live.erase(it);
+        }
     }
 
     bool OverlapsLive(const void* data, size_t bytes) const {
         for (const LiveBlock& entry : live) {
             if (RangesOverlap(data, bytes, entry.guest_data, entry.guest_bytes)) return true;
-            const std::shared_ptr<const std::vector<float>>& block = slots[entry.slot];
+            const std::shared_ptr<const std::vector<float>>& block = slots[entry.slot].pcm;
             if (block && RangesOverlap(data, bytes, block->data(), block->size() * sizeof(float))) {
                 return true;
             }
@@ -284,15 +311,74 @@ struct Xma2DecodeState {
         return false;
     }
 
+    // The host voice is gone once this runs (after its destroy call returned),
+    // so every block is safe to drop, reported finished or not.
     void Clear() {
         std::lock_guard<std::mutex> lock(mu);
         for (const LiveBlock& entry : live) {
-            slots[entry.slot].reset();
+            DecodedBlock& block = slots[entry.slot];
+            block.pcm.reset();
+            block.guest_context.store(nullptr, std::memory_order_relaxed);
+            block.host_done.store(false, std::memory_order_relaxed);
             ReleaseSlot(entry.slot);
         }
         live.clear();
         live_bytes = 0;
     }
+};
+
+// ---- bridges: host -> title callback objects --------------------------------
+
+struct CallbackBridge {
+    void* const* vtbl;  // what the host calls
+    void* guest;        // the title's callback object, may be null
+    Xma2DecodeState* xma2;  // set on an XMA2 voice: translates block handles
+};
+
+void WINAPI VoiceCbPassStart(CallbackBridge* b, uint32_t bytes) {
+    XA2_TRACE(4, "voice callback %p: processing pass start, %u bytes required", b->guest, bytes);
+    if (b->guest) VCall<void>(b->guest, 0, bytes);
+}
+void WINAPI VoiceCbPassEnd(CallbackBridge* b) {
+    if (b->guest) VCall<void>(b->guest, 1);
+}
+void WINAPI VoiceCbStreamEnd(CallbackBridge* b) {
+    XA2_TRACE(4, "voice callback %p: stream end", b->guest);
+    if (b->guest) VCall<void>(b->guest, 2);
+}
+void WINAPI VoiceCbBufferStart(CallbackBridge* b, void* ctx) {
+    if (b->xma2) ctx = b->xma2->ActiveGuestContext(ctx);
+    XA2_TRACE(4, "voice callback %p: buffer start, context %p", b->guest, ctx);
+    if (b->guest) VCall<void>(b->guest, 3, ctx);
+}
+void WINAPI VoiceCbBufferEnd(CallbackBridge* b, void* ctx) {
+    // On an XMA2 voice the host context is the decoded block's handle: reading
+    // it here is what lets the shim know the host is done with the PCM.
+    if (b->xma2) ctx = b->xma2->CompleteHostBuffer(ctx);
+    XA2_TRACE(4, "voice callback %p: buffer end, context %p", b->guest, ctx);
+    if (b->guest) VCall<void>(b->guest, 4, ctx);
+}
+void WINAPI VoiceCbLoopEnd(CallbackBridge* b, void* ctx) {
+    if (b->xma2) ctx = b->xma2->ActiveGuestContext(ctx);
+    if (b->guest) VCall<void>(b->guest, 5, ctx);
+}
+void WINAPI VoiceCbError(CallbackBridge* b, void* ctx, int32_t hr) {
+    if (b->xma2) ctx = b->xma2->ActiveGuestContext(ctx);
+    if (b->guest) VCall<void>(b->guest, 6, ctx, hr);
+}
+void* const kVoiceCallbackVtbl[] = {
+    reinterpret_cast<void*>(&VoiceCbPassStart), reinterpret_cast<void*>(&VoiceCbPassEnd),
+    reinterpret_cast<void*>(&VoiceCbStreamEnd), reinterpret_cast<void*>(&VoiceCbBufferStart),
+    reinterpret_cast<void*>(&VoiceCbBufferEnd), reinterpret_cast<void*>(&VoiceCbLoopEnd),
+    reinterpret_cast<void*>(&VoiceCbError),
+};
+
+void WINAPI EngineCbPassStart(CallbackBridge* b) { VCall<void>(b->guest, 0); }
+void WINAPI EngineCbPassEnd(CallbackBridge* b) { VCall<void>(b->guest, 1); }
+void WINAPI EngineCbCriticalError(CallbackBridge* b, int32_t hr) { VCall<void>(b->guest, 2, hr); }
+void* const kEngineCallbackVtbl[] = {
+    reinterpret_cast<void*>(&EngineCbPassStart), reinterpret_cast<void*>(&EngineCbPassEnd),
+    reinterpret_cast<void*>(&EngineCbCriticalError),
 };
 
 struct VoiceProxy {
@@ -588,10 +674,14 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
                   guest.audio_bytes);
         return kInvalidCall;
     }
-    // Strict overlapping-buffer rejection: a submission whose guest bytes
-    // overlap any live decoded block's source range or heap bytes is refused
-    // before the decoder touches it, so two buffers can never race on the same
-    // memory.
+    // Slots whose host buffer was reported finished are free again, so a
+    // title that reuses a streaming buffer after its callback can submit the
+    // same address.
+    state.ReclaimFinished();
+    // Overlapping-buffer rejection: a submission whose guest bytes overlap a
+    // source range of a block the host voice still holds is refused before the
+    // decoder touches it, so two buffers can never race on the same memory.
+    // Completed blocks were reclaimed above and no longer block reuse.
     if (state.OverlapsLive(guest.audio_data, guest.audio_bytes)) {
         ++state.rejected_blocks;
         g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
@@ -610,22 +700,30 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
         return kInvalidCall;
     }
     // The host reads the block while the voice plays it, so it stays in its
-    // immutable heap slot until it has certainly been consumed (a flush or the
-    // voice's destruction). Retire the oldest blocks first when the heap is
-    // full or the byte ceiling would be crossed.
+    // immutable heap slot until the host voice reports it finished (its buffer
+    // end callback) or until the voice is destroyed. The heap never retires a
+    // block the host still holds, and room is checked before a slot bit is
+    // taken so a refused submission cannot leak a slot.
     const size_t bytes = pcm->size() * sizeof(float);
-    while (!state.HasRoomFor(bytes) && !state.live.empty()) state.RetireOldest();
+    if (bytes > kMaxDecodedBytes || !state.HasRoomFor(bytes)) {
+        ++state.rejected_blocks;
+        g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
+        return kInvalidCall;
+    }
     const size_t slot = state.AcquireSlot();
-    if (!state.HasRoomFor(bytes) || slot >= kMaxDecodedBlocks) {
+    if (slot >= kMaxDecodedBlocks) {
         ++state.rejected_blocks;
         g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
         return kInvalidCall;
     }
     std::shared_ptr<const std::vector<float>> block = std::move(pcm);
-    state.slots[slot] = block;
+    Xma2DecodeState::DecodedBlock& entry = state.slots[slot];
+    entry.pcm = block;
+    entry.guest_context.store(guest.context, std::memory_order_relaxed);
+    entry.host_done.store(false, std::memory_order_relaxed);
     state.live.push_back(Xma2DecodeState::LiveBlock{slot,
                                                     static_cast<const uint8_t*>(guest.audio_data),
-                                                    guest.audio_bytes});
+                                                    guest.audio_bytes, bytes});
     state.live_bytes += bytes;
     state.decoded_frames += frames;
     ++state.decoded_blocks;
@@ -637,7 +735,10 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
     host.audio_bytes = static_cast<uint32_t>(bytes);
     host.audio_data = block->data();
     host.loop_count = guest.loop_count;
-    host.context = guest.context;
+    // The host carries our slot handle as the buffer context so its buffer end
+    // callback can release the block; the bridge hands the title its own
+    // context back.
+    host.context = &entry;
     // The play and loop windows are sample offsets into the stream the title
     // gave; they are kept when they fit the decoded block.
     if (guest.play_begin < frames) {
@@ -653,6 +754,15 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
                                : 0u;
     }
     const int32_t hr = VCall<int32_t, const void*, const void*>(v->host, 21, &host, nullptr);
+    if (hr < 0) {
+        // The host did not take the buffer, so no callback will report it
+        // finished; release the slot here rather than holding it forever.
+        state.live.pop_back();
+        state.live_bytes -= bytes;
+        entry.pcm.reset();
+        entry.guest_context.store(nullptr, std::memory_order_relaxed);
+        state.ReleaseSlot(slot);
+    }
     XA2_TRACE(8, "xma2 voice %p decoded %u packet bytes -> %u frames, %u float samples queued -> 0x%08x "
                  "(module totals: %u decoded, %u rejected, %llu frames)",
               static_cast<void*>(v), guest.audio_bytes, frames, static_cast<uint32_t>(block->size()),
@@ -665,8 +775,12 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
 int32_t WINAPI SourceFlushBuffers(VoiceProxy* v) {
     const int32_t hr = VCall<int32_t>(v->host, 22);
     if (hr >= 0 && v->xma2) {
-        // The host no longer reads the flushed blocks, so the ring can go.
-        v->xma2->Clear();
+        std::lock_guard<std::mutex> lock(v->xma2->mu);
+        // Blocks the host reported finished while flushing are reclaimed here.
+        // Any block the host still holds (a buffer still playing) stays live
+        // until its own buffer end callback, so its memory is never freed while
+        // the engine is reading it.
+        v->xma2->ReclaimFinished();
     }
     return hr;
 }
@@ -675,6 +789,14 @@ void WINAPI SourceGetState(VoiceProxy* v, void* state, uint32_t flags) {
     VCall<void, void*, uint32_t>(v->host, 25, state, flags);
     if (state) {
         // XAUDIO2_VOICE_STATE: current buffer context, BuffersQueued, SamplesPlayed.
+        if (v->xma2) {
+            // The host reports the slot handle; the title reads back the
+            // context it submitted.
+            void* host_handle = nullptr;
+            std::memcpy(&host_handle, state, sizeof(void*));
+            void* guest_context = v->xma2->GuestContextOf(host_handle);
+            std::memcpy(state, &guest_context, sizeof(void*));
+        }
         uint32_t queued;
         uint64_t played;
         std::memcpy(&queued, static_cast<const uint8_t*>(state) + 8, 4);
@@ -867,7 +989,10 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
     if (is_xma2) {
         pcm_format = MakeFloatFormat(channels, rate);
     }
-    CallbackBridge* bridge = guest_callback ? new CallbackBridge{kVoiceCallbackVtbl, guest_callback} : nullptr;
+    // An XMA2 voice always gets a bridge: its host buffer end callback is what
+    // releases each decoded block. The title's callback is forwarded when given.
+    CallbackBridge* bridge =
+        (guest_callback || is_xma2) ? new CallbackBridge{kVoiceCallbackVtbl, guest_callback, nullptr} : nullptr;
     void* host_voice = nullptr;
     // Voice creation flags only the console defines are stripped before they
     // reach the host voice (F72 audio guardrails).
@@ -890,6 +1015,7 @@ int32_t WINAPI EngineCreateSourceVoice(EngineProxy* e, void** out, const void* f
             voice->xma2 = std::make_unique<Xma2DecodeState>();
             voice->xma2->channels = static_cast<uint16_t>(channels);
             voice->xma2->sample_rate = rate;
+            if (voice->callback) voice->callback->xma2 = voice->xma2.get();
         }
     }
     if (chain && chain->effect_count != 0 && finished >= 0 && *out) {

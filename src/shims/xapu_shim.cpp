@@ -208,7 +208,8 @@ struct XapuResultSlot {
 };
 
 struct XAPU_CONNECTION {
-    // Guards only the per-stream decoder table; result slots are lock-free.
+    // Guards the per-stream decoder table and serialises a stream's decode; the
+    // result slots themselves are lock-free.
     std::mutex mutex;
     uint32_t max_commands = 256;
     uint32_t slot_capacity = 64;
@@ -216,8 +217,6 @@ struct XAPU_CONNECTION {
     std::unique_ptr<XapuResultSlot[]> slots;
     std::atomic<uint64_t> enqueue_pos{0};
     std::atomic<uint64_t> dequeue_pos{0};
-    std::atomic<uint32_t> committed{0};
-    std::atomic<uint32_t> dequeued{0};
     // One spectral decoder per stream: an Opus stream's consecutive packets share
     // the previous frame's band envelope and the overlap of its transform, and a
     // second stream's packets must not touch them.
@@ -237,36 +236,53 @@ struct XAPU_CONNECTION {
     }
 };
 
+// Number of results that are published and ready to dequeue, counted from the
+// slot sequences themselves. Walking from the head stops at the first slot not
+// yet published, so the count can never report a result ahead of an unpublished
+// head slot the way a separate counter pair could. A pop racing the snapshot
+// only makes the count smaller, never larger.
 uint32_t ResultCount(const XAPU_CONNECTION* connection) {
-    const uint32_t committed = connection->committed.load(std::memory_order_acquire);
-    const uint32_t dequeued = connection->dequeued.load(std::memory_order_acquire);
-    return committed >= dequeued ? committed - dequeued : 0u;
+    if (!connection->slots) return 0;
+    uint64_t pos = connection->dequeue_pos.load(std::memory_order_acquire);
+    const uint64_t reserved = connection->enqueue_pos.load(std::memory_order_acquire);
+    uint32_t ready = 0;
+    while (pos < reserved) {
+        const XapuResultSlot& slot = connection->slots[pos & connection->slot_mask];
+        if (slot.sequence.load(std::memory_order_acquire) != pos + 1) break;
+        ++pos;
+        ++ready;
+    }
+    return ready;
 }
 
-bool PushResult(XAPU_CONNECTION* connection, const XAPU_RESULT& result) {
+// Reserves the next result position without waiting. Returns false when the
+// ring is full, so an enqueue fails fast instead of blocking the calling thread
+// on a consumer that is not draining results.
+bool TryReserveSlot(XAPU_CONNECTION* connection, uint64_t* out_pos, XapuResultSlot** out_slot) {
     if (!connection->slots) return false;
     uint64_t pos = connection->enqueue_pos.load(std::memory_order_relaxed);
-    XapuResultSlot* slot = nullptr;
     for (;;) {
-        slot = &connection->slots[pos & connection->slot_mask];
+        XapuResultSlot* slot = &connection->slots[pos & connection->slot_mask];
         const uint64_t seq = slot->sequence.load(std::memory_order_acquire);
         const int64_t diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos);
         if (diff == 0) {
             if (connection->enqueue_pos.compare_exchange_weak(pos, pos + 1,
                                                               std::memory_order_relaxed)) {
-                break;
+                *out_pos = pos;
+                *out_slot = slot;
+                return true;
             }
         } else if (diff < 0) {
-            // The bounded queue is full: wait for the consumer to free a slot.
-            std::this_thread::yield();
+            return false;  // the bounded ring is full
         } else {
             pos = connection->enqueue_pos.load(std::memory_order_relaxed);
         }
     }
+}
+
+void PublishResult(XapuResultSlot* slot, uint64_t pos, const XAPU_RESULT& result) {
     slot->result = result;
     slot->sequence.store(pos + 1, std::memory_order_release);
-    connection->committed.fetch_add(1, std::memory_order_release);
-    return true;
 }
 
 bool PopResult(XAPU_CONNECTION* connection, XAPU_RESULT* out) {
@@ -281,7 +297,6 @@ bool PopResult(XAPU_CONNECTION* connection, XAPU_RESULT* out) {
                                                               std::memory_order_relaxed)) {
                 *out = slot->result;
                 slot->sequence.store(pos + connection->slot_capacity, std::memory_order_release);
-                connection->dequeued.fetch_add(1, std::memory_order_release);
                 return true;
             }
         } else if (diff < 0) {
@@ -345,6 +360,16 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
     if (!handle || !command) {
         return static_cast<int32_t>(0x80070057u);
     }
+    // Take a result slot before doing the work: a full queue fails fast without
+    // touching the caller's output buffer, and the reserved position is what
+    // the result is published under when the command finishes.
+    uint64_t result_pos = 0;
+    XapuResultSlot* result_slot = nullptr;
+    if (!TryReserveSlot(handle, &result_pos, &result_slot)) {
+        if (out_total) *out_total = ResultCount(handle);
+        return kE_OUTOFMEMORY;
+    }
+
     XAPU_RESULT res{};
     res.StreamId = command->StreamId;
     res.Status = XAPU_STATUS_OK;
@@ -363,14 +388,17 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
                     ? static_cast<uint32_t>(command->OutputSize / (sizeof(float) * channels))
                     : 0u;
             XAPU_OPUS_INFO info{};
-            blackwall::audio::opus::CeltDecoder* stream_decoder = nullptr;
             {
+                // The stream's decoder is stateful (overlap and envelope carry
+                // between packets), so the stream lock is held across the decode
+                // itself and two commands on the same stream cannot race it.
                 std::lock_guard<std::mutex> stream_lock(handle->mutex);
-                stream_decoder = StreamDecoder(handle, command->StreamId, channels);
+                blackwall::audio::opus::CeltDecoder* stream_decoder =
+                    StreamDecoder(handle, command->StreamId, channels);
+                res.Status = DecodeOpusInto(static_cast<const uint8_t*>(command->InputBuffer),
+                                            command->InputSize, static_cast<float*>(command->OutputBuffer),
+                                            capacity_frames, &info, stream_decoder);
             }
-            res.Status = DecodeOpusInto(static_cast<const uint8_t*>(command->InputBuffer), command->InputSize,
-                                        static_cast<float*>(command->OutputBuffer), capacity_frames, &info,
-                                        stream_decoder);
             res.BytesWritten = static_cast<uint32_t>(
                 std::min<size_t>(command->OutputSize, static_cast<size_t>(info.Samples) * info.Channels *
                                                           sizeof(float)));
@@ -415,7 +443,7 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
         }
     }
 
-    PushResult(handle, res);
+    PublishResult(result_slot, result_pos, res);
     if (out_total) {
         *out_total = ResultCount(handle);
     }
