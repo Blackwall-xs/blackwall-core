@@ -79,6 +79,7 @@ enable_testing()
 # Core emulator static library
 add_library(blackwall_core STATIC
     src/core/status.cpp
+    src/core/memory_hotspots.cpp
     src/core/thread_placement.cpp
     src/core/thread_priority.cpp
     src/loader/game_config.cpp
@@ -936,6 +937,9 @@ if(WIN32)
 endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
+# Issue #425: the bounded memory and coherence hotspot profiler is warning-clean
+# at the policy levels like the rest of the telemetry it feeds.
+blackwall_enable_warnings_for_source(src/core/memory_hotspots.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
@@ -974,6 +978,7 @@ if(NOT WIN32)
         src/kernel/xmem_sections.cpp
         src/kernel/xmem_dirty_watch.cpp
         src/kernel/xmem_section_promotion.cpp
+        src/core/memory_hotspots.cpp
         src/core/status.cpp
     )
     target_include_directories(test_xmem_mapping_host PRIVATE
@@ -1299,6 +1304,11 @@ blackwall_add_test(test_rate_stretcher tests/test_rate_stretcher.cpp)
 blackwall_enable_warnings(test_rate_stretcher)
 blackwall_add_test(test_diag_mcp tests/test_diag_mcp.cpp)
 blackwall_enable_warnings(test_diag_mcp)
+# Issue #425: the bounded memory and coherence hotspot profiler: dirty-page
+# ranking, per-frame shadow copy volume and lock/syscall stall samples, with
+# the two instrumented paths driven directly. No device and no boot behind it.
+blackwall_add_test(test_memory_hotspots tests/test_memory_hotspots.cpp)
+blackwall_enable_warnings(test_memory_hotspots)
 # Issue #422: the diagnose report's aggregation and formatting, driven from
 # recorded forensics blocks. No boot, no device and no guest: the log text the
 # test feeds is the same text the tracer writes.

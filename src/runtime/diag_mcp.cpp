@@ -3,6 +3,7 @@
 
 #include "blackwall/runtime/diag_mcp.h"
 
+#include "blackwall/core/memory_hotspots.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/runtime/boot_trace.h"
@@ -697,6 +698,22 @@ std::string Json::Dump() const {
 
 namespace {
 
+// Tool: memory_hotspots (issue #425)
+
+std::string ToolMemoryHotspots(const Json&, bool* is_error) {
+    const MemoryHotspotSnapshot snapshot = MemoryHotspotProfiler::Instance().Snapshot();
+    Json result;
+    std::string error;
+    if (!Json::Parse(MemoryHotspotsJson(snapshot), &result, &error)) {
+        *is_error = true;
+        Json failed = Json::MakeObject();
+        failed.Set("error", Json::MakeString("memory hotspot summary did not serialize"));
+        return failed.Dump();
+    }
+    *is_error = false;
+    return result.Dump();
+}
+
 const DiagTool kTools[] = {
     {"boot_trace_scan",
      "Scan a run's boot-trace log file for matching lines, or, with no path, read this "
@@ -720,6 +737,11 @@ const DiagTool kTools[] = {
      "shader bytes and how many entries carry shader blobs.",
      "{\"type\":\"object\",\"required\":[\"path\"],\"properties\":{"
      "\"path\":{\"type\":\"string\"}}}"},
+    {"memory_hotspots",
+     "Summarize this process's memory and coherence hotspots: the top dirty-page regions "
+     "with their rates, the bytes copied through the shadow buffers per frame, and the "
+     "lock and syscall wait totals. Takes no arguments.",
+     "{\"type\":\"object\",\"properties\":{}}"},
 };
 
 Json ErrorBody(int code, const std::string& message) {
@@ -774,6 +796,7 @@ std::string CallTool(const std::string& name, const std::string& arguments_json,
     if (name == "symbolize") return ToolSymbolize(args, is_error);
     if (name == "shader_summary") return ToolShaderSummary(args, is_error);
     if (name == "pso_summary") return ToolPsoSummary(args, is_error);
+    if (name == "memory_hotspots") return ToolMemoryHotspots(args, is_error);
     if (is_error != nullptr) *is_error = true;
     Json result = Json::MakeObject();
     result.Set("error", Json::MakeString("unknown tool '" + name + "'"));
