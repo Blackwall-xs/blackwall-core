@@ -59,55 +59,7 @@ bool SharesBarrierDomain(const BarrierKey& a, const BarrierKey& b) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Full drains
-// ---------------------------------------------------------------------------
-
-DrainScope PlanFullDrain(Stage recorded, Stage requested_before, Stage requested_after,
-                         Access access_before, Access access_after) noexcept {
-    DrainScope scope;
-    scope.sync_after = requested_after;
-    scope.access_before = access_before;
-    scope.access_after = access_after;
-
-    if (requested_before == kStageNone && requested_after == kStageNone) {
-        scope.verdict = DrainVerdict::EmptyRequest;
-        scope.sync_before = kStageNone;
-        return scope;
-    }
-    if (recorded == kStageNone) {
-        // A list that has recorded nothing has no producer to wait for. The
-        // request stands rather than collapsing to nothing, because the stages
-        // the barrier names may belong to work this list has not recorded yet.
-        scope.verdict = DrainVerdict::NoStagesRecorded;
-        scope.sync_before = requested_before;
-        return scope;
-    }
-    const Stage narrowed = recorded & requested_before;
-    if (narrowed == Stage::kStageNone) {
-        // Nothing this list recorded is in the scope the caller named. The
-        // request stands: the caller may be waiting on another list's work,
-        // which is exactly what a queue-level barrier carries.
-        scope.verdict = DrainVerdict::NothingRecorded;
-        scope.sync_before = requested_before;
-        return scope;
-    }
-    scope.verdict = DrainVerdict::Narrowed;
-    scope.sync_before = narrowed;
-    return scope;
-}
-
-const char* DrainVerdictName(DrainVerdict verdict) noexcept {
-    switch (verdict) {
-        case DrainVerdict::Narrowed: return "narrowed";
-        case DrainVerdict::NothingRecorded: return "nothing-recorded";
-        case DrainVerdict::NoStagesRecorded: return "no-stages-recorded";
-        case DrainVerdict::EmptyRequest: return "empty-request";
-    }
-    return "unknown";
-}
-
-// ---------------------------------------------------------------------------
-// 4. Scoping a drain to resources
+// 3. Scoping a drain to resources
 // ---------------------------------------------------------------------------
 
 UavScope PlanUavScope(const UavScopeRequest& request) noexcept {
@@ -162,7 +114,7 @@ const char* UavVerdictName(UavVerdict verdict) noexcept {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Transition coalescing
+// 4. Transition coalescing
 // ---------------------------------------------------------------------------
 
 TransitionPlan TransitionBatch::Add(const TransitionRequest& request) {
@@ -224,6 +176,110 @@ TransitionPlan TransitionBatch::Add(const TransitionRequest& request) {
     ops_.push_back(PlannedTransition{request.key, plan.before, plan.after, 1});
     slots_[request.key] = Slot{request.key, ops_.size() - 1, true};
     return plan;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Planning one barrier call
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Whether a barrier of `kind` can fold across nothing at all: only a transition
+// reaches the batch, so every other kind closes the current segment.
+bool CutsSegment(CallBarrierKind kind) noexcept {
+    return kind != CallBarrierKind::Transition;
+}
+
+}  // namespace
+
+void BarrierCallPlan::Add(const CallBarrier& barrier) {
+    const size_t index = slots_.size();
+    slots_.push_back(CallSlot{});
+
+    if (!barrier.carries) {
+        // Nothing of this barrier reaches the host, so nothing of it can sit
+        // between two requests either.
+        return;
+    }
+
+    if (CutsSegment(barrier.kind)) {
+        // A barrier of another kind, or a global one, orders work the batch
+        // cannot see. Nothing may fold across it.
+        CloseSegment();
+        slots_[index].verdict = CallSlotVerdict::Emit;
+        return;
+    }
+
+    if (!barrier.key.valid()) {
+        // A transition that names no resource is the caller's, emitted as it
+        // arrived. It still cuts the segment: it is a barrier of something.
+        CloseSegment();
+        slots_[index].verdict = CallSlotVerdict::Emit;
+        return;
+    }
+
+    const TransitionPlan plan = batch_.Add(
+        TransitionRequest{barrier.key, barrier.before, barrier.after});
+    switch (plan.verdict) {
+        case TransitionVerdict::Record: {
+            // The op is the segment's, and this slot is where the host hears
+            // about it.
+            Pending& pending = pending_[barrier.key];
+            pending.slot = index;
+            pending.before = plan.before;
+            pending.after = plan.after;
+            pending.live = true;
+            // The slot is settled when the segment closes: a later request can
+            // still rewrite this op, and one can cancel it out.
+            break;
+        }
+        case TransitionVerdict::FoldedIntoPrevious: {
+            // The op keeps its slot; only the state it ends in moves.
+            const auto it = pending_.find(barrier.key);
+            if (it != pending_.end()) {
+                it->second.before = plan.before;
+                it->second.after = plan.after;
+            }
+            folded_ += 1;
+            break;
+        }
+        case TransitionVerdict::RoundTripCancelled: {
+            // The op this request cancelled is gone from the batch, so its slot
+            // records nothing.
+            const auto it = pending_.find(barrier.key);
+            if (it != pending_.end()) it->second.live = false;
+            cancelled_ += 1;
+            break;
+        }
+        case TransitionVerdict::SameState:
+            redundant_ += 1;
+            break;
+    }
+}
+
+void BarrierCallPlan::Finish() { CloseSegment(); }
+
+size_t BarrierCallPlan::emitted() const noexcept {
+    size_t count = 0;
+    for (const CallSlot& slot : slots_) {
+        if (slot.verdict != CallSlotVerdict::Drop) count += 1;
+    }
+    return count;
+}
+
+void BarrierCallPlan::CloseSegment() {
+    // Every live op is named at the slot of its first request, with the state the
+    // segment settled on. A fold that rewrote the op is heard here and nowhere
+    // else, so one request never becomes two barriers.
+    for (const auto& entry : pending_) {
+        if (!entry.second.live) continue;
+        CallSlot& slot = slots_[entry.second.slot];
+        slot.verdict = CallSlotVerdict::EmitSettled;
+        slot.before = entry.second.before;
+        slot.after = entry.second.after;
+    }
+    pending_.clear();
+    batch_ = TransitionBatch{};
 }
 
 // ---------------------------------------------------------------------------
@@ -318,56 +374,29 @@ uint32_t ResourceCoherenceMap::UnsynchronisedCopies(const BarrierKey& source) co
 // 7. Buffer barriers
 // ---------------------------------------------------------------------------
 
-BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request, Stage recorded) {
+BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request) {
     BufferBarrierPlan plan;
     plan.sync_before = request.sync_before;
     plan.sync_after = request.sync_after;
     plan.access_before = request.access_before;
     plan.access_after = request.access_after;
 
-    if (request.resource == nullptr) {
-        // No resource: this is a global drain, which the transition and UAV
-        // paths plan. Nothing to narrow here.
-        plan.verdict = BufferVerdict::Kept;
-        return plan;
-    }
+    // The only barrier this layer removes on its own is one that names no stage
+    // at all: it orders nothing, so it changes nothing. Every other barrier is
+    // the guest's, stage pair and access pair included. A producer-side narrowing
+    // would need the set of every write the queue may order before the barrier,
+    // and a command list cannot answer that at record time.
     if (request.sync_before == kStageNone && request.sync_after == kStageNone) {
         plan.verdict = BufferVerdict::Redundant;
         return plan;
     }
-    // The access pair decides whether the barrier changes anything. The same
-    // access on both sides is the pure visibility barrier, which is what can be
-    // narrowed; different accesses describe a layout change the caller owns.
-    if (request.access_before != request.access_after) {
-        plan.verdict = BufferVerdict::Kept;
-        return plan;
-    }
-    const bool pure_uav = Covers(request.access_before, kAccessUnorderedAccess) &&
-                          request.access_before != kAccessNone;
-    if (!pure_uav) {
-        plan.verdict = BufferVerdict::Kept;
-        return plan;
-    }
-    if (recorded == kStageNone) {
-        plan.verdict = BufferVerdict::Kept;
-        return plan;
-    }
-    // Only the producer side narrows. The stages after the barrier are not known
-    // when it is recorded, so a consumer side the caller did not narrow itself
-    // would be a guess, and a wrong one costs a race rather than a stall.
-    const auto narrowed_before = static_cast<Stage>(recorded & request.sync_before);
-    if (narrowed_before == kStageNone) {
-        plan.verdict = BufferVerdict::Kept;
-        return plan;
-    }
-    plan.sync_before = narrowed_before;
-    plan.verdict = BufferVerdict::Narrowed;
+    plan.verdict = BufferVerdict::Kept;
     return plan;
 }
 
 BufferBarrierPlan BufferBarrierBatch::Add(const BufferBarrierRequest& request) {
     requests_ += 1;
-    BufferBarrierPlan plan = PlanBufferBarrier(request, recorded_);
+    BufferBarrierPlan plan = PlanBufferBarrier(request);
     if (!plan.records()) {
         if (plan.verdict == BufferVerdict::Redundant) redundant_ += 1;
         return plan;
@@ -386,7 +415,6 @@ BufferBarrierPlan BufferBarrierBatch::Add(const BufferBarrierRequest& request) {
         folded_ += 1;
         return plan;
     }
-    if (plan.verdict == BufferVerdict::Narrowed) narrowed_ += 1;
     BufferBarrierRequest recorded = request;
     recorded.sync_before = plan.sync_before;
     recorded.sync_after = plan.sync_after;

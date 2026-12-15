@@ -5,24 +5,26 @@
 // the host for anything.
 //
 // Every check here runs without a device, because the decision layer holds no
-// device: a barrier is a decision over the stages a list recorded, the state it
-// believes a resource is in, and the keys it knows apart. Four groups.
+// device: a barrier is a decision over the state a list believes a resource is
+// in and the keys it knows apart. Five groups.
 //
-//  * Scoping. A full drain's producer side narrows to the stages the list
-//    recorded and never to nothing; a drain scoped to resources is refused when
-//    the list has no resource to scope it to, when the title named a range
-//    nothing owns, when the stage pair is not a handoff this layer admits, and
-//    when there are more resources than one barrier should carry.
+//  * Scoping. A drain scoped to resources is refused when the list has no
+//    resource to scope it to, when the title named a range nothing owns, when the
+//    stage pair is not a handoff this layer admits, and when there are more
+//    resources than one barrier should carry.
 //  * Coalescing. Two transitions of one subresource with nothing between them
 //    are one, a pair that returns the subresource to where it started is none,
 //    and a state the batch was handed is never rewritten.
+//  * One call. The plan says which slot emits what, so a settled transition is
+//    handed to the host once, and a barrier that is not a transition cuts the
+//    call so nothing folds across it.
 //  * Depth and colour, tracked apart. A copy of a depth texture is its own
 //    resource: a later write to the depth texture leaves the copy alone, a
 //    barrier on one is not a barrier on the other, and the pair shares no
 //    barrier domain.
-//  * Buffer barriers. An enhanced buffer barrier is passed through when it
-//    changes access, narrowed when it does not, folded when it repeats, and
-//    dropped when it names no stage at all.
+//  * Buffer barriers. An enhanced buffer barrier is passed through with the stage
+//    pair the guest gave it, folded when it repeats, and dropped when it names no
+//    stage at all.
 
 #include <cstdint>
 #include <cstdio>
@@ -105,61 +107,7 @@ void TestOnlyTheSameKeySharesADomain() {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Scoping a full drain
-// ---------------------------------------------------------------------------
-
-void TestAFullDrainNarrowsToTheStagesTheListRecorded() {
-    // A list that only dispatched compute and copied. Its drain waits for those
-    // stages and not for the raster ones it never ran.
-    const DrainScope scope = PlanFullDrain(kStageAllShading | kStageCopy, kStageAll, kStageAll,
-                                           kAccessUnorderedAccess, kAccessUnorderedAccess);
-    SX_REQUIRE(scope.narrowed());
-    SX_REQUIRE(scope.verdict == DrainVerdict::Narrowed);
-    SX_REQUIRE(scope.sync_before == (kStageAllShading | kStageCopy));
-    // The consumer side is never narrowed by this layer: the stages after the
-    // barrier are not known when it is recorded.
-    SX_REQUIRE(scope.sync_after == kStageAll);
-    SX_REQUIRE(scope.access_before == kAccessUnorderedAccess);
-}
-
-void TestAFullDrainNeverNarrowsToNothing() {
-    // The list recorded nothing, so there is no producer to narrow to and the
-    // request stands. A queue-level barrier names another list's work.
-    const DrainScope empty = PlanFullDrain(kStageNone, kStageAll, kStageAll,
-                                           kAccessUnorderedAccess, kAccessUnorderedAccess);
-    SX_REQUIRE(!empty.narrowed());
-    SX_REQUIRE(empty.verdict == DrainVerdict::NoStagesRecorded);
-    SX_REQUIRE(empty.sync_before == kStageAll);
-
-    // The list ran work, but none of it in the scope the caller named.
-    const DrainScope outside = PlanFullDrain(kStageCopy, kStageAllShading, kStageAllShading,
-                                             kAccessUnorderedAccess, kAccessUnorderedAccess);
-    SX_REQUIRE(!outside.narrowed());
-    SX_REQUIRE(outside.verdict == DrainVerdict::NothingRecorded);
-    SX_REQUIRE(outside.sync_before == kStageAllShading);
-}
-
-void TestAFullDrainWithNoScopeAtAllIsNamed() {
-    const DrainScope scope = PlanFullDrain(kStageDraw, kStageNone, kStageNone, kAccessNone,
-                                           kAccessNone);
-    SX_REQUIRE(scope.verdict == DrainVerdict::EmptyRequest);
-    SX_REQUIRE(!scope.narrowed());
-}
-
-void TestADrainNarrowedToAPartialRequestKeepsTheIntersection() {
-    // The caller waits for draw and shading work; the list recorded draw, copy
-    // and clear. Only the recorded part of the request survives.
-    const DrainScope scope = PlanFullDrain(kStageDraw | kStageCopy | kStageClearUav,
-                                           kStageDraw | kStageAllShading, kStageCopy,
-                                           kAccessUnorderedAccess, kAccessCopyDest);
-    SX_REQUIRE(scope.narrowed());
-    SX_REQUIRE(scope.sync_before == kStageDraw);
-    SX_REQUIRE(scope.sync_after == kStageCopy);
-    SX_REQUIRE(scope.access_after == kAccessCopyDest);
-}
-
-// ---------------------------------------------------------------------------
-// 3. Scoping a drain to resources
+// 2. Scoping a drain to resources
 // ---------------------------------------------------------------------------
 
 void TestADrainToResourcesIsScopedWhenTheListHoldsThem() {
@@ -227,14 +175,10 @@ void TestEveryVerdictHasAName() {
     SX_REQUIRE(UavVerdictName(UavVerdict::NoBoundTargets) != nullptr);
     SX_REQUIRE(UavVerdictName(UavVerdict::TooManyTargets) != nullptr);
     SX_REQUIRE(UavVerdictName(UavVerdict::RefusedStagePair) != nullptr);
-    SX_REQUIRE(DrainVerdictName(DrainVerdict::Narrowed) != nullptr);
-    SX_REQUIRE(DrainVerdictName(DrainVerdict::NothingRecorded) != nullptr);
-    SX_REQUIRE(DrainVerdictName(DrainVerdict::NoStagesRecorded) != nullptr);
-    SX_REQUIRE(DrainVerdictName(DrainVerdict::EmptyRequest) != nullptr);
 }
 
 // ---------------------------------------------------------------------------
-// 4. Coalescing transitions
+// 3. Coalescing transitions
 // ---------------------------------------------------------------------------
 
 void TestAdjacentTransitionsOfOneSubresourceBecomeOne() {
@@ -310,6 +254,161 @@ void TestTheBatchNeverRewritesABeforeStateItWasGiven() {
     SX_REQUIRE(plan.before == kStateUav);
     SX_REQUIRE(plan.after == kStateCopySource);
     SX_REQUIRE(batch.ops()[0].before == kStateUav);
+}
+
+// ---------------------------------------------------------------------------
+// 4. One barrier call
+// ---------------------------------------------------------------------------
+
+CallBarrier TransitionAt(const BarrierKey& key, uint32_t before, uint32_t after) {
+    CallBarrier barrier;
+    barrier.kind = CallBarrierKind::Transition;
+    barrier.key = key;
+    barrier.before = before;
+    barrier.after = after;
+    return barrier;
+}
+
+CallBarrier UavBarrier() {
+    CallBarrier barrier;
+    barrier.kind = CallBarrierKind::Uav;
+    return barrier;
+}
+
+CallBarrier AliasingBarrier() {
+    CallBarrier barrier;
+    barrier.kind = CallBarrierKind::Aliasing;
+    return barrier;
+}
+
+// Counts the slots of a plan that hand the host a transition.
+size_t SettledTransitions(const BarrierCallPlan& plan) {
+    size_t count = 0;
+    for (const CallSlot& slot : plan.slots()) {
+        if (slot.verdict == CallSlotVerdict::EmitSettled) count += 1;
+    }
+    return count;
+}
+
+void TestTwoTransitionsOfOneSubresourceHandTheHostOneBarrier() {
+    // The case the review demonstrated: one call, subresource 0 twice, no
+    // barrier of any kind between them. The pair folds into one op, and the host
+    // is handed it once. A second copy would declare a StateBefore the first copy
+    // had already left behind.
+    const BarrierKey key{g_render_target, 0, Plane::Color};
+    BarrierCallPlan plan;
+    plan.Add(TransitionAt(key, kStateCommon, kStateCopyDest));
+    plan.Add(TransitionAt(key, kStateCopyDest, kStateCommon));
+    plan.Finish();
+
+    // A round trip with nothing between it is no transition at all.
+    SX_REQUIRE(plan.emitted() == 0);
+    SX_REQUIRE(plan.cancelled() == 1);
+
+    // The same two requests with a state between them fold into one barrier.
+    BarrierCallPlan folded;
+    folded.Add(TransitionAt(key, kStateCommon, kStateCopyDest));
+    folded.Add(TransitionAt(key, kStateCopyDest, kStateUav));
+    folded.Finish();
+    SX_REQUIRE(folded.emitted() == 1);
+    SX_REQUIRE(SettledTransitions(folded) == 1);
+    SX_REQUIRE(folded.folded() == 1);
+    SX_REQUIRE(folded.slots()[0].verdict == CallSlotVerdict::EmitSettled);
+    SX_REQUIRE(folded.slots()[0].before == kStateCommon);
+    SX_REQUIRE(folded.slots()[0].after == kStateUav);
+    // The request the fold stands for records nothing of its own.
+    SX_REQUIRE(folded.slots()[1].verdict == CallSlotVerdict::Drop);
+}
+
+void TestANonTransitionBarrierCutsTheFold() {
+    // The review's interleaving: a request of the key, a barrier of another kind
+    // that orders it, and the key again. Nothing may fold across the barrier, so
+    // the host is handed two transitions and the barrier between them.
+    const BarrierKey key{g_render_target, 0, Plane::Color};
+    BarrierCallPlan plan;
+    plan.Add(TransitionAt(key, kStateCommon, kStateCopyDest));
+    plan.Add(UavBarrier());
+    plan.Add(TransitionAt(key, kStateCopyDest, kStateCommon));
+    plan.Finish();
+
+    SX_REQUIRE(plan.slots().size() == 3);
+    SX_REQUIRE(plan.emitted() == 3);
+    SX_REQUIRE(plan.folded() == 0);
+    SX_REQUIRE(plan.cancelled() == 0);
+    SX_REQUIRE(plan.slots()[0].verdict == CallSlotVerdict::EmitSettled);
+    SX_REQUIRE(plan.slots()[0].before == kStateCommon);
+    SX_REQUIRE(plan.slots()[0].after == kStateCopyDest);
+    SX_REQUIRE(plan.slots()[1].verdict == CallSlotVerdict::Emit);
+    SX_REQUIRE(plan.slots()[2].verdict == CallSlotVerdict::EmitSettled);
+    SX_REQUIRE(plan.slots()[2].before == kStateCopyDest);
+    SX_REQUIRE(plan.slots()[2].after == kStateCommon);
+}
+
+void TestAnAliasingBarrierAlsoCutsTheFold() {
+    const BarrierKey key{g_buffer_a, kAllSubresources, Plane::Buffer};
+    BarrierCallPlan plan;
+    plan.Add(TransitionAt(key, kStateCommon, kStateCopyDest));
+    plan.Add(AliasingBarrier());
+    plan.Add(TransitionAt(key, kStateCopyDest, kStateUav));
+    plan.Finish();
+    SX_REQUIRE(plan.emitted() == 3);
+    SX_REQUIRE(plan.folded() == 0);
+}
+
+void TestABarrierThatCarriesNothingDoesNotCutTheFold() {
+    // A barrier the shim could not translate never reaches the host, so it sits
+    // between nothing and nothing may fold across it.
+    const BarrierKey key{g_render_target, 0, Plane::Color};
+    CallBarrier dropped = UavBarrier();
+    dropped.carries = false;
+    BarrierCallPlan plan;
+    plan.Add(TransitionAt(key, kStateCommon, kStateCopyDest));
+    plan.Add(dropped);
+    plan.Add(TransitionAt(key, kStateCopyDest, kStateUav));
+    plan.Finish();
+    SX_REQUIRE(plan.emitted() == 1);
+    SX_REQUIRE(plan.folded() == 1);
+    SX_REQUIRE(plan.slots()[0].after == kStateUav);
+    SX_REQUIRE(plan.slots()[1].verdict == CallSlotVerdict::Drop);
+}
+
+void TestAFoldKeepsTheOrderOfTheOtherKeys() {
+    const BarrierKey a{g_render_target, 0, Plane::Color};
+    const BarrierKey b{g_color_copy, 0, Plane::Color};
+    BarrierCallPlan plan;
+    plan.Add(TransitionAt(a, kStateCommon, kStateCopyDest));
+    plan.Add(TransitionAt(b, kStateCommon, kStateCopySource));
+    plan.Add(TransitionAt(a, kStateCopyDest, kStateUav));
+    plan.Finish();
+    SX_REQUIRE(plan.emitted() == 2);
+    // The settled op of `a` is emitted where `a` was first recorded, before `b`.
+    SX_REQUIRE(plan.slots()[0].verdict == CallSlotVerdict::EmitSettled);
+    SX_REQUIRE(plan.slots()[0].before == kStateCommon);
+    SX_REQUIRE(plan.slots()[0].after == kStateUav);
+    SX_REQUIRE(plan.slots()[1].verdict == CallSlotVerdict::EmitSettled);
+    SX_REQUIRE(plan.slots()[1].before == kStateCommon);
+    SX_REQUIRE(plan.slots()[1].after == kStateCopySource);
+    SX_REQUIRE(plan.slots()[2].verdict == CallSlotVerdict::Drop);
+}
+
+void TestATransitionThatChangesNothingIsNotEmitted() {
+    const BarrierKey key{g_render_target, 0, Plane::Color};
+    BarrierCallPlan plan;
+    plan.Add(TransitionAt(key, kStateCopySource, kStateCopySource));
+    plan.Finish();
+    SX_REQUIRE(plan.emitted() == 0);
+    SX_REQUIRE(plan.redundant() == 1);
+}
+
+void TestThePlanKeepsATransitionThatNamesNoResource() {
+    // A transition with no resource is the caller's, emitted as it arrived: the
+    // plan does not invent a key for it.
+    BarrierCallPlan plan;
+    CallBarrier barrier = TransitionAt(BarrierKey{}, kStateCommon, kStateUav);
+    plan.Add(barrier);
+    plan.Finish();
+    SX_REQUIRE(plan.emitted() == 1);
+    SX_REQUIRE(plan.slots()[0].verdict == CallSlotVerdict::Emit);
 }
 
 // ---------------------------------------------------------------------------
@@ -391,18 +490,19 @@ void TestTheMapForgetsEverythingOnReset() {
 // 6. Buffer barriers
 // ---------------------------------------------------------------------------
 
-void TestAPureUavBufferBarrierNarrowsToTheRecordedStages() {
+void TestAPureUavBufferBarrierKeepsTheStagePairTheGuestGaveIt() {
+    // The producer side of the barrier is every write the queue may order before
+    // it. A command list cannot name that set when it records the barrier, so the
+    // stage pair is the guest's and the layer keeps it.
     BufferBarrierRequest request;
     request.resource = g_buffer_a;
     request.sync_before = kStageAll;
     request.sync_after = kStageAll;
     request.access_before = kAccessUnorderedAccess;
     request.access_after = kAccessUnorderedAccess;
-    const BufferBarrierPlan plan = PlanBufferBarrier(request, kStageAllShading | kStageCopy);
-    SX_REQUIRE(plan.verdict == BufferVerdict::Narrowed);
-    SX_REQUIRE(plan.sync_before == (kStageAllShading | kStageCopy));
-    // The consumer side is never narrowed by this layer: the work after the
-    // barrier is not known when it is recorded.
+    const BufferBarrierPlan plan = PlanBufferBarrier(request);
+    SX_REQUIRE(plan.verdict == BufferVerdict::Kept);
+    SX_REQUIRE(plan.sync_before == kStageAll);
     SX_REQUIRE(plan.sync_after == kStageAll);
     SX_REQUIRE(plan.access_before == kAccessUnorderedAccess);
     SX_REQUIRE(plan.access_after == kAccessUnorderedAccess);
@@ -415,34 +515,22 @@ void TestABufferBarrierThatChangesAccessIsPassedThrough() {
     request.sync_after = kStageAll;
     request.access_before = kAccessUnorderedAccess;
     request.access_after = kAccessCopyDest;
-    const BufferBarrierPlan plan = PlanBufferBarrier(request, kStageAllShading);
+    const BufferBarrierPlan plan = PlanBufferBarrier(request);
     SX_REQUIRE(plan.verdict == BufferVerdict::Kept);
     SX_REQUIRE(plan.sync_before == kStageAll);
     SX_REQUIRE(plan.access_after == kAccessCopyDest);
 }
 
-void TestABufferBarrierWithNothingRecordedIsPassedThrough() {
-    BufferBarrierRequest request;
-    request.resource = g_buffer_a;
-    request.sync_before = kStageAll;
-    request.sync_after = kStageAll;
-    request.access_before = kAccessUnorderedAccess;
-    request.access_after = kAccessUnorderedAccess;
-    const BufferBarrierPlan plan = PlanBufferBarrier(request, kStageNone);
-    SX_REQUIRE(plan.verdict == BufferVerdict::Kept);
-    SX_REQUIRE(plan.sync_before == kStageAll);
-}
-
 void TestABufferBarrierWithNoStageIsDropped() {
     BufferBarrierRequest request;
     request.resource = g_buffer_a;
-    const BufferBarrierPlan plan = PlanBufferBarrier(request, kStageAllShading);
+    const BufferBarrierPlan plan = PlanBufferBarrier(request);
     SX_REQUIRE(plan.verdict == BufferVerdict::Redundant);
     SX_REQUIRE(!plan.records());
 }
 
 void TestARepeatedBufferBarrierIsFolded() {
-    BufferBarrierBatch batch(kStageAllShading | kStageCopy);
+    BufferBarrierBatch batch;
     BufferBarrierRequest request;
     request.resource = g_buffer_a;
     request.sync_before = kStageAll;
@@ -453,7 +541,7 @@ void TestARepeatedBufferBarrierIsFolded() {
     SX_REQUIRE(batch.Add(request).verdict == BufferVerdict::Folded);
     SX_REQUIRE(batch.ops().size() == 1);
     SX_REQUIRE(batch.folded() == 1);
-    SX_REQUIRE(batch.narrowed() == 1);
+    SX_REQUIRE(batch.ops()[0].sync_before == kStageAll);
 
     // A different resource is a different barrier.
     BufferBarrierRequest other = request;
@@ -463,7 +551,7 @@ void TestARepeatedBufferBarrierIsFolded() {
 }
 
 void TestTwoAccessesOfOneBufferAreTwoBarriers() {
-    BufferBarrierBatch batch(kStageAllShading | kStageCopy);
+    BufferBarrierBatch batch;
     BufferBarrierRequest first;
     first.resource = &g_buffer_a;
     first.sync_before = kStageAll;
@@ -485,11 +573,6 @@ int main() {
     TestKeyIdentityIncludesSubresourceAndPlane();
     TestOnlyTheSameKeySharesADomain();
 
-    TestAFullDrainNarrowsToTheStagesTheListRecorded();
-    TestAFullDrainNeverNarrowsToNothing();
-    TestAFullDrainWithNoScopeAtAllIsNamed();
-    TestADrainNarrowedToAPartialRequestKeepsTheIntersection();
-
     TestADrainToResourcesIsScopedWhenTheListHoldsThem();
     TestADrainStaysBroadWhenThereIsNothingToScopeItTo();
     TestADrainStaysBroadPastTheTargetLimit();
@@ -503,15 +586,22 @@ int main() {
     TestTheBatchNeverRewritesABeforeStateItWasGiven();
     TestABarrierWithoutAResourceIsLeftToTheCaller();
 
+    TestTwoTransitionsOfOneSubresourceHandTheHostOneBarrier();
+    TestANonTransitionBarrierCutsTheFold();
+    TestAnAliasingBarrierAlsoCutsTheFold();
+    TestABarrierThatCarriesNothingDoesNotCutTheFold();
+    TestAFoldKeepsTheOrderOfTheOtherKeys();
+    TestATransitionThatChangesNothingIsNotEmitted();
+    TestThePlanKeepsATransitionThatNamesNoResource();
+
     TestAWriteToDepthLeavesItsColourCopyAlone();
     TestAColourCopyWriteLeavesTheDepthTextureAlone();
     TestACopyMarksBothTheCopyAndTheDerivation();
     TestACopyReplacesItsOwnEdgeRatherThanAddingOne();
     TestTheMapForgetsEverythingOnReset();
 
-    TestAPureUavBufferBarrierNarrowsToTheRecordedStages();
+    TestAPureUavBufferBarrierKeepsTheStagePairTheGuestGaveIt();
     TestABufferBarrierThatChangesAccessIsPassedThrough();
-    TestABufferBarrierWithNothingRecordedIsPassedThrough();
     TestABufferBarrierWithNoStageIsDropped();
     TestARepeatedBufferBarrierIsFolded();
     TestTwoAccessesOfOneBufferAreTwoBarriers();

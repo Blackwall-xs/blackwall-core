@@ -15,17 +15,29 @@
 //
 // This layer is the choice. It holds no device and records no command: every
 // function is a decision over plain values, so the whole layer is testable
-// without a GPU and the shim keeps the D3D12 calls. Three decisions live here.
+// without a GPU and the shim keeps the D3D12 calls. Four decisions live here.
 //
-//  * Which stages a drain must wait for. A drain's producer side is exactly the
-//    set of stages the command list has recorded so far, so a list that only
-//    dispatched names shading stages and not the raster ones it never ran.
-//  * Which adjacent transitions collapse. Two transitions of one subresource
-//    with nothing between them are one transition, and a pair that returns a
-//    subresource to the state it was already in is no transition at all.
+//  * How one barrier call is emitted. Its transitions are planned together, so
+//    two of one subresource with nothing between them are one transition and a
+//    pair that returns a subresource to the state it was already in is none, and
+//    the plan says which slot of the call each settled barrier is emitted at.
+//  * Which resources a drain may be scoped to. A sync point names the range it is
+//    about; when that range belongs to a resource the runner holds, the barrier
+//    can name it instead of every buffer of the GPU.
 //  * Which resources share a barrier domain. A depth texture and a colour copy
 //    made from it are different resources with different lifetimes. A write to
 //    one never makes the other current, so it never forces a sync on it.
+//  * Which buffer barriers of one enhanced call are the same barrier.
+//
+// What this layer does not do is narrow the stage set of a barrier to what a
+// command list recorded, and that is deliberate. A barrier's producer side is
+// every write the queue may order before it, and the stages one list recorded
+// are not a superset of those writes: a bundle executes stages it never noted, a
+// copy-tile, a resolve-query or a typed clear writes without passing a stage
+// entry point, and a command list recorded later can be submitted earlier, so
+// its work is ordered before this barrier and is invisible here. A stage set
+// narrowed on record-time evidence is therefore a guess whose failure mode is a
+// silent race, so the guest's own stage pair is what the host is handed.
 //
 // Nothing here names a title, an offset or a console structure. The stage and
 // access vocabulary is the barrier model's own, spelled in the words D3D12
@@ -201,51 +213,7 @@ Plane PlaneOf(bool is_buffer, bool depth_format, bool stencil_format,
 bool SharesBarrierDomain(const BarrierKey& a, const BarrierKey& b) noexcept;
 
 // ---------------------------------------------------------------------------
-// 3. What a full drain may wait for
-// ---------------------------------------------------------------------------
-//
-// A list-wide barrier names no resource, so the only thing a translation can
-// narrow is the stage set on the producer side. The producer side of "wait for
-// everything the GPU has done" is, for one command list, exactly the stages
-// that list recorded before the barrier: a shader cannot write a resource on a
-// list that never ran it. That set is a superset of the real producers by
-// construction and it is narrower than every stage whenever the list is.
-
-enum class DrainVerdict : uint8_t {
-    // The producer side narrowed to the stages the list recorded.
-    Narrowed = 0,
-    // The list recorded nothing in the requested scope, so the request stands.
-    NothingRecorded = 1,
-    // The list recorded no stage at all, so there is nothing to narrow to.
-    NoStagesRecorded = 2,
-    // The caller asked for a scope narrower than the barrier model has.
-    EmptyRequest = 3,
-};
-
-struct DrainScope {
-    DrainVerdict verdict = DrainVerdict::NoStagesRecorded;
-    Stage sync_before = kStageNone;
-    Stage sync_after = kStageNone;
-    Access access_before = kAccessNone;
-    Access access_after = kAccessNone;
-
-    bool narrowed() const noexcept { return verdict == DrainVerdict::Narrowed; }
-};
-
-// The producer side of a drain, narrowed to what the list recorded.
-//
-// `recorded` is every stage the list has recorded so far and `requested_before`
-// is the stage set the caller would otherwise drain. The result's SyncBefore is
-// `recorded & requested_before`, which is a superset of the real producers and
-// a subset of the request. The consumer side is never narrowed here: the stages
-// after the barrier are not known when it is recorded, so a narrowing of the
-// waiter that the caller did not ask for would be a guess. The access fields
-// follow the stage narrowing, and they stay what the caller asked for.
-DrainScope PlanFullDrain(Stage recorded, Stage requested_before, Stage requested_after,
-                         Access access_before, Access access_after) noexcept;
-
-// ---------------------------------------------------------------------------
-// 4. Scoping a drain to the resources a list bound
+// 3. Scoping a drain to the resources a list bound
 // ---------------------------------------------------------------------------
 //
 // A drain can be scoped to resources when, and only when, the list knows which
@@ -296,10 +264,9 @@ UavScope PlanUavScope(const UavScopeRequest& request) noexcept;
 
 // The name of each verdict, for a trace line and a test message.
 const char* UavVerdictName(UavVerdict verdict) noexcept;
-const char* DrainVerdictName(DrainVerdict verdict) noexcept;
 
 // ---------------------------------------------------------------------------
-// 5. Coalescing transitions
+// 4. Coalescing transitions
 // ---------------------------------------------------------------------------
 //
 // A batch is the set of transitions one call asked for. Within it, two
@@ -387,6 +354,103 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// 5. Planning one barrier call
+// ---------------------------------------------------------------------------
+//
+// A call's transitions are planned together and the host is asked for each
+// settled state once. Planning them together is only sound while nothing else
+// can touch a key between its two requests, and the batch cannot see the
+// barriers that can: only transitions are fed to it, so a barrier of another
+// kind, or a global one, that sits between two requests of one key is invisible
+// to it. The call is therefore cut into segments at every barrier that is not a
+// transition, and each segment is planned on its own.
+//
+// The other shape the review allowed is emitting the settled op at the last live
+// slot of its key instead of holding the batch still. Both respect the recorded
+// dependency; closing the segment also keeps a settled barrier where the caller
+// first recorded it, so it never lands after work it was recorded before. That is
+// the shape taken here.
+
+enum class CallBarrierKind : uint8_t {
+    // A legacy transition of one key.
+    Transition = 0,
+    // An unordered-access barrier, which is a barrier of every unordered-access
+    // resource of the GPU.
+    Uav = 1,
+    // An aliasing barrier, which no filter applies to.
+    Aliasing = 2,
+};
+
+// One barrier of a call, as the caller asked for it.
+struct CallBarrier {
+    CallBarrierKind kind = CallBarrierKind::Transition;
+    // The key of a transition. Unused by the other two kinds.
+    BarrierKey key;
+    // Whether the caller could translate this barrier into a host one. A barrier
+    // it could not translate carries nothing, so it is dropped and it cuts no
+    // segment: nothing of it reaches the host.
+    bool carries = true;
+    uint32_t before = 0;
+    uint32_t after = 0;
+};
+
+enum class CallSlotVerdict : uint8_t {
+    // The barrier reaches the host as the call asked for it.
+    Emit = 0,
+    // A transition: the host is handed this segment's settled op here, once.
+    EmitSettled = 1,
+    // Nothing reaches the host for this slot.
+    Drop = 2,
+};
+
+// What one slot of the call emits.
+struct CallSlot {
+    CallSlotVerdict verdict = CallSlotVerdict::Drop;
+    uint32_t before = 0;
+    uint32_t after = 0;
+};
+
+// One barrier call, planned slot by slot.
+//
+// Every slot of the call gets a verdict, so the caller walks its own array once
+// and hands the host exactly the barriers the plan keeps. A settled op is named
+// at one slot and dropped at the others, which is what stops a folded transition
+// from being emitted more than once with a state the first copy has already left
+// behind.
+class BarrierCallPlan {
+public:
+    void Add(const CallBarrier& barrier);
+
+    // Settles the last segment. Idempotent, and required before the slots are
+    // read: a fold can still rewrite its op until the segment closes.
+    void Finish();
+
+    const std::vector<CallSlot>& slots() const noexcept { return slots_; }
+    // How many barriers the host is asked for.
+    size_t emitted() const noexcept;
+    size_t folded() const noexcept { return folded_; }
+    size_t cancelled() const noexcept { return cancelled_; }
+    size_t redundant() const noexcept { return redundant_; }
+
+private:
+    struct Pending {
+        size_t slot = 0;
+        uint32_t before = 0;
+        uint32_t after = 0;
+        bool live = false;
+    };
+
+    void CloseSegment();
+
+    std::vector<CallSlot> slots_;
+    std::unordered_map<BarrierKey, Pending, BarrierKeyHash> pending_;
+    TransitionBatch batch_;
+    size_t folded_ = 0;
+    size_t cancelled_ = 0;
+    size_t redundant_ = 0;
+};
+
+// ---------------------------------------------------------------------------
 // 6. Depth and colour, tracked apart
 // ---------------------------------------------------------------------------
 //
@@ -464,12 +528,10 @@ private:
 enum class BufferVerdict : uint8_t {
     // The barrier is passed through unchanged.
     Kept = 0,
-    // The stage pair narrowed to what the list recorded.
-    Narrowed = 1,
-    // A later barrier in the same call covers this one.
-    Folded = 2,
-    // The barrier changes nothing and is dropped.
-    Redundant = 3,
+    // An earlier barrier in the same call is the same barrier.
+    Folded = 1,
+    // The barrier names no stage, so it changes nothing and is dropped.
+    Redundant = 2,
 };
 
 struct BufferBarrierRequest {
@@ -493,33 +555,30 @@ struct BufferBarrierPlan {
                                            verdict != BufferVerdict::Folded; }
 };
 
-// Plans one buffer barrier of a batch. `recorded` is the stage set the list has
-// recorded; a resource that appears twice in the batch with the same access pair
-// and the same range is one barrier.
-BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request, Stage recorded);
+// Plans one buffer barrier of a call. A barrier that names no stage at all
+// changes nothing, and every other barrier is passed through exactly as the guest
+// recorded it: its stage pair is the guest's, not this layer's to narrow.
+BufferBarrierPlan PlanBufferBarrier(const BufferBarrierRequest& request);
 
 // The buffer barriers of one call, coalesced. A repeated (resource, range,
 // accesses) is one barrier; two barriers with the same resource and different
 // accesses are two, because the first changes the layout the second assumes.
 class BufferBarrierBatch {
 public:
-    explicit BufferBarrierBatch(Stage recorded) : recorded_(recorded) {}
+    BufferBarrierBatch() = default;
 
     BufferBarrierPlan Add(const BufferBarrierRequest& request);
     const std::vector<BufferBarrierRequest>& ops() const noexcept { return ops_; }
     size_t requests() const noexcept { return requests_; }
     size_t folded() const noexcept { return folded_; }
     size_t redundant() const noexcept { return redundant_; }
-    size_t narrowed() const noexcept { return narrowed_; }
 
 private:
-    Stage recorded_ = kStageNone;
     std::vector<BufferBarrierRequest> ops_;
     std::vector<BufferBarrierPlan> plans_;
     size_t requests_ = 0;
     size_t folded_ = 0;
     size_t redundant_ = 0;
-    size_t narrowed_ = 0;
 };
 
 }  // namespace blackwall::gpu::barriers
