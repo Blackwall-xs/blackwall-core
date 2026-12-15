@@ -1,0 +1,152 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+// Issue #422: one `blackwall diagnose <package>` command.
+//
+// A bring-up run already records four kinds of forensics, each behind its own
+// switch and each written as text for a human reading a log: the start-up
+// trace, the shim-result ring the fault tracer prints, the sync-object trace,
+// and the thread sampler. This module turns one bounded run's log into one
+// ranked report, JSON and Markdown, derived from the same value.
+//
+// The aggregation is pure: every function below reads text and value types and
+// touches no device, no window and no guest. The caller owns the boot and the
+// files; a test feeds recorded log blocks and asserts the ranking without
+// starting anything. Nothing here names a title, a package, a capture or a
+// guest offset: the ranges and classes come from the lines the runner itself
+// wrote.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace blackwall::diagnose {
+
+// What one diagnose run asked for. The caller fills it from the command line.
+struct DiagnoseOptions {
+    std::string package;
+    std::string output_dir;
+    // The bounded boot: the child is terminated when this elapses.
+    unsigned timeout_seconds = 120;
+    unsigned sample_interval_ms = 1000;
+    unsigned frames = 1;
+    bool prefer_warp = false;
+};
+
+// The bounded boot's own outcome, as the runner observed it.
+struct BootOutcome {
+    bool ran = false;
+    bool timed_out = false;
+    int exit_code = 0;
+    uint64_t wall_ms = 0;
+    std::string log_path;
+};
+
+// What the run left in the artifact directory: the DXIL dump the offline batch
+// can judge, the refused-state dumps, and any minidump the fault path wrote.
+struct ArtifactSummary {
+    uint64_t dxil_modules = 0;
+    uint64_t pso_states = 0;
+    uint64_t minidumps = 0;
+};
+
+// One stub thunk that ran, keyed by `dll!symbol`, with its highest hit count.
+struct StubHit {
+    std::string symbol;
+    uint64_t hits = 0;
+};
+
+// One class of refused state, grouped by the runner's own category and a
+// reason with its volatile parts (addresses, counts) folded out, so ten
+// refusals of one shape rank as one class and not as ten rows.
+struct RefusalClass {
+    std::string category;  // "pso-desc", "cache-record", "cache-block", "dxil"
+    std::string reason;
+    uint64_t count = 0;
+    std::string example;  // the first raw line, so the class can be checked
+};
+
+// One sync object the run created and never signalled, with the threads the
+// sampler last saw waiting on it.
+struct SyncObject {
+    std::string kind;    // "semaphore", "event", "thread"
+    std::string handle;  // canonical 0x... form
+    std::string caller;  // the guest call site the trace named
+    int64_t initial = 0;
+    uint64_t signals = 0;
+    uint64_t waiters = 0;
+};
+
+// One group of threads whose last sampled stack is the same chain.
+struct WaitGroup {
+    std::string rip;
+    std::string chain;  // rip -> caller, the sampled frames joined
+    std::string wait_handle;
+    uint32_t threads = 0;
+};
+
+// The terminating fault, as the first-chance tracer and the crash report left
+// it in the log.
+struct FaultInfo {
+    bool present = false;
+    uint32_t code = 0;
+    std::string code_name;
+    std::string address;
+    std::string rip;
+    std::string guest_rva;  // from the crash report's own guest frame, when present
+    std::vector<std::string> guest_stack;
+    std::vector<std::string> host_stack;
+    std::string last_shim;  // the ring's newest "shim[...]" line
+    std::string last_call;  // the start-up trace's last routed call
+    std::string last_import;
+    std::string last_import_route;
+    std::string boot_trace;  // the formatted trace block, verbatim
+};
+
+// One ranked row, so a reader (or an agent) never has to compare sections by
+// hand: the fault first, then the refusals that fed it, then the objects and
+// threads it left behind, then the stubs that ran.
+struct Finding {
+    std::string kind;  // "fault", "refusal", "sync", "wait-chain", "stub"
+    int64_t score = 0;
+    std::string title;
+    std::string detail;
+};
+
+struct DiagnoseReport {
+    std::string package;
+    BootOutcome boot;
+    ArtifactSummary artifacts;
+    std::string pso_cache_summary;  // the run's own totals line, when it printed one
+    FaultInfo fault;
+    std::vector<RefusalClass> refusals;  // ranked, most frequent first
+    std::vector<SyncObject> unreleased;  // ranked, most waiters first
+    std::vector<WaitGroup> wait_groups;  // ranked, most threads first
+    std::vector<StubHit> stubs;          // ranked, most hits first
+    std::vector<Finding> findings;       // ranked, highest score first
+    std::string verdict;                 // one line, stated from the evidence
+};
+
+// Builds the report from one run's log and the outcome the caller observed.
+// Pure: no file, process or device is touched.
+DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
+                                   const DiagnoseOptions& options,
+                                   const BootOutcome& outcome,
+                                   const ArtifactSummary& artifacts);
+
+// The report as one JSON document (no trailing newline).
+std::string FormatDiagnoseJson(const DiagnoseReport& report);
+
+// The report as Markdown, from the same value the JSON carries (no trailing
+// newline), so the two can never disagree about a rank or a count.
+std::string FormatDiagnoseMarkdown(const DiagnoseReport& report);
+
+// The command: `blackwall diagnose <package> [--timeout S] [--out DIR]
+// [--warp] [--sample-ms N] [--frames N]`. Runs the bounded headless boot with
+// the forensics armed, aggregates what it left, and writes the two reports and
+// the artifacts. Answers the process exit code.
+int RunDiagnoseCommand(int argc, char** argv);
+
+}  // namespace blackwall::diagnose

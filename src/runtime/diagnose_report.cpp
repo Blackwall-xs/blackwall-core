@@ -1,0 +1,1041 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/runtime/diagnose_report.h"
+
+#include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/diag_mcp.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace blackwall::diagnose {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Text helpers. Every one reads a line the runner wrote; none names a title.
+// ---------------------------------------------------------------------------
+
+std::string Trim(const std::string& text) {
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end &&
+           std::isspace(static_cast<unsigned char>(text[begin])) != 0) {
+        ++begin;
+    }
+    while (end > begin &&
+           std::isspace(static_cast<unsigned char>(text[end - 1])) != 0) {
+        --end;
+    }
+    return text.substr(begin, end - begin);
+}
+
+bool StartsWith(const std::string& text, const char* prefix) {
+    const size_t length = std::char_traits<char>::length(prefix);
+    return text.size() >= length && text.compare(0, length, prefix) == 0;
+}
+
+bool Contains(const std::string& text, const char* needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+std::vector<std::string> SplitLines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t newline = text.find('\n', start);
+        const size_t end = newline == std::string::npos ? text.size() : newline;
+        std::string line = text.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    return lines;
+}
+
+// The token after `marker`, up to the next space, or empty.
+std::string AfterToken(const std::string& text, const char* marker) {
+    const size_t at = text.find(marker);
+    if (at == std::string::npos) return std::string();
+    size_t start = at + std::char_traits<char>::length(marker);
+    size_t end = start;
+    while (end < text.size() &&
+           std::isspace(static_cast<unsigned char>(text[end])) == 0) {
+        ++end;
+    }
+    return text.substr(start, end - start);
+}
+
+// The substring between `open` and `close`, or empty.
+std::string Between(const std::string& text, const char* open, const char* close) {
+    const size_t at = text.find(open);
+    if (at == std::string::npos) return std::string();
+    const size_t start = at + std::char_traits<char>::length(open);
+    const size_t end = text.find(close, start);
+    if (end == std::string::npos) return text.substr(start);
+    return text.substr(start, end - start);
+}
+
+// The remainder after `marker`, trimmed, or empty.
+std::string After(const std::string& text, const char* marker) {
+    const size_t at = text.find(marker);
+    if (at == std::string::npos) return std::string();
+    return Trim(text.substr(at + std::char_traits<char>::length(marker)));
+}
+
+// A `%p` handle or a `0x` value, folded to one spelling so the create line and
+// the release line always meet: lowercase, no leading zeros, `0x` prefix.
+std::string CanonicalHandle(const std::string& raw) {
+    std::string text = Trim(raw);
+    if (text.empty()) return std::string();
+    size_t at = 0;
+    if (text.size() >= 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) at = 2;
+    bool all_hex = at < text.size();
+    for (size_t i = at; i < text.size(); ++i) {
+        if (std::isxdigit(static_cast<unsigned char>(text[i])) == 0) {
+            all_hex = false;
+            break;
+        }
+    }
+    if (!all_hex) return text;
+    std::string digits = text.substr(at);
+    size_t begin = 0;
+    while (begin + 1 < digits.size() && digits[begin] == '0') ++begin;
+    std::string out = "0x";
+    for (size_t i = begin; i < digits.size(); ++i) {
+        out += static_cast<char>(std::tolower(static_cast<unsigned char>(digits[i])));
+    }
+    return out;
+}
+
+// Folds the volatile parts of a refusal reason out so one shape is one class:
+// addresses and numbers become placeholders, and runs of spaces collapse.
+std::string NormalizeReason(const std::string& raw) {
+    std::string text = Trim(raw);
+    std::string out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size();) {
+        if (text[i] == '0' && i + 1 < text.size() && (text[i + 1] == 'x' || text[i + 1] == 'X')) {
+            size_t j = i + 2;
+            while (j < text.size() && std::isxdigit(static_cast<unsigned char>(text[j])) != 0) ++j;
+            if (j > i + 2) {
+                out += "0x<num>";
+                i = j;
+                continue;
+            }
+        }
+        if (std::isdigit(static_cast<unsigned char>(text[i])) != 0) {
+            size_t j = i;
+            while (j < text.size() && std::isdigit(static_cast<unsigned char>(text[j])) != 0) ++j;
+            out += '#';
+            i = j;
+            continue;
+        }
+        if (std::isspace(static_cast<unsigned char>(text[i])) != 0) {
+            if (!out.empty() && out.back() != ' ') out += ' ';
+            ++i;
+            continue;
+        }
+        out += text[i];
+        ++i;
+    }
+    if (out.size() > 160) out.resize(160);
+    return Trim(out);
+}
+
+std::string HexString(uint32_t value) {
+    char buffer[16] = {};
+    std::snprintf(buffer, sizeof(buffer), "0x%08x", value);
+    return buffer;
+}
+
+const char* ExceptionName(uint32_t code) {
+    switch (code) {
+        case 0xC0000005u: return "ACCESS_VIOLATION";
+        case 0xC0000409u: return "FAST_FAIL";
+        case 0x80000003u: return "BREAKPOINT";
+        case 0xC000001Du: return "ILLEGAL_INSTRUCTION";
+        case 0xC0000094u: return "INTEGER_DIVIDE_BY_ZERO";
+        case 0xC00000FDu: return "STACK_OVERFLOW";
+        case 0xE06D7363u: return "CPP_EXCEPTION";
+        default: return "EXCEPTION";
+    }
+}
+
+bool IsFatalCode(uint32_t code) {
+    return code == 0xC0000005u || code == 0xC0000409u;
+}
+
+// ---------------------------------------------------------------------------
+// Stub thunks
+// ---------------------------------------------------------------------------
+
+void ParseStubLine(const std::string& line, std::map<std::string, uint64_t>* stubs) {
+    const std::string rest = After(line, "[Blackwall][STUB] ");
+    if (rest.empty()) return;
+    const size_t hit = rest.find(" (hit #");
+    if (hit == std::string::npos) return;
+    const std::string symbol = Trim(rest.substr(0, hit));
+    if (symbol.empty()) return;
+    const size_t number = rest.find_first_of("0123456789", hit);
+    if (number == std::string::npos) return;
+    const uint64_t hits = std::strtoull(rest.c_str() + number, nullptr, 10);
+    auto it = stubs->find(symbol);
+    if (it == stubs->end() || it->second < hits) (*stubs)[symbol] = hits;
+}
+
+// ---------------------------------------------------------------------------
+// Refusal classes
+// ---------------------------------------------------------------------------
+
+void ParseRefusalLine(const std::string& line,
+                      std::map<std::pair<std::string, std::string>, RefusalClass>* classes) {
+    std::string category;
+    std::string reason;
+    bool exact_reason = false;
+    if (Contains(line, "PSO desc refused ")) {
+        category = "pso-desc";
+        const std::string hr = Between(line, "(hr=0x", ")");
+        reason = hr.empty() ? std::string("refused") : ("hr 0x" + hr);
+        // The HRESULT is the class here: two different refusals of one field
+        // must not fold into one row.
+        exact_reason = true;
+    } else if (Contains(line, "pipeline-cache record ") && Contains(line, " refused: ")) {
+        category = "cache-record";
+        reason = Between(line, " refused: ", " (hr=");
+    } else if (Contains(line, "pipeline-cache rec#") && Contains(line, " was refused: ")) {
+        category = "cache-block";
+        reason = After(line, " was refused: ");
+    } else if (Contains(line, "module failed DXIL validation: ")) {
+        category = "dxil";
+        reason = After(line, "module failed DXIL validation: ");
+    } else if (Contains(line, "validator call failed (")) {
+        category = "dxil";
+        std::string hr = Between(line, "validator call failed (", ")");
+        const bool passed = Contains(line, "passed through");
+        reason = "call failed 0x" + hr + (passed ? ", passed through" : ", refused by policy");
+    } else {
+        return;
+    }
+    if (!exact_reason) reason = NormalizeReason(reason);
+    if (reason.empty()) reason = "unstated";
+    const std::pair<std::string, std::string> key(category, reason);
+    RefusalClass& entry = (*classes)[key];
+    if (entry.count == 0) {
+        entry.category = category;
+        entry.reason = reason;
+        entry.example = Trim(line);
+    }
+    entry.count += 1;
+}
+
+// ---------------------------------------------------------------------------
+// Sync objects
+// ---------------------------------------------------------------------------
+
+struct SyncAccumulator {
+    std::vector<SyncObject> objects;
+    std::map<std::string, size_t> by_handle;
+
+    size_t Add(const std::string& kind, const std::string& handle, const std::string& caller,
+               int64_t initial) {
+        auto it = by_handle.find(handle);
+        if (it != by_handle.end()) return it->second;
+        SyncObject object;
+        object.kind = kind;
+        object.handle = handle;
+        object.caller = caller;
+        object.initial = initial;
+        objects.push_back(std::move(object));
+        const size_t index = objects.size() - 1;
+        by_handle[handle] = index;
+        return index;
+    }
+
+    void Signal(const std::string& handle) {
+        auto it = by_handle.find(handle);
+        if (it != by_handle.end()) objects[it->second].signals += 1;
+    }
+};
+
+int64_t FieldInteger(const std::string& line, const char* key, int64_t fallback) {
+    const std::string value = AfterToken(line, key);
+    if (value.empty()) return fallback;
+    char* end = nullptr;
+    const long long parsed = std::strtoll(value.c_str(), &end, 10);
+    if (end == value.c_str()) return fallback;
+    return static_cast<int64_t>(parsed);
+}
+
+void ParseSyncLine(const std::string& line, SyncAccumulator* sync) {
+    if (!Contains(line, "[Blackwall][sync] ")) return;
+    const std::string rest = After(line, "[Blackwall][sync] ");
+    const std::string caller = AfterToken(rest, "caller=");
+    if (StartsWith(rest, "CreateSemaphoreExW ") || StartsWith(rest, "CreateSemaphoreW ")) {
+        const std::string handle = CanonicalHandle(AfterToken(rest, "-> "));
+        if (handle.empty()) return;
+        sync->Add("semaphore", handle, caller, FieldInteger(rest, "initial=", 0));
+        return;
+    }
+    if (StartsWith(rest, "CreateEventW ") || StartsWith(rest, "CreateEventA ")) {
+        const std::string handle = CanonicalHandle(AfterToken(rest, "-> "));
+        if (handle.empty()) return;
+        sync->Add("event", handle, caller, FieldInteger(rest, "initial=", 0));
+        return;
+    }
+    if (StartsWith(rest, "CreateThread ")) {
+        const std::string handle = CanonicalHandle(AfterToken(rest, "-> "));
+        if (handle.empty()) return;
+        sync->Add("thread", handle, caller, 0);
+        return;
+    }
+    if (StartsWith(rest, "ReleaseSemaphore ")) {
+        if (FieldInteger(rest, "-> ", 0) == 0) return;
+        sync->Signal(CanonicalHandle(AfterToken(rest, "handle=")));
+        return;
+    }
+    if (StartsWith(rest, "SetEvent ")) {
+        if (!Contains(rest, "-> 1")) return;
+        sync->Signal(CanonicalHandle(AfterToken(rest, "handle=")));
+        return;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread samples
+// ---------------------------------------------------------------------------
+
+struct ThreadState {
+    uint32_t tid = 0;
+    std::string rip;
+    std::string rcx;
+    std::vector<std::string> frames;
+    unsigned samples = 0;
+};
+
+std::string ChainOf(const ThreadState& thread) {
+    std::string chain = thread.rip.empty() ? "?" : thread.rip;
+    for (const std::string& frame : thread.frames) {
+        chain += " -> ";
+        chain += frame.empty() ? "?" : frame;
+    }
+    return chain;
+}
+
+void ParseThreadSampleLines(const std::vector<std::string>& lines,
+                            std::map<uint32_t, ThreadState>* last_by_tid) {
+    uint32_t current_tid = 0;
+    for (const std::string& line : lines) {
+        if (Contains(line, "[Blackwall][tsample] t=")) current_tid = 0;
+        if (Contains(line, "[Blackwall][tsample] thread ")) {
+            const std::string rest = After(line, "[Blackwall][tsample] thread ");
+            const size_t tid_end = rest.find_first_of(" \t");
+            const std::string tid_text =
+                tid_end == std::string::npos ? rest : rest.substr(0, tid_end);
+            if (tid_text.empty()) {
+                current_tid = 0;
+                continue;
+            }
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(tid_text.c_str(), &end, 10);
+            if (end == tid_text.c_str()) {
+                current_tid = 0;
+                continue;
+            }
+            current_tid = static_cast<uint32_t>(parsed);
+            ThreadState& state = (*last_by_tid)[current_tid];
+            state.tid = current_tid;
+            state.rip = Trim(AfterToken(rest, "rip="));
+            state.rcx = CanonicalHandle(AfterToken(rest, "rcx="));
+            state.frames.clear();
+            state.samples += 1;
+            continue;
+        }
+        if (current_tid == 0) continue;
+        const std::string trimmed = Trim(line);
+        if (!StartsWith(trimmed, "f")) continue;
+        const size_t equals = trimmed.find("=");
+        if (equals == std::string::npos) continue;
+        auto it = last_by_tid->find(current_tid);
+        if (it == last_by_tid->end()) continue;
+        it->second.frames.push_back(Trim(trimmed.substr(equals + 1)));
+    }
+}
+
+void RankWaitGroups(const std::map<uint32_t, ThreadState>& threads,
+                    std::vector<WaitGroup>* groups) {
+    std::map<std::pair<std::string, std::string>, WaitGroup> by_chain;
+    for (const auto& entry : threads) {
+        const ThreadState& thread = entry.second;
+        if (thread.rip.empty()) continue;
+        const std::string chain = ChainOf(thread);
+        const auto key = std::make_pair(chain, thread.rcx);
+        WaitGroup& group = by_chain[key];
+        if (group.threads == 0) {
+            group.chain = chain;
+            group.rip = thread.rip;
+            group.wait_handle = thread.rcx;
+        }
+        group.threads += 1;
+    }
+    for (const auto& entry : by_chain) {
+        groups->push_back(entry.second);
+    }
+    std::sort(groups->begin(), groups->end(), [](const WaitGroup& a, const WaitGroup& b) {
+        if (a.threads != b.threads) return a.threads > b.threads;
+        return a.chain < b.chain;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The terminating fault
+// ---------------------------------------------------------------------------
+
+struct FaultAccumulator {
+    bool seen = false;
+    size_t line_index = 0;
+    uint32_t code = 0;
+    std::string address;
+    std::string rip;
+};
+
+void ParseFirstChanceLine(const std::string& line, size_t index, FaultAccumulator* fault) {
+    if (!Contains(line, "[Blackwall][av-trace] first-chance 0x")) return;
+    const std::string code_text = Between(line, "first-chance 0x", " at ");
+    if (code_text.empty()) return;
+    const uint32_t code = static_cast<uint32_t>(std::strtoul(code_text.c_str(), nullptr, 16));
+    if (!IsFatalCode(code)) return;
+    fault->seen = true;
+    fault->line_index = index;
+    fault->code = code;
+    fault->address = CanonicalHandle(AfterToken(line, " at "));
+    fault->rip = CanonicalHandle(AfterToken(line, "rip="));
+}
+
+void ParseStackLine(const std::string& line, FaultInfo* info) {
+    const std::string rva = CanonicalHandle(AfterToken(line, "rva="));
+    if (rva.empty()) return;
+    std::string address;
+    const size_t open = line.find("stack[");
+    const size_t close = open == std::string::npos ? std::string::npos : line.find(']', open);
+    if (close != std::string::npos) {
+        size_t start = close + 1;
+        while (start < line.size() && std::isspace(static_cast<unsigned char>(line[start])) != 0) {
+            ++start;
+        }
+        size_t end = start;
+        while (end < line.size() && std::isspace(static_cast<unsigned char>(line[end])) == 0) ++end;
+        address = CanonicalHandle(line.substr(start, end - start));
+    }
+    std::string entry = rva + " (rva)";
+    if (StartsWith(address, "0x") && address != "0x") {
+        entry = address + " rva=" + rva;
+    }
+    if (std::find(info->guest_stack.begin(), info->guest_stack.end(), entry) ==
+        info->guest_stack.end()) {
+        info->guest_stack.push_back(std::move(entry));
+    }
+}
+
+void ParseCrashReportLines(const std::vector<std::string>& lines, FaultInfo* info) {
+    size_t crash_index = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (Contains(lines[i], "[Blackwall][crash] ")) crash_index = i;
+    }
+    if (crash_index == lines.size()) return;
+    info->present = true;
+    for (size_t i = crash_index + 1; i < lines.size(); ++i) {
+        const std::string trimmed = Trim(lines[i]);
+        if (Contains(trimmed, "[Blackwall][boot-trace]")) break;
+        if (!StartsWith(trimmed, "#")) continue;
+        if (Contains(trimmed, " (guest)")) {
+            info->guest_stack.push_back(trimmed);
+            if (info->guest_rva.empty()) {
+                const std::string offset = AfterToken(trimmed, "+");
+                if (!offset.empty()) {
+                    info->guest_rva = StartsWith(offset, "0x") ? offset : ("0x" + offset);
+                }
+            }
+        } else {
+            info->host_stack.push_back(trimmed);
+        }
+    }
+    // The exception line the symbolizer prints leads the block: it names the
+    // code and the address when the first-chance tracer said nothing.
+    const std::string head = Trim(lines[crash_index + 1 < lines.size() ? crash_index + 1 : crash_index]);
+    if (Contains(head, " at 0x")) {
+        if (info->address.empty()) info->address = CanonicalHandle(AfterToken(head, " at "));
+        const std::string code = Between(head, "(", ")");
+        if (!code.empty() && info->code == 0) {
+            info->code = static_cast<uint32_t>(std::strtoul(code.c_str(), nullptr, 16));
+        }
+    }
+}
+
+void ParseBootTraceLines(const std::vector<std::string>& lines, FaultInfo* info) {
+    size_t start = lines.size();
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (Contains(lines[i], "[Blackwall][boot-trace]")) start = i;
+    }
+    if (start == lines.size()) return;
+    std::string block;
+    for (size_t i = start; i < lines.size(); ++i) {
+        if (i > start && StartsWith(lines[i], "[Blackwall][") &&
+            !Contains(lines[i], "[Blackwall][boot-trace]")) {
+            break;
+        }
+        block += lines[i];
+        block += "\n";
+    }
+    info->boot_trace = Trim(block);
+    for (size_t i = start; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        if (Contains(line, "imports resolved:")) {
+            std::string value = After(line, "last");
+            value = Trim(value);
+            if (!value.empty() && value[0] == '+') {
+                value = After(value, "ms");
+            }
+            const size_t bracket = value.rfind(" [");
+            if (bracket != std::string::npos && !value.empty() && value.back() == ']') {
+                info->last_import_route = value.substr(bracket + 2, value.size() - bracket - 3);
+                value = Trim(value.substr(0, bracket));
+            }
+            info->last_import = value;
+        } else if (Contains(line, "routed calls:")) {
+            std::string value = After(line, "last");
+            value = Trim(value);
+            if (!value.empty() && value[0] == '+') value = After(value, "ms");
+            info->last_call = value;
+        }
+    }
+}
+
+void ParseLastShimLine(const std::string& line, FaultInfo* info) {
+    if (!Contains(line, "shim[") || !Contains(line, " api=")) return;
+    info->last_shim = Trim(line);
+}
+
+// ---------------------------------------------------------------------------
+// Ranking
+// ---------------------------------------------------------------------------
+
+int64_t ScoreOfCount(uint64_t count, int64_t base, int64_t cap) {
+    if (count == 0) return base;
+    const int64_t scaled = static_cast<int64_t>(std::log2(static_cast<double>(count) + 1.0) * 4.0);
+    return base + std::min(scaled, cap);
+}
+
+void BuildFindings(DiagnoseReport* report) {
+    std::vector<Finding>& findings = report->findings;
+    if (report->fault.present) {
+        Finding finding;
+        finding.kind = "fault";
+        finding.score = 1000 + static_cast<int64_t>(report->fault.guest_stack.size()) * 5;
+        const char* name = ExceptionName(report->fault.code);
+        finding.title = std::string("terminating fault ") + name;
+        if (!report->fault.address.empty()) finding.title += " at " + report->fault.address;
+        if (!report->fault.guest_rva.empty()) finding.title += " (guest " + report->fault.guest_rva + ")";
+        std::string detail;
+        if (!report->fault.rip.empty()) detail += "rip " + report->fault.rip + ". ";
+        if (!report->fault.guest_stack.empty()) {
+            detail += "guest stack: " + report->fault.guest_stack.front() + ". ";
+        }
+        if (!report->fault.last_shim.empty()) {
+            detail += "last shim result: " + report->fault.last_shim + ". ";
+        }
+        if (!report->fault.last_import.empty()) {
+            detail += "last import: " + report->fault.last_import;
+            if (!report->fault.last_import_route.empty()) {
+                detail += " [" + report->fault.last_import_route + "]";
+            }
+            detail += ". ";
+        }
+        finding.detail = Trim(detail);
+        findings.push_back(std::move(finding));
+    }
+    for (const RefusalClass& refusal : report->refusals) {
+        Finding finding;
+        finding.kind = "refusal";
+        finding.score = 100 + ScoreOfCount(refusal.count, 0, 60) +
+                        (refusal.category == "dxil" ? 20 : 0);
+        finding.title = refusal.category + ": " + refusal.reason;
+        finding.detail = std::to_string(refusal.count) + " refusal(s); example: " + refusal.example;
+        findings.push_back(std::move(finding));
+    }
+    size_t emitted_unreleased = 0;
+    for (const SyncObject& object : report->unreleased) {
+        if (object.waiters == 0 && emitted_unreleased >= 8) continue;
+        Finding finding;
+        finding.kind = "sync";
+        finding.score = object.waiters > 0 ? 80 + static_cast<int64_t>(object.waiters) * 10
+                                           : 15 + ScoreOfCount(object.signals, 0, 5);
+        finding.title = "unreleased " + object.kind + " " + object.handle;
+        finding.detail = std::to_string(object.waiters) + " parked thread(s), " +
+                         std::to_string(object.signals) + " signal(s), created by " +
+                         (object.caller.empty() ? std::string("an unrecorded caller") : object.caller);
+        findings.push_back(std::move(finding));
+        ++emitted_unreleased;
+    }
+    for (const WaitGroup& group : report->wait_groups) {
+        if (group.threads < 2) continue;
+        Finding finding;
+        finding.kind = "wait-chain";
+        finding.score = 60 + static_cast<int64_t>(group.threads) * 5;
+        finding.title = std::to_string(group.threads) + " thread(s) parked on the same chain";
+        finding.detail = group.chain;
+        if (!group.wait_handle.empty()) finding.detail += " (handle " + group.wait_handle + ")";
+        findings.push_back(std::move(finding));
+    }
+    for (const StubHit& stub : report->stubs) {
+        Finding finding;
+        finding.kind = "stub";
+        finding.score = 10 + ScoreOfCount(stub.hits, 0, 30);
+        finding.title = "stub hit " + stub.symbol;
+        finding.detail = std::to_string(stub.hits) + " call(s) answered by a stub thunk";
+        findings.push_back(std::move(finding));
+    }
+    std::sort(findings.begin(), findings.end(), [](const Finding& a, const Finding& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.kind != b.kind) return a.kind < b.kind;
+        return a.title < b.title;
+    });
+    if (findings.size() > 40) findings.resize(40);
+}
+
+std::string BuildVerdict(const DiagnoseReport& report) {
+    std::ostringstream out;
+    if (report.boot.timed_out) {
+        out << "The bounded boot was terminated after " << report.boot.wall_ms
+            << " ms without a terminating fault.";
+    } else if (report.boot.ran) {
+        out << "The boot ended with exit code " << report.boot.exit_code << " after "
+            << report.boot.wall_ms << " ms.";
+    } else {
+        out << "The boot could not be started.";
+    }
+    if (report.fault.present) {
+        out << " It terminated in " << ExceptionName(report.fault.code);
+        if (!report.fault.address.empty()) out << " at " << report.fault.address;
+        if (!report.fault.guest_rva.empty()) out << " (guest " << report.fault.guest_rva << ")";
+        out << ".";
+    }
+    if (!report.refusals.empty()) {
+        out << " The largest refusal class is " << report.refusals.front().category << " ("
+            << report.refusals.front().count << "): " << report.refusals.front().reason << ".";
+    }
+    if (!report.unreleased.empty()) {
+        const SyncObject& first = report.unreleased.front();
+        out << " The highest-ranked unreleased object is " << first.kind << " " << first.handle
+            << " with " << first.waiters << " parked thread(s).";
+    }
+    return out.str();
+}
+
+// ---------------------------------------------------------------------------
+// Formatting helpers
+// ---------------------------------------------------------------------------
+
+std::string Cell(const std::string& text) {
+    std::string out = text;
+    std::string escaped;
+    escaped.reserve(out.size());
+    for (char c : out) {
+        if (c == '|') escaped += "\\|";
+        else if (c == '\n' || c == '\r') escaped += ' ';
+        else escaped += c;
+    }
+    return escaped;
+}
+
+std::string JsonSafe(const std::string& text) {
+    return text;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------
+// The aggregation
+// ---------------------------------------------------------------------------
+
+DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
+                                   const DiagnoseOptions& options,
+                                   const BootOutcome& outcome,
+                                   const ArtifactSummary& artifacts) {
+    DiagnoseReport report;
+    report.package = options.package;
+    report.boot = outcome;
+    report.artifacts = artifacts;
+
+    const std::vector<std::string> lines = SplitLines(log_text);
+    std::map<std::string, uint64_t> stubs;
+    std::map<std::pair<std::string, std::string>, RefusalClass> classes;
+    SyncAccumulator sync;
+    std::map<uint32_t, ThreadState> threads;
+    FaultAccumulator fault_seen;
+    FaultInfo fault;
+
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string& line = lines[i];
+        ParseStubLine(line, &stubs);
+        ParseRefusalLine(line, &classes);
+        ParseSyncLine(line, &sync);
+        ParseFirstChanceLine(line, i, &fault_seen);
+        if (fault_seen.seen && fault_seen.line_index == i) {
+            // A later fatal fault is the terminating one: the stack lines
+            // below it replace whatever an earlier armed fault collected.
+            fault.guest_stack.clear();
+            fault.host_stack.clear();
+            fault.guest_rva.clear();
+        }
+        ParseLastShimLine(line, &fault);
+        if (Contains(line, "pipeline-cache records: ")) {
+            report.pso_cache_summary = Trim(line);
+        }
+        if (Contains(line, "[Blackwall][av-trace] stack[") && fault_seen.seen && i > fault_seen.line_index) {
+            ParseStackLine(line, &fault);
+        }
+    }
+
+    ParseThreadSampleLines(lines, &threads);
+    ParseCrashReportLines(lines, &fault);
+    ParseBootTraceLines(lines, &fault);
+
+    if (fault_seen.seen) {
+        fault.present = true;
+        if (fault.code == 0) fault.code = fault_seen.code;
+        if (fault.address.empty()) fault.address = fault_seen.address;
+        if (fault.rip.empty()) fault.rip = fault_seen.rip;
+    }
+    if (fault.present && fault.code == 0) fault.code = fault_seen.code;
+    // The crash report prints the RVA itself; a fault that only the tracer saw
+    // still has one, and the guest window is the runner's own constant, not a
+    // title-specific offset.
+    if (fault.guest_rva.empty() && !fault.rip.empty()) {
+        const uint64_t rip = std::strtoull(fault.rip.c_str(), nullptr, 0);
+        if (rip >= kGuestBase && rip < kGuestLimit) {
+            char buffer[24] = {};
+            std::snprintf(buffer, sizeof(buffer), "0x%llx",
+                          static_cast<unsigned long long>(rip - kGuestBase));
+            fault.guest_rva = buffer;
+        }
+    }
+    fault.code_name = ExceptionName(fault.code);
+    report.fault = fault;
+
+    for (const auto& entry : stubs) {
+        StubHit hit;
+        hit.symbol = entry.first;
+        hit.hits = entry.second;
+        report.stubs.push_back(std::move(hit));
+    }
+    std::sort(report.stubs.begin(), report.stubs.end(), [](const StubHit& a, const StubHit& b) {
+        if (a.hits != b.hits) return a.hits > b.hits;
+        return a.symbol < b.symbol;
+    });
+
+    for (auto& entry : classes) {
+        report.refusals.push_back(std::move(entry.second));
+    }
+    std::sort(report.refusals.begin(), report.refusals.end(),
+              [](const RefusalClass& a, const RefusalClass& b) {
+                  if (a.count != b.count) return a.count > b.count;
+                  if (a.category != b.category) return a.category < b.category;
+                  return a.reason < b.reason;
+              });
+
+    // The sampler's last state per thread is the parked state; a handle in rcx
+    // is the wait's first argument, so it names the object the thread parks on.
+    std::map<std::string, uint64_t> waiters_by_handle;
+    for (const auto& entry : threads) {
+        if (!entry.second.rcx.empty()) waiters_by_handle[entry.second.rcx] += 1;
+    }
+    for (SyncObject& object : sync.objects) {
+        if (object.kind != "semaphore" && object.kind != "event") continue;
+        if (object.initial != 0) continue;
+        if (object.signals != 0) continue;
+        auto it = waiters_by_handle.find(object.handle);
+        object.waiters = it == waiters_by_handle.end() ? 0 : it->second;
+        report.unreleased.push_back(object);
+    }
+    const auto kind_rank = [](const std::string& kind) {
+        if (kind == "semaphore") return 0;
+        if (kind == "event") return 1;
+        return 2;
+    };
+    std::sort(report.unreleased.begin(), report.unreleased.end(),
+              [&kind_rank](const SyncObject& a, const SyncObject& b) {
+                  if (a.waiters != b.waiters) return a.waiters > b.waiters;
+                  const int rank_a = kind_rank(a.kind);
+                  const int rank_b = kind_rank(b.kind);
+                  if (rank_a != rank_b) return rank_a < rank_b;
+                  return a.handle < b.handle;
+              });
+
+    RankWaitGroups(threads, &report.wait_groups);
+    BuildFindings(&report);
+    report.verdict = BuildVerdict(report);
+    return report;
+}
+
+// ---------------------------------------------------------------------------
+// JSON
+// ---------------------------------------------------------------------------
+
+std::string FormatDiagnoseJson(const DiagnoseReport& report) {
+    using blackwall::diag::Json;
+    Json root = Json::MakeObject();
+    root.Set("schema", Json::MakeString("blackwall.diagnose/1"));
+    root.Set("package", Json::MakeString(JsonSafe(report.package)));
+    root.Set("verdict", Json::MakeString(JsonSafe(report.verdict)));
+
+    Json boot = Json::MakeObject();
+    boot.Set("ran", Json::MakeBool(report.boot.ran));
+    boot.Set("timed_out", Json::MakeBool(report.boot.timed_out));
+    boot.Set("exit_code", Json::MakeNumber(static_cast<double>(report.boot.exit_code)));
+    boot.Set("wall_ms", Json::MakeNumber(static_cast<double>(report.boot.wall_ms)));
+    boot.Set("log_path", Json::MakeString(JsonSafe(report.boot.log_path)));
+    root.Set("boot", std::move(boot));
+
+    Json artifacts = Json::MakeObject();
+    artifacts.Set("dxil_modules", Json::MakeNumber(static_cast<double>(report.artifacts.dxil_modules)));
+    artifacts.Set("pso_states", Json::MakeNumber(static_cast<double>(report.artifacts.pso_states)));
+    artifacts.Set("minidumps", Json::MakeNumber(static_cast<double>(report.artifacts.minidumps)));
+    root.Set("artifacts", std::move(artifacts));
+    root.Set("pso_cache_summary", Json::MakeString(JsonSafe(report.pso_cache_summary)));
+
+    Json fault = Json::MakeObject();
+    fault.Set("present", Json::MakeBool(report.fault.present));
+    fault.Set("code", Json::MakeString(HexString(report.fault.code)));
+    fault.Set("code_name", Json::MakeString(ExceptionName(report.fault.code)));
+    fault.Set("address", Json::MakeString(JsonSafe(report.fault.address)));
+    fault.Set("rip", Json::MakeString(JsonSafe(report.fault.rip)));
+    fault.Set("guest_rva", Json::MakeString(JsonSafe(report.fault.guest_rva)));
+    Json guest_stack = Json::MakeArray();
+    for (const std::string& frame : report.fault.guest_stack) {
+        guest_stack.Push(Json::MakeString(JsonSafe(frame)));
+    }
+    fault.Set("guest_stack", std::move(guest_stack));
+    Json host_stack = Json::MakeArray();
+    for (const std::string& frame : report.fault.host_stack) {
+        host_stack.Push(Json::MakeString(JsonSafe(frame)));
+    }
+    fault.Set("host_stack", std::move(host_stack));
+    fault.Set("last_shim_result", Json::MakeString(JsonSafe(report.fault.last_shim)));
+    fault.Set("last_call", Json::MakeString(JsonSafe(report.fault.last_call)));
+    fault.Set("last_import", Json::MakeString(JsonSafe(report.fault.last_import)));
+    fault.Set("last_import_route", Json::MakeString(JsonSafe(report.fault.last_import_route)));
+    fault.Set("boot_trace", Json::MakeString(JsonSafe(report.fault.boot_trace)));
+    root.Set("fault", std::move(fault));
+
+    Json refusals = Json::MakeArray();
+    for (const RefusalClass& refusal : report.refusals) {
+        Json row = Json::MakeObject();
+        row.Set("category", Json::MakeString(refusal.category));
+        row.Set("reason", Json::MakeString(JsonSafe(refusal.reason)));
+        row.Set("count", Json::MakeNumber(static_cast<double>(refusal.count)));
+        row.Set("example", Json::MakeString(JsonSafe(refusal.example)));
+        refusals.Push(std::move(row));
+    }
+    root.Set("refusals", std::move(refusals));
+
+    Json unreleased = Json::MakeArray();
+    for (const SyncObject& object : report.unreleased) {
+        Json row = Json::MakeObject();
+        row.Set("kind", Json::MakeString(object.kind));
+        row.Set("handle", Json::MakeString(object.handle));
+        row.Set("caller", Json::MakeString(JsonSafe(object.caller)));
+        row.Set("initial", Json::MakeNumber(static_cast<double>(object.initial)));
+        row.Set("signals", Json::MakeNumber(static_cast<double>(object.signals)));
+        row.Set("waiters", Json::MakeNumber(static_cast<double>(object.waiters)));
+        unreleased.Push(std::move(row));
+    }
+    root.Set("unreleased_sync", std::move(unreleased));
+
+    Json wait_chains = Json::MakeArray();
+    for (const WaitGroup& group : report.wait_groups) {
+        Json row = Json::MakeObject();
+        row.Set("threads", Json::MakeNumber(static_cast<double>(group.threads)));
+        row.Set("rip", Json::MakeString(group.rip));
+        row.Set("wait_handle", Json::MakeString(group.wait_handle));
+        row.Set("chain", Json::MakeString(JsonSafe(group.chain)));
+        wait_chains.Push(std::move(row));
+    }
+    root.Set("wait_chains", std::move(wait_chains));
+
+    Json stubs = Json::MakeArray();
+    for (const StubHit& stub : report.stubs) {
+        Json row = Json::MakeObject();
+        row.Set("symbol", Json::MakeString(JsonSafe(stub.symbol)));
+        row.Set("hits", Json::MakeNumber(static_cast<double>(stub.hits)));
+        stubs.Push(std::move(row));
+    }
+    root.Set("stubs", std::move(stubs));
+
+    Json findings = Json::MakeArray();
+    for (size_t i = 0; i < report.findings.size(); ++i) {
+        const Finding& finding = report.findings[i];
+        Json row = Json::MakeObject();
+        row.Set("rank", Json::MakeNumber(static_cast<double>(i + 1)));
+        row.Set("kind", Json::MakeString(finding.kind));
+        row.Set("score", Json::MakeNumber(static_cast<double>(finding.score)));
+        row.Set("title", Json::MakeString(JsonSafe(finding.title)));
+        row.Set("detail", Json::MakeString(JsonSafe(finding.detail)));
+        findings.Push(std::move(row));
+    }
+    root.Set("ranked_findings", std::move(findings));
+    return root.Dump();
+}
+
+// ---------------------------------------------------------------------------
+// Markdown
+// ---------------------------------------------------------------------------
+
+std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
+    std::ostringstream out;
+    out << "# Blackwall diagnose report\n\n";
+    out << "- Package: `" << report.package << "`\n";
+    out << "- Boot: " << (report.boot.ran ? "ran" : "not started");
+    if (report.boot.timed_out) out << ", timed out";
+    else if (report.boot.ran) out << ", exit code " << report.boot.exit_code;
+    out << ", " << report.boot.wall_ms << " ms\n";
+    if (!report.boot.log_path.empty()) out << "- Log: `" << report.boot.log_path << "`\n";
+    out << "- Artifacts: " << report.artifacts.dxil_modules << " DXIL module(s), "
+        << report.artifacts.pso_states << " refused PSO state(s), "
+        << report.artifacts.minidumps << " minidump(s)\n";
+    out << "\n**Verdict.** " << report.verdict << "\n";
+
+    out << "\n## Ranked findings\n\n";
+    if (report.findings.empty()) {
+        out << "No finding was recorded.\n";
+    } else {
+        out << "| # | Score | Kind | Finding |\n";
+        out << "|---:|---:|---|---|\n";
+        for (size_t i = 0; i < report.findings.size(); ++i) {
+            const Finding& finding = report.findings[i];
+            out << "| " << (i + 1) << " | " << finding.score << " | " << Cell(finding.kind)
+                << " | " << Cell(finding.title);
+            if (!finding.detail.empty()) out << " - " << Cell(finding.detail);
+            out << " |\n";
+        }
+    }
+
+    out << "\n## Terminating fault\n\n";
+    if (!report.fault.present) {
+        out << "No terminating fault was recorded.\n";
+    } else {
+        out << "- Code: " << report.fault.code_name << " (" << HexString(report.fault.code) << ")\n";
+        if (!report.fault.address.empty()) out << "- Address: `" << report.fault.address << "`\n";
+        if (!report.fault.rip.empty()) out << "- Rip: `" << report.fault.rip << "`\n";
+        if (!report.fault.guest_rva.empty()) out << "- Guest RVA: `" << report.fault.guest_rva << "`\n";
+        if (!report.fault.last_shim.empty()) {
+            out << "- Last shim result: `" << report.fault.last_shim << "`\n";
+        }
+        if (!report.fault.last_import.empty()) {
+            out << "- Last import: `" << report.fault.last_import << "`";
+            if (!report.fault.last_import_route.empty()) {
+                out << " [" << report.fault.last_import_route << "]";
+            }
+            out << "\n";
+        }
+        if (!report.fault.last_call.empty()) {
+            out << "- Last routed call: `" << report.fault.last_call << "`\n";
+        }
+        out << "\n**Guest stack**\n\n";
+        if (report.fault.guest_stack.empty()) out << "None recorded.\n";
+        for (const std::string& frame : report.fault.guest_stack) {
+            out << "- `" << frame << "`\n";
+        }
+        out << "\n**Host stack**\n\n";
+        if (report.fault.host_stack.empty()) out << "None recorded.\n";
+        for (const std::string& frame : report.fault.host_stack) {
+            out << "- `" << frame << "`\n";
+        }
+        if (!report.fault.boot_trace.empty()) {
+            out << "\n**Start-up trace**\n\n```\n" << report.fault.boot_trace << "\n```\n";
+        }
+    }
+
+    out << "\n## Refusal classes\n\n";
+    if (!report.pso_cache_summary.empty()) {
+        out << "Run totals: `" << report.pso_cache_summary << "`\n\n";
+    }
+    if (report.refusals.empty()) {
+        out << "No refusal class was recorded.\n";
+    } else {
+        out << "| # | Count | Category | Reason |\n";
+        out << "|---:|---:|---|---|\n";
+        for (size_t i = 0; i < report.refusals.size(); ++i) {
+            const RefusalClass& refusal = report.refusals[i];
+            out << "| " << (i + 1) << " | " << refusal.count << " | "
+                << Cell(refusal.category) << " | " << Cell(refusal.reason) << " |\n";
+        }
+        out << "\nFirst example per class:\n\n";
+        for (const RefusalClass& refusal : report.refusals) {
+            out << "- **" << Cell(refusal.category) << " / " << Cell(refusal.reason) << "**: `"
+                << refusal.example << "`\n";
+        }
+    }
+
+    out << "\n## Unreleased sync objects\n\n";
+    if (report.unreleased.empty()) {
+        out << "Every object created with no initial count was signalled.\n";
+    } else {
+        out << "| # | Waiters | Kind | Handle | Signals | Created by |\n";
+        out << "|---:|---:|---|---|---:|---|\n";
+        const size_t shown = std::min<size_t>(report.unreleased.size(), 24);
+        for (size_t i = 0; i < shown; ++i) {
+            const SyncObject& object = report.unreleased[i];
+            out << "| " << (i + 1) << " | " << object.waiters << " | " << object.kind << " | `"
+                << object.handle << "` | " << object.signals << " | " << Cell(object.caller)
+                << " |\n";
+        }
+        if (report.unreleased.size() > shown) {
+            out << "\n" << (report.unreleased.size() - shown)
+                << " more are in the JSON document.\n";
+        }
+    }
+
+    out << "\n## Parked thread wait chains\n\n";
+    if (report.wait_groups.empty()) {
+        out << "No thread sample was recorded.\n";
+    } else {
+        out << "| # | Threads | Last rip | Wait handle | Chain |\n";
+        out << "|---:|---:|---|---|---|\n";
+        const size_t shown = std::min<size_t>(report.wait_groups.size(), 20);
+        for (size_t i = 0; i < shown; ++i) {
+            const WaitGroup& group = report.wait_groups[i];
+            out << "| " << (i + 1) << " | " << group.threads << " | `" << group.rip << "` | `"
+                << group.wait_handle << "` | " << Cell(group.chain) << " |\n";
+        }
+        if (report.wait_groups.size() > shown) {
+            out << "\n" << (report.wait_groups.size() - shown)
+                << " more are in the JSON document.\n";
+        }
+    }
+
+    out << "\n## Stubbed imports\n\n";
+    if (report.stubs.empty()) {
+        out << "No stub thunk was hit.\n";
+    } else {
+        out << "| # | Hits | Import |\n";
+        out << "|---:|---:|---|\n";
+        for (size_t i = 0; i < report.stubs.size(); ++i) {
+            out << "| " << (i + 1) << " | " << report.stubs[i].hits << " | `"
+                << Cell(report.stubs[i].symbol) << "` |\n";
+        }
+    }
+    return out.str();
+}
+
+}  // namespace blackwall::diagnose
