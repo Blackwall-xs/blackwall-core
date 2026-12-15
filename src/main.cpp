@@ -20,6 +20,7 @@
 #include "blackwall/runtime/preflight_doctor.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/diagnose_report.h"
 #include "blackwall/version.hpp"
 
 namespace {
@@ -31,6 +32,13 @@ void PrintUsage() {
               << "  blackwall --version\n"
               << "  blackwall --doctor [--json]\n"
               << "  blackwall inspect <package_dir>\n"
+              << "  blackwall diagnose <package_dir> [--timeout S] [--out DIR] [--warp]\n"
+              << "         [--sample-ms N] [--frames N]\n"
+              << "    Runs one bounded headless boot with the start-up trace, the shim-result\n"
+              << "    ring, the sync trace, the thread sampler, the DXIL dump and DRED armed,\n"
+              << "    then writes one JSON document and one Markdown report derived from it.\n"
+              << "    --timeout bounds the boot (default 120 s); --out names the artifact\n"
+              << "    directory; --warp runs the boot on WARP instead of the host adapter.\n"
               << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
               << "    --vulkan runs the title's device on the Vulkan backend instead of D3D12, so a\n"
               << "      synthetic bring-up title presents through the D3D12.X to Vulkan present path.\n"
@@ -448,6 +456,10 @@ int main(int argc, char** argv) {
         }
         return failures == 0 ? 0 : 1;
 #endif
+    }
+
+    if (cmd == "diagnose") {
+        return blackwall::diagnose::RunDiagnoseCommand(argc, argv);
     }
 
     if (cmd == "inspect" && argc >= 3) {

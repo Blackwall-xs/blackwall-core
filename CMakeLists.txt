@@ -194,6 +194,8 @@ add_library(blackwall_core STATIC
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
     src/runtime/diag_mcp.cpp
+    src/runtime/diagnose_report.cpp
+    src/runtime/diagnose_command.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -930,6 +932,8 @@ if(WIN32)
     blackwall_enable_warnings_for_source(src/runtime/boot_trace.cpp)
 endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
+blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.
@@ -1289,6 +1293,11 @@ blackwall_add_test(test_rate_stretcher tests/test_rate_stretcher.cpp)
 blackwall_enable_warnings(test_rate_stretcher)
 blackwall_add_test(test_diag_mcp tests/test_diag_mcp.cpp)
 blackwall_enable_warnings(test_diag_mcp)
+# Issue #422: the diagnose report's aggregation and formatting, driven from
+# recorded forensics blocks. No boot, no device and no guest: the log text the
+# test feeds is the same text the tracer writes.
+blackwall_add_test(test_diagnose_report tests/test_diagnose_report.cpp)
+blackwall_enable_warnings(test_diagnose_report)
 # The range decoder and the spectral synthesis are compiled into the test as well
 # as into the shim: the test drives the decoder's own classes (the encoder that
 # pins the arithmetic down lives in the test), which a DLL does not export.

@@ -10,6 +10,7 @@
 #include <cstring>
 #include <mutex>
 
+#include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/thread_dump.h"
 
 #if defined(_WIN32)
@@ -271,9 +272,17 @@ void AvTraceNoteFault(const EXCEPTION_POINTERS* info, const char* phase) {
     const std::string snapshot = AvTraceSnapshot();
     if (snapshot.empty()) {
         AppendLine("  (ring empty: no shim result recorded)\n");
-        return;
+    } else {
+        AppendLine(snapshot.c_str());
     }
-    AppendLine(snapshot.c_str());
+    // A fatal fault that never reaches the unhandled filter still leaves the
+    // start-up trace in the same block, so the report names the last file,
+    // import and routed call from the first-chance pass alone.
+    const std::string trace = FormatBootTrace();
+    if (!trace.empty()) {
+        AppendLine(trace.c_str());
+        AppendLine("\n");
+    }
 }
 
 }  // namespace blackwall
