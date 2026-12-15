@@ -116,6 +116,7 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12x_translate.cpp
     src/gpu/d3d12x_pso_store.cpp
     src/gpu/barrier_scope.cpp
+    src/gpu/gpu_state_shadow.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
@@ -1148,6 +1149,13 @@ blackwall_enable_warnings(test_i378_dxil_passthrough)
 # all decisions over plain values, so the whole layer runs without a device.
 blackwall_add_test(test_i401_barrier_scope tests/test_i401_barrier_scope.cpp)
 blackwall_enable_warnings(test_i401_barrier_scope)
+# i345: the GPU state shadow and the bounded fast-clear/compression resolve
+# transition table. Both are decisions over plain values and keyed surfaces, so
+# the whole layer runs without a device: dirty state groups, deduplicated state
+# writes, every state and consumer pair of the table, per-surface tracking, and
+# every clear/use sequence up to length five.
+blackwall_add_test(test_i345_gpu_state_shadow tests/test_i345_gpu_state_shadow.cpp)
+blackwall_enable_warnings(test_i345_gpu_state_shadow)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
@@ -1197,6 +1205,9 @@ blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
 blackwall_enable_warnings_for_source(src/gpu/commit_headroom.cpp)
 blackwall_enable_warnings_for_source(src/gpu/drawn_pso_hotset.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
+# i345: the state shadow and resolve table are warning-clean on their own, so
+# they opt into the strict flags even though blackwall_core as a whole does not.
+blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with
