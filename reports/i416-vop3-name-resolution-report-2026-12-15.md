@@ -22,13 +22,16 @@ the copy, before any change:
 
 | Before the change | Slots |
 |---|---:|
-| named by the decoder's own VOP3 table | 114 |
+| named by the decoder's own VOP3 table (of which 1, `0x140`, is a recorded alias) | 114 |
 | named through the VOPC block | 190 |
-| named through the VOP2 block | 40 |
+| named through the VOP2 block (of which 1, `0x106`, is a recorded alias) | 40 |
 | named through the VOP1 block | 79 |
-| resolved under the decoder's own spelling (the 2 recorded aliases) | 2 |
 | **empty** | **3** |
 | specification slots | 426 |
+
+The count rows are a partition: 190 + 40 + 79 + 114 + 3 = 426. The 2 recorded
+aliases are not a row of their own. `0x106` is one of the 40 VOP2 slots and
+`0x140` is one of the 114 VOP3 slots, so each is counted where it already was.
 
 The three empty slots were `0x200`, `0x201` and `0x202`: the VINTRP block. The
 VOP3 lookup fell through to the VOP3 table for that range, and the VOP3 table
@@ -265,3 +268,5 @@ than doing it silently.
   which no test in this change attempts.
 - No guest RVA offsets appear in this change; the only file with numbers is this
   report.
+
+**Round-1 fix (PR #419 review, section 8):** section 1's before-change table is now a partition of 426, 190 + 40 + 79 + 114 + 3, with the 2 recorded aliases stated as "of which" inside the VOP2 row (`0x106`) and the VOP3 row (`0x140`); no other number moved and no code, test, manifest or doc paragraph changed.
