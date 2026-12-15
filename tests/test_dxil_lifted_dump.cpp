@@ -25,7 +25,11 @@ constexpr char kDumpDir[] = "C:\\blackwall_dxil_dump_test";
 // written. Distinct content means distinct hashes; duplicate content dedups.
 std::vector<uint8_t> ContainerOf(uint32_t seed) {
     std::vector<uint8_t> v(32);
-    for (size_t i = 0; i < v.size(); ++i) v[i] = static_cast<uint8_t>(seed + i);
+    // Injective over [0, 4096): the low 16 bits of seed land in bytes 0-1,
+    // so no two seeds in range collide.
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i] = static_cast<uint8_t>((seed >> (8 * (i % 4))) & 0xFFu);
+    }
     return v;
 }
 
@@ -84,17 +88,19 @@ int main() {
             SX_REQUIRE(sink.Write(0, i, c.data(), c.size()));
         }
         SX_REQUIRE(sink.written() == DxilLiftedDumpSink::kMaxFiles - 2);
-        // Two more distinct fill the bound exactly.
-        SX_REQUIRE(sink.Write(0, 1000, ContainerOf(1000).data(), 32));
-        SX_REQUIRE(sink.Write(0, 1001, ContainerOf(1001).data(), 32));
+        // Two more distinct seeds outside the loop range fill the bound exactly.
+        const uint32_t kLast = DxilLiftedDumpSink::kMaxFiles - 2;
+        SX_REQUIRE(sink.Write(0, kLast, ContainerOf(kLast).data(), 32));
+        SX_REQUIRE(sink.Write(0, kLast + 1, ContainerOf(kLast + 1).data(), 32));
         SX_REQUIRE(sink.written() == DxilLiftedDumpSink::kMaxFiles);
         SX_REQUIRE(!sink.bound_hit());
         // Duplicates still drop without consuming the bound.
-        SX_REQUIRE(!sink.Write(0, 1000, ContainerOf(1000).data(), 32));
+        SX_REQUIRE(!sink.Write(0, kLast, ContainerOf(kLast).data(), 32));
         SX_REQUIRE(sink.duplicates() == 1u);
         SX_REQUIRE(!sink.bound_hit());
         // The next distinct is refused and the first-hit line fires.
-        SX_REQUIRE(!sink.Write(0, 1002, ContainerOf(1002).data(), 32));
+        SX_REQUIRE(!sink.Write(0, DxilLiftedDumpSink::kMaxFiles + 1,
+                             ContainerOf(DxilLiftedDumpSink::kMaxFiles + 1).data(), 32));
         SX_REQUIRE(sink.bound_hit());
         SX_REQUIRE(sink.refused() == 1u);
     }
