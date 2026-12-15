@@ -529,6 +529,21 @@ void TestABufferBarrierWithNoStageIsDropped() {
     SX_REQUIRE(!plan.records());
 }
 
+void TestAnUnmappedButNonzeroSyncWordIsNotDropped() {
+    // D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO
+    // (0x4000) and the VIDEO_* bits are never mapped into a stage class, so a
+    // barrier carrying one of them classes to nothing on both sides yet names real
+    // guest work. Such a barrier survives planning instead of being dropped as if
+    // it named nothing.
+    BufferBarrierRequest request;
+    request.resource = g_buffer_a;
+    request.sync_before_raw = 0x4000u;
+    request.sync_after_raw = 0x100000u;
+    const BufferBarrierPlan plan = PlanBufferBarrier(request);
+    SX_REQUIRE(plan.verdict == BufferVerdict::Kept);
+    SX_REQUIRE(plan.records());
+}
+
 void TestARepeatedBufferBarrierIsFolded() {
     BufferBarrierBatch batch;
     BufferBarrierRequest request;
@@ -646,6 +661,7 @@ int main() {
     TestAPureUavBufferBarrierKeepsTheStagePairTheGuestGaveIt();
     TestABufferBarrierThatChangesAccessIsPassedThrough();
     TestABufferBarrierWithNoStageIsDropped();
+    TestAnUnmappedButNonzeroSyncWordIsNotDropped();
     TestARepeatedBufferBarrierIsFolded();
     TestTwoBufferBarriersWithEqualClassesAndDifferentRawWordsAreTwo();
     TestTwoAccessesOfOneBufferAreTwoBarriers();
