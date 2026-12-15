@@ -143,16 +143,20 @@ void TestToolsList() {
         HandleRequestLine("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"), holder);
     const Json* tools = result->Find("tools");
     SX_REQUIRE(tools != nullptr && tools->type == Json::Type::kArray);
-    SX_REQUIRE(tools->array.size() == 4);
+    SX_REQUIRE(tools->array.size() == 5);
     bool saw_symbolize = false;
+    bool saw_memory_hotspots = false;
     for (const Json& tool : tools->array) {
         SX_REQUIRE(tool.Find("name") != nullptr && !tool.Find("name")->text.empty());
         SX_REQUIRE(tool.Find("description") != nullptr);
         SX_REQUIRE(tool.Find("inputSchema") != nullptr &&
                    tool.Find("inputSchema")->type == Json::Type::kObject);
         saw_symbolize = saw_symbolize || tool.Find("name")->text == "symbolize";
+        saw_memory_hotspots =
+            saw_memory_hotspots || tool.Find("name")->text == "memory_hotspots";
     }
     SX_REQUIRE(saw_symbolize);
+    SX_REQUIRE(saw_memory_hotspots);
 }
 
 void TestUnknownTool() {

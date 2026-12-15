@@ -88,6 +88,7 @@ endif()
 add_library(blackwall_core STATIC
     src/core/status.cpp
     src/core/atomic_write.cpp
+    src/core/memory_hotspots.cpp
     src/core/thread_placement.cpp
     src/core/thread_priority.cpp
     src/loader/game_config.cpp
@@ -207,6 +208,9 @@ add_library(blackwall_core STATIC
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
     src/runtime/diagnose_command.cpp
+    src/runtime/bounded_boot.cpp
+    src/runtime/matrix_report.cpp
+    src/runtime/matrix_command.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -945,7 +949,13 @@ if(WIN32)
 endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
+# Issue #425: the bounded memory and coherence hotspot profiler is warning-clean
+# at the policy levels like the rest of the telemetry it feeds.
+blackwall_enable_warnings_for_source(src/core/memory_hotspots.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
+blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
+blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.
@@ -980,6 +990,7 @@ if(NOT WIN32)
         src/kernel/xmem_sections.cpp
         src/kernel/xmem_dirty_watch.cpp
         src/kernel/xmem_section_promotion.cpp
+        src/core/memory_hotspots.cpp
         src/core/status.cpp
     )
     target_include_directories(test_xmem_mapping_host PRIVATE
@@ -1305,11 +1316,21 @@ blackwall_add_test(test_rate_stretcher tests/test_rate_stretcher.cpp)
 blackwall_enable_warnings(test_rate_stretcher)
 blackwall_add_test(test_diag_mcp tests/test_diag_mcp.cpp)
 blackwall_enable_warnings(test_diag_mcp)
+# Issue #425: the bounded memory and coherence hotspot profiler: dirty-page
+# ranking, per-frame shadow copy volume and lock/syscall stall samples, with
+# the two instrumented paths driven directly. No device and no boot behind it.
+blackwall_add_test(test_memory_hotspots tests/test_memory_hotspots.cpp)
+blackwall_enable_warnings(test_memory_hotspots)
 # Issue #422: the diagnose report's aggregation and formatting, driven from
 # recorded forensics blocks. No boot, no device and no guest: the log text the
 # test feeds is the same text the tracer writes.
 blackwall_add_test(test_diagnose_report tests/test_diagnose_report.cpp)
 blackwall_enable_warnings(test_diagnose_report)
+# Issue #424: the matrix command's configuration planning and result diffing,
+# driven from recorded child output. No boot, no device and no guest: the log
+# text the test feeds is the same text the runner and its shims write.
+blackwall_add_test(test_matrix_report tests/test_matrix_report.cpp)
+blackwall_enable_warnings(test_matrix_report)
 # The range decoder and the spectral synthesis are compiled into the test as well
 # as into the shim: the test drives the decoder's own classes (the encoder that
 # pins the arithmetic down lives in the test), which a DLL does not export.
