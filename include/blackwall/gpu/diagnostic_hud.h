@@ -48,15 +48,35 @@ struct HudStats {
     uint64_t vram_used_bytes = 0;
     uint64_t vram_budget_bytes = 0;
 
+    // VRAM pressure level, 0-100 percent (0 = none, 100 = critical). Zero when
+    // the backend reported no pressure.
+    uint32_t vram_pressure_percent = 0;
+
     // Pipeline state warm-up: how many of the book's pipelines were translated
     // before the first present. Zero total means warm-up did not run.
     uint32_t pso_warmup_done = 0;
     uint32_t pso_warmup_total = 0;
 
+    // PSO refusals and fallbacks this frame: states the runner would not build
+    // or had to lift a different way.
+    uint32_t pso_refusals = 0;
+    uint32_t pso_fallbacks = 0;
+
     // Where the runner's own threads landed (see blackwall/core/thread_placement.h).
     uint32_t threads_placed = 0;
     uint32_t p_core_threads = 0;
     uint32_t ccds_used = 0;
+
+    // PIX3 top-5 slowest GPU passes this frame, longest first, in milliseconds.
+    struct GpuPassTiming {
+        std::string name;
+        double duration_ms = 0.0;
+    };
+    std::vector<GpuPassTiming> gpu_passes;
+
+    // Audio buffer health, 0-100 percent (100 = healthy, 0 = starving). Zero
+    // when the audio guardrails reported nothing.
+    float audio_buffer_health_percent = 0.0f;
 
     // Which host device answered the last input poll, as text: "XINPUT",
     // "HID DS5", "KBM", "NONE".
