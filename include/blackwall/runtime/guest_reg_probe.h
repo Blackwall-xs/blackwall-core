@@ -17,9 +17,8 @@
 // registers and walks the fence manager's own tag table, so the boot names
 // the tag and expected value of every wait it parks on, including the last.
 //
-// Opt-in by environment (BLACKWALL_GUEST_REGPROBE=<rva>:<from-hit>, the RVA
-// in hex, the hit threshold in decimal, 0 captures every hit), passive
-// otherwise. One site, one env var of its own: the hit-count watcher keeps
+// Opt-in by environment, passive otherwise. One site, one env var of its own:
+// the hit-count watcher keeps
 // its BLACKWALL_GUEST_BP list untouched, the probe refuses to arm on a byte
 // the watcher already holds (GuestBreakpointSiteAt), and so the two never
 // patch the same byte. The handler is added after the watcher's install, so
@@ -28,13 +27,38 @@
 // the tracer's int3-skip filter exactly as when the watcher ran alone. The
 // handler answers EXCEPTION_CONTINUE_SEARCH on every exception it does not
 // own.
+//
+// The spec, every field optional after the first:
+//
+//   BLACKWALL_GUEST_REGPROBE=<rva-hex>[:<from-hit>[:<dump>[:<offset-list>]]]
+//
+//   rva        guest RVA of the patched byte, hex.
+//   from-hit   decimal threshold; dumps print from this hit on. Default 1, and
+//              anything below 1 is clamped to 1 (so 0 means every hit).
+//   dump       0 or 1. Default 1. Any other value refuses the install; it used
+//              to disable dumps in silence.
+//   offset-list a bounded list of <reg>+<off> pairs, each read as one guarded
+//              qword at every hit and printed after the register line. Pairs
+//              are separated by `,` or `;`, the offset is hex with `0x`
+//              optional, and an entry written as a bare `<off>` (or `+<off>`)
+//              continues the previous entry's register. Registers are the
+//              sixteen 64-bit GPRs (rax..r15, lowercase or not), at most 16
+//              entries, and no offset past 0x100000. An empty field keeps its
+//              default, so the three historical forms - <rva>,
+//              <rva>:<from-hit> and <rva>:<from-hit>:<dump> - are unchanged.
+//
+// A failed read prints `?` before a 0 value and keeps the pointer raw on the
+// line, the same guard policy as the register line. Every field is validated
+// before the byte is patched, and a refused spec writes one
+// `[Blackwall][grp] refused: ...` line naming the field, so a boot never runs
+// on a silently wrong configuration.
 
 namespace blackwall::runtime {
 
 /// Installs the probe when the environment asks for it: patches the named
 /// guest RVA and registers the vectored handler. Returns false when the env
 /// var is absent or malformed, the image is absent, or the byte could not be
-/// patched.
+/// patched. A malformed spec prints the reason as one `refused:` line.
 bool InstallGuestRegProbe(uintptr_t guest_base);
 
 /// Restores the patched byte, removes the handler, and prints the capture
