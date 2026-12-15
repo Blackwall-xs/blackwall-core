@@ -65,6 +65,20 @@ void Report(bool ok, const std::string& detail) {
 
 std::string Quote(const std::string& text) { return "'" + text + "'"; }
 
+// Opcodes are printed in hex, three digits as the encoding tables write them.
+// `std::to_string` behind a "0x" prefix is decimal, so a drift message named a
+// decimal number as if it were hex: opcode 0x061 read as "0x97".
+std::string Hex(uint32_t value) {
+    static const char* const kDigits = "0123456789abcdef";
+    std::string digits;
+    do {
+        digits.insert(digits.begin(), kDigits[value & 0xFu]);
+        value >>= 4;
+    } while (value != 0);
+    while (digits.size() < 3) digits.insert(digits.begin(), '0');
+    return digits;
+}
+
 std::string ReadFile(const std::string& path) {
     std::ifstream stream(path, std::ios::binary);
     if (!stream) return {};
@@ -426,14 +440,14 @@ void CheckInventory(const Manifest& manifest, const std::map<std::string, Table>
             if (i > 0) {
                 Report(table.entries[i - 1].opcode < entry.opcode,
                        where + family.table + " is not strictly ascending at opcode 0x" +
-                           std::to_string(entry.opcode) + "; the decoder binary-searches it");
+                           Hex(entry.opcode) + "; the decoder binary-searches it");
             }
             Report(names.insert(entry.name).second,
                    where + family.table + " names " + Quote(entry.name) + " twice");
             const char* looked_up =
                 LookupOpcodeName(*encoding, static_cast<uint16_t>(entry.opcode));
             Report(looked_up != nullptr && entry.name == looked_up,
-                   where + family.table + " holds 0x" + std::to_string(entry.opcode) + " " +
+                   where + family.table + " holds 0x" + Hex(entry.opcode) + " " +
                        Quote(entry.name) + " and the decoder answers " +
                        Quote(looked_up ? looked_up : "(nothing)"));
         }
@@ -468,7 +482,7 @@ void CheckAbsentForms(const Manifest& manifest, const std::map<std::string, Tabl
             uint32_t opcode = 0;
             const bool held = AnyTableHolds(tables, form.name, &table, &opcode);
             Report(!held, "the manifest records " + Quote(form.name) + " as not modeled and " +
-                              table + " holds it at opcode 0x" + std::to_string(opcode) +
+                              table + " holds it at opcode 0x" + Hex(opcode) +
                               "; update the manifest in the same commit");
         }
     }
@@ -585,7 +599,7 @@ void CheckCoverageRecord(const Manifest& manifest, const std::map<std::string, T
         if (entry.opcode < lowest) lowest = entry.opcode;
     }
     Report(lowest >= 0x140u,
-           "the VOP3 table now holds opcode 0x" + std::to_string(lowest) +
+           "the VOP3 table now holds opcode 0x" + Hex(lowest) +
                ", below the VOP3-only range; the promoted forms were added, so the "
                "VOP3 format-gap entry in the manifest and the report change with it");
 }

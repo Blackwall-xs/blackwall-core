@@ -422,8 +422,19 @@ and exits 0. With a path that holds no `amdgpu_isa_rdna2.xml` it exits 2.
 
 ### 8.8 Gates on the final tree
 
-Build: `tools/f60_build.sh` under `vcvars64`, Release, warnings as errors. Clean,
-no warnings; the tool and the test target both compile and link.
+Build: `tools/f60_build.sh` under `vcvars64`, Release, warnings as errors. 0
+errors and 9 warnings; the tool and the test target both compile and link, and
+the new target is warning-clean. The 9 warnings come from three test files this
+change does not touch, on targets that never call `blackwall_enable_warnings`,
+so `/WX` does not cover them:
+
+- `tests/test_shader_pipeline.cpp` 5 (`test_shader_pipeline`)
+- `tests/test_bink2_bitstream.cpp` 3 (`test_bink2_bitstream`)
+- `tests/test_d3d12_xs_cache_decoder.cpp` 1 (`test_d3d12_xs_cache_decoder`)
+
+All nine are pre-existing in those files; `blackwall_add_test` registers a test
+without the warning policy, and each target has to opt in on its own line, which
+`test_rdna2_isa_coverage` does.
 
 CTest, full suite, `--output-on-failure`, two runs on this host:
 
@@ -442,12 +453,17 @@ appear and there is nothing to attribute). `python tools/check_gates.py` passes
 
 Against copies of the manifest and header outside the tree:
 
-| Injected fault | Reported |
-|---|---|
-| one `absent` line deleted (`image_load_by2`) | `the manifest records 31 form(s) as not modeled and the specification comparison recorded 32`, then `the specification lists 'image_load_by2' and the decoder does not model it` |
-| a recorded-absent form added to the header (`image_gather4h` in MIMG) | `the manifest records 'image_gather4h' as not modeled and MIMG holds it at opcode 0x97; update the manifest in the same commit` |
-| an `unlisted` line naming something no table holds | `the manifest records 'v_bogus_b32' as a name the spec copy does not list and no table holds it` |
-| `--spec <dir> --arch rdna3` against a directory holding only RDNA2 | exit 2, `SPEC-ARCH-ABSENT`, `a spec path was supplied and it holds no amdgpu_isa_rdna3.xml file` |
+| Injected fault | Reader | Reported |
+|---|---|---|
+| one `absent` line deleted (`image_load_by2`) | C++ test, `CheckCoverageRecord` | `the manifest records 31 form(s) as not modeled and the specification comparison recorded 32`, then `the specification lists 'image_load_by2' and the decoder does not model it` |
+| a recorded-absent form added to the header (`image_gather4h` in MIMG) | C++ test, `CheckAbsentForms` | `the manifest records 'image_gather4h' as not modeled and MIMG holds it at opcode 0x061; update the manifest in the same commit` (`0x97` before the hex fix, see 9.1) |
+| an `unlisted` line naming something no table holds | C++ test, `CheckCoverageRecord` | `the manifest records 'v_bogus_b32' as a name the spec copy does not list and no table holds it` |
+| `--spec <dir> --arch rdna3` against a directory holding only RDNA2 | Python tool, `isa_coverage_check.py` | exit 2, `SPEC-ARCH-ABSENT`, `a spec path was supplied and it holds no amdgpu_isa_rdna3.xml file` |
+
+Rows 1 to 3 come from `test_rdna2_isa_coverage.exe` pointed at a fake source
+root, not from the tool: `CheckCoverageRecord` emits rows 1 and 3, and
+`CheckAbsentForms` emits row 2. Row 4 is the Python tool's, which is the only
+reader that takes `--spec` and `--arch`.
 
 ### 8.10 Honest limits of this comparison
 
@@ -463,3 +479,109 @@ Against copies of the manifest and header outside the tree:
   address-register layout of the NSA forms; the decoder's own tests cover those.
 - Which of the 28 real gaps a title actually needs is unknown. They are listed by
   family here and left to their own issues.
+
+## 9. Round 2: the review's required fix and two report corrections
+
+Round-1 review of PR #415: approve with required fixes, one required and two
+suggested. All three are in this round's commit. Nothing in the tool, the
+manifest, the doc section or the tables changed.
+
+### 9.1 R1, the opcode in the drift messages was decimal
+
+`tests/test_rdna2_isa_coverage.cpp` printed opcodes as `"0x" + std::to_string(...)`,
+and `std::to_string` is decimal. A real drift on `image_gather4h` (opcode
+`0x061`) therefore read `opcode 0x97`, which is the decimal value behind a hex
+prefix. The report quoted that message as evidence in the old 8.9.
+
+Fixed with one helper, `Hex(uint32_t)`, which prints lowercase hex padded to
+three digits the way the encoding tables write opcodes (`0x000`, `0x061`,
+`0x140`). The prefix stays in each format string.
+
+The review counted five sites. The tree has four, and every one is converted:
+
+| Line (before) | Message |
+|---|---|
+| 428 | `is not strictly ascending at opcode 0x` |
+| 436 | `holds 0x` + opcode + name, then what the decoder answers |
+| 471 | `holds it at opcode 0x` (the absent/foreign drift message) |
+| 588 | `the VOP3 table now holds opcode 0x` |
+
+The other opcode-bearing messages in the file (lines 766 and 768) already carry
+literal hex, and no other `std::to_string` call in the file prints an opcode;
+that is why the count here is four and not five. If the reviewer's fifth site is
+somewhere outside this file, it was not found in this round.
+
+Injection re-run, against a copy of the header outside the tree, with
+`image_gather4h` inserted into MIMG at `0x061` and `MIMG_COUNT` bumped:
+
+```
+family 'mimg': the manifest expects 103 entries in MIMG and the table holds 104
+family 'mimg': MIMG holds 0x061 'image_gather4h' and the decoder answers '(nothing)'
+family 'mimg': MIMG is not strictly ascending at opcode 0x000; the decoder binary-searches it
+the manifest records 'image_gather4h' as not modeled and MIMG holds it at opcode 0x061; update the manifest in the same commit
+4 coverage check(s) failed
+```
+
+`EXIT=1`. The same injection printed `0x97` before the fix. A second injection,
+a VOP3 entry moved to `0x100`, prints `the VOP3 table now holds opcode 0x100`, so
+the VOP3 site is covered too. The unmodified tree still passes: `20 families
+modelled, 32 form(s) recorded as not modeled, 108 name(s) unlisted by the spec
+copy, 2 spelling difference(s), 2 recorded as foreign to this ISA`, exit 0.
+
+### 9.2 S1, who emits each drift message
+
+Old 8.9 now carries a reader column and a sentence under the table: rows 1 and 3
+are `CheckCoverageRecord`, row 2 is `CheckAbsentForms`, both in
+`test_rdna2_isa_coverage.exe`, and only row 4 is the Python tool's. The
+`0x061` in row 2 replaces the `0x97` the review caught.
+
+### 9.3 S2, the build warnings
+
+Old 8.8 said "clean, no warnings". Measured again in this round: 0 errors and 9
+warnings, from three test files this change does not touch, on targets that never
+call `blackwall_enable_warnings` (so `/WX` does not apply to them):
+
+| File | Warnings | Target |
+|---|---|---|
+| `tests/test_shader_pipeline.cpp` | 5 (`C4715`) | `test_shader_pipeline` |
+| `tests/test_bink2_bitstream.cpp` | 3 (`C4715`) | `test_bink2_bitstream` |
+| `tests/test_d3d12_xs_cache_decoder.cpp` | 1 (`C4005`) | `test_d3d12_xs_cache_decoder` |
+
+`blackwall_add_test` registers a test without the warning policy; each target
+opts in on its own line, and `test_rdna2_isa_coverage` does (CMakeLists.txt line
+1310). 8.8 now says that instead of "no warnings".
+
+### 9.4 Build and tests, round 2
+
+Built with `tools/f60_build.sh`'s own commands under `vcvars64`, Ninja, Release,
+`-DBLACKWALL_WARNINGS_AS_ERRORS=ON`: exit 0. `test_rdna2_isa_coverage.exe` links
+and both binary and script run.
+
+CTest twice, full suite, `--output-on-failure`:
+
+| Run | Environment | Result | Failures |
+|---|---|---|---|
+| 1 | no WARP preference | 160/161 passed | `test_d3d12_spill_arena` |
+| 2 | `BLACKWALL_PREFER_WARP=1` | 161/161 passed | none |
+
+`test_rdna2_isa_coverage` passed in both (0.04 s and 0.03 s).
+`test_d3d12_present_pacing` passed in both runs, so issue #365 did not appear
+and there is nothing to attribute for it this round.
+
+The single run-1 failure is the recorded `amdxc64.dll` fault, same shape as
+before:
+
+```
+[Blackwall][d3d12_xs] CreateComputePipelineState faulted: exception 0xc0000005 at amdxc64.dll+0xa92d14, ... the state is refused with E_FAIL
+[test_d3d12_spill_arena] FAILED: D3D12XboxCreateComputePipelineState(device, &pso_desc, &pso) == 0 && pso != 0 at line 226 (setup)
+```
+
+Tolerated and attributed, not counted.
+
+### 9.5 What this round did not do
+
+No change to `rdna2_opcodes.h`, `rdna2_isa.cpp`, the manifest, the Python tool or
+the doc section. No new claim about the specification: the comparison in 8.3 to
+8.7 stands as reviewed. The archive MD5, the nine other architecture files and
+everything below the opcode/name level are still unverified, for the reasons in
+8.10 and in the review's section 9.
