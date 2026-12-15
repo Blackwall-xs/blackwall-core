@@ -400,7 +400,16 @@ int RunXma2VoiceAndEffects() {
     SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &short_buffer, nullptr) ==
              static_cast<int32_t>(0x88960001u));
 
-    // Flushing drops the decoded blocks the host no longer reads.
+    // Strict overlapping-buffer rejection: the packet's guest bytes are still
+    // the live source range of a decoded block, so submitting the same bytes
+    // again is refused before the decoder touches them.
+    SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) ==
+             static_cast<int32_t>(0x88960001u));
+
+    // Flushing drops the decoded blocks the host no longer reads, and with them
+    // the recorded source ranges, so the same bytes are accepted again.
+    SX_CHECK(VCall<int32_t>(voice, 22) == 0);
+    SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffer, nullptr) == 0);
     SX_CHECK(VCall<int32_t>(voice, 22) == 0);
 
     VCall<void>(voice, 18);

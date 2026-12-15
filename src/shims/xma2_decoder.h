@@ -103,4 +103,22 @@ bool DecodeXma2Packets(
     std::vector<float>& out_pcm,
     uint32_t& out_frames);
 
+// True when the overlap-add and FFT stages are running on the AVX2 path. False
+// when the host lacks AVX2 or the scalar reference path was forced.
+bool Avx2AccelerationActive();
+
+// Test and diagnostics override for the dispatch: -1 = automatic (AVX2 when the
+// host supports it), 0 = force the bit-exact scalar fallback, 1 = force AVX2.
+void SetAvx2DispatchOverride(int mode);
+
+namespace detail {
+
+// The sine-window overlap-add stage and the inverse-MDCT half, exposed so a
+// test can compare the accelerated path against the scalar reference sample for
+// sample. The decoder itself calls the same two functions.
+void WindowOverlapBlock(float* block, size_t block_len, const float* window);
+void ImdctHalfBlock(const float* input, size_t n, float* out, float scale);
+
+}  // namespace detail
+
 }  // namespace blackwall::xma2

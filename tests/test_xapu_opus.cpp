@@ -5,10 +5,12 @@
 // all four frame count codes, VBR/CBR, padding and DTX frames), the PCM copy
 // command and the XMA2 command that shares the XAudio2 decoder.
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 #include "blackwall/audio/xapu_abi.h"
@@ -392,6 +394,97 @@ void TestCommandQueue() {
         CHECK_EQ(XApuGetResultCount(apu, &count), 0u);
     }
 
+    // 6. Strict overlapping-buffer rejection: the decode paths refuse a source
+    //    that shares memory with its own destination.
+    {
+        float shared[64] = {};
+        auto* raw = reinterpret_cast<uint8_t*>(shared);
+        raw[0] = static_cast<uint8_t>(18u << 3);  // CELT narrowband, 10 ms DTX
+        XAPU_OPUS_INFO info{};
+        CHECK_EQ(XApuDecodeOpusPacket(raw, 1, shared, 64, &info),
+                 static_cast<int32_t>(0x8A100001u));
+        CHECK_EQ(info.Status, static_cast<int32_t>(0x8A100001u));
+
+        std::vector<uint8_t> packet(2048, 0);
+        packet[0] = 0x04u;  // any bytes: the overlap check runs before decoding
+        XAPU_COMMAND_ID command{};
+        command.CommandType = XAPU_COMMAND_DECODE_XMA2;
+        command.InputBuffer = packet.data();
+        command.InputSize = static_cast<uint32_t>(packet.size());
+        command.OutputBuffer = packet.data();
+        command.OutputSize = static_cast<uint32_t>(packet.size());
+        command.Flags = 2u;
+        CHECK_EQ(XApuEnqueueCommand(apu, &command, nullptr), 0);
+        XAPU_RESULT result{};
+        CHECK_EQ(XApuDequeueResult(apu, &result), 0);
+        CHECK_EQ(result.Status, static_cast<int32_t>(0x8A100001u));
+
+        float samples[8] = {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f, 8.0f};
+        XAPU_COMMAND_ID copy{};
+        copy.CommandType = XAPU_COMMAND_PCM_COPY;
+        copy.InputBuffer = samples;
+        copy.InputSize = sizeof(samples);
+        copy.OutputBuffer = samples + 2;
+        copy.OutputSize = sizeof(samples) - 2 * sizeof(float);
+        CHECK_EQ(XApuEnqueueCommand(apu, &copy, nullptr), 0);
+        CHECK_EQ(XApuDequeueResult(apu, &result), 0);
+        CHECK_EQ(result.Status, static_cast<int32_t>(0x8A100001u));
+    }
+
+    CHECK_EQ(XApuDisconnect(apu), 0);
+}
+
+// The result queue's slot tracking is lock-free: two producer threads enqueue
+// at once and every result comes back exactly once.
+void TestLockFreeQueueTracking() {
+    XAPU_CONNECT_INPUT in{};
+    in.Size = sizeof(in);
+    in.MaxPendingCommands = 64u;
+    XAPU_CONNECT_OUTPUT out{};
+    out.Size = sizeof(out);
+    XAPU_CONNECTION_HANDLE apu = nullptr;
+    CHECK_EQ(XApuConnect(&in, &out, &apu), 0);
+    CHECK(apu != nullptr);
+
+    constexpr int kThreads = 2;
+    constexpr int kPerThread = 64;
+    std::atomic<int> ready{0};
+    std::vector<std::thread> producers;
+    for (int t = 0; t < kThreads; ++t) {
+        producers.emplace_back([&, t] {
+            ++ready;
+            while (ready.load() < kThreads) std::this_thread::yield();
+            for (int i = 0; i < kPerThread; ++i) {
+                XAPU_COMMAND_ID command{};
+                command.CommandType = XAPU_COMMAND_NOP;
+                command.StreamId = static_cast<uint32_t>(i);
+                command.UserContext = (static_cast<uint64_t>(t) << 32) | static_cast<uint64_t>(i);
+                XApuEnqueueCommand(apu, &command, nullptr);
+            }
+        });
+    }
+
+    const int total = kThreads * kPerThread;
+    std::vector<int> seen(static_cast<size_t>(total), 0);
+    int received = 0;
+    for (int spins = 0; received < total && spins < 2000000; ++spins) {
+        XAPU_RESULT result{};
+        if (XApuDequeueResult(apu, &result) != 0) {
+            std::this_thread::yield();
+            continue;
+        }
+        const uint32_t t = static_cast<uint32_t>(result.UserContext >> 32);
+        const uint32_t i = static_cast<uint32_t>(result.UserContext & 0xFFFFFFFFu);
+        if (t < static_cast<uint32_t>(kThreads) && i < static_cast<uint32_t>(kPerThread)) {
+            ++seen[static_cast<size_t>(t) * kPerThread + i];
+        }
+        ++received;
+    }
+    for (auto& thread : producers) thread.join();
+    CHECK_EQ(received, total);
+    for (int count : seen) CHECK_EQ(count, 1);
+    uint32_t pending = 0;
+    CHECK_EQ(XApuGetResultCount(apu, &pending), 0u);
     CHECK_EQ(XApuDisconnect(apu), 0);
 }
 
@@ -788,6 +881,7 @@ int main() {
     TestFrameCountCodes();
     TestStereoAndCapacity();
     TestCommandQueue();
+    TestLockFreeQueueTracking();
     TestRangeDecoderArithmetic();
     TestRangeDecoderIntervals();
     TestRangeDecoderICDF();

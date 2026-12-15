@@ -76,9 +76,18 @@ endfunction()
 
 enable_testing()
 
+# The XMA2 decoder's AVX2 stage is compiled with AVX2 enabled on MSVC; the
+# runtime dispatch in xma2_decoder.cpp only calls it when the host supports it,
+# and the scalar path stays the bit-exact fallback. Other compilers use the
+# per-function target attribute in xma2_avx2.cpp.
+if(MSVC)
+    set_source_files_properties(src/shims/xma2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
+
 # Core emulator static library
 add_library(blackwall_core STATIC
     src/core/status.cpp
+    src/core/atomic_write.cpp
     src/core/thread_placement.cpp
     src/core/thread_priority.cpp
     src/loader/game_config.cpp
@@ -157,6 +166,7 @@ add_library(blackwall_core STATIC
     src/gpu/pso_signature_coverage.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
+    src/gpu/present_recovery.cpp
     src/gpu/frame_gen_hooks.cpp
     src/gpu/submission_split.cpp
     src/gpu/fence_wait.cpp
@@ -193,6 +203,7 @@ add_library(blackwall_core STATIC
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
+    src/runtime/memory_telemetry.cpp
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
     src/runtime/diagnose_command.cpp
@@ -270,7 +281,7 @@ set_target_properties(xg_xs PROPERTIES PREFIX "" OUTPUT_NAME "xg_xs")
 target_link_libraries(xg_xs PRIVATE blackwall_core)
 target_compile_definitions(xg_xs PRIVATE BLACKWALL_BUILDING_XG_XS=1)
 
-add_library(AcpHal SHARED src/shims/acphal_shim.cpp src/shims/xma2_decoder.cpp)
+add_library(AcpHal SHARED src/shims/acphal_shim.cpp src/shims/xma2_decoder.cpp src/shims/xma2_avx2.cpp)
 set_target_properties(AcpHal PROPERTIES PREFIX "" OUTPUT_NAME "AcpHal")
 target_link_libraries(AcpHal PRIVATE blackwall_core)
 target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
@@ -281,7 +292,8 @@ add_library(xapu SHARED
     src/shims/opus_range.cpp
     src/shims/opus_celt_tables.cpp
     src/shims/opus_celt.cpp
-    src/shims/xma2_decoder.cpp)
+    src/shims/xma2_decoder.cpp
+    src/shims/xma2_avx2.cpp)
 set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
 target_link_libraries(xapu PRIVATE blackwall_core)
 target_compile_definitions(xapu PRIVATE BLACKWALL_BUILDING_XAPU=1)
@@ -339,7 +351,7 @@ add_library(av_trace_probe SHARED src/shims/av_trace_probe.cpp)
 set_target_properties(av_trace_probe PROPERTIES PREFIX "" OUTPUT_NAME "av_trace_probe")
 target_link_libraries(av_trace_probe PRIVATE blackwall_core)
 
-add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xma2_decoder.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
+add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xma2_decoder.cpp src/shims/xma2_avx2.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
 set_target_properties(xaudio2_9 PROPERTIES PREFIX "" OUTPUT_NAME "xaudio2_9")
 target_link_libraries(xaudio2_9 PRIVATE blackwall_core)
 target_compile_definitions(xaudio2_9 PRIVATE BLACKWALL_BUILDING_XAUDIO2=1)
@@ -1307,6 +1319,15 @@ blackwall_add_test(test_chad_convolve tests/test_chad_convolve.cpp)
 target_link_libraries(test_chad_convolve PRIVATE chad)
 blackwall_add_test(test_acphal_heap tests/test_acphal_heap.cpp)
 target_link_libraries(test_acphal_heap PRIVATE AcpHal)
+
+# Issue #408: the atomic persistence retry, the periodic memory telemetry
+# format, the exclusive-fullscreen recovery classifier, and the AVX2 XMA2
+# stages checked bit-for-bit against the scalar reference. The decoder is
+# compiled into the test as well as the audio DLLs so the test can drive the
+# dispatch override directly.
+blackwall_add_test(test_i408_hardening tests/test_i408_hardening.cpp)
+target_sources(test_i408_hardening PRIVATE src/shims/xma2_decoder.cpp src/shims/xma2_avx2.cpp)
+blackwall_enable_warnings(test_i408_hardening)
 
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)

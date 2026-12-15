@@ -48,6 +48,9 @@
 #include "blackwall/gpu/pass_profiler.h"
 #include "blackwall/gpu/pix3_events.h"
 #include "blackwall/gpu/present_pacing.h"
+#include "blackwall/gpu/present_recovery.h"
+#include "blackwall/core/atomic_write.h"
+#include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_signature_coverage.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -2986,14 +2989,7 @@ uint64_t PsoCacheHeaderChecksum(const PsoCacheFileHeader& header) {
 // the same directory and the entry is replaced under one call, so a reader sees
 // the previous file or the new one and never a torn one.
 bool ReplaceCacheFile(const std::string& temp_path, const std::string& final_path) {
-#if defined(_WIN32)
-    const std::filesystem::path temp_fs(temp_path);
-    const std::filesystem::path final_fs(final_path);
-    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
-                       MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
-#endif
+    return blackwall::ReplaceFileWithRetry(temp_path, final_path).ok;
 }
 
 // A per-process counter, so two saves of the same file from two threads cannot
@@ -8426,11 +8422,12 @@ void MaybePrintStats(uint64_t frame) {
         const uint64_t wb_bytes = g_writeback_bytes.load();
         const uint64_t elided = g_writeback_elided.load();
         const uint64_t diff = g_gpu_diff_passes.load();
+        const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
-                     "elided/f=%.2f diff/f=%.2f dedup/f=%.2f\n",
+                     "elided/f=%.2f diff/f=%.2f dedup/f=%.2f %s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -8438,7 +8435,8 @@ void MaybePrintStats(uint64_t frame) {
                      (bytes - last_bytes) / 1048576.0 / f,
                      (wb_us - last_wb_us) / 1000.0 / f,
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
-                     (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f);
+                     (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f,
+                     blackwall::FormatMemoryTelemetry(memory).c_str());
         std::fflush(stderr);
         last_draw = draw; last_dispatch = dispatch; last_pso = pso; last_grs = grs;
         last_gdt = gdt; last_copy = copy; last_submit = submit; last_flush = flush;
@@ -11098,25 +11096,61 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyGetDesc(void* self, uintptr_t sret_ptr
 #if defined(_WIN32)
 constexpr UINT kMsgDestroyPresentWindow = WM_APP + 1;
 
+// The placement a borderless fullscreen transition saved, so the exit can put
+// the window back where it was. The window has one presenting thread, so the
+// state needs no lock; it is invalidated with the window.
+struct FullscreenRestore {
+    WINDOWPLACEMENT placement = {sizeof(WINDOWPLACEMENT)};
+    bool valid = false;
+};
+
+FullscreenRestore& PresentFullscreenRestore() {
+    static FullscreenRestore restore;
+    return restore;
+}
+
+void ResetFullscreenRestore() { PresentFullscreenRestore() = FullscreenRestore{}; }
+
 // Borderless fullscreen on the window's monitor; the swap chain stretches.
+// Every window call is checked: a refused move rolls the style back so the
+// window is never left frameless at the old size, and a repeat Alt+Enter cannot
+// overwrite the saved placement while already fullscreen.
 void ToggleFullscreen(HWND hwnd) {
-    static WINDOWPLACEMENT restore = {sizeof(restore)};
+    FullscreenRestore& restore = PresentFullscreenRestore();
     const LONG_PTR style = GetWindowLongPtrA(hwnd, GWL_STYLE);
-    if (style & WS_OVERLAPPEDWINDOW) {
+    if ((style & WS_OVERLAPPEDWINDOW) != 0) {
         MONITORINFO mi = {sizeof(mi)};
-        if (!GetWindowPlacement(hwnd, &restore) ||
-            !GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi)) {
-            return;
+        const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if (!monitor || !GetMonitorInfoA(monitor, &mi)) return;
+        WINDOWPLACEMENT placement = {sizeof(placement)};
+        if (GetWindowPlacement(hwnd, &placement)) {
+            restore.placement = placement;
+            restore.valid = true;
         }
         SetWindowLongPtrA(hwnd, GWL_STYLE, style & ~WS_OVERLAPPEDWINDOW);
-        SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
-                     mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-    } else {
-        SetWindowLongPtrA(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
-        SetWindowPlacement(hwnd, &restore);
-        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+        const int width = mi.rcMonitor.right - mi.rcMonitor.left;
+        const int height = mi.rcMonitor.bottom - mi.rcMonitor.top;
+        if (!SetWindowPos(hwnd, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, width, height,
+                          SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW)) {
+            // A refused move must not leave the window frameless at the old
+            // size: put the overlapped style back and repaint the frame.
+            SetWindowLongPtrA(hwnd, GWL_STYLE, style);
+            SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+            restore.valid = false;
+            return;
+        }
+        return;
     }
+    SetWindowLongPtrA(hwnd, GWL_STYLE, style | WS_OVERLAPPEDWINDOW);
+    if (restore.valid && restore.placement.length == sizeof(WINDOWPLACEMENT)) {
+        WINDOWPLACEMENT placement = restore.placement;
+        placement.length = sizeof(WINDOWPLACEMENT);
+        SetWindowPlacement(hwnd, &placement);
+    }
+    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
+    restore = FullscreenRestore{};
 }
 
 LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -11133,6 +11167,7 @@ LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        ResetFullscreenRestore();
         PostQuitMessage(0);
         return 0;
     case WM_SYSCOMMAND:
@@ -12028,19 +12063,56 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                 if (SUCCEEDED(obj->present_list->Close())) {
                     ID3D12CommandList* lists[] = {obj->present_list};
                     obj->pc_queue->ExecuteCommandLists(1, lists);
-                    const HRESULT present_hr = obj->swapchain->Present(0, 0);
+                    HRESULT present_hr = obj->swapchain->Present(0, 0);
                     if (present_hr != S_OK) {
                         // A present the output did not take is counted as a frame
                         // the host refused, which is what separates a run with a
                         // lost window from one that is simply slow.
                         presented = false;
-                        // The game keeps running when the output is lost, so say so.
-                        static std::atomic<uint64_t> not_ok{0};
-                        const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
-                        if (k == 1 || (k % 1000) == 0) {
-                            std::cerr << "[Blackwall][d3d12_xs] Present returned 0x" << std::hex
-                                      << static_cast<uint32_t>(present_hr) << std::dec << " (frame " << n << ", "
-                                      << k << " so far)\n";
+                        // Automatic exclusive-fullscreen recovery: a lost
+                        // exclusive session or a mode change is not a lost
+                        // device. Leave fullscreen (when the chain is in it)
+                        // and try the present again a bounded number of times.
+                        const auto recovery =
+                            blackwall::gpu::PresentRecoveryForHresult(static_cast<int32_t>(present_hr));
+                        if (recovery != blackwall::gpu::PresentRecovery::kNone) {
+                            static std::atomic<uint64_t> recoveries{0};
+                            for (int attempt = 0; attempt < blackwall::gpu::kPresentRecoveryRetries; ++attempt) {
+                                if (recovery == blackwall::gpu::PresentRecovery::kLeaveExclusiveAndRetry) {
+                                    BOOL fullscreen = FALSE;
+                                    if (SUCCEEDED(obj->swapchain->GetFullscreenState(&fullscreen, nullptr)) &&
+                                        fullscreen) {
+                                        obj->swapchain->SetFullscreenState(FALSE, nullptr);
+                                    }
+                                }
+                                present_hr = obj->swapchain->Present(0, 0);
+                                if (present_hr == S_OK) {
+                                    presented = true;
+                                    break;
+                                }
+                                if (blackwall::gpu::PresentRecoveryForHresult(
+                                        static_cast<int32_t>(present_hr)) ==
+                                    blackwall::gpu::PresentRecovery::kNone) {
+                                    break;
+                                }
+                            }
+                            const uint64_t r = recoveries.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (r == 1 || (r % 1000) == 0) {
+                                std::cerr << "[Blackwall][d3d12_xs] Present recovery "
+                                          << blackwall::gpu::PresentRecoveryName(recovery)
+                                          << (presented ? " recovered" : " failed") << " (frame " << n
+                                          << ", " << r << " so far)\n";
+                            }
+                        }
+                        if (!presented) {
+                            // The game keeps running when the output is lost, so say so.
+                            static std::atomic<uint64_t> not_ok{0};
+                            const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
+                            if (k == 1 || (k % 1000) == 0) {
+                                std::cerr << "[Blackwall][d3d12_xs] Present returned 0x" << std::hex
+                                          << static_cast<uint32_t>(present_hr) << std::dec << " (frame " << n
+                                          << ", " << k << " so far)\n";
+                            }
                         }
                     }
                     const uint64_t val = ++obj->present_fence_val;

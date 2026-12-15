@@ -5,11 +5,14 @@
 // object forwards to the host's XAudio2 2.9 engine or voice. Voices handed
 // back in send lists are translated to host voices, and the title's callback
 // objects are called through bridges owned by this module.
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -182,28 +185,112 @@ struct EffectSlot {
     std::vector<uint8_t> parameters;
 };
 
+bool RangesOverlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t a1 = a0 + a_bytes;
+    const uintptr_t b1 = b0 + b_bytes;
+    if (a1 < a0 || b1 < b0) return true;  // wrapped range: treat it as overlapping
+    return a0 < b1 && b0 < a1;
+}
+
 // What an XMA2 source voice needs beyond the host voice it forwards to: the
 // stream layout, the PCM blocks the decoder produced that the host may still be
 // reading, and the counters a run reports.
+//
+// The decoded PCM lives in a shared-read XMA heap: a fixed array of slots, each
+// holding an immutable block through a shared_ptr, so a block the host voice is
+// reading is never moved or reallocated underneath it. The active-slot bitset
+// (one 64-bit word per 64 slots) names which slots are live, and the FIFO of
+// live entries records the guest input range each block was decoded from so a
+// second submission that overlaps it is refused instead of racing the decoder.
+constexpr size_t kDecodedSlotWords = (kMaxDecodedBlocks + 63) / 64;
+
 struct Xma2DecodeState {
+    struct LiveBlock {
+        size_t slot = 0;
+        const uint8_t* guest_data = nullptr;
+        size_t guest_bytes = 0;
+    };
+
     uint16_t channels = 0;
     uint32_t sample_rate = 48000;
-    std::vector<std::vector<float>> blocks;  // owned PCM, oldest first
+    std::mutex mu;
+    std::array<std::shared_ptr<const std::vector<float>>, kMaxDecodedBlocks> slots{};
+    std::array<std::atomic<uint64_t>, kDecodedSlotWords> active_bits{};
+    std::deque<LiveBlock> live;
     size_t live_bytes = 0;
     uint32_t decoded_blocks = 0;
     uint32_t rejected_blocks = 0;
     uint32_t decoded_frames = 0;
 
-    bool HasRoom(size_t bytes) const {
-        return blocks.size() < kMaxDecodedBlocks && live_bytes + bytes <= kMaxDecodedBytes;
+    Xma2DecodeState() {
+        for (auto& word : active_bits) word.store(0, std::memory_order_relaxed);
     }
+
+    bool SlotActive(size_t slot) const {
+        return (active_bits[slot / 64].load(std::memory_order_relaxed) & (uint64_t{1} << (slot % 64))) != 0;
+    }
+
+    bool TryAcquireSlot(size_t slot) {
+        std::atomic<uint64_t>& word = active_bits[slot / 64];
+        const uint64_t bit = uint64_t{1} << (slot % 64);
+        uint64_t current = word.load(std::memory_order_relaxed);
+        while ((current & bit) == 0) {
+            if (word.compare_exchange_weak(current, current | bit, std::memory_order_acq_rel,
+                                           std::memory_order_relaxed)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The first clear bit of the active-slot bitset, or kMaxDecodedBlocks when
+    // every slot is held by a block the host may still be reading.
+    size_t AcquireSlot() {
+        for (size_t slot = 0; slot < kMaxDecodedBlocks; ++slot) {
+            if (!SlotActive(slot) && TryAcquireSlot(slot)) return slot;
+        }
+        return kMaxDecodedBlocks;
+    }
+
+    void ReleaseSlot(size_t slot) {
+        active_bits[slot / 64].fetch_and(~(uint64_t{1} << (slot % 64)), std::memory_order_acq_rel);
+    }
+
+    bool HasRoomFor(size_t bytes) const {
+        return live.size() < kMaxDecodedBlocks && live_bytes + bytes <= kMaxDecodedBytes;
+    }
+
     void RetireOldest() {
-        if (blocks.empty()) return;
-        live_bytes -= blocks.front().size() * sizeof(float);
-        blocks.erase(blocks.begin());
+        if (live.empty()) return;
+        const LiveBlock oldest = live.front();
+        live.pop_front();
+        const std::shared_ptr<const std::vector<float>>& block = slots[oldest.slot];
+        if (block) live_bytes -= block->size() * sizeof(float);
+        slots[oldest.slot].reset();
+        ReleaseSlot(oldest.slot);
     }
+
+    bool OverlapsLive(const void* data, size_t bytes) const {
+        for (const LiveBlock& entry : live) {
+            if (RangesOverlap(data, bytes, entry.guest_data, entry.guest_bytes)) return true;
+            const std::shared_ptr<const std::vector<float>>& block = slots[entry.slot];
+            if (block && RangesOverlap(data, bytes, block->data(), block->size() * sizeof(float))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void Clear() {
-        blocks.clear();
+        std::lock_guard<std::mutex> lock(mu);
+        for (const LiveBlock& entry : live) {
+            slots[entry.slot].reset();
+            ReleaseSlot(entry.slot);
+        }
+        live.clear();
         live_bytes = 0;
     }
 };
@@ -492,6 +579,7 @@ int32_t WINAPI SourceSubmitBuffer(VoiceProxy* v, const void* buffer, const void*
 // silent one.
 int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
     Xma2DecodeState& state = *v->xma2;
+    std::lock_guard<std::mutex> lock(state.mu);
     if (guest.audio_data == nullptr ||
         guest.audio_bytes < blackwall::xma2::kPacketBytes) {
         ++state.rejected_blocks;
@@ -500,34 +588,54 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
                   guest.audio_bytes);
         return kInvalidCall;
     }
-    std::vector<float> pcm;
+    // Strict overlapping-buffer rejection: a submission whose guest bytes
+    // overlap any live decoded block's source range or heap bytes is refused
+    // before the decoder touches it, so two buffers can never race on the same
+    // memory.
+    if (state.OverlapsLive(guest.audio_data, guest.audio_bytes)) {
+        ++state.rejected_blocks;
+        g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
+        XA2_TRACE(8, "xma2 voice %p rejected an overlapping buffer of %u bytes", static_cast<void*>(v),
+                  guest.audio_bytes);
+        return kInvalidCall;
+    }
+    auto pcm = std::make_shared<std::vector<float>>();
     uint32_t frames = 0;
     if (!blackwall::xma2::DecodeXma2Packets(static_cast<const uint8_t*>(guest.audio_data), guest.audio_bytes,
-                                            state.channels, state.sample_rate, pcm, frames) ||
-        frames == 0 || pcm.empty()) {
+                                            state.channels, state.sample_rate, *pcm, frames) ||
+        frames == 0 || pcm->empty()) {
         ++state.rejected_blocks;
         g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
         XA2_TRACE(8, "xma2 voice %p could not decode %u bytes", static_cast<void*>(v), guest.audio_bytes);
         return kInvalidCall;
     }
-    // The host reads the block while the voice plays it, so it is kept until it
-    // has certainly been consumed (a flush or the voice's destruction).
-    while (!state.HasRoom(pcm.size() * sizeof(float)) && !state.blocks.empty()) state.RetireOldest();
-    if (!state.HasRoom(pcm.size() * sizeof(float))) {
+    // The host reads the block while the voice plays it, so it stays in its
+    // immutable heap slot until it has certainly been consumed (a flush or the
+    // voice's destruction). Retire the oldest blocks first when the heap is
+    // full or the byte ceiling would be crossed.
+    const size_t bytes = pcm->size() * sizeof(float);
+    while (!state.HasRoomFor(bytes) && !state.live.empty()) state.RetireOldest();
+    const size_t slot = state.AcquireSlot();
+    if (!state.HasRoomFor(bytes) || slot >= kMaxDecodedBlocks) {
         ++state.rejected_blocks;
+        g_xma2_rejected.fetch_add(1, std::memory_order_relaxed);
         return kInvalidCall;
     }
-    state.live_bytes += pcm.size() * sizeof(float);
+    std::shared_ptr<const std::vector<float>> block = std::move(pcm);
+    state.slots[slot] = block;
+    state.live.push_back(Xma2DecodeState::LiveBlock{slot,
+                                                    static_cast<const uint8_t*>(guest.audio_data),
+                                                    guest.audio_bytes});
+    state.live_bytes += bytes;
     state.decoded_frames += frames;
     ++state.decoded_blocks;
     g_xma2_decoded.fetch_add(1, std::memory_order_relaxed);
     g_xma2_frames.fetch_add(frames, std::memory_order_relaxed);
-    state.blocks.push_back(std::move(pcm));
 
     SourceBufferDesc host{};
     host.flags = guest.flags;
-    host.audio_bytes = static_cast<uint32_t>(state.blocks.back().size() * sizeof(float));
-    host.audio_data = state.blocks.back().data();
+    host.audio_bytes = static_cast<uint32_t>(bytes);
+    host.audio_data = block->data();
     host.loop_count = guest.loop_count;
     host.context = guest.context;
     // The play and loop windows are sample offsets into the stream the title
@@ -547,7 +655,7 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
     const int32_t hr = VCall<int32_t, const void*, const void*>(v->host, 21, &host, nullptr);
     XA2_TRACE(8, "xma2 voice %p decoded %u packet bytes -> %u frames, %u float samples queued -> 0x%08x "
                  "(module totals: %u decoded, %u rejected, %llu frames)",
-              static_cast<void*>(v), guest.audio_bytes, frames, static_cast<uint32_t>(state.blocks.back().size()),
+              static_cast<void*>(v), guest.audio_bytes, frames, static_cast<uint32_t>(block->size()),
               static_cast<uint32_t>(hr), g_xma2_decoded.load(std::memory_order_relaxed),
               g_xma2_rejected.load(std::memory_order_relaxed),
               static_cast<unsigned long long>(g_xma2_frames.load(std::memory_order_relaxed)));

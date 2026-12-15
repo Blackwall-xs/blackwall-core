@@ -3,6 +3,8 @@
 
 #include "blackwall/gpu/pipeline_pool.h"
 
+#include "blackwall/core/atomic_write.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -707,14 +709,7 @@ uint64_t HeaderChecksum(const PsoBlobFileHeader& header) {
 std::atomic<uint64_t> g_pso_blob_temp_counter{0};
 
 bool ReplaceFileAtomically(const std::string& temp_path, const std::string& final_path) {
-#if defined(_WIN32)
-    const std::filesystem::path temp_fs(temp_path);
-    const std::filesystem::path final_fs(final_path);
-    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
-                       MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
-#endif
+    return blackwall::ReplaceFileWithRetry(temp_path, final_path).ok;
 }
 
 std::string HexDigits(uint64_t value) {

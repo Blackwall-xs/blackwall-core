@@ -12,12 +12,12 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **142/142** on
-> this tree's branch `n/f72-loader-win32-hardening` merged with
-> `origin/main` at `119b0f9` (main carries the 136 targets the merged F75
-> stage brought, at target 136; this stage's six `test_f72_*` targets and
-> F75's `test_f75_clzero_batch` make the whole set 142, and the whole set
-> passes with `BLACKWALL_PREFER_WARP=1`).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **168/168** on
+> this tree's branch `n/i408-audio-dxgi-hardening` off `origin/main` at
+> `d90105b` (`main` carries 167 registered targets, and issue #408 adds
+> `test_i408_hardening` as target 168; the whole set passes with
+> `BLACKWALL_PREFER_WARP=1`, and without WARP the known
+> `test_d3d12_spill_arena` AMD driver fault is the one failure, 167/168).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81
