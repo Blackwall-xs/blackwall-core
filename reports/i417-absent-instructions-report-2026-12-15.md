@@ -20,10 +20,12 @@ of the same opcode. Read for facts only; nothing from the file is in the tree.
 | MIMG, 16-bit derivative sample | `image_sample_cd_g16` 0x0e8, `image_sample_cd_cl_g16` 0x0e9, `image_sample_c_cd_g16` 0x0ea, `image_sample_c_cd_cl_g16` 0x0eb, `image_sample_cd_o_g16` 0x0ec, `image_sample_cd_cl_o_g16` 0x0ed, `image_sample_c_cd_o_g16` 0x0ee, `image_sample_c_cd_cl_o_g16` 0x0ef | 8 |
 | VOP3P | `v_dot8_i32_i4` 0x018 | 1 |
 
-The copy does **not** state, for any MIMG form, how many dwords VDATA spans,
-how many dwords VADDR spans for a given dimension, or how a 16-bit data path is
-packed into a register. The table is a name per opcode; the widths are the
-decoder's own model, so each one below is stated with the fact it rests on.
+The copy declares a VDATA operand size of 128 bits, four dwords, for every one
+of the 27 MIMG forms, and section 2.1's bound rests on that number. It does
+**not** state how many dwords VADDR spans for a given dimension, and it states
+no rule for how a 16-bit data path is packed into a register. Apart from the
+declared operand sizes the table is a name per opcode; the widths below are
+the decoder's own model, so each one is stated with the fact it rests on.
 
 ## 2. Per family, what changed
 
@@ -96,7 +98,16 @@ every `_g16` sample form, and the eight new forms and their eight existing
 | `image_sample_c_d_cl_o_g16`, `image_sample_c_cd_cl_o_g16` | 320 | 10 | 12 | **10** |
 
 All sixteen `_g16` forms now match the copy's declared width at the maximum
-dimension, and the sixteen dword-gradient forms are unchanged. That is a
+dimension. The sixteen dword-gradient forms are unchanged with A16 clear, which
+is the case the table above states, and the declared widths are maxima; the copy
+says nothing about A16 combined with `_g16`, so the decoder lets the two rules
+compose: the gradients are packed when either `_g16` or A16 applies, and the
+coordinates only under A16. With A16 set, `image_sample_cd` falls from nine
+dwords to six and `image_sample_cd_g16` reads six, while a `c`/`cl`/`o` `_g16`
+form keeps its whole dwords on top (pinned in `CheckMimgSampleG16`). Before the
+composition landed, the `_g16` rule returned before A16 was consulted, so A16
+was ignored for every `_g16` name and the eight pre-existing `_d_g16` forms
+read one to two dwords wider than they should with A16 set. That is a
 correction to eight forms this issue did not add; it is in the same commit
 because the eight new forms would otherwise have decoded against a rule the copy
 contradicts, and `tests/test_rdna2_isa_coverage` pins both halves of the table
@@ -105,7 +116,7 @@ so the rule cannot drift back.
 ### 2.5 VOP3P `v_dot8_i32_i4`
 
 One table row at 0x018, between `v_dot4_u32_u8` and `v_dot8_u32_u4`. The VOP3P
-operand path needed nothing: the signed 4x8 dot takes the same three sources and
+operand path needed nothing: the signed 8-element 4-bit dot takes the same three sources and
 the same one-dword destination as its unsigned sibling, and the tail-dword rule
 already reads a literal in SRC2.
 
@@ -167,8 +178,9 @@ The new checks in `tests/test_rdna2_isa_coverage`:
 - the 27 MIMG names at their literal opcodes, through `LookupOpcodeName` and
   through a decoded instruction, two words with no NSA dword;
 - data and address dwords for 17 multi-element cases and 5 half-gather cases;
-- address dwords for 13 sample cases at the three-coordinate maximum, which is
-  the pin on the `_g16` rule and on the dword forms either side of it;
+- address dwords for 13 sample cases at the three-coordinate maximum with A16
+  clear, which is the pin on the `_g16` rule and on the dword forms either side
+  of it, and 4 sample cases with A16 set, which is the pin on the composition;
 - `v_dot8_i32_i4` at 0x018: name, three sources, one-dword destination, and the
   literal tail as the third source;
 - the lift refusing `image_load_by2` by name while `image_load` still lowers.
@@ -178,8 +190,9 @@ The new checks in `tests/test_rdna2_isa_coverage`:
 ## 6. What was not done, and the limits
 
 - **The half-gather data widths rest on the decoder's 16-bit data-path reading,
-  not on a number in the copy.** The copy states no register span for any MIMG
-  form, so `image_gather4h` at 2 dwords, `image_gather4h_pck` at
+  not on a number in the copy.** The copy declares VDATA at four dwords for
+  every form but states no rule that maps DMASK and `N` to a data width, so
+  `image_gather4h` at 2 dwords, `image_gather4h_pck` at
   `2 x popcount(DMASK)` and `image_gather8h_pck` at `4 x popcount(DMASK)` are
   the reading the `d16` forms already take. If a title is ever found using one,
   the width is the first thing to confirm against the console.
@@ -188,7 +201,12 @@ The new checks in `tests/test_rdna2_isa_coverage`:
 - **The `_g16` derivative packing is not carried into the lift.** The address
   operands are now the right width, but the gradient reads on that path still
   take whole dwords; that is where it already was for the eight `_d_g16` forms.
-- **`v_dot8_i32_i4` lowers as a named gap.** The signed 4x8 dot has no branch in
+- **A16 combined with `_g16` is a decoder composition, not a copy statement.**
+  The copy gives no rule for the two together, so the decoder lets the `_g16`
+  packing and the A16 packing both apply instead of letting `_g16` bypass A16.
+  The widths are pinned in `CheckMimgSampleG16`; if a title is ever found using
+  such a form, that composition is the first thing to confirm.
+- **`v_dot8_i32_i4` lowers as a named gap.** The signed 8-element 4-bit dot has no branch in
   `dot_convert_op`; adding one is a one-line change against `dot_parts` and was
   left out of a decoder change.
 - **No operand-field comparison was made beyond what section 2 states.** The
@@ -208,3 +226,43 @@ The new checks in `tests/test_rdna2_isa_coverage`:
 | `tests/test_rdna2_isa_coverage.cpp` | the `absent` count and list, five new checks, the lift refusal check |
 | `tools/isa_coverage_manifest.txt` | two `modeled` counts, 28 `absent` lines removed |
 | `docs/RDNA2_GPU_CONFORMANCE.md` | the encoding-coverage section records the closure |
+
+## 8. Round-1 review fixes (2026-12-15)
+
+Second commit on `n/i417-absent-instructions`, addressing
+`reports/pr430-review-2026-12-15.md` sections 10 and 11.
+
+- **Required 1, rule composition.** `ImageAddrDwords` no longer returns early
+  for `_g16`. The gradients are packed when either `_g16` or A16 applies, and
+  the coordinates are packed only under A16: `whole + 2 x ceil(derivs / 2) +
+  (a16 ? ceil(packed / 2) : packed)`. `CheckMimgSampleG16` gains four A16=1
+  cases at three coordinates: `image_sample_cd` (0x068, 6 dwords),
+  `image_sample_d_g16` (0x0a2, 6), `image_sample_cd_g16` (0x0e8, 6) and
+  `image_sample_c_cd_cl_o_g16` (0x0ef, 8). Reverting to the old short-circuit
+  and rebuilding fails three of them (`image_sample_d_g16`, `image_sample_cd_g16`
+  and `image_sample_c_cd_cl_o_g16` read 7, 7 and 10 instead of 6, 6 and 8; the
+  dword form still passes because the old A16 branch handled it). A16 with
+  `_g16` is supported as that composition, which is a decoder reading because
+  the copy states no rule for the two bits together; section 6 records it.
+- **Required 2, section 1.** The VDATA clause is corrected: the copy declares
+  128 bits (4 dwords) for all 27 MIMG forms, and section 2.1 still rests on that
+  number. The VADDR and 16-bit packing clauses stand. Section 2.4 now notes that
+  the dword-gradient forms are unchanged with A16 clear, describes the
+  composition, and records that the eight pre-existing `_d_g16` forms were one
+  to two dwords wide under A16 before this fix. Section 6's first bullet also
+  drops the same wrong clause.
+- **Non-blocking.** `v_dot8_i32_i4` is an 8-element 4-bit signed dot in sections
+  2.5 and 6 and in the test comment. `MimgDataDwords` carries a comment naming
+  the illegal-DMASK case and states that no clamp is applied, so the decoder
+  reports the encoding as written.
+
+Build and tests after the fix, this host, under `vcvars64`:
+
+| Run | Environment | Result | Failures |
+|---|---|---|---|
+| 1 | no WARP preference | 161/162 passed | `test_d3d12_spill_arena` - known `amdxc64.dll` compute-PSO fault (0xc0000005 at `amdxc64.dll+0xa92d14`, E_FAIL, line 226) |
+| 2 | `BLACKWALL_PREFER_WARP=1` | 162/162 passed | none |
+
+`test_rdna2_isa_coverage` passed in both (0.04 s each). The issue #365
+present-pacing flake did not appear in either run. The build log carries no
+errors and no warnings.

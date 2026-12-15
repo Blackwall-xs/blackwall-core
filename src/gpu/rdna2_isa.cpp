@@ -539,12 +539,13 @@ uint8_t ImageAddrDwords(std::string_view name, uint8_t dim, bool a16) {
     // pair per axis, which is the width the specification's address operand
     // declares for every one of them: at three coordinates `_cd_g16` reads 224
     // bits (7 dwords) against `_cd`'s 288 (9), so each axis' three gradients
-    // take two dwords instead of three.
-    if (Contains(name, "_g16") && derivs != 0) {
-        return static_cast<uint8_t>(whole + 2u * DivCeil2(derivs) + packed);
-    }
-    if (a16) {
-        return static_cast<uint8_t>(whole + 2u * DivCeil2(derivs) + DivCeil2(packed));
+    // take two dwords instead of three.  A16 packs the coordinates the same
+    // way, and the two rules compose: the gradients are packed when either
+    // applies, and the coordinates only under A16.
+    const bool packed_grads = (Contains(name, "_g16") && derivs != 0) || a16;
+    if (packed_grads) {
+        const uint8_t coord_dwords = a16 ? DivCeil2(packed) : packed;
+        return static_cast<uint8_t>(whole + 2u * DivCeil2(derivs) + coord_dwords);
     }
     return static_cast<uint8_t>(whole + 2u * derivs + packed);
 }
@@ -557,7 +558,11 @@ uint8_t ImageAddrDwords(std::string_view name, uint8_t dim, bool a16) {
 // exactly what keeps the total inside VDATA's four dwords.  A gather reads one
 // dword per texel, or one per selected component in its packed form, and a
 // 16-bit data path - the D16 bit, or the `_h` gather forms - packs two of them
-// into a dword.
+// into a dword.  The sum is not clamped to VDATA's declared four dwords: a
+// DMASK the specification calls illegal for the form (three components on a
+// `_by2`/`_pck2`, more than one on a `_by4`/`_pck4`, several on a packed
+// gather) yields a span wider than the field, and the decoder reports the
+// encoding as written rather than rewriting an illegal instruction.
 uint8_t MimgDataDwords(std::string_view name, uint8_t dmask, bool d16) {
     const uint8_t comps = std::max<uint8_t>(Popcount4(dmask), 1);
     uint8_t texels = 0;

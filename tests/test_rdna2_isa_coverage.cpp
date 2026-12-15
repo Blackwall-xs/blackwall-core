@@ -1028,9 +1028,11 @@ struct DecodedImage {
 };
 
 DecodedImage DecodeImageForm(uint32_t opcode, uint32_t dim, uint32_t dmask,
-                             uint32_t vaddr, uint32_t vdata, uint32_t srsrc) {
+                             uint32_t vaddr, uint32_t vdata, uint32_t srsrc,
+                             bool a16 = false) {
     DecodedImage out;
-    const auto insts = Decode({MimgWord0(opcode, 0, dim, dmask), MimgWord1(vaddr, vdata, srsrc, false)});
+    const auto insts =
+        Decode({MimgWord0(opcode, 0, dim, dmask), MimgWord1(vaddr, vdata, srsrc, a16)});
     if (!insts.has_value() || insts->empty()) return out;
     out.inst = insts->front();
     const auto fields = DecodeFields(out.inst);
@@ -1186,10 +1188,36 @@ void CheckMimgSampleG16() {
                where + "DMASK 0x5 does not give the data operand two dwords");
         Report(decoded.img.sampler.has_value(), where + "a sample named no sampler");
     }
+
+    // A16 composes with the `_g16` rule instead of being bypassed by it: the
+    // gradients are already packed under `_g16`, and A16 packs the coordinates
+    // as well.  The dword forms halve both, so `image_sample_cd` at three
+    // coordinates drops from nine dwords to six; `image_sample_cd_g16` reads
+    // the same six, and a `c`/`cl`/`o` `_g16` form keeps its whole dwords on top.
+    const Case a16_cases[] = {
+        {0x068, "image_sample_cd", 6},
+        {0x0a2, "image_sample_d_g16", 6},
+        {0x0e8, "image_sample_cd_g16", 6},
+        {0x0ef, "image_sample_c_cd_cl_o_g16", 8},
+    };
+    for (const Case& one : a16_cases) {
+        const DecodedImage decoded = DecodeImageForm(one.opcode, 2, 0x5, 0, 4, 8, true);
+        if (!decoded.ok) {
+            Fail(std::string(one.name) + " with a16 did not decode to MIMG fields");
+            continue;
+        }
+        const std::string where =
+            std::string(one.name) + " at three coordinates with a16: ";
+        Report(decoded.img.a16, where + "the A16 bit did not survive decoding");
+        Report(decoded.img.addr.size() == 1 && decoded.img.addr[0].dwords == one.addr,
+               where + "the address operand reads " +
+                   std::to_string(decoded.img.addr.empty() ? 0 : decoded.img.addr[0].dwords) +
+                   " dwords instead of " + std::to_string(one.addr));
+    }
 }
 
 void CheckVop3pDot8() {
-    // The signed 4x8-bit dot product: three sources, one destination dword, and
+    // The signed 8-element 4-bit dot product: three sources, one destination dword, and
     // a literal tail when a source is the literal.
     Report(NameOf(Encoding::Vop3p, 0x018) == "v_dot8_i32_i4",
            "VOP3P opcode 0x018 resolved to " + Quote(NameOf(Encoding::Vop3p, 0x018)) +
