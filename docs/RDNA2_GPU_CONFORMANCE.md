@@ -97,6 +97,33 @@ class `test_d3d12_spill_arena` records at pipeline creation). The case carries
 a `live=false` marker: the lift half covers it and the live half skips it with
 the reason printed.
 
+## Encoding coverage
+
+The conformance runner checks that a program computes the right answer. It
+does not check that the decoder models the right set of instructions, so
+[`tools/isa_coverage_manifest.txt`](../tools/isa_coverage_manifest.txt)
+records that set: every encoding family the decoder resolves, the exact number
+of opcodes each one carries, the forms the decoder deliberately does not model
+and why, and the encodings that belong to a generation other than this one.
+
+Three readers keep the record honest:
+
+- `tests/test_rdna2_isa_coverage` reads the manifest back out of
+  `src/gpu/rdna2_opcodes.h` and asks `LookupOpcodeName` for every entry, so a
+  table edit that skips the manifest, a renumbered entry, a count that no
+  longer matches or a closed gap fails the build. It also pins the SDWA and
+  DPP modifiers, the MIMG non-sequential address form, the `s_atc_probe` pair,
+  the two BVH traversals and the tail-dword rules.
+- `tools/isa_coverage_check.py` compares the manifest with AMD's public
+  machine-readable ISA specification when an operator supplies a copy of it,
+  and reports opcodes the decoder lacks, opcodes the specification does not
+  list and opcodes the two spell differently. No copy of the specification is
+  vendored here and the tool downloads nothing, which is what
+  [CONTRIBUTING.md section 4](../CONTRIBUTING.md#4-cite-never-copy) requires.
+- The same tool's inventory check runs without a specification: it verifies the
+  manifest against the header, so the record is checked even where the
+  specification is not available.
+
 ## Honest limits
 
 - The five findings are logged, not fixed.

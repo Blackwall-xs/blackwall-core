@@ -1,0 +1,778 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Issue #344: pin the decoder's encoding-family coverage.
+//
+// `tools/isa_coverage_manifest.txt` records which families the decoder models
+// and which forms it deliberately does not, and
+// `tools/isa_coverage_check.py` compares that record with AMD's public
+// machine-readable ISA specification whenever an operator supplies a copy.  A
+// record that is only read by a tool nobody can run is not a check, so this
+// test holds the same file against the tables the decoder actually compiles:
+// every declared family, its exact entry count and every opcode/name pair are
+// read back out of `src/gpu/rdna2_opcodes.h` and asked of `LookupOpcodeName`.
+// A table edit that skips the manifest, an entry renumbered, a count that no
+// longer matches, a table that was added without a coverage decision, and a
+// family the manifest calls absent that quietly appeared - each one fails here.
+//
+// The second half pins the encodings the issue names: the SDWA and DPP
+// modifiers, the MIMG non-sequential address form, the `s_atc_probe` pair, the
+// BVH traversals, and the tail dwords the decoder has to consume with the
+// instruction that carries them.
+
+#include "blackwall/gpu/rdna2_isa.h"
+
+#include <cctype>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+using blackwall::rdna2::DecodeFields;
+using blackwall::rdna2::DecodeProgram;
+using blackwall::rdna2::DppLanes;
+using blackwall::rdna2::DppRow;
+using blackwall::rdna2::Encoding;
+using blackwall::rdna2::ImageFields;
+using blackwall::rdna2::Instruction;
+using blackwall::rdna2::LookupOpcodeName;
+using blackwall::rdna2::Operand;
+using blackwall::rdna2::SmemFields;
+using blackwall::rdna2::ValuFields;
+
+// Every check collects its failures instead of returning on the first one, so
+// one run names everything that drifted.
+std::vector<std::string> g_failures;
+
+void Fail(const std::string& detail) { g_failures.push_back(detail); }
+
+void Report(bool ok, const std::string& detail) {
+    if (!ok) Fail(detail);
+}
+
+std::string Quote(const std::string& text) { return "'" + text + "'"; }
+
+std::string ReadFile(const std::string& path) {
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return {};
+    return std::string(std::istreambuf_iterator<char>(stream),
+                       std::istreambuf_iterator<char>());
+}
+
+std::string Trim(std::string text) {
+    size_t begin = 0;
+    while (begin < text.size() && std::isspace(static_cast<unsigned char>(text[begin]))) ++begin;
+    size_t end = text.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+    return text.substr(begin, end - begin);
+}
+
+std::vector<std::string> SplitWords(const std::string& text) {
+    std::vector<std::string> words;
+    std::string word;
+    for (char ch : text) {
+        if (std::isspace(static_cast<unsigned char>(ch))) {
+            if (!word.empty()) {
+                words.push_back(word);
+                word.clear();
+            }
+        } else {
+            word.push_back(ch);
+        }
+    }
+    if (!word.empty()) words.push_back(word);
+    return words;
+}
+
+// --- the manifest ----------------------------------------------------------
+
+struct ManifestFamily {
+    std::string spec;      // the spec's own name for the family, e.g. "vop3"
+    std::string table;     // the decoder's array, or "-" for a single form
+    size_t count = 0;      // the exact number of entries it must hold
+    std::string encoding;  // the decoder's enumerator, e.g. "Vop3"
+};
+
+struct ManifestForm {
+    std::string name;
+    std::string reason;
+};
+
+struct Manifest {
+    std::vector<ManifestFamily> modeled;
+    std::vector<ManifestForm> absent;
+    std::vector<ManifestForm> foreign;
+};
+
+std::optional<Encoding> EncodingFromName(const std::string& name) {
+    static const std::pair<const char*, Encoding> kNames[] = {
+        {"Sop2", Encoding::Sop2},       {"Sopk", Encoding::Sopk},
+        {"Sop1", Encoding::Sop1},       {"Sopc", Encoding::Sopc},
+        {"Sopp", Encoding::Sopp},       {"Smem", Encoding::Smem},
+        {"Vop2", Encoding::Vop2},       {"Vop1", Encoding::Vop1},
+        {"Vopc", Encoding::Vopc},       {"Vop3", Encoding::Vop3},
+        {"Vop3p", Encoding::Vop3p},     {"Vintrp", Encoding::Vintrp},
+        {"Ds", Encoding::Ds},           {"Mubuf", Encoding::Mubuf},
+        {"Mtbuf", Encoding::Mtbuf},     {"Mimg", Encoding::Mimg},
+        {"Exp", Encoding::Exp},         {"Flat", Encoding::Flat},
+        {"Global", Encoding::Global},   {"Scratch", Encoding::Scratch},
+    };
+    for (const auto& [text, encoding] : kNames) {
+        if (name == text) return encoding;
+    }
+    return std::nullopt;
+}
+
+constexpr size_t kEncodingCount = 20;
+
+Manifest ReadManifest(const std::string& path) {
+    Manifest manifest;
+    const std::string text = ReadFile(path);
+    if (text.empty()) {
+        Fail("manifest is missing or empty: " + path);
+        return manifest;
+    }
+    size_t line_no = 0;
+    size_t at = 0;
+    while (at <= text.size()) {
+        const size_t end = text.find('\n', at);
+        std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        ++line_no;
+        const size_t comment = line.find('#');
+        if (comment != std::string::npos) line.erase(comment);
+        const std::vector<std::string> words = SplitWords(Trim(line));
+        if (!words.empty()) {
+            const std::string where = path + ":" + std::to_string(line_no) + ": ";
+            if (words[0] == "modeled") {
+                if (words.size() != 5) {
+                    Fail(where + "a modeled line needs four fields");
+                } else {
+                    ManifestFamily family;
+                    family.spec = words[1];
+                    family.table = words[2];
+                    family.encoding = words[4];
+                    try {
+                        family.count = static_cast<size_t>(std::stoul(words[3]));
+                    } catch (const std::exception&) {
+                        Fail(where + "the count " + Quote(words[3]) + " is not a number");
+                        family.count = static_cast<size_t>(-1);
+                    }
+                    manifest.modeled.push_back(family);
+                }
+            } else if (words[0] == "absent" || words[0] == "foreign") {
+                if (words.size() < 3) {
+                    Fail(where + "a " + words[0] + " line needs a name and a reason");
+                } else {
+                    ManifestForm form;
+                    form.name = words[1];
+                    for (size_t i = 2; i < words.size(); ++i) {
+                        if (!form.reason.empty()) form.reason.push_back(' ');
+                        form.reason += words[i];
+                    }
+                    (words[0] == "absent" ? manifest.absent : manifest.foreign).push_back(form);
+                }
+            } else {
+                Fail(where + "unknown directive " + Quote(words[0]));
+            }
+        }
+        if (end == std::string::npos) break;
+        at = end + 1;
+    }
+    return manifest;
+}
+
+// --- the decoder's tables, read back out of the header ---------------------
+
+struct TableEntry {
+    uint32_t opcode = 0;
+    std::string name;
+};
+
+struct Table {
+    std::vector<TableEntry> entries;
+    long declared_count = -1;
+};
+
+uint32_t HexValue(char ch) {
+    if (ch >= '0' && ch <= '9') return static_cast<uint32_t>(ch - '0');
+    if (ch >= 'a' && ch <= 'f') return static_cast<uint32_t>(ch - 'a' + 10);
+    return static_cast<uint32_t>(ch - 'A' + 10);
+}
+
+std::map<std::string, Table> ParseTables(const std::string& source) {
+    std::map<std::string, Table> tables;
+    const std::string marker = "inline constexpr OpcodeEntry ";
+    size_t at = 0;
+    while ((at = source.find(marker, at)) != std::string::npos) {
+        const size_t name_at = at + marker.size();
+        const size_t bracket = source.find("[] = {", name_at);
+        if (bracket == std::string::npos) break;
+        const std::string name = Trim(source.substr(name_at, bracket - name_at));
+        const size_t body_at = bracket + std::strlen("[] = {");
+        const size_t body_end = source.find("\n};", body_at);
+        if (body_end == std::string::npos) break;
+        const std::string body = source.substr(body_at, body_end - body_at);
+        at = body_end;
+
+        Table table;
+        for (size_t i = 0; i < body.size(); ++i) {
+            if (body[i] != '{') continue;
+            size_t j = i + 1;
+            while (j < body.size() && std::isspace(static_cast<unsigned char>(body[j]))) ++j;
+            if (body.compare(j, 2, "0x") != 0) continue;
+            j += 2;
+            uint32_t opcode = 0;
+            while (j < body.size() && std::isxdigit(static_cast<unsigned char>(body[j]))) {
+                opcode = opcode * 16u + HexValue(body[j]);
+                ++j;
+            }
+            while (j < body.size() && (std::isspace(static_cast<unsigned char>(body[j])) ||
+                                       body[j] == ',')) {
+                ++j;
+            }
+            if (j >= body.size() || body[j] != '"') continue;
+            const size_t close = body.find('"', j + 1);
+            if (close == std::string::npos) break;
+            table.entries.push_back({opcode, body.substr(j + 1, close - j - 1)});
+            i = close;
+        }
+
+        const std::string count_marker = name + "_COUNT = ";
+        const size_t count_at = source.find(count_marker, body_end);
+        if (count_at != std::string::npos) {
+            size_t digits = count_at + count_marker.size();
+            long value = 0;
+            while (digits < source.size() && std::isdigit(static_cast<unsigned char>(source[digits]))) {
+                value = value * 10 + (source[digits] - '0');
+                ++digits;
+            }
+            table.declared_count = value;
+        }
+        tables[name] = table;
+    }
+    return tables;
+}
+
+// --- assembling one instruction, to ask the decoder what it makes of it -----
+
+void Append(std::vector<uint8_t>& code, const std::vector<uint32_t>& words) {
+    for (uint32_t word : words) {
+        for (int i = 0; i < 4; ++i) {
+            code.push_back(static_cast<uint8_t>((word >> (8 * i)) & 0xFFu));
+        }
+    }
+}
+
+// Every program ends with `s_endpgm` (SOPP 0x001) so `DecodeProgram` stops
+// where the test's own instructions do instead of running off the end.
+std::optional<std::vector<Instruction>> Decode(std::vector<uint32_t> words) {
+    words.push_back((0x17Fu << 23) | (0x001u << 16));
+    std::vector<uint8_t> code;
+    Append(code, words);
+    std::vector<Instruction> insts;
+    const auto status = DecodeProgram(code.data(), code.size(), insts);
+    if (!status.ok()) {
+        Fail("the decoder refused a program this test built");
+        return std::nullopt;
+    }
+    return insts;
+}
+
+uint32_t Vop1Word(uint32_t opcode, uint32_t vdst, uint32_t src0) {
+    return (0x3Fu << 25) | ((opcode & 0xFFu) << 9) | ((vdst & 0xFFu) << 17) | (src0 & 0x1FFu);
+}
+
+uint32_t Vop2Word(uint32_t opcode, uint32_t vdst, uint32_t vsrc1, uint32_t src0) {
+    return ((opcode & 0x7Fu) << 25) | ((vdst & 0xFFu) << 17) | ((vsrc1 & 0xFFu) << 9) |
+           (src0 & 0x1FFu);
+}
+
+uint32_t Sop2Word(uint32_t opcode, uint32_t sdst, uint32_t ssrc0, uint32_t ssrc1) {
+    return (0x2u << 30) | ((opcode & 0x7Fu) << 23) | ((sdst & 0x7Fu) << 16) |
+           ((ssrc1 & 0xFFu) << 8) | (ssrc0 & 0xFFu);
+}
+
+uint32_t SopkWord(uint32_t opcode, uint32_t sdst, uint32_t simm) {
+    return (0xBu << 28) | ((opcode & 0x1Fu) << 23) | ((sdst & 0x7Fu) << 16) | (simm & 0xFFFFu);
+}
+
+uint32_t SoppWord(uint32_t opcode, uint32_t simm) {
+    return (0x2u << 30) | (0x17Fu << 23) | ((opcode & 0x7Fu) << 16) | (simm & 0xFFFFu);
+}
+
+// VOP3: word 0 carries the encoding tag and the destination, word 1 the three
+// sources.  The forms have no modifier word of their own.
+std::vector<uint32_t> Vop3Words(uint32_t opcode, uint32_t vdst, uint32_t src0, uint32_t src1,
+                                uint32_t src2) {
+    const uint32_t w0 = (0x35u << 26) | ((opcode & 0x3FFu) << 16) | (vdst & 0xFFu);
+    const uint32_t w1 = (src0 & 0x1FFu) | ((src1 & 0x1FFu) << 9) | ((src2 & 0x1FFu) << 18);
+    return {w0, w1};
+}
+
+// MIMG: the opcode is split across word 0's low bit and bits 18-24; the NSA
+// field in bits 1-2 is the number of extra address dwords that follow.
+uint32_t MimgWord0(uint32_t opcode, uint32_t nsa, uint32_t dim, uint32_t dmask) {
+    return (0x3Cu << 26) | ((nsa & 3u) << 1) | (((opcode >> 7) & 1u)) |
+           ((opcode & 0x7Fu) << 18) | ((dim & 7u) << 3) | ((dmask & 0xFu) << 8);
+}
+
+uint32_t MimgWord1(uint32_t vaddr, uint32_t vdata, uint32_t srsrc, bool a16) {
+    return (vaddr & 0xFFu) | ((vdata & 0xFFu) << 8) | (((srsrc >> 2) & 0x1Fu) << 16) |
+           (a16 ? (1u << 30) : 0u);
+}
+
+uint32_t SmemWord0(uint32_t opcode, uint32_t sdata, uint32_t sbase) {
+    return (0x3Du << 26) | ((opcode & 0xFFu) << 18) | ((sdata & 0x7Fu) << 6) |
+           ((sbase & 0x3Fu) << 0);
+}
+
+}  // namespace
+
+#include <set>
+
+namespace {
+
+// --- 1. the manifest against the tables the decoder compiles ---------------
+
+void CheckInventory(const Manifest& manifest, const std::map<std::string, Table>& tables) {
+    Report(manifest.modeled.size() == kEncodingCount,
+           "the manifest models " + std::to_string(manifest.modeled.size()) +
+               " families and the decoder has " + std::to_string(kEncodingCount) +
+               " encodings");
+
+    std::set<std::string> declared;
+    std::set<std::string> encodings;
+    for (const ManifestFamily& family : manifest.modeled) {
+        const std::string where = "family " + Quote(family.spec) + ": ";
+        const auto encoding = EncodingFromName(family.encoding);
+        if (!encoding.has_value()) {
+            Fail(where + "unknown encoding " + Quote(family.encoding));
+            continue;
+        }
+        Report(encodings.insert(family.encoding).second,
+               where + "encoding " + Quote(family.encoding) + " is declared twice");
+
+        if (family.table == "-") {
+            const char* name = LookupOpcodeName(*encoding, 0);
+            Report(family.count == 1,
+                   where + "a family with no table is one form and the manifest says " +
+                       std::to_string(family.count));
+            Report(name != nullptr && family.spec == name,
+                   where + "the decoder names the single form " +
+                       Quote(name ? name : "(nothing)") + " and the manifest calls the family " +
+                       Quote(family.spec));
+            continue;
+        }
+
+        Report(declared.insert(family.table).second,
+               where + "table " + Quote(family.table) + " is declared twice");
+        const auto it = tables.find(family.table);
+        if (it == tables.end()) {
+            Fail(where + "table " + Quote(family.table) + " is not in the opcode header");
+            continue;
+        }
+        const Table& table = it->second;
+        Report(table.entries.size() == family.count,
+               where + "the manifest expects " + std::to_string(family.count) + " entries in " +
+                   family.table + " and the table holds " +
+                   std::to_string(table.entries.size()));
+        Report(table.declared_count >= 0 &&
+                   static_cast<size_t>(table.declared_count) == table.entries.size(),
+               where + family.table + "_COUNT says " + std::to_string(table.declared_count) +
+                   " and the table holds " + std::to_string(table.entries.size()) + " entries");
+
+        std::set<std::string> names;
+        for (size_t i = 0; i < table.entries.size(); ++i) {
+            const TableEntry& entry = table.entries[i];
+            if (i > 0) {
+                Report(table.entries[i - 1].opcode < entry.opcode,
+                       where + family.table + " is not strictly ascending at opcode 0x" +
+                           std::to_string(entry.opcode) + "; the decoder binary-searches it");
+            }
+            Report(names.insert(entry.name).second,
+                   where + family.table + " names " + Quote(entry.name) + " twice");
+            const char* looked_up =
+                LookupOpcodeName(*encoding, static_cast<uint16_t>(entry.opcode));
+            Report(looked_up != nullptr && entry.name == looked_up,
+                   where + family.table + " holds 0x" + std::to_string(entry.opcode) + " " +
+                       Quote(entry.name) + " and the decoder answers " +
+                       Quote(looked_up ? looked_up : "(nothing)"));
+        }
+    }
+
+    for (const auto& name_and_table : tables) {
+        Report(declared.count(name_and_table.first) != 0,
+               "the opcode header holds table " + Quote(name_and_table.first) +
+                   " and the manifest has no line for it");
+    }
+}
+
+// --- 2. the forms the manifest calls absent stay absent --------------------
+
+void CheckAbsentForms(const Manifest& manifest, const std::map<std::string, Table>& tables) {
+    for (const std::vector<ManifestForm>* list : {&manifest.absent, &manifest.foreign}) {
+        for (const ManifestForm& form : *list) {
+            for (const auto& named : tables) {
+                for (const TableEntry& entry : named.second.entries) {
+                    Report(entry.name != form.name,
+                           "the manifest records " + Quote(form.name) + " as not modeled and " +
+                               named.first + " now holds it; update the manifest in the same "
+                               "commit");
+                }
+            }
+        }
+    }
+}
+
+// --- 3. the encodings the issue names -------------------------------------
+
+const ValuFields* Valu(const blackwall::rdna2::DecodedFields& fields) {
+    return std::get_if<ValuFields>(&fields);
+}
+
+const ImageFields* Image(const blackwall::rdna2::DecodedFields& fields) {
+    return std::get_if<ImageFields>(&fields);
+}
+
+const SmemFields* Smem(const blackwall::rdna2::DecodedFields& fields) {
+    return std::get_if<SmemFields>(&fields);
+}
+
+void CheckSdwa() {
+    // v_add_f32 v2, v5, v9 under a SDWA selector: the second dword carries the
+    // four selects, and the decoder has to consume it with the instruction.
+    const uint32_t ext = 5u | (1u << 8) | (2u << 11) | (3u << 16) | (1u << 23) | (4u << 24);
+    const auto insts = Decode({Vop2Word(0x003, 2, 9, 0xF9), ext});
+    if (!insts.has_value() || insts->empty()) return;
+    const Instruction& inst = insts->front();
+    Report(inst.name != nullptr && std::string_view(inst.name) == "v_add_f32",
+           "the SDWA program did not decode as v_add_f32");
+    Report(inst.words.size() == 2,
+           "an SDWA form carries one selector dword and the decoder took " +
+               std::to_string(inst.words.size()) + " words");
+
+    const auto fields = DecodeFields(inst);
+    const ValuFields* valu = Valu(fields);
+    if (valu == nullptr) {
+        Fail("the SDWA form did not decode to vector ALU fields");
+        return;
+    }
+    Report(valu->sdwa.has_value(), "the SDWA selector was not modelled");
+    Report(!valu->dpp.has_value(), "an SDWA form also reported a DPP control");
+    if (!valu->sdwa.has_value()) return;
+    Report(valu->sdwa->dst_sel == 1, "SDWA dst_sel decoded wrong");
+    Report(valu->sdwa->dst_unused == 2, "SDWA dst_unused decoded wrong");
+    Report(valu->sdwa->src_sel[0] == 3, "SDWA src0 select decoded wrong");
+    Report(valu->sdwa->src_sel[1] == 4, "SDWA src1 select decoded wrong");
+    Report(valu->sdwa->sext == 0, "SDWA sign-extension bits decoded wrong");
+    Report(!valu->clamp && valu->omod == 0, "SDWA clamp/omod decoded wrong");
+    Report(!valu->src.empty() && valu->src[0].kind == Operand::Kind::Scalar &&
+               valu->src[0].code == 5,
+           "the SDWA form's first source is not the register its selector names");
+    Report(valu->src.size() == 2 && valu->src[1].kind == Operand::Kind::Vector &&
+               valu->src[1].code == 9,
+           "the SDWA form's second source is not the vector register its bit names");
+
+    // A plain VOP1 must not grow a modifier it did not carry.
+    const auto plain = Decode({Vop1Word(0x001, 2, 0)});
+    if (plain.has_value() && !plain->empty()) {
+        const ValuFields* plain_valu = Valu(DecodeFields(plain->front()));
+        if (plain_valu != nullptr) {
+            Report(!plain_valu->sdwa.has_value() && !plain_valu->dpp.has_value(),
+                   "a plain v_mov_b32 reported a modifier");
+            Report(plain->front().words.size() == 1,
+                   "a plain v_mov_b32 took more than one dword");
+        }
+    }
+}
+
+void CheckDpp() {
+    // The row control: a 9-bit selector, the row and bank masks and the bound
+    // and fetch-inactive bits, all in the second dword.
+    const uint32_t row_ext = 7u | (0x101u << 8) | (1u << 18) | (0x5u << 24) | (0xFu << 28);
+    const auto row = Decode({Vop1Word(0x001, 2, 0xFA), row_ext});
+    if (row.has_value() && !row->empty()) {
+        Report(row->front().words.size() == 2,
+               "a DPP row control carries one dword and the decoder took " +
+                   std::to_string(row->front().words.size()));
+        const auto fields = DecodeFields(row->front());
+        const ValuFields* valu = Valu(fields);
+        if (valu == nullptr || !valu->dpp.has_value()) {
+            Fail("the DPP row control did not decode to vector ALU fields");
+        } else {
+            const DppRow* dpp = std::get_if<DppRow>(&*valu->dpp);
+            if (dpp == nullptr) {
+                Fail("the DPP row control did not decode to a row");
+            } else {
+                Report(dpp->ctrl == 0x101u, "DPP ctrl decoded wrong");
+                Report(dpp->bank_mask == 0x5u, "DPP bank mask decoded wrong");
+                Report(dpp->row_mask == 0xFu, "DPP row mask decoded wrong");
+                Report(!dpp->bound_ctrl, "DPP bound_ctrl decoded wrong");
+                Report(dpp->fi, "DPP fi decoded wrong");
+            }
+            Report(!valu->sdwa.has_value(), "a DPP form also reported an SDWA selector");
+            Report(valu->src.size() == 1 && valu->src[0].kind == Operand::Kind::Vector &&
+                       valu->src[0].code == 7,
+                   "the DPP form's first source is not the register the row reads");
+        }
+    }
+
+    // The two DPP8 forms differ in one bit: `fi` says the fetch is inactive.
+    const uint32_t lanes_ext = 0x0000FF00u;
+    for (const uint32_t marker : {0xE9u, 0xEAu}) {
+        const auto lanes = Decode({Vop1Word(0x001, 2, marker), lanes_ext});
+        if (!lanes.has_value() || lanes->empty()) continue;
+        const auto fields = DecodeFields(lanes->front());
+        const ValuFields* valu = Valu(fields);
+        if (valu == nullptr || !valu->dpp.has_value()) {
+            Fail("the DPP8 form did not decode to vector ALU fields");
+            continue;
+        }
+        const DppLanes* dpp = std::get_if<DppLanes>(&*valu->dpp);
+        if (dpp == nullptr) {
+            Fail("the DPP8 control did not decode to a lane selector");
+            continue;
+        }
+        Report(dpp->sel == (lanes_ext >> 8), "the DPP8 selector decoded wrong");
+        Report(dpp->fi == (marker == 0xEAu), "the DPP8 fetch-inactive bit decoded wrong");
+    }
+
+    // VOP3 has no SDWA or DPP modifier word in this ISA; nothing may invent one.
+    const auto vop3 = Decode(Vop3Words(0x14b, 2, 0, 1, 2));
+    if (vop3.has_value() && !vop3->empty()) {
+        const auto fields = DecodeFields(vop3->front());
+        const ValuFields* valu = Valu(fields);
+        if (valu != nullptr) {
+            Report(!valu->sdwa.has_value() && !valu->dpp.has_value(),
+                   "a VOP3 form reported a modifier this ISA does not encode");
+        }
+    }
+}
+
+void CheckMimgNsa() {
+    // image_load, dim 1: two packed coordinates in one address register.
+    const auto packed = Decode({MimgWord0(0x000, 0, 1, 0x1), MimgWord1(0, 4, 8, false)});
+    if (packed.has_value() && !packed->empty()) {
+        const Instruction& inst = packed->front();
+        Report(inst.name != nullptr && std::string_view(inst.name) == "image_load",
+               "the MIMG program did not decode as image_load");
+        Report(inst.words.size() == 2,
+               "a MIMG form with no NSA dword took " + std::to_string(inst.words.size()) +
+                   " words");
+        const auto fields = DecodeFields(inst);
+        const ImageFields* img = Image(fields);
+        if (img != nullptr) {
+            Report(img->addr.size() == 1, "the packed address form has one address operand");
+            Report(!img->addr.empty() && img->addr[0].dwords == 2,
+                   "the packed address operand is not two dwords");
+        }
+    }
+
+    // The non-sequential address form: each extra coordinate arrives as its own
+    // register in the dword that follows, and the instruction is that much longer.
+    const auto nsa = Decode({MimgWord0(0x000, 2, 1, 0x1), MimgWord1(0, 4, 8, false),
+                             0x00000504u, 0u});
+    if (nsa.has_value() && !nsa->empty()) {
+        const Instruction& inst = nsa->front();
+        Report(inst.words.size() == 4,
+               "a MIMG form with two NSA dwords took " + std::to_string(inst.words.size()) +
+                   " words");
+        const auto fields = DecodeFields(inst);
+        const ImageFields* img = Image(fields);
+        if (img != nullptr) {
+            Report(img->addr.size() == 2,
+                   "the NSA form has " + std::to_string(img->addr.size()) +
+                       " address operands and the encoding asks for two");
+            if (img->addr.size() == 2) {
+                Report(img->addr[0].dwords == 1 && img->addr[1].dwords == 1,
+                       "an NSA address operand is not one register wide");
+                Report(img->addr[1].code == 4,
+                       "the NSA form did not read its extra address from the following dword");
+            }
+        }
+    }
+}
+
+void CheckAtcProbe() {
+    const char* probe = LookupOpcodeName(Encoding::Smem, 0x026u);
+    const char* probe_buffer = LookupOpcodeName(Encoding::Smem, 0x027u);
+    Report(probe != nullptr && std::string_view(probe) == "s_atc_probe",
+           "the decoder no longer names s_atc_probe at 0x026");
+    Report(probe_buffer != nullptr && std::string_view(probe_buffer) == "s_atc_probe_buffer",
+           "the decoder no longer names s_atc_probe_buffer at 0x027");
+    if (probe == nullptr || probe_buffer == nullptr) return;
+
+    struct Case {
+        uint32_t opcode;
+        const char* name;
+        uint32_t base_dwords;
+    };
+    for (const Case& one : {Case{0x026u, "s_atc_probe", 2u},
+                            Case{0x027u, "s_atc_probe_buffer", 4u}}) {
+        const auto insts = Decode({SmemWord0(one.opcode, 30, 4), 0u});
+        if (!insts.has_value() || insts->empty()) continue;
+        const Instruction& inst = insts->front();
+        const std::string what(one.name);
+        Report(inst.name != nullptr && what == inst.name,
+               "the SMEM program did not decode as " + what);
+        Report(inst.words.size() == 2,
+               what + " took " + std::to_string(inst.words.size()) + " words");
+        const auto fields = DecodeFields(inst);
+        const SmemFields* smem = Smem(fields);
+        if (smem == nullptr) {
+            Fail(what + " did not decode to SMEM fields");
+            continue;
+        }
+        // Neither probe reads or writes a register: the field it carries is a
+        // mask, so it is a literal and not a data operand.
+        Report(smem->data.has_value() && smem->data->kind == Operand::Kind::Literal &&
+                   smem->data->literal == 30,
+               what + " does not carry its mask as a literal");
+        Report(smem->base.dwords == one.base_dwords,
+               what + " reads its resource as " + std::to_string(smem->base.dwords) +
+                   " dwords");
+        Report(!smem->cache.glc && !smem->cache.dlc,
+               what + " reported a cache policy the form does not have");
+    }
+}
+
+void CheckBvh() {
+    struct Case {
+        uint32_t opcode;
+        const char* name;
+        uint32_t a16_off;
+        uint32_t a16_on;
+    };
+    for (const Case& which : {Case{0x0E6u, "image_bvh_intersect_ray", 11u, 8u},
+                              Case{0x0E7u, "image_bvh64_intersect_ray", 12u, 9u}}) {
+        const char* named = LookupOpcodeName(Encoding::Mimg, static_cast<uint16_t>(which.opcode));
+        Report(named != nullptr && std::string_view(named) == which.name,
+               std::string("the decoder no longer names ") + which.name);
+        const std::string what(which.name);
+        for (const bool a16 : {false, true}) {
+            const auto insts =
+                Decode({MimgWord0(which.opcode, 0, 1, 0x1), MimgWord1(0, 4, 8, a16)});
+            if (!insts.has_value() || insts->empty()) continue;
+            const auto fields = DecodeFields(insts->front());
+            const ImageFields* img = Image(fields);
+            if (img == nullptr) {
+                Fail(what + " did not decode to image fields");
+                continue;
+            }
+            const uint32_t expected = a16 ? which.a16_on : which.a16_off;
+            const uint32_t seen = img->addr.empty() ? 0u : img->addr[0].dwords;
+            Report(seen == expected,
+                   what + (a16 ? " with a16" : "") + " reads " + std::to_string(seen) +
+                       " address dwords and the ISA asks for " + std::to_string(expected));
+            Report(insts->front().words.size() == 2,
+                   what + " took " + std::to_string(insts->front().words.size()) + " words");
+        }
+    }
+}
+
+void CheckTailDwords() {
+    struct Case {
+        const char* what;
+        std::vector<uint32_t> words;
+        size_t expected;
+    };
+    const std::vector<uint32_t> vop3_literal = [&]() {
+        std::vector<uint32_t> words = Vop3Words(0x14b, 2, 0, 1, 0xFF);
+        words.push_back(0x3F800000u);
+        return words;
+    }();
+    const std::vector<Case> cases = {
+        {"a VOP1 form with a literal source", {Vop1Word(0x001, 2, 0xFF), 0x3F800000u}, 2u},
+        {"a VOP2 form with no literal", {Vop2Word(0x003, 2, 3, 0)}, 1u},
+        {"a VOP2 form with a literal source", {Vop2Word(0x003, 2, 3, 0xFF), 0x3F800000u}, 2u},
+        {"a VOP2 mad-multiply form", {Vop2Word(0x021, 2, 3, 0), 0x40490FDBu}, 2u},
+        {"a SOP2 form with a literal source", {Sop2Word(0x000, 0, 0xFF, 1), 42u}, 2u},
+        {"a SOP2 form with no literal", {Sop2Word(0x000, 0, 1, 2)}, 1u},
+        {"a SOPK setreg form", {SopkWord(0x015, 0, 0x1234), 0xCAFEBABEu}, 2u},
+        {"a SOPK move form", {SopkWord(0x000, 0, 0x1234)}, 1u},
+        {"a VOP3 form with no literal", Vop3Words(0x14b, 2, 0, 1, 2), 2u},
+        {"a VOP3 form with a literal source", vop3_literal, 3u},
+    };
+    for (const Case& one : cases) {
+        const auto insts = Decode(one.words);
+        if (!insts.has_value() || insts->empty()) {
+            Fail(std::string(one.what) + " did not decode at all");
+            continue;
+        }
+        Report(insts->front().words.size() == one.expected,
+               std::string(one.what) + " took " + std::to_string(insts->front().words.size()) +
+                   " words and the encoding asks for " + std::to_string(one.expected));
+    }
+
+    // The two forms the tail rule turns on: `_mk` puts its literal second and
+    // `_ak` third, so the literal has to land in the operand the form names.
+    const auto mk = Decode({Vop2Word(0x020, 2, 3, 0), 0x40490FDBu});
+    if (mk.has_value() && !mk->empty()) {
+        const auto fields = DecodeFields(mk->front());
+        const ValuFields* valu = Valu(fields);
+        if (valu != nullptr && valu->src.size() == 3) {
+            Report(valu->src[1].kind == Operand::Kind::Literal &&
+                       valu->src[1].literal == 0x40490FDBu,
+                   "v_madmk_f32 did not take its literal as the second operand");
+        } else {
+            Fail("v_madmk_f32 did not decode to three sources");
+        }
+    }
+    const auto ak = Decode({Vop2Word(0x021, 2, 3, 0), 0x40490FDBu});
+    if (ak.has_value() && !ak->empty()) {
+        const auto fields = DecodeFields(ak->front());
+        const ValuFields* valu = Valu(fields);
+        if (valu != nullptr && valu->src.size() == 3) {
+            Report(valu->src[2].kind == Operand::Kind::Literal &&
+                       valu->src[2].literal == 0x40490FDBu,
+                   "v_madak_f32 did not take its literal as the third operand");
+        } else {
+            Fail("v_madak_f32 did not decode to three sources");
+        }
+    }
+}
+
+int Run(int argc, char** argv) {
+    const std::string root = argc > 1 ? std::string(argv[1]) : std::string(BLACKWALL_SOURCE_DIR);
+    const std::string manifest_path = root + "/tools/isa_coverage_manifest.txt";
+    const std::string header_path = root + "/src/gpu/rdna2_opcodes.h";
+
+    const Manifest manifest = ReadManifest(manifest_path);
+    const std::map<std::string, Table> tables = ParseTables(ReadFile(header_path));
+    if (tables.empty()) Fail("no opcode table could be read out of " + header_path);
+    Report(!manifest.modeled.empty(), "the manifest declares no modelled family");
+
+    CheckInventory(manifest, tables);
+    CheckAbsentForms(manifest, tables);
+    CheckSdwa();
+    CheckDpp();
+    CheckMimgNsa();
+    CheckAtcProbe();
+    CheckBvh();
+    CheckTailDwords();
+
+    if (!g_failures.empty()) {
+        for (const std::string& failure : g_failures) {
+            std::cerr << "[test_rdna2_isa_coverage] " << failure << "\n";
+        }
+        std::cerr << "[test_rdna2_isa_coverage] " << g_failures.size()
+                  << " coverage check(s) failed\n";
+        return 1;
+    }
+    std::cout << "[test_rdna2_isa_coverage] " << manifest.modeled.size()
+              << " families modelled, " << manifest.absent.size()
+              << " form(s) recorded as absent, " << manifest.foreign.size()
+              << " recorded as foreign to this ISA\n";
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) { return Run(argc, argv); }

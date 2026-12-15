@@ -1,0 +1,76 @@
+# Blackwall RDNA2 ISA coverage manifest - issue #344.
+#
+# One source of truth for "which encoding families does the decoder model, and
+# which does it deliberately not model yet".  Two readers keep it honest:
+#
+#   tools/isa_coverage_check.py           compares it with AMD's public
+#                                         machine-readable RDNA2 ISA spec (XML)
+#                                         when a copy of that spec is supplied.
+#   tests/test_rdna2_isa_coverage.cpp     pins it against the tables the decoder
+#                                         actually compiles, so a table edit, a
+#                                         new family or a closed gap fails loudly.
+#
+# Format, one directive per line, `#` starts a comment, fields are
+# whitespace-separated:
+#
+#   modeled <spec-family> <table> <count> <Encoding>
+#       The decoder models this encoding family.  <spec-family> is the family
+#       name the ISA spec's XML files are named after and the name the
+#       comparison tool matches on; <table> is the opcode table the family is
+#       read from (`-` when the family is a single hardcoded form with no
+#       table); <count> is the exact number of entries that table must hold;
+#       <Encoding> is the decoder's own enumerator for the family.
+#
+#   absent <instruction> <reason>
+#       A form the ISA describes and the decoder does not model.  The reason
+#       says why, so closing the gap is a deliberate edit of this line.
+#
+#   foreign <field> <reason>
+#       An encoding outside the RDNA2 ISA that the decoder is not meant to
+#       decode at all.  Listed so the comparison tool can tell "not ours to
+#       model" apart from "we missed it".
+#
+# A change here is a coverage decision and belongs in the same commit as the
+# decoder change it describes.  Cite-Never-Copy (CONTRIBUTING.md section 4):
+# the family and instruction names below are facts about the encoding, not text
+# copied from the specification.
+
+# --- modeled: the twenty encoding families the decoder resolves -------------
+modeled sop2    SOP2    51  Sop2
+modeled sopk    SOPK    27  Sopk
+modeled sop1    SOP1    66  Sop1
+modeled sopc    SOPC    18  Sopc
+modeled sopp    SOPP    37  Sopp
+modeled smem    SMEM    84  Smem
+modeled vop2    VOP2    50  Vop2
+modeled vop1    VOP1    81  Vop1
+modeled vopc    VOPC   190  Vopc
+modeled vop3    VOP3   116  Vop3
+modeled vop3p   VOP3P   28  Vop3p
+modeled vintrp  VINTRP   3  Vintrp
+modeled ds      DS     154  Ds
+modeled mubuf   MUBUF   75  Mubuf
+modeled mtbuf   MTBUF   16  Mtbuf
+modeled mimg    MIMG   103  Mimg
+modeled exp     -        1  Exp
+modeled flat    FLAT    54  Flat
+modeled global  GLOBAL  57  Global
+modeled scratch SCRATCH 22  Scratch
+
+# --- absent: forms the ISA describes that the decoder does not model --------
+#
+# The family: the BVH stack the ray-tracing traversal keeps in LDS.  The names
+# below are recorded from the ISA's ray-tracing section; the comparison tool
+# re-derives them from the spec XML whenever a copy is supplied, so a spelling
+# that turns out wrong is reported there and corrected here.
+absent ds_bvh_stack_rtn_b32                 BVH stack pop, returns the popped value
+absent ds_bvh_stack_push4_pop1_rtn_b32      BVH stack push of four lanes, one pop
+absent ds_bvh_stack_push8_pop1_rtn_b32      BVH stack push of eight lanes, one pop
+absent ds_bvh_stack_push8_pop2_rtn_b32      BVH stack push of eight lanes, two pops
+
+# --- foreign: encodings outside the RDNA2 ISA ------------------------------
+#
+# The dual-issue encodings arrive with the generation after this one and carry
+# two operations in one instruction word; nothing in the RDNA2 ISA needs them.
+foreign vopd    dual-issue encoding of the generation after RDNA2
+foreign vop3px2 paired VOP3P encoding of the generation after RDNA2
