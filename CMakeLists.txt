@@ -972,6 +972,7 @@ if(NOT WIN32)
         src/kernel/xmem_sections.cpp
         src/kernel/xmem_dirty_watch.cpp
         src/kernel/xmem_section_promotion.cpp
+        src/core/memory_hotspots.cpp
         src/core/status.cpp
     )
     target_include_directories(test_xmem_mapping_host PRIVATE
