@@ -16,6 +16,7 @@
 #include "blackwall/runtime/crash_symbolizer.h"
 #include "blackwall/runtime/guest_breakpoints.h"
 #include "blackwall/runtime/guest_reg_probe.h"
+#include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/throw_info.h"
 
 #if defined(_WIN32)
@@ -533,6 +534,10 @@ std::string FormatCrashReport(const std::string& context, const void* exception_
     // What the run was doing when it got here: the in-process start-up trace,
     // when it is armed. A run without the switch appends nothing.
     text += FormatBootTrace();
+    // Issue #423: the ranked stub and COM slot impact summary, when the gate is
+    // on and something was counted. Capped rows so the last-chance report stays
+    // inside the filter's own buffer. A run without the gate appends nothing.
+    text += FormatGlobalImpactSummary(8);
     return text;
 }
 

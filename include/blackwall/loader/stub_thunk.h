@@ -58,8 +58,9 @@ public:
     // makes that call look like a hit of the image that is gone.
     void Reset();
 
-    // Called from generated x86-64 trampolines.
-    uint64_t Dispatch(uint32_t stub_id, const uint64_t* args4);
+    // Called from generated x86-64 trampolines. `caller_address` is the guest
+    // return address the trampoline read off its own frame; zero when unknown.
+    uint64_t Dispatch(uint32_t stub_id, const uint64_t* args4, uintptr_t caller_address = 0);
 
 private:
     static constexpr size_t kSlotSize = 64;

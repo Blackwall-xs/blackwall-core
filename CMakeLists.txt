@@ -196,6 +196,7 @@ add_library(blackwall_core STATIC
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
     src/runtime/diagnose_command.cpp
+    src/runtime/impact_counter.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -934,6 +935,7 @@ endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
+blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
 # are pinned to them here. blackwall_core keeps the flags off for the rest of the
 # tree on purpose; see the Warnings section at the top of this file.
@@ -1298,6 +1300,11 @@ blackwall_enable_warnings(test_diag_mcp)
 # test feeds is the same text the tracer writes.
 blackwall_add_test(test_diagnose_report tests/test_diagnose_report.cpp)
 blackwall_enable_warnings(test_diagnose_report)
+# Issue #423: the stub and COM slot impact counter's aggregation, ranking and
+# summary text, plus its crash-report hand-off. Pure logic, no boot and no
+# device.
+blackwall_add_test(test_impact_counter tests/test_impact_counter.cpp)
+blackwall_enable_warnings(test_impact_counter)
 # The range decoder and the spectral synthesis are compiled into the test as well
 # as into the shim: the test drives the decoder's own classes (the encoder that
 # pins the arithmetic down lives in the test), which a DLL does not export.
