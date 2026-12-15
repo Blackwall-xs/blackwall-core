@@ -3,6 +3,7 @@
 
 #include "blackwall/gpu/coherence.h"
 
+#include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/xmemory.h"
 
 #include <algorithm>
@@ -67,8 +68,12 @@ Status WriteWatch::Allocate(size_t size) {
     if (size == 0) {
         return Status::Error(StatusCode::InvalidArgument, "A watched region needs a size");
     }
-    void* memory = VirtualAlloc(nullptr, size, kMemReserve | kMemCommit | kMemWriteWatch,
-                                PAGE_READWRITE);
+    void* memory = nullptr;
+    {
+        MemoryStallTimer timer(MemoryStallKind::Map);
+        memory = VirtualAlloc(nullptr, size, kMemReserve | kMemCommit | kMemWriteWatch,
+                              PAGE_READWRITE);
+    }
     if (!memory) {
         return Status::Error(StatusCode::OutOfMemory, "The watched memory could not be allocated");
     }
@@ -118,12 +123,25 @@ Status WriteWatch::ReadRanges(bool reset, std::vector<DirtyRange>& out) {
     // already owned by the next take. Without it the caller only asks what is
     // pending, and the writes stay for the take.
     const ULONG flags = reset ? WRITE_WATCH_FLAG_RESET : 0u;
-    if (GetWriteWatch(flags, base_, size_, addresses.data(), &count,
-                      &granularity) != 0) {
+    UINT watch_result = 0;
+    {
+        MemoryStallTimer timer(MemoryStallKind::WriteWatch);
+        watch_result = GetWriteWatch(flags, base_, size_, addresses.data(), &count,
+                                     &granularity);
+    }
+    if (watch_result != 0) {
         return Status::Error(StatusCode::InvalidArgument, "The watch could not be read");
     }
     if (count == 0) {
         return Status::Ok();
+    }
+    // Issue #425: the host's MEM_WRITE_WATCH answer is the dirty-page volume
+    // of this region since the last reset. A peek leaves the watch armed, so
+    // it is not recorded twice.
+    if (reset) {
+        MemoryHotspotProfiler::Instance().RecordDirtyPages(
+            reinterpret_cast<uintptr_t>(base_), static_cast<uint64_t>(count),
+            static_cast<uint64_t>(count) * kPageSize);
     }
     // The pages are the units the host reports; a range of the region is
     // the pages that were written, joined where they follow each other.
@@ -207,7 +225,7 @@ Status ShadowBuffers::Acquire(uint64_t guest_va, uint64_t size, uint32_t* out_ha
         return Status::Error(StatusCode::InvalidArgument, "A shadow needs an address and a size");
     }
     const size_t shard = WriteWatchShardOf(guest_va);
-    std::lock_guard<std::mutex> lock(mutex_[shard]);
+    TimedMutexLock lock(mutex_[shard], MemoryStallKind::LockWait);
     if (Entry* existing = Find(guest_va)) {
         if (out_handle) {
             *out_handle = existing->handle;
@@ -235,7 +253,7 @@ Status ShadowBuffers::Acquire(uint64_t guest_va, uint64_t size, uint32_t* out_ha
 Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>& out) {
     out.clear();
     const size_t shard = WriteWatchShardOf(guest_va);
-    std::lock_guard<std::mutex> lock(mutex_[shard]);
+    TimedMutexLock lock(mutex_[shard], MemoryStallKind::LockWait);
     Entry* entry = Find(guest_va);
     if (!entry) {
         return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
@@ -276,12 +294,19 @@ Status ShadowBuffers::TakeDirtyRanges(uint64_t guest_va, std::vector<DirtyRange>
         joined.swap(watched);
     }
     out = watched;
+    uint64_t upload_bytes = 0;
+    for (const DirtyRange& range : out) {
+        upload_bytes += range.size;
+    }
+    if (upload_bytes != 0) {
+        MemoryHotspotProfiler::Instance().RecordUploadBytes(upload_bytes);
+    }
     return Status::Ok();
 }
 
 Status ShadowBuffers::MarkDirty(uint64_t guest_va, uint64_t offset, uint64_t size) {
     const size_t shard = WriteWatchShardOf(guest_va);
-    std::lock_guard<std::mutex> lock(mutex_[shard]);
+    TimedMutexLock lock(mutex_[shard], MemoryStallKind::LockWait);
     Entry* entry = Find(guest_va);
     if (!entry) {
         return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
@@ -296,7 +321,7 @@ Status ShadowBuffers::MarkDirty(uint64_t guest_va, uint64_t offset, uint64_t siz
 
 Status ShadowBuffers::ReadBack(uint64_t guest_va, uint64_t offset, uint64_t size, void* dst) {
     const size_t shard = WriteWatchShardOf(guest_va);
-    std::lock_guard<std::mutex> lock(mutex_[shard]);
+    TimedMutexLock lock(mutex_[shard], MemoryStallKind::LockWait);
     Entry* entry = Find(guest_va);
     if (!entry) {
         return Status::Error(StatusCode::NotFound, "There is no shadow of that memory");
@@ -309,6 +334,7 @@ Status ShadowBuffers::ReadBack(uint64_t guest_va, uint64_t offset, uint64_t size
     }
     std::memcpy(dst, static_cast<const uint8_t*>(entry->watch->base()) + offset,
                 static_cast<size_t>(size));
+    MemoryHotspotProfiler::Instance().RecordReadbackBytes(size);
     return Status::Ok();
 }
 

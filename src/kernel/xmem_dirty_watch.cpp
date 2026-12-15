@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "blackwall/kernel/xmem_dirty_watch.h"
+#include "blackwall/core/memory_hotspots.h"
 #include "blackwall/loader/console_insn.h"
 
 #include <algorithm>
@@ -271,6 +272,8 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
     // the next stripe. A write landing in a stripe the walk has finished with
     // faults again there and belongs to the next answer, exactly as a write
     // landing after the whole take always has.
+    uint64_t dirty_pages = 0;
+    uint64_t protect_ns = 0;
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         WatchShard& shard = WatchShards()[shard_index];
         std::lock_guard<std::mutex> lock(shard.mutex);
@@ -283,11 +286,22 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
             // point faults again and belongs to the next answer, so no write
             // is lost and none is reported twice.
             DWORD previous = 0;
+            const uint64_t protect_start = MemoryHotspotNowNs();
             if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
                 PageFailures().fetch_add(1, std::memory_order_relaxed);
             }
+            protect_ns += MemoryHotspotNowNs() - protect_start;
+            ++dirty_pages;
             out_indices.push_back(entry.index);
         }
+    }
+    // Issue #425: the take is the one place that knows how many pages of this
+    // region were dirty since the last ask, so the per-region rate and the
+    // re-arm cost are recorded here, once per take and never per page.
+    if (dirty_pages != 0) {
+        MemoryHotspotProfiler::Instance().RecordStall(MemoryStallKind::Protect, protect_ns);
+        MemoryHotspotProfiler::Instance().RecordDirtyPages(
+            token, dirty_pages, dirty_pages * static_cast<uint64_t>(kWatchPageBytes));
     }
     // The re-armed pages just went read-only under every thread's feet.
     blackwall::console_insn::InvalidatePermissionCache();
