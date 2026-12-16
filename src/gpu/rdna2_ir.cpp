@@ -5,12 +5,42 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <optional>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace blackwall::rdna2 {
+
+// ---------------------------------------------------------------------------
+// 0. The entry-edge phi wiring switch (stage i354)
+// ---------------------------------------------------------------------------
+
+bool EntryPhiWiringSwitchIsOn(const char* value) noexcept {
+    // Opt-in: the one exact value "1" arms the wiring.  Everything else,
+    // including a value that only starts with a 1 or carries spaces, leaves the
+    // SSA renaming exactly as it was.
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool EntryPhiWiringEnabled() noexcept {
+    // Read on every call rather than cached: a test that flips the variable in
+    // its own process must see the flip, and one environment read per lift is
+    // not the switched-off path's cost to hide.
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kEntryPhiWiringEnvVar) != 0) {
+        value = nullptr;
+    }
+    const bool enabled = EntryPhiWiringSwitchIsOn(value);
+    std::free(value);
+    return enabled;
+#else
+    return EntryPhiWiringSwitchIsOn(std::getenv(kEntryPhiWiringEnvVar));
+#endif
+}
 
 namespace {
 
@@ -1088,22 +1118,29 @@ void RemoveTrivialPhis(std::vector<IrBlock>& blocks, uint32_t num_values) {
             for (auto& phi : block.phis) {
                 Value only = kNoValue;
                 bool non_trivial = false;
-                for (Value a : phi.args) {
+                // One incoming value: an argument of the phi, or the entry edge's
+                // value when the phi carries one.
+                auto consider = [&](Value a) {
                     const Value r = find_root(a);
                     // An argument nobody supplies keeps the phi where it is: the
                     // incoming value is unread on that edge, and the lowering
                     // answers it with a constant of the phi's own type.
                     if (r == kNoValue) {
                         non_trivial = true;
-                        break;
+                        return;
                     }
-                    if (r == phi.value || r == only) continue;
+                    if (r == phi.value || r == only) return;
                     if (only != kNoValue) {
                         non_trivial = true;
-                        break;
+                        return;
                     }
                     only = r;
+                };
+                for (Value a : phi.args) {
+                    consider(a);
+                    if (non_trivial) break;
                 }
+                if (!non_trivial && phi.entry_arg != kNoValue) consider(phi.entry_arg);
                 if (non_trivial || only == kNoValue) {
                     kept.push_back(std::move(phi));
                 } else {
@@ -1118,6 +1155,7 @@ void RemoveTrivialPhis(std::vector<IrBlock>& blocks, uint32_t num_values) {
     for (auto& block : blocks) {
         for (auto& phi : block.phis) {
             for (Value& a : phi.args) a = find_root(a);
+            if (phi.entry_arg != kNoValue) phi.entry_arg = find_root(phi.entry_arg);
         }
         for (auto& inst : block.insts) {
             for (auto& [r, v] : inst.reads) v = find_root(v);
@@ -1295,6 +1333,10 @@ Status BuildSsaIr(
         return kNoValue;
     };
 
+    // Stage i354: whether the program's first block keeps the state the program
+    // entered it with when that block is also reached by an edge (a loop whose
+    // back edge lands on the program's own first block).  Read once per build.
+    const bool entry_edge_wiring = EntryPhiWiringEnabled();
     for (size_t b : order) {
         current.fill(kNoValue);
         auto& block = blocks[b];
@@ -1302,6 +1344,22 @@ Status BuildSsaIr(
             if (block.preds.empty()) {
                 const Value v = new_value();
                 out_program.inputs.emplace_back(r, v);
+                current[RegIndex(r)] = v;
+            } else if (entry_edge_wiring && b == 0u) {
+                // The program starts in block 0, so a register live in here is
+                // read from the state the program started with and from every
+                // predecessor edge alike.  The block holds a phi whose entry
+                // incoming is the program input; the per-predecessor incoming
+                // values are filled in by the second pass below, once every
+                // block has been renamed.
+                const Value in = new_value();
+                out_program.inputs.emplace_back(r, in);
+                const Value v = new_value();
+                Phi phi{};
+                phi.reg = r;
+                phi.value = v;
+                phi.entry_arg = in;
+                block.phis.push_back(std::move(phi));
                 current[RegIndex(r)] = v;
             } else if (block.preds.size() == 1u) {
                 current[RegIndex(r)] = lookup_out(block.preds[0], r);

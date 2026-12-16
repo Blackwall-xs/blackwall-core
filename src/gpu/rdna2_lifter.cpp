@@ -2694,10 +2694,25 @@ Status LiftRdna2ToDxil(
         regs.push_back(reg);
         return static_cast<uint32_t>(regs.size() - 1u);
     };
+    // Stage i354: a program whose first block is also reached by an edge (a loop
+    // whose back edge lands on the program's own first block) has an entry edge
+    // that is not a predecessor edge.  The entry-edge phi wiring gives that edge
+    // a value on every such phi, and the module gives it a block to name: a
+    // prologue emitted ahead of every guest block, so it is the function's entry
+    // block and its one edge is the entry edge.  Off by default (the switch is
+    // read once per lift); with the switch off no prologue is emitted and the
+    // module is byte for byte the one the lift wrote before.
+    const bool entry_edge_wiring =
+        EntryPhiWiringEnabled() && !ir.blocks.empty() && !ir.blocks[0].preds.empty();
     std::vector<size_t> dxil_blocks;
     dxil_blocks.reserve(ir.blocks.size());
+    size_t entry_prologue = SIZE_MAX;
+    if (entry_edge_wiring) entry_prologue = mod.NewBlock();
     for (size_t i = 0; i < ir.blocks.size(); ++i) {
         dxil_blocks.push_back(mod.NewBlock());
+    }
+    if (entry_prologue != SIZE_MAX) {
+        mod.Terminate(entry_prologue, dxil::Term::Br(dxil_blocks[0]));
     }
 
     // The values the lowering has produced, keyed by the SSA value and by the
@@ -6668,8 +6683,10 @@ Status LiftRdna2ToDxil(
         ring = binding_handles ? waterfall.LoopOfBlock(b) : nullptr;
         if (is_amplification && as_payload_dwords > 0u && b == 0u) {
             // A static slot in the entry block, which is where DXIL's validator
-            // wants an alloca.
-            as_payload_ptr = mod.EmitAlloca(cur, as_payload_ty);
+            // wants an alloca: the prologue when there is one, since that is the
+            // function's entry block then.
+            as_payload_ptr = mod.EmitAlloca(
+                entry_prologue != SIZE_MAX ? entry_prologue : cur, as_payload_ty);
         }
         if (is_mesh && b == 0u) {
             // The mesh prologue: the declared maxima as the group's counts,
@@ -11508,6 +11525,13 @@ Status LiftRdna2ToDxil(
             }
             incoming.emplace_back(known->second, edge_block);
         }
+        // The entry edge into a guarded header that is the program's first block:
+        // the count starts at zero there, the same value any other loop's entry
+        // edge carries.  The prologue is that header's predecessor in the module,
+        // so the counter phi names it.
+        if (entry_prologue != SIZE_MAX && header == 0u) {
+            incoming.emplace_back(mod.I32(0u), entry_prologue);
+        }
         mod.SetPhi(loop_counter[header], std::move(incoming));
     }
 
@@ -11530,6 +11554,21 @@ Status LiftRdna2ToDxil(
                     inc.emplace_back(get_val(phi.args[k], pty),
                                      carried_edge_block(edge != edge_end.end() ? edge->second
                                                                                : block_end[pred]));
+                }
+                // i354: the entry edge of a program whose first block is also
+                // reached by an edge.  Its value is the one the program started
+                // with - the program input the IR named as the phi's entry
+                // incoming - and its predecessor in the module is the prologue.
+                // A phi without an entry incoming (the switch flipped between
+                // the IR build and the lift) still gets the edge, with the
+                // constant this emitter answers an unresolved value with, so the
+                // phi keeps one incoming per predecessor the module has.
+                if (entry_prologue != SIZE_MAX && b == 0u) {
+                    const dxil::V entered = phi.entry_arg != kNoValue
+                                                ? get_val(phi.entry_arg, pty)
+                                                : ((pty == i1_t) ? mod.Bool(false)
+                                                                 : mod.I32(0));
+                    inc.emplace_back(entered, entry_prologue);
                 }
                 // Stage F45: the exit block's phi for a recovered reduction's
                 // accumulator takes the reduced value down every edge, because

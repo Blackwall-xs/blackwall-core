@@ -17,6 +17,19 @@ namespace blackwall::rdna2 {
 inline constexpr uint8_t kRegM0 = 124;
 inline constexpr uint8_t kRegParked = 128;
 
+// The switch that arms the entry-edge phi wiring (stage i354): a program whose
+// first block is also reached by an edge keeps the value the program entered
+// the block with.  Off by default; only the exact value "1" turns it on, and
+// the variable is read on every call so a test can flip it in-process.
+inline constexpr const char* kEntryPhiWiringEnvVar = "BLACKWALL_LOOP_PHI_WIRING";
+
+/// Whether an environment value arms the entry-edge phi wiring: the exact
+/// string "1" and nothing else.
+bool EntryPhiWiringSwitchIsOn(const char* value) noexcept;
+
+/// The switch as the process environment holds it, read fresh on every call.
+bool EntryPhiWiringEnabled() noexcept;
+
 using Value = uint32_t;
 inline constexpr Value kNoValue = std::numeric_limits<uint32_t>::max();
 
@@ -67,6 +80,13 @@ struct Phi {
     Reg reg{};
     Value value = kNoValue;
     std::vector<Value> args;  // One per predecessor in IrBlock::preds order
+    // The value the program enters the block with, for the program's first block
+    // when that block also has predecessors (a loop whose back edge lands on the
+    // program's own first block).  The entry edge is not a predecessor edge and
+    // has no block to name, so it is carried here beside `args`; kNoValue for
+    // every other phi.  Off by default behind BLACKWALL_LOOP_PHI_WIRING=1, and
+    // kNoValue everywhere while the switch is off (stage i354).
+    Value entry_arg = kNoValue;
 };
 
 struct IrInst {

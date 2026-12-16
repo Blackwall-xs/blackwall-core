@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -43,7 +44,10 @@ constexpr uint32_t kSop1AndSaveexecB32 = 0x03C;
 constexpr uint32_t kSop1SetpcB64 = 0x020;
 constexpr uint32_t kSopcCmpEqU32 = 0x006;
 constexpr uint32_t kSopcCmpLtU32 = 0x00A;
+constexpr uint32_t kSopcCmpLgU64 = 0x013;
+constexpr uint32_t kSop2AddU32 = 0x000;
 constexpr uint32_t kSop2AddI32 = 0x002;
+constexpr uint32_t kSop2AddcU32 = 0x004;
 constexpr uint32_t kSop2AndB32 = 0x00E;
 constexpr uint32_t kVop1MovB32 = 0x001;
 // An inline constant: 128 + n is the integer n, so 128 is zero and 193 is -1.
@@ -571,6 +575,105 @@ bool LiftValidates(const std::vector<uint8_t>& code, const char* what) {
     return LiftValidates(PixelProgram(code), what);
 }
 
+/// Runs one already-lifted container through dxil.dll, when the validator is
+/// present, and counts it in the modules the run checked.
+bool ModuleValidates(const std::vector<uint8_t>& dxbc, const char* what) {
+    const blackwall::dxil::DxilValidationResult vr =
+        blackwall::dxil::ValidateDxbcContainer(dxbc);
+    if (vr.available) ++validated_modules;
+    if (vr.available && !vr.passed) {
+        std::cerr << "[test_rdna2_cfg] " << what << " DXIL validation error: " << vr.error
+                  << "\n";
+        return false;
+    }
+    return true;
+}
+
+/// Flips the entry-edge phi wiring switch in this process's environment, which
+/// is the one the builder and the lifter read.  An empty value removes the
+/// variable on Windows, which is what `_putenv_s` does, so absent and empty
+/// answer the same.
+void SetEntryPhiSwitch(const char* value) {
+#if defined(_MSC_VER)
+    _putenv_s(blackwall::rdna2::kEntryPhiWiringEnvVar, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(blackwall::rdna2::kEntryPhiWiringEnvVar);
+    } else {
+        setenv(blackwall::rdna2::kEntryPhiWiringEnvVar, value, 1);
+    }
+#endif
+}
+
+/// A loop whose header is the program's own first block (the back edge lands on
+/// offset 0) and whose carried counter is read before it is written there, so
+/// the counter is live in at the entry block from both the program entry and
+/// the back edge:
+///
+///   header: s1 += 1; scc = (s1 < 8); if (!scc) goto exit
+///           v0 = s1; goto header
+///   exit:   exp mrt0, v0
+std::vector<uint8_t> EntryHeaderLoopCode() {
+    Asm a;
+    const size_t header = a.pc();              // offset 0
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(1));    // s1 = s1 + 1, read before written
+    a.sopc(kSopcCmpLtU32, 1u, Inline(8));      // scc = s1 < 8
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 1u);               // v0 = s1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The same shape with a 64-bit pair carried: the pair is compared before it is
+/// advanced, so both halves are live in at the entry block from the program
+/// entry and from the back edge:
+///
+///   header: scc = (s[0:1] != s[2:3]); if (!scc) goto exit      ; s[2:3] = (1, 0)
+///           v0 = s0
+///           s0 += 1; s1 += carry
+///           goto header
+///   exit:   exp mrt0, v0
+std::vector<uint8_t> EntryHeaderPairCode(bool pixel_export = true) {
+    Asm a;
+    const size_t header = a.pc();              // offset 0
+    a.sop1(kSop1MovB32, 2u, Inline(1));        // s2 = 1
+    a.sop1(kSop1MovB32, 3u, Inline(0));        // s3 = 0
+    a.sopc(kSopcCmpLgU64, 0u, 2u);             // scc = s[0:1] != s[2:3]
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 0u);               // v0 = s0
+    a.sop2(kSop2AddU32, 0u, 0u, Inline(1));    // s0 += 1, carry in SCC
+    a.sop2(kSop2AddcU32, 1u, 1u, Inline(0));   // s1 += carry
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    if (pixel_export) a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The phi a block holds for register `reg`, or null.
+const blackwall::rdna2::Phi* PhiOf(const blackwall::rdna2::IrBlock& block,
+                                   blackwall::rdna2::Reg reg) {
+    for (const auto& phi : block.phis) {
+        if (phi.reg == reg) return &phi;
+    }
+    return nullptr;
+}
+
+/// The SSA value an instruction reads from scalar register `reg`, or kNoValue.
+blackwall::rdna2::Value ReadOf(const blackwall::rdna2::IrInst& inst, uint8_t reg) {
+    for (const auto& [r, v] : inst.reads) {
+        if (r.kind == blackwall::rdna2::Reg::Kind::S && r.index == reg) return v;
+    }
+    return blackwall::rdna2::kNoValue;
+}
+
 }  // namespace
 
 int main() {
@@ -1014,10 +1117,173 @@ int main() {
                  (1u << 24));
     }
 
+    // 11. i354: the entry-edge phi wiring.  A program whose first block is also
+    //     reached by an edge (a loop whose back edge lands on offset 0) keeps the
+    //     state the program entered it with: the entry block's live-in registers
+    //     get a phi whose entry incoming is the program input, and the module
+    //     gives that edge a prologue block to name.  Class B: off by default
+    //     behind BLACKWALL_LOOP_PHI_WIRING, read fresh per call.
+    {
+        using namespace blackwall::rdna2;
+        // The switch: the exact value "1" and nothing else.
+        SX_CHECK(EntryPhiWiringSwitchIsOn("1"));
+        SX_CHECK(!EntryPhiWiringSwitchIsOn(""));
+        SX_CHECK(!EntryPhiWiringSwitchIsOn(nullptr));
+        SX_CHECK(!EntryPhiWiringSwitchIsOn("0"));
+        SX_CHECK(!EntryPhiWiringSwitchIsOn("11"));
+        SX_CHECK(!EntryPhiWiringSwitchIsOn(" 1"));
+        SX_CHECK(!EntryPhiWiringSwitchIsOn("1 "));
+        SX_CHECK(!EntryPhiWiringSwitchIsOn("true"));
+        SetEntryPhiSwitch(nullptr);
+        SX_CHECK(!EntryPhiWiringEnabled());
+        SetEntryPhiSwitch("0");
+        SX_CHECK(!EntryPhiWiringEnabled());
+        SetEntryPhiSwitch("11");
+        SX_CHECK(!EntryPhiWiringEnabled());
+        SetEntryPhiSwitch(nullptr);
+
+        // Switch off: a loop whose entry block has no predecessor is lifted byte
+        // for byte as it was, whether the switch is unset, is some value that is
+        // not "1", or is on.  The switch only reaches a program that needs the
+        // entry edge.
+        const std::vector<uint8_t> folded = FoldedConditionLoopCode();
+        std::vector<uint8_t> unset_module, zero_module, on_module;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(folded), unset_module).ok());
+        SetEntryPhiSwitch("0");
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(folded), zero_module).ok());
+        SX_CHECK(zero_module == unset_module);
+        SetEntryPhiSwitch("1");
+        SX_CHECK(EntryPhiWiringEnabled());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(folded), on_module).ok());
+        SX_CHECK(on_module == unset_module);
+        SX_CHECK(ModuleValidates(on_module, "the ordinary loop with the switch on"));
+
+        // The two entry-header programs, the counter and the carried pair.
+        const std::vector<uint8_t> counter_code = EntryHeaderLoopCode();
+        const std::vector<uint8_t> pair_code = EntryHeaderPairCode();
+
+        // Switch off: the defect the switch answers.  The entry block has one
+        // predecessor, which the reverse postorder has not renamed yet, so the
+        // live-in register's reads carry no value at all, and no phi exists to
+        // hold the state the program entered with.
+        SetEntryPhiSwitch(nullptr);
+        {
+            IrProgram ir;
+            SX_CHECK(BuildSsaIr(counter_code.data(), counter_code.size(), false, 16, ir, 32).ok());
+            SX_CHECK(!ir.blocks.empty() && ir.blocks[0].preds.size() == 1u);
+            SX_CHECK(ir.blocks[0].phis.empty());
+            SX_CHECK(ReadOf(ir.blocks[0].insts[0], 1u) == kNoValue);
+        }
+
+        // Switch on: the same program keeps an entry-edge phi for the register.
+        // Its entry incoming is a program input, its one predecessor edge
+        // carries the increment, and the read the compare uses is that phi, so
+        // the loop's own exit is a real comparison again.
+        SetEntryPhiSwitch("1");
+        {
+            IrProgram ir;
+            SX_CHECK(BuildSsaIr(counter_code.data(), counter_code.size(), false, 16, ir, 32).ok());
+            const Phi* phi = PhiOf(ir.blocks[0], Reg::S(1));
+            SX_CHECK(phi != nullptr);
+            SX_CHECK(phi->entry_arg != kNoValue);
+            bool is_input = false;
+            for (const auto& [reg, value] : ir.inputs) {
+                if (reg == Reg::S(1) && value == phi->entry_arg) is_input = true;
+            }
+            SX_CHECK(is_input);
+            SX_CHECK(phi->args.size() == 1u);
+            // The back edge carries a value of its own, not the phi itself.
+            SX_CHECK(phi->args[0] != phi->value);
+            SX_CHECK(phi->args[0] != kNoValue);
+            SX_CHECK(ReadOf(ir.blocks[0].insts[0], 1u) == phi->value);
+        }
+        {
+            // The carried pair: both halves get an entry-edge phi, the pair's
+            // two values and the two back-edge values are pairwise distinct,
+            // and the compare reads both halves' phis.
+            IrProgram ir;
+            SX_CHECK(BuildSsaIr(pair_code.data(), pair_code.size(), false, 16, ir, 32).ok());
+            const Phi* lo = PhiOf(ir.blocks[0], Reg::S(0));
+            const Phi* hi = PhiOf(ir.blocks[0], Reg::S(1));
+            SX_CHECK(lo != nullptr && hi != nullptr);
+            SX_CHECK(lo->entry_arg != kNoValue && hi->entry_arg != kNoValue);
+            SX_CHECK(lo->value != hi->value);
+            SX_CHECK(lo->entry_arg != hi->entry_arg);
+            SX_CHECK(lo->args.size() == 1u && hi->args.size() == 1u);
+            SX_CHECK(lo->args[0] != hi->args[0]);
+            SX_CHECK(lo->args[0] != lo->value && hi->args[0] != hi->value);
+            // The compare (the third instruction of block 0, after the two
+            // moves that write the mask) reads the phis.
+            const IrInst& compare = ir.blocks[0].insts[2];
+            SX_CHECK(ReadOf(compare, 0u) == lo->value);
+            SX_CHECK(ReadOf(compare, 1u) == hi->value);
+        }
+
+        // The modules.  Switch off, the two entry-header programs are lifted
+        // and kept as the baseline they are today; switch on, the same lifts
+        // produce a distinct module that the validator accepts with the
+        // optimizer off and with it on, and the loop the structuring names is
+        // guarded with a real exit edge on the header.
+        SetEntryPhiSwitch(nullptr);
+        std::vector<uint8_t> counter_off, pair_off;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(counter_code), counter_off).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(pair_code), pair_off).ok());
+        SetEntryPhiSwitch("1");
+        std::vector<uint8_t> counter_on, pair_on;
+        LiftReport counter_report{};
+        LiftReport pair_report{};
+        LiftOptions optimized{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(counter_code), counter_on, optimized,
+                                 &counter_report)
+                     .ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(pair_code), pair_on, optimized, &pair_report)
+                     .ok());
+        SX_CHECK(counter_report.loop_guards == 1u);
+        SX_CHECK(pair_report.loop_guards == 1u);
+        SX_CHECK(counter_on != counter_off);
+        SX_CHECK(pair_on != pair_off);
+        SX_CHECK(ModuleValidates(counter_on, "the entry-header counter loop"));
+        SX_CHECK(ModuleValidates(pair_on, "the entry-header pair loop"));
+
+        // The same entry-header loop as a compute shader: the guard uses that
+        // stage's own counter cap, and the module validates with its prologue.
+        {
+            LiftReport cs_report{};
+            std::vector<uint8_t> cs_module;
+            SX_CHECK(LiftRdna2ToDxil(ComputeProgram(EntryHeaderPairCode(false)), cs_module,
+                                 optimized, &cs_report)
+                         .ok());
+            SX_CHECK(cs_report.loop_guards == 1u);
+            SX_CHECK(cs_report.loop_counter_cap == DefaultLoopCounterCap(HwStage::Cs));
+            SX_CHECK(cs_report.loop_counter_cap > pair_report.loop_counter_cap);
+            SX_CHECK(ModuleValidates(cs_module, "the entry-header pair loop as compute"));
+        }
+
+        // The same two programs with the optimizer off: the module the
+        // translator emits is valid on its own, before any fold.
+        LiftOptions unoptimized{};
+        unoptimized.optimize = false;
+        std::vector<uint8_t> counter_plain, pair_plain;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(counter_code), counter_plain, unoptimized).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(pair_code), pair_plain, unoptimized).ok());
+        SX_CHECK(counter_plain != counter_on);
+        SX_CHECK(pair_plain != pair_on);
+        SX_CHECK(ModuleValidates(counter_plain, "the entry-header counter loop, unoptimized"));
+        SX_CHECK(ModuleValidates(pair_plain, "the entry-header pair loop, unoptimized"));
+
+        // The switch is read fresh per call: leaving it on for the assertions
+        // above and turning it off restores the baseline bytes exactly.
+        SetEntryPhiSwitch(nullptr);
+        std::vector<uint8_t> counter_restored;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(counter_code), counter_restored).ok());
+        SX_CHECK(counter_restored == counter_off);
+    }
+
     std::cout << "[PASS] test_rdna2_cfg (CFG structuring, irreducible loops, bounded "
               << "s_setpc_b64 returns, quad helper lanes and discard, pixel heap-index "
               << "scalarization, bounded loop counters with a real exit edge on every "
-              << "natural loop the structuring names; "
+              << "natural loop the structuring names, entry-edge phi wiring behind its "
+              << "switch; "
               << validated_modules << " modules checked by dxil.dll)\n";
     return 0;
 }
