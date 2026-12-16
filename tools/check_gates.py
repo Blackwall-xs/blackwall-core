@@ -5,8 +5,10 @@
 
 Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
 
-  G1 (hygiene)  : no personal absolute paths, and no forbidden binary or
-                  game-asset files, in the tracked tree.
+  G1 (hygiene)  : no personal absolute paths (a user home path, or any
+                  drive-absolute path outside the drives the tree may name),
+                  and no forbidden binary or game-asset files, in the tracked
+                  tree.
   G2 (docs)     : every relative markdown link resolves to a real file.
   G3 (scripts)  : every tools/*.py parses.
   G4 (status)   : the status artifacts are exactly what a fresh render of
@@ -37,13 +39,36 @@ sys.dont_write_bytecode = True
 
 import generate_status  # noqa: E402  (the status figures G4 checks live in that tool)
 
+# G1 personal-path pattern. A drive-absolute path names a path on the machine
+# that wrote the file, so it is personal unless its drive is one a tracked file
+# may name: C, the system drive the OS and the toolchain live on, and G, Q, X
+# and Z, the virtual drives the runner and its tests mount a title package on.
+# The pattern reads raw file text, so a backslash arrives doubled where a
+# string literal escapes it. A user home path is matched on every drive.
+ALLOWED_DRIVES = "CGQXZ"
 PERSONAL_PATH = re.compile(
-    r"(?i)(?:[A-Z]:[\\/]Users[\\/]|/Users/[A-Za-z0-9._-]+/|/home/[A-Za-z0-9._-]+/)"
+    r"(?i)(?:"
+    r"(?<![A-Za-z0-9])(?![" + ALLOWED_DRIVES + r"]:)[A-Z]:[\\/]"
+    r"|[A-Z]:[\\/]Users[\\/]"
+    r"|/Users/[A-Za-z0-9._-]+/"
+    r"|/home/[A-Za-z0-9._-]+/"
+    r")"
 )
 
 # Documented in this file and in CONTRIBUTING.md, which states the rule, so
 # those two are allowed to contain the pattern.
 PATH_EXCLUSIONS = {"tools/check_gates.py", "CONTRIBUTING.md"}
+
+# Files that carry a personal path the audit (issue #282, item 4) already tracks
+# for scrub, so G1 stays green until that item lands. Each entry leaves with the
+# scrub that removes its path; do not add a file here to silence a new finding.
+PERSONAL_PATH_PENDING = {
+    "docs/plan/tasks/bench/M03-stage4-performance-measurement.md",
+    "docs/plan/tasks/core/N11-gta-vi-title-testing.md",
+    "reports/i344-isa-coverage-report-2026-12-15.md",
+    "reports/i416-vop3-name-resolution-report-2026-12-15.md",
+    "tools/f60_build.sh",
+}
 
 FORBIDDEN_EXTENSIONS = {
     ".exe", ".dll", ".pdb", ".xex", ".xvd", ".wic", ".xvc", ".msi",
@@ -90,7 +115,7 @@ def gate_g1_hits(files):
         if os.path.splitext(rel)[1].lower() in FORBIDDEN_EXTENSIONS:
             failures.append("G1: forbidden binary/game-asset file '%s'" % rel)
             continue
-        if rel in PATH_EXCLUSIONS:
+        if rel in PATH_EXCLUSIONS or rel in PERSONAL_PATH_PENDING:
             continue
         text = read_text(rel)
         if text is None:

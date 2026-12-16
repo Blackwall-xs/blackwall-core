@@ -49,6 +49,35 @@ class TestGateG1(unittest.TestCase):
             path = make_file(directory, "readme.txt", "hello world\n")
             self.assertEqual(check_gates.gate_g1_hits([path]), [])
 
+    def test_drive_absolute_personal_path_detected(self):
+        # Assembled from parts so this test file carries no drive-absolute path
+        # of its own for G1 to find.
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(
+                directory,
+                "notes.txt",
+                "toolchain at D:" + "\\Tools\\cmake.exe\n",
+            )
+            failures = check_gates.gate_g1_hits([path])
+            self.assertEqual(len(failures), 1)
+            self.assertIn("G1: personal path", failures[0])
+
+    def test_virtual_drive_fixture_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "fixture.txt", "mount at G:\\data\\block.rpf\n")
+            self.assertEqual(check_gates.gate_g1_hits([path]), [])
+
+    def test_current_tree_passes(self):
+        previous = os.getcwd()
+        os.chdir(REPO_ROOT)
+        try:
+            files = check_gates.tracked_files()
+            failures = check_gates.gate_g1_hits(files)
+        finally:
+            os.chdir(previous)
+        self.assertGreater(len(files), 0)
+        self.assertEqual(failures, [])
+
     def test_forbidden_extension_detected(self):
         with tempfile.TemporaryDirectory() as directory:
             path = make_file(directory, "blob.exe", "MZ\n")
