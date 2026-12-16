@@ -48,6 +48,42 @@ bool RegisterTaken(const PromotionPlan& plan, const ReflectedBinding& binding) {
     return false;
 }
 
+ReflectedViewShape ShapeFromDxilKind(uint32_t dxil_kind) {
+    switch (static_cast<blackwall::rdna2::ResourceKind>(dxil_kind)) {
+        case blackwall::rdna2::ResourceKind::kCbuffer:
+            return ReflectedViewShape::kConstantBuffer;
+        case blackwall::rdna2::ResourceKind::kRawBuffer:
+            return ReflectedViewShape::kRawBuffer;
+        case blackwall::rdna2::ResourceKind::kStructuredBuffer:
+            return ReflectedViewShape::kStructuredBuffer;
+        case blackwall::rdna2::ResourceKind::kTypedBuffer:
+            return ReflectedViewShape::kTypedBuffer;
+        case blackwall::rdna2::ResourceKind::kTexture1D:
+        case blackwall::rdna2::ResourceKind::kTexture2D:
+        case blackwall::rdna2::ResourceKind::kTexture2DMS:
+        case blackwall::rdna2::ResourceKind::kTexture3D:
+        case blackwall::rdna2::ResourceKind::kTextureCube:
+        case blackwall::rdna2::ResourceKind::kTexture1DArray:
+        case blackwall::rdna2::ResourceKind::kTexture2DArray:
+        case blackwall::rdna2::ResourceKind::kTexture2DMSArray:
+        case blackwall::rdna2::ResourceKind::kTextureCubeArray:
+        case blackwall::rdna2::ResourceKind::kTbuffer:
+            return ReflectedViewShape::kTexture;
+        case blackwall::rdna2::ResourceKind::kRtAccelStruct:
+            return ReflectedViewShape::kOther;
+        case blackwall::rdna2::ResourceKind::kUnknown:
+        case blackwall::rdna2::ResourceKind::kSampler:
+            return ReflectedViewShape::kUnknown;
+    }
+    return ReflectedViewShape::kUnknown;
+}
+
+bool ViewSupportsRootDescriptor(const ReflectedBinding& binding) {
+    if (binding.cls != ReflectedClass::kSrv && binding.cls != ReflectedClass::kUav) return true;
+    return binding.view_shape == ReflectedViewShape::kRawBuffer ||
+           binding.view_shape == ReflectedViewShape::kStructuredBuffer;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -76,6 +112,7 @@ const char* PromotionVerdictName(PromotionVerdict verdict) noexcept {
         case PromotionVerdict::kDuplicateRegister: return "duplicate-register";
         case PromotionVerdict::kPromotionLimit: return "promotion-limit";
         case PromotionVerdict::kCostBudget: return "cost-budget";
+        case PromotionVerdict::kViewNotBuffer: return "view-not-buffer";
     }
     return "unknown";
 }
@@ -98,6 +135,8 @@ PromotionPlan PlanRootBindingPromotion(const ReflectedBinding* bindings, size_t 
             verdict = PromotionVerdict::kAlreadyRoot;
         } else if (binding.cls == ReflectedClass::kSampler) {
             verdict = PromotionVerdict::kSampler;
+        } else if (!ViewSupportsRootDescriptor(binding)) {
+            verdict = PromotionVerdict::kViewNotBuffer;
         } else if (binding.count != 1) {
             verdict = PromotionVerdict::kRangeNotSingle;
         } else if (binding.dynamic_index) {
@@ -160,6 +199,7 @@ PromotionPlan PlanRootBindingPromotion(const std::vector<ReflectedBinding>& bind
 }
 
 std::vector<ReflectedBinding> ReflectedBindingsFromLift(
+    const blackwall::rdna2::NativeProgram& program,
     const blackwall::rdna2::ResourceBindings& bindings) {
     std::vector<ReflectedBinding> out;
     out.reserve(bindings.bindings.size());
@@ -182,14 +222,34 @@ std::vector<ReflectedBinding> ReflectedBindingsFromLift(
         reflected.space = binding.space;
         reflected.base_register = binding.lower_bound;
         reflected.count = binding.range;
-        reflected.root_slot = binding.root_slot >= 0
+        const uint32_t slot = binding.root_slot >= 0
                                   ? static_cast<uint32_t>(binding.root_slot)
                                   : kNoRootParameter;
+        reflected.root_slot = slot;
         // The lift declares every binding visible to the whole stage.
         reflected.visibility = 0;
         // The lift states a constant buffer's size in bytes; an SRV or UAV
         // range is left for the caller to size from the resource it names.
         if (reflected.cls == ReflectedClass::kCbv) reflected.byte_size = binding.cbv_size;
+        reflected.view_shape = ShapeFromDxilKind(binding.dxil_kind);
+        reflected.element_type = binding.element_type;
+        reflected.components = binding.components;
+        reflected.stride = binding.stride;
+        // A console root descriptor is already bound directly by the shim, so
+        // promoting it again would add a second host root parameter for the
+        // same view. Only a descriptor-table root is a candidate.
+        if (slot != kNoRootParameter) {
+            for (const blackwall::rdna2::RootLayoutEntry& entry : program.layout) {
+                if (static_cast<uint32_t>(entry.root_slot) != slot) continue;
+                const blackwall::rdna2::RootKind root_kind =
+                    static_cast<blackwall::rdna2::RootKind>(entry.root_type);
+                reflected.already_root =
+                    root_kind == blackwall::rdna2::RootKind::kCbv ||
+                    root_kind == blackwall::rdna2::RootKind::kSrv ||
+                    root_kind == blackwall::rdna2::RootKind::kUav;
+                break;
+            }
+        }
         for (const blackwall::rdna2::DescriptorUse& use : bindings.uses) {
             if (use.binding != static_cast<uint32_t>(i)) continue;
             if (use.dynamic_index) {
@@ -197,7 +257,6 @@ std::vector<ReflectedBinding> ReflectedBindingsFromLift(
                 break;
             }
         }
-        reflected.already_root = false;
         out.push_back(reflected);
     }
     return out;
@@ -324,7 +383,10 @@ void PendingWriteRanges::NoteSync(uint64_t resource, uint64_t offset, uint64_t s
         writes_[kept++] = pending;
     }
     writes_.resize(kept);
-    if (dropped) stats_.syncs += 1;
+    if (dropped) {
+        stats_.syncs += 1;
+        sync_epoch_ += 1;
+    }
 }
 
 void PendingWriteRanges::NoteSyncAll(uint64_t resource) {
@@ -352,8 +414,9 @@ void PendingWriteRanges::Reset() {
     writes_.clear();
     overflowed_ = false;
     stats_ = Stats{};
-    // `sequence_` is left alone: a binding cached against an earlier sequence
-    // must not look newer than a write recorded after this reset.
+    // `sequence_` and `sync_epoch_` are left alone: a binding cached against
+    // an earlier sequence or epoch must not look newer than a write or sync
+    // recorded after this reset.
 }
 
 // ---------------------------------------------------------------------------
@@ -381,6 +444,7 @@ void PromotedBindingCache::Record(uint32_t key, const BindingRange& range,
         existing->range = range;
         existing->pending_sequence = pending.sequence();
         existing->snapshot_generation = snapshot_generation;
+        existing->sync_epoch = pending.sync_epoch();
         existing->gpu_address = gpu_address;
         stats_.recorded += 1;
         return;
@@ -396,6 +460,7 @@ void PromotedBindingCache::Record(uint32_t key, const BindingRange& range,
     entry.range = range;
     entry.pending_sequence = pending.sequence();
     entry.snapshot_generation = snapshot_generation;
+    entry.sync_epoch = pending.sync_epoch();
     entry.gpu_address = gpu_address;
     entries_.push_back(entry);
     stats_.recorded += 1;
@@ -410,6 +475,11 @@ bool PromotedBindingCache::Usable(uint32_t key, const PendingWriteRanges& pendin
     }
     if (entry->snapshot_generation != current_generation) {
         stats_.invalidated_snapshot += 1;
+        stats_.misses += 1;
+        return false;
+    }
+    if (entry->sync_epoch != pending.sync_epoch()) {
+        stats_.invalidated_sync += 1;
         stats_.misses += 1;
         return false;
     }

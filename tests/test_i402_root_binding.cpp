@@ -9,12 +9,13 @@
 // over plain values and touch no host object. Four groups.
 //
 //  * Promotion. Reflected bindings are walked once: a single CBV, SRV or UAV
-//    with a known byte range becomes a root descriptor of its own, and every
-//    refusal names its reason (sampler, multi-descriptor range, dynamic index,
-//    unknown range, already root, duplicate register, promotion limit, cost
-//    budget). The opt-out switch and the cache digest folds are checked on
-//    their own, and the lift's own resolved bindings are driven through the
-//    adapter the reflection path uses.
+//    with a known byte range and a root-compatible buffer shape becomes a root
+//    descriptor of its own, and every refusal names its reason (sampler,
+//    non-buffer view, multi-descriptor range, dynamic index, unknown range,
+//    already root, duplicate register, promotion limit, cost budget). The
+//    opt-out switch and the cache digest folds are checked on their own, and
+//    the lift's own resolved bindings are driven through the adapter the
+//    reflection path uses.
 //  * Same-list writes. The pending-write tracker answers the exact overlap
 //    question at every boundary of a range, coalesces writes that touch, drops
 //    only a write wholly inside a sync, keeps separate resources apart, and
@@ -22,8 +23,9 @@
 //  * Cached promoted bindings. A cached binding is usable only while no
 //    pending write overlaps its range and its CPU snapshot generation is
 //    current; a non-overlapping write or a boundary-touching write leaves it
-//    valid, an overlapping write invalidates it, and the cache's own bound is
-//    an eviction (a miss) and never a stale hit.
+//    valid, an overlapping write invalidates it, a sync that drops a write
+//    advances the epoch and never revalidates the old binding, and the cache's
+//    own bound is an eviction (a miss) and never a stale hit.
 //  * Constant buffer pool. Reuse across lists of one queue type, separation
 //    between queue types, least-recently-used eviction of cached blocks to stay
 //    under the cap, refusal rather than evicting a live block, the per-queue
@@ -78,6 +80,11 @@ ReflectedBinding SingleBinding(ReflectedClass cls, uint32_t space, uint32_t reg,
     binding.base_register = reg;
     binding.count = 1;
     binding.byte_size = byte_size;
+    if (cls == ReflectedClass::kCbv) {
+        binding.view_shape = ReflectedViewShape::kConstantBuffer;
+    } else if (cls == ReflectedClass::kSrv || cls == ReflectedClass::kUav) {
+        binding.view_shape = ReflectedViewShape::kRawBuffer;
+    }
     return binding;
 }
 
@@ -196,6 +203,7 @@ void TestEveryRefusalReasonIsReported() {
         PromotionVerdict::kRangeNotSingle, PromotionVerdict::kDynamicIndex,
         PromotionVerdict::kUnknownRange, PromotionVerdict::kDuplicateRegister,
         PromotionVerdict::kPromotionLimit, PromotionVerdict::kCostBudget,
+        PromotionVerdict::kViewNotBuffer,
     };
     for (size_t i = 0; i < sizeof(verdicts) / sizeof(verdicts[0]); ++i) {
         const char* name = PromotionVerdictName(verdicts[i]);
@@ -440,11 +448,114 @@ void TestOptOutSwitchAndEnvironment() {
     CHECK_EQ(RootBindingPromotionEnabled(), true);
 }
 
+void TestNonBufferViewsStayInDescriptorTables() {
+    // Direct reflection input: a texture SRV, a typed-buffer UAV and an SRV
+    // whose shape is unknown all refuse with the view-shape reason, while a
+    // structured-buffer UAV and a raw-buffer SRV are promoted.
+    std::vector<ReflectedBinding> bindings;
+    {
+        ReflectedBinding binding = SingleBinding(ReflectedClass::kSrv, 0, 0, 4096);
+        binding.view_shape = ReflectedViewShape::kTexture;
+        bindings.push_back(binding);
+    }
+    {
+        ReflectedBinding binding = SingleBinding(ReflectedClass::kUav, 0, 1, 1024);
+        binding.view_shape = ReflectedViewShape::kTypedBuffer;
+        bindings.push_back(binding);
+    }
+    {
+        ReflectedBinding binding = SingleBinding(ReflectedClass::kSrv, 0, 2, 4096);
+        binding.view_shape = ReflectedViewShape::kUnknown;
+        bindings.push_back(binding);
+    }
+    {
+        ReflectedBinding binding = SingleBinding(ReflectedClass::kSrv, 0, 3, 4096);
+        binding.view_shape = ReflectedViewShape::kStructuredBuffer;
+        bindings.push_back(binding);
+    }
+    PromotionOptions options;
+    const PromotionPlan plan = PlanRootBindingPromotion(bindings, options);
+    CHECK_EQ(plan.decisions.size(), 4u);
+    for (uint32_t i = 0; i < 3; ++i) {
+        CHECK_EQ(static_cast<uint32_t>(plan.decisions[i].verdict),
+                 static_cast<uint32_t>(PromotionVerdict::kViewNotBuffer));
+    }
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[3].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kPromoted));
+    CHECK_EQ(plan.promoted.size(), 1u);
+    CHECK_EQ(plan.promoted[0].shader_register, 3u);
+
+    // The lift adapter maps the DXIL resource kind onto the view shape, so a
+    // texture SRV or typed-buffer UAV offered from the lift is refused too.
+    blackwall::rdna2::NativeProgram program;
+    blackwall::rdna2::RootLayoutEntry table{};
+    table.root_slot = 0;
+    table.root_type = static_cast<uint32_t>(blackwall::rdna2::RootKind::kDescriptorTable);
+    program.layout.push_back(table);
+    blackwall::rdna2::ResourceBindings lift;
+    {
+        blackwall::rdna2::ResourceBinding binding;
+        binding.cls = blackwall::rdna2::ResourceClass::kSrv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kTexture2D);
+        binding.lower_bound = 0;
+        binding.root_slot = 0;
+        lift.bindings.push_back(binding);
+    }
+    {
+        blackwall::rdna2::ResourceBinding binding;
+        binding.cls = blackwall::rdna2::ResourceClass::kUav;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kTypedBuffer);
+        binding.element_type = 9;  // a f32 element type is carried through
+        binding.components = 4;
+        binding.lower_bound = 1;
+        binding.root_slot = 0;
+        lift.bindings.push_back(binding);
+    }
+    {
+        blackwall::rdna2::ResourceBinding binding;
+        binding.cls = blackwall::rdna2::ResourceClass::kSrv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kStructuredBuffer);
+        binding.stride = 16;
+        binding.lower_bound = 2;
+        binding.root_slot = 0;
+        lift.bindings.push_back(binding);
+    }
+    std::vector<ReflectedBinding> reflected = ReflectedBindingsFromLift(program, lift);
+    CHECK_EQ(reflected.size(), 3u);
+    CHECK_EQ(static_cast<uint32_t>(reflected[0].view_shape),
+             static_cast<uint32_t>(ReflectedViewShape::kTexture));
+    CHECK_EQ(static_cast<uint32_t>(reflected[1].view_shape),
+             static_cast<uint32_t>(ReflectedViewShape::kTypedBuffer));
+    CHECK_EQ(reflected[1].element_type, 9u);
+    CHECK_EQ(reflected[1].components, 4u);
+    CHECK_EQ(static_cast<uint32_t>(reflected[2].view_shape),
+             static_cast<uint32_t>(ReflectedViewShape::kStructuredBuffer));
+    CHECK_EQ(reflected[2].stride, 16u);
+    // Give the buffer view the size the caller would read from the resource.
+    reflected[2].byte_size = 1024;
+    const PromotionPlan lift_plan = PlanRootBindingPromotion(reflected, options);
+    CHECK_EQ(static_cast<uint32_t>(lift_plan.decisions[0].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kViewNotBuffer));
+    CHECK_EQ(static_cast<uint32_t>(lift_plan.decisions[1].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kViewNotBuffer));
+    CHECK_EQ(static_cast<uint32_t>(lift_plan.decisions[2].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kPromoted));
+    CHECK_EQ(lift_plan.promoted.size(), 1u);
+}
+
 void TestLiftReflectionBecomesPromotionInput() {
+    blackwall::rdna2::NativeProgram program;
+    for (uint32_t slot = 0; slot < 6; ++slot) {
+        blackwall::rdna2::RootLayoutEntry entry{};
+        entry.root_slot = static_cast<uint8_t>(slot);
+        entry.root_type = static_cast<uint32_t>(blackwall::rdna2::RootKind::kDescriptorTable);
+        program.layout.push_back(entry);
+    }
     blackwall::rdna2::ResourceBindings lift;
     {
         blackwall::rdna2::ResourceBinding binding;
         binding.cls = blackwall::rdna2::ResourceClass::kCbv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kCbuffer);
         binding.space = 0;
         binding.lower_bound = 2;
         binding.range = 1;
@@ -455,6 +566,7 @@ void TestLiftReflectionBecomesPromotionInput() {
     {
         blackwall::rdna2::ResourceBinding binding;
         binding.cls = blackwall::rdna2::ResourceClass::kCbv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kCbuffer);
         binding.space = 0;
         binding.lower_bound = 3;
         binding.range = 1;
@@ -465,6 +577,7 @@ void TestLiftReflectionBecomesPromotionInput() {
     {
         blackwall::rdna2::ResourceBinding binding;
         binding.cls = blackwall::rdna2::ResourceClass::kSrv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kRawBuffer);
         binding.space = 0;
         binding.lower_bound = 0;
         binding.range = 2;  // a two-register span stays a table
@@ -474,6 +587,7 @@ void TestLiftReflectionBecomesPromotionInput() {
     {
         blackwall::rdna2::ResourceBinding binding;
         binding.cls = blackwall::rdna2::ResourceClass::kSrv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kRawBuffer);
         binding.space = 0;
         binding.lower_bound = 4;
         binding.range = 1;
@@ -483,6 +597,7 @@ void TestLiftReflectionBecomesPromotionInput() {
     {
         blackwall::rdna2::ResourceBinding binding;
         binding.cls = blackwall::rdna2::ResourceClass::kUav;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kStructuredBuffer);
         binding.space = 1;
         binding.lower_bound = 0;
         binding.range = 1;
@@ -512,7 +627,7 @@ void TestLiftReflectionBecomesPromotionInput() {
         lift.uses.push_back(use);
     }
 
-    const std::vector<ReflectedBinding> reflected = ReflectedBindingsFromLift(lift);
+    const std::vector<ReflectedBinding> reflected = ReflectedBindingsFromLift(program, lift);
     // The sampler is dropped: it has no root descriptor form to promote.
     CHECK_EQ(reflected.size(), 5u);
     CHECK_EQ(static_cast<uint32_t>(reflected[0].cls),
@@ -571,8 +686,93 @@ void TestEmptyAndNullInputs() {
     CHECK_EQ(empty_plan.decisions.size(), 0u);
     CHECK_EQ(empty_plan.plan_digest, null_plan.plan_digest);
 
+    blackwall::rdna2::NativeProgram no_program;
     blackwall::rdna2::ResourceBindings no_bindings;
-    CHECK_EQ(ReflectedBindingsFromLift(no_bindings).size(), 0u);
+    CHECK_EQ(ReflectedBindingsFromLift(no_program, no_bindings).size(), 0u);
+}
+
+void TestLiftReflectionDerivesAlreadyRootFromLayout() {
+    blackwall::rdna2::NativeProgram program;
+    {
+        blackwall::rdna2::RootLayoutEntry entry{};
+        entry.root_slot = 0;
+        entry.root_type = static_cast<uint32_t>(blackwall::rdna2::RootKind::kCbv);
+        program.layout.push_back(entry);
+    }
+    {
+        blackwall::rdna2::RootLayoutEntry entry{};
+        entry.root_slot = 1;
+        entry.root_type = static_cast<uint32_t>(blackwall::rdna2::RootKind::kDescriptorTable);
+        program.layout.push_back(entry);
+    }
+    {
+        blackwall::rdna2::RootLayoutEntry entry{};
+        entry.root_slot = 2;
+        entry.root_type = static_cast<uint32_t>(blackwall::rdna2::RootKind::kSrv);
+        program.layout.push_back(entry);
+    }
+    blackwall::rdna2::ResourceBindings lift;
+    {
+        // A console root CBV: already bound through the shim's root descriptor.
+        blackwall::rdna2::ResourceBinding binding;
+        binding.cls = blackwall::rdna2::ResourceClass::kCbv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kCbuffer);
+        binding.lower_bound = 0;
+        binding.cbv_size = 256;
+        binding.root_slot = 0;
+        lift.bindings.push_back(binding);
+    }
+    {
+        // A descriptor-table CBV: still a promotion candidate.
+        blackwall::rdna2::ResourceBinding binding;
+        binding.cls = blackwall::rdna2::ResourceClass::kCbv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kCbuffer);
+        binding.lower_bound = 1;
+        binding.cbv_size = 256;
+        binding.root_slot = 1;
+        lift.bindings.push_back(binding);
+    }
+    {
+        // A console root SRV: already root, even with a buffer shape and size.
+        blackwall::rdna2::ResourceBinding binding;
+        binding.cls = blackwall::rdna2::ResourceClass::kSrv;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kRawBuffer);
+        binding.lower_bound = 2;
+        binding.root_slot = 2;
+        lift.bindings.push_back(binding);
+    }
+    {
+        // A binding whose root slot is absent from the layout stays a candidate.
+        blackwall::rdna2::ResourceBinding binding;
+        binding.cls = blackwall::rdna2::ResourceClass::kUav;
+        binding.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kStructuredBuffer);
+        binding.stride = 8;
+        binding.lower_bound = 3;
+        binding.root_slot = 9;
+        lift.bindings.push_back(binding);
+    }
+    std::vector<ReflectedBinding> reflected = ReflectedBindingsFromLift(program, lift);
+    CHECK_EQ(reflected.size(), 4u);
+    CHECK_EQ(reflected[0].already_root, true);
+    CHECK_EQ(reflected[1].already_root, false);
+    CHECK_EQ(reflected[2].already_root, true);
+    CHECK_EQ(reflected[3].already_root, false);
+    reflected[2].byte_size = 1024;
+    reflected[3].byte_size = 512;
+
+    PromotionOptions options;
+    const PromotionPlan plan = PlanRootBindingPromotion(reflected, options);
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[0].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kAlreadyRoot));
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[1].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kPromoted));
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[2].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kAlreadyRoot));
+    CHECK_EQ(static_cast<uint32_t>(plan.decisions[3].verdict),
+             static_cast<uint32_t>(PromotionVerdict::kPromoted));
+    CHECK_EQ(plan.promoted.size(), 2u);
+    CHECK_EQ(plan.promoted[0].binding_index, 1u);
+    CHECK_EQ(plan.promoted[1].binding_index, 3u);
 }
 
 // ---------------------------------------------------------------------------
@@ -794,6 +994,48 @@ void TestOverlapInvalidationDropsOnlyOverlappingCacheEntries() {
     CHECK_EQ(cache.count(), 0u);
     CHECK_EQ(cache.GetStats().invalidated_overlap, 3u);
     CHECK_EQ(cache.GetStats().invalidated_snapshot, 1u);
+}
+
+void TestANoteSyncCannotRevalidateAStaleCachedBinding() {
+    // The documented contract: a pending write recorded after the binding was
+    // cached invalidates it; a later sync that drops the write advances the
+    // tracker's epoch, so the old binding stays refused until the caller
+    // re-records it from the current snapshot.
+    PendingWriteRanges pending;
+    PromotedBindingCache cache;
+    const uint64_t resource = 91;
+    const BindingRange range{resource, 0, 256};
+    cache.Record(3, range, pending, 4, 0x111000);
+    CHECK_EQ(cache.Usable(3, pending, 4), true);
+    const uint64_t epoch_before = pending.sync_epoch();
+
+    pending.NoteWrite(resource, 64, 32);
+    CHECK_EQ(pending.OverlapsAfter(resource, 0, 256, 0), true);
+    CHECK_EQ(cache.Usable(3, pending, 4), false);
+
+    // A sync that does not cover the write leaves it and does not advance the
+    // epoch.
+    pending.NoteSync(resource, 0, 64);
+    CHECK_EQ(pending.sync_epoch(), epoch_before);
+    CHECK_EQ(pending.OverlapsAfter(resource, 0, 256, 0), true);
+
+    // The sync that covers the write drops it, advances the epoch, and the old
+    // cached binding is not revalidated by the overlap query turning false.
+    pending.NoteSync(resource, 64, 32);
+    CHECK_EQ(pending.OverlapsAfter(resource, 0, 256, 0), false);
+    CHECK_EQ(pending.sync_epoch(), epoch_before + 1u);
+    CHECK_EQ(cache.Usable(3, pending, 4), false);
+    CHECK_EQ(cache.GetStats().invalidated_sync, 1u);
+    uint64_t stale_address = 0;
+    CHECK_EQ(cache.Lookup(3, &stale_address), true);
+    CHECK_EQ(stale_address, 0x111000u);
+
+    // Re-recording from the current snapshot makes the binding usable again.
+    cache.Record(3, range, pending, 4, 0x222000);
+    CHECK_EQ(cache.Usable(3, pending, 4), true);
+    uint64_t fresh_address = 0;
+    CHECK_EQ(cache.Lookup(3, &fresh_address), true);
+    CHECK_EQ(fresh_address, 0x222000u);
 }
 
 void TestTheCacheIsBoundedAndEvictsOldest() {
@@ -1286,8 +1528,10 @@ int main() {
     TestPlanDigestFollowsTheDecision();
     TestPolicyDigestFollowsThePolicy();
     TestOptOutSwitchAndEnvironment();
+    TestNonBufferViewsStayInDescriptorTables();
     TestLiftReflectionBecomesPromotionInput();
     TestEmptyAndNullInputs();
+    TestLiftReflectionDerivesAlreadyRootFromLayout();
 
     // Same-list pending writes and the cached promoted bindings.
     TestPendingWriteOverlapAtEveryBoundary();
@@ -1297,6 +1541,7 @@ int main() {
     TestTheTrackerIsBoundedAndConservativeOnOverflow();
     TestCachedBindingsStayValidUntilAWriteOverlaps();
     TestOverlapInvalidationDropsOnlyOverlappingCacheEntries();
+    TestANoteSyncCannotRevalidateAStaleCachedBinding();
     TestTheCacheIsBoundedAndEvictsOldest();
     TestACachedBindingIsRebuiltAfterAnOverlappingWrite();
 

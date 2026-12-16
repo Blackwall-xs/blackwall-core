@@ -56,6 +56,7 @@
 
 namespace blackwall {
 namespace rdna2 {
+struct NativeProgram;
 struct ResourceBindings;
 }  // namespace rdna2
 }  // namespace blackwall
@@ -75,8 +76,10 @@ inline constexpr uint32_t kRootDescriptorCostDwords = 2;
 inline constexpr uint32_t kRootSignatureParameterLimit = 64;
 inline constexpr uint32_t kNoRootParameter = 0xFFFFFFFFu;
 
-// The four descriptor classes a shader reflects, in the order `dx.resources`
-// lists its class tables.
+// The four descriptor classes a shader reflects, in the console descriptor
+// range type order (CBV, SRV, UAV, SAMPLER). This is not the order
+// `dx.resources` lists its class tables: the lifter's `ResourceClass` is SRV,
+// UAV, CBV, SAMPLER, so an adapter must map by name and never by enum value.
 enum class ReflectedClass : uint8_t {
     kCbv = 0,
     kSrv = 1,
@@ -86,10 +89,28 @@ enum class ReflectedClass : uint8_t {
 
 const char* ReflectedClassName(ReflectedClass cls) noexcept;
 
+// The view shape a reflected binding names. D3D12 root descriptors accept a
+// constant buffer or a raw/structured buffer view only; a texture or a typed
+// buffer view stays in a descriptor table.
+enum class ReflectedViewShape : uint8_t {
+    kUnknown = 0,           // reflection states no shape
+    kConstantBuffer = 1,    // a CBV's constant buffer
+    kRawBuffer = 2,         // a raw (byte address) buffer view
+    kStructuredBuffer = 3,  // a structured buffer view
+    kTypedBuffer = 4,       // a typed `Buffer<T>` view, not a root descriptor
+    kTexture = 5,           // any texture view, not a root descriptor
+    kOther = 6,             // any other view, not a root descriptor
+};
+
 // One binding as shader reflection reports it. The caller fills the range size
 // from the resource the binding names, or leaves it zero when the range is not
 // known; the planner never promotes a range it cannot bound because the
 // same-list overlap check could not be exact for it.
+//
+// An SRV or UAV must state `kRawBuffer` or `kStructuredBuffer` in `view_shape`
+// to be eligible; any other shape, including `kUnknown`, is refused with
+// `kViewNotBuffer`. A CBV is a constant buffer by class and does not need the
+// shape to be filled.
 struct ReflectedBinding {
     ReflectedClass cls = ReflectedClass::kCbv;
     uint32_t space = 0;
@@ -103,6 +124,13 @@ struct ReflectedBinding {
     uint32_t visibility = 0;
     // The bytes of the resource the binding covers, or 0 when unknown.
     uint64_t byte_size = 0;
+    // The view shape reflection states for the binding.
+    ReflectedViewShape view_shape = ReflectedViewShape::kUnknown;
+    // A typed view's element type and component count, a structured buffer's
+    // stride in bytes; zero when reflection states none.
+    uint32_t element_type = 0;
+    uint32_t components = 0;
+    uint32_t stride = 0;
     // The binding is indexed at run time, so no single GPU address is known at
     // record time.
     bool dynamic_index = false;
@@ -122,6 +150,7 @@ enum class PromotionVerdict : uint8_t {
     kDuplicateRegister = 7,   // another promoted binding already names it
     kPromotionLimit = 8,      // the caller's promotion limit was reached
     kCostBudget = 9,          // the host's 64-DWORD budget has no room for it
+    kViewNotBuffer = 10,      // a texture or typed buffer has no root descriptor form
 };
 
 const char* PromotionVerdictName(PromotionVerdict verdict) noexcept;
@@ -183,11 +212,15 @@ PromotionPlan PlanRootBindingPromotion(const std::vector<ReflectedBinding>& bind
                                        const PromotionOptions& options);
 
 // The promotion input the lifter's own resolved bindings answer: one entry per
-// non-sampler binding, carrying the class, space, base register, span and the
-// dynamic-index fact from the program's uses. Only a constant buffer states
+// non-sampler binding, carrying the class, space, base register, span, view
+// shape, element shape and the dynamic-index fact from the program's uses.
+// `already_root` is derived from the program's root layout: a binding whose
+// root slot is a console root descriptor (CBV, SRV or UAV) is marked already
+// root, while a descriptor-table binding is not. Only a constant buffer states
 // its size in the lift (its `cbv_size`); an SRV or UAV range is left unknown
 // until the caller fills the size from the resource the binding names.
 std::vector<ReflectedBinding> ReflectedBindingsFromLift(
+    const blackwall::rdna2::NativeProgram& program,
     const blackwall::rdna2::ResourceBindings& bindings);
 
 // The cache digest seed and prime the tree already uses for its cache keys.
@@ -229,6 +262,15 @@ inline constexpr size_t kPendingWriteCapacity = 64;
 // size)`, so two writes that touch at a boundary do not overlap and a range
 // that starts in the middle of a write does. A size of zero names the rest of
 // the resource and is read as unbounded.
+//
+// Wiring contract: every write the list records into a range a promoted
+// binding covers must be reported with `NoteWrite` before the draw that reads
+// the binding. `NoteSync` must only be called at the point where the list
+// records a sync that genuinely makes the covered bytes current; it is not a
+// plain fence. When `NoteSync` drops a pending write it advances `sync_epoch()`,
+// and a cached binding recorded before that sync is refused until it is
+// re-recorded from the current snapshot, so an old cached address can never be
+// revalidated by a sync.
 class PendingWriteRanges {
 public:
     PendingWriteRanges() = default;
@@ -242,7 +284,9 @@ public:
     // pending writes wholly inside that range are dropped. A pending write that
     // only partly overlaps is kept whole, because a sync over part of a write
     // does not make the rest of it current. A size of zero syncs the whole
-    // resource.
+    // resource. A sync asserts the covered bytes are current: call it only
+    // from the wiring point that records that sync, never as a bare fence. A
+    // sync that drops at least one range advances `sync_epoch()`.
     void NoteSync(uint64_t resource, uint64_t offset, uint64_t size);
     void NoteSyncAll(uint64_t resource);
 
@@ -261,6 +305,11 @@ public:
     // A monotonic count of the writes recorded so far. It is never reset, so a
     // sequence read before a `Reset` cannot be mistaken for one after it.
     uint64_t sequence() const noexcept { return sequence_; }
+
+    // A monotonic count of the syncs that dropped a pending write. It is never
+    // reset, and `PromotedBindingCache` refuses a binding recorded under an
+    // older epoch, so a sync cannot revalidate a stale cached binding.
+    uint64_t sync_epoch() const noexcept { return sync_epoch_; }
 
     // Forgets every pending write. A tracker that overflowed stops being
     // conservative here and nowhere else.
@@ -291,6 +340,7 @@ private:
     std::vector<Write> writes_;
     bool overflowed_ = false;
     uint64_t sequence_ = 0;
+    uint64_t sync_epoch_ = 0;
     Stats stats_{};
 };
 
@@ -304,12 +354,13 @@ struct BindingRange {
 // The cached promoted bindings of one command list.
 //
 // A binding is cached together with the range it covers, the generation of the
-// CPU snapshot its GPU address was built from, and the pending-write sequence
-// at that moment. It may be used again only while no pending write recorded
-// after it overlaps its range and the snapshot generation is still current;
-// anything else is a miss the caller answers by rebinding from the CPU's bytes.
-// A binding the cache has no room for is dropped (the oldest first), which is a
-// miss and never a stale hit.
+// CPU snapshot its GPU address was built from, the pending-write sequence and
+// the sync epoch at that moment. It may be used again only while no pending
+// write recorded after it overlaps its range, the snapshot generation is still
+// current, and no later sync has advanced the tracker's epoch; anything else is
+// a miss the caller answers by rebinding from the CPU's bytes. A binding the
+// cache has no room for is dropped (the oldest first), which is a miss and
+// never a stale hit.
 class PromotedBindingCache {
 public:
     static constexpr size_t kCapacity = 32;
@@ -320,13 +371,17 @@ public:
     // at `snapshot_generation`, against the pending writes `pending` holds now.
     // A pending write recorded after this call and overlapping the range makes
     // the binding unusable; an earlier one is ordered before the snapshot and
-    // does not. A key already held is replaced in place.
+    // does not. A later `NoteSync` that drops a write advances the pending
+    // tracker's sync epoch and also makes the binding unusable. A key already
+    // held is replaced in place, which keeps its slot: at capacity the entry
+    // evicted is the first inserted, not the least recently used.
     void Record(uint32_t key, const BindingRange& range, const PendingWriteRanges& pending,
                 uint64_t snapshot_generation, uint64_t gpu_address);
 
     // Whether the cached binding may still be published. False when the key is
-    // not held, when a pending write overlaps the binding's range, or when its
-    // snapshot generation is not the current one.
+    // not held, when a pending write recorded after the binding overlaps its
+    // range, when its snapshot generation is not the current one, or when a
+    // sync has advanced the pending tracker's epoch since it was recorded.
     bool Usable(uint32_t key, const PendingWriteRanges& pending,
                 uint64_t current_generation) const;
 
@@ -351,6 +406,7 @@ public:
         uint64_t misses = 0;
         uint64_t invalidated_overlap = 0;
         uint64_t invalidated_snapshot = 0;
+        uint64_t invalidated_sync = 0;
         uint64_t evictions = 0;
     };
     Stats GetStats() const noexcept { return stats_; }
@@ -361,6 +417,7 @@ private:
         BindingRange range;
         uint64_t pending_sequence = 0;
         uint64_t snapshot_generation = 0;
+        uint64_t sync_epoch = 0;
         uint64_t gpu_address = 0;
     };
 
@@ -466,7 +523,7 @@ public:
 
     // Gives a live block back to its queue type's reusable list. False, with no
     // accounting moved, for a block the pool does not hold or one already
-    // released.
+    // released. The live block is found by a linear scan over the live list.
     bool Release(uint32_t id, uint64_t list_tag);
 
     // Drops every cached block and answers the bytes that gave back. Live
@@ -476,7 +533,9 @@ public:
     uint64_t TrimQueue(QueueType queue);
 
     // Drops every record. A caller that owns host allocations releases them
-    // first: the pool does not know they exist.
+    // first: the pool does not know they exist. Ids restart at 1, so the
+    // wiring must guarantee no live id crosses a Reset: a stale Release after
+    // it could free a fresh live block.
     void Reset();
 
     ConstantBufferPoolStats GetStats() const;
