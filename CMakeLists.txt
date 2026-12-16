@@ -166,6 +166,7 @@ add_library(blackwall_core STATIC
     src/gpu/pipeline_warmup.cpp
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
+    src/gpu/texture_stream_pressure.cpp
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
     src/gpu/pso_signature_coverage.cpp
@@ -988,6 +989,10 @@ blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 # F77: the content-addressed mip upload deduplication store is portable too -
 # no device and no host API behind it - and warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
+# Issue #406: the detile scratch arena pool, the 4-level VRAM pressure ladder,
+# the in-place update guard and the stream pager are portable decisions over
+# plain values, warning-clean at the policy levels.
+blackwall_enable_warnings_for_source(src/gpu/texture_stream_pressure.cpp)
 if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests
     # are portable. Build them standalone on other hosts, so the non-Windows
@@ -1197,6 +1202,14 @@ blackwall_enable_warnings(test_i345_gpu_state_shadow)
 # layer is a decision over plain values, so the whole set runs without a device.
 blackwall_add_test(test_i402_root_binding tests/test_i402_root_binding.cpp)
 blackwall_enable_warnings(test_i402_root_binding)
+# Issue #406: the detile scratch arena pool (16 MiB arenas, VRAM-aware burst
+# cap, wave batching and idle trimming), the 4-level VRAM pressure ladder with
+# the idle spare heap release, the in-place update fallback retention, the
+# stream pager's bounded LIFO warm pool and refusal yield, and the mip dedup
+# shared/exclusive lookup with bounded compaction slices. All decisions over
+# plain values, so the whole layer runs without a device.
+blackwall_add_test(test_i406_texture_pressure tests/test_i406_texture_pressure.cpp)
+blackwall_enable_warnings(test_i406_texture_pressure)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.

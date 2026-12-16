@@ -19,6 +19,18 @@
 // wrong bytes: the caller compares the new rows against the kept staging bytes
 // before it reuses them, and a mismatch is treated as a miss.
 //
+// The store is safe to read from several threads: Lookup and LookupCopy take
+// the shared side of a std::shared_mutex, and insert, trim and compaction take
+// the exclusive side. The kept bytes and entry count are atomic counters, so
+// the background compaction can run in bounded slices (CompactSlice) and report
+// how much is kept without scanning the map.
+//
+// Lookup returns a borrowed pointer into the store; LookupCopy takes a copy by
+// value under the shared lock. A caller that can race a writer (an insert, trim,
+// compaction, clear or reconfigure on another thread) must use LookupCopy: the
+// borrowed pointer and the `retained` handle it names are only valid until the
+// next mutating call.
+//
 // The kept copies are bounded two ways. An LRU trim cap,
 // `BLACKWALL_KEPT_MIPS_MB`, evicts the least recently used entries when their
 // bytes together would pass the cap. And when the store is given a
@@ -28,11 +40,12 @@
 // insert the tracker refuses keeps nothing: the upload itself is unaffected,
 // only its deduplication is.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
-#include <mutex>
+#include <shared_mutex>
 #include <vector>
 
 #include "blackwall/kernel/xmem_mapping.h"
@@ -94,7 +107,10 @@ struct MipDedupEntry {
     MipContentKey key{};
     uint64_t bytes = 0;
     void* retained = nullptr;
-    uint64_t last_use = 0;  // the LRU stamp, bumped on every Lookup hit
+    // Snapshot of the LRU stamp. The store keeps the live stamp atomically in
+    // its own entry so a lookup under the shared lock can bump it, and the
+    // release callback sees the latest stamp.
+    uint64_t last_use = 0;
 };
 
 using MipDedupReleaseFn = std::function<void(const MipDedupEntry& entry)>;
@@ -113,7 +129,25 @@ public:
                    MipDedupReleaseFn release = nullptr);
 
     // The kept mip for `key`, or null. A hit bumps the entry's LRU stamp.
+    //
+    // Lifetime: the returned pointer points at the store's own entry, and the
+    // `retained` handle it carries is owned by the store and handed to the
+    // release callback when the entry leaves. The pointer and `retained` are
+    // valid only until the next mutating call (Insert, Trim, CompactSlice,
+    // Clear or Configure) and must not be dereferenced while a writer can run:
+    // an eviction releases `retained` under the exclusive lock, so a reader
+    // holding the pointer past that point reads a freed entry. Use LookupCopy
+    // when another thread may mutate the store.
     const MipDedupEntry* Lookup(const MipContentKey& key);
+
+    // The kept mip for `key`, copied out by value under the shared lock, or
+    // false on a miss. A hit bumps the entry's LRU stamp and the copy carries
+    // the stamp this lookup observed in `out.last_use`. The entry fields in
+    // `out` stay valid after the lock is released, whatever a writer evicts
+    // afterwards; `out.retained` is still the store-owned handle, so the caller
+    // must not use it after the entry can have been evicted (a hit is only a
+    // safe reuse while no writer can evict that id).
+    bool LookupCopy(const MipContentKey& key, MipDedupEntry& out);
 
     // Keeps one fresh upload. The LRU entries are trimmed until the new bytes
     // fit the cap, the budget tracker (when one is bound) is charged the
@@ -126,6 +160,24 @@ public:
     // Evicts least-recently-used entries until the held bytes are at or under
     // `target_bytes`. Answers how many entries left.
     size_t Trim(uint64_t target_bytes);
+
+    // One bounded compaction step, meant for a background maintenance thread.
+    // It evicts at most `max_entries` least-recently-used entries while the
+    // held bytes are above `target_bytes`, and answers how far it got. A slice
+    // with `max_entries == 0` does nothing and reports `more` from the current
+    // size. `held_bytes` is read from the store's atomic kept-byte counter.
+    struct CompactionSlice {
+        size_t max_entries = 0;
+        uint64_t target_bytes = 0;
+    };
+    struct CompactionSliceResult {
+        bool ran = false;
+        size_t entries_removed = 0;
+        uint64_t bytes_removed = 0;
+        uint64_t held_bytes = 0;
+        bool more = false;
+    };
+    CompactionSliceResult CompactSlice(const CompactionSlice& slice);
 
     // Evicts everything, through the release callback.
     void Clear();
@@ -150,23 +202,48 @@ public:
     Stats GetStats() const;
 
 private:
-    mutable std::mutex mutex_;
+    // The map value: the public entry plus the live LRU stamp, atomic so a
+    // Lookup under the shared lock can bump it without the exclusive lock.
+    struct StoredEntry {
+        MipDedupEntry entry{};
+        std::atomic<uint64_t> last_use{0};
+        StoredEntry() = default;
+        StoredEntry(const StoredEntry&) = delete;
+        StoredEntry& operator=(const StoredEntry&) = delete;
+    };
+
+    mutable std::shared_mutex mutex_;
     Options options_{};
-    // id -> entry. The map's id order is not the LRU order; `last_use` is.
-    std::map<uint64_t, MipDedupEntry> entries_;
+    // id -> entry. The map's id order is not the LRU order; the stored entry's
+    // atomic `last_use` is.
+    std::map<uint64_t, StoredEntry> entries_;
     uint64_t next_id_ = 1;
-    uint64_t use_clock_ = 0;
+    std::atomic<uint64_t> use_clock_{0};
+    // Kept bytes and entry count, atomically tracked so HeldBytes() and
+    // EntryCount() never need the exclusive lock.
+    std::atomic<uint64_t> held_bytes_{0};
+    std::atomic<uint64_t> entry_count_{0};
     VramBudgetTracker* budget_ = nullptr;
     MipDedupReleaseFn release_;
-    Stats stats_{};
+    std::atomic<uint64_t> lookups_{0};
+    std::atomic<uint64_t> hits_{0};
+    std::atomic<uint64_t> inserts_{0};
+    std::atomic<uint64_t> evicted_{0};
+    std::atomic<uint64_t> evicted_bytes_{0};
+    std::atomic<uint64_t> refused_{0};
+    std::atomic<uint64_t> trims_{0};
 
-    // Removes an entry and releases its retained bytes. Caller holds the lock.
+    // Removes an entry and releases its retained bytes. Caller holds the
+    // exclusive lock.
     void DropEntry(uint64_t id);
     // The bytes held, read with the caller's lock already held.
     uint64_t HeldBytesLocked() const;
-    // LRU-evicts until `bytes_() + extra` fits the cap. Answers the bytes
-    // freed. Caller holds the lock.
+    // LRU-evicts until `HeldBytesLocked() + extra` fits the cap. Answers the
+    // bytes freed. Caller holds the exclusive lock.
     uint64_t MakeRoomLocked(uint64_t extra);
+    // The least-recently-used entry's id, or entries_.end() when empty.
+    // Caller holds the exclusive lock.
+    std::map<uint64_t, StoredEntry>::iterator OldestLocked();
 };
 
 // The switch and the cap, in the shim's style: the store is opt-in (class B,
