@@ -6,7 +6,7 @@
 //
 // Every check here runs without a device, because the decision layer holds no
 // device: a barrier is a decision over the state a list believes a resource is
-// in and the keys it knows apart. Six groups.
+// in and the keys it knows apart. Seven groups.
 //
 //  * The switch. Only the exact value "1" arms the wiring, and the environment
 //    is read fresh on every consultation, so a run without it takes the barrier
@@ -28,6 +28,11 @@
 //  * Buffer barriers. An enhanced buffer barrier is passed through with the stage
 //    pair the guest gave it, folded only when a repeat matches its raw words, and
 //    dropped when it names no stage at all.
+//  * Coherence at emission. A transition into a readable state consults the map:
+//    a sync of a key with a pending write is paid, a sync of a key with nothing
+//    pending is skipped and counted, and a write to a depth texture leaves the
+//    colour copy made from it with nothing pending. A copy keys each side on
+//    what the resource is, never on a state word of 0.
 
 #include <cstdint>
 #include <cstdio>
@@ -530,10 +535,144 @@ void TestTheMapForgetsEverythingOnReset() {
     const BarrierKey depth = DepthKey();
     map.NoteCopy(depth, ColorCopyKey());
     map.NoteWrite(depth);
+    // Before the reset: one sync the map pays for the written key and one it
+    // skips for a key with nothing pending.
+    SX_REQUIRE(map.SyncNeeded(depth));
+    SX_REQUIRE(!map.SyncNeeded(BarrierKey{g_buffer_a, kAllSubresources, Plane::Buffer}));
+    SX_REQUIRE(map.reads() == 2);
+    SX_REQUIRE(map.skipped_syncs() == 1);
     map.Reset();
     SX_REQUIRE(map.copies_tracked() == 0);
     SX_REQUIRE(!map.PendingWrite(depth));
     SX_REQUIRE(map.independence_saves() == 0);
+    SX_REQUIRE(map.reads() == 0);
+    SX_REQUIRE(map.skipped_syncs() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// 6b. Coherence at emission
+// ---------------------------------------------------------------------------
+
+void TestPlaneOfCopyComesFromWhatTheResourceIs() {
+    // A depth-format texture is a depth plane whatever state word a copy would
+    // carry. The old keying passed state 0 and so put it on the colour plane.
+    SX_REQUIRE(PlaneOfCopy(false, true, false, false) == Plane::Depth);
+    SX_REQUIRE(PlaneOfCopy(false, true, true, false) == Plane::Depth);
+    // A colour copy of it names no depth part and stays a colour plane.
+    SX_REQUIRE(PlaneOfCopy(false, false, false, false) == Plane::Color);
+    // A format with only a stencil part keys on the stencil plane.
+    SX_REQUIRE(PlaneOfCopy(false, false, true, false) == Plane::Stencil);
+    // A typeless depth-capable format is a depth plane only when the list
+    // recorded a depth state for it.
+    SX_REQUIRE(PlaneOfCopy(false, false, false, true) == Plane::Depth);
+    // A buffer has one plane whatever else is set.
+    SX_REQUIRE(PlaneOfCopy(true, false, false, true) == Plane::Buffer);
+    SX_REQUIRE(PlaneOfCopy(true, true, true, false) == Plane::Buffer);
+}
+
+void TestACopyKeysADepthSourceOnTheDepthPlane() {
+    // The counter is the PoC: the state-0 keying records the edge on the colour
+    // plane, so the depth texture's write (its transitions are keyed on the
+    // depth plane) finds no edge and saves nothing. The resource-derived keying
+    // records the edge on the depth plane and the write saves one.
+    const BarrierKey depth_plane{g_depth_texture, kAllSubresources, Plane::Depth};
+    const BarrierKey copy_plane{g_color_copy, kAllSubresources, Plane::Color};
+    const BarrierKey old_depth_key{g_depth_texture, kAllSubresources, Plane::Color};
+    const BarrierKey old_copy_key{g_color_copy, kAllSubresources, Plane::Color};
+
+    ResourceCoherenceMap old_map;
+    old_map.NoteCopy(old_depth_key, old_copy_key);
+    old_map.NoteWrite(depth_plane);
+    SX_REQUIRE(!old_map.Derived(depth_plane, copy_plane));
+    SX_REQUIRE(old_map.independence_saves() == 0);
+
+    ResourceCoherenceMap map;
+    map.NoteCopy(depth_plane, copy_plane);
+    SX_REQUIRE(map.Derived(depth_plane, copy_plane));
+    map.NoteWrite(depth_plane);
+    SX_REQUIRE(map.independence_saves() == 1);
+}
+
+void TestADepthWriteSkipsASyncOnItsUnrelatedColourCopy() {
+    ResourceCoherenceMap map;
+    const BarrierKey depth{g_depth_texture, kAllSubresources, Plane::Depth};
+    const BarrierKey copy{g_color_copy, kAllSubresources, Plane::Color};
+
+    // The copy is made from the depth texture, then synced by a read-state
+    // transition: the map holds a pending write, so the sync is paid.
+    map.NoteCopy(depth, copy);
+    const CoherenceDecision copy_sync = PlanCoherenceSync(map, copy, false);
+    SX_REQUIRE(copy_sync.verdict == CoherenceVerdict::Sync);
+    SX_REQUIRE(copy_sync.read_map);
+    SX_REQUIRE(!map.PendingWrite(copy));
+
+    // The depth texture is written again. The emission records the write and
+    // does not read the map; the write does not reach the copy.
+    const CoherenceDecision depth_write = PlanCoherenceSync(map, depth, true);
+    SX_REQUIRE(depth_write.verdict == CoherenceVerdict::Write);
+    SX_REQUIRE(!depth_write.read_map);
+    SX_REQUIRE(map.independence_saves() == 1);
+    SX_REQUIRE(map.PendingWrite(depth));
+    SX_REQUIRE(!map.PendingWrite(copy));
+
+    // The colour copy's next read-state transition consults the map and skips
+    // the sync: the depth write left nothing pending on the copy.
+    const size_t reads_before = map.reads();
+    const size_t skipped_before = map.skipped_syncs();
+    const CoherenceDecision copy_after_depth_write = PlanCoherenceSync(map, copy, false);
+    SX_REQUIRE(copy_after_depth_write.verdict == CoherenceVerdict::SkippedSync);
+    SX_REQUIRE(copy_after_depth_write.read_map);
+    SX_REQUIRE(map.reads() == reads_before + 1);
+    SX_REQUIRE(map.skipped_syncs() == skipped_before + 1);
+
+    // The depth texture's own read-state transition is a sync it does owe, and
+    // the same map read count grew once more.
+    const CoherenceDecision depth_sync = PlanCoherenceSync(map, depth, false);
+    SX_REQUIRE(depth_sync.verdict == CoherenceVerdict::Sync);
+    SX_REQUIRE(map.reads() == reads_before + 2);
+    SX_REQUIRE(map.skipped_syncs() == skipped_before + 1);
+    SX_REQUIRE(!map.PendingWrite(depth));
+
+    std::printf(
+        "i489 coherence: depth write saves=%zu, copy syncs paid=1 skipped=%zu, map reads=%zu\n",
+        map.independence_saves(), map.skipped_syncs(), map.reads());
+}
+
+void TestSyncOfAKeyWithAPendingWriteIsPaid() {
+    ResourceCoherenceMap map;
+    const BarrierKey copy{g_color_copy, kAllSubresources, Plane::Color};
+    // A write followed by a read-state transition: the sync is owed and clears
+    // the pending write, and only the second read-state transition skips.
+    SX_REQUIRE(PlanCoherenceSync(map, copy, true).verdict == CoherenceVerdict::Write);
+    SX_REQUIRE(map.PendingWrite(copy));
+    SX_REQUIRE(PlanCoherenceSync(map, copy, false).verdict == CoherenceVerdict::Sync);
+    SX_REQUIRE(!map.PendingWrite(copy));
+    SX_REQUIRE(PlanCoherenceSync(map, copy, false).verdict == CoherenceVerdict::SkippedSync);
+    SX_REQUIRE(map.reads() == 2);
+    SX_REQUIRE(map.skipped_syncs() == 1);
+}
+
+void TestASkippedSyncReadsTheMapAndAnInvalidKeyDoesNot() {
+    ResourceCoherenceMap map;
+    // A key that names no resource reaches no map entry.
+    const CoherenceDecision invalid = PlanCoherenceSync(map, BarrierKey{}, false);
+    SX_REQUIRE(invalid.verdict == CoherenceVerdict::SkippedSync);
+    SX_REQUIRE(!invalid.read_map);
+    SX_REQUIRE(map.reads() == 0);
+    SX_REQUIRE(map.skipped_syncs() == 0);
+
+    // A real key with nothing pending is a read of the map and a skipped sync.
+    const CoherenceDecision empty = PlanCoherenceSync(map, ColorCopyKey(), false);
+    SX_REQUIRE(empty.verdict == CoherenceVerdict::SkippedSync);
+    SX_REQUIRE(empty.read_map);
+    SX_REQUIRE(map.reads() == 1);
+    SX_REQUIRE(map.skipped_syncs() == 1);
+}
+
+void TestEveryCoherenceVerdictHasAName() {
+    SX_REQUIRE(CoherenceVerdictName(CoherenceVerdict::Write) != nullptr);
+    SX_REQUIRE(CoherenceVerdictName(CoherenceVerdict::Sync) != nullptr);
+    SX_REQUIRE(CoherenceVerdictName(CoherenceVerdict::SkippedSync) != nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +848,13 @@ int main() {
     TestACopyMarksBothTheCopyAndTheDerivation();
     TestACopyReplacesItsOwnEdgeRatherThanAddingOne();
     TestTheMapForgetsEverythingOnReset();
+
+    TestPlaneOfCopyComesFromWhatTheResourceIs();
+    TestACopyKeysADepthSourceOnTheDepthPlane();
+    TestADepthWriteSkipsASyncOnItsUnrelatedColourCopy();
+    TestSyncOfAKeyWithAPendingWriteIsPaid();
+    TestASkippedSyncReadsTheMapAndAnInvalidKeyDoesNot();
+    TestEveryCoherenceVerdictHasAName();
 
     TestAPureUavBufferBarrierKeepsTheStagePairTheGuestGaveIt();
     TestABufferBarrierThatChangesAccessIsPassedThrough();
