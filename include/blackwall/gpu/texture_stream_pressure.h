@@ -274,7 +274,8 @@ struct TextureUpdateState {
     uint64_t visible_generation = 0;
     uint64_t candidate_generation = 0;
     bool pending = false;
-    // True after a failed update: the previous complete texture stays visible.
+    // True after a failed update that had a previous complete texture to keep:
+    // the previous complete texture stays visible.
     bool fallback_visible = false;
     TextureUpdateFailure last_failure = TextureUpdateFailure::kNone;
 };

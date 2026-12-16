@@ -168,6 +168,7 @@ add_library(blackwall_core STATIC
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
     src/gpu/texture_stream_pressure.cpp
+    src/gpu/texture_pressure_wiring.cpp
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
     src/gpu/pso_signature_coverage.cpp
@@ -994,6 +995,7 @@ blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
 # the in-place update guard and the stream pager are portable decisions over
 # plain values, warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/texture_stream_pressure.cpp)
+blackwall_enable_warnings_for_source(src/gpu/texture_pressure_wiring.cpp)
 if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests
     # are portable. Build them standalone on other hosts, so the non-Windows
@@ -1235,6 +1237,13 @@ blackwall_enable_warnings(test_i402_root_binding)
 # plain values, so the whole layer runs without a device.
 blackwall_add_test(test_i406_texture_pressure tests/test_i406_texture_pressure.cpp)
 blackwall_enable_warnings(test_i406_texture_pressure)
+# Issue #451: the texture streaming / detile wiring of the #406 decision layer
+# behind the off-by-default BLACKWALL_TEXTURE_STREAM_PRESSURE switch: the pooled
+# 16 MiB detile arenas, the pressure ladder on the budget path, the in-place
+# update guard, the stream pager and the locked mip dedup copy-out. Every
+# decision is a plain value, so the target runs without a device.
+blackwall_add_test(test_i451_texture_pressure_wiring tests/test_i451_texture_pressure_wiring.cpp)
+blackwall_enable_warnings(test_i451_texture_pressure_wiring)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
