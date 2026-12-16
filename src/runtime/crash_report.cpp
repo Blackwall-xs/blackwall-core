@@ -75,8 +75,8 @@ void WriteReport(const char* text) {
 // fatal shapes (an access violation, a fast fail), and only when the faulting
 // rip sits inside the guest image and the access is near-null - a read or a
 // write, the shape the boot blocker dies with (it writes zero through a null
-// pointer at guest RVA 0x2215C35). A guest fault the title handles itself is
-// never one of those, so the dump does not fire on live traffic. The unhandled
+// pointer). A guest fault the title handles itself is never one of those, so
+// the dump does not fire on live traffic. The unhandled
 // filter is the backstop: it dumps when nothing has dumped yet, whatever the
 // code.
 //
@@ -265,34 +265,6 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
                       static_cast<unsigned long long>(c->R12), static_cast<unsigned long long>(c->R13),
                       static_cast<unsigned long long>(c->R14), static_cast<unsigned long long>(c->R15));
         WriteReport(buffer);
-        // The XGameRuntime dispatch globals the guest reads through obfuscated
-        // jmp-rax thunks. Reading them here names the function that was really
-        // called when a null out-param comes back: g1..g6 at 0x6E04EB0+, the
-        // xgameruntime module handle at 0x6E04EA0 and the init flag at 0x6E04E88.
-        struct GuestGlobal {
-            uintptr_t rva;
-            const char* name;
-        };
-        const GuestGlobal globals[] = {
-            {0x6E04E88, "init_flag"}, {0x6E04EA0, "xgr_module"}, {0x6E04EB0, "g1_QueryApiImpl"},
-            {0x6E04EB8, "g2_InitApiImpl"}, {0x6E04EC0, "g3_InitApiImplEx"},
-            {0x6E04EC8, "g4_InitApiImplEx2"}, {0x6E04ED0, "g5_XErrorReport"},
-            {0x6E04ED8, "g6_UninitApiImpl"}, {0x678F658, "thunk_slot_0x678F658"},
-            {0x6793A70, "iat_VirtualFree"},
-            {0x75DF0E0, "meminit_done_flag"}, {0x75DF128, "gapE"}, {0x75DF140, "gap_r15"},
-            {0x75DF148, "gapA"}, {0x75DF150, "gapC"}, {0x75DF158, "gap_size1"},
-            {0x75DF160, "gap_size2"}, {0x75DF188, "gap_base"},
-            // The boot watchdog at guest rva 0x2215A60 (attributed in i327): it
-            // sleeps one second per check, requires the heartbeat timestamp at
-            // 0x71B6338 to advance between checks and fail-fasts with a
-            // deliberate null write at 0x2215C35 after 30 silent checks,
-            // calling the violation handler at 0x71B6348 first. Reading these
-            // on any fault names the watchdog state without a new pass.
-            {0x71B6330, "watchdog_guard"}, {0x71B6334, "watchdog_scan_enable"},
-            {0x71B6338, "watchdog_pub_time"}, {0x71B6340, "watchdog_stop_flag"},
-            {0x71B6348, "watchdog_violation_handler"},
-            {0x678F550, "sched_time_slot_0x678F550"},
-        };
         // Runtime code bytes at the fault: the mapped image is patched at load
         // (TLS slot-0 thunk rewrite), so file bytes are not what executed.
         if (rip >= kGuestBase && rip < kGuestLimit) {
@@ -314,53 +286,6 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
             }
             WriteReport(hexline);
             WriteReport("\n");
-        }
-        // The runner's own TLS-provider mutex: a corrupt SRW wait list here is
-        // the signature of guest memory having been written over runner data.
-        HMODULE self = nullptr;
-        uintptr_t mutex_base = 0;
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                   GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               reinterpret_cast<LPCWSTR>(&TraceFilter), &self) &&
-            self != nullptr) {
-            mutex_base = reinterpret_cast<uintptr_t>(self);
-        }
-        if (mutex_base != 0) {
-            WriteReport("[Blackwall][av-trace] runner mutex g_tls_mutex @+0x19B640:\n");
-            __try {
-                for (uintptr_t off = 0; off < 0x60; off += 8) {
-                    const uintptr_t value =
-                        *reinterpret_cast<const uintptr_t*>(mutex_base + 0x19B640 + off);
-                    std::snprintf(buffer, sizeof(buffer), "  +0x%02llX = 0x%016llX\n",
-                                  static_cast<unsigned long long>(off),
-                                  static_cast<unsigned long long>(value));
-                    WriteReport(buffer);
-                }
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                WriteReport("  <fault reading mutex>\n");
-            }
-        }
-        for (const GuestGlobal& g : globals) {
-            const void* addr = reinterpret_cast<const void*>(kGuestBase + g.rva);
-            MEMORY_BASIC_INFORMATION mbi = {};
-            if (VirtualQuery(addr, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
-                std::snprintf(buffer, sizeof(buffer), "[Blackwall][av-trace] guest %s @0x%llX: not mapped\n",
-                              g.name, static_cast<unsigned long long>(kGuestBase + g.rva));
-                WriteReport(buffer);
-                continue;
-            }
-            uintptr_t value = 0;
-            __try {
-                value = *reinterpret_cast<const uintptr_t*>(addr);
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-                value = 0;
-            }
-            std::snprintf(buffer, sizeof(buffer),
-                          "[Blackwall][av-trace] guest %s @0x%llX = 0x%llX%s\n", g.name,
-                          static_cast<unsigned long long>(kGuestBase + g.rva),
-                          static_cast<unsigned long long>(value),
-                          value == 0 ? " (null)" : "");
-            WriteReport(buffer);
         }
     }
     void* frames[24] = {};
