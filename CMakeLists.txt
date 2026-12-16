@@ -1325,8 +1325,9 @@ blackwall_enable_warnings(test_i351_dxil_refusals)
 blackwall_add_test(test_i356_offline_validation tests/test_i356_offline_validation.cpp)
 blackwall_enable_warnings(test_i356_offline_validation)
 # #347: table-driven structural validators for DXIL bitcode/metadata tables and
-# the DXBC plus pipeline-cache record blocks, run ahead of dxil.dll. Pure data
-# walks: no device, no validator and no host API behind them.
+# the DXBC plus pipeline-cache record blocks. Library code exercised by the unit
+# test; no runtime path calls them yet. Pure data walks: no device, no validator
+# and no host API behind them.
 blackwall_add_test(test_i347_structural_validators tests/test_i347_structural_validators.cpp)
 blackwall_enable_warnings(test_i347_structural_validators)
 blackwall_enable_warnings_for_source(src/gpu/structural_validators.cpp)
