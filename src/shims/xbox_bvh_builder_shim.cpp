@@ -15,6 +15,7 @@
 #include "blackwall/gpu/fence_wait.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_gpu.h"
+#include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
 
 namespace bvh_rt = blackwall::bvh::rt;
@@ -353,21 +354,12 @@ ID3D12GraphicsCommandList4* HostCommandListFromShim(void* xbox_list) {
     return fn ? fn(xbox_list) : nullptr;
 }
 
-// A structure the builder keeps for the title. The result buffer is the
-// structure itself and lives as long as the address does; the scratch of a
-// build is borrowed from the context's pool instead (F67), so no structure
-// keeps one of its own.
-struct HostAs {
-    ID3D12Resource* result = nullptr;
-    uint64_t guest_va = 0;
-    uint64_t result_size = 0;
-    bool built = false;
-
-    ~HostAs() {
-        if (result) result->Release();
-    }
-};
-
+// A structure the builder keeps for the title is one generation of
+// `bvh_rt::StructureGenerations`: its result buffer is written once, when the
+// build or copy is recorded, and never overwritten in place. A rebuild stages
+// a fresh generation and the index releases the generation it replaces once
+// the gate that retired it passes; the scratch of a build is borrowed from the
+// context's pool instead (F67), so no structure keeps one of its own.
 // The upload buffer of a geometry, with the bytes the host reads.
 struct GeometryUpload {
     ID3D12Resource* vertex = nullptr;
@@ -412,6 +404,7 @@ public:
             for (ID3D12Resource* resource : generation) resource->Release();
         }
         deferred_.clear();
+        generations_.Reset();
         if (fence_event_) CloseHandle(fence_event_);
         if (fence_) fence_->Release();
         if (list_) list_->Release();
@@ -481,18 +474,28 @@ public:
                 if (resource) resource->Release();
             },
             [this]() -> uint64_t { return fence_ ? fence_->GetCompletedValue() : 0; });
+        // i405: the structure generations own the result resources they hold
+        // and release a replaced generation once the gate that retired it has
+        // passed.
+        generations_.Configure([](ID3D12Resource* resource) {
+            if (resource) resource->Release();
+        });
         return true;
     }
 
     ID3D12Device5* device() const { return device_; }
     ID3D12GraphicsCommandList4* list() const { return list_; }
-    std::unordered_map<uint64_t, HostAs>& structures() { return as_; }
+    bvh_rt::StructureGenerations<ID3D12Resource>& generations() { return generations_; }
     bvh_rt::StaticBlasCache& dedup() { return dedup_; }
     bvh_rt::ScratchPool<ID3D12Resource>& scratch_pool() { return scratch_pool_; }
     // The fence value the last Submit waited for. A lease released after it
     // is fenced: the queue is done with the buffer, and the pool may hand it
     // to the next build at once.
     uint64_t last_fence_value() const { return fence_value_; }
+    // The value the queue's fence has reached now.
+    uint64_t fence_completed() const {
+        return fence_ ? fence_->GetCompletedValue() : 0;
+    }
 
     // Runs the command list and waits for it.
     bool Submit() {
@@ -561,7 +564,7 @@ private:
     uint64_t fence_value_ = 0;
     ID3D12GraphicsCommandList4* caller_list_ = nullptr;
     std::deque<std::vector<ID3D12Resource*>> deferred_;
-    std::unordered_map<uint64_t, HostAs> as_;
+    bvh_rt::StructureGenerations<ID3D12Resource> generations_;
     bvh_rt::StaticBlasCache dedup_;
     bvh_rt::ScratchPool<ID3D12Resource> scratch_pool_;
 };
@@ -1077,9 +1080,9 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
         // the address holds is the answer a rebuild would produce again, so
         // the recording, the geometry copies and the scratch all cost
         // nothing but the hash.
-        const auto existing = ctx.structures().find(desc.dest_va);
-        const bool reusable = existing != ctx.structures().end() &&
-                              existing->second.result && existing->second.built;
+        bvh_rt::StructureGenerations<ID3D12Resource>::Generation existing;
+        const bool reusable = ctx.generations().FindLive(desc.dest_va, &existing) &&
+                              existing.result != nullptr && existing.built;
         const auto probe = ctx.dedup().Look(desc.dest_va, content_hash);
         if (probe == bvh_rt::StaticBlasCache::Look::kHit && reusable) {
             if (deduped) *deduped = true;
@@ -1116,11 +1119,14 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
         auto* values = reinterpret_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(instances.data());
         for (uint64_t i = 0; i < count; ++i) {
             const uint64_t guest = values[i].AccelerationStructure;
-            auto it = ctx.structures().find(guest);
-            if (it == ctx.structures().end() || !it->second.result) {
+            // The newest generation of the instance's structure, including one
+            // a batch earlier in this recording staged: a top level built after
+            // a bottom level in the same batch has to point at its new address.
+            bvh_rt::StructureGenerations<ID3D12Resource>::Generation target;
+            if (!ctx.generations().Find(guest, &target) || target.result == nullptr) {
                 return false;
             }
-            values[i].AccelerationStructure = it->second.result->GetGPUVirtualAddress();
+            values[i].AccelerationStructure = target.result->GetGPUVirtualAddress();
         }
         instance_buffer = MakeBuffer(device, bytes, D3D12_HEAP_TYPE_UPLOAD,
                                      D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
@@ -1213,11 +1219,15 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
             // The geometry is copied and clamped on the command list the build
             // is recorded on, so a geometry the CPU cannot read is served by
             // the dispatches and a geometry it can read by the passes here.
-            if (!CopyVertices(device, ctx.list(), tris, count_vertices, &upload)) {
+            // The decode goes on the recording list itself: on the title's list
+            // a dispatch recorded anywhere else would never be submitted with
+            // the build that reads its output.
+            ID3D12GraphicsCommandList4* decode_list = ctx.record_list();
+            if (!CopyVertices(device, decode_list, tris, count_vertices, &upload)) {
                 bvh_gpu::RecordGeometry(0u, count_vertices, upload.gpu_passes, "copy_vb failed");
                 return false;
             }
-            if (!ClampIndices(device, ctx.list(), tris, count_vertices, &upload)) {
+            if (!ClampIndices(device, decode_list, tris, count_vertices, &upload)) {
                 bvh_gpu::RecordGeometry(0u, count_vertices, upload.gpu_passes, "clamp_ib failed");
                 return false;
             }
@@ -1253,18 +1263,18 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
         return false;
     }
 
-    HostAs& host = ctx.structures()[desc.dest_va];
-    host.guest_va = desc.dest_va;
     const uint64_t result_size = (prebuild.ResultDataMaxSizeInBytes + 255ull) & ~255ull;
     const uint64_t scratch_size = (prebuild.ScratchDataSizeInBytes + 255ull) & ~255ull;
-    if (!host.result || host.result_size < result_size) {
-        if (host.result) host.result->Release();
-        host.result = MakeBuffer(device, result_size, D3D12_HEAP_TYPE_DEFAULT,
-                                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        host.result_size = result_size;
-    }
-    if (!host.result) {
+    // i405: the build targets a fresh generation, never the published result
+    // of the same address. One already published can still be read by GPU work
+    // recorded before this build, so writing it in place would be a
+    // use-after-free; the new generation is staged and published only after
+    // its gate passes.
+    ID3D12Resource* result = MakeBuffer(
+        device, result_size, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (!result) {
         if (instance_buffer) instance_buffer->Release();
         return false;
     }
@@ -1275,23 +1285,42 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
     bvh_rt::ScratchLease<ID3D12Resource> scratch =
         ctx.scratch_pool().Acquire(bvh_rt::PoolUse::kBuildScratch, scratch_size);
     if (scratch.resource == nullptr) {
+        result->Release();
         if (instance_buffer) instance_buffer->Release();
         return false;
     }
     leases->push_back(scratch);
 
+    ID3D12GraphicsCommandList4* record_list = ctx.record_list();
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC build{};
-    build.DestAccelerationStructureData = host.result->GetGPUVirtualAddress();
+    build.DestAccelerationStructureData = result->GetGPUVirtualAddress();
     build.Inputs = inputs;
     build.ScratchAccelerationStructureData = scratch.resource->GetGPUVirtualAddress();
     if (rehydrate && desc.source_va != 0) {
         build.SourceAccelerationStructureData = desc.source_va;
     }
-    ctx.record_list()->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    barrier.UAV.pResource = host.result;
-    ctx.record_list()->ResourceBarrier(1, &barrier);
+    record_list->BuildRaytracingAccelerationStructure(&build, 0, nullptr);
+    // The build wrote the structure through a UAV: the scoped UAV barrier that
+    // ends the phase is recorded from the lifetime layer's plan.
+    {
+        const bvh_rt::BarrierPlan barrier_plan =
+            bvh_rt::PlanBarriers(bvh_rt::BarrierPhase::kAccelerationBuild);
+        ID3D12Resource* const barrier_targets[static_cast<size_t>(
+            bvh_rt::BarrierTarget::kCount)] = {nullptr, nullptr, result, nullptr};
+        std::string barrier_error;
+        if (!bvh_gpu::EmitPlannedBarriers(record_list, barrier_plan, true, barrier_targets,
+                                          static_cast<size_t>(bvh_rt::BarrierTarget::kCount),
+                                          &barrier_error)) {
+            Trace("build", barrier_error);
+            result->Release();
+            if (instance_buffer) instance_buffer->Release();
+            return false;
+        }
+    }
+    // The generation owns the resource from here; the shim does not release
+    // it. It is published once the submission's gate passes.
+    ctx.generations().Stage(desc.dest_va, result, result_size,
+                            ctx.recording_for_caller());
     if (instance_buffer) {
         keep_alive->push_back(instance_buffer);
     }
@@ -1319,27 +1348,32 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
 // readback paths use) still submits and waits.
 bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate, bool allow_dedup) {
     ctx.scratch_pool().BeginCall();
+    ctx.generations().BeginCall();
     std::vector<ID3D12Resource*> keep_alive;
     std::vector<bvh_rt::ScratchLease<ID3D12Resource>> leases;
     bool deduped = false;
     if (!RecordOne(ctx, desc, rehydrate, &keep_alive, &leases, allow_dedup, &deduped)) {
+        // Nothing of this recording is published; a staged generation it left
+        // behind is dropped and the published one stays live.
+        ctx.generations().AbandonStaged();
+        for (ID3D12Resource* resource : keep_alive) resource->Release();
+        ReleaseLeases(ctx, &leases, false, 0);
         return false;
     }
-    const auto it = ctx.structures().find(desc.dest_va);
     const bool for_caller = ctx.recording_for_caller();
     if (deduped) {
         // Nothing was recorded, so there is nothing to submit and nothing to
         // keep: the structure the address holds is the answer.
-        if (it != ctx.structures().end()) {
-            it->second.built = true;
-        }
+        for (ID3D12Resource* resource : keep_alive) resource->Release();
+        ReleaseLeases(ctx, &leases, false, 0);
         return true;
     }
     const bool ok = for_caller ? true : ctx.Submit();
-    if (it != ctx.structures().end()) {
-        it->second.built = ok;
-    }
     if (for_caller) {
+        // The title's frame submits the list; the builder never sees its fence,
+        // so the whole recording publishes now and the generations it replaces
+        // are held for the bounded caller-list retention.
+        ctx.generations().PublishDeferred();
         ctx.RetainForCallerList(std::move(keep_alive));
         ReleaseLeases(ctx, &leases, false, 0);
     } else {
@@ -1347,8 +1381,16 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate, bool all
         for (ID3D12Resource* resource : keep_alive) {
             resource->Release();
         }
-        // The submission was waited on, so the scratch leases go back fenced
-        // and the next build borrows them at once.
+        // The submission was waited on, so its fence has signalled: the
+        // generation is published with that fence and the one it replaces is
+        // released, or the failed submission's staged generation is dropped.
+        if (ok) {
+            ctx.generations().PublishFenced(ctx.last_fence_value(), ctx.fence_completed());
+        } else {
+            ctx.generations().AbandonStaged();
+        }
+        // The scratch leases go back fenced and the next build borrows them
+        // at once.
         ReleaseLeases(ctx, &leases, true, ctx.last_fence_value());
     }
     return ok;
@@ -1373,6 +1415,7 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
         return false;
     }
     ctx.scratch_pool().BeginCall();
+    ctx.generations().BeginCall();
     std::vector<uint64_t> recorded;
     std::vector<ID3D12Resource*> keep_alive;
     std::vector<bvh_rt::ScratchLease<ID3D12Resource>> leases;
@@ -1390,6 +1433,7 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
         }
     }
     if (recorded.empty()) {
+        ctx.generations().AbandonStaged();
         for (ID3D12Resource* resource : keep_alive) {
             resource->Release();
         }
@@ -1400,18 +1444,23 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
     }
     const bool for_caller = ctx.recording_for_caller();
     const bool ok = for_caller ? true : ctx.Submit();
-    for (const uint64_t va : recorded) {
-        const auto it = ctx.structures().find(va);
-        if (it != ctx.structures().end()) {
-            it->second.built = ok;
-        }
-    }
     if (for_caller) {
+        // One publication for the whole batch: every staged generation becomes
+        // live together and every one it replaces is held for the deferred
+        // retention.
+        ctx.generations().PublishDeferred();
         ctx.RetainForCallerList(std::move(keep_alive));
         ReleaseLeases(ctx, &leases, false, 0);
     } else {
         for (ID3D12Resource* resource : keep_alive) {
             resource->Release();
+        }
+        // Batched build publication: the batch's one submission has been waited
+        // on, so its fence publishes every staged generation in one pass.
+        if (ok) {
+            ctx.generations().PublishFenced(ctx.last_fence_value(), ctx.fence_completed());
+        } else {
+            ctx.generations().AbandonStaged();
         }
         ReleaseLeases(ctx, &leases, true, ctx.last_fence_value());
     }
@@ -1507,12 +1556,13 @@ bool SerializeStructure(DxrContext& ctx, uint64_t guest_va, void* blob, uint64_t
     if (device == nullptr || out_size == nullptr) {
         return false;
     }
-    const auto it = ctx.structures().find(guest_va);
-    if (it == ctx.structures().end() || it->second.result == nullptr || !it->second.built) {
+    bvh_rt::StructureGenerations<ID3D12Resource>::Generation live;
+    if (!ctx.generations().FindLive(guest_va, &live) || live.result == nullptr ||
+        !live.built) {
         return false;
     }
     uint64_t serialized_bytes = 0;
-    if (!SerializedSize(ctx, it->second.result, &serialized_bytes)) {
+    if (!SerializedSize(ctx, live.result, &serialized_bytes)) {
         return false;
     }
     *out_size = serialized_bytes;
@@ -1523,19 +1573,29 @@ bool SerializeStructure(DxrContext& ctx, uint64_t guest_va, void* blob, uint64_t
     }
     // The serialized form is written as a UAV, into a buffer of the size the
     // structure itself takes.
-    ID3D12Resource* serial = MakeBuffer(device, it->second.result_size, D3D12_HEAP_TYPE_DEFAULT,
+    ID3D12Resource* serial = MakeBuffer(device, live.result_size, D3D12_HEAP_TYPE_DEFAULT,
                                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
     if (serial == nullptr) {
         return false;
     }
     ctx.list()->CopyRaytracingAccelerationStructure(
-        serial->GetGPUVirtualAddress(), it->second.result->GetGPUVirtualAddress(),
+        serial->GetGPUVirtualAddress(), live.result->GetGPUVirtualAddress(),
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_SERIALIZE);
-    D3D12_RESOURCE_BARRIER uav{};
-    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    uav.UAV.pResource = serial;
-    ctx.list()->ResourceBarrier(1, &uav);
+    {
+        const bvh_rt::BarrierPlan barrier_plan =
+            bvh_rt::PlanBarriers(bvh_rt::BarrierPhase::kAccelerationSerialize);
+        ID3D12Resource* const barrier_targets[static_cast<size_t>(
+            bvh_rt::BarrierTarget::kCount)] = {nullptr, nullptr, nullptr, serial};
+        std::string barrier_error;
+        if (!bvh_gpu::EmitPlannedBarriers(ctx.list(), barrier_plan, true, barrier_targets,
+                                          static_cast<size_t>(bvh_rt::BarrierTarget::kCount),
+                                          &barrier_error)) {
+            Trace("serialize", barrier_error);
+            serial->Release();
+            return false;
+        }
+    }
     const std::vector<uint8_t> bytes = ReadBack(ctx, serial, serialized_bytes);
     serial->Release();
     if (bytes.size() != serialized_bytes) {
@@ -1556,14 +1616,15 @@ bool RehydrateFromBlob(DxrContext& ctx, uint64_t guest_va, const void* blob, uin
         return false;
     }
     ctx.scratch_pool().BeginCall();
+    ctx.generations().BeginCall();
     // F67: the same bytes rehydrated into a structure the builder already
     // holds built are skipped - the deserialize copy would produce the
     // content the structure has already. A different blob invalidates the
     // entry: the rebuild below stores the new content's hash when it lands.
     const uint64_t content_hash = HashBytes(kFnvOffsetBasis, blob, blob_size);
-    const auto existing = ctx.structures().find(guest_va);
-    const bool reusable = existing != ctx.structures().end() && existing->second.result &&
-                          existing->second.built;
+    bvh_rt::StructureGenerations<ID3D12Resource>::Generation existing;
+    const bool reusable = ctx.generations().FindLive(guest_va, &existing) &&
+                          existing.result != nullptr && existing.built;
     if (ctx.dedup().Look(guest_va, content_hash) == bvh_rt::StaticBlasCache::Look::kHit &&
         reusable) {
         return true;
@@ -1583,29 +1644,42 @@ bool RehydrateFromBlob(DxrContext& ctx, uint64_t guest_va, const void* blob, uin
     const D3D12_RANGE not_written{0, 0};
     upload.resource->Unmap(0, &not_written);
 
-    HostAs& host = ctx.structures()[guest_va];
-    host.guest_va = guest_va;
+    // i405: the deserialize writes a fresh generation, not the published
+    // result the address already holds.
     const uint64_t size = (result_bytes + 255ull) & ~255ull;
-    if (host.result == nullptr || host.result_size < size) {
-        if (host.result) host.result->Release();
-        host.result = MakeBuffer(device, size, D3D12_HEAP_TYPE_DEFAULT,
-                                 D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-                                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-        host.result_size = size;
-    }
-    if (host.result == nullptr) {
+    ID3D12Resource* result = MakeBuffer(
+        device, size, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (result == nullptr) {
         ctx.scratch_pool().Release(upload, false, 0);
         return false;
     }
     ctx.list()->CopyRaytracingAccelerationStructure(
-        host.result->GetGPUVirtualAddress(), upload.resource->GetGPUVirtualAddress(),
+        result->GetGPUVirtualAddress(), upload.resource->GetGPUVirtualAddress(),
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_DESERIALIZE);
-    D3D12_RESOURCE_BARRIER uav{};
-    uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    uav.UAV.pResource = host.result;
-    ctx.list()->ResourceBarrier(1, &uav);
+    {
+        const bvh_rt::BarrierPlan barrier_plan =
+            bvh_rt::PlanBarriers(bvh_rt::BarrierPhase::kAccelerationDeserialize);
+        ID3D12Resource* const barrier_targets[static_cast<size_t>(
+            bvh_rt::BarrierTarget::kCount)] = {nullptr, nullptr, result, nullptr};
+        std::string barrier_error;
+        if (!bvh_gpu::EmitPlannedBarriers(ctx.list(), barrier_plan, true, barrier_targets,
+                                          static_cast<size_t>(bvh_rt::BarrierTarget::kCount),
+                                          &barrier_error)) {
+            Trace("rehydrate", barrier_error);
+            result->Release();
+            ctx.scratch_pool().Release(upload, false, 0);
+            return false;
+        }
+    }
+    ctx.generations().Stage(guest_va, result, size, false);
     const bool ok = ctx.Submit();
-    host.built = ok;
+    if (ok) {
+        ctx.generations().PublishFenced(ctx.last_fence_value(), ctx.fence_completed());
+    } else {
+        ctx.generations().AbandonStaged();
+    }
     // The submission was waited on, so the upload buffer goes back fenced.
     ctx.scratch_pool().Release(upload, true, ctx.last_fence_value());
     if (ok) {
@@ -1620,11 +1694,12 @@ bool RehydrateFromBlob(DxrContext& ctx, uint64_t guest_va, const void* blob, uin
 // Drops a structure the builder kept for the title: the resources go with it,
 // which is what the console's builder does when a title frees an address.
 bool DiscardStructure(DxrContext& ctx, uint64_t guest_va) {
-    const auto it = ctx.structures().find(guest_va);
-    if (it == ctx.structures().end()) {
+    // The generation is retired, not released under a queue that may still be
+    // reading it: an own-queue build is released once its fence has passed,
+    // a caller-list one after the deferred bound.
+    if (!ctx.generations().Discard(guest_va, ctx.fence_completed())) {
         return false;
     }
-    ctx.structures().erase(it);
     // The structure and its content are gone, so no cache entry of the
     // address survives the discard.
     ctx.dedup().Forget(guest_va);
@@ -1957,22 +2032,60 @@ void BwXboxBvhCopyAs(
     if (!Ctx().Ensure(self->device)) {
         return;
     }
-    auto& structures = Ctx().structures();
-    auto dst_it = structures.find(dest_va);
-    auto src_it = structures.find(src_va);
-    if (dst_it == structures.end() || src_it == structures.end() || !dst_it->second.result ||
-        !src_it->second.result) {
+    DxrContext& ctx = Ctx();
+    auto& generations = ctx.generations();
+    generations.BeginCall();
+    bvh_rt::StructureGenerations<ID3D12Resource>::Generation dst;
+    bvh_rt::StructureGenerations<ID3D12Resource>::Generation src;
+    if (!generations.FindLive(dest_va, &dst) || !generations.FindLive(src_va, &src) ||
+        dst.result == nullptr || src.result == nullptr) {
+        return;
+    }
+    // i405: the copy writes a fresh generation of the destination address, so
+    // the generation it replaces stays intact for any GPU work that reads it.
+    const uint64_t size = src.result_size > dst.result_size ? src.result_size : dst.result_size;
+    ID3D12Resource* result = MakeBuffer(
+        ctx.device(), size, D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    if (result == nullptr) {
         return;
     }
     CallerCommandListScope caller_list(cmd_list);
-    Ctx().record_list()->CopyRaytracingAccelerationStructure(
-        dst_it->second.result->GetGPUVirtualAddress(),
-        src_it->second.result->GetGPUVirtualAddress(),
+    ID3D12GraphicsCommandList4* list = ctx.record_list();
+    list->CopyRaytracingAccelerationStructure(
+        result->GetGPUVirtualAddress(), src.result->GetGPUVirtualAddress(),
         static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+    // The copy wrote the destination through a UAV: the scoped UAV barrier on
+    // that destination ends the phase. The old copy path recorded none.
+    {
+        const bvh_rt::BarrierPlan barrier_plan =
+            bvh_rt::PlanBarriers(bvh_rt::BarrierPhase::kAccelerationCopy);
+        ID3D12Resource* const barrier_targets[static_cast<size_t>(
+            bvh_rt::BarrierTarget::kCount)] = {nullptr, nullptr, result, nullptr};
+        std::string barrier_error;
+        if (!bvh_gpu::EmitPlannedBarriers(list, barrier_plan, true, barrier_targets,
+                                          static_cast<size_t>(bvh_rt::BarrierTarget::kCount),
+                                          &barrier_error)) {
+            Trace("copy", barrier_error);
+            result->Release();
+            return;
+        }
+    }
+    generations.Stage(dest_va, result, size, caller_list.active());
     // The copy replaced the destination's content, which no cache entry of
     // the address vouches for any more.
-    Ctx().dedup().Forget(dest_va);
-    if (!caller_list.active()) Ctx().Submit();
+    ctx.dedup().Forget(dest_va);
+    if (caller_list.active()) {
+        generations.PublishDeferred();
+    } else {
+        const bool ok = ctx.Submit();
+        if (ok) {
+            generations.PublishFenced(ctx.last_fence_value(), ctx.fence_completed());
+        } else {
+            generations.AbandonStaged();
+        }
+    }
 #else
     (void)self;
     (void)cmd_list;

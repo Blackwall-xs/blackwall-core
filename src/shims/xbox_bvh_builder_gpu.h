@@ -50,6 +50,27 @@
 
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
+#include "xbox_bvh_builder_lifetimes.h"
+
+// The barrier plan's state words are the host's D3D12_RESOURCE_STATES values;
+// every emitter casts them back, so the two spellings must stay equal.
+static_assert(blackwall::bvh::rt::states::kCommon == static_cast<uint32_t>(D3D12_RESOURCE_STATE_COMMON),
+              "the plan's COMMON word is the host's");
+static_assert(blackwall::bvh::rt::states::kUnorderedAccess ==
+                  static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+              "the plan's UNORDERED_ACCESS word is the host's");
+static_assert(blackwall::bvh::rt::states::kNonPixelShaderResource ==
+                  static_cast<uint32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+              "the plan's NON_PIXEL_SHADER_RESOURCE word is the host's");
+static_assert(blackwall::bvh::rt::states::kCopyDest == static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST),
+              "the plan's COPY_DEST word is the host's");
+static_assert(blackwall::bvh::rt::states::kCopySource == static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE),
+              "the plan's COPY_SOURCE word is the host's");
+static_assert(blackwall::bvh::rt::states::kRaytracingAccelerationStructure ==
+                  static_cast<uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE),
+              "the plan's acceleration-structure word is the host's");
+static_assert(blackwall::bvh::rt::states::kGenericRead == static_cast<uint32_t>(D3D12_RESOURCE_STATE_GENERIC_READ),
+              "the plan's GENERIC_READ word is the host's");
 
 namespace blackwall::bvh::gpu {
 
@@ -389,6 +410,45 @@ inline std::string HResultText(long hr) {
 }
 
 }  // namespace detail
+
+// Records the barriers of one phase that sit on the requested side of the
+// phase's commands, from the plan the lifetime layer computed. `targets` is
+// indexed by `BarrierTarget` and must name a resource for every target the
+// plan carries. A plan `PlanIsScoped` refuses (an unscoped UAV barrier, a
+// transition that changes nothing, a barrier before its write) is refused here
+// and nothing is recorded.
+inline bool EmitPlannedBarriers(ID3D12GraphicsCommandList4* list, const rt::BarrierPlan& plan,
+                                bool after_commands, ID3D12Resource* const* targets,
+                                size_t target_count, std::string* error) {
+    if (list == nullptr || !rt::PlanIsScoped(plan)) {
+        if (error) *error = "the barrier plan is not scoped";
+        return false;
+    }
+    const size_t roles = static_cast<size_t>(rt::BarrierTarget::kCount);
+    for (const rt::PlannedBarrier& planned : plan.barriers) {
+        if (planned.after_commands != after_commands) continue;
+        const size_t index = static_cast<size_t>(planned.target);
+        if (index >= roles || index >= target_count || targets[index] == nullptr) {
+            if (error) *error = "a planned barrier names no resource";
+            return false;
+        }
+        D3D12_RESOURCE_BARRIER barrier{};
+        if (planned.uav) {
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            barrier.UAV.pResource = targets[index];
+        } else {
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition.pResource = targets[index];
+            barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier.Transition.StateBefore =
+                static_cast<D3D12_RESOURCE_STATES>(planned.state_before);
+            barrier.Transition.StateAfter =
+                static_cast<D3D12_RESOURCE_STATES>(planned.state_after);
+        }
+        list->ResourceBarrier(1, &barrier);
+    }
+    return true;
+}
 
 // A geometry the title keeps where the CPU cannot read it, recorded by the
 // address the builder was given. The builder cannot ask the device which
@@ -856,16 +916,20 @@ private:
         // has in that state needs no barrier at all, and one in any other state
         // is transitioned from the state the caller named and put back in it
         // afterwards, so a title that keeps using the buffer is not left with a
-        // resource in a state it did not record.
+        // resource in a state it did not record. The barriers around the
+        // dispatch come from the lifetime layer's plan: the source transition
+        // before the commands, then the scoped UAV barrier on the decoded
+        // buffer and its transition to the build-read state after them.
         const bool move_source = source_state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if (move_source) {
-            D3D12_RESOURCE_BARRIER to_srv{};
-            to_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            to_srv.Transition.pResource = source.resource;
-            to_srv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            to_srv.Transition.StateBefore = source_state;
-            to_srv.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            list->ResourceBarrier(1, &to_srv);
+        const rt::BarrierPlan barrier_plan =
+            rt::PlanBarriers(rt::BarrierPhase::kGeometryDecode, move_source,
+                             static_cast<uint32_t>(source_state));
+        ID3D12Resource* const barrier_targets[static_cast<size_t>(rt::BarrierTarget::kCount)] = {
+            source.resource, destination, nullptr, nullptr};
+        if (!EmitPlannedBarriers(list, barrier_plan, false, barrier_targets,
+                                 static_cast<size_t>(rt::BarrierTarget::kCount), error)) {
+            destination->Release();
+            return out;
         }
 
         list->SetComputeRootSignature(root);
@@ -892,30 +956,13 @@ private:
             list->Dispatch(groups, 1u, 1u);
         }
 
-        // The dispatch's writes are visible to whatever reads the buffer next.
-        D3D12_RESOURCE_BARRIER uav{};
-        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uav.UAV.pResource = destination;
-        list->ResourceBarrier(1, &uav);
-
-        D3D12_RESOURCE_BARRIER to_geometry{};
-        to_geometry.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        to_geometry.Transition.pResource = destination;
-        to_geometry.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        to_geometry.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        to_geometry.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        list->ResourceBarrier(1, &to_geometry);
-
-        // The source goes back to where it was found, so a title that keeps
-        // using it is not left with a resource in a state it did not record.
-        if (move_source) {
-            D3D12_RESOURCE_BARRIER back{};
-            back.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            back.Transition.pResource = source.resource;
-            back.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            back.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            back.Transition.StateAfter = source_state;
-            list->ResourceBarrier(1, &back);
+        // The decoded buffer's writes are visible to whatever reads it next,
+        // and the source goes back to where it was found. Both come from the
+        // same plan as the entry barrier.
+        if (!EmitPlannedBarriers(list, barrier_plan, true, barrier_targets,
+                                 static_cast<size_t>(rt::BarrierTarget::kCount), error)) {
+            destination->Release();
+            return out;
         }
 
         out.resource = destination;

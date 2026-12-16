@@ -64,6 +64,14 @@ struct RtDiagnostics {
     uint64_t scratch_pool_creates = 0;     // buffers the pool had to create
     uint64_t scratch_pool_reuses = 0;      // acquires an existing buffer served
     uint64_t scratch_pool_high_water = 0;  // most leases outstanding at once
+    // i405: the structure generations and the live structure index.
+    uint64_t structure_generations_staged = 0;     // generations a recording staged
+    uint64_t structure_generations_published = 0;  // generations that became live
+    uint64_t structure_publication_batches = 0;    // publication passes that published
+    uint64_t structure_generations_retired = 0;    // generations replaced or discarded
+    uint64_t structure_generations_released = 0;   // retired resources destroyed
+    uint64_t structure_index_probes = 0;           // lookups that read the index
+    uint64_t structure_index_cache_hits = 0;       // lookups the live cache answered
 };
 
 namespace detail {
@@ -96,6 +104,13 @@ inline void RecordRtDiagnostics(const RtDiagnostics& delta) {
     if (delta.scratch_pool_high_water > diag.scratch_pool_high_water) {
         diag.scratch_pool_high_water = delta.scratch_pool_high_water;
     }
+    diag.structure_generations_staged += delta.structure_generations_staged;
+    diag.structure_generations_published += delta.structure_generations_published;
+    diag.structure_publication_batches += delta.structure_publication_batches;
+    diag.structure_generations_retired += delta.structure_generations_retired;
+    diag.structure_generations_released += delta.structure_generations_released;
+    diag.structure_index_probes += delta.structure_index_probes;
+    diag.structure_index_cache_hits += delta.structure_index_cache_hits;
 }
 
 // One read of the counters, copied so the caller does not hold the lock.
