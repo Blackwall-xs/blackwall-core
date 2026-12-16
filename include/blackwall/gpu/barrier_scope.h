@@ -232,6 +232,19 @@ struct BarrierKeyHash {
 Plane PlaneOf(bool is_buffer, bool depth_format, bool stencil_format,
               uint32_t subresource, bool stencil_plane) noexcept;
 
+// The plane a copy edge keys a resource on.
+//
+// A copy call carries no state word of its own, so the state a resource sits in
+// when it is copied is whatever the list last recorded for it, often nothing at
+// all (state 0). The plane therefore comes from what the resource is: a buffer
+// is a buffer plane, a depth-format texture is a depth plane whatever state
+// word a copy would carry, and a colour copy of it is a colour plane of its own.
+// `state_names_depth` is the last state the list recorded for the resource and is
+// consulted only when the format names neither a depth nor a stencil part (a
+// typeless depth-capable texture).
+Plane PlaneOfCopy(bool is_buffer, bool depth_format, bool stencil_format,
+                  bool state_names_depth) noexcept;
+
 // Whether two keys belong to the same barrier domain, so a barrier recorded for
 // one is a barrier for the other. Only the same key is. A depth texture and the
 // colour copy made from it are never in one domain, whatever resource they were
@@ -509,6 +522,11 @@ public:
     // Whether a reader of the key needs a barrier first.
     bool PendingWrite(const BarrierKey& key) const;
 
+    // The emission's question for a sync: does the key hold a pending write
+    // that a reader would miss? Every call is counted as a read of the map, and
+    // a false answer is counted as a sync the map kept apart.
+    bool SyncNeeded(const BarrierKey& key);
+
     // Whether `dest` was ever copied from `source`.
     bool Derived(const BarrierKey& source, const BarrierKey& dest) const;
     // How many copies were made from `source` and not synced since. A write to
@@ -516,8 +534,12 @@ public:
     // so; it is reported, not acted on.
     uint32_t UnsynchronisedCopies(const BarrierKey& source) const;
     size_t copies_tracked() const noexcept { return edges_.size(); }
-    // How many transitions a write to one key avoided on the copies of another.
+    // How many writes to one key found a copy derived from it and left it alone.
     size_t independence_saves() const noexcept { return independence_saves_; }
+    // How many times the emission consulted the map about a sync.
+    size_t reads() const noexcept { return reads_; }
+    // How many syncs the map answered were not needed.
+    size_t skipped_syncs() const noexcept { return skipped_syncs_; }
 
 private:
     struct Entry {
@@ -534,7 +556,54 @@ private:
     std::unordered_map<BarrierKey, Entry, BarrierKeyHash> entries_;
     std::vector<Edge> edges_;
     size_t independence_saves_ = 0;
+    size_t reads_ = 0;
+    size_t skipped_syncs_ = 0;
 };
+
+// 6b. Consulting the map when a transition is emitted
+//
+// A transition into a writable state is a write: the key's bytes are stale from
+// here and its readers owe a sync. A transition into any other state is the sync
+// that makes the key's bytes current for its readers, and whether that sync is
+// owed is a question only the map can answer. When the map holds no pending
+// write for the key, nothing was written that a reader could miss, so the
+// emission skips the sync and counts the save. A write to one key never reaches
+// the copies derived from it, so a write to a depth texture leaves the colour
+// copy made from it with nothing pending and the copy's next sync is skipped.
+//
+// The host barrier is not the map's to drop. A transition also sets the layout
+// and the state the host validates, so every transition the plan keeps is still
+// handed to the host; what the consult skips is the coherence sync beside it.
+// Every read-state transition reads the map and every read is counted, so a test
+// can show the consultations and the syncs they skipped.
+
+enum class CoherenceVerdict : uint8_t {
+    // The transition ends in a writable state: the key is stale for its readers.
+    Write = 0,
+    // The transition reads the key and the map holds a pending write: the sync
+    // makes the bytes current.
+    Sync = 1,
+    // The transition reads the key and the map holds nothing pending: the sync
+    // is redundant and is skipped.
+    SkippedSync = 2,
+};
+
+struct CoherenceDecision {
+    CoherenceVerdict verdict = CoherenceVerdict::SkippedSync;
+    // Whether the decision read the map. A write records bytes going stale
+    // whatever the map held, so it does not read.
+    bool read_map = false;
+};
+
+// Plans the coherence side of one transition of `key`. A write records a write;
+// any other state is the sync the map decides. `writes` is the caller's own
+// classification of the destination state in the barrier model's words. A key
+// that names no resource reaches no map entry, so it reads nothing and skips.
+CoherenceDecision PlanCoherenceSync(ResourceCoherenceMap& map, const BarrierKey& key,
+                                    bool writes);
+
+// The name of each coherence verdict, for a trace line and a test message.
+const char* CoherenceVerdictName(CoherenceVerdict verdict) noexcept;
 
 // ---------------------------------------------------------------------------
 // 7. Buffer barriers

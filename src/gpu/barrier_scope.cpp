@@ -81,6 +81,19 @@ Plane PlaneOf(bool is_buffer, bool depth_format, bool stencil_format,
     return Plane::Color;
 }
 
+Plane PlaneOfCopy(bool is_buffer, bool depth_format, bool stencil_format,
+                  bool state_names_depth) noexcept {
+    if (is_buffer) return Plane::Buffer;
+    if (depth_format || stencil_format) {
+        // The copy engine moves the whole subresource, so a depth-capable
+        // format keys on its depth plane and never on the colour plane.
+        return depth_format ? Plane::Depth : Plane::Stencil;
+    }
+    // A format that names no depth part is still a depth texture when the list
+    // recorded it in a depth state: a typeless depth-capable format.
+    return state_names_depth ? Plane::Depth : Plane::Color;
+}
+
 bool SharesBarrierDomain(const BarrierKey& a, const BarrierKey& b) noexcept {
     // Same resource, same subresource, same plane. A copy of a resource is a
     // different resource, so it is never in the same domain, however it was
@@ -320,6 +333,8 @@ void ResourceCoherenceMap::Reset() {
     entries_.clear();
     edges_.clear();
     independence_saves_ = 0;
+    reads_ = 0;
+    skipped_syncs_ = 0;
 }
 
 uint32_t ResourceCoherenceMap::Generation(const BarrierKey& key) const {
@@ -383,6 +398,13 @@ bool ResourceCoherenceMap::PendingWrite(const BarrierKey& key) const {
     return it->second.pending_write;
 }
 
+bool ResourceCoherenceMap::SyncNeeded(const BarrierKey& key) {
+    reads_ += 1;
+    const bool needed = PendingWrite(key);
+    if (!needed) skipped_syncs_ += 1;
+    return needed;
+}
+
 bool ResourceCoherenceMap::Derived(const BarrierKey& source, const BarrierKey& dest) const {
     for (const auto& edge : edges_) {
         if (edge.source == source && edge.dest == dest) return true;
@@ -398,6 +420,41 @@ uint32_t ResourceCoherenceMap::UnsynchronisedCopies(const BarrierKey& source) co
         count += 1;
     }
     return count;
+}
+
+CoherenceDecision PlanCoherenceSync(ResourceCoherenceMap& map, const BarrierKey& key,
+                                    bool writes) {
+    CoherenceDecision decision;
+    if (!key.valid()) {
+        // A key that names no resource reaches no map entry, so there is nothing
+        // to read and nothing to make current.
+        decision.verdict = CoherenceVerdict::SkippedSync;
+        return decision;
+    }
+    if (writes) {
+        // A write makes the key stale whatever the map held, so the map is told
+        // and not read.
+        map.NoteWrite(key);
+        decision.verdict = CoherenceVerdict::Write;
+        return decision;
+    }
+    decision.read_map = true;
+    if (map.SyncNeeded(key)) {
+        map.NoteSync(key);
+        decision.verdict = CoherenceVerdict::Sync;
+        return decision;
+    }
+    decision.verdict = CoherenceVerdict::SkippedSync;
+    return decision;
+}
+
+const char* CoherenceVerdictName(CoherenceVerdict verdict) noexcept {
+    switch (verdict) {
+        case CoherenceVerdict::Write: return "write";
+        case CoherenceVerdict::Sync: return "sync";
+        case CoherenceVerdict::SkippedSync: return "skipped-sync";
+    }
+    return "unknown";
 }
 
 // ---------------------------------------------------------------------------

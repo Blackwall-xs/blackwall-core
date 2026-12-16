@@ -8448,29 +8448,69 @@ blackwall::gpu::barriers::Plane PlaneOfTransition(uint32_t before, uint32_t afte
     return blackwall::gpu::barriers::Plane::Color;
 }
 
-// i401: the plane of a resource in the state it is in. A copy destination of a
-// depth texture is a colour resource in a copy state, so the edge it records runs
-// from a depth plane to a colour plane, which is what keeps the two apart.
-blackwall::gpu::barriers::Plane PlaneOfResourceState(ID3D12Resource* resource, uint32_t state) {
+// i489: whether a resource format carries a depth part and a stencil part,
+// spelled in the host's own format names. A format outside the depth-stencil
+// family has neither.
+void DepthStencilPartsOf(DXGI_FORMAT format, bool* has_depth, bool* has_stencil) {
+    bool depth = false;
+    bool stencil = false;
+    switch (format) {
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_D32_FLOAT:
+            depth = true;
+            break;
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            depth = true;
+            stencil = true;
+            break;
+        default:
+            break;
+    }
+    if (has_depth) *has_depth = depth;
+    if (has_stencil) *has_stencil = stencil;
+}
+
+// i489: the plane a copy edge keys a resource on.
+//
+// A copy call names no state word of its own, so the plane cannot come from a
+// state of 0 the way the old keying did: it would put a depth source on the
+// colour plane. The plane comes from what the resource is instead, through
+// `PlaneOfCopy`. `state` is the last state the list recorded for the resource,
+// consulted only for a format that names no depth part.
+blackwall::gpu::barriers::Plane PlaneOfCopiedResource(ID3D12Resource* resource,
+                                                      uint32_t state) {
     if (resource == nullptr) return blackwall::gpu::barriers::Plane::Color;
-    return PlaneOfTransition(state, state, resource->GetDesc().Dimension);
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    bool depth_format = false;
+    bool stencil_format = false;
+    DepthStencilPartsOf(desc.Format, &depth_format, &stencil_format);
+    constexpr uint32_t kDepthStates =
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE) |
+        static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_READ);
+    const bool state_names_depth = (state & kDepthStates) != 0;
+    return blackwall::gpu::barriers::PlaneOfCopy(
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER, depth_format, stencil_format,
+        state_names_depth);
 }
 
 // i401: records that a copy made `dest` from `source`. The copy holds the bytes
 // it was given, so a later write to the source is counted apart from it rather
-// than taken as a sync the copy needs.
+// than taken as a sync the copy needs. Each side is keyed on what the resource
+// is (i489), never on a state word of 0: a depth source is a depth plane and its
+// colour copy is a colour plane of its own.
 void NoteRecordedCopy(XboxD3D12GraphicsCommandListProxy* obj, ID3D12Resource* dest,
-                      ID3D12Resource* source) {
+                      uint32_t dest_state, ID3D12Resource* source, uint32_t source_state) {
     if (obj == nullptr || dest == nullptr || source == nullptr) return;
     // Off by default: with the switch off a copy leaves the coherence map
     // untouched, as it was before this map existed.
     if (!blackwall::gpu::barriers::BarrierScopeWiringEnabled()) return;
     const auto dest_key = blackwall::gpu::barriers::BarrierKey{
         dest, blackwall::gpu::barriers::kAllSubresources,
-        PlaneOfResourceState(dest, 0)};
+        PlaneOfCopiedResource(dest, dest_state)};
     const auto source_key = blackwall::gpu::barriers::BarrierKey{
         source, blackwall::gpu::barriers::kAllSubresources,
-        PlaneOfResourceState(source, 0)};
+        PlaneOfCopiedResource(source, source_state)};
     obj->coherence.NoteCopy(source_key, dest_key);
 }
 
@@ -8881,17 +8921,19 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
             const blackwall::gpu::barriers::BarrierKey key{
                 pc_res, static_cast<uint32_t>(b.Transition.Subresource),
                 PlaneOfTransition(before, after, dim)};
-            // A transition into a writable state is a write for the coherence
-            // map, so a later copy of the source is counted apart from the
-            // source's own writes. A transition into a readable state is the
-            // sync that makes the bytes current. The map is only fed while the
-            // switch is on.
+            // i489: barrier emission consults the coherence map. A transition
+            // into a writable state records a write, so a later copy of the
+            // source is counted apart from the source's own writes. A transition
+            // into any other state is a sync the map decides: when the key has a
+            // pending write the sync makes its bytes current, and when it has
+            // none the sync is skipped and counted. A write to a depth texture
+            // never reaches the colour copy made from it, so the copy's next
+            // sync is skipped. Only the coherence sync is skipped: the host
+            // barrier still carries the layout and state the plan keeps. The
+            // map is only consulted while the switch is on.
             if (scope_enabled) {
-                if (IsWriteState(after)) {
-                    obj->coherence.NoteWrite(key);
-                } else {
-                    obj->coherence.NoteSync(key);
-                }
+                blackwall::gpu::barriers::PlanCoherenceSync(obj->coherence, key,
+                                                           IsWriteState(after));
             }
             // i443: a texture transition is a use of the surface, so the
             // resolve table learns the compression state the transition leaves
@@ -9786,7 +9828,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, 
             obj->pc_list->CopyResource(dst->pc_res, src->pc_res);
             // The copy is recorded after the command, so a write that comes
             // later cannot be mistaken for one the copy already saw.
-            NoteRecordedCopy(obj, dst->pc_res, src->pc_res);
+            NoteRecordedCopy(
+                obj, dst->pc_res, dst->tracked_state.load(std::memory_order_relaxed),
+                src->pc_res, src->tracked_state.load(std::memory_order_relaxed));
         }
     }
 #endif
@@ -10774,6 +10818,17 @@ ID3D12QueryHeap* HostQueryHeapOf(uintptr_t handle) {
     if (proxy->lpVtbl != kXboxSimpleObjProxyVtbl.data()) return reinterpret_cast<ID3D12QueryHeap*>(handle);
     return reinterpret_cast<ID3D12QueryHeap*>(proxy->pc_obj);
 }
+
+// i489: the last state the list recorded for a guest resource handle, or 0 for
+// a handle the shim did not make. The coherence copy note keys a resource on its
+// format first and falls back to this state only for a typeless depth-capable
+// format.
+uint32_t TrackedStateOfHandle(uintptr_t handle) {
+    if (handle == 0) return 0;
+    auto* proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(handle);
+    if (proxy->lpVtbl != kXboxResourceProxyVtbl.data()) return 0;
+    return proxy->tracked_state.load(std::memory_order_relaxed);
+}
 #endif
 
 // ID3D12GraphicsCommandList::ResolveSubresource.
@@ -10791,7 +10846,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
     // The copy is recorded after the command, as `CmdListCopyResource` records
     // its own: a write that comes later cannot be mistaken for one the copy
     // already saw.
-    NoteRecordedCopy(obj, dst, src);
+    NoteRecordedCopy(obj, dst, TrackedStateOfHandle(pDst), src, TrackedStateOfHandle(pSrc));
     return 0;
 #else
     (void)self; (void)pDst; (void)dstSubresource; (void)pSrc; (void)srcSubresource; (void)format;
