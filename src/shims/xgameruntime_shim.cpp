@@ -1827,8 +1827,8 @@ namespace {
 // allocator window and expects committed-resource backing to come through it;
 // the d3d12_xs shim answers CreateCommittedResourceX / CreateCommittedResource
 // / CreatePlacedResource from PC memory and returns S_OK, so the window's
-// backend commits nothing and the title traps on its own invariant (the
-// 0x247AF2D int3 class). The full bridge needs a host-to-guest call primitive
+// backend commits nothing and the title traps on its own invariant (its
+// int3 assertion class). The full bridge needs a host-to-guest call primitive
 // this runner does not have yet, so this is the diagnostic half: one line per
 // released window that served zero committed bytes while its owning thread
 // created device resources in between.
