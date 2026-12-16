@@ -43,8 +43,8 @@ bool GuestBreakpointSiteAt(uintptr_t address);
 /// The hit decision for a handle-filtered site: true when the site carries no
 /// handle filter, or when `rcx` (the guest's first argument, the handle being
 /// waited on at a poll site) equals `handle_filter`. Exposed as a testing seam
-/// so the i333 probe ("guest breakpoint on 0x4DAA220 filtered to the S2
-/// handle") can be unit tested without a guest image.
+/// so the guest breakpoint probe for a handle-filtered site can be unit
+/// tested without a guest image.
 bool SiteHandleMatch(uint64_t handle_filter, bool handle_filtered, uintptr_t rcx);
 
 /// Restores every patched byte without removing the handler, the sites or the
