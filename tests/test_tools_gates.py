@@ -34,11 +34,12 @@ def make_file(directory, name, content):
 
 class TestGateG1(unittest.TestCase):
     def test_personal_path_detected(self):
+        # Built from parts so this test file carries no flagged path itself.
         with tempfile.TemporaryDirectory() as directory:
             path = make_file(
                 directory,
                 "notes.txt",
-                "build at C:\\Users\\joe\\repo\\src\\main.cpp\n",
+                "build at C:" + "\\Users\\joe\\repo\\src\\main.cpp\n",
             )
             failures = check_gates.gate_g1_hits([path])
             self.assertEqual(len(failures), 1)
@@ -47,6 +48,78 @@ class TestGateG1(unittest.TestCase):
     def test_clean_file_passes(self):
         with tempfile.TemporaryDirectory() as directory:
             path = make_file(directory, "readme.txt", "hello world\n")
+            self.assertEqual(check_gates.gate_g1_hits([path]), [])
+
+    def test_escaped_backslash_home_path_on_allowed_drive_detected(self):
+        # A C++ string literal escapes each backslash, so the raw text carries
+        # two. Built from parts so this test file carries no flagged path.
+        doubles = "\\" * 2
+        with tempfile.TemporaryDirectory() as directory:
+            for drive in check_gates.ALLOWED_DRIVES:
+                name = "notes_%s.cpp" % drive
+                path = make_file(
+                    directory,
+                    name,
+                    'auto home = "'
+                    + drive
+                    + ":"
+                    + doubles
+                    + "Users"
+                    + doubles
+                    + "joe"
+                    + doubles
+                    + 'repo";\n',
+                )
+                failures = check_gates.gate_g1_hits([path])
+                self.assertEqual(len(failures), 1, name)
+                self.assertIn("G1: personal path", failures[0])
+
+    def test_escaped_backslash_home_path_on_disallowed_drive_detected(self):
+        doubles = "\\" * 2
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(
+                directory,
+                "notes.cpp",
+                'auto home = "D:'
+                + doubles
+                + "Users"
+                + doubles
+                + "joe"
+                + doubles
+                + 'repo";\n',
+            )
+            failures = check_gates.gate_g1_hits([path])
+            self.assertEqual(len(failures), 1)
+            self.assertIn("G1: personal path", failures[0])
+
+    def test_home_path_single_backslash_and_forward_slash_detected(self):
+        # Built from parts so this test file carries no flagged path itself.
+        with tempfile.TemporaryDirectory() as directory:
+            single = make_file(
+                directory,
+                "single.txt",
+                "home at G:" + "\\Users\\joe\\repo\\main.cpp\n",
+            )
+            forward = make_file(
+                directory,
+                "forward.txt",
+                "home at C:" + "/Users" + "/joe/repo/main.cpp\n",
+            )
+            for path in (single, forward):
+                failures = check_gates.gate_g1_hits([path])
+                self.assertEqual(len(failures), 1, path)
+                self.assertIn("G1: personal path", failures[0])
+
+    def test_ordinary_text_without_path_not_flagged(self):
+        # Standalone words, a drive letter without a separator, a URL scheme
+        # and a clock time must not trip the home-path rule.
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(
+                directory,
+                "notes.txt",
+                "note: 3 users listed on the C: drive at 12:30, see "
+                "https://example.com/x\n",
+            )
             self.assertEqual(check_gates.gate_g1_hits([path]), [])
 
     def test_drive_absolute_personal_path_detected(self):

@@ -43,13 +43,17 @@ import generate_status  # noqa: E402  (the status figures G4 checks live in that
 # that wrote the file, so it is personal unless its drive is one a tracked file
 # may name: C, the system drive the OS and the toolchain live on, and G, Q, X
 # and Z, the virtual drives the runner and its tests mount a title package on.
-# The pattern reads raw file text, so a backslash arrives doubled where a
-# string literal escapes it. A user home path is matched on every drive.
+# The pattern reads raw file text, so a backslash in a C++ string literal
+# arrives doubled. The drive-absolute alternative stops at the first separator,
+# so the doubling does not affect it; the home-path alternative needs `Users`
+# right after the separator, so it accepts one or two backslashes or forward
+# slashes between the drive colon and `Users`. A user home path is matched on
+# every drive.
 ALLOWED_DRIVES = "CGQXZ"
 PERSONAL_PATH = re.compile(
     r"(?i)(?:"
     r"(?<![A-Za-z0-9])(?![" + ALLOWED_DRIVES + r"]:)[A-Z]:[\\/]"
-    r"|[A-Z]:[\\/]Users[\\/]"
+    r"|[A-Z]:[\\/]{1,2}Users[\\/]"
     r"|/Users/[A-Za-z0-9._-]+/"
     r"|/home/[A-Za-z0-9._-]+/"
     r")"
