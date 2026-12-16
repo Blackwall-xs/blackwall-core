@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
-**Updated:** 2026-12-07  
-**Base Branch:** `main` (`1045832`, merge of PR `#107` on top of PR `#106` (F4), PR `#105`, PR `#79` (F1), PR `#81` (F3), PR `#82` (F4), PR `#73` (CORE-E3), PR `#70` (D2), PR `#69` (B6), PR `#68` (D1), PR `#67` (B5), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#65` (C2), PR `#61` (CORE-E2) and the earlier merges)  
+**Updated:** 2026-12-16  
+**Base Branch:** `main` at `0baf0b2` (merge of PR `#107` on top of PR `#106` (F4), PR `#105`, PR `#79` (F1), PR `#81` (F3), PR `#82` (F4), PR `#73` (CORE-E3), PR `#70` (D2), PR `#69` (B6), PR `#68` (D1), PR `#67` (B5), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#65` (C2), PR `#61` (CORE-E2) and the earlier merges)  
 **Current Overall Progress:** **100.0%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **64/64** CTest tests passing (`100%`, the `build-and-test` job of `main` `1045832`'s CI run on 2026-12-07: MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`); this stage's branch adds three targets and `ctest` runs `75/75` there  
+**Test Baseline:** **164/164** CTest tests passing (`100%`, synthetic CTest targets registered on `main` `0baf0b2`, MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`); no commercial title runs are scored
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
@@ -96,6 +96,8 @@
 > it leaves every phase percentage unchanged, because that surface was already
 > scored in Phase A rather than being shader, descriptor or coherence coverage.
 > Retail XVD trees and key acquisition remain out of scope per ADR 0003.
+
+**Newly landed on `main` at `0baf0b2` since the last refresh:** `#434` diagnostic HUD telemetry, `#435` per-title runtime profiles, `#436` demand-driven translator priority inheritance plus Windows EcoQoS opt-out, and `#437`–`#450` hardening/oracle/state-shadow/detile-arena PRs (`#437` stub and COM-slot impact counter with caller RVA ranking; `#438` automated A/B subsystem isolation matrix command (`blackwall matrix`); `#439` XMem write-watch, ShadowBuffers copy volume and VirtualQuery/Map hotspot profiler; `#440` table-driven structural validation for DXIL bitcode/metadata and DXBC plus pipeline-cache records; `#441` SMT audio hardening, DXGI Alt+Enter recovery and RAM/commit telemetry; `#442` GPU state shadow and bounded-verified fast-clear/compression resolve state machine; `#444` software RDNA2 compute reference oracle for differential rdna2_lifter testing; `#445` PageBits radix watch table, sharded XMem/DStorage registries, VirtualQuery cache and off-lock teardown; `#446` direct D3D12 root-signature binding promotion and bounded cross-list constant buffer pool; `#447` GPU texture detile arena, mip maintenance and VRAM pressure decision layer; `#449` early-depth recovery, s_buffer_load coalescing, error-state reset and safe DXIL validator teardown; `#450` raw buffer dword channel mask 0x1 and bitcode-start i356 fixture). All are synthetic CTest targets, not commercial title runs.
 
 This file is the **single source of truth** for driving Blackwall from its current foundation (`100.0%`) to **100% AAA Gen9 title readiness**. Every AI agent and contributor must work strictly through **GitHub Issues + Pull Requests** (`#13`-`#26`) following the protocol below.
 

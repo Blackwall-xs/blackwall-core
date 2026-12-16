@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
-Last Updated: 2026-12-11  
-Branch: `main` (the session log below records the branch each stage landed from; those branches are merged and historical)
+Last Updated: 2026-12-16  
+Branch: `main` at `0baf0b2` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -12,12 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **168/168** on
-> this tree's branch `n/i408-audio-dxgi-hardening` off `origin/main` at
-> `d90105b` (`main` carries 167 registered targets, and issue #408 adds
-> `test_i408_hardening` as target 168; the whole set passes with
-> `BLACKWALL_PREFER_WARP=1`, and without WARP the known
-> `test_d3d12_spill_arena` AMD driver fault is the one failure, 167/168).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **164/164** on
+> this tree's branch `main` at `0baf0b2` (`main` carries 164 registered CTest targets; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure, 163/164).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81
@@ -120,6 +116,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > reported **88/88** on `67c1082`, **86/86** on `4c0e9b6` before the N11 test,
 > and **64/64** on `1045832` (`build-and-test` job of that commit's CI run,
 > measured 2026-12-07) before the stage targets below landed.
+>
+> **Newly landed on `main` at `0baf0b2` since the last refresh:** `#434` diagnostic HUD telemetry, `#435` per-title runtime profiles, `#436` demand-driven translator priority inheritance plus Windows EcoQoS opt-out, and `#437`–`#450` hardening/oracle/state-shadow/detile-arena PRs (`#437` stub and COM-slot impact counter with caller RVA ranking; `#438` automated A/B subsystem isolation matrix command (`blackwall matrix`); `#439` XMem write-watch, ShadowBuffers copy volume and VirtualQuery/Map hotspot profiler; `#440` table-driven structural validation for DXIL bitcode/metadata and DXBC plus pipeline-cache records; `#441` SMT audio hardening, DXGI Alt+Enter recovery and RAM/commit telemetry; `#442` GPU state shadow and bounded-verified fast-clear/compression resolve state machine; `#444` software RDNA2 compute reference oracle for differential rdna2_lifter testing; `#445` PageBits radix watch table, sharded XMem/DStorage registries, VirtualQuery cache and off-lock teardown; `#446` direct D3D12 root-signature binding promotion and bounded cross-list constant buffer pool; `#447` GPU texture detile arena, mip maintenance and VRAM pressure decision layer; `#449` early-depth recovery, s_buffer_load coalescing, error-state reset and safe DXIL validator teardown; `#450` raw buffer dword channel mask 0x1 and bitcode-start i356 fixture). All are synthetic CTest targets, not commercial title runs.
 >
 > **Out of scope, per ADR 0003.** Retail XVC/XVD key and licence acquisition,
 > and live Xbox Live sign-in, matchmaking and WinRT activation factories, are
