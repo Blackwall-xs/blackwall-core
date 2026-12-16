@@ -54,7 +54,7 @@ modeled vopc    VOPC   190  Vopc
 modeled vop3    VOP3   116  Vop3
 modeled vop3p   VOP3P   29  Vop3p
 modeled vintrp  VINTRP   3  Vintrp
-modeled ds      DS     154  Ds
+modeled ds      DS     158  Ds
 modeled mubuf   MUBUF   75  Mubuf
 modeled mtbuf   MTBUF   16  Mtbuf
 modeled mimg    MIMG   130  Mimg
@@ -81,14 +81,11 @@ mirror vop3 vintrp 0x200 0x100
 
 # --- absent: forms the ISA describes that the decoder does not model --------
 #
-# The family: the BVH stack the ray-tracing traversal keeps in LDS.  This spec
-# copy does not list these four forms anywhere, so the comparison cannot confirm
-# them; they stay recorded because closing one is still a deliberate change to
-# the decoder, and the count of the DS table is pinned either way.
-absent ds_bvh_stack_rtn_b32 BVH stack pop, returns the popped value
-absent ds_bvh_stack_push4_pop1_rtn_b32 BVH stack push of four lanes, one pop
-absent ds_bvh_stack_push8_pop1_rtn_b32 BVH stack push of eight lanes, one pop
-absent ds_bvh_stack_push8_pop2_rtn_b32 BVH stack push of eight lanes, two pops
+# Empty since issue #461 modelled the four LDS BVH stack forms.  The RDNA2
+# specification copy does not list them at all, so they are recorded in the
+# unlisted section below, not here.  The recorded fourth absent name,
+# `ds_bvh_stack_push8_pop2_rtn_b32`, was corrected to the ISA's
+# `ds_bvh_stack_push8_pop2_rtn_b64`: the two-pop form returns a 64-bit pair.
 #
 # The 27 MIMG forms and the one VOP3P form the comparison opened (issue #417)
 # used to be listed here: the multi-element by2/by4 and pck2/pck4 load and store
@@ -153,6 +150,14 @@ unlisted ds_xor_src2_b64 src2 form the decoder names; this spec copy's DS family
 unlisted ds_write_src2_b64 src2 form the decoder names; this spec copy's DS family does not list it
 unlisted ds_min_src2_f64 src2 form the decoder names; this spec copy's DS family does not list it
 unlisted ds_max_src2_f64 src2 form the decoder names; this spec copy's DS family does not list it
+#
+# DS: the four LDS BVH stack forms (issue #461).  The spec copy does not list
+# them; the decoder carries them at the DS slots the later ISA documents assign
+# (0xad and 0xe0-0xe2).
+unlisted ds_bvh_stack_rtn_b32 the decoder names it; this spec copy does not list it
+unlisted ds_bvh_stack_push4_pop1_rtn_b32 the decoder names it; this spec copy does not list it
+unlisted ds_bvh_stack_push8_pop1_rtn_b32 the decoder names it; this spec copy does not list it
+unlisted ds_bvh_stack_push8_pop2_rtn_b64 the decoder names it; this spec copy does not list it
 #
 # SMEM: the store, atomic, cache-control, scratch and probe forms.
 unlisted s_scratch_load_dword the decoder names it; this spec copy's SMEM family lists 14 forms only

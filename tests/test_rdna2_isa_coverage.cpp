@@ -20,11 +20,11 @@
 // BVH traversals, and the tail dwords the decoder has to consume with the
 // instruction that carries them.
 //
-// The middle section pins what the specification comparison produced: the forms
-// the decoder still does not model (the MIMG multi-channel, packed-channel,
-// half-precision gather and 16-bit sample forms, the VOP3P dot product, and the
-// DS BVH stack), the names the decoder carries that the spec copy does not list,
-// the two spellings of the legacy FMA forms, and the VOP3 format gap.
+// The middle section pins what the specification comparison produced: the
+// absent list (empty since issue #461 closed the four LDS BVH stack forms), the
+// names the decoder carries that the spec copy does not list (the four DS BVH
+// stack forms among them), the two spellings of the legacy FMA forms, and the
+// VOP3 format gap.
 
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -53,6 +53,7 @@ using blackwall::rdna2::LiftReport;
 using blackwall::rdna2::NativeProgram;
 using blackwall::rdna2::DppLanes;
 using blackwall::rdna2::DppRow;
+using blackwall::rdna2::DsFields;
 using blackwall::rdna2::Encoding;
 using blackwall::rdna2::ImageFields;
 using blackwall::rdna2::Instruction;
@@ -538,19 +539,12 @@ void CheckAbsentForms(const Manifest& manifest, const std::map<std::string, Tabl
 // it.  These counts are the ones the comparison reported; a change in any of
 // them is a coverage decision and belongs in the commit that makes it.
 
-constexpr size_t kAbsentForms = 4;    // the four DS BVH stack forms
-constexpr size_t kUnlistedForms = 108;  // 70 SMEM, 31 DS, 2 VOP3, 3 VOP2, SOP1, SOPP
+// Issue #461 modelled the last four absent forms (the LDS BVH stack), so the
+// absent list is empty and the four names join the unlisted names the spec copy
+// does not carry: 70 SMEM, 35 DS, 2 VOP3, 3 VOP2, SOP1 and SOPP.
+constexpr size_t kAbsentForms = 0;
+constexpr size_t kUnlistedForms = 112;  // 70 SMEM, 35 DS, 2 VOP3, 3 VOP2, SOP1, SOPP
 constexpr size_t kAliasForms = 2;
-
-// The forms the decoder deliberately does not model yet, by the name the
-// specification gives them.  Modelling one is its own issue; the line has to
-// leave this list in the same change.
-const char* const kNotYetModeled[] = {
-    "ds_bvh_stack_rtn_b32",
-    "ds_bvh_stack_push4_pop1_rtn_b32",
-    "ds_bvh_stack_push8_pop1_rtn_b32",
-    "ds_bvh_stack_push8_pop2_rtn_b32",
-};
 
 void CheckCoverageRecord(const Manifest& manifest, const std::map<std::string, Table>& tables) {
     Report(manifest.absent.size() == kAbsentForms,
@@ -568,14 +562,9 @@ void CheckCoverageRecord(const Manifest& manifest, const std::map<std::string, T
 
     std::set<std::string> recorded;
     for (const ManifestForm& form : manifest.absent) recorded.insert(form.name);
-    for (const char* name : kNotYetModeled) {
-        Report(recorded.count(name) != 0,
-               "the specification lists " + Quote(name) +
-                   " and the decoder does not model it; the manifest has to record it");
-    }
     Report(recorded.size() == kAbsentForms,
            "the absent list holds " + std::to_string(recorded.size()) +
-               " distinct names and the comparison recorded " + std::to_string(kAbsentForms));
+               " distinct names and no form is recorded absent any more");
 
     // A form recorded as unlisted is a name the decoder carries, so the record
     // rots if the decoder drops it.  A recorded spelling difference needs both
@@ -770,6 +759,10 @@ const ImageFields* Image(const blackwall::rdna2::DecodedFields& fields) {
 
 const SmemFields* Smem(const blackwall::rdna2::DecodedFields& fields) {
     return std::get_if<SmemFields>(&fields);
+}
+
+const DsFields* Ds(const blackwall::rdna2::DecodedFields& fields) {
+    return std::get_if<DsFields>(&fields);
 }
 
 void CheckSdwa() {
@@ -1358,6 +1351,75 @@ void CheckMultiElementFormsAreRefused() {
     Report(!plain_named, "an image_load program named image_load as a gap");
 }
 
+// --- 8. the four LDS BVH stack forms (issue #461) ---------------------------
+
+// The forms, their opcode slots and the widths their DS shape carries.  The
+// opcodes are literal on purpose: reading them back out of the table would
+// agree with any slot.  The fourth name is the ISA's: the two-pop form returns
+// a 64-bit pair and is `ds_bvh_stack_push8_pop2_rtn_b64`.
+struct DsBvhForm {
+    uint32_t opcode;
+    const char* name;
+    uint32_t dst_dwords;
+    uint32_t data1_dwords;
+};
+
+void CheckDsBvhStack() {
+    const DsBvhForm forms[] = {
+        {0x0ad, "ds_bvh_stack_rtn_b32", 1u, 4u},
+        {0x0e0, "ds_bvh_stack_push4_pop1_rtn_b32", 1u, 4u},
+        {0x0e1, "ds_bvh_stack_push8_pop1_rtn_b32", 1u, 8u},
+        {0x0e2, "ds_bvh_stack_push8_pop2_rtn_b64", 2u, 8u},
+    };
+    for (const DsBvhForm& form : forms) {
+        const std::string what(form.name);
+        Report(NameOf(Encoding::Ds, form.opcode) == what,
+               "DS opcode 0x" + Hex(form.opcode) + " resolves to " +
+                   Quote(NameOf(Encoding::Ds, form.opcode)) + " instead of " + Quote(what));
+        // vdst=2, addr=0, data0=4, data1=6, offset0=0x14, offset1=0x30.
+        const uint32_t w0 = (0x36u << 26) | (form.opcode << 18) | 0x14u | (0x30u << 8);
+        const uint32_t w1 = (2u << 24) | (6u << 16) | (4u << 8) | 0u;
+        const auto insts = Decode({w0, w1});
+        if (!insts.has_value() || insts->empty()) {
+            Fail(what + " did not decode at all");
+            continue;
+        }
+        const Instruction& inst = insts->front();
+        Report(inst.encoding == Encoding::Ds && inst.opcode == form.opcode,
+               what + " decoded as the wrong encoding or opcode");
+        Report(inst.name != nullptr && std::string_view(inst.name) == form.name,
+               what + " decoded carrying " +
+                   Quote(inst.name == nullptr ? "(nothing)" : inst.name) + " as its name");
+        Report(inst.words.size() == 2,
+               what + " took " + std::to_string(inst.words.size()) + " words");
+        const auto fields = DecodeFields(inst);
+        const DsFields* ds = Ds(fields);
+        if (ds == nullptr) {
+            Fail(what + " did not decode to DS fields");
+            continue;
+        }
+        Report(ds->dst.has_value() && ds->dst->kind == Operand::Kind::Vector &&
+                   ds->dst->code == 2u && ds->dst->dwords == form.dst_dwords,
+               what + " does not write VDST v2 as " + std::to_string(form.dst_dwords) +
+                   " dword(s)");
+        Report(ds->addr.has_value() && ds->addr->kind == Operand::Kind::Vector &&
+                   ds->addr->code == 0u && ds->addr->dwords == 1u,
+               what + " does not read ADDR as v0 (one dword)");
+        Report(ds->data.size() == 2u,
+               what + " decoded " + std::to_string(ds->data.size()) +
+                   " data operands instead of DATA0 and DATA1");
+        if (ds->data.size() == 2u) {
+            Report(ds->data[0].code == 4u && ds->data[0].dwords == 1u,
+                   what + " does not read DATA0 as v4 (one dword)");
+            Report(ds->data[1].code == 6u && ds->data[1].dwords == form.data1_dwords,
+                   what + " does not read DATA1 as v6 as " +
+                       std::to_string(form.data1_dwords) + " dwords");
+        }
+        Report(ds->offset0 == 0x14u && ds->offset1 == 0x30u && !ds->gds,
+               what + " did not carry OFFSET0/OFFSET1 and the LDS-only GDS bit");
+    }
+}
+
 void CheckTailDwords() {
     struct Case {
         const char* what;
@@ -1444,6 +1506,7 @@ int Run(int argc, char** argv) {
     CheckMimgHalfGather();
     CheckMimgSampleG16();
     CheckVop3pDot8();
+    CheckDsBvhStack();
     CheckMultiElementFormsAreRefused();
     CheckTailDwords();
 

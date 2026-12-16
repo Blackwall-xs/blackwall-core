@@ -437,6 +437,17 @@ Status ComputeEffects(
             Status st = add_regs(*ds->dst, out_writes);
             if (!st.ok()) return st;
         }
+        // The LDS BVH stack forms write their updated stack address back into
+        // the ADDR VGPR they read, so the address is an in-out operand and not
+        // only a source.  The write is recorded after the destination, which
+        // is the order the lowering hands the two results in.
+        if (ds->addr.has_value() &&
+            (name == "ds_bvh_stack_rtn_b32" ||
+             name == "ds_bvh_stack_push4_pop1_rtn_b32" ||
+             name == "ds_bvh_stack_push8_pop1_rtn_b32" ||
+             name == "ds_bvh_stack_push8_pop2_rtn_b64")) {
+            out_writes.push_back(Reg::V(ds->addr->code));
+        }
         if (ds->gds || StartsWith(name, "ds_gws") || Contains(name, "addtid") ||
             name == "ds_ordered_count" || name == "ds_append" || name == "ds_consume") {
             out_reads.push_back(Reg::S(kRegM0));
