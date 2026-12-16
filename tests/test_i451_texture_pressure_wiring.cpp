@@ -759,6 +759,168 @@ void TestMipDedupLookupCopyUnderWriter() {
 // 7. Reset and invalidate
 // ---------------------------------------------------------------------------
 
+// The shim consumer's pattern: the store-owned retained handle wraps a
+// shared-ownership payload (the shim's KeptMip holds the batch shared_ptr, its
+// offset and its footprint), and the consumer copies that payload out under the
+// store's shared lock before using it.
+struct ConsumerBatch {
+    std::vector<uint8_t> bytes;
+    std::atomic<int>* destroyed = nullptr;
+    ~ConsumerBatch() {
+        if (destroyed != nullptr) destroyed->fetch_add(1, std::memory_order_relaxed);
+    }
+};
+struct ConsumerKept {
+    std::shared_ptr<ConsumerBatch> batch;
+    uint64_t offset = 0;
+    uint64_t footprint = 0;
+};
+
+void ReleaseConsumerKept(const gpu::MipDedupEntry& entry) {
+    delete static_cast<ConsumerKept*>(entry.retained);
+}
+
+void TestWaveFailureRetiresArenas() {
+    SetSwitch("1");
+    pressure::TexturePressureWiring w;
+    SX_REQUIRE(w.ObserveSwitch());
+    std::vector<pressure::TexturePressureWiring::ArenaLease> leases;
+    w.LeaseWaveArenas(2, 4, 0, leases);
+    SX_REQUIRE(leases.size() == 2);
+    const uint64_t first = leases[0].id;
+    const uint64_t second = leases[1].id;
+
+    // Forced wave failure: Close, Signal or the fence wait did not confirm GPU
+    // completion. Neither arena may go back to the pool.
+    w.NoteWaveFailed();
+    SX_REQUIRE(!w.CompleteWaveArena(first, 10, false));
+    SX_REQUIRE(!w.CompleteWaveArena(second, 10, false));
+    pressure::WiringCounts counts = w.GetCounts();
+    SX_REQUIRE(counts.waves_failed == 1);
+    SX_REQUIRE(counts.arenas_retired == 2);
+    SX_REQUIRE(counts.arenas_released == 0);
+    SX_REQUIRE(w.ArenaPoolBytes() == 2 * gpu::kDetileArenaBytes);
+
+    // The next wave does not get the retired arenas back; it opens fresh ones.
+    leases.clear();
+    w.LeaseWaveArenas(2, 4, 20, leases);
+    SX_REQUIRE(leases.size() == 2);
+    SX_REQUIRE(leases[0].id != first && leases[0].id != second);
+    SX_REQUIRE(leases[1].id != first && leases[1].id != second);
+    SX_REQUIRE(leases[0].opened && leases[1].opened);
+    SX_REQUIRE(w.GetCounts().arenas_opened == 4);
+
+    // A late ReleaseArena of a retired arena is refused: it never becomes
+    // reusable and never counts as a release.
+    w.ReleaseArena(first, 30);
+    SX_REQUIRE(w.GetCounts().arenas_released == 0);
+    SX_REQUIRE(w.GetCounts().arenas_retired == 2);
+
+    // The completed wave path still returns its arenas to the pool.
+    SX_REQUIRE(w.CompleteWaveArena(leases[0].id, 40, true));
+    SX_REQUIRE(w.GetCounts().arenas_released == 1);
+    SetSwitch(nullptr);
+}
+
+void TestMipDedupShimConsumerUnderCompactor() {
+    SetSwitch("1");
+    pressure::TexturePressureWiring w;
+    SX_REQUIRE(w.ObserveSwitch());
+    gpu::MipDedupStore store;
+    gpu::MipDedupStore::Options options;
+    options.cap_bytes = 4 * kMiB;
+    store.Configure(options, nullptr, ReleaseConsumerKept);
+    w.BindMipDedupStore(&store);
+
+    constexpr uint32_t kKeys = 8;
+    gpu::MipContentKey keys[kKeys];
+    for (uint32_t i = 0; i < kKeys; ++i) keys[i] = MipKey(300 + i);
+    constexpr uint32_t kBytes = 16 * 256;
+
+    std::atomic<int> batches_destroyed{0};
+    std::atomic<uint64_t> created{0};
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> lookups{0};
+    std::atomic<uint64_t> hits{0};
+
+    std::thread consumer([&]() {
+        while (!stop.load(std::memory_order_relaxed)) {
+            for (uint32_t i = 0; i < kKeys; ++i) {
+                gpu::MipDedupEntry out{};
+                struct Copied {
+                    std::shared_ptr<ConsumerBatch> batch;
+                    uint64_t offset = 0;
+                    uint64_t footprint = 0;
+                } copied;
+                lookups.fetch_add(1, std::memory_order_relaxed);
+                const bool hit = w.LookupKeptMip(
+                    keys[i], out, [&copied](const gpu::MipDedupEntry& entry) {
+                        // The shim consumer copy, under the store's shared
+                        // lock, before an eviction can free the retained
+                        // payload.
+                        const ConsumerKept* kept =
+                            static_cast<const ConsumerKept*>(entry.retained);
+                        copied.batch = kept->batch;
+                        copied.offset = kept->offset;
+                        copied.footprint = kept->footprint;
+                    });
+                if (!hit) continue;
+                hits.fetch_add(1, std::memory_order_relaxed);
+                // The copied payload is the consumer's own: its batch stays
+                // alive even if the writer evicts the entry right after the
+                // lock drops, and its fields are not torn.
+                SX_REQUIRE(copied.batch != nullptr);
+                SX_REQUIRE(copied.offset == static_cast<uint64_t>(i) * 1024);
+                SX_REQUIRE(copied.footprint == 256);
+                SX_REQUIRE(copied.batch->bytes.size() == kBytes);
+                SX_REQUIRE(copied.batch->bytes[(i * 37) % kBytes] ==
+                           static_cast<uint8_t>(i + 1));
+                SX_REQUIRE(out.retained != nullptr);
+            }
+        }
+    });
+    for (int spins = 0; spins < 1000000 && lookups.load() == 0; ++spins) {
+        std::this_thread::yield();
+    }
+
+    // The writer inserts and runs compaction slices and eviction directly on
+    // the store while the consumer copies payloads out on the other thread.
+    for (uint32_t round = 0; round < 200; ++round) {
+        for (uint32_t i = 0; i < kKeys; ++i) {
+            auto batch = std::make_shared<ConsumerBatch>();
+            batch->bytes.assign(kBytes, static_cast<uint8_t>(i + 1));
+            batch->destroyed = &batches_destroyed;
+            created.fetch_add(1, std::memory_order_relaxed);
+            auto* kept = new ConsumerKept;
+            kept->batch = std::move(batch);
+            kept->offset = static_cast<uint64_t>(i) * 1024;
+            kept->footprint = 256;
+            if (!store.Insert(keys[i], kept, kBytes)) {
+                delete kept;
+            }
+        }
+        gpu::MipDedupStore::CompactionSlice slice;
+        slice.max_entries = 4;
+        slice.target_bytes = 0;
+        (void)store.CompactSlice(slice);
+        // The budget path compacts the bound store too at high pressure.
+        (void)w.SampleVramBudget(900 * kMiB, 1 * kGiB, round);
+    }
+    stop.store(true, std::memory_order_relaxed);
+    consumer.join();
+    store.Clear();
+    SX_REQUIRE(lookups.load() > 0);
+    SX_REQUIRE(hits.load() > 0);
+    SX_REQUIRE(store.EntryCount() == 0);
+    SX_REQUIRE(store.HeldBytes() == 0);
+    SX_REQUIRE(w.GetCounts().mip_lookups == lookups.load());
+    SX_REQUIRE(w.GetCounts().mip_hits == hits.load());
+    // Every payload batch was freed exactly once.
+    SX_REQUIRE(batches_destroyed.load() == static_cast<int>(created.load()));
+    w.BindMipDedupStore(nullptr);
+    SetSwitch(nullptr);
+}
+
 void TestResetAndInvalidate() {
     SetSwitch("1");
     pressure::TexturePressureWiring w;
@@ -1090,6 +1252,8 @@ int main() {
     TestStreamPagerRefusalYieldAndWarmPool();
     TestMipDedupLookupCopyAndCompaction();
     TestMipDedupLookupCopyUnderWriter();
+    TestWaveFailureRetiresArenas();
+    TestMipDedupShimConsumerUnderCompactor();
     TestResetAndInvalidate();
     TestBeforeAfterHostMeasurement();
     std::printf("[test_i451_texture_pressure_wiring] all checks passed\n");

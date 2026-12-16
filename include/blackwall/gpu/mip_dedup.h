@@ -149,6 +149,20 @@ public:
     // safe reuse while no writer can evict that id).
     bool LookupCopy(const MipContentKey& key, MipDedupEntry& out);
 
+    // The callback `LookupCopyAnd` runs with the hit entry while the store's
+    // shared lock is still held. It must not call back into the store.
+    using RetainedCopyFn = std::function<void(const MipDedupEntry& entry)>;
+
+    // Like `LookupCopy`, and additionally invokes `copy_retained` with the hit
+    // entry while the shared lock is still held. That lets a caller copy data
+    // owned by the `retained` handle (a shared-ownership wrapper, for example)
+    // before an eviction can run the release callback, so the caller never
+    // dereferences a store-owned pointer after the lock drops. The hit
+    // accounting and LRU bump are the same as `LookupCopy`; on a miss `out` is
+    // untouched and `copy_retained` is not called.
+    bool LookupCopyAnd(const MipContentKey& key, MipDedupEntry& out,
+                       const RetainedCopyFn& copy_retained);
+
     // Keeps one fresh upload. The LRU entries are trimmed until the new bytes
     // fit the cap, the budget tracker (when one is bound) is charged the
     // entry's bytes in `kCache` under the entry's id, and the evictions that

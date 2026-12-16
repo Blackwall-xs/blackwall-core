@@ -97,6 +97,10 @@ struct WiringCounts {
     uint64_t arenas_released = 0;
     uint64_t arenas_trimmed_idle = 0;
     uint64_t arenas_trimmed_pressure = 0;
+    // Leased arenas retired instead of returned because their wave could not
+    // confirm GPU completion, and the waves that failed that way.
+    uint64_t arenas_retired = 0;
+    uint64_t waves_failed = 0;
     // The VRAM pressure ladder.
     uint64_t budget_samples = 0;
     uint64_t pressure_releases = 0;
@@ -176,6 +180,16 @@ public:
     // Returns one arena to the pool, stamped idle at `now_ms`.
     void ReleaseArena(uint64_t id, uint64_t now_ms);
 
+    // Completes one arena of a submitted wave. A wave that closed, signalled
+    // and reached its fence returns its arenas to the pool (`wave_complete`
+    // true); a wave that did not stays out of the pool and its arena is
+    // retired for the rest of the run, because the GPU may still be reading
+    // it. Answers whether the arena went back to the pool.
+    bool CompleteWaveArena(uint64_t id, uint64_t now_ms, bool wave_complete);
+
+    // Records one wave whose command list could not confirm completion.
+    void NoteWaveFailed();
+
     // Every arena that has left the pool since the last call (an idle trim, a
     // pressure release or a reset), appended to `out`. The caller frees the
     // host buffer that stood for each of them.
@@ -239,6 +253,14 @@ public:
     // the lock drops. Off or unbound: false and `out` untouched.
     bool LookupKeptMip(const MipContentKey& key, MipDedupEntry& out);
 
+    // The same lookup, and `copy_retained` is called with the copied hit while
+    // the store's shared lock is still held, so a caller can copy the payload
+    // the store-owned `retained` handle points at before an eviction can
+    // release it. The callback must not call back into the store or the
+    // wiring.
+    bool LookupKeptMip(const MipContentKey& key, MipDedupEntry& out,
+                       const MipDedupStore::RetainedCopyFn& copy_retained);
+
     // ---- state and counters ----
 
     // Forgets every piece of run state: every arena leaves the pool (reported
@@ -257,12 +279,14 @@ private:
     struct ArenaRecord {
         uint64_t id = 0;
         bool in_use = false;
+        bool retired = false;
         uint64_t idle_since_ms = 0;
     };
 
     bool SyncLocked() noexcept;
     void ResetLocked();
     ArenaRecord* FindArenaLocked(uint64_t id);
+    bool ReleaseArenaLocked(uint64_t id, uint64_t now_ms);
     bool EnsureUpdateSlotLocked(uint64_t texture_id);
     void TrimIdleArenasLocked(uint64_t now_ms);
     void ReleasePressureSpareLocked(uint64_t now_ms);

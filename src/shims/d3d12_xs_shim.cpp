@@ -4936,7 +4936,10 @@ void ReleasePooledTextureArenas(std::vector<uint64_t>& ids) {
     for (const uint64_t id : ids) {
         const auto it = g_texture_arena_hosts.find(id);
         if (it == g_texture_arena_hosts.end()) continue;
-        if (it->second.resource) it->second.resource->Release();
+        if (it->second.resource) {
+            if (it->second.mapped) it->second.resource->Unmap(0, nullptr);
+            it->second.resource->Release();
+        }
         g_texture_arena_hosts.erase(it);
     }
     ids.clear();
@@ -4968,6 +4971,7 @@ ID3D12Resource* EnsureTextureArenaHost(ID3D12Device* device, uint64_t arena_id,
         return host.resource;
     }
     if (host.resource != nullptr) {
+        if (host.mapped != nullptr) host.resource->Unmap(0, nullptr);
         host.resource->Release();
         host.resource = nullptr;
         host.mapped = nullptr;
@@ -5040,7 +5044,10 @@ struct KeptMipRef {
 // before its copies are recorded: an update that cannot stage (out of memory,
 // a texture past the burst cap, an incomplete slice) keeps the previous
 // complete texture visible by recording no copy for it.
-void UploadGuestTextureBatchPooled(
+// Answers whether the pooled path staged the batch. False means the switch
+// flipped off before the plan was taken, so the caller stages the batch through
+// the default path instead of dropping the already-consumed dirty ranges.
+bool UploadGuestTextureBatchPooled(
     ID3D12CommandQueue* queue, ID3D12Device* device,
     const std::vector<GuestTextureUpload>& uploads,
     const std::vector<KeepCandidate>& keeps,
@@ -5049,7 +5056,7 @@ void UploadGuestTextureBatchPooled(
     auto& wiring = SharedTexturePressureWiring();
     const blackwall::gpu::pressure::TexturePressureWiring::DetileBatchPlan plan =
         wiring.PlanDetileBatch(total);
-    if (!plan.active) return;
+    if (!plan.active) return false;
     const uint64_t arena_bytes = plan.arena_bytes;
     // The wave cap is the plugged-in burst cap at the sampled VRAM and
     // pressure. The plan's own arenas_per_wave is capped by the arenas the
@@ -5352,6 +5359,7 @@ void UploadGuestTextureBatchPooled(
             arena_base += tex.arenas;
         }
 
+        bool wave_complete = false;
         if (SUCCEEDED(list->Close())) {
             ID3D12CommandList* lists[] = {list};
             queue->ExecuteCommandLists(1, lists);
@@ -5361,18 +5369,33 @@ void UploadGuestTextureBatchPooled(
                 // staging release is not used on the pooled path.
                 HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
                 if (done != nullptr) {
-                    fence->SetEventOnCompletion(1, done);
-                    WaitForSingleObject(done, 5000);
+                    if (SUCCEEDED(fence->SetEventOnCompletion(1, done))) {
+                        const DWORD wait = WaitForSingleObject(done, 5000);
+                        wave_complete = wait == WAIT_OBJECT_0;
+                    }
                     CloseHandle(done);
                 }
             }
+        }
+        if (!wave_complete) {
+            // The wave did not confirm GPU completion: its command objects may
+            // still be in flight, so they are leaked rather than recycled, and
+            // its arenas are retired instead of returned to the pool.
+            wiring.NoteWaveFailed();
+            const uint64_t now_ms = TexturePressureNowMs();
+            for (const auto& lease : leases) {
+                (void)wiring.CompleteWaveArena(lease.id, now_ms, false);
+            }
+            continue;
         }
         if (fence) fence->Release();
         if (list) list->Release();
         if (alloc) alloc->Release();
         if (!leases.empty()) {
             const uint64_t now_ms = TexturePressureNowMs();
-            for (const auto& lease : leases) wiring.ReleaseArena(lease.id, now_ms);
+            for (const auto& lease : leases) {
+                (void)wiring.CompleteWaveArena(lease.id, now_ms, true);
+            }
         }
     }
 
@@ -5396,6 +5419,7 @@ void UploadGuestTextureBatchPooled(
             g_mip_dedup_inserts.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    return true;
 }
 
 void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
@@ -5473,20 +5497,35 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                 }
                 const blackwall::gpu::MipDedupEntry* hit = nullptr;
                 blackwall::gpu::MipDedupEntry pressure_hit{};
+                KeptMipRef pressure_ref;
+                bool pressure_ref_ready = false;
                 if (pressure_on) {
-                    if (pressure_wiring.LookupKeptMip(key, pressure_hit)) {
-                        hit = &pressure_hit;
-                    }
+                    // i451: the kept-hit payload is copied out while the
+                    // store's shared lock is held, so a concurrent compactor
+                    // cannot release the store-owned KeptMip before the copy.
+                    pressure_ref_ready = pressure_wiring.LookupKeptMip(
+                        key, pressure_hit,
+                        [&pressure_ref](const blackwall::gpu::MipDedupEntry& entry) {
+                            const KeptMip* kept = static_cast<const KeptMip*>(entry.retained);
+                            pressure_ref.batch = kept->batch;
+                            pressure_ref.offset = kept->offset;
+                            pressure_ref.footprint = kept->footprint;
+                        });
                 } else {
                     hit = store.Lookup(key);
                 }
-                if (hit != nullptr) {
-                    const KeptMip* kept = static_cast<const KeptMip*>(hit->retained);
+                if (pressure_ref_ready || hit != nullptr) {
                     KeptMipRef ref;
-                    ref.batch = kept->batch;
-                    ref.offset = kept->offset;
-                    ref.footprint = kept->footprint;
-                    if (blackwall::gpu::MipRowsMatch(
+                    if (pressure_ref_ready) {
+                        ref = std::move(pressure_ref);
+                    } else {
+                        const KeptMip* kept = static_cast<const KeptMip*>(hit->retained);
+                        ref.batch = kept->batch;
+                        ref.offset = kept->offset;
+                        ref.footprint = kept->footprint;
+                    }
+                    if (ref.batch != nullptr &&
+                        blackwall::gpu::MipRowsMatch(
                             dedup_scratch.data(), key.row_count, key.row_pitch, key.row_bytes,
                             static_cast<const uint8_t*>(ref.batch->mapped) + ref.offset,
                             ref.footprint.Footprint.RowPitch)) {
@@ -5515,9 +5554,12 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
         // ladder (and the kept-mip compaction) before the batch is planned.
         SampleTexturePressureBudget(device);
         ReleaseCompletedTextureUploads();
-        UploadGuestTextureBatchPooled(queue, device, uploads, keeps, dedup_hits, total);
-        device->Release();
-        return;
+        if (UploadGuestTextureBatchPooled(queue, device, uploads, keeps, dedup_hits, total)) {
+            device->Release();
+            return;
+        }
+        // The switch flipped off before the plan was taken: fall through to
+        // the default staging path so the consumed dirty ranges still stage.
     }
 
     D3D12_HEAP_PROPERTIES hp = {};

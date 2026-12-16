@@ -255,7 +255,7 @@ void TexturePressureWiring::LeaseWaveArenas(uint32_t count, uint32_t wave_cap, u
         ArenaRecord* record = FindArenaLocked(lease.id);
         bool opened = false;
         if (record == nullptr) {
-            arenas_.push_back(ArenaRecord{lease.id, true, now_ms});
+            arenas_.push_back(ArenaRecord{lease.id, true, false, now_ms});
             ladder_.RegisterSpareHeap(lease.id, arena_config_.arena_bytes);
             opened = true;
             counts_.arenas_opened += 1;
@@ -269,21 +269,56 @@ void TexturePressureWiring::LeaseWaveArenas(uint32_t count, uint32_t wave_cap, u
     }
 }
 
+bool TexturePressureWiring::ReleaseArenaLocked(uint64_t id, uint64_t now_ms) {
+    ArenaRecord* record = FindArenaLocked(id);
+    if (record == nullptr || record->retired) {
+        return false;
+    }
+    if (!pool_.Release(id, now_ms)) {
+        return false;
+    }
+    record->in_use = false;
+    record->idle_since_ms = now_ms;
+    ladder_.MarkHeapIdle(id);
+    counts_.arenas_released += 1;
+    return true;
+}
+
 void TexturePressureWiring::ReleaseArena(uint64_t id, uint64_t now_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!SyncLocked()) {
         return;
     }
-    if (!pool_.Release(id, now_ms)) {
-        return;
+    (void)ReleaseArenaLocked(id, now_ms);
+}
+
+bool TexturePressureWiring::CompleteWaveArena(uint64_t id, uint64_t now_ms,
+                                              bool wave_complete) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!SyncLocked()) {
+        return false;
+    }
+    if (wave_complete) {
+        return ReleaseArenaLocked(id, now_ms);
     }
     ArenaRecord* record = FindArenaLocked(id);
-    if (record != nullptr) {
-        record->in_use = false;
-        record->idle_since_ms = now_ms;
+    if (record == nullptr || record->retired) {
+        return false;
     }
-    ladder_.MarkHeapIdle(id);
-    counts_.arenas_released += 1;
+    // The wave did not confirm GPU completion: the arena stays leased and is
+    // never returned to the pool, so no later wave can rewrite its host
+    // buffer while the GPU may still be reading it.
+    record->retired = true;
+    counts_.arenas_retired += 1;
+    return false;
+}
+
+void TexturePressureWiring::NoteWaveFailed() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!SyncLocked()) {
+        return;
+    }
+    counts_.waves_failed += 1;
 }
 
 void TexturePressureWiring::TakeDroppedArenas(std::vector<uint64_t>& out) {
@@ -471,13 +506,19 @@ void TexturePressureWiring::BindMipDedupStore(MipDedupStore* store) noexcept {
 }
 
 bool TexturePressureWiring::LookupKeptMip(const MipContentKey& key, MipDedupEntry& out) {
+    return LookupKeptMip(key, out, MipDedupStore::RetainedCopyFn{});
+}
+
+bool TexturePressureWiring::LookupKeptMip(
+    const MipContentKey& key, MipDedupEntry& out,
+    const MipDedupStore::RetainedCopyFn& copy_retained) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!SyncLocked() || mip_store_ == nullptr) {
         return false;
     }
     counts_.mip_lookups += 1;
     MipDedupEntry copy{};
-    if (!mip_store_->LookupCopy(key, copy)) {
+    if (!mip_store_->LookupCopyAnd(key, copy, copy_retained)) {
         return false;
     }
     out = copy;
