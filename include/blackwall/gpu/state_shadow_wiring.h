@@ -68,6 +68,20 @@ bool StateShadowSwitchIsOn(const char* value) noexcept;
 // call so a test can flip it in its own process.
 bool StateShadowWiringEnabled() noexcept;
 
+// The one key the render paths build for a shadowable surface: the resource
+// proxy's serial, the whole-resource subresource word and the plane the
+// resource description names. The table models single-subresource textures
+// only, so a clear, a bound-target note, a transition note and a decompress
+// resolve of the same texture must land on the same entry. A key split by
+// subresource or plane would let a clear and a draw record a state the resolve
+// cannot see, and a required decompress resolve would be skipped.
+inline barriers::BarrierKey SurfaceKey(uint64_t resource_serial,
+                                       barriers::Plane plane) noexcept {
+    return barriers::BarrierKey{
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(resource_serial)),
+        barriers::kAllSubresources, plane};
+}
+
 // The host calls the wiring decided about since the list was made. An emitted
 // count is a host call the caller makes, a skipped count is one the shadow
 // answered as redundant. With the switch off every call is emitted, so a run

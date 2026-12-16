@@ -2264,6 +2264,9 @@ bool IsKnownDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
 struct ViewResourceEntry {
     uintptr_t handle = 0;
     uint64_t resource_serial = 0;
+    // The plane of the resource description (SurfacePlaneOf), not the kind of
+    // view: the clears, the bound targets, the transitions and the decompress
+    // resolve of this texture must all key the same surface.
     blackwall::gpu::barriers::Plane plane = blackwall::gpu::barriers::Plane::Color;
 };
 constexpr size_t kViewResourceLimit = 4096;
@@ -2301,9 +2304,7 @@ blackwall::gpu::barriers::BarrierKey ViewResourceKey(uintptr_t handle) {
     std::lock_guard<std::mutex> lock(g_view_resource_mutex);
     for (const ViewResourceEntry& entry : g_view_resources) {
         if (entry.handle == handle) {
-            return blackwall::gpu::barriers::BarrierKey{
-                reinterpret_cast<const void*>(static_cast<uintptr_t>(entry.resource_serial)),
-                blackwall::gpu::barriers::kAllSubresources, entry.plane};
+            return blackwall::gpu::state::SurfaceKey(entry.resource_serial, entry.plane);
         }
     }
     return blackwall::gpu::barriers::BarrierKey{};
@@ -7452,16 +7453,36 @@ static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, b
 // i443: the resolve transition table, as the render paths consult it
 // ---------------------------------------------------------------------------
 
-// The key the resolve table holds a resource's surface under: its proxy's
-// serial, never its host pointer. The serial is unique for the life of the
-// process, so a released resource and a new one placed at the same address can
-// never share a tracker. `subresource` is the guest's own word, so a surface
-// named as a whole and one named by subresource stay apart.
+// The plane the resolve table keys a shadowable texture under: the depth plane
+// for a depth-format texture and the colour plane for any other. It is derived
+// from the resource description alone, so a clear through a view, a bound
+// target, a transition and a decompress resolve of the same texture agree on
+// it whatever state a barrier names. A typeless depth-capable texture is keyed
+// on the colour plane, and because every site derives the plane the same way
+// they still agree.
+blackwall::gpu::barriers::Plane SurfacePlaneOf(const D3D12_RESOURCE_DESC& desc) {
+    switch (desc.Format) {
+        case DXGI_FORMAT_D16_UNORM:
+        case DXGI_FORMAT_D24_UNORM_S8_UINT:
+        case DXGI_FORMAT_D32_FLOAT:
+        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+            return blackwall::gpu::barriers::Plane::Depth;
+        default:
+            return blackwall::gpu::barriers::Plane::Color;
+    }
+}
+
+// The key the resolve table holds a shadowable texture's surface under: its
+// proxy's serial, never its host pointer, the whole-resource subresource word
+// and the plane of the resource description. The serial is unique for the life
+// of the process, so a released resource and a new one placed at the same
+// address can never share a tracker. The table only models
+// single-subresource textures, so the whole-resource word is the one canonical
+// subresource every view, transition and resolve of that texture names, built
+// through SurfaceKey so the four sites cannot drift apart.
 blackwall::gpu::barriers::BarrierKey SurfaceKeyOf(uint64_t resource_serial,
-                                                  uint32_t subresource,
-                                                  blackwall::gpu::barriers::Plane plane) {
-    return blackwall::gpu::barriers::BarrierKey{
-        reinterpret_cast<const void*>(static_cast<uintptr_t>(resource_serial)), subresource, plane};
+                                                  const D3D12_RESOURCE_DESC& desc) {
+    return blackwall::gpu::state::SurfaceKey(resource_serial, SurfacePlaneOf(desc));
 }
 
 // The consumer a transition into `state` announces, as the resolve table's
@@ -8172,15 +8193,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
             // recorded: on the host it is the layout and hazard transition, and
             // the table only decides whether a later explicit decompress is
             // still needed. A buffer carries no compression state.
-            if (dim != D3D12_RESOURCE_DIMENSION_BUFFER &&
-                SurfaceShadowable(pc_res->GetDesc())) {
-                blackwall::gpu::state::SurfaceConsumer consumer;
-                if (ConsumerOfTransitionState(after, &consumer)) {
-                    obj->state_shadow.NoteUse(
-                        SurfaceKeyOf(res_proxy->state_shadow_serial,
-                                     static_cast<uint32_t>(b.Transition.Subresource),
-                                     key.plane),
-                        consumer);
+            if (dim != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                const D3D12_RESOURCE_DESC surface_desc = pc_res->GetDesc();
+                if (SurfaceShadowable(surface_desc)) {
+                    blackwall::gpu::state::SurfaceConsumer consumer;
+                    if (ConsumerOfTransitionState(after, &consumer)) {
+                        obj->state_shadow.NoteUse(
+                            SurfaceKeyOf(res_proxy->state_shadow_serial, surface_desc),
+                            consumer);
+                    }
                 }
             }
             // The plan is what decides; what the title asked for is the input.
@@ -8649,8 +8670,11 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearState(void* self, uintptr_t pPso, ui
         }
         obj->pc_list->ClearState(pc_pso);
         // i443: a clear state puts the host's state back to the defaults, so
-        // every group the shadow held is a change again.
+        // every group the shadow held is a change again. The targets bound
+        // before it are no longer the ones a draw writes, so they are dropped
+        // with the record.
         obj->state_shadow.Invalidate(blackwall::gpu::state::kAllGroups);
+        obj->bound_write_target_count = 0;
     }
 #endif
     return 0;
@@ -10271,14 +10295,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
     const bool is_proxy_dst =
         dst_proxy != nullptr && dst_proxy->lpVtbl == kXboxResourceProxyVtbl.data();
     if (static_cast<D3D12_RESOLVE_MODE>(mode) == D3D12_RESOLVE_MODE_DECOMPRESS &&
-        is_proxy_src && src_proxy->state_shadow_serial != 0 && SurfaceShadowable(src->GetDesc())) {
-        const auto key = SurfaceKeyOf(src_proxy->state_shadow_serial,
-                                      static_cast<uint32_t>(srcSub),
-                                      PlaneOfResourceState(src, 0));
-        if (!obj->state_shadow.NeedsResolve(
-                key, blackwall::gpu::state::SurfaceConsumer::CopySrc)) {
-            list->Release();
-            return 0;
+        is_proxy_src && src_proxy->state_shadow_serial != 0) {
+        const D3D12_RESOURCE_DESC src_desc = src->GetDesc();
+        if (SurfaceShadowable(src_desc)) {
+            const auto key = SurfaceKeyOf(src_proxy->state_shadow_serial, src_desc);
+            if (!obj->state_shadow.NeedsResolve(
+                    key, blackwall::gpu::state::SurfaceConsumer::CopySrc)) {
+                list->Release();
+                return 0;
+            }
         }
     }
     list->ResolveSubresourceRegion(dst, static_cast<UINT>(dstSub), static_cast<UINT>(dstX),
@@ -10288,11 +10313,13 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
                                   static_cast<D3D12_RESOLVE_MODE>(mode));
     // The destination holds whatever the resolve wrote, not the metadata the
     // table may have held for it, so the write ends it.
-    if (is_proxy_dst && dst_proxy->state_shadow_serial != 0 && SurfaceShadowable(dst->GetDesc())) {
-        obj->state_shadow.NoteUse(
-            SurfaceKeyOf(dst_proxy->state_shadow_serial, static_cast<uint32_t>(dstSub),
-                         PlaneOfResourceState(dst, 0)),
-            blackwall::gpu::state::SurfaceConsumer::CopyDst);
+    if (is_proxy_dst && dst_proxy->state_shadow_serial != 0) {
+        const D3D12_RESOURCE_DESC dst_desc = dst->GetDesc();
+        if (SurfaceShadowable(dst_desc)) {
+            obj->state_shadow.NoteUse(
+                SurfaceKeyOf(dst_proxy->state_shadow_serial, dst_desc),
+                blackwall::gpu::state::SurfaceConsumer::CopyDst);
+        }
     }
     list->Release();
     return 0;
@@ -16507,11 +16534,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRenderTargetView(
             // handle, so the resolve table learns which resource it names.
             if (res_proxy != nullptr && pc_res != nullptr &&
                 blackwall::gpu::state::StateShadowWiringEnabled()) {
+                const D3D12_RESOURCE_DESC view_desc = pc_res->GetDesc();
                 RecordViewResource(destDesc,
-                                   SurfaceShadowable(pc_res->GetDesc())
+                                   SurfaceShadowable(view_desc)
                                        ? res_proxy->state_shadow_serial
                                        : 0,
-                                   blackwall::gpu::barriers::Plane::Color);
+                                   SurfacePlaneOf(view_desc));
             }
         }
     }
@@ -16532,11 +16560,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDepthStencilView(
                 pc_res, reinterpret_cast<const D3D12_DEPTH_STENCIL_VIEW_DESC*>(pDesc), h);
             if (res_proxy != nullptr && pc_res != nullptr &&
                 blackwall::gpu::state::StateShadowWiringEnabled()) {
+                const D3D12_RESOURCE_DESC view_desc = pc_res->GetDesc();
                 RecordViewResource(destDesc,
-                                   SurfaceShadowable(pc_res->GetDesc())
+                                   SurfaceShadowable(view_desc)
                                        ? res_proxy->state_shadow_serial
                                        : 0,
-                                   blackwall::gpu::barriers::Plane::Depth);
+                                   SurfacePlaneOf(view_desc));
             }
         }
     }

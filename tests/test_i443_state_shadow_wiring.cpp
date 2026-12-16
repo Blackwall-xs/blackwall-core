@@ -21,7 +21,9 @@
 //    first resolve, a repeated read or decompress is suppressed, a render-target
 //    write ends a fast clear, an identical full clear after it is suppressed
 //    and a clear of a written surface is not, and a released surface starts
-//    over.
+//    over. The clears, bound-target notes, transition notes and decompress
+//    resolve all build one canonical key (SurfaceKey), so a clear and a draw
+//    cannot hide a required decompress resolve behind a split key.
 //  * The before/after host-call measurement. One representative recording of
 //    state writes, resolves and clears is walked with the switch off and on;
 //    the counters are the emitted host calls and the exact numbers of both
@@ -297,6 +299,77 @@ void TestResolveTableOnSuppressesOnlyTheRedundant() {
     SetSwitch(nullptr);
 }
 
+// The shim builds one canonical key per shadowable surface: the serial, the
+// whole-resource subresource word and the plane the resource description
+// names (SurfacePlaneOf). The clears and bound targets reach it through the
+// view registry, the transition notes and the decompress resolve through the
+// description, and every site goes through SurfaceKey. A clear followed by a
+// draw leaves the surface compressed, so the decompress resolve after it must
+// be emitted; a second resolve with no write in between is still skipped.
+void TestCanonicalKeyKeepsDecompressAfterWrite() {
+    SetSwitch("1");
+
+    // The keys the shim's call sites build for a colour target: the RTV clear
+    // and the bound-target note through the view registry, the transition note
+    // and the decompress resolve through the resource description. One key.
+    const BarrierKey rtv = SurfaceKey(0x200, Plane::Color);
+    const BarrierKey resolve = SurfaceKey(0x200, Plane::Color);
+    SX_REQUIRE(rtv == resolve);
+    SX_REQUIRE(rtv.subresource == kAllSubresources);
+    // A key that names one subresource is a different key: that split is what
+    // let a resolve miss the clear and the draw.
+    SX_REQUIRE(!(Surface(0x200, 0u, Plane::Color) == resolve));
+
+    ListStateShadow shadow;
+    // Three frames of the loop the split showed up in: clear through the RTV,
+    // draw into the bound target, then the decompress resolve of that surface.
+    for (uint32_t frame = 0; frame < 3; ++frame) {
+        shadow.Reset();
+        SX_REQUIRE(!shadow.PlanClear(rtv, 0xC1, true, true).redundant);
+        // The draw writes the bound target: the fast clear ends and the
+        // surface is compressed.
+        shadow.NoteUse(rtv, SurfaceConsumer::RenderTarget);
+        SurfaceCompression held = kUncompressed;
+        SX_REQUIRE(shadow.surfaces().StateOf(rtv, &held));
+        SX_REQUIRE(held == kCompressed);
+        // The decompress resolve after the draw is required and emitted.
+        SX_REQUIRE(shadow.NeedsResolve(resolve, SurfaceConsumer::CopySrc));
+        // With no write in between, the redundant resolve is still skipped.
+        SX_REQUIRE(!shadow.NeedsResolve(resolve, SurfaceConsumer::CopySrc));
+        SX_REQUIRE(!shadow.NeedsResolve(resolve, SurfaceConsumer::CopySrc));
+    }
+    SX_REQUIRE(shadow.counts().clears_emitted == 3);
+    SX_REQUIRE(shadow.counts().resolves_emitted == 3);
+    SX_REQUIRE(shadow.counts().resolves_skipped == 6);
+
+    // The depth plane takes the same route: the DSV clear, the bound-target
+    // note and the decompress resolve of a depth-format texture all name the
+    // depth plane through the same key builder.
+    const BarrierKey dsv = SurfaceKey(0x201, Plane::Depth);
+    const BarrierKey depth_resolve = SurfaceKey(0x201, Plane::Depth);
+    SX_REQUIRE(dsv == depth_resolve);
+    SX_REQUIRE(dsv.subresource == kAllSubresources);
+    SX_REQUIRE(!(dsv == SurfaceKey(0x201, Plane::Color)));
+    ListStateShadow depth_shadow;
+    SX_REQUIRE(!depth_shadow.PlanClear(dsv, 0xD1, true, true).redundant);
+    depth_shadow.NoteUse(dsv, SurfaceConsumer::RenderTarget);
+    SX_REQUIRE(depth_shadow.NeedsResolve(depth_resolve, SurfaceConsumer::CopySrc));
+    SX_REQUIRE(!depth_shadow.NeedsResolve(depth_resolve, SurfaceConsumer::CopySrc));
+    SX_REQUIRE(depth_shadow.counts().resolves_emitted == 1);
+    SX_REQUIRE(depth_shadow.counts().resolves_skipped == 1);
+
+    // With the switch off the resolve is emitted both times, as before.
+    SetSwitch(nullptr);
+    ListStateShadow off_shadow;
+    SX_REQUIRE(!off_shadow.PlanClear(rtv, 0xC1, true, true).redundant);
+    off_shadow.NoteUse(rtv, SurfaceConsumer::RenderTarget);
+    SX_REQUIRE(off_shadow.NeedsResolve(resolve, SurfaceConsumer::CopySrc));
+    SX_REQUIRE(off_shadow.NeedsResolve(resolve, SurfaceConsumer::CopySrc));
+    SX_REQUIRE(off_shadow.counts().resolves_emitted == 2);
+    SX_REQUIRE(off_shadow.counts().resolves_skipped == 0);
+    SetSwitch(nullptr);
+}
+
 void TestResolveTableOverflowStaysConservative() {
     SetSwitch("1");
     ListStateShadow shadow;
@@ -530,6 +603,7 @@ int main() {
     TestBoundedShadowNeverHidesAWrite();
     TestResolveTableOffIsIdentical();
     TestResolveTableOnSuppressesOnlyTheRedundant();
+    TestCanonicalKeyKeepsDecompressAfterWrite();
     TestResolveTableOverflowStaysConservative();
     TestBeforeAfterHostCallMeasurement();
     TestVulkanBridgeDeduplicatesStateWritesWhenOn();
