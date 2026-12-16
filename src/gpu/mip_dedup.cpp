@@ -5,7 +5,11 @@
 
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <mutex>
+#include <shared_mutex>
+#include <utility>
 
 namespace blackwall::gpu {
 
@@ -47,10 +51,26 @@ bool MipRowsMatch(const void* rows, uint32_t row_count, uint32_t row_pitch, uint
 
 void MipDedupStore::Configure(const Options& options, VramBudgetTracker* budget,
                               MipDedupReleaseFn release) {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     options_ = options;
     budget_ = budget;
     release_ = std::move(release);
+}
+
+std::map<uint64_t, MipDedupStore::StoredEntry>::iterator MipDedupStore::OldestLocked() {
+    auto oldest = entries_.begin();
+    if (oldest == entries_.end()) {
+        return oldest;
+    }
+    uint64_t oldest_stamp = oldest->second.last_use.load(std::memory_order_relaxed);
+    for (auto it = std::next(oldest); it != entries_.end(); ++it) {
+        const uint64_t stamp = it->second.last_use.load(std::memory_order_relaxed);
+        if (stamp < oldest_stamp) {
+            oldest = it;
+            oldest_stamp = stamp;
+        }
+    }
+    return oldest;
 }
 
 void MipDedupStore::DropEntry(uint64_t id) {
@@ -58,13 +78,17 @@ void MipDedupStore::DropEntry(uint64_t id) {
     if (it == entries_.end()) {
         return;
     }
-    const MipDedupEntry entry = it->second;
+    MipDedupEntry entry = it->second.entry;
+    entry.last_use = it->second.last_use.load(std::memory_order_relaxed);
+    const uint64_t bytes = entry.bytes;
     entries_.erase(it);
+    entry_count_.fetch_sub(1, std::memory_order_acq_rel);
+    held_bytes_.fetch_sub(bytes, std::memory_order_acq_rel);
     if (budget_ != nullptr) {
         budget_->Release(entry.id);
     }
-    stats_.evicted += 1;
-    stats_.evicted_bytes += entry.bytes;
+    evicted_.fetch_add(1, std::memory_order_relaxed);
+    evicted_bytes_.fetch_add(bytes, std::memory_order_relaxed);
     if (release_) {
         release_(entry);
     }
@@ -77,29 +101,28 @@ uint64_t MipDedupStore::MakeRoomLocked(uint64_t extra) {
     }
     uint64_t freed = 0;
     while (!entries_.empty() && HeldBytesLocked() + extra > cap) {
-        // Least recently used first: the smallest `last_use` stamp goes.
-        auto oldest = entries_.begin();
-        for (auto it = std::next(oldest); it != entries_.end(); ++it) {
-            if (it->second.last_use < oldest->second.last_use) {
-                oldest = it;
-            }
-        }
-        const uint64_t bytes = oldest->second.bytes;
-        DropEntry(oldest->first);
+        const auto oldest = OldestLocked();
+        const uint64_t id = oldest->first;
+        const uint64_t bytes = oldest->second.entry.bytes;
+        DropEntry(id);
         freed += bytes;
     }
     return freed;
 }
 
 const MipDedupEntry* MipDedupStore::Lookup(const MipContentKey& key) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stats_.lookups += 1;
-    for (auto& [id, entry] : entries_) {
+    // Shared side: several readers search and bump their hit's LRU stamp
+    // without blocking one another. The stamp is atomic in the stored entry.
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    lookups_.fetch_add(1, std::memory_order_relaxed);
+    for (auto& [id, stored] : entries_) {
         (void)id;
-        if (entry.key == key) {
-            entry.last_use = ++use_clock_;
-            stats_.hits += 1;
-            return &entry;
+        if (stored.entry.key == key) {
+            stored.last_use.store(
+                use_clock_.fetch_add(1, std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+            hits_.fetch_add(1, std::memory_order_relaxed);
+            return &stored.entry;
         }
     }
     return nullptr;
@@ -107,23 +130,25 @@ const MipDedupEntry* MipDedupStore::Lookup(const MipContentKey& key) {
 
 bool MipDedupStore::Insert(const MipContentKey& key, void* retained, uint64_t bytes) {
     if (retained == nullptr || bytes == 0) {
-        stats_.refused += 1;
+        refused_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     // A key already kept is a hit the caller should have taken; keeping a
     // second copy of the same content would only spend the cap.
-    for (auto& [id, entry] : entries_) {
+    for (auto& [id, stored] : entries_) {
         (void)id;
-        if (entry.key == key) {
-            entry.last_use = ++use_clock_;
-            stats_.hits += 1;
+        if (stored.entry.key == key) {
+            stored.last_use.store(
+                use_clock_.fetch_add(1, std::memory_order_relaxed) + 1,
+                std::memory_order_relaxed);
+            hits_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
     }
     if (options_.cap_bytes != 0 && bytes > options_.cap_bytes) {
         // One mip bigger than the whole cap can never fit; keep nothing.
-        stats_.refused += 1;
+        refused_.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     MakeRoomLocked(bytes);
@@ -133,7 +158,7 @@ bool MipDedupStore::Insert(const MipContentKey& key, void* retained, uint64_t by
         if (!plan.admit) {
             // The budget's own evictions are the caller's to act on when the
             // ids are foreign; ours were already dropped by the reserve plan.
-            stats_.refused += 1;
+            refused_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
         for (const VramEvictedReservation& evicted : plan.evicted) {
@@ -142,68 +167,95 @@ bool MipDedupStore::Insert(const MipContentKey& key, void* retained, uint64_t by
             }
         }
     }
-    MipDedupEntry entry;
-    entry.id = id;
-    entry.key = key;
-    entry.bytes = bytes;
-    entry.retained = retained;
-    entry.last_use = ++use_clock_;
-    entries_[id] = entry;
-    stats_.inserts += 1;
+    const uint64_t stamp = use_clock_.fetch_add(1, std::memory_order_relaxed) + 1;
+    auto [it, inserted] = entries_.try_emplace(id);
+    (void)inserted;
+    StoredEntry& slot = it->second;
+    slot.entry.id = id;
+    slot.entry.key = key;
+    slot.entry.bytes = bytes;
+    slot.entry.retained = retained;
+    slot.entry.last_use = stamp;
+    slot.last_use.store(stamp, std::memory_order_relaxed);
+    entry_count_.fetch_add(1, std::memory_order_acq_rel);
+    held_bytes_.fetch_add(bytes, std::memory_order_acq_rel);
+    inserts_.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
 
 size_t MipDedupStore::Trim(uint64_t target_bytes) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stats_.trims += 1;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    trims_.fetch_add(1, std::memory_order_relaxed);
     size_t dropped = 0;
     while (HeldBytesLocked() > target_bytes && !entries_.empty()) {
-        auto oldest = entries_.begin();
-        for (auto it = std::next(oldest); it != entries_.end(); ++it) {
-            if (it->second.last_use < oldest->second.last_use) {
-                oldest = it;
-            }
-        }
-        DropEntry(oldest->first);
+        const auto oldest = OldestLocked();
+        const uint64_t id = oldest->first;
+        DropEntry(id);
         ++dropped;
     }
     return dropped;
 }
 
+MipDedupStore::CompactionSliceResult MipDedupStore::CompactSlice(const CompactionSlice& slice) {
+    CompactionSliceResult result;
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    trims_.fetch_add(1, std::memory_order_relaxed);
+    result.held_bytes = HeldBytesLocked();
+    if (slice.max_entries == 0) {
+        result.more = result.held_bytes > slice.target_bytes && !entries_.empty();
+        return result;
+    }
+    result.ran = true;
+    // Evict at most `max_entries` least-recently-used entries above the target,
+    // so one maintenance slice has a bounded cost whatever the store holds.
+    while (result.entries_removed < slice.max_entries &&
+           HeldBytesLocked() > slice.target_bytes && !entries_.empty()) {
+        const auto oldest = OldestLocked();
+        const uint64_t id = oldest->first;
+        const uint64_t bytes = oldest->second.entry.bytes;
+        DropEntry(id);
+        result.entries_removed += 1;
+        result.bytes_removed += bytes;
+    }
+    result.held_bytes = HeldBytesLocked();
+    result.more = result.held_bytes > slice.target_bytes && !entries_.empty();
+    return result;
+}
+
 void MipDedupStore::Clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::shared_mutex> lock(mutex_);
     while (!entries_.empty()) {
         DropEntry(entries_.begin()->first);
     }
 }
 
 uint64_t MipDedupStore::HeldBytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return HeldBytesLocked();
+    return held_bytes_.load(std::memory_order_acquire);
 }
 
 uint64_t MipDedupStore::HeldBytesLocked() const {
-    uint64_t held = 0;
-    for (const auto& [id, entry] : entries_) {
-        (void)id;
-        held += entry.bytes;
-    }
-    return held;
+    return held_bytes_.load(std::memory_order_relaxed);
 }
 
 size_t MipDedupStore::EntryCount() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return entries_.size();
+    return static_cast<size_t>(entry_count_.load(std::memory_order_acquire));
 }
 
 uint64_t MipDedupStore::CapBytes() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::shared_lock<std::shared_mutex> lock(mutex_);
     return options_.cap_bytes;
 }
 
 MipDedupStore::Stats MipDedupStore::GetStats() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+    Stats stats;
+    stats.lookups = lookups_.load(std::memory_order_relaxed);
+    stats.hits = hits_.load(std::memory_order_relaxed);
+    stats.inserts = inserts_.load(std::memory_order_relaxed);
+    stats.evicted = evicted_.load(std::memory_order_relaxed);
+    stats.evicted_bytes = evicted_bytes_.load(std::memory_order_relaxed);
+    stats.refused = refused_.load(std::memory_order_relaxed);
+    stats.trims = trims_.load(std::memory_order_relaxed);
+    return stats;
 }
 
 bool MipDedupSwitchIsOn(const char* value) noexcept {
