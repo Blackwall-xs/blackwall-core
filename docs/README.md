@@ -10,6 +10,7 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [plan/README.md](plan/README.md) | Everyone | The planning record: master plan, glossary, ADRs, reverse-engineering studies and the closed task files, with where each came from |
 | [PROVENANCE.md](PROVENANCE.md) | Everyone, before touching inherited code | Where the tree came from, the licence, what it covers and does not, and what a contributor may not copy |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Core & shim developers | Repository layout, PE64/IAT/Zen 2 VEH execution flow, all 18 DLL shims, 14 `QueryApiImpl` tables, D3D12.X, DXR, shaders, audio, and Vulkan bridge |
+| [ENV_SWITCHES.md](ENV_SWITCHES.md) | Everyone, contributors | Every `BLACKWALL_*` environment switch read by the runner or the tests: name, default, effect and where it is read |
 | [ROADMAP.md](ROADMAP.md) | Contributors & maintainers | Completed Tier 1 & Tier 2 milestones, Tier 3 progress, and honest remaining AAA gaps |
 | [XMEM_MAPPING.md](XMEM_MAPPING.md) | Core & memory developers | N4 XMem identity mapping: 64 KiB PFNs, 2 MiB clusters, per-adapter D3D12 heap plan, and page-op metrics |
 | [TIER3_PROGRESS.md](TIER3_PROGRESS.md) | Contributors & AI agents | Living Tier 3 checklist, opcode/module parity counts, and next-step handoff |
