@@ -39,6 +39,14 @@
 // narrowed on record-time evidence is therefore a guess whose failure mode is a
 // silent race, so the guest's own stage pair is what the host is handed.
 //
+// Whether the shim consults any of these decisions is opt-in and off by default:
+// the environment variable `BLACKWALL_GPU_BARRIER_SCOPE` arms the wiring only
+// when its value is exactly "1", and it is read fresh on every consultation.
+// With the switch off the shim emits the barriers it emitted before this layer
+// existed: a sync point's drain is the whole-GPU pair, every transition of a
+// call is handed to the host, and an enhanced call's buffer barriers are passed
+// through.
+//
 // Nothing here names a title, an offset or a console structure. The stage and
 // access vocabulary is the barrier model's own, spelled in the words D3D12
 // uses for the same four fields.
@@ -49,6 +57,22 @@
 #include <vector>
 
 namespace blackwall::gpu::barriers {
+
+// ---------------------------------------------------------------------------
+// 0. The switch
+// ---------------------------------------------------------------------------
+
+// The variable that arms the wiring. Read fresh on every consultation.
+inline constexpr const char* kScopeSwitchEnvVar = "BLACKWALL_GPU_BARRIER_SCOPE";
+
+// Whether an environment value arms the wiring. Opt-in: only the exact string
+// "1" does. Absent, empty, "0", "true", "on", " 1" and anything else leave
+// the barrier paths as they were.
+bool BarrierScopeSwitchIsOn(const char* value) noexcept;
+
+// The same question against `BLACKWALL_GPU_BARRIER_SCOPE`, read fresh on every
+// call so a test can flip it in its own process.
+bool BarrierScopeWiringEnabled() noexcept;
 
 // ---------------------------------------------------------------------------
 // 1. The stage and access vocabulary
