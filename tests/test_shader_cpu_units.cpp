@@ -6,12 +6,20 @@
 
 #include "sx_check.h"
 
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <string>
 #include <vector>
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "blackwall/core/status.h"
 #include "blackwall/gpu/dxil_validator.h"
@@ -23,6 +31,19 @@ using namespace blackwall::dxil;
 using namespace blackwall::gpu;
 
 namespace {
+
+// One temp file per process, so two instances of this test running in parallel
+// never share a path.
+std::string TempPath(const char* name) {
+#if defined(_WIN32)
+    const int pid = _getpid();
+#else
+    const int pid = getpid();
+#endif
+    return (std::filesystem::temp_directory_path() /
+            ("test_shader_cpu_units_" + std::to_string(pid) + "_" + name))
+        .string();
+}
 
 // ---------------------------------------------------------------------------
 // blackwall::gpu::StallReasonOfRemoval
@@ -68,8 +89,7 @@ void SaveLoadRoundTrip() {
     SX_REQUIRE(table.ReasonOf(0x2222ull) == ShaderStallReason::kPageFault);
     SX_REQUIRE(table.ReasonOf(0x3333ull) == ShaderStallReason::kUnknown);
 
-    std::filesystem::path tmp = std::filesystem::temp_directory_path() /
-                                "test_shader_cpu_units_learn.bin";
+    std::filesystem::path tmp = TempPath("learn.bin");
     std::error_code ec;
     std::filesystem::remove(tmp, ec);
     SX_REQUIRE(table.Save(tmp.string()));
@@ -94,8 +114,7 @@ void MissingFileIsAbsent() {
 }
 
 void CorruptMagicRejected() {
-    std::filesystem::path tmp = std::filesystem::temp_directory_path() /
-                                "test_shader_cpu_units_badmagic.bin";
+    std::filesystem::path tmp = TempPath("badmagic.bin");
     std::error_code ec;
     std::filesystem::remove(tmp, ec);
     {
@@ -114,8 +133,7 @@ void CorruptMagicRejected() {
 }
 
 void TruncatedTableRejected() {
-    std::filesystem::path tmp = std::filesystem::temp_directory_path() /
-                                "test_shader_cpu_units_trunc.bin";
+    std::filesystem::path tmp = TempPath("trunc.bin");
     std::error_code ec;
     std::filesystem::remove(tmp, ec);
     {
@@ -323,10 +341,14 @@ void SubmitAwaitStatusBehavior() {
     SX_REQUIRE(!r.waited_before);
     SX_REQUIRE(runs == 1);
 
-    // Already finished: later await does not wait again.
+    // Already finished: a later await answers the finished state at once. It
+    // does not consume the wait budget, so waited_before stays false (that
+    // flag belongs to a key whose one wait was spent while its compile was
+    // still running).
     const PipelineAwaitResult again = pool.Await(0x100ull);
     SX_REQUIRE(again.outcome == PipelineWait::kReady);
-    SX_REQUIRE(again.waited_before);
+    SX_REQUIRE(!again.waited_before);
+    SX_REQUIRE(again.waited_us == 0u);
     SX_REQUIRE(pool.IsDone(0x100ull));
     SX_REQUIRE(!pool.IsBad(0x100ull));
     SX_REQUIRE(!pool.IsSlow(0x100ull));
@@ -339,7 +361,9 @@ void FailedCompileRememberedAsBad() {
     PipelineWorkerPool pool(1, 10000, kDefaultSlowPipelineMicros, kDefaultBadPipelineStrikes);
     SX_REQUIRE(pool.Submit(0x200ull, []() { return Status{StatusCode::ShaderError}; }));
     const PipelineAwaitResult r = pool.Await(0x200ull);
-    SX_REQUIRE(r.outcome == PipelineWait::kReady);  // the compile finished (and failed)
+    // The compile finished and failed, so the state is remembered as bad.
+    SX_REQUIRE(r.outcome == PipelineWait::kBad);
+    SX_REQUIRE(!r.waited_before);
     SX_REQUIRE(pool.IsBad(0x200ull));
     // A bad key is not submitted again.
     SX_REQUIRE(!pool.Submit(0x200ull, []() { return Status::Ok(); }));
@@ -352,12 +376,45 @@ void FailedCompileRememberedAsBad() {
 }
 
 void WaitTimesOutOnceThenAnswers() {
+    // The gate holds the compile open until this test releases it, so the
+    // timeout does not depend on how fast a worker thread picks the job up.
     PipelineWorkerPool pool(1, 5, kDefaultSlowPipelineMicros);
-    SX_REQUIRE(pool.Submit(0x300ull, []() { return Status::Ok(); }));
+    std::mutex gate_mutex;
+    std::condition_variable gate_cv;
+    bool released = false;
+    SX_REQUIRE(pool.Submit(0x300ull, [&gate_mutex, &gate_cv, &released]() {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        gate_cv.wait(lock, [&released]() { return released; });
+        return Status::Ok();
+    }));
+
+    // First wait: the compile cannot finish, so the five millisecond budget
+    // runs out and is spent.
     const PipelineAwaitResult first = pool.Await(0x300ull);
-    SX_REQUIRE(first.outcome == PipelineWait::kReady);
+    SX_REQUIRE(first.outcome == PipelineWait::kTimedOut);
+    SX_REQUIRE(!first.waited_before);
     SX_REQUIRE(pool.Stats().waits == 1u);
+    SX_REQUIRE(pool.Stats().timeouts == 1u);
+
+    // Second wait: the budget is already spent, so it answers at once without
+    // waiting and says so.
+    const PipelineAwaitResult second = pool.Await(0x300ull);
+    SX_REQUIRE(second.outcome == PipelineWait::kTimedOut);
+    SX_REQUIRE(second.waited_before);
+    SX_REQUIRE(second.waited_us == 0u);
+    SX_REQUIRE(pool.Stats().waits == 1u);
+
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        released = true;
+    }
+    gate_cv.notify_all();
     pool.Drain();
+
+    // Once the compile has finished, a later await answers the state itself.
+    const PipelineAwaitResult third = pool.Await(0x300ull);
+    SX_REQUIRE(third.outcome == PipelineWait::kReady);
+    SX_REQUIRE(!third.waited_before);
 }
 
 }  // namespace
