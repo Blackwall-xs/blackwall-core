@@ -110,11 +110,23 @@ Status BvhAccelerationStructure::Build(const std::vector<RtTriangle>& triangles)
     if (triangles.empty()) {
         return Status::Error(StatusCode::RaytracingError, "Cannot build BVH from 0 triangles");
     }
-    triangles_ = triangles;
-    tri_indices_.resize(triangles_.size());
-    std::iota(tri_indices_.begin(), tri_indices_.end(), 0u);
-    nodes_.clear();
-    nodes_.reserve(triangles_.size() * 2);
+    // i405: thread-local BVH scratch. The build fills the buffers this thread
+    // left behind from its previous build and swaps them into the structure,
+    // so the structure keeps the built data and the thread keeps the buffers
+    // the structure held before for its next rebuild. A scene that rebuilds
+    // under dynamic updates reuses one capacity per thread instead of
+    // allocating three fresh vectors per build.
+    static thread_local std::vector<RtTriangle> scratch_triangles;
+    static thread_local std::vector<uint32_t> scratch_indices;
+    static thread_local std::vector<BvhNode> scratch_nodes;
+    scratch_triangles.assign(triangles.begin(), triangles.end());
+    scratch_indices.resize(scratch_triangles.size());
+    std::iota(scratch_indices.begin(), scratch_indices.end(), 0u);
+    scratch_nodes.clear();
+    scratch_nodes.reserve(scratch_triangles.size() * 2);
+    triangles_.swap(scratch_triangles);
+    tri_indices_.swap(scratch_indices);
+    nodes_.swap(scratch_nodes);
     BuildRecursive(0, static_cast<uint32_t>(triangles_.size()));
     return Status::Ok();
 }

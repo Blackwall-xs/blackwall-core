@@ -1,23 +1,32 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen 9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// F67: the static BLAS rehydrate deduplication and the scratch buffer pooling
-// of the hardware DXR builder.
+// F67 and i405: the static BLAS rehydrate deduplication, the scratch buffer
+// pooling, the per-generation structure lifetimes, the live structure index
+// and the scoped barrier plans of the hardware DXR builder.
 //
-// The cache and the pool are logic first (`src/shims/xbox_bvh_builder_rt_cache.h`),
-// so the first half of this test drives them with fakes and no device at all:
-// a cache hit answers a repeated hash, a changed hash invalidates, a pool
-// buffer comes back only after the fence passes the value it was released at
-// or the caller-list generation bound, a bigger request is served by a bigger
-// buffer or a bigger idle one, and the idle trim destroys only what a new
-// build could already be handed.
+// The cache, the pool, the generation store and the barrier plans are logic
+// first (`src/shims/xbox_bvh_builder_rt_cache.h` and
+// `src/shims/xbox_bvh_builder_lifetimes.h`), so the first half of this test
+// drives them with fakes and no device at all: a cache hit answers a repeated
+// hash, a changed hash invalidates, a pool buffer comes back only after the
+// fence passes the value it was released at or the caller-list generation
+// bound, a bigger request is served by a bigger buffer or a bigger idle one,
+// and the idle trim destroys only what a new build could already be handed. A
+// generation is published only once its fence has signalled, a rebuild retires
+// the generation it replaces without ever overwriting it, a batch publishes
+// every staged generation in one pass, the live cache answers a repeated
+// lookup without touching the index, and every barrier plan is scoped and in
+// order.
 //
 // The second half drives the shim's own build entry against a live device,
 // where it has DXR (skipped, not failed, on a device without it, the way D4's
 // round trip is): an identical static build is answered from the cache and
 // records nothing, a geometry change invalidates the entry and rebuilds, an
-// update build is never deduplicated, and the scratch a rebuild borrows is
-// the buffer the previous build gave back to the pool.
+// update build is never deduplicated, the scratch a rebuild borrows is the
+// buffer the previous build gave back to the pool, every rebuild publishes a
+// fresh generation, a batched build publishes its whole batch in one pass and
+// a copy writes a fresh generation of the destination.
 
 #include "sx_check.h"
 
@@ -27,6 +36,7 @@
 #include <string>
 #include <vector>
 
+#include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
 
 namespace bvh_rt = blackwall::bvh::rt;
@@ -194,6 +204,303 @@ void RunPoolChecks() {
     }
 }
 
+// i405: the fake resource generations and the structure index.
+struct FakeAs {
+    uint64_t id = 0;
+    uint64_t bytes = 0;
+};
+
+struct GenerationHarness {
+    std::vector<FakeAs*> created;
+    std::vector<uint64_t> destroyed;
+    uint64_t next_id = 1;
+    bvh_rt::StructureGenerations<FakeAs> store;
+
+    GenerationHarness() {
+        store.Configure([this](FakeAs* resource) {
+            if (resource == nullptr) return;
+            destroyed.push_back(resource->id);
+            delete resource;
+        });
+    }
+
+    FakeAs* Make(uint64_t bytes) {
+        FakeAs* resource = new FakeAs{next_id++, bytes};
+        created.push_back(resource);
+        return resource;
+    }
+
+    size_t Alive() const { return created.size() - destroyed.size(); }
+};
+
+void RunGenerationChecks() {
+    using Store = bvh_rt::StructureGenerations<FakeAs>;
+    Store::Generation found;
+
+    // 1. Fence gating: a staged generation shadows the published one for Find
+    //    but not for FindLive, and nothing publishes before its fence signals.
+    {
+        bvh_rt::ResetRtDiagnostics();
+        GenerationHarness h;
+        FakeAs* first = h.Make(256);
+        h.store.BeginCall();
+        h.store.Stage(0x1000, first, 256, false);
+        SX_REQUIRE(h.store.Find(0x1000, &found));
+        SX_REQUIRE(found.result == first);
+        SX_REQUIRE(!found.published);
+        SX_REQUIRE(!h.store.FindLive(0x1000, &found));
+        SX_REQUIRE(h.store.live_count() == 0u);
+        SX_REQUIRE(h.store.staged_count() == 1u);
+        SX_REQUIRE(h.store.PublishFenced(4, 3) == 0u);  // fence behind the build
+        SX_REQUIRE(h.store.live_count() == 0u);
+        SX_REQUIRE(h.store.staged_count() == 1u);
+        SX_REQUIRE(h.store.PublishFenced(4, 4) == 1u);
+        SX_REQUIRE(h.store.live_count() == 1u);
+        SX_REQUIRE(h.store.staged_count() == 0u);
+        SX_REQUIRE(h.store.FindLive(0x1000, &found));
+        SX_REQUIRE(found.result == first);
+        SX_REQUIRE(found.published && found.built);
+        SX_REQUIRE(found.fence_value == 4u);
+        bvh_rt::RtDiagnostics diagnostics = bvh_rt::RtDiagnosticsSnapshot();
+        SX_REQUIRE(diagnostics.structure_generations_staged == 1u);
+        SX_REQUIRE(diagnostics.structure_generations_published == 1u);
+        SX_REQUIRE(diagnostics.structure_publication_batches == 1u);
+        SX_REQUIRE(diagnostics.structure_generations_retired == 0u);
+        SX_REQUIRE(h.Alive() == 1u);
+
+        // 2. A rebuild is a fresh generation, published only at its own fence,
+        //    and the published one is never overwritten: it stays live and
+        //    intact until the rebuild replaces it, then is retired and, with
+        //    the fence passed, destroyed once.
+        FakeAs* second = h.Make(512);
+        const uint64_t first_id = first->id;
+        h.store.BeginCall();
+        h.store.Stage(0x1000, second, 512, false);
+        SX_REQUIRE(h.store.FindLive(0x1000, &found));
+        SX_REQUIRE(found.result == first);
+        SX_REQUIRE(h.store.PublishFenced(7, 6) == 0u);
+        SX_REQUIRE(h.store.FindLive(0x1000, &found));
+        SX_REQUIRE(found.result == first);
+        SX_REQUIRE(h.store.Find(0x1000, &found));
+        SX_REQUIRE(found.result == second);
+        SX_REQUIRE(h.store.PublishFenced(7, 7) == 1u);
+        SX_REQUIRE(h.store.FindLive(0x1000, &found));
+        SX_REQUIRE(found.result == second);
+        SX_REQUIRE(h.Alive() == 1u);
+        SX_REQUIRE(h.destroyed.size() == 1u);
+        SX_REQUIRE(h.destroyed[0] == first_id);
+        SX_REQUIRE(h.store.retired_count() == 0u);
+        diagnostics = bvh_rt::RtDiagnosticsSnapshot();
+        SX_REQUIRE(diagnostics.structure_generations_published == 2u);
+        SX_REQUIRE(diagnostics.structure_generations_retired == 1u);
+        SX_REQUIRE(diagnostics.structure_generations_released == 1u);
+        std::printf("[test_dxr_rt_cache] generations: fence-gated publish, immutable "
+                    "rebuild, retired once\n");
+    }
+
+    // 3. A caller-list publication replaces the live generation at once (the
+    //    same list has to see the new address) and holds the one it replaced
+    //    for kDeferredGenerations recording calls before destroying it.
+    {
+        GenerationHarness h;
+        h.store.BeginCall();
+        FakeAs* first = h.Make(64);
+        h.store.Stage(0xA000, first, 64, true);
+        SX_REQUIRE(h.store.PublishDeferred() == 1u);
+        for (uint64_t i = 0; i < bvh_rt::kDeferredGenerations; ++i) h.store.BeginCall();
+        FakeAs* second = h.Make(64);
+        h.store.Stage(0xA000, second, 64, true);
+        SX_REQUIRE(h.store.PublishDeferred() == 1u);
+        SX_REQUIRE(h.store.FindLive(0xA000, &found));
+        SX_REQUIRE(found.result == second);
+        SX_REQUIRE(h.Alive() == 2u);  // the replaced generation is held
+        for (uint64_t i = 0; i < bvh_rt::kDeferredGenerations - 1; ++i) h.store.BeginCall();
+        SX_REQUIRE(h.Alive() == 2u);
+        h.store.BeginCall();
+        SX_REQUIRE(h.Alive() == 1u);
+        std::printf("[test_dxr_rt_cache] generations: a caller-list replacement waits out "
+                    "the deferred bound\n");
+    }
+
+    // 4. Batched publication: generations staged together become live together,
+    //    and two generations of one address in a batch leave only the later.
+    {
+        bvh_rt::ResetRtDiagnostics();
+        GenerationHarness h;
+        h.store.BeginCall();
+        h.store.Stage(0x100, h.Make(10), 10, false);
+        h.store.Stage(0x200, h.Make(20), 20, false);
+        h.store.Stage(0x300, h.Make(30), 30, false);
+        SX_REQUIRE(h.store.staged_count() == 3u);
+        SX_REQUIRE(h.store.live_count() == 0u);
+        SX_REQUIRE(h.store.PublishFenced(9, 9) == 3u);
+        SX_REQUIRE(h.store.live_count() == 3u);
+        FakeAs* later = h.Make(11);
+        h.store.Stage(0x100, h.Make(10), 10, false);
+        h.store.Stage(0x100, later, 11, false);
+        SX_REQUIRE(h.store.PublishFenced(10, 10) == 2u);
+        SX_REQUIRE(h.store.FindLive(0x100, &found));
+        SX_REQUIRE(found.result == later);
+        SX_REQUIRE(h.Alive() == 3u);
+        SX_REQUIRE(h.store.live_count() == 3u);
+        const bvh_rt::RtDiagnostics diagnostics = bvh_rt::RtDiagnosticsSnapshot();
+        SX_REQUIRE(diagnostics.structure_generations_published == 5u);
+        SX_REQUIRE(diagnostics.structure_publication_batches == 2u);
+        std::printf("[test_dxr_rt_cache] generations: a batch publishes in one pass\n");
+    }
+
+    // 5. A failed submission abandons its staged generation and leaves the
+    //    published one live.
+    {
+        GenerationHarness h;
+        h.store.BeginCall();
+        FakeAs* first = h.Make(8);
+        h.store.Stage(0x400, first, 8, false);
+        SX_REQUIRE(h.store.PublishFenced(1, 1) == 1u);
+        FakeAs* doomed = h.Make(8);
+        const uint64_t doomed_id = doomed->id;
+        h.store.Stage(0x400, doomed, 8, false);
+        h.store.AbandonStaged();
+        SX_REQUIRE(h.store.staged_count() == 0u);
+        SX_REQUIRE(h.Alive() == 1u);
+        SX_REQUIRE(h.destroyed.size() == 1u);
+        SX_REQUIRE(h.destroyed[0] == doomed_id);
+        SX_REQUIRE(h.store.FindLive(0x400, &found));
+        SX_REQUIRE(found.result == first);
+        std::printf("[test_dxr_rt_cache] generations: a failed submission abandons its "
+                    "staged generation\n");
+    }
+
+    // 6. Discard retires the generation: an own-queue one is released once its
+    //    fence has passed, a caller-list one after the deferred bound.
+    {
+        GenerationHarness h;
+        h.store.BeginCall();
+        h.store.Stage(0x500, h.Make(16), 16, false);
+        SX_REQUIRE(h.store.PublishFenced(3, 3) == 1u);
+        SX_REQUIRE(!h.store.Discard(0x999, 3));
+        SX_REQUIRE(h.store.Discard(0x500, 3));
+        SX_REQUIRE(h.Alive() == 0u);
+        SX_REQUIRE(h.store.live_count() == 0u);
+        SX_REQUIRE(!h.store.Discard(0x500, 3));
+        h.store.Stage(0x600, h.Make(32), 32, true);
+        SX_REQUIRE(h.store.PublishDeferred() == 1u);
+        SX_REQUIRE(h.store.Discard(0x600, 100));
+        SX_REQUIRE(h.Alive() == 1u);
+        for (uint64_t i = 0; i < bvh_rt::kDeferredGenerations; ++i) h.store.BeginCall();
+        SX_REQUIRE(h.Alive() == 0u);
+        std::printf("[test_dxr_rt_cache] generations: discard is release-gated\n");
+    }
+
+    // 7. The live cache: a repeated lookup is a cache hit, a miss probes the
+    //    index once, and an address that maps to the same slot replaces the
+    //    cached entry.
+    {
+        GenerationHarness h;
+        h.store.BeginCall();
+        for (uint64_t i = 0; i < bvh_rt::kStructureCacheEntries; ++i) {
+            h.store.Stage(0x100000ull + i * 0x10ull, h.Make(8), 8, false);
+        }
+        const uint64_t collide_va = 0x100000ull + (bvh_rt::kStructureCacheEntries << 4);
+        SX_REQUIRE(Store::CacheSlotFor(0x100000ull) == Store::CacheSlotFor(collide_va));
+        h.store.Stage(collide_va, h.Make(8), 8, false);
+        SX_REQUIRE(h.store.PublishFenced(2, 2) == bvh_rt::kStructureCacheEntries + 1u);
+        bvh_rt::ResetRtDiagnostics();
+        SX_REQUIRE(h.store.FindLive(0x100000ull, &found));      // collide fills the slot
+        SX_REQUIRE(h.store.FindLive(0x100000ull, &found));      // cache hit
+        SX_REQUIRE(h.store.FindLive(collide_va, &found));       // miss, then fills
+        SX_REQUIRE(h.store.FindLive(collide_va, &found));       // cache hit
+        const bvh_rt::RtDiagnostics diagnostics = bvh_rt::RtDiagnosticsSnapshot();
+        SX_REQUIRE(diagnostics.structure_index_probes == 2u);
+        SX_REQUIRE(diagnostics.structure_index_cache_hits == 2u);
+        std::printf("[test_dxr_rt_cache] index: single probe per miss, cache hits on repeat\n");
+    }
+}
+
+// i405: the barrier plans of the decode, build, copy and serialize phases.
+void RunBarrierPlanChecks() {
+    using bvh_rt::BarrierPhase;
+    using bvh_rt::BarrierTarget;
+    using bvh_rt::PlannedBarrier;
+
+    // Decode of a source already in the read state: the decoded buffer gets a
+    // scoped UAV barrier after the dispatches, then its transition to the
+    // state a structure build reads.
+    const bvh_rt::BarrierPlan plain =
+        bvh_rt::PlanBarriers(BarrierPhase::kGeometryDecode, false, 0);
+    SX_REQUIRE(bvh_rt::PlanIsScoped(plain));
+    SX_REQUIRE(plain.barriers.size() == 2u);
+    SX_REQUIRE(plain.barriers[0].uav);
+    SX_REQUIRE(plain.barriers[0].target == BarrierTarget::kDecodedGeometry);
+    SX_REQUIRE(plain.barriers[0].after_commands);
+    SX_REQUIRE(!plain.barriers[1].uav);
+    SX_REQUIRE(plain.barriers[1].target == BarrierTarget::kDecodedGeometry);
+    SX_REQUIRE(plain.barriers[1].state_before == bvh_rt::states::kUnorderedAccess);
+    SX_REQUIRE(plain.barriers[1].state_after == bvh_rt::states::kNonPixelShaderResource);
+    SX_REQUIRE(plain.barriers[1].after_commands);
+
+    // Decode of a source found in another state: the read transition comes
+    // before the dispatches and the source is put back after the decoded
+    // buffer's barrier and transition.
+    const bvh_rt::BarrierPlan moved =
+        bvh_rt::PlanBarriers(BarrierPhase::kGeometryDecode, true, bvh_rt::states::kCommon);
+    SX_REQUIRE(bvh_rt::PlanIsScoped(moved));
+    SX_REQUIRE(moved.barriers.size() == 4u);
+    SX_REQUIRE(!moved.barriers[0].uav);
+    SX_REQUIRE(moved.barriers[0].target == BarrierTarget::kGeometrySource);
+    SX_REQUIRE(!moved.barriers[0].after_commands);
+    SX_REQUIRE(moved.barriers[0].state_before == bvh_rt::states::kCommon);
+    SX_REQUIRE(moved.barriers[0].state_after == bvh_rt::states::kNonPixelShaderResource);
+    SX_REQUIRE(moved.barriers[1].uav);
+    SX_REQUIRE(moved.barriers[1].target == BarrierTarget::kDecodedGeometry);
+    SX_REQUIRE(moved.barriers[1].after_commands);
+    SX_REQUIRE(moved.barriers[2].uav == false);
+    SX_REQUIRE(moved.barriers[2].target == BarrierTarget::kDecodedGeometry);
+    SX_REQUIRE(moved.barriers[3].target == BarrierTarget::kGeometrySource);
+    SX_REQUIRE(moved.barriers[3].after_commands);
+    SX_REQUIRE(moved.barriers[3].state_before == bvh_rt::states::kNonPixelShaderResource);
+    SX_REQUIRE(moved.barriers[3].state_after == bvh_rt::states::kCommon);
+
+    // Every write of a structure ends with one scoped UAV barrier on it, after
+    // its commands; a serialize ends with one scoped UAV barrier on the blob.
+    const BarrierPhase structure_phases[] = {BarrierPhase::kAccelerationBuild,
+                                             BarrierPhase::kAccelerationCopy,
+                                             BarrierPhase::kAccelerationDeserialize};
+    for (const BarrierPhase phase : structure_phases) {
+        const bvh_rt::BarrierPlan plan = bvh_rt::PlanBarriers(phase);
+        SX_REQUIRE(bvh_rt::PlanIsScoped(plan));
+        SX_REQUIRE(plan.barriers.size() == 1u);
+        SX_REQUIRE(plan.barriers[0].uav);
+        SX_REQUIRE(plan.barriers[0].after_commands);
+        SX_REQUIRE(plan.barriers[0].target == BarrierTarget::kStructureDestination);
+    }
+    const bvh_rt::BarrierPlan serialize =
+        bvh_rt::PlanBarriers(BarrierPhase::kAccelerationSerialize);
+    SX_REQUIRE(bvh_rt::PlanIsScoped(serialize));
+    SX_REQUIRE(serialize.barriers.size() == 1u);
+    SX_REQUIRE(serialize.barriers[0].uav);
+    SX_REQUIRE(serialize.barriers[0].target == BarrierTarget::kSerializedBlob);
+    SX_REQUIRE(serialize.barriers[0].after_commands);
+
+    // A plan with a no-op transition or a UAV barrier before its write is
+    // refused, so an unscoped or out-of-order barrier cannot be emitted.
+    bvh_rt::BarrierPlan noop;
+    PlannedBarrier same{};
+    same.uav = false;
+    same.state_before = 5;
+    same.state_after = 5;
+    noop.barriers.push_back(same);
+    SX_REQUIRE(!bvh_rt::PlanIsScoped(noop));
+    bvh_rt::BarrierPlan early;
+    PlannedBarrier uav{};
+    uav.uav = true;
+    uav.after_commands = false;
+    early.barriers.push_back(uav);
+    SX_REQUIRE(!bvh_rt::PlanIsScoped(early));
+    std::printf("[test_dxr_rt_cache] barriers: decode, build, copy and serialize plans are "
+                "scoped and ordered\n");
+}
+
 }  // namespace
 
 #if defined(_WIN32)
@@ -210,6 +517,10 @@ namespace bvh_gpu = blackwall::bvh::gpu;
 // builds in.
 extern "C" void BwXboxBvhBuildSingle(void* self, void* cmd_list, const void* desc,
                                      uint32_t num_postbuild, const void* postbuild);
+extern "C" void BwXboxBvhBuildBatchedX(void* self, void* cmd_list, uint32_t num_descs,
+                                       const void* descs);
+extern "C" void BwXboxBvhCopyAs(void* self, void* cmd_list, uint64_t dest_va, uint64_t src_va,
+                                uint32_t mode);
 
 namespace {
 
@@ -370,16 +681,84 @@ void RunShimDedupChecks(ID3D12Device5* device) {
     SX_REQUIRE(after_second_address.blas_dedup_misses == 3);
     SX_REQUIRE(after_second_address.scratch_pool_reuses >= 2);
     SX_REQUIRE(after_second_address.scratch_pool_high_water == 1);
+    // 7. i405: every recorded build published a fresh generation, and each
+    //    rebuild of an address replaced the previous generation and released it
+    //    once the waited-on fence had passed.
+    SX_REQUIRE(after_second_address.structure_generations_staged == 5u);
+    SX_REQUIRE(after_second_address.structure_generations_published == 5u);
+    SX_REQUIRE(after_second_address.structure_publication_batches == 5u);
+    SX_REQUIRE(after_second_address.structure_generations_retired == 3u);
+    SX_REQUIRE(after_second_address.structure_generations_released == 3u);
 
     std::printf(
         "[test_dxr_rt_cache] shim: hit skipped the rebuild, the change rebuilt, the "
         "update never deduplicated, the scratch was borrowed back (%llu builds, "
-        "%llu hits, %llu creates, %llu reuses)\n",
+        "%llu hits, %llu creates, %llu reuses, %llu generations, %llu retired)\n",
         static_cast<unsigned long long>(after_second_address.blas_builds_recorded),
         static_cast<unsigned long long>(after_second_address.blas_dedup_hits +
                                         after_second_address.blas_dedup_invalidations),
         static_cast<unsigned long long>(after_second_address.scratch_pool_creates),
-        static_cast<unsigned long long>(after_second_address.scratch_pool_reuses));
+        static_cast<unsigned long long>(after_second_address.scratch_pool_reuses),
+        static_cast<unsigned long long>(after_second_address.structure_generations_published),
+        static_cast<unsigned long long>(after_second_address.structure_generations_retired));
+}
+
+// i405: a batched build publishes its whole batch in one pass, and a copy writes
+// a fresh generation of the destination and retires the one it replaces.
+void RunShimBatchAndCopyChecks(ID3D12Device5* device) {
+    bvh_gpu::HostDeviceOverride() = device;
+    struct Vertex {
+        float x, y, z;
+    };
+    std::vector<Vertex> vertices = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}};
+    D3D12_RAYTRACING_GEOMETRY_DESC geometry{};
+    geometry.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
+    geometry.Triangles.VertexFormat = static_cast<DXGI_FORMAT>(kConsoleFormatR32G32B32Float);
+    geometry.Triangles.VertexCount = static_cast<UINT>(vertices.size());
+    geometry.Triangles.IndexFormat = DXGI_FORMAT_UNKNOWN;
+    geometry.Triangles.VertexBuffer.StartAddress = reinterpret_cast<uint64_t>(vertices.data());
+    geometry.Triangles.VertexBuffer.StrideInBytes = sizeof(Vertex);
+
+    ShimBuildDesc builds[2]{};
+    for (uint32_t i = 0; i < 2u; ++i) {
+        builds[i].dest_va = 0x5F672000ull + static_cast<uint64_t>(i) * 0x1000ull;
+        builds[i].inputs.kind = 1u;  // BOTTOM_LEVEL
+        builds[i].inputs.flags = 0u;
+        builds[i].inputs.num_descs = 1u;
+        builds[i].inputs.descs_layout = 0u;  // ARRAY
+        builds[i].inputs.descs = reinterpret_cast<uint64_t>(&geometry);
+    }
+    ShimObject self{};
+    self.device = device;
+
+    const bvh_rt::RtDiagnostics before_batch = bvh_rt::RtDiagnosticsSnapshot();
+    BwXboxBvhBuildBatchedX(&self, nullptr, 2u, builds);
+    SX_REQUIRE(!Removed(device));
+    const bvh_rt::RtDiagnostics after_batch = bvh_rt::RtDiagnosticsSnapshot();
+    SX_REQUIRE(after_batch.structure_generations_staged - before_batch.structure_generations_staged ==
+               2u);
+    SX_REQUIRE(
+        after_batch.structure_generations_published - before_batch.structure_generations_published ==
+        2u);
+    SX_REQUIRE(after_batch.structure_publication_batches - before_batch.structure_publication_batches ==
+               1u);
+    SX_REQUIRE(after_batch.blas_builds_recorded - before_batch.blas_builds_recorded == 2u);
+
+    const bvh_rt::RtDiagnostics before_copy = bvh_rt::RtDiagnosticsSnapshot();
+    BwXboxBvhCopyAs(&self, nullptr, builds[0].dest_va, builds[1].dest_va, 0u);  // clone
+    SX_REQUIRE(!Removed(device));
+    const bvh_rt::RtDiagnostics after_copy = bvh_rt::RtDiagnosticsSnapshot();
+    SX_REQUIRE(after_copy.structure_generations_published - before_copy.structure_generations_published ==
+               1u);
+    SX_REQUIRE(after_copy.structure_generations_retired - before_copy.structure_generations_retired ==
+               1u);
+    SX_REQUIRE(after_copy.structure_generations_released - before_copy.structure_generations_released ==
+               1u);
+    SX_REQUIRE(after_copy.structure_publication_batches - before_copy.structure_publication_batches ==
+               1u);
+    std::printf("[test_dxr_rt_cache] shim: batch published 2 generations in one pass, copy "
+                "wrote a fresh generation\n");
+    bvh_gpu::HostDeviceOverride() = nullptr;
 }
 
 }  // namespace
@@ -388,6 +767,8 @@ int main() {
     // The logic, no device.
     RunCacheChecks();
     RunPoolChecks();
+    RunGenerationChecks();
+    RunBarrierPlanChecks();
 
 #if defined(_WIN32)
     char warp_flag[8] = {};
@@ -409,6 +790,7 @@ int main() {
                 queried ? static_cast<unsigned>(options.RaytracingTier) : 0u);
     if (has_dxr) {
         RunShimDedupChecks(device);
+        RunShimBatchAndCopyChecks(device);
     } else {
         std::printf("[test_dxr_rt_cache] SKIP the shim dedup: the device reports no DXR\n");
     }
@@ -424,6 +806,8 @@ int main() {
 int main() {
     RunCacheChecks();
     RunPoolChecks();
+    RunGenerationChecks();
+    RunBarrierPlanChecks();
     std::printf("[test_dxr_rt_cache] PASSED (logic only, non-Windows)\n");
     return 0;
 }
