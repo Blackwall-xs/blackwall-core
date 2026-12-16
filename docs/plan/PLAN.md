@@ -70,7 +70,7 @@ Run all gates locally with `python tools/check_gates.py` from the repository roo
 |---|---|---|
 | `Blackwall-xs/blackwall-plan-tasks` | plan, tasks, specs, ADRs, tooling. **Archived:** folded into the core repo under issue `#357`, and this folder is the record it left | private, by invitation |
 | `Blackwall-xs/blackwall-core` | the runner code, C++ by default, Blackwall's own core; now also the plan, the ADRs, the studies and the issues | private, by invitation |
-| `Blackwall-xs/blackwall-site` (site repo) | the public site and its status snapshot | public |
+| `Blackwall-xs/Blackwall-xs.github.io` (site repo) | the public site and its status snapshot | public |
 
 ## 7. Team
 
