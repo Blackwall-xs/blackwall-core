@@ -66,13 +66,10 @@ PATH_EXCLUSIONS = {"tools/check_gates.py", "CONTRIBUTING.md"}
 # Files that carry a personal path the audit (issue #282, item 4) already tracks
 # for scrub, so G1 stays green until that item lands. Each entry leaves with the
 # scrub that removes its path; do not add a file here to silence a new finding.
-PERSONAL_PATH_PENDING = {
-    "docs/plan/tasks/bench/M03-stage4-performance-measurement.md",
-    "docs/plan/tasks/core/N11-gta-vi-title-testing.md",
-    "reports/i344-isa-coverage-report-2026-12-15.md",
-    "reports/i416-vop3-name-resolution-report-2026-12-15.md",
-    "tools/f60_build.sh",
-}
+# Empty since issue #514 scrubbed the last five files (title addresses in
+# docs/TITLE_BRINGUP.md and reports/i333-early-init-barrier-2026-12-14.md are an
+# open owner call in #495 and are not listed here).
+PERSONAL_PATH_PENDING = set()
 
 FORBIDDEN_EXTENSIONS = {
     ".exe", ".dll", ".pdb", ".xex", ".xvd", ".wic", ".xvc", ".msi",

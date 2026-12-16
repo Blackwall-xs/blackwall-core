@@ -46,7 +46,7 @@ instruction.
 
 ## 2. The layout facts
 
-From the specification copy at `E:\Workspace\Projects\Blackwall\external\amd-isa-spec\`
+From the specification copy at `Blackwall\external\amd-isa-spec\`
 (`amdgpu_isa_rdna2.xml`, the file §8.1 identifies). Facts only: no spec text is
 in this repository, and nothing below quotes it.
 
