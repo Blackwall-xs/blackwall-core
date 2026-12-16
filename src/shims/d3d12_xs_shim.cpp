@@ -106,8 +106,19 @@ namespace {
 // staging ring only needs to survive until the next Submit.
 static thread_local blackwall::gpu::DescriptorStagingRing* g_thread_rtv_ring = nullptr;
 static thread_local blackwall::gpu::DescriptorStagingRing* g_thread_dsv_ring = nullptr;
-static thread_local std::unique_ptr<ID3D12DescriptorHeap> g_thread_rtv_heap;
-static thread_local std::unique_ptr<ID3D12DescriptorHeap> g_thread_dsv_heap;
+// A COM interface pointer is not the allocation the object lives in, and its
+// lifetime belongs to the reference count, so the staging heaps are released
+// through the vtable rather than deleted. Deleting one through the interface
+// pointer freed an address inside the host object's allocation when a thread
+// exited, which corrupted the heap and faulted later during process teardown.
+struct ComReleaseDeleter {
+    template <typename T>
+    void operator()(T* object) const noexcept {
+        if (object != nullptr) object->Release();
+    }
+};
+static thread_local std::unique_ptr<ID3D12DescriptorHeap, ComReleaseDeleter> g_thread_rtv_heap;
+static thread_local std::unique_ptr<ID3D12DescriptorHeap, ComReleaseDeleter> g_thread_dsv_heap;
 static thread_local D3D12_CPU_DESCRIPTOR_HANDLE g_thread_rtv_start = {};
 static thread_local D3D12_CPU_DESCRIPTOR_HANDLE g_thread_dsv_start = {};
 
