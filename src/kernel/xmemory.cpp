@@ -3,7 +3,9 @@
 
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/kernel/xmem_dirty_watch.h"
+#include "blackwall/kernel/xmem_release_queue.h"
 #include "blackwall/kernel/xmem_sections_detail.h"
+#include "blackwall/loader/console_insn.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -143,8 +145,18 @@ UnifiedMemoryManager::UnifiedMemoryManager(XMemSectionOptions options)
     : options_(std::move(options)) {}
 
 UnifiedMemoryManager::~UnifiedMemoryManager() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    for (auto& [va, block] : blocks_) {
+    // Issue #404: the manager's table lock is released before any platform
+    // teardown call, so a destructor never holds the allocation lock across
+    // UnmapViewOfFile, VirtualFree or a section close.
+    std::unordered_map<GpuVirtualAddress, UnifiedMemoryBlock> blocks;
+    std::unordered_map<uint64_t, PhysicalMemoryRegion> physical;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        blocks.swap(blocks_);
+        physical.swap(physical_);
+    }
+    for (auto& [va, block] : blocks) {
+        (void)va;
         if (block.phys_id != 0) {
 #if defined(_WIN32)
             UnmapViewOfFile(block.host_ptr);
@@ -153,14 +165,14 @@ UnifiedMemoryManager::~UnifiedMemoryManager() {
             FreeAligned(block.host_ptr);
         }
     }
-    blocks_.clear();
-    for (auto& [pid, region] : physical_) {
+    for (auto& [pid, region] : physical) {
+        (void)pid;
         detail::XMemSectionBacking backing;
         backing.section = region.os_handle;
         backing.path = std::move(region.file_path);
         detail::CloseSectionBacking(backing);
     }
-    physical_.clear();
+    console_insn::InvalidatePermissionCache();
 }
 
 void UnifiedMemoryManager::Emit(XMemChange change,
@@ -206,10 +218,14 @@ Status UnifiedMemoryManager::Allocate(size_t size,
     }
     std::memset(mem, 0, aligned_size);
 
-    const GpuVirtualAddress va = AlignUp(static_cast<size_t>(next_gpu_va_), alignment);
+    GpuVirtualAddress va = 0;
     UnifiedMemoryBlock block{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // The address is derived under the table lock: reading next_gpu_va_
+        // before the lock let two concurrent allocations pick the same address
+        // and overwrite each other's block record.
+        va = AlignUp(static_cast<size_t>(next_gpu_va_), alignment);
         next_gpu_va_ = va + aligned_size;
 
         block.host_ptr = mem;
@@ -230,12 +246,14 @@ Status UnifiedMemoryManager::Allocate(size_t size,
     change.host_ptr = mem;
     change.size = aligned_size;
     Emit(change);
+    console_insn::InvalidatePermissionCache();
     return Status::Ok();
 }
 
 Status UnifiedMemoryManager::Free(GpuVirtualAddress gpu_va) {
     size_t size = 0;
     void* host = nullptr;
+    bool watched = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = blocks_.find(gpu_va);
@@ -246,16 +264,28 @@ Status UnifiedMemoryManager::Free(GpuVirtualAddress gpu_va) {
             return Status::Error(StatusCode::InvalidArgument,
                                  "Aliased mapping must be released via UnmapVirtual");
         }
-        if (it->second.write_watched) {
-            FreeWatched(it->second.host_ptr);
-        } else {
-            FreeAligned(it->second.host_ptr);
-        }
         size = it->second.size;
         host = it->second.host_ptr;
+        watched = it->second.write_watched;
         total_allocated_bytes_ -= size;
         blocks_.erase(it);
     }
+    // Issue #404: the VirtualFree (or aligned free) runs after the table lock
+    // is dropped, on the bounded background release queue. Under memory
+    // pressure the queue runs it inline so the bytes return before the caller
+    // asks for more.
+    if (host) {
+        XMemReleaseQueue::Instance().Enqueue(
+            [host, watched]() {
+                if (watched) {
+                    FreeWatched(host);
+                } else {
+                    FreeAligned(host);
+                }
+            },
+            size);
+    }
+    console_insn::InvalidatePermissionCache();
     XMemChange change;
     change.kind = XMemChangeKind::Free;
     change.gpu_va = gpu_va;
@@ -392,6 +422,7 @@ Status UnifiedMemoryManager::AllocatePhysical(size_t size,
 
 Status UnifiedMemoryManager::FreePhysical(uint64_t phys_id) {
     size_t size = 0;
+    detail::XMemSectionBacking backing;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = physical_.find(phys_id);
@@ -402,17 +433,18 @@ Status UnifiedMemoryManager::FreePhysical(uint64_t phys_id) {
             return Status::Error(StatusCode::InvalidArgument,
                                  "Cannot free physical region with active virtual mappings");
         }
-        // No view of the region is left, so nothing of it is watched any more,
-        // and the pages a view wrote since the last ask go with the section.
-        XMemDirtyPageWatch::Instance().Forget(phys_id);
         size = it->second.size;
-        detail::XMemSectionBacking backing;
         backing.section = it->second.os_handle;
         backing.path = std::move(it->second.file_path);
-        detail::CloseSectionBacking(backing);
         total_physical_bytes_ -= size;
         physical_.erase(it);
     }
+    // Issue #404: the watch forget and the section close run off the table
+    // lock. The close stays synchronous because a caller that frees a physical
+    // region expects its section file to be gone when the call returns.
+    XMemDirtyPageWatch::Instance().Forget(phys_id);
+    detail::CloseSectionBacking(backing);
+    console_insn::InvalidatePermissionCache();
     XMemChange change;
     change.kind = XMemChangeKind::Free;
     change.size = size;
@@ -492,6 +524,7 @@ Status UnifiedMemoryManager::MapVirtual(uint64_t phys_id,
         }
     }
     out_block = block;
+    console_insn::InvalidatePermissionCache();
 
     XMemChange change;
     change.kind = XMemChangeKind::Map;
@@ -528,6 +561,7 @@ Status UnifiedMemoryManager::UnmapVirtual(GpuVirtualAddress gpu_va) {
         total_allocated_bytes_ -= block.size;
         blocks_.erase(it);
     }
+    console_insn::InvalidatePermissionCache();
 
     XMemChange change;
     change.kind = XMemChangeKind::Unmap;

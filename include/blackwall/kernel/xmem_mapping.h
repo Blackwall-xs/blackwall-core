@@ -1,9 +1,11 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -440,6 +442,11 @@ public:
     static bool ExactHostVaSupported() noexcept;
     static const char* MappingModeName() noexcept;
 
+    // Issue #404: test hook that forces the identity-copy-fallback mapping
+    // mode, so the non-exact release path can be exercised on a host whose
+    // platform answers exact. The default is false and leaves the platform's
+    // own answer untouched; no production caller sets it.
+    static void SetForceCopyFallbackForTest(bool force) noexcept;
     // One bound page of a span, the shape the section promotion reads: the
     // identity address and the frame behind it. F71.
     struct XMemSpanPage {
@@ -782,7 +789,17 @@ struct XMemPageRegistrySnapshot {
 
 class XMemPageRegistry {
 public:
+    // Issue #404: the registry is sharded 32 ways. A range is placed in every
+    // shard whose 1 GiB bucket it touches, so a lookup at an address takes only
+    // that address's shard lock while still seeing the range that covers it.
+    static constexpr uint32_t kShardCount = 32;
+    static constexpr uint32_t kShardShift = 30;
+
     XMemPageRegistry();
+
+    static uint32_t ShardIndexFor(uint64_t address) noexcept {
+        return static_cast<uint32_t>((address >> kShardShift) & (kShardCount - 1));
+    }
 
     // Registers `size` bytes at `base`. A base registered again replaces the
     // record it had, so a heap that is made and dropped and made again at the
@@ -812,8 +829,11 @@ public:
     XMemPageRegistrySnapshot Snapshot() const;
 
 private:
-    mutable std::mutex mutex_;
-    std::map<uint64_t, XMemRegisteredRange> ranges_;
+    struct Shard {
+        mutable std::mutex mutex;
+        std::map<uint64_t, std::shared_ptr<const XMemRegisteredRange>> ranges;
+    };
+    std::array<Shard, kShardCount> shards_;
 };
 
 // ---------------------------------------------------------------------------

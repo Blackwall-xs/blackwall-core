@@ -66,6 +66,7 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/core/memory_hotspots.h"
+#include "blackwall/core/sharded_counter.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
 #include "blackwall/runtime/impact_counter.h"
@@ -435,7 +436,9 @@ struct TdrTracker {
     uint64_t ring_write = 0;
     uint64_t submissions = 0;
     uint64_t last_submit_sequence = 0;
-    uint32_t next_command_list_id = 1;
+    // Issue #404: command-list ids come from a 16-way sharded lock-free index,
+    // so creating a list does not take the TDR tracker's mutex.
+    blackwall::ShardedIndex next_command_list_id;
     uint32_t removed = 0;
     int32_t removed_reason = 0;
     uint32_t dred_supported = 0;
@@ -491,8 +494,7 @@ struct TdrTracker {
     // guest COM path asks for one when it is created; the harness path records
     // id 0 because its lists never leave the call they are made in.
     uint32_t NewCommandListId() {
-        std::lock_guard<std::mutex> lock(mutex);
-        return next_command_list_id++;
+        return static_cast<uint32_t>(next_command_list_id.Next(blackwall::ShardHint()));
     }
 
     // Appends a command to the ring, keeping the newest

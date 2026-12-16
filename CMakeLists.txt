@@ -110,6 +110,7 @@ add_library(blackwall_core STATIC
     src/kernel/xmem_mapping.cpp
     src/kernel/xmem_sections.cpp
     src/kernel/xmem_dirty_watch.cpp
+    src/kernel/xmem_release_queue.cpp
     src/kernel/xmem_section_promotion.cpp
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
@@ -929,6 +930,12 @@ blackwall_enable_warnings(test_f55_copyqueue_async_alias_writewatch)
 # take no host call, so the whole test runs wherever the library builds.
 blackwall_add_test(test_f80_hierarchical_writewatch tests/test_f80_hierarchical_writewatch.cpp)
 blackwall_enable_warnings(test_f80_hierarchical_writewatch)
+# Issue #404: the 3-level 64 KiB PageBits radix table, the 16-slot committed
+# region cache and its epoch invalidation, the 32-way sharded page registry, the
+# 16-way sharded counters and indices and the bounded background release queue.
+# Device-free and portable, so the test runs wherever the library builds.
+blackwall_add_test(test_i404_xmem_sharding tests/test_i404_xmem_sharding.cpp)
+blackwall_enable_warnings(test_i404_xmem_sharding)
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
 blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)
@@ -974,6 +981,7 @@ blackwall_enable_warnings(test_xmem_filebacked_veh)
 blackwall_enable_warnings(test_xmem_gpu_sync)
 blackwall_enable_warnings_for_source(src/kernel/xmem_sections.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_dirty_watch.cpp)
+blackwall_enable_warnings_for_source(src/kernel/xmem_release_queue.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 # F77: the content-addressed mip upload deduplication store is portable too -
@@ -993,6 +1001,7 @@ if(NOT WIN32)
         src/kernel/xmem_mapping.cpp
         src/kernel/xmem_sections.cpp
         src/kernel/xmem_dirty_watch.cpp
+        src/kernel/xmem_release_queue.cpp
         src/kernel/xmem_section_promotion.cpp
         src/core/memory_hotspots.cpp
         src/core/status.cpp

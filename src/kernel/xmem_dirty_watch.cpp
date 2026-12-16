@@ -3,6 +3,7 @@
 
 #include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/core/memory_hotspots.h"
+#include "blackwall/kernel/xmem_page_bits.h"
 #include "blackwall/loader/console_insn.h"
 
 #include <algorithm>
@@ -46,11 +47,15 @@ struct WatchedPage {
     bool dirty = false;
 };
 
-// One address shard: the lock and the journal of the watched pages whose
-// first byte lies in the shard's own 64 MiB.
+// One address shard: the lock, the journal of the watched pages whose first
+// byte lies in the shard's own 64 MiB, and the sparse PageBits index of the
+// pages written since the last take. The index is what makes a take proportional
+// to the dirty pages instead of every watched page: the fault handler sets one
+// bit, and TakeDirty walks only the set bits of the shard's radix table.
 struct WatchShard {
     std::mutex mutex;
     std::map<uintptr_t, WatchedPage> pages;
+    PageBits dirty;
 };
 
 std::array<WatchShard, kWatchShardCount>& WatchShards() {
@@ -117,6 +122,7 @@ LONG CALLBACK WatchHandler(PEXCEPTION_POINTERS info) {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         it->second.dirty = true;
+        shard.dirty.Set(static_cast<uint64_t>(page));
         if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READWRITE,
                             &previous)) {
             // A page that cannot be made writable cannot be written: the fault
@@ -213,6 +219,7 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
             entry.index = index;
             entry.original_protection = previous;
             entry.dirty = false;
+            shard.dirty.Clear(static_cast<uint64_t>(page));
         }
     }
     // The watched pages just went read-only under every thread's feet.
@@ -254,6 +261,7 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
             DWORD ignored = 0;
             VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes,
                            it->second.original_protection, &ignored);
+            shard.dirty.Clear(static_cast<uint64_t>(page));
             shard.pages.erase(it);
         }
     }
@@ -274,11 +282,25 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
     // landing after the whole take always has.
     uint64_t dirty_pages = 0;
     uint64_t protect_ns = 0;
+    std::vector<uint64_t> dirty_page_bases;
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         WatchShard& shard = WatchShards()[shard_index];
         std::lock_guard<std::mutex> lock(shard.mutex);
-        for (auto& [page, entry] : shard.pages) {
+        // The sparse scan: only the pages whose bit the handler set are visited,
+        // rather than every watched page of the shard.
+        shard.dirty.CollectSetPages(dirty_page_bases);
+        for (uint64_t page_base : dirty_page_bases) {
+            shard.dirty.Clear(page_base);
+            auto it = shard.pages.find(static_cast<uintptr_t>(page_base));
+            if (it == shard.pages.end()) {
+                continue;
+            }
+            WatchedPage& entry = it->second;
             if (entry.token != token || !entry.dirty) {
+                if (entry.dirty) {
+                    // Another token's write: keep its bit for that token's take.
+                    shard.dirty.Set(page_base);
+                }
                 continue;
             }
             entry.dirty = false;
@@ -287,7 +309,7 @@ Status XMemDirtyPageWatch::TakeDirty(uint64_t token, std::vector<uint32_t>& out_
             // is lost and none is reported twice.
             DWORD previous = 0;
             const uint64_t protect_start = MemoryHotspotNowNs();
-            if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
+            if (!VirtualProtect(reinterpret_cast<void*>(page_base), kWatchPageBytes, PAGE_READONLY, &previous)) {
                 PageFailures().fetch_add(1, std::memory_order_relaxed);
             }
             protect_ns += MemoryHotspotNowNs() - protect_start;
@@ -324,6 +346,7 @@ void XMemDirtyPageWatch::Forget(uint64_t token) noexcept {
                 DWORD ignored = 0;
                 VirtualProtect(reinterpret_cast<void*>(it->first), kWatchPageBytes,
                                it->second.original_protection, &ignored);
+                shard.dirty.Clear(static_cast<uint64_t>(it->first));
                 it = shard.pages.erase(it);
                 continue;
             }
