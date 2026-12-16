@@ -1431,6 +1431,15 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
 
+# #346: the software RDNA2 compute reference oracle. The clean-room step
+# executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers
+# against hand-computed references and, when dxil.dll and an adapter are
+# present, dispatches the lifted module of the same kernels (WARP first, then
+# the hardware adapter) and compares the buffers.
+blackwall_add_test(test_rdna2_ref_oracle tests/test_rdna2_ref_oracle.cpp)
+target_sources(test_rdna2_ref_oracle PRIVATE tests/rdna2_soft_oracle.cpp)
+blackwall_enable_warnings(test_rdna2_ref_oracle)
+
 # F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
 # and the validation matrix share is a header, so the two tests drive the
 # same workload. The smoke pass runs on every host with an adapter; the full
