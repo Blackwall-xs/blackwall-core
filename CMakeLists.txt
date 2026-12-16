@@ -1503,8 +1503,9 @@ blackwall_enable_warnings(test_rdna2_gpu_conformance)
 blackwall_add_test(test_rdna2_ref_oracle tests/test_rdna2_ref_oracle.cpp)
 target_sources(test_rdna2_ref_oracle PRIVATE tests/rdna2_soft_oracle.cpp)
 blackwall_enable_warnings(test_rdna2_ref_oracle)
-set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_rdna2_alu_parity test_pe_loader test_shader_cpu_units PROPERTIES LABELS "cpu")
 blackwall_add_test(test_shader_cpu_units tests/test_shader_cpu_units.cpp)
+blackwall_enable_warnings(test_shader_cpu_units)
+set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_rdna2_alu_parity test_pe_loader test_shader_cpu_units PROPERTIES LABELS "cpu")
 
 # F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
 # and the validation matrix share is a header, so the two tests drive the
