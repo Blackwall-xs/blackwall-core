@@ -39,6 +39,7 @@
 #include "blackwall/gpu/d3d12x_pso_store.h"
 #include "blackwall/gpu/barrier_scope.h"
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/state_shadow_wiring.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/gpu/commit_headroom.h"
@@ -2248,6 +2249,94 @@ bool IsKnownDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle) {
     return false;
 }
 
+#if defined(_WIN32)
+// i443: the resource behind a guest render-target or depth-stencil descriptor.
+// The paths that carry only a descriptor handle (the clear calls, and the bound
+// targets a draw writes) have no resource argument of their own, so the handle
+// is resolved here against what a view creation recorded. A handle the registry
+// does not hold is simply unknown, and the resolve table is then left out of
+// that call rather than told a guess. The registry is filled and read only
+// while the state-shadow switch is on, so a run without it does no bookkeeping.
+//
+// The entry names the resource by the serial its proxy carries, never by the
+// host pointer: a resource released and another one placed at the same address
+// must not inherit a tracker the old one left behind.
+struct ViewResourceEntry {
+    uintptr_t handle = 0;
+    uint64_t resource_serial = 0;
+    blackwall::gpu::barriers::Plane plane = blackwall::gpu::barriers::Plane::Color;
+};
+constexpr size_t kViewResourceLimit = 4096;
+std::mutex g_view_resource_mutex;
+std::vector<ViewResourceEntry> g_view_resources;
+// The serial the next resource proxy carries. Never reused, so no tracker a
+// released resource left behind can be read as the state of a new one.
+std::atomic<uint64_t> g_state_shadow_serial{0};
+
+// Records what `handle` now names. A serial of zero means the view names no
+// resource the resolve table models, and the handle's old entry is dropped so
+// a later clear through it is answered as unknown.
+void RecordViewResource(uintptr_t handle, uint64_t resource_serial,
+                        blackwall::gpu::barriers::Plane plane) {
+    if (handle == 0) return;
+    std::lock_guard<std::mutex> lock(g_view_resource_mutex);
+    for (size_t i = 0; i < g_view_resources.size(); ++i) {
+        if (g_view_resources[i].handle != handle) continue;
+        if (resource_serial == 0) {
+            g_view_resources.erase(
+                g_view_resources.begin() +
+                static_cast<std::vector<ViewResourceEntry>::difference_type>(i));
+            return;
+        }
+        g_view_resources[i].resource_serial = resource_serial;
+        g_view_resources[i].plane = plane;
+        return;
+    }
+    if (resource_serial == 0 || g_view_resources.size() >= kViewResourceLimit) return;
+    g_view_resources.push_back(ViewResourceEntry{handle, resource_serial, plane});
+}
+
+blackwall::gpu::barriers::BarrierKey ViewResourceKey(uintptr_t handle) {
+    if (handle == 0) return blackwall::gpu::barriers::BarrierKey{};
+    std::lock_guard<std::mutex> lock(g_view_resource_mutex);
+    for (const ViewResourceEntry& entry : g_view_resources) {
+        if (entry.handle == handle) {
+            return blackwall::gpu::barriers::BarrierKey{
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(entry.resource_serial)),
+                blackwall::gpu::barriers::kAllSubresources, entry.plane};
+        }
+    }
+    return blackwall::gpu::barriers::BarrierKey{};
+}
+
+// The resource behind those views is gone: its handles stop naming it, and a
+// later clear through one of them is answered as unknown rather than from a
+// tracker the released resource left behind.
+void ForgetViewResourceSerial(uint64_t resource_serial) {
+    if (resource_serial == 0) return;
+    std::lock_guard<std::mutex> lock(g_view_resource_mutex);
+    g_view_resources.erase(
+        std::remove_if(g_view_resources.begin(), g_view_resources.end(),
+                       [resource_serial](const ViewResourceEntry& entry) {
+                           return entry.resource_serial == resource_serial;
+                       }),
+        g_view_resources.end());
+}
+
+// The descriptor heap is going away: every handle in its range stops naming a
+// view, so no later clear can be answered from a descriptor this heap held.
+void ForgetViewResourceRange(uint64_t begin, uint64_t end) {
+    if (begin == 0 || end <= begin) return;
+    std::lock_guard<std::mutex> lock(g_view_resource_mutex);
+    g_view_resources.erase(
+        std::remove_if(g_view_resources.begin(), g_view_resources.end(),
+                       [begin, end](const ViewResourceEntry& entry) {
+                           return entry.handle >= begin && entry.handle < end;
+                       }),
+        g_view_resources.end());
+}
+#endif
+
 // The mirrored heap a CPU descriptor handle names, and how far into the console
 // heap the handle is. A handle outside every mirrored heap is not one of theirs
 // and the caller leaves it alone.
@@ -2364,6 +2453,13 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyRelease(void* self, uintptr_t, uint
         // no descriptor write can reach a heap that is about to stop existing.
         UnregisterTitleMemoryHeap(obj);
         UnregisterHeapProxy(obj);
+        // i443: the handles in its range stop naming a view, so the state
+        // shadow's view registry forgets them with the heap.
+        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
+            uint64_t begin = 0;
+            uint64_t end = 0;
+            if (GuestDescriptorRange(*obj, begin, end)) ForgetViewResourceRange(begin, end);
+        }
         if (obj->pc_heap) obj->pc_heap->Release();
 #endif
         delete obj;
@@ -4431,6 +4527,9 @@ struct XboxD3D12ResourceProxy {
     // desktop stand-in at creation (`PlanRenderTargetResourceFormat`), so a
     // view naming the console format is rewritten to the stand-in's.
     bool rt_format_standin = false;
+    // i443: the serial the resolve transition table keys this resource's
+    // surfaces by. Never reused for the life of the process.
+    uint64_t state_shadow_serial = 0;
 #endif
     void* device = nullptr;  // the XboxD3D12DeviceProxy that created it, referenced
 };
@@ -6971,6 +7070,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         // view against a resource that is being released here.
         ForgetCbvBufferRange(obj);
         ForgetAddressPoolOwner(obj);
+        // i443: the views made from this resource stop naming it, so a later
+        // clear cannot reach a tracker this resource left behind.
+        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
+            ForgetViewResourceSerial(obj->state_shadow_serial);
+        }
         if (obj->pc_res) obj->pc_res->Release();
         // The backing goes back to the title's allocator once the host resource
         // is gone, so nothing under it is touched again.
@@ -7314,6 +7418,15 @@ struct XboxD3D12GraphicsCommandListProxy {
     // from. A depth texture and the colour copy made from it are two keys here,
     // so a write to one never marks the other as stale.
     blackwall::gpu::barriers::ResourceCoherenceMap coherence;
+    // i443: the state shadow and resolve transition table this list consults
+    // while BLACKWALL_GPU_STATE_SHADOW is 1. Off, every host call the call
+    // sites below guard is the one the shim always made.
+    blackwall::gpu::state::ListStateShadow state_shadow;
+    // The write targets the guest last bound, as the resolve table keys them
+    // (through the view registry), so a draw tells the table its bound
+    // surfaces were written.
+    blackwall::gpu::barriers::BarrierKey bound_write_targets[8];
+    uint8_t bound_write_target_count = 0;
 #endif
 };
 
@@ -7334,6 +7447,99 @@ static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
 // immediately before the draw or the dispatch that reads them. Defined with the
 // binding machinery itself, further down the file.
 static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute);
+
+// ---------------------------------------------------------------------------
+// i443: the resolve transition table, as the render paths consult it
+// ---------------------------------------------------------------------------
+
+// The key the resolve table holds a resource's surface under: its proxy's
+// serial, never its host pointer. The serial is unique for the life of the
+// process, so a released resource and a new one placed at the same address can
+// never share a tracker. `subresource` is the guest's own word, so a surface
+// named as a whole and one named by subresource stay apart.
+blackwall::gpu::barriers::BarrierKey SurfaceKeyOf(uint64_t resource_serial,
+                                                  uint32_t subresource,
+                                                  blackwall::gpu::barriers::Plane plane) {
+    return blackwall::gpu::barriers::BarrierKey{
+        reinterpret_cast<const void*>(static_cast<uintptr_t>(resource_serial)), subresource, plane};
+}
+
+// The consumer a transition into `state` announces, as the resolve table's
+// vocabulary names it. A render-target or depth write is the compression-aware
+// writer; every state that reads samples is a read; a copy or resolve
+// destination is a partial write, which the table resolves before it writes.
+// A state outside that vocabulary (stream out, indirect argument, shading
+// rate) names no surface consumer and leaves the table alone.
+bool ConsumerOfTransitionState(uint32_t state,
+                               blackwall::gpu::state::SurfaceConsumer* out) {
+    using blackwall::gpu::state::SurfaceConsumer;
+    if ((state & (D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_DEPTH_WRITE)) != 0) {
+        *out = SurfaceConsumer::RenderTarget;
+        return true;
+    }
+    if ((state & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0) {
+        *out = SurfaceConsumer::ComputeWrite;
+        return true;
+    }
+    if ((state & (D3D12_RESOURCE_STATE_COPY_DEST | D3D12_RESOURCE_STATE_RESOLVE_DEST)) != 0) {
+        *out = SurfaceConsumer::CopyDst;
+        return true;
+    }
+    if ((state & (D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_RESOLVE_SOURCE)) != 0) {
+        *out = SurfaceConsumer::CopySrc;
+        return true;
+    }
+    if ((state & (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                  D3D12_RESOURCE_STATE_DEPTH_READ)) != 0) {
+        *out = SurfaceConsumer::TextureSample;
+        return true;
+    }
+    return false;
+}
+
+// Whether the resolve table models this resource: a colour or depth texture
+// with one subresource. A buffer carries no compression metadata, and a
+// texture with several mips or array slices is keyed per subresource by its
+// transitions while a clear through a view names no subresource at all, so the
+// table is left out of it rather than told a state that only holds for one
+// slice of the resource.
+bool SurfaceShadowable(const D3D12_RESOURCE_DESC& desc) {
+    return desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER && desc.MipLevels == 1 &&
+           desc.DepthOrArraySize == 1 && desc.SampleDesc.Count <= 1;
+}
+
+// A clear value as one tag: the bits of the four floats, or the depth and
+// stencil bits a depth clear carries, folded with the flags that say which
+// aspect the clear names.
+uint32_t ClearColourTag(const float* rgba) {
+    // Domain tag "CLR" (0x434C52).
+    const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+        0x434C52ull, rgba, rgba ? 4u * sizeof(float) : 0u, 0u);
+    return static_cast<uint32_t>(digest ^ (digest >> 32));
+}
+
+// The depth clear's tag: the depth float's bits and the stencil byte, folded
+// with the clear flags so a depth-only clear and a stencil-only clear of the
+// same value are two different clears.
+uint32_t ClearDepthTag(uint32_t flags, float depth, uint8_t stencil) {
+    // Domain tag "DPT" (0x445054).
+    const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+        0x445054ull, &depth, sizeof(depth), (static_cast<uint64_t>(flags) << 8) | stencil);
+    return static_cast<uint32_t>(digest ^ (digest >> 32));
+}
+
+// Tells the resolve table that the targets bound for writing were written by
+// the draw or dispatch that is about to be recorded. A fast-cleared surface
+// ends its clear at that first write and no longer explains a later identical
+// clear. With the switch off this is one switch read per draw and nothing
+// else.
+void NoteBoundWriteTargets(XboxD3D12GraphicsCommandListProxy* obj) {
+    for (uint8_t i = 0; i < obj->bound_write_target_count; ++i) {
+        obj->state_shadow.NoteUse(obj->bound_write_targets[i],
+                                  blackwall::gpu::state::SurfaceConsumer::RenderTarget);
+    }
+}
 
 // i401: what the barrier scoping counts. A run says how many drains it scoped,
 // how many it left whole, and how many transitions it did not record because a
@@ -7798,6 +8004,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
     // i401: a reset list has transitioned nothing and copied nothing, so what it
     // believes about each key goes with the recording it described.
     obj->coherence.Reset();
+    // i443: a reset list has written no state and used no surface, so the
+    // state shadow and the resolve table go with the recording too.
+    obj->state_shadow.Reset();
+    obj->bound_write_target_count = 0;
     // A reset list has no root signature at all, so the bindless signature the
     // guest set on it is forgotten here too and not published at the first draw
     // of the next recording.
@@ -7954,6 +8164,24 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
                 obj->coherence.NoteWrite(key);
             } else {
                 obj->coherence.NoteSync(key);
+            }
+            // i443: a texture transition is a use of the surface, so the
+            // resolve table learns the compression state the transition leaves
+            // behind (a render-target write on a fast-cleared surface, a read
+            // that already expanded the metadata). The barrier itself is still
+            // recorded: on the host it is the layout and hazard transition, and
+            // the table only decides whether a later explicit decompress is
+            // still needed. A buffer carries no compression state.
+            if (dim != D3D12_RESOURCE_DIMENSION_BUFFER &&
+                SurfaceShadowable(pc_res->GetDesc())) {
+                blackwall::gpu::state::SurfaceConsumer consumer;
+                if (ConsumerOfTransitionState(after, &consumer)) {
+                    obj->state_shadow.NoteUse(
+                        SurfaceKeyOf(res_proxy->state_shadow_serial,
+                                     static_cast<uint32_t>(b.Transition.Subresource),
+                                     key.plane),
+                        consumer);
+                }
             }
             // The plan is what decides; what the title asked for is the input.
             slot.kind = CallBarrierKind::Transition;
@@ -8271,10 +8499,21 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     // signature and a pipeline state of its own, so the title's compute state is
     // put back first, then the title's bindings are published, and the record
     // reads what the title recorded.
-    if (gpu_clamped) RestoreComputeRootState(obj);
+    if (gpu_clamped) {
+        RestoreComputeRootState(obj);
+        // i443: the clamping pass bound a state of its own and put the title's
+        // back out of band, so the shadow forgets what those host calls set.
+        obj->state_shadow.Invalidate(blackwall::gpu::state::kPipeline |
+                                     blackwall::gpu::state::kComputeRootSignature |
+                                     blackwall::gpu::state::kRootArguments |
+                                     blackwall::gpu::state::kDescriptorTable);
+    }
     ApplyGuestRootBindings(obj, sig->has_indirect && sig->indirect_kind == 1u);
     BindRuntimeCoverageTable(obj, sig->has_indirect && sig->indirect_kind == 1u);
     FlushPendingRootTables(obj);
+    // i443: an indirect record can be a draw or a dispatch into the bound
+    // targets, so their fast clear ends here.
+    NoteBoundWriteTargets(obj);
     obj->pc_list->ExecuteIndirect(
         pc_sig, static_cast<UINT>(maxCount), indirect_args, indirect_arg_offset, indirect_counts,
         indirect_count_offset);
@@ -8409,6 +8648,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearState(void* self, uintptr_t pPso, ui
             pc_pso = reinterpret_cast<ID3D12PipelineState*>(pso->pc_obj);
         }
         obj->pc_list->ClearState(pc_pso);
+        // i443: a clear state puts the host's state back to the defaults, so
+        // every group the shadow held is a change again.
+        obj->state_shadow.Invalidate(blackwall::gpu::state::kAllGroups);
     }
 #endif
     return 0;
@@ -8654,6 +8896,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
         BindRuntimeCoverageTable(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
+        // i443: the draw writes every target bound for writing, so a fast clear
+        // the table held for one of them ends here.
+        NoteBoundWriteTargets(obj);
         // F8: a rectangle or quad list is issued as the host topology that
         // assembles the same four vertices, which is a triangle strip. A draw the
         // substitution cannot serve is dropped and counted rather than recorded
@@ -8726,6 +8971,7 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
         BindRuntimeCoverageTable(obj, /*compute=*/false);
         FlushPendingRootTables(obj);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/false);
+        NoteBoundWriteTargets(obj);
         // F8: an indexed rectangle list names four indices per rectangle, which
         // is the same substitution an indexed draw of the console's own
         // topology takes.
@@ -8770,6 +9016,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
         BindRuntimeCoverageTable(obj, /*compute=*/true);
         FlushPendingRootTables(obj);
         SpeculativelyPrepareGpuVaPages(obj, /*compute=*/true);
+        // i443: a dispatch writes the bound targets too, so the table ends
+        // their fast clear the same way a draw does.
+        NoteBoundWriteTargets(obj);
         obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
     }
 #endif
@@ -8828,7 +9077,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetViewports(void* self, uintptr_t num,
                       << "," << vp[0].Width << "x" << vp[0].Height
                       << ", z=" << vp[0].MinDepth << ".." << vp[0].MaxDepth << "))\n";
         }
-        obj->pc_list->RSSetViewports(static_cast<UINT>(num), vp);
+        // i443: the array is hashed into the state shadow, so binding the
+        // array the host already holds costs no host call.
+        const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+            0x5650ull, vp, static_cast<size_t>(num) * sizeof(D3D12_VIEWPORT), num);
+        if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kViewportScissor, 0u,
+                                             digest)) {
+            obj->pc_list->RSSetViewports(static_cast<UINT>(num), vp);
+        }
     }
 #endif
     return 0;
@@ -8845,7 +9101,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t n
                       << ", num=" << num << ", r0=(" << r[0].left << "," << r[0].top
                       << "," << r[0].right << "," << r[0].bottom << "))\n";
         }
-        obj->pc_list->RSSetScissorRects(static_cast<UINT>(num), r);
+        const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+            0x5343ull, r, static_cast<size_t>(num) * sizeof(D3D12_RECT), num);
+        if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kViewportScissor, 1u,
+                                             digest)) {
+            obj->pc_list->RSSetScissorRects(static_cast<UINT>(num), r);
+        }
     }
 #endif
     return 0;
@@ -8854,7 +9115,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pF
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
-        obj->pc_list->OMSetBlendFactor(reinterpret_cast<const FLOAT*>(pFactor));
+        const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+            0x4246ull, pFactor ? reinterpret_cast<const void*>(pFactor) : nullptr,
+            pFactor ? 4u * sizeof(FLOAT) : 0u, pFactor ? 1u : 0u);
+        if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kOutputMerger, 0u, digest)) {
+            obj->pc_list->OMSetBlendFactor(reinterpret_cast<const FLOAT*>(pFactor));
+        }
     }
 #endif
     return 0;
@@ -8863,7 +9129,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetStencilRef(void* self, uintptr_t ste
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
-        obj->pc_list->OMSetStencilRef(static_cast<UINT>(stencilRef));
+        if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kOutputMerger, 1u,
+                                             static_cast<uint64_t>(stencilRef))) {
+            obj->pc_list->OMSetStencilRef(static_cast<UINT>(stencilRef));
+        }
     }
 #endif
     return 0;
@@ -8923,7 +9192,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
                     }
                 }
             }
-            obj->pc_list->SetPipelineState(host_pso);
+            // i443: the state the host already holds is not handed to it again.
+            if (obj->state_shadow.NeedsStateWrite(
+                    blackwall::gpu::state::kPipeline, 0u,
+                    reinterpret_cast<uint64_t>(host_pso))) {
+                obj->pc_list->SetPipelineState(host_pso);
+            }
             // F29: binding a state is this shim's evidence that a frame draws with
             // it, and a state the frame draws with is never a cold one. The marks
             // are what a sweep consults, so a state that was built once and never
@@ -8968,7 +9242,16 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintp
             obj->bindless_compute_device = 0;
             obj->bindless_compute_rs = 0;
         }
-        obj->pc_list->SetComputeRootSignature(pc_rs);
+        if (obj->state_shadow.NeedsStateWrite(
+                blackwall::gpu::state::kComputeRootSignature, 0u,
+                reinterpret_cast<uint64_t>(pc_rs))) {
+            obj->pc_list->SetComputeRootSignature(pc_rs);
+            // i443: the root arguments and tables of the previous signature do
+            // not survive a new one, so the shadow forgets them with the record
+            // the shim keeps below.
+            obj->state_shadow.Invalidate(blackwall::gpu::state::kRootArguments |
+                                         blackwall::gpu::state::kDescriptorTable);
+        }
         // The root arguments of the previous signature do not survive a new
         // one, so what was recorded for them is dropped here.
         if (pc_rs) pc_rs->AddRef();
@@ -9008,7 +9291,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
             obj->bindless_graphics_device = 0;
             obj->bindless_graphics_rs = 0;
         }
-        obj->pc_list->SetGraphicsRootSignature(pc_rs);
+        if (obj->state_shadow.NeedsStateWrite(
+                blackwall::gpu::state::kGraphicsRootSignature, 0u,
+                reinterpret_cast<uint64_t>(pc_rs))) {
+            obj->pc_list->SetGraphicsRootSignature(pc_rs);
+            // i443: same rule as the compute side: a new signature forgets the
+            // root arguments and tables the shadow held.
+            obj->state_shadow.Invalidate(blackwall::gpu::state::kRootArguments |
+                                         blackwall::gpu::state::kDescriptorTable);
+        }
         // The root arguments of the previous signature do not survive a new
         // one, so what was recorded for them is dropped here (F76: the
         // speculative page preparation reads exactly this record).
@@ -9215,7 +9506,12 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetIndexBuffer(void* self, uintptr_t pV
                   << ", size=" << ib->SizeInBytes << ", fmt=" << ib->Format << ")\n";
     }
     if (obj->pc_list) {
-        obj->pc_list->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(pView));
+        const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+            0x4942ull, pView ? reinterpret_cast<const void*>(pView) : nullptr,
+            pView ? sizeof(D3D12_INDEX_BUFFER_VIEW) : 0u, pView ? 1u : 0u);
+        if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kIndexBuffer, 0u, digest)) {
+            obj->pc_list->IASetIndexBuffer(reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(pView));
+        }
     }
 #endif
     return 0;
@@ -9233,9 +9529,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetVertexBuffers(
                   << ", size=" << vb[0].SizeInBytes << ", stride=" << vb[0].StrideInBytes << "))\n";
     }
     if (obj->pc_list) {
-        obj->pc_list->IASetVertexBuffers(
-            static_cast<UINT>(startSlot), static_cast<UINT>(numViews),
-            reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(pViews));
+        const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+            0x5642ull, pViews ? reinterpret_cast<const void*>(pViews) : nullptr,
+            pViews ? static_cast<size_t>(numViews) * sizeof(D3D12_VERTEX_BUFFER_VIEW) : 0u,
+            (static_cast<uint64_t>(startSlot) << 32) ^ static_cast<uint64_t>(numViews));
+        if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kVertexInput, 0u, digest)) {
+            obj->pc_list->IASetVertexBuffers(
+                static_cast<UINT>(startSlot), static_cast<UINT>(numViews),
+                reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(pViews));
+        }
     }
 #endif
     return 0;
@@ -9301,6 +9603,29 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetRenderTargets(
             }
         }
 
+        // i443: the targets bound for writing, as the resolve table keys them,
+        // so a draw can end the fast clear of each one it writes. A handle the
+        // view registry does not hold is left out: the table is never told a
+        // guess.
+        obj->bound_write_target_count = 0;
+        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
+            if (src_rtvs != nullptr) {
+                for (uint32_t i = 0; i < static_cast<uint32_t>(numRTVs) &&
+                                     obj->bound_write_target_count < 8; ++i) {
+                    const auto key = ViewResourceKey(src_rtvs[i].ptr);
+                    if (key.valid()) {
+                        obj->bound_write_targets[obj->bound_write_target_count++] = key;
+                    }
+                }
+            }
+            if (src_dsv != nullptr && obj->bound_write_target_count < 8) {
+                const auto key = ViewResourceKey(src_dsv->ptr);
+                if (key.valid()) {
+                    obj->bound_write_targets[obj->bound_write_target_count++] = key;
+                }
+            }
+        }
+
         obj->pc_list->OMSetRenderTargets(
             static_cast<UINT>(numRTVs),
             dst_rtvs ? dst_rtvs : src_rtvs,
@@ -9336,9 +9661,14 @@ void BLACKWALL_GDK_CALLBACK CmdListClearDepthStencilViewTyped(
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dsv)};
-        obj->pc_list->ClearDepthStencilView(
-            h, static_cast<D3D12_CLEAR_FLAGS>(flags), depth, stencil,
-            static_cast<UINT>(numRects), reinterpret_cast<const D3D12_RECT*>(pRects));
+        const auto plan = obj->state_shadow.PlanClear(
+            ViewResourceKey(dsv), ClearDepthTag(flags, depth, stencil),
+            numRects == 0 && pRects == nullptr, /*fast_clear_supported=*/true);
+        if (!plan.redundant) {
+            obj->pc_list->ClearDepthStencilView(
+                h, static_cast<D3D12_CLEAR_FLAGS>(flags), depth, stencil,
+                static_cast<UINT>(numRects), reinterpret_cast<const D3D12_RECT*>(pRects));
+        }
     }
 #endif
 }
@@ -9355,8 +9685,16 @@ void BLACKWALL_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
     }
     if (obj->pc_list && colorRgba) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(rtv)};
-        obj->pc_list->ClearRenderTargetView(
-            h, colorRgba, static_cast<UINT>(numRects), reinterpret_cast<const D3D12_RECT*>(pRects));
+        // i443: a full clear with the value the surface already holds through
+        // its fast-clear metadata is suppressed; a rect clear, and a clear of a
+        // surface that was written since, are both recorded.
+        const auto plan = obj->state_shadow.PlanClear(
+            ViewResourceKey(rtv), ClearColourTag(colorRgba),
+            numRects == 0 && pRects == nullptr, /*fast_clear_supported=*/true);
+        if (!plan.redundant) {
+            obj->pc_list->ClearRenderTargetView(
+                h, colorRgba, static_cast<UINT>(numRects), reinterpret_cast<const D3D12_RECT*>(pRects));
+        }
     }
 #endif
 }
@@ -9720,6 +10058,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteBundle(void* self, uintptr_t pList
         return static_cast<intptr_t>(E_INVALIDARG);
     }
     obj->pc_list->ExecuteBundle(bundle->pc_list);
+    // i443: a bundle sets state and records draws the parent never saw, so the
+    // parent's shadow is forgotten and its bound targets are noted as written.
+    obj->state_shadow.Invalidate(blackwall::gpu::state::kAllGroups);
+    NoteBoundWriteTargets(obj);
     return 0;
 #else
     (void)self; (void)pList;
@@ -9915,11 +10257,43 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
         list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    // i443: a decompress resolve reads the source surface through the copy
+    // engine, so the fast-clear/compression table decides whether the host
+    // resolve is still needed. A second decompress of a surface the first read
+    // already decompressed is skipped; the first one, and one after any write
+    // the table saw, is recorded. Every other resolve mode is an MSAA or
+    // sampler-feedback resolve, which the table does not model, and reaches the
+    // host as it always did.
+    auto* src_proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrc);
+    auto* dst_proxy = reinterpret_cast<XboxD3D12ResourceProxy*>(pDst);
+    const bool is_proxy_src =
+        src_proxy != nullptr && src_proxy->lpVtbl == kXboxResourceProxyVtbl.data();
+    const bool is_proxy_dst =
+        dst_proxy != nullptr && dst_proxy->lpVtbl == kXboxResourceProxyVtbl.data();
+    if (static_cast<D3D12_RESOLVE_MODE>(mode) == D3D12_RESOLVE_MODE_DECOMPRESS &&
+        is_proxy_src && src_proxy->state_shadow_serial != 0 && SurfaceShadowable(src->GetDesc())) {
+        const auto key = SurfaceKeyOf(src_proxy->state_shadow_serial,
+                                      static_cast<uint32_t>(srcSub),
+                                      PlaneOfResourceState(src, 0));
+        if (!obj->state_shadow.NeedsResolve(
+                key, blackwall::gpu::state::SurfaceConsumer::CopySrc)) {
+            list->Release();
+            return 0;
+        }
+    }
     list->ResolveSubresourceRegion(dst, static_cast<UINT>(dstSub), static_cast<UINT>(dstX),
                                   static_cast<UINT>(dstY), src, static_cast<UINT>(srcSub),
                                   reinterpret_cast<D3D12_RECT*>(pSrcRect),
                                   static_cast<DXGI_FORMAT>(format),
                                   static_cast<D3D12_RESOLVE_MODE>(mode));
+    // The destination holds whatever the resolve wrote, not the metadata the
+    // table may have held for it, so the write ends it.
+    if (is_proxy_dst && dst_proxy->state_shadow_serial != 0 && SurfaceShadowable(dst->GetDesc())) {
+        obj->state_shadow.NoteUse(
+            SurfaceKeyOf(dst_proxy->state_shadow_serial, static_cast<uint32_t>(dstSub),
+                         PlaneOfResourceState(dst, 0)),
+            blackwall::gpu::state::SurfaceConsumer::CopyDst);
+    }
     list->Release();
     return 0;
 #else
@@ -10016,6 +10390,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState1(
         host = reinterpret_cast<ID3D12StateObject*>(pStateObject);
     }
     list->SetPipelineState1(host);
+    // i443: the state object names the pipeline, so what the shadow held for
+    // the bound pipeline state is a change again.
+    obj->state_shadow.Invalidate(blackwall::gpu::state::kPipeline);
     list->Release();
     return 0;
 #else
@@ -13449,6 +13826,7 @@ XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Reso
     proxy->device = obj;
     obj->ref_count.fetch_add(1, std::memory_order_relaxed);
     proxy->pc_res = pc_res;
+    proxy->state_shadow_serial = g_state_shadow_serial.fetch_add(1, std::memory_order_relaxed) + 1;
     proxy->tracked_state.store(static_cast<uint32_t>(pc_state), std::memory_order_relaxed);
     proxy->cpu_mappable = heap_type != D3D12_HEAP_TYPE_DEFAULT;
     proxy->guest_format = orig_fmt;
@@ -16125,6 +16503,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRenderTargetView(
         // record memory is no host descriptor slot.
         if (IsKnownDescriptorHandle(h)) {
             obj->pc_device->CreateRenderTargetView(pc_res, d, h);
+            // i443: the clear and the bound-target paths carry only this
+            // handle, so the resolve table learns which resource it names.
+            if (res_proxy != nullptr && pc_res != nullptr &&
+                blackwall::gpu::state::StateShadowWiringEnabled()) {
+                RecordViewResource(destDesc,
+                                   SurfaceShadowable(pc_res->GetDesc())
+                                       ? res_proxy->state_shadow_serial
+                                       : 0,
+                                   blackwall::gpu::barriers::Plane::Color);
+            }
         }
     }
 #endif
@@ -16136,11 +16524,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDepthStencilView(
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (obj && obj->pc_device) {
-        ID3D12Resource* pc_res = pResource ? reinterpret_cast<XboxD3D12ResourceProxy*>(pResource)->pc_res : nullptr;
+        auto* res_proxy = pResource ? reinterpret_cast<XboxD3D12ResourceProxy*>(pResource) : nullptr;
+        ID3D12Resource* pc_res = res_proxy ? res_proxy->pc_res : nullptr;
         D3D12_CPU_DESCRIPTOR_HANDLE h{destDesc};
         if (IsKnownDescriptorHandle(h)) {
             obj->pc_device->CreateDepthStencilView(
                 pc_res, reinterpret_cast<const D3D12_DEPTH_STENCIL_VIEW_DESC*>(pDesc), h);
+            if (res_proxy != nullptr && pc_res != nullptr &&
+                blackwall::gpu::state::StateShadowWiringEnabled()) {
+                RecordViewResource(destDesc,
+                                   SurfaceShadowable(pc_res->GetDesc())
+                                       ? res_proxy->state_shadow_serial
+                                       : 0,
+                                   blackwall::gpu::barriers::Plane::Depth);
+            }
         }
     }
 #endif
@@ -17339,6 +17736,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
     proxy->device = obj;
     obj->ref_count.fetch_add(1, std::memory_order_relaxed);
     proxy->pc_res = pc_res;
+    proxy->state_shadow_serial = g_state_shadow_serial.fetch_add(1, std::memory_order_relaxed) + 1;
     proxy->tracked_state.store(static_cast<uint32_t>(initialState), std::memory_order_relaxed);
     proxy->guest_format = desc.Format;
     // A reserved resource is backed by tiles from a heap the CPU cannot map.

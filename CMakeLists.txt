@@ -128,6 +128,7 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12x_pso_store.cpp
     src/gpu/barrier_scope.cpp
     src/gpu/gpu_state_shadow.cpp
+    src/gpu/state_shadow_wiring.cpp
     src/gpu/root_binding.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
@@ -1197,6 +1198,14 @@ blackwall_enable_warnings(test_i401_barrier_scope)
 # every clear/use sequence up to length five.
 blackwall_add_test(test_i345_gpu_state_shadow tests/test_i345_gpu_state_shadow.cpp)
 blackwall_enable_warnings(test_i345_gpu_state_shadow)
+# i443: the render-path wiring of the state shadow and the resolve transition
+# table, behind the off-by-default BLACKWALL_GPU_STATE_SHADOW switch. The
+# decision layer needs no device and neither does its wiring: the switch table,
+# the state-write and resolve decisions, the reset and invalidate path, the
+# before/after host-call measurement of a representative sequence and the
+# translated Vulkan frame all run without one.
+blackwall_add_test(test_i443_state_shadow_wiring tests/test_i443_state_shadow_wiring.cpp)
+blackwall_enable_warnings(test_i443_state_shadow_wiring)
 # i402: direct root-signature binding promotion, the exact same-list pending
 # write overlap check, and the bounded cross-list constant buffer pool. Every
 # layer is a decision over plain values, so the whole set runs without a device.
@@ -1262,6 +1271,8 @@ blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 # i345: the state shadow and resolve table are warning-clean on their own, so
 # they opt into the strict flags even though blackwall_core as a whole does not.
 blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)
+# i443: the wiring layer beside it is warning-clean on its own too.
+blackwall_enable_warnings_for_source(src/gpu/state_shadow_wiring.cpp)
 # i402: the root binding and constant buffer pool layer is warning-clean on its
 # own, so it opts into the strict flags as well.
 blackwall_enable_warnings_for_source(src/gpu/root_binding.cpp)

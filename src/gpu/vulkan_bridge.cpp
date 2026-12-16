@@ -5,6 +5,8 @@
 
 #include <cstring>
 
+#include "blackwall/gpu/state_shadow_wiring.h"
+
 namespace blackwall::gpu::bridge {
 namespace {
 
@@ -264,6 +266,18 @@ void WriteMeshEmulationReferenceStreams(const MeshEmulation& plan,
 
 Translation TranslateFrame(const capture::Frame& frame, const Features& features) {
     Translation translation;
+    // i443: the state shadow of the list this frame becomes. With
+    // BLACKWALL_GPU_STATE_SHADOW off (the default) every command below is
+    // emitted exactly as before; with it on, a bind or a push that repeats the
+    // value the list already holds is not emitted. The transition table has no
+    // part here: a Vulkan barrier is always a layout and hazard transition, so
+    // there is no compression metadata for it to resolve.
+    blackwall::gpu::state::ListStateShadow state_shadow;
+    // The offset the last emitted push constant wrote. A push at another offset
+    // forgets the shadow's constant slots first, so an overlapping write can
+    // never be hidden behind an entry the host no longer holds.
+    std::uint32_t last_push_offset = 0;
+    bool has_last_push = false;
     for (std::size_t call_index = 0; call_index < frame.calls.size(); ++call_index) {
         const capture::FrameCall& call = frame.calls[call_index];
         // Every command carries the call it came from, so a timing entry and a
@@ -287,7 +301,12 @@ Translation TranslateFrame(const capture::Frame& frame, const Features& features
                 Command command = make_command();
                 command.op = Op::kBindPipeline;
                 command.pipeline = call.pipeline;
-                translation.commands.push_back(std::move(command));
+                has_last_push = false;
+                if (state_shadow.NeedsStateWrite(
+                        blackwall::gpu::state::kPipeline, 0u,
+                        static_cast<std::uint64_t>(call.pipeline))) {
+                    translation.commands.push_back(std::move(command));
+                }
                 break;
             }
 
@@ -311,7 +330,21 @@ Translation TranslateFrame(const capture::Frame& frame, const Features& features
                 command.descriptor_type = table.descriptor_type;
                 command.descriptor_base = call.descriptor_base;
                 command.stage_mask = table.stage_mask;
-                translation.commands.push_back(std::move(command));
+                // The whole table binding is the shadow's value for the slot
+                // the table starts at, so binding the same table again costs
+                // no host call.
+                const std::uint64_t fields[7] = {
+                    std::uint64_t{command.set}, std::uint64_t{command.first_binding},
+                    std::uint64_t{command.descriptor_count},
+                    std::uint64_t{command.descriptor_type},
+                    std::uint64_t{command.descriptor_base},
+                    std::uint64_t{command.stage_mask}, std::uint64_t{0}};
+                const std::uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+                    0x4453ull, fields, sizeof(fields), command.first_binding);
+                if (state_shadow.NeedsStateWrite(blackwall::gpu::state::kDescriptorTable,
+                                                 command.first_binding, digest)) {
+                    translation.commands.push_back(std::move(command));
+                }
                 break;
             }
 
@@ -326,7 +359,18 @@ Translation TranslateFrame(const capture::Frame& frame, const Features& features
                 command.constant_offset = call.constant_offset;
                 command.constants.reserve(call.constants.size() * 4);
                 AddBytes(&command.constants, call.constants.data(), call.constants.size());
-                translation.commands.push_back(std::move(command));
+                if (!has_last_push || last_push_offset != call.constant_offset) {
+                    state_shadow.Invalidate(blackwall::gpu::state::kRootArguments);
+                    last_push_offset = call.constant_offset;
+                    has_last_push = true;
+                }
+                const std::uint64_t digest = blackwall::gpu::state::StateWriteDigest(
+                    0x5055ull, command.constants.data(), command.constants.size(),
+                    (std::uint64_t{command.stage_mask} << 32) | command.constant_offset);
+                if (state_shadow.NeedsStateWrite(blackwall::gpu::state::kRootArguments,
+                                                 call.constant_offset, digest)) {
+                    translation.commands.push_back(std::move(command));
+                }
                 break;
             }
 
