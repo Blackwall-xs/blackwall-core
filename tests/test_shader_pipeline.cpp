@@ -1447,6 +1447,7 @@ int main() {
             {"v_dot4c_i32_i8", true, 0x00Du, 3u},
             {"v_dot4_u32_u8", true, 0x017u, 3u},
             {"v_dot8_u32_u4", true, 0x019u, 3u},
+            {"v_dot8_i32_i4", true, 0x018u, 3u},
         };
         uint32_t dst = 4u;
         if (with_ops)

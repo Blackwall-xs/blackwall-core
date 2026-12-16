@@ -5782,6 +5782,8 @@ Status LiftRdna2ToDxil(
                 r = dot_parts(a, b, 4u, 8u, false);
             } else if (name == "v_dot8_u32_u4") {
                 r = dot_parts(a, b, 8u, 4u, false);
+            } else if (name == "v_dot8_i32_i4") {
+                r = dot_parts(a, b, 8u, 4u, true);
             } else {
                 return false;
             }
