@@ -317,6 +317,11 @@ struct Executor {
         return true;
     }
 
+    // The group-shared block is a flat dword array.  A byte address outside
+    // the block is clamped to dword 0, the same clamp the lifter's own
+    // group-shared addressing applies, so an out-of-range access reads or
+    // writes the block's first dword instead of failing.  Kernels are expected
+    // to keep their addresses inside `lds_bytes`.
     uint32_t LdsIndex(uint32_t byte_addr) const {
         uint32_t idx = byte_addr >> 2;
         if (lds_dwords == 0u || idx >= lds_dwords) idx = 0u;
@@ -389,17 +394,22 @@ struct Executor {
         return true;
     }
 
-    static bool CompareScc(std::string_view name, uint32_t a, uint32_t b) {
+    // Evaluates the predicate `name` carries into `result` and returns false
+    // when the name holds no predicate this oracle models, so an unknown form
+    // is refused like any other unsupported instruction rather than read as a
+    // false compare.
+    static bool CompareScc(std::string_view name, uint32_t a, uint32_t b, bool& result) {
         const bool is_signed = name.size() >= 4u && name.substr(name.size() - 4u) == "_i32";
         const int32_t sa = static_cast<int32_t>(a);
         const int32_t sb = static_cast<int32_t>(b);
-        if (name.find("_eq_") != std::string_view::npos) return a == b;
-        if (name.find("_lg_") != std::string_view::npos) return a != b;
-        if (name.find("_lt_") != std::string_view::npos) return is_signed ? sa < sb : a < b;
-        if (name.find("_le_") != std::string_view::npos) return is_signed ? sa <= sb : a <= b;
-        if (name.find("_gt_") != std::string_view::npos) return is_signed ? sa > sb : a > b;
-        if (name.find("_ge_") != std::string_view::npos) return is_signed ? sa >= sb : a >= b;
-        return false;
+        if (name.find("_eq_") != std::string_view::npos) result = a == b;
+        else if (name.find("_lg_") != std::string_view::npos) result = a != b;
+        else if (name.find("_lt_") != std::string_view::npos) result = is_signed ? sa < sb : a < b;
+        else if (name.find("_le_") != std::string_view::npos) result = is_signed ? sa <= sb : a <= b;
+        else if (name.find("_gt_") != std::string_view::npos) result = is_signed ? sa > sb : a > b;
+        else if (name.find("_ge_") != std::string_view::npos) result = is_signed ? sa >= sb : a >= b;
+        else return false;
+        return true;
     }
 
     bool ExecuteSalu(WaveState& w, const Instruction& inst, const SopFields& f,
@@ -471,11 +481,19 @@ struct Executor {
             const uint32_t r = a == 0u ? 0xFFFFFFFFu : CountTrailingZeros32(a);
             write(0, r);
             w.scc = r != 0xFFFFFFFFu;
-        } else if (name == "s_flbit_i32_b32" || name == "s_flbit_i32") {
+        } else if (name == "s_flbit_i32_b32") {
             const uint32_t a = src(0);
             const uint32_t r = a == 0u ? 0xFFFFFFFFu : CountLeadingZeros32(a);
             write(0, r);
             w.scc = r != 0xFFFFFFFFu;
+        } else if (name == "s_flbit_i32") {
+            // The other bit scan of the family: it counts the leading bits that
+            // hold the sign bit's value, so `0x80000000` answers 1 and an all
+            // zeros or all ones source answers 0xFFFFFFFF.  The repository's
+            // own rule is used so the oracle and the lifter cannot drift apart.
+            const rdna2::BitScan scan = rdna2::FlbitI32(src(0));
+            write(0, scan.found ? static_cast<uint32_t>(scan.value) : 0xFFFFFFFFu);
+            w.scc = scan.found;
         } else if (name == "s_add_u32" || name == "s_add_i32") {
             const uint32_t a = src(0);
             const uint32_t b = src(1);
@@ -593,14 +611,20 @@ struct Executor {
             write(0, take_a ? a : b);
             w.scc = take_a;
         } else if (name.rfind("s_cmp_", 0) == 0) {
-            w.scc = CompareScc(name, src(0), src(1));
+            bool scc = false;
+            if (!CompareScc(name, src(0), src(1), scc)) return Unsupported(inst, name);
+            w.scc = scc;
         } else if (name.rfind("s_cmpk_", 0) == 0) {
             const bool is_signed = name.find("_i32") != std::string_view::npos;
             const uint16_t imm = f.imm.value_or(0u);
             const uint32_t imm_value =
                 is_signed ? static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(imm)))
                           : static_cast<uint32_t>(imm);
-            w.scc = CompareScc(name.substr(2), src(0), imm_value);
+            bool scc = false;
+            if (!CompareScc(name.substr(2), src(0), imm_value, scc)) {
+                return Unsupported(inst, name);
+            }
+            w.scc = scc;
         } else if (name == "s_bitcmp0_b32" || name == "s_bitcmp1_b32") {
             const uint32_t bit = (src(0) >> (src(1) & 31u)) & 1u;
             w.scc = name == "s_bitcmp0_b32" ? (bit == 0u) : (bit != 0u);
@@ -1172,6 +1196,8 @@ struct Executor {
             uint32_t at = static_cast<uint32_t>(static_cast<int32_t>(f.offset));
             if (f.saddr.has_value() && f.saddr->kind == Operand::Kind::Scalar &&
                 f.saddr->code != kSgprNull) {
+                // The scalar base is modelled as its 32-bit low half only; the
+                // high half of the 64-bit address pair is not read.
                 at += ReadScalarReg(w, f.saddr->code);
             }
             if (f.addr.has_value()) at += ReadValuWord(w, lane, *f.addr, 0);

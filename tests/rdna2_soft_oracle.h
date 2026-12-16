@@ -18,6 +18,12 @@
 // group-shared store mid-wave is outside what this oracle orders. Every
 // instruction it does not model returns a failure that names the form and its
 // offset, never a silent zero.
+//
+// Two model limits are deliberate and stated here so a kernel author knows
+// the contract: a FLAT/GLOBAL `saddr` base is read as its 32-bit low half
+// only (the high half of the 64-bit address pair is not added), and a
+// group-shared byte address outside `lds_bytes` clamps to dword 0, mirroring
+// the lifter's own group-shared addressing clamp.
 
 #pragma once
 

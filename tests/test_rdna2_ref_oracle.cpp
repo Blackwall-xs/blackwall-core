@@ -68,6 +68,7 @@ constexpr uint32_t kNullScalar = 125u;
 // SOP1.
 constexpr uint32_t kSop1MovB32 = 0x003u;
 constexpr uint32_t kSop1NotB32 = 0x007u;
+constexpr uint32_t kSop1FlbitI32 = 0x017u;
 constexpr uint32_t kSop1AndSaveExecB32 = 0x03Cu;
 // SOP2.
 constexpr uint32_t kSop2AddU32 = 0x000u;
@@ -1170,13 +1171,22 @@ D3dOutcome DispatchOnAdapter(D3dHost& host, const KernelDef& kernel,
         return D3dOutcome::kFail;
     }
     const uint32_t* actual = static_cast<const uint32_t*>(mapped);
+    // The whole readback buffer is compared, not only the region the kernel is
+    // expected to write.  A dword past `expected` must still hold the input it
+    // started with (`initial_global`, or zero past its end), so a stray store
+    // outside the expected range is caught instead of read as a match.
     uint32_t mismatches = 0;
-    for (uint32_t i = 0; i < expected.size(); ++i) {
-        if (actual[i] == expected[i]) continue;
+    for (uint32_t i = 0; i < kD3dGlobalDwords; ++i) {
+        const bool in_expected = i < expected.size();
+        const uint32_t want = in_expected
+                                  ? expected[i]
+                                  : (i < kernel.initial_global.size() ? kernel.initial_global[i]
+                                                                      : 0u);
+        if (actual[i] == want) continue;
         if (mismatches < 8u) {
             std::cerr << "[test_rdna2_ref_oracle] MISMATCH case=" << kernel.name << " dword " << i
-                      << ": software 0x" << std::hex << expected[i] << " live 0x" << actual[i]
-                      << std::dec << "\n";
+                      << ": " << (in_expected ? "software 0x" : "tail-input 0x") << std::hex
+                      << want << " live 0x" << actual[i] << std::dec << "\n";
         }
         ++mismatches;
     }
@@ -1187,7 +1197,7 @@ D3dOutcome DispatchOnAdapter(D3dHost& host, const KernelDef& kernel,
     pso->Release();
     if (mismatches != 0u) return D3dOutcome::kMismatch;
     std::cout << "[pass] differential adapter=\"" << host.description << "\" case="
-              << kernel.name << " (" << expected.size() << " dwords match)\n";
+              << kernel.name << " (all " << kD3dGlobalDwords << " dwords match)\n";
     return D3dOutcome::kPass;
 }
 
@@ -1248,6 +1258,53 @@ int main() {
             std::cerr << "[test_rdna2_ref_oracle] FAILED: v_sin_f32 was not refused by name "
                          "(error: \""
                       << result.error << "\")\n";
+            return 1;
+        }
+    }
+    //    s_flbit_i32 counts the leading bits equal to the sign bit, so the
+    //    edge sources answer the sign-bit form, not the leading-zero form of
+    //    s_flbit_i32_b32: all ones and all zeros give 0xFFFFFFFF, and the two
+    //    halves of the sign boundary give 1.
+    {
+        Asm as;
+        as.smem(kSmemLoadDwordx4, 4u, 0u, 0u);  // s[4:7] <- the four sources
+        as.sop1(kSop1FlbitI32, 8u, Sgpr(4u));
+        as.sop1(kSop1FlbitI32, 9u, Sgpr(5u));
+        as.sop1(kSop1FlbitI32, 10u, Sgpr(6u));
+        as.sop1(kSop1FlbitI32, 11u, Sgpr(7u));
+        as.vop3(kVop3MbcntLoU32B32, 0u, Sgpr(kExec), Inline(0u));  // v0 = lane
+        as.vop3(kVop3MulLoU32, 0u, Vgpr(0u), Inline(16u));         // v0 = lane * 16
+        as.vop1(kVop1MovB32, 1u, Sgpr(8u));
+        as.vop1(kVop1MovB32, 2u, Sgpr(9u));
+        as.vop1(kVop1MovB32, 3u, Sgpr(10u));
+        as.vop1(kVop1MovB32, 4u, Sgpr(11u));
+        as.global_common(kGlobalStoreDword, 0u, 1u, 0u, 0, false);
+        as.global_common(kGlobalStoreDword, 0u, 2u, 0u, 4, false);
+        as.global_common(kGlobalStoreDword, 0u, 3u, 0u, 8, false);
+        as.global_common(kGlobalStoreDword, 0u, 4u, 0u, 12, false);
+        as.endpgm();
+        NativeProgram prog = MakeProgram(as, false, {32u, 1u, 1u});
+        SoftOracleMemory memory{};
+        memory.constants = {0xFFFFFFFFu, 0x80000000u, 0x7FFFFFFFu, 0x00000000u};
+        memory.global.assign(32u * 4u, 0u);
+        const SoftOracleResult result = RunSoftDispatch(prog, memory);
+        std::vector<uint32_t> expected(32u * 4u, 0u);
+        for (uint32_t lane = 0; lane < 32u; ++lane) {
+            expected[lane * 4u] = 0xFFFFFFFFu;
+            expected[lane * 4u + 1u] = 1u;
+            expected[lane * 4u + 2u] = 1u;
+            expected[lane * 4u + 3u] = 0xFFFFFFFFu;
+        }
+        if (!result.ok || memory.global != expected) {
+            std::cerr << "[test_rdna2_ref_oracle] FAILED: s_flbit_i32 edge values wrong (error: \""
+                      << result.error << "\")\n";
+            for (size_t i = 0; i < expected.size() && i < memory.global.size(); ++i) {
+                if (memory.global[i] != expected[i]) {
+                    std::cerr << "  dword " << i << ": expected 0x" << std::hex << expected[i]
+                              << " software 0x" << memory.global[i] << std::dec << "\n";
+                    break;
+                }
+            }
             return 1;
         }
     }
