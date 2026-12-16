@@ -670,6 +670,7 @@ constexpr size_t kMaxAddressSteps = 64u;
 
 /// The scalar register a SOP instruction writes first, or -1.
 int32_t ScalarDestination(const Instruction& inst, const DecodedFields& fields) {
+    (void)inst;
     const auto* sop = std::get_if<SopFields>(&fields);
     if (sop == nullptr || !sop->dst.has_value()) return -1;
     if (sop->dst->kind != Operand::Kind::Scalar) return -1;
@@ -1175,7 +1176,7 @@ Status BuildSsaIr(
             has_next && flow.target == next_off) {
             const size_t ft = block_at(next_off);
             if (ft == SIZE_MAX) return Status::Error(StatusCode::ShaderError, "Invalid fallthrough block");
-            blocks[b].exit = Exit{Exit::Kind::Jump, ft, 0};
+            blocks[b].exit = Exit{Exit::Kind::Jump, ft, 0, {}};
             continue;
         }
 
@@ -1185,11 +1186,11 @@ Status BuildSsaIr(
             if (flow.kind == FlowKind::Next) {
                 if (!has_next) return Status::Error(StatusCode::ShaderError, "Program falls off end");
                 const size_t ft = block_at(next_off);
-                blocks[b].exit = Exit{Exit::Kind::Jump, ft, 0};
+                blocks[b].exit = Exit{Exit::Kind::Jump, ft, 0, {}};
             } else if (flow.kind == FlowKind::Jump) {
                 const size_t t = block_at(flow.target);
                 if (t == SIZE_MAX) return Status::Error(StatusCode::ShaderError, "Jump into instruction");
-                blocks[b].exit = Exit{Exit::Kind::Jump, t, 0};
+                blocks[b].exit = Exit{Exit::Kind::Jump, t, 0, {}};
             } else if (flow.kind == FlowKind::Branch) {
                 if (!has_next) return Status::Error(StatusCode::ShaderError, "Branch falls off end");
                 const size_t t = block_at(flow.target);
@@ -1197,11 +1198,11 @@ Status BuildSsaIr(
                 if (t == SIZE_MAX || nt == SIZE_MAX) {
                     return Status::Error(StatusCode::ShaderError, "Branch into instruction");
                 }
-                blocks[b].exit = Exit{Exit::Kind::Branch, t, nt};
+                blocks[b].exit = Exit{Exit::Kind::Branch, t, nt, {}};
             } else if (flow.kind == FlowKind::Indirect) {
-                blocks[b].exit = Exit{Exit::Kind::Indirect, 0, 0};
+                blocks[b].exit = Exit{Exit::Kind::Indirect, 0, 0, {}};
             } else {
-                blocks[b].exit = Exit{Exit::Kind::End, 0, 0};
+                blocks[b].exit = Exit{Exit::Kind::End, 0, 0, {}};
             }
         }
 
