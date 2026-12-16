@@ -1020,6 +1020,22 @@ if(NOT WIN32)
     target_link_libraries(test_xmem_mapping_host PRIVATE Threads::Threads)
     blackwall_enable_warnings(test_xmem_mapping_host)
     add_test(NAME test_xmem_mapping_host COMMAND test_xmem_mapping_host)
+    # Issue #454: the RDNA2 ISA smoke test runs as a host CPU build on Linux so
+    # the opcode tables and the decoder are exercised without a GPU or a
+    # Windows-only runner dependency.
+    add_executable(test_rdna2_cpu_host EXCLUDE_FROM_ALL
+        tests/test_rdna2_cpu_smoke.cpp
+        src/gpu/rdna2_isa.cpp
+        src/gpu/rdna2_ir.cpp
+        src/gpu/rdna2_cfg.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_rdna2_cpu_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_rdna2_cpu_host)
+    add_test(NAME test_rdna2_cpu_host COMMAND test_rdna2_cpu_host)
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
@@ -1414,6 +1430,8 @@ blackwall_enable_warnings(test_i408_hardening)
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_rdna2_cfg tests/test_rdna2_cfg.cpp)
+blackwall_add_test(test_rdna2_cpu_smoke tests/test_rdna2_cpu_smoke.cpp)
+blackwall_enable_warnings(test_rdna2_cpu_smoke)
 blackwall_add_test(test_rdna2_waterfall tests/test_rdna2_waterfall.cpp)
 blackwall_enable_warnings(test_rdna2_waterfall)
 blackwall_add_test(test_rdna2_wave64_dpp tests/test_rdna2_wave64_dpp.cpp)
@@ -1485,6 +1503,7 @@ blackwall_enable_warnings(test_rdna2_gpu_conformance)
 blackwall_add_test(test_rdna2_ref_oracle tests/test_rdna2_ref_oracle.cpp)
 target_sources(test_rdna2_ref_oracle PRIVATE tests/rdna2_soft_oracle.cpp)
 blackwall_enable_warnings(test_rdna2_ref_oracle)
+set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_rdna2_alu_parity test_pe_loader PROPERTIES LABELS "cpu")
 
 # F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
 # and the validation matrix share is a header, so the two tests drive the

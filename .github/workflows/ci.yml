@@ -40,7 +40,9 @@ jobs:
         run: cmake --build build
 
       - name: Run CTest
-        run: ctest --test-dir build --output-on-failure
+        run: |
+          ctest --test-dir build -L cpu --output-on-failure
+          ctest --test-dir build -LE cpu --output-on-failure
 
       - name: Runner reports its version
         run: ./build/blackwall.exe --version
@@ -86,6 +88,20 @@ jobs:
           name: stage4-bench-report
           path: stage4-bench.json
           if-no-files-found: error
+
+  cpu-shader-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build the RDNA2 CPU smoke host test
+        run: cmake --build build --target test_rdna2_cpu_host
+
+      - name: Run the RDNA2 CPU smoke host test
+        run: ctest --test-dir build -R test_rdna2_cpu_host --output-on-failure
 
   xmem-mapping-linux:
     runs-on: ubuntu-latest

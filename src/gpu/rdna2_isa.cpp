@@ -1522,7 +1522,7 @@ ScaledQuotient DivScaleF32(float numerator, float denominator, float special) {
     const float q = numerator / denominator;
     const int field = ExponentFieldF32(q);
     const bool tiny = field < 2;
-    const bool huge = field > 0xFDu;
+    const bool huge = field > 0xFD;
     const bool want_scale = special != 0.0f || tiny || huge;
     if (!want_scale) {
         out.value = static_cast<double>(q);
