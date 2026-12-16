@@ -4,31 +4,31 @@ Every `BLACKWALL_*` environment switch read by the runner (`src/` and `include/`
 
 A row marked "exact `1`" accepts only that spelling: an absent, empty or other value leaves the default behaviour. Where a row states a range or a fallback, a value outside it keeps the default unless the row says otherwise. The runner publishes several switches itself before a title or shim starts; those rows name the publishing site in the "Where read" column.
 
-`BLACKWALL_TRACE_AV` is an alias of `BLACKWALL_AV_TRACE`. It is not a separate switch: the two readers accept either name and arm the same first-chance access-violation trace, and the alias stays only for older scripts. New runs should set `BLACKWALL_AV_TRACE`.
+`BLACKWALL_TRACE_AV` is an alias of `BLACKWALL_AV_TRACE`. It is not a separate switch: both readers accept either name, and the alias stays only for older scripts. New runs should set `BLACKWALL_AV_TRACE`. The two readers do not accept the same values: the shared trace flag (`src/runtime/av_trace.cpp`) needs exact `1`, while the trace vectored exception handler install (`src/runtime/crash_report.cpp`) triggers on any set value, `0` included.
 
 ## Runner switches
 
 | Name | Default | Effect | Where read |
 | :--- | :--- | :--- | :--- |
 | `BLACKWALL_ASYNC_SUBMIT` | off | Any non-empty value except `0`, `off` or `false` arms the asynchronous submission path; read once per process. | `src/gpu/async_submit.cpp` |
-| `BLACKWALL_AUDIO_RATE_STRETCH` | on | `0`, `off` or `false` (case-insensitive) turns off the adaptive rate stretch in the null XAudio2 output; any other value or unset keeps it on. | `src/shims/xaudio2_null_output.cpp` |
-| `BLACKWALL_AV_TRACE` | off | Exact `1` arms the first-chance access-violation trace and the trace vectored exception handler. `BLACKWALL_TRACE_AV` is an alias. | `src/runtime/av_trace.cpp`, `src/runtime/crash_report.cpp`, published by `src/runtime/bounded_boot.cpp` |
+| `BLACKWALL_AUDIO_RATE_STRETCH` | on | The exact spellings `0`, `off`, `false`, `OFF` or `FALSE` turn off the adaptive rate stretch in the null XAudio2 output; any other value or unset keeps it on. | `src/shims/xaudio2_null_output.cpp` |
+| `BLACKWALL_AV_TRACE` | off | Exact `1` arms the shared first-chance access-violation trace; the trace vectored exception handler installs on any set value, `0` included. `BLACKWALL_TRACE_AV` is an alias. | `src/runtime/av_trace.cpp`, `src/runtime/crash_report.cpp`, published by `src/runtime/bounded_boot.cpp` |
 | `BLACKWALL_BCPACK_CACHE_DIR` | unset (cache off) | Directory for `.bcpack` decode cache entries; an empty value leaves the cache off. | `src/io/dstorage_codec.cpp` (name in `include/blackwall/io/dstorage_codec.h`) |
 | `BLACKWALL_BOOT_TRACE` | off | Any non-empty value not starting with `0` arms the boot trace; the runner publishes it from `--boot-trace`. | `src/runtime/boot_trace.cpp`, `src/runtime/emulator.cpp` |
 | `BLACKWALL_CACHE_DUMP_DIR` | unset (off) | Directory where refused BCPack cache blocks are dumped, capped at 64 files per boot. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES` | 4 GiB | Floor in bytes for the commit-headroom guard; an absent, empty, non-decimal or zero value keeps 4 GiB. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/commit_headroom.h`) |
 | `BLACKWALL_CORES` | unset (automatic) | Processor selection for thread placement; the runner publishes it when a selection was given, and an empty or unset value means automatic. | `src/runtime/hle_api.cpp`, published by `src/runtime/emulator.cpp` |
 | `BLACKWALL_D3D_DEBUG_ECHO` | off | A value starting with `1` echoes every debug-print message the device-lost trap intercepts to stderr. | `src/runtime/device_lost_trap.cpp` |
-| `BLACKWALL_D3D_LOST_TRAP` | off | Exact `1` installs the device-lost debug-print trap at startup. | `src/runtime/device_lost_trap.cpp` |
-| `BLACKWALL_D3D12_DEBUG` | off | Exact `1` forces the D3D12 debug layer on, including in real-title mode. | `src/shims/d3d12_xs_shim.cpp` |
-| `BLACKWALL_D3D12X_EXTENDED_SLOTS` | off | Exact `1` turns on the console extended device and command-list slots. | `src/shims/d3d12_xs_shim.cpp` |
-| `BLACKWALL_D3D12X_FORMAT_PARITY` | off | Exact `1` turns on cross-dimension SRV translation, console render-target stand-in formats and derived PSO rebuild. | `src/shims/d3d12_xs_shim.cpp` |
-| `BLACKWALL_D3D12X_TRANSLATE` | off | Exact `1` turns on the console-to-PC D3D12.X translation layer. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_D3D_LOST_TRAP` | off | A value starting with `1` installs the device-lost debug-print trap at startup. | `src/runtime/device_lost_trap.cpp` |
+| `BLACKWALL_D3D12_DEBUG` | off | A value starting with `1` forces the D3D12 debug layer on, including in real-title mode. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_D3D12X_EXTENDED_SLOTS` | off | A value starting with `1` turns on the console extended device and command-list slots. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_D3D12X_FORMAT_PARITY` | off | A value starting with `1` turns on cross-dimension SRV translation, console render-target stand-in formats and derived PSO rebuild. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_D3D12X_TRANSLATE` | off | A value starting with `1` turns on the console-to-PC D3D12.X translation layer. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_DESCRIPTOR_HOST_LIMIT` | 1000000 | Host ceiling on a shader-visible heap, in descriptors; absent, empty, non-decimal or zero keeps 1000000, and the shim applies a floor of 64. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/descriptor_mirror.h`) |
 | `BLACKWALL_DESCRIPTOR_MIRROR` | off | Exact `1` arms the console descriptor heap mirror; any other value leaves it off. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/descriptor_mirror.h`) |
 | `BLACKWALL_DEVPROXY_WATCH` | off | A non-empty value not starting with `0` arms the device-proxy header watch; reports go to stderr. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_DISABLE_ECOQOS` | unset (throttling disabled) | Exact `0` restores the host's execution-speed throttling; unset or any other value keeps execution-speed throttling disabled. Timer-resolution throttling is suppressed independently. | `src/runtime/ecoqos.cpp` (name in `include/blackwall/runtime/ecoqos.h`) |
-| `BLACKWALL_DRED` | off | Exact `1` arms the expensive DRED breadcrumb-context capture; the base auto-breadcrumb and page-fault capture stays on regardless. | `src/gpu/dred_forensics.cpp`, published by `src/runtime/bounded_boot.cpp` |
+| `BLACKWALL_DRED` | off | A value starting with `1` arms the expensive DRED breadcrumb-context capture; the base auto-breadcrumb and page-fault capture stays on regardless. | `src/gpu/dred_forensics.cpp`, published by `src/runtime/bounded_boot.cpp` |
 | `BLACKWALL_DUMP_FRAME` | unset (off) | Path prefix for frame dumps; when set, frames listed in `BLACKWALL_DUMP_FRAME_AT` are written as BMP files named `<prefix>_<frame>.bmp`. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_DUMP_FRAME_AT` | `5,30,90` | Comma-separated frame numbers to dump when `BLACKWALL_DUMP_FRAME` is set. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_DXIL` | empty (newest Windows Kits `dxil.dll`) | Path to the `dxil.dll` the validator loads. | `src/gpu/dxil_validator.cpp` |
@@ -38,7 +38,7 @@ A row marked "exact `1`" accepts only that spelling: an absent, empty or other v
 | `BLACKWALL_EMULATE_MESH_SHADERS` | auto | `0`, `off` or `false` forces mesh-shader emulation off; any other value forces it on; unset or empty follows the host probe (on only when the host was probed and reported mesh tier 0). | `src/gpu/d3d12_core_probe.cpp` |
 | `BLACKWALL_FCAP` | `-1` (title's own rate) | Frame-rate cap published from `--fcap` or a title profile: positive is the rate in frames per second, `0` turns pacing off, `-1` leaves the title's interval alone. | `src/shims/d3d12_xs_shim.cpp`, published by `src/runtime/emulator.cpp` and `src/runtime/title_profile.cpp` |
 | `BLACKWALL_FENCE_WAIT_TIMEOUT_MS` | 30000 (ceiling 300000) | Upper bound in milliseconds for one sliced fence wait; a value that is not a plain positive decimal number keeps the default, and a value above the ceiling is capped. | `src/gpu/fence_wait.cpp` |
-| `BLACKWALL_GBV` | off | Exact `1` turns on GPU-based validation; a host without the debug layer leaves it a no-op. | `src/gpu/d3d12_backend.cpp`, `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_GBV` | off | A value starting with `1` turns on GPU-based validation; a host without the debug layer leaves it a no-op. | `src/gpu/d3d12_backend.cpp`, `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_GPU_BACKEND` | D3D12 | `vulkan` or `vkd3d` selects the Vulkan backend; anything else uses D3D12. | `src/shims/d3d12_xs_shim.cpp`, published by `src/gpu/vulkan_backend.cpp` and `src/runtime/title_profile.cpp` (name in `include/blackwall/gpu/vulkan_backend.h`) |
 | `BLACKWALL_GPU_BARRIER_SCOPE` | off | Exact `1` arms the narrowed barrier emission; read fresh on each consultation. | `src/gpu/barrier_scope.cpp` (name in `include/blackwall/gpu/barrier_scope.h`) |
 | `BLACKWALL_GPU_BCPACK` | off | Exact `1` enables the GPU BCPack decode path. | `src/gpu/bcpack_gpu.cpp` |
@@ -48,7 +48,7 @@ A row marked "exact `1`" accepts only that spelling: an absent, empty or other v
 | `BLACKWALL_GPU_SKIP_DISPATCH` | unset (off) | When set and the probe switch is not set, skips the BCPack GPU compute dispatch and logs it. | `src/gpu/bcpack_gpu.cpp` |
 | `BLACKWALL_GPU_STATE_SHADOW` | off | Exact `1` arms the GPU state shadow wiring; read fresh on each consultation. | `src/gpu/state_shadow_wiring.cpp` (name in `include/blackwall/gpu/state_shadow_wiring.h`) |
 | `BLACKWALL_GPU_UPLOAD` | on | Exact `0` opts out of the GPU_UPLOAD backing; any other value, empty included, leaves it on. | `src/gpu/coherence.cpp` |
-| `BLACKWALL_GPUVA_FAULTS` | off | Exact `1` enables GPU virtual-address fault backfill, speculative page preparation and the per-frame fault drain and log. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_GPUVA_FAULTS` | off | A value starting with `1` enables GPU virtual-address fault backfill, speculative page preparation and the per-frame fault drain and log. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_GUEST_BP` | unset (off) | Comma-separated guest breakpoint list of `rva` or `rva:handle` entries in hex; a handle entry counts only hits whose first argument equals the handle. | `src/runtime/guest_breakpoints.cpp` |
 | `BLACKWALL_GUEST_REGPROBE` | unset (off) | Guest register probe spec `<rva-hex>[:<from-hit>[:<dump>[:<offset-list>]]]`; a malformed spec refuses the install. | `src/runtime/guest_reg_probe.cpp` |
 | `BLACKWALL_HDR10` | off | Any non-empty value not starting with `0` requests HDR10 presentation in PQ over Rec.2020. | `src/shims/d3d12_xs_shim.cpp`, published by `src/runtime/title_profile.cpp` |
@@ -77,20 +77,20 @@ A row marked "exact `1`" accepts only that spelling: an absent, empty or other v
 | `BLACKWALL_PSO_DUMP_DIR` | unset (off) | Directory where refused PSO state blobs are dumped, capped at 512 states per boot. | `src/shims/d3d12_xs_shim.cpp`, published by `src/runtime/bounded_boot.cpp` |
 | `BLACKWALL_PSO_EVICT` | off | A non-empty value not exactly `0` arms eviction of cold graphics states; read per call. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/pipeline_pool.h`) |
 | `BLACKWALL_PSO_HOTSET_DIR` | unset (no record) | Directory for the drawn-PSO hot set file (`drawn-pipelines.txt`); the value is the directory itself. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/drawn_pso_hotset.h`) |
-| `BLACKWALL_PSO_OOM_GUARD` | off | Exact `1` arms the commit-headroom guard; read per call. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/commit_headroom.h`) |
+| `BLACKWALL_PSO_OOM_GUARD` | off | A value starting with `1` arms the commit-headroom guard; read per call. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/commit_headroom.h`) |
 | `BLACKWALL_PSO_RESIDENT_MAX` | 4096 | Graphics states a device keeps resident before cold ones become eviction candidates; plain decimal, `0` becomes 1, values above 1000000 are capped, invalid values keep 4096. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/pipeline_pool.h`) |
 | `BLACKWALL_RASTER_DUMP` | unset (off) | Raster output path prefix published from `--raster-dump`; read by the hello_scarlett synthetic title. | published by `src/runtime/emulator.cpp`; read by `tests/synthetic_games/hello_scarlett/main.cpp` |
 | `BLACKWALL_REAL_TITLE` | off | Any non-empty value not starting with `0` marks a real-title run, suppressing the debug layer unless forced and using the real-title device path; the runner sets it when entering a native PE entry point. | `src/shims/d3d12_xs_shim.cpp`, `src/runtime/emulator.cpp` |
 | `BLACKWALL_ROOT_BINDING_PROMOTION` | on | Opt-out: only the exact value `0` turns root-binding promotion off; absent, empty or any other value leaves it on. | `src/gpu/root_binding.cpp` (question in `include/blackwall/gpu/root_binding.h`) |
 | `BLACKWALL_RT_DUMP` | unset (off) | Ray-tracing output path prefix published from `--rt-dump`; read by the rt_showcase and scarlett_arena synthetic titles. | published by `src/runtime/emulator.cpp`; read by `tests/synthetic_games/rt_showcase/main.cpp` and `tests/synthetic_games/scarlett_arena/main.cpp` |
 | `BLACKWALL_SAVE_ROOT` | `%TEMP%\blackwall_saves` (saves), `%TEMP%\blackwall_pls` (PLS) | Root for save files; when set, persistent local storage goes under `<root>\pls`. | `src/shims/xgameruntime_shim.cpp`, `src/shims/xgr_api_tables.cpp` |
-| `BLACKWALL_SHADER_HEAP_CEILING` | off | Exact `1` arms the shader-heap ceiling; any other value leaves it off. | `src/shims/d3d12_xs_shim.cpp`, `src/gpu/shader_heap.cpp` (name in `include/blackwall/gpu/shader_heap.h`) |
+| `BLACKWALL_SHADER_HEAP_CEILING` | off | A value starting with `1` arms the shader-heap ceiling; any other value leaves it off. | `src/shims/d3d12_xs_shim.cpp`, `src/gpu/shader_heap.cpp` (name in `include/blackwall/gpu/shader_heap.h`) |
 | `BLACKWALL_SHADER_HEAP_LIMIT_BYTES` | 64 MiB | Ceiling limit in bytes; absent, empty, non-decimal or zero keeps 64 MiB. | `src/shims/d3d12_xs_shim.cpp`, `src/gpu/shader_heap.cpp` (name in `include/blackwall/gpu/shader_heap.h`) |
 | `BLACKWALL_SHADER_OVERRIDE_DIR` | empty (off) | Directory of `<hash>.dxil` shader overrides; published from the title profile when present. | `src/gpu/shader_ir.cpp`, published by `src/runtime/title_profile.cpp` |
 | `BLACKWALL_SHADOW_BUFFERS` | on | Exact `0` disables per-submission buffer shadow copies; any other value leaves them on. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_SKIP_BINK` | off | Any non-empty value other than exactly `0` skips Bink pixel decoding while keeping container metadata and timing; published from the title profile when present. | `src/shims/bink2_scarlett_shim.cpp`, published by `src/runtime/title_profile.cpp` |
-| `BLACKWALL_SMART_ADAPTER` | off | `1`, `on` or `true` enables smart adapter selection; unset, empty, `0`, `off` and `false` leave it off. | `src/gpu/adapter_selection.cpp` |
-| `BLACKWALL_SPILL_ARENA` | off | Exact `1` arms the UAV spill arena binding; read once per process. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_SMART_ADAPTER` | off | Any non-empty value except exact `0`, `off` or `false` enables smart adapter selection; empty or unset leaves it off. | `src/gpu/adapter_selection.cpp` |
+| `BLACKWALL_SPILL_ARENA` | off | A value starting with `1` arms the UAV spill arena binding; read once per process. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_SPILL_ARENA_BYTES` | 1048576 (1 MiB) | Size in bytes of one spill arena; values below 4096 or invalid keep 1 MiB. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_SPLIT_SUBMISSIONS` | off | Exact `1` turns on submission splitting; read once per process. | `src/gpu/submission_split.cpp` |
 | `BLACKWALL_STATS` | off | Any non-empty value not starting with `0` prints per-second frame statistics; the runner publishes it from `--stats`. | `src/shims/d3d12_xs_shim.cpp`, published by `src/runtime/emulator.cpp` |
@@ -103,14 +103,14 @@ A row marked "exact `1`" accepts only that spelling: an absent, empty or other v
 | `BLACKWALL_THREAD_SAMPLE_MS` | 0 (off) | A positive interval in milliseconds starts the thread sampler; published by bounded boot forensics. | `src/runtime/thread_sampler.cpp`, published by `src/runtime/bounded_boot.cpp` |
 | `BLACKWALL_TITLE_ID` | `0x5CA00001` (shim fallback) | Hex title id published from the package and returned by `XGameGetXboxTitleId`; unset or unparseable falls back to the shim constant. | `src/shims/xgameruntime_shim.cpp`, published by `src/runtime/emulator.cpp` |
 | `BLACKWALL_TRACE` | off | Any non-empty value not starting with `0` turns on shim trace output; the runner publishes it from `--trace`. | the guest shims under `src/shims/`, published by `src/runtime/emulator.cpp` |
-| `BLACKWALL_TRACE_AV` | unset (off) | Legacy alias of `BLACKWALL_AV_TRACE`: the same readers accept either name and arm the same first-chance access-violation trace. | `src/runtime/av_trace.cpp`, `src/runtime/crash_report.cpp` |
+| `BLACKWALL_TRACE_AV` | unset (off) | Legacy alias of `BLACKWALL_AV_TRACE`: the same readers accept either name. The shared trace flag needs exact `1`; the trace vectored exception handler installs on any set value, `0` included. | `src/runtime/av_trace.cpp`, `src/runtime/crash_report.cpp` |
 | `BLACKWALL_TRIM_DRIVER_CACHE` | off | Exact `1` starts the driver shader cache trim worker; read once per process. | `src/runtime/driver_cache_trim.cpp` |
 | `BLACKWALL_UAV_WRITEBACK` | on | Exact `0` disables the bound-UAV writeback path; any other value leaves it on. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_VRAM_SLABS` | off | A non-empty value not exactly `0` turns on pooled VRAM slabs for small and transient buffers. | `src/shims/d3d12_xs_shim.cpp` |
-| `BLACKWALL_WATCHDOG` | off | Exact `1` starts the bring-up deadlock watchdog. | `src/runtime/bringup_watchdog.cpp` |
+| `BLACKWALL_WATCHDOG` | off | A value starting with `1` starts the bring-up deadlock watchdog. | `src/runtime/bringup_watchdog.cpp` |
 | `BLACKWALL_WATCHDOG_POLL_MS` | 1000 | Watchdog scan interval in milliseconds; a non-positive or non-decimal value keeps 1000. | `src/runtime/bringup_watchdog.cpp` |
 | `BLACKWALL_WATCHDOG_THRESHOLD_MS` | 5000 | Wait time in milliseconds at or above which a cycle is reported; an invalid or non-positive value keeps 5000. | `src/runtime/bringup_watchdog.cpp` |
-| `BLACKWALL_XAUDIO2_SILENT` | off | Exact `1` forces the silent null XAudio2 engine. | `src/shims/xaudio2_guest.cpp` |
+| `BLACKWALL_XAUDIO2_SILENT` | off | A value starting with `1` forces the silent null XAudio2 engine. | `src/shims/xaudio2_guest.cpp` |
 | `BLACKWALL_XGR_DISCOVER` | off | A non-empty value not starting with `0` answers unknown `QueryApiImpl` interfaces with the discovery table. | `src/shims/xgr_api_tables.cpp` |
 | `BLACKWALL_XMA_NO_AVX2` | off | A non-empty value not starting with `0` disables the AVX2 path in the XMA2 decoder. | `src/shims/xma2_decoder.cpp` |
 | `BLACKWALL_XMEM_FILEBACKED` | on when `BLACKWALL_XMEM_SECTION_DIR` is set, otherwise off | Turns file-backed XMem sections on or off; an explicit value overrides the directory-implied default. | `src/kernel/xmem_sections.cpp` |
@@ -130,12 +130,12 @@ These switches are read only by the test harness or the synthetic test titles un
 | `BLACKWALL_ARENA_WAV` | unset (off) | Path where the scarlett_arena synthetic title writes its mixed audio WAV. | `tests/synthetic_games/scarlett_arena/main.cpp` |
 | `BLACKWALL_ARENA_XVD` | `arena_assets.xvd` | Path to the arena XVD asset. | `tests/synthetic_games/scarlett_arena/main.cpp` |
 | `BLACKWALL_CONFORMANCE_DUMP` | unset (off) | Path where the GPU conformance test dumps its findings. | `tests/test_rdna2_gpu_conformance.cpp` |
-| `BLACKWALL_CONFORMANCE_STRICT` | off | Exact `1` turns conformance findings into a test failure. | `tests/test_rdna2_gpu_conformance.cpp` |
-| `BLACKWALL_DXR_WARP` | off | Exact `1` picks the WARP adapter for the DXR tests. | `tests/test_dxr_gpu_sanitize.cpp`, `tests/test_dxr_rt_cache.cpp` |
+| `BLACKWALL_CONFORMANCE_STRICT` | off | Any set value, `0` or empty included, turns conformance findings into a test failure. | `tests/test_rdna2_gpu_conformance.cpp` |
+| `BLACKWALL_DXR_WARP` | off | A value starting with `1` picks the WARP adapter for the DXR tests. | `tests/test_dxr_gpu_sanitize.cpp`, `tests/test_dxr_rt_cache.cpp` |
 | `BLACKWALL_F70_TORTURE` | off | Exact `1` runs the full torture pass in the F70 harness. | `tests/test_f70_torture_harness.cpp` |
 | `BLACKWALL_GEN9_BUNDLE_SIZE` | required (unset or 0 fails the run) | Uncompressed bundle size expected by the gen9_bringup synthetic title. | `tests/synthetic_games/gen9_bringup/main.cpp` |
 | `BLACKWALL_GEN9_REPORT` | unset (no report file) | Path where the gen9_bringup synthetic title writes its report. | `tests/synthetic_games/gen9_bringup/main.cpp` |
 | `BLACKWALL_GEN9_TRACE` | off | Any non-empty value not starting with `0` names each gen9_bringup phase as it is entered. | `tests/synthetic_games/gen9_bringup/main.cpp` |
 | `BLACKWALL_GEN9_XVD` | `gen9_bringup_assets.xvd` | Path to the gen9_bringup XVD asset. | `tests/synthetic_games/gen9_bringup/main.cpp` |
-| `BLACKWALL_REF_ORACLE_STRICT` | off | Exact `1` makes reference-oracle differences fail the test. | `tests/test_rdna2_ref_oracle.cpp` |
+| `BLACKWALL_REF_ORACLE_STRICT` | off | A value starting with `1` makes reference-oracle differences fail the test. | `tests/test_rdna2_ref_oracle.cpp` |
 | `BLACKWALL_TEST_BC` | 1 | Lowest BC format number the BCPack GPU decode parity test runs. | `tests/test_bcpack_gpu.cpp` |
