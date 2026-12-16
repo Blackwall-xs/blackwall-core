@@ -28,7 +28,10 @@
 //     qwords through a real base register), prints the guard miss as `?0x0`
 //     with the pointer raw when the read crosses into uncommitted memory,
 //     refuses a malformed list or spec at install time without patching a
-//     byte, and leaves the three historical forms parsing as they did.
+//     byte, and leaves the three historical forms parsing as they did;
+//   * the fixed-layout dumps are retired (#497): a spec with the dump field
+//     on prints the hit line and no manager lines, and the offset list is the
+//     only structure read path.
 
 #include "blackwall/runtime/guest_reg_probe.h"
 
@@ -289,7 +292,8 @@ int main() {
     }
 
     // Backward compatibility of the historical forms on a real site.
-    // Form 1, <rva> alone: dumps default on, no reads, capture from hit 1.
+    // Form 1, <rva> alone: the dump field defaults on, no reads, capture from
+    // hit 1.
     SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=22334455") == 0);
     const std::string form1 = CaptureStderr([&] {
         SX_REQUIRE(blackwall::runtime::InstallGuestRegProbe(base2));
@@ -298,12 +302,14 @@ int main() {
     SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=") == 0);
     SX_REQUIRE(form1.find("armed guest+0x22334455 from=1 dump=1 reads=0") !=
                std::string::npos);
-    // r8 is not a manager, so the dump helper reports it unreadable: proof the
-    // dump path still runs by default.
-    SX_REQUIRE(form1.find("[Blackwall][grp] mgr=0x") != std::string::npos);
+    // The fixed-layout dumps are retired: the dump field still parses, the
+    // hit line is written, and no manager lines follow it.
+    SX_REQUIRE(form1.find("[Blackwall][grp] hit guest+0x22334455") !=
+               std::string::npos);
+    SX_REQUIRE(form1.find("[Blackwall][grp] mgr=") == std::string::npos);
     blackwall::runtime::RemoveGuestRegProbe();
 
-    // Form 3, <rva>:<from-hit>:<dump> with dumps off.
+    // Form 3, <rva>:<from-hit>:<dump> with the dump flag off.
     SX_REQUIRE(_putenv("BLACKWALL_GUEST_REGPROBE=22334455:1:0") == 0);
     const std::string form3 = CaptureStderr([&] {
         SX_REQUIRE(blackwall::runtime::InstallGuestRegProbe(base2));

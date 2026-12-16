@@ -106,10 +106,10 @@ uintptr_t ReadNamedReg(const CONTEXT& c, RegId id) {
     return 0;
 }
 
-// The one site the probe patches, and the capture threshold. The i338 run
-// points the site at the fence-wait entry (guest+0x24771A0) and the threshold
-// past the mid-boot waits, so the dumps name the terminal dependency without
-// flooding the trace with the 117 earlier ones.
+// The one site the probe patches, and its configured capture threshold. Both
+// arrive in the env spec at install, so the probe carries no title address or
+// title layout of its own. The offset list is the only structure read path:
+// the fixed-layout dumps the first revision carried were retired in #497.
 struct ProbeState {
     uint8_t* address = nullptr;
     uint64_t rva = 0;
@@ -117,7 +117,6 @@ struct ProbeState {
     long long hits = 0;
     long long captured = 0;
     long long from_hit = 0;
-    long long dump = 1;
     unsigned long long start_ms = 0;
     void* veh = nullptr;
     volatile long armed = 0;
@@ -344,140 +343,6 @@ void WriteLine(const char* line, int len) {
               nullptr);
 }
 
-// The fence manager's tag map, walked raw so the layout question is answered
-// by the dump rather than by an assumption. The static walk of 0x24772F0 pins
-// the layout: the tag map is embedded at mgr+0x50 (the tail of 0x24771A0
-// calls 0x24772F0 with rdx = mgr+0x50), its table pointer rides at map+0x128
-// (= mgr+0x178), the bucket mask at map+0x140 (= mgr+0x190), the chain
-// sentinel at map+0x118 (= mgr+0x168); table entries are 16 bytes
-// ({head, alt}), chain nodes carry {next@+0x00, ?@+0x08, key@+0x10, ?@+0x18}
-// with the key compared against the tag the waiter parked on. The park sync
-// word (mgr+0x538) and the park counter (mgr+0x540) close the picture. Nodes
-// are printed as four qwords; the node whose key equals the tag this hit
-// waits on is marked, which names the terminal dependency's registered state.
-void DumpFenceManager(uintptr_t mgr, uint64_t wait_tag) {
-    char line[224];
-    if (!RangeReadable(reinterpret_cast<const void*>(mgr), 0x548u)) {
-        const int len =
-            std::snprintf(line, sizeof(line), "[Blackwall][grp] mgr=0x%llX unreadable\n",
-                          static_cast<unsigned long long>(mgr));
-        WriteLine(line, len);
-        return;
-    }
-    const uint64_t sentinel = ReadQwordGuarded(mgr + 0x168);
-    const uint64_t table = ReadQwordGuarded(mgr + 0x178);
-    const uint64_t mask = ReadQwordGuarded(mgr + 0x190);
-    const uint64_t sync_word = ReadQwordGuarded(mgr + 0x538);
-    const uint64_t park_count = ReadQwordGuarded(mgr + 0x540);
-    int len = std::snprintf(line, sizeof(line),
-                            "[Blackwall][grp] mgr=0x%llX sentinel=0x%llX table=0x%llX "
-                            "mask=%llu sync=%llu parks=%llu\n",
-                            static_cast<unsigned long long>(mgr),
-                            static_cast<unsigned long long>(sentinel),
-                            static_cast<unsigned long long>(table),
-                            static_cast<unsigned long long>(mask),
-                            static_cast<unsigned long long>(sync_word),
-                            static_cast<unsigned long long>(park_count));
-    WriteLine(line, len);
-    if (table == 0 || mask == 0 || mask > 0xFFFFFu) return;
-    const uint64_t buckets = mask + 1u;
-    if (!RangeReadable(reinterpret_cast<const void*>(table),
-                       static_cast<size_t>(buckets * 16u))) {
-        const int tlen = std::snprintf(line, sizeof(line),
-                                       "[Blackwall][grp] table unreadable for %llu buckets\n",
-                                       static_cast<unsigned long long>(buckets));
-        WriteLine(line, tlen);
-        return;
-    }
-    unsigned printed = 0;
-    char node_line[288];
-    for (uint64_t b = 0; b < buckets && printed < 100u; ++b) {
-        uint64_t node = ReadQwordGuarded(table + b * 16u);
-        unsigned depth = 0;
-        while (node != 0 && node != sentinel && printed < 100u && depth < 12u) {
-            if (!RangeReadable(reinterpret_cast<const void*>(node), 32u)) break;
-            const uint64_t w[4] = {ReadQwordGuarded(node), ReadQwordGuarded(node + 8u),
-                                   ReadQwordGuarded(node + 0x10u),
-                                   ReadQwordGuarded(node + 0x18u)};
-            const bool waited = (w[2] == wait_tag);
-            const int nlen = std::snprintf(
-                node_line, sizeof(node_line),
-                "[Blackwall][grp] mgr=0x%llX bucket=%llu depth=%u node=0x%llX "
-                "next=0x%llX w1=0x%llX key=0x%llX w3=0x%llX%s\n",
-                static_cast<unsigned long long>(mgr), static_cast<unsigned long long>(b),
-                depth, static_cast<unsigned long long>(node),
-                static_cast<unsigned long long>(w[0]), static_cast<unsigned long long>(w[1]),
-                static_cast<unsigned long long>(w[2]), static_cast<unsigned long long>(w[3]),
-                waited ? " <== wait" : "");
-            WriteLine(node_line, nlen);
-            ++printed;
-            ++depth;
-            if (w[0] == node) break;
-            node = w[0];
-        }
-    }
-}
-
-// Raw fields of the manager object, one qword per range, so the layout
-// question is answered by observation wherever the static reading and the
-// dump disagree. Covered: the map header the wait lookup consults
-// (mgr+0x140..0x1A0), the map base itself (mgr+0x40..0x60), the waiter-map
-// header the registration call consults (mgr+0x260..0x2B0), and the lock and
-// park words (mgr+0x2A0..0x2D0, mgr+0x530..0x548).
-void DumpMgrRaw(uintptr_t mgr) {
-    char line[240];
-    static const struct { const char* name; uintptr_t off; unsigned n; } ranges[] = {
-        {"m", 0x40u, 2u},    {"h", 0x140u, 12u}, {"b", 0x1A0u, 4u},
-        {"w", 0x260u, 10u},  {"l", 0x2A0u, 6u},  {"p", 0x530u, 3u},
-    };
-    for (const auto& r : ranges) {
-        for (unsigned k = 0; k < r.n; ++k) {
-            const uintptr_t addr = mgr + r.off + k * 8u;
-            if (!RangeReadable(reinterpret_cast<const void*>(addr), 8u)) continue;
-            const int len = std::snprintf(line, sizeof(line),
-                                          "[Blackwall][grp] %s+%llX=0x%llX\n", r.name,
-                                          static_cast<unsigned long long>(r.off + k * 8u),
-                                          static_cast<unsigned long long>(ReadQwordGuarded(addr)));
-            WriteLine(line, len);
-        }
-    }
-}
-
-// The pump's task cursor: rdi points at the 0x100-byte task object the pump
-// dispatched this iteration, rdx = [rdi+0x18] is the dependency tag it waits
-// on. The first qwords name the object's kind (a function pointer or vtable
-// usually rides first), which is what turns the tag into a task name.
-void DumpTaskObject(uintptr_t rdi, uintptr_t rsi) {
-    char line[384];
-    if (RangeReadable(reinterpret_cast<const void*>(rdi), 0x40u)) {
-        const uint64_t w[8] = {ReadQwordGuarded(rdi),       ReadQwordGuarded(rdi + 8u),
-                               ReadQwordGuarded(rdi + 0x10u), ReadQwordGuarded(rdi + 0x18u),
-                               ReadQwordGuarded(rdi + 0x20u), ReadQwordGuarded(rdi + 0x28u),
-                               ReadQwordGuarded(rdi + 0x30u), ReadQwordGuarded(rdi + 0x38u)};
-        const int len = std::snprintf(
-            line, sizeof(line),
-            "[Blackwall][grp] task=0x%llX t0=0x%llX t1=0x%llX t2=0x%llX t3(tag)=0x%llX "
-            "t4=0x%llX t5=0x%llX t6=0x%llX t7=0x%llX\n",
-            static_cast<unsigned long long>(rdi), static_cast<unsigned long long>(w[0]),
-            static_cast<unsigned long long>(w[1]), static_cast<unsigned long long>(w[2]),
-            static_cast<unsigned long long>(w[3]), static_cast<unsigned long long>(w[4]),
-            static_cast<unsigned long long>(w[5]), static_cast<unsigned long long>(w[6]),
-            static_cast<unsigned long long>(w[7]));
-        WriteLine(line, len);
-    }
-    if (RangeReadable(reinterpret_cast<const void*>(rsi), 0x20u)) {
-        const uint64_t s[4] = {ReadQwordGuarded(rsi), ReadQwordGuarded(rsi + 8u),
-                               ReadQwordGuarded(rsi + 0x10u), ReadQwordGuarded(rsi + 0x18u)};
-        const int len = std::snprintf(
-            line, sizeof(line),
-            "[Blackwall][grp] pumpctx=0x%llX s0=0x%llX s1=0x%llX s2=0x%llX s3=0x%llX\n",
-            static_cast<unsigned long long>(rsi), static_cast<unsigned long long>(s[0]),
-            static_cast<unsigned long long>(s[1]), static_cast<unsigned long long>(s[2]),
-            static_cast<unsigned long long>(s[3]));
-        WriteLine(line, len);
-    }
-}
-
 LONG NTAPI ProbeFilter(struct _EXCEPTION_POINTERS* info) {
     if (!info || !info->ExceptionRecord || !info->ContextRecord) {
         return EXCEPTION_CONTINUE_SEARCH;
@@ -518,16 +383,12 @@ LONG NTAPI ProbeFilter(struct _EXCEPTION_POINTERS* info) {
     bool r8_ok = false;
     const uint64_t at_rdx = ReadQwordGuarded(rdx, &rdx_ok);
     const uint64_t at_r8 = ReadQwordGuarded(r8, &r8_ok);
-    // r14 and r12 carry the completer's HRESULT and record when the site is
-    // the drop path; guarded reads keep a non-record site from faulting.
-    const uint64_t rec_tag = ReadQwordGuarded(r12 + 0x18u);
-    const uint64_t rec_word = ReadQwordGuarded(r12 + 0x20u);
     char line[384];
     int len = std::snprintf(
         line, sizeof(line),
         "[Blackwall][grp] hit guest+0x%llX hits=%lld tid=%u ms=%llu "
         "rcx=0x%llX rdx=0x%llX [rdx]=%s0x%llX r8=0x%llX [r8]=%s0x%llX "
-        "rdi=0x%llX rsi=0x%llX r12=0x%llX [r12+18]=%llX [r12+20]=%llX r14=0x%llX\n",
+        "rdi=0x%llX rsi=0x%llX r12=0x%llX r14=0x%llX\n",
         static_cast<unsigned long long>(g_probe.rva), hits,
         static_cast<unsigned>(GetCurrentThreadId()), now,
         static_cast<unsigned long long>(rcx), static_cast<unsigned long long>(rdx),
@@ -535,7 +396,6 @@ LONG NTAPI ProbeFilter(struct _EXCEPTION_POINTERS* info) {
         static_cast<unsigned long long>(r8), r8_ok ? "" : "?",
         static_cast<unsigned long long>(at_r8), static_cast<unsigned long long>(rdi),
         static_cast<unsigned long long>(rsi), static_cast<unsigned long long>(r12),
-        static_cast<unsigned long long>(rec_tag), static_cast<unsigned long long>(rec_word),
         r14);
     WriteLine(line, len);
     // The i409 offset list, one guarded qword per entry, on every hit from the
@@ -555,12 +415,7 @@ LONG NTAPI ProbeFilter(struct _EXCEPTION_POINTERS* info) {
             static_cast<unsigned long long>(value), static_cast<unsigned long long>(addr));
         WriteLine(line, rlen);
     }
-    if (hits >= g_probe.from_hit && g_probe.dump) {
-        ++g_probe.captured;
-        DumpMgrRaw(rcx);
-        DumpFenceManager(rcx, rdx);
-        DumpTaskObject(rdi, rsi);
-    } else if (hits >= g_probe.from_hit) {
+    if (hits >= g_probe.from_hit) {
         ++g_probe.captured;
     }
     // The shipped byte goes back and the trap flag steps the instruction in
@@ -583,11 +438,13 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
     // Fields are positional and every one is validated here, before the byte
     // is touched, so a malformed spec refuses the install and names the field
     // instead of arming a site with half a configuration. An empty field keeps
-    // its default (from-hit 1, dumps on, no reads), and the three historical
-    // forms - <rva>, <rva>:<from-hit> and <rva>:<from-hit>:<dump> - parse
-    // exactly as they did. The dump field is the one that used to swallow
-    // anything but 1 and turn dumps off in silence; it now accepts only 0 or 1
-    // and refuses the rest by name.
+    // its default (from-hit 1, dump field 1, no reads), and the three
+    // historical forms - <rva>, <rva>:<from-hit> and
+    // <rva>:<from-hit>:<dump> - parse exactly as they did. The dump field
+    // stays in the grammar so those forms and the offset-list field position
+    // are unchanged, but the fixed-layout dumps it gated were retired in #497,
+    // so it changes no output. It accepts only 0 or 1 and refuses the rest by
+    // name.
     SpecField fields[4];
     unsigned field_count = 0;
     if (!SplitSpec(spec, fields, 4, &field_count)) {
@@ -607,7 +464,7 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
     long long dump = 1;
     if (fields[2].present && fields[2].len > 0) {
         if (fields[2].len != 1 || (fields[2].text[0] != '0' && fields[2].text[0] != '1')) {
-            RefuseSpec("the dump field is not 0 or 1 (dumps default to on)");
+            RefuseSpec("the dump field is not 0 or 1 (the dump flag is retained)");
             return false;
         }
         dump = fields[2].text[0] == '1' ? 1 : 0;
@@ -629,7 +486,6 @@ bool InstallGuestRegProbe(uintptr_t guest_base) {
             return false;
         }
     }
-    g_probe.dump = dump;
     g_probe.read_count = read_count;
     for (unsigned i = 0; i < read_count; ++i) {
         g_probe.reads[i] = reads[i];

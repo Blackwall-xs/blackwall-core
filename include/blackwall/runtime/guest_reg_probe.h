@@ -6,16 +6,14 @@
 #include <cstddef>
 #include <cstdint>
 
-// The guest-code register-capture probe for the i338 dependency-producer
-// forensics.
+// The guest-code register-capture probe.
 //
-// The i328 breakpoint watcher answers execution counts only, and the i333
-// session left the terminal fence wait unnamed: the pump parks INFINITE on a
-// stripe semaphore, so a sampler reads the semaphore handle, never the
-// dependency tag the fence manager hashes. This probe patches one guest call
-// site (the fence-wait entry), and from a chosen hit on captures the call's
-// registers and walks the fence manager's own tag table, so the boot names
-// the tag and expected value of every wait it parks on, including the last.
+// The hit-count watcher answers execution counts only. This probe patches one
+// guest call site named by environment, and from a chosen hit on captures the
+// call's registers and reads an env-supplied offset list, so a boot names the
+// values the watched call reads without the probe carrying any title layout of
+// its own. The fixed-layout structure dumps the first revision carried were
+// retired in #497: the offset list is the only structure read path.
 //
 // Opt-in by environment, passive otherwise. One site, one env var of its own:
 // the hit-count watcher keeps
@@ -33,10 +31,13 @@
 //   BLACKWALL_GUEST_REGPROBE=<rva-hex>[:<from-hit>[:<dump>[:<offset-list>]]]
 //
 //   rva        guest RVA of the patched byte, hex.
-//   from-hit   decimal threshold; dumps print from this hit on. Default 1, and
-//              anything below 1 is clamped to 1 (so 0 means every hit).
+//   from-hit   decimal threshold; hits from this one on are captured. Default
+//              1, and anything below 1 is clamped to 1 (so 0 means every hit).
 //   dump       0 or 1. Default 1. Any other value refuses the install; it used
-//              to disable dumps in silence.
+//              to disable dumps in silence. The fixed-layout dumps this field
+//              gated were retired in #497, so it changes no output; it stays
+//              in the grammar so the historical forms and the offset-list
+//              field position are unchanged.
 //   offset-list a bounded list of <reg>+<off> pairs, each read as one guarded
 //              qword at every hit and printed after the register line. Pairs
 //              are separated by `,` or `;`, the offset is hex with `0x`
