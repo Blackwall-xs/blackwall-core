@@ -403,6 +403,8 @@ constexpr uint32_t VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER = 44;
 constexpr uint32_t VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER = 45;
 [[maybe_unused]] constexpr uint32_t VK_STRUCTURE_TYPE_MEMORY_BARRIER = 46;
 constexpr uint32_t VK_STRUCTURE_TYPE_SURFACE_KHR_CREATE_INFO = 1000009000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR = 1000004000u;
+constexpr uint32_t VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR = 1000006000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR = 1000001000u;
 constexpr uint32_t VK_STRUCTURE_TYPE_PRESENT_INFO_KHR = 1000001001u;
 constexpr uint32_t VK_STRUCTURE_TYPE_RENDERING_INFO = 1000044000u;
@@ -903,6 +905,24 @@ struct VkSurfaceKHRCreateInfo {
     void* hwnd = nullptr;
 };
 
+// Minimal X11 surface create info (VK_KHR_xlib_surface), zero X11 header dependency.
+struct VkXlibSurfaceCreateInfoKHR {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkFlags flags = 0;
+    void* dpy = nullptr;
+    unsigned long window = 0;
+};
+
+// Minimal Wayland surface create info (VK_KHR_wayland_surface), zero Wayland header dependency.
+struct VkWaylandSurfaceCreateInfoKHR {
+    uint32_t sType = 0;
+    const void* pNext = nullptr;
+    VkFlags flags = 0;
+    void* display = nullptr;
+    void* surface = nullptr;
+};
+
 struct VkExtent2D {
     uint32_t width = 0;
     uint32_t height = 0;
@@ -1148,7 +1168,10 @@ using PFN_vkCmdDrawIndexedIndirect = void(VKAPI_PTR*)(VkCommandBuffer, VkBuffer,
 using PFN_vkCmdPushConstants = void(VKAPI_PTR*)(VkCommandBuffer, VkPipelineLayout, uint32_t, uint32_t, uint32_t, const void*);
 using PFN_vkDestroySurfaceKHR = void(VKAPI_PTR*)(VkInstance, VkSurfaceKHR, const void*);
 using PFN_vkCreateSurfaceKHR = VkResult(VKAPI_PTR*)(VkInstance, const VkSurfaceKHRCreateInfo*, const void*, VkSurfaceKHR*);
-using PFN_vkGetPhysicalDeviceSurfaceSupportKHR = VkResult(VKAPI_PTR*)(VkPhysicalDevice, uint32_t, VkSurfaceKHR, VkBool32*);
+using PFN_vkCreateXlibSurfaceKHR = VkResult(VKAPI_PTR*)(VkInstance, const VkXlibSurfaceCreateInfoKHR*, const void*, VkSurfaceKHR*);
+using PFN_vkCreateWaylandSurfaceKHR = VkResult(VKAPI_PTR*)(VkInstance, const VkWaylandSurfaceCreateInfoKHR*, const void*, VkSurfaceKHR*);
+using PFN_vkGetPhysicalDeviceSurfaceSupportKHR = VkResult(VKAPI_PTR*)(VkPhysicalDevice, uint32_t,
+                                                                    VkSurfaceKHR, VkBool32*);
 using PFN_vkGetPhysicalDeviceSurfaceFormatsKHR = VkResult(VKAPI_PTR*)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, VkSurfaceFormatKHR*);
 using PFN_vkGetPhysicalDeviceSurfacePresentModesKHR = VkResult(VKAPI_PTR*)(VkPhysicalDevice, VkSurfaceKHR, uint32_t*, VkPresentModeKHR*);
 using PFN_vkCreateSwapchainKHR = VkResult(VKAPI_PTR*)(VkDevice, const VkSwapchainCreateInfoKHR*, const void*, VkSwapchainKHR*);
@@ -1247,6 +1270,8 @@ struct VulkanBackend::Impl {
     PFN_vkCmdPushConstants cmd_push_constants = nullptr;
     PFN_vkCreateSurfaceKHR create_surface = nullptr;
     PFN_vkDestroySurfaceKHR destroy_surface = nullptr;
+    PFN_vkCreateXlibSurfaceKHR create_xlib_surface = nullptr;
+    PFN_vkCreateWaylandSurfaceKHR create_wayland_surface = nullptr;
     PFN_vkGetPhysicalDeviceSurfacePresentModesKHR get_present_modes = nullptr;
     PFN_vkCreateSwapchainKHR create_swapchain = nullptr;
     PFN_vkDestroySwapchainKHR destroy_swapchain = nullptr;
@@ -1370,6 +1395,8 @@ Status VulkanBackend::Initialize() {
     std::vector<const char*> enabled_inst_exts;
     bool has_surface_ext = false;
     bool has_platform_surface_ext = false;
+    bool has_xlib_surface_ext = false;
+    bool has_wayland_surface_ext = false;
     if (enum_inst_exts) {
         uint32_t inst_ext_count = 0;
         if (enum_inst_exts(nullptr, &inst_ext_count, nullptr) == VK_SUCCESS && inst_ext_count > 0) {
@@ -1383,6 +1410,13 @@ Status VulkanBackend::Initialize() {
                 if (std::strcmp(ext.extensionName, "VK_KHR_win32_surface") == 0) {
                     has_platform_surface_ext = true;
                 }
+#else
+                if (std::strcmp(ext.extensionName, "VK_KHR_xlib_surface") == 0) {
+                    has_xlib_surface_ext = true;
+                }
+                if (std::strcmp(ext.extensionName, "VK_KHR_wayland_surface") == 0) {
+                    has_wayland_surface_ext = true;
+                }
 #endif
             }
         }
@@ -1392,6 +1426,13 @@ Status VulkanBackend::Initialize() {
 #if defined(_WIN32)
         if (has_platform_surface_ext) {
             enabled_inst_exts.push_back("VK_KHR_win32_surface");
+        }
+#else
+        if (has_xlib_surface_ext) {
+            enabled_inst_exts.push_back("VK_KHR_xlib_surface");
+        }
+        if (has_wayland_surface_ext) {
+            enabled_inst_exts.push_back("VK_KHR_wayland_surface");
         }
 #endif
     }
@@ -1560,12 +1601,17 @@ Status VulkanBackend::Initialize() {
 #if defined(_WIN32)
     presentation_supported_ = has_surface_ext && has_platform_surface_ext && has_swapchain_ext;
 #else
-    presentation_supported_ = has_surface_ext && has_swapchain_ext;
+    presentation_supported_ = has_surface_ext && (has_xlib_surface_ext || has_wayland_surface_ext) && has_swapchain_ext;
 #endif
     if (presentation_supported_) {
 #if defined(_WIN32)
         impl_->create_surface = reinterpret_cast<PFN_vkCreateSurfaceKHR>(
             load("vkCreateWin32SurfaceKHR"));
+#else
+        impl_->create_xlib_surface = reinterpret_cast<PFN_vkCreateXlibSurfaceKHR>(
+            load("vkCreateXlibSurfaceKHR"));
+        impl_->create_wayland_surface = reinterpret_cast<PFN_vkCreateWaylandSurfaceKHR>(
+            load("vkCreateWaylandSurfaceKHR"));
 #endif
         impl_->destroy_surface = reinterpret_cast<PFN_vkDestroySurfaceKHR>(
             load("vkDestroySurfaceKHR"));
@@ -4145,8 +4191,56 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
         return Status::Error(StatusCode::DeviceError, "vkCreateWin32KHRSurface failed");
     }
 #else
-    return Status::Error(StatusCode::NotImplemented,
-                         "the swap chain needs the platform's surface extension");
+    // Linux: build a VkSurfaceKHR from desc.window through VK_KHR_xlib_surface
+    // (desc.window is an X11 Window, opened with XOpenDisplay(nullptr)) or
+    // VK_KHR_wayland_surface (desc.window is a wl_surface*).
+    if (!impl.create_xlib_surface && !impl.create_wayland_surface) {
+        return Status::Error(StatusCode::DeviceError,
+                             "no Vulkan Linux surface creation function loaded");
+    }
+    if (desc.window == nullptr) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "the swap chain has no window");
+    }
+    if (impl.create_xlib_surface) {
+        // Open the default X11 display without linking libX11 at compile time.
+        using PFN_XOpenDisplay = void*(VKAPI_PTR*)();
+        auto* xlib = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
+        if (xlib) {
+            auto xopen_display = reinterpret_cast<PFN_XOpenDisplay>(
+                dlsym(xlib, "XOpenDisplay"));
+            if (xopen_display) {
+                void* dpy = xopen_display(nullptr);
+                if (dpy) {
+                    VkXlibSurfaceCreateInfoKHR sci{};
+                    sci.sType = VK_STRUCTURE_TYPE_XLIB_SURFACE_CREATE_INFO_KHR;
+                    sci.dpy = dpy;
+                    sci.window = reinterpret_cast<unsigned long>(desc.window);
+                    if (impl.create_xlib_surface(impl.instance, &sci, nullptr,
+                                                 &surface) != VK_SUCCESS ||
+                        !surface) {
+                        return Status::Error(StatusCode::DeviceError,
+                                             "vkCreateXlibSurfaceKHR failed");
+                    }
+                }
+            }
+        }
+    }
+    if (!surface && impl.create_wayland_surface) {
+        VkWaylandSurfaceCreateInfoKHR sci{};
+        sci.sType = VK_STRUCTURE_TYPE_WAYLAND_SURFACE_CREATE_INFO_KHR;
+        sci.surface = desc.window;
+        if (impl.create_wayland_surface(impl.instance, &sci, nullptr, &surface) !=
+                VK_SUCCESS ||
+            !surface) {
+            return Status::Error(StatusCode::DeviceError,
+                                 "vkCreateWaylandSurfaceKHR failed");
+        }
+    }
+    if (!surface) {
+        return Status::Error(StatusCode::DeviceError,
+                             "could not create a Vulkan surface for the window");
+    }
 #endif
 
     // The console's swap chain: the FIFO presentation mode always exists,
