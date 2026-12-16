@@ -70,7 +70,7 @@ int main() {
         "c:/programdata/intel/microcodecache/cache.bin"));
     SX_REQUIRE(!IsDriverShaderCachePath(""));
     SX_REQUIRE(!IsDriverShaderCachePath(
-        "e:/games/some title/data/textures.pak"));
+        "g:/games/some title/data/textures.pak"));
     SX_REQUIRE(!IsDriverShaderCachePath(
         "c:/windows/system32/amdxx64.dll"));
     SX_REQUIRE(!IsDriverShaderCachePath(
@@ -186,7 +186,7 @@ int main() {
     // what it plans; a failed application is counted and the pass goes on.
     {
         std::vector<TrimViewInfo> views;
-        views.push_back(MappedView("e:/games/title/textures.pak", 64 * 1024 * 1024));
+        views.push_back(MappedView("g:/games/title/textures.pak", 64 * 1024 * 1024));
         views.push_back(MappedView("c:/x/dxcache/cache.bin", 8 * 1024 * 1024));
         views.push_back(MappedView("c:/x/dxcache/tiny.bin", kPageSize));
         views.push_back(MappedView("c:/x/nv_cache/cache.bin", 12 * 1024 * 1024));
