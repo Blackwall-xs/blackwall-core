@@ -6,15 +6,40 @@
 #include <cstring>
 
 #include "blackwall/runtime/av_trace.h"
+#include "blackwall/runtime/impact_counter.h"
 #include <iostream>
 
 #if defined(_WIN32)
 #include <windows.h>
 #endif
+#if defined(_WIN32) && defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 namespace blackwall {
 
 namespace {
+
+// The generated trampoline subtracts 0x48 bytes and then calls the dispatch
+// entry, so the guest's return address sits at this frame's own return-address
+// slot plus 0x50 (0x48 shadow space plus the 8-byte return the trampoline's
+// call pushed). The layout is emitted by AllocateStub below; a change there
+// must change this offset with it.
+//
+// Issue #423: this read runs on every stub call, before Dispatch looks at the
+// BLACKWALL_IMPACT_STATS gate, because Dispatch needs the callsite whenever the
+// gate is on. The cost with the gate off is one stack load and one more
+// argument in the call; the counter itself does nothing.
+#if defined(_WIN32) && defined(_MSC_VER)
+uintptr_t GuestCallsiteFromTrampoline() {
+    const uintptr_t* frame = reinterpret_cast<const uintptr_t*>(_AddressOfReturnAddress());
+    return frame[0x50u / sizeof(uintptr_t)];
+}
+#else
+uintptr_t GuestCallsiteFromTrampoline() {
+    return 0;
+}
+#endif
 
 extern "C" uint64_t ScarlettxStubDispatchEntry(void* table_ptr,
                                                uint32_t stub_id,
@@ -23,7 +48,7 @@ extern "C" uint64_t ScarlettxStubDispatchEntry(void* table_ptr,
     if (!table) {
         return 0;
     }
-    return table->Dispatch(stub_id, args4);
+    return table->Dispatch(stub_id, args4, GuestCallsiteFromTrampoline());
 }
 
 void WriteU32LE(uint8_t* dst, uint32_t v) {
@@ -174,13 +199,15 @@ Status StubThunkTable::AllocateStub(const std::string& dll_name,
 #endif
 }
 
-uint64_t StubThunkTable::Dispatch(uint32_t stub_id, const uint64_t* args4) {
+uint64_t StubThunkTable::Dispatch(uint32_t stub_id, const uint64_t* args4,
+                                  uintptr_t caller_address) {
     std::string dll;
     std::string sym;
     uint16_t ord = 0;
     bool by_ord = false;
     uint64_t ret = 0;
     uint64_t hits = 0;
+    uint64_t call_args[4] = {0, 0, 0, 0};
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -193,6 +220,7 @@ uint64_t StubThunkTable::Dispatch(uint32_t stub_id, const uint64_t* args4) {
         if (args4) {
             for (int i = 0; i < 4; ++i) {
                 rec.last_args[i] = args4[i];
+                call_args[i] = args4[i];
             }
         }
         dll = rec.dll_name;
@@ -200,6 +228,11 @@ uint64_t StubThunkTable::Dispatch(uint32_t stub_id, const uint64_t* args4) {
         ord = rec.ordinal;
         by_ord = rec.by_ordinal;
         ret = rec.return_value;
+    }
+
+    if (ImpactStatsEnabled()) {
+        const std::string who = dll + "!" + (by_ord ? ("#" + std::to_string(ord)) : sym);
+        RecordImpact(ImpactKind::StubExport, who, caller_address, call_args, 4);
     }
 
     if (hits == 1 || verbose_logging_) {

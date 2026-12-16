@@ -65,6 +65,7 @@
 #include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
+#include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
 // The GPU clamping pass of stage D3: the arguments a title's compute shader
@@ -379,6 +380,31 @@ void RecordVtableProbe(uint32_t interface_kind, uint32_t slot) {
     VtableSlotTelemetry& entry = g_vtable_slot_telemetry[interface_kind][slot];
     entry.calls.fetch_add(1, std::memory_order_relaxed);
     entry.last_sequence.store(sequence, std::memory_order_relaxed);
+}
+
+// Issue #423: the impact counter's view of one COM slot fallback. It is gated on
+// `BLACKWALL_IMPACT_STATS`, so a run without the switch only pays the cached
+// gate test. The caller address is normalized to a guest or host RVA by the
+// counter; the first three slot arguments are kept as the site's key arguments.
+constexpr uint32_t kImpactNotImplemented = 0x80004001u;
+constexpr uint32_t kImpactInvalidArgument = 0x80070057u;
+
+void RecordSlotImpactNamed(const std::string& interface_name, uint32_t slot, uint32_t result,
+                           uintptr_t caller_address, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    if (!blackwall::ImpactStatsEnabled()) return;
+    const blackwall::ImpactKind kind =
+        result == kImpactInvalidArgument ? blackwall::ImpactKind::ComSlotInvalidArg
+                                         : blackwall::ImpactKind::ComSlotNotImpl;
+    const std::string name = interface_name + "::vtable[" + std::to_string(slot) + "]";
+    const uint64_t args[3] = {static_cast<uint64_t>(a1), static_cast<uint64_t>(a2),
+                              static_cast<uint64_t>(a3)};
+    blackwall::RecordImpact(kind, name, caller_address, args, 3);
+}
+
+void RecordSlotImpact(const char* interface_name, uint32_t slot, uint32_t result,
+                      uintptr_t caller_address, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    if (!blackwall::ImpactStatsEnabled()) return;
+    RecordSlotImpactNamed(std::string(interface_name), slot, result, caller_address, a1, a2, a3);
 }
 
 // One command the runner recorded, in the shape the ABI hands out. It is kept
@@ -1816,6 +1842,8 @@ intptr_t BLACKWALL_GDK_CALLBACK OutputProxyRelease(void* self, uintptr_t, uintpt
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK OutputProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxIDXGIOutput", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         // Formatted into a local buffer and written with one call, for the same
         // reason the device's traced slot is: std::cerr's hex/dec manipulators
@@ -1992,6 +2020,8 @@ intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* /*self*/, uintptr_
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxIDXGIAdapter", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIAdapter::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -2423,6 +2453,9 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetGPUStart(void* self, uintptr_t a
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxID3D12DescriptorHeap", static_cast<uint32_t>(Slot),
+                     kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12DescriptorHeap::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -2514,6 +2547,8 @@ intptr_t BLACKWALL_GDK_CALLBACK FenceProxySignal(void* self, uintptr_t val, uint
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK FenceProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxID3D12Fence", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Fence::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -2581,6 +2616,9 @@ intptr_t BLACKWALL_GDK_CALLBACK AllocProxyReset(void* self, uintptr_t, uintptr_t
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK AllocProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxID3D12CommandAllocator", static_cast<uint32_t>(Slot),
+                     kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandAllocator::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -2799,6 +2837,13 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjSetName(void* self, uintptr_t name_ptr,
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjTracedSlot(void* self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    if (blackwall::ImpactStatsEnabled()) {
+        auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
+        const char* kind = obj ? obj->kind : "Object";
+        RecordSlotImpactNamed(std::string("XboxID3D12") + kind, static_cast<uint32_t>(Slot),
+                              kImpactNotImplemented,
+                              reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+    }
     if (TraceEnabled()) {
         auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12" << obj->kind << "::vtable[" << Slot
@@ -4322,6 +4367,8 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK HeapTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxID3D12Heap", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Heap::vtable[" << Slot << "](a1=0x" << std::hex << a1
                   << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
@@ -7106,6 +7153,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetHeapProperties(
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxID3D12Resource", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Resource::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -9433,7 +9482,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWriteValueImmediate(
     void* self, uintptr_t address, uintptr_t value, uintptr_t word) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (!obj || !ExtendedSlotsEnabled()) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!obj) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, 85u);
+        RecordSlotImpact("XboxID3D12GraphicsCommandList", 85u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), address, value,
+                         word);
+        return static_cast<intptr_t>(E_NOTIMPL);
+    }
     d3d12x::BottomOfPipeCommand command;
     switch (static_cast<uint32_t>(word)) {
         case kConsoleWord64:
@@ -9470,7 +9526,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitOnAddress(
     void* self, uintptr_t address, uintptr_t value, uintptr_t word) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
-    if (!obj || !ExtendedSlotsEnabled()) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!obj) return static_cast<intptr_t>(E_NOTIMPL);
+    if (!ExtendedSlotsEnabled()) {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, 86u);
+        RecordSlotImpact("XboxID3D12GraphicsCommandList", 86u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), address, value,
+                         word);
+        return static_cast<intptr_t>(E_NOTIMPL);
+    }
     d3d12x::BottomOfPipeCommand command;
     command.op = static_cast<uint32_t>(word) == kConsoleWord64 ? d3d12x::BottomOfPipeOp::Wait64
                                                               : d3d12x::BottomOfPipeOp::Wait32;
@@ -9497,6 +9560,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t
     // Stage CORE-E3: an extended command-list slot, counted and answered
     // `E_NOTIMPL`.
     RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot));
+    RecordSlotImpact("XboxID3D12GraphicsCommandList", static_cast<uint32_t>(Slot),
+                     kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::ostringstream line;
         line << "[Blackwall][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
@@ -10698,6 +10764,9 @@ template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     // Stage CORE-E3: an extended queue slot, counted and answered `E_NOTIMPL`.
     RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE, static_cast<uint32_t>(Slot));
+    RecordSlotImpact("XboxID3D12CommandQueue", static_cast<uint32_t>(Slot),
+                     kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -13422,6 +13491,8 @@ intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppA
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordSlotImpact("XboxIDXGIDevice", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::vtable[" << Slot
                   << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
@@ -13790,6 +13861,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, ui
     // before the trace line so the count is right whether or not tracing is on,
     // and it answers `E_NOTIMPL` rather than forwarding anything to the host.
     RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, static_cast<uint32_t>(Slot));
+    RecordSlotImpact("XboxID3D12Device", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
         uintptr_t norm_ret = 0;
 #if defined(_WIN32)
@@ -14558,6 +14631,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedPipelineState(
     *out = nullptr;
     if (!ExtendedSlotsEnabled()) {
         RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 81u);
+        RecordSlotImpact("XboxID3D12Device", 81u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), pBase, pOverrides,
+                         overrideCount);
         return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
     }
     auto* base = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pBase);
@@ -14582,7 +14658,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedPipelineState(
     }
     if (plan.action == d3d12x::DerivedPipelineAction::Refuse) {
         std::cerr << "[Blackwall][d3d12_xs] CreateDerivedPipelineState: " << plan.diagnostic << "\n";
-        return static_cast<intptr_t>(request.has_base ? E_NOTIMPL : E_INVALIDARG);
+        const int32_t refusal = request.has_base ? E_NOTIMPL : E_INVALIDARG;
+        RecordSlotImpact("XboxID3D12Device", 81u, static_cast<uint32_t>(refusal),
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), pBase, pOverrides,
+                         overrideCount);
+        return static_cast<intptr_t>(refusal);
     }
     if (plan.action == d3d12x::DerivedPipelineAction::ReuseBase) {
         // The base object is the state the title asked for.
@@ -14633,6 +14713,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedGraphicsPipelineStateX(
     *out = nullptr;
     if (!ExtendedSlotsEnabled()) {
         RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 86u);
+        RecordSlotImpact("XboxID3D12Device", 86u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), pBase, pOverrides,
+                         overrideCount);
         return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
     }
     auto* base = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(pBase);
@@ -14655,7 +14738,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedGraphicsPipelineStateX(
     if (plan.action == d3d12x::DerivedPsoAction::Refuse) {
         std::cerr << "[Blackwall][d3d12_xs] CreateDerivedGraphicsPipelineStateX: "
                   << plan.diagnostic << "\n";
-        return static_cast<intptr_t>(request.has_base ? E_NOTIMPL : E_INVALIDARG);
+        const int32_t refusal = request.has_base ? E_NOTIMPL : E_INVALIDARG;
+        RecordSlotImpact("XboxID3D12Device", 86u, static_cast<uint32_t>(refusal),
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), pBase, pOverrides,
+                         overrideCount);
+        return static_cast<intptr_t>(refusal);
     }
     if (plan.action == d3d12x::DerivedPsoAction::ReuseBase) {
         // The base object is the state the title asked for.
@@ -14668,6 +14755,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDerivedGraphicsPipelineStateX(
         // pointer the rebuild reads is gone with a base that released early.
         std::cerr << "[Blackwall][d3d12_xs] CreateDerivedGraphicsPipelineStateX: the base "
                      "state's kept description is gone\n";
+        RecordSlotImpact("XboxID3D12Device", 86u, static_cast<uint32_t>(E_NOTIMPL),
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), pBase, pOverrides,
+                         overrideCount);
         return static_cast<intptr_t>(E_NOTIMPL);
     }
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = base->graphics_state->desc;
@@ -14695,6 +14785,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateX(
 #if defined(_WIN32)
     if (!ExtendedSlotsEnabled()) {
         RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 82u);
+        RecordSlotImpact("XboxID3D12Device", 82u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), pDesc, riid, ppPso);
         return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
     }
     if (TraceEnabled()) {
@@ -14721,6 +14813,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyAllocateUploadMemory(
     out->gpu_address = 0;
     if (!ExtendedSlotsEnabled()) {
         RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 83u);
+        RecordSlotImpact("XboxID3D12Device", 83u, kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), bytes, alignment,
+                         pOut);
         return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
     }
     UploadSlabSet* slabs = obj->UploadMemory();
