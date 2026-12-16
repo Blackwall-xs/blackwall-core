@@ -7,9 +7,9 @@
 //
 // What has to hold for the sampler to be worth trusting on a stalled boot:
 //
-//   * the sample text carries the watchdog header (the six globals and the two
-//     worker-pool flags) and one line per walked thread with the innermost rip
-//     as a guest RVA;
+//   * the sample text carries the timestamp header and one line per walked
+//     thread with the innermost rip as a guest RVA, and the header reads no
+//     fixed guest global;
 //   * the interval answers 0 with the switch absent, so the sampler never runs
 //     unless the run asked for it;
 //   * the sync-object trace hooks are pass-through: the real host API runs,
@@ -95,16 +95,27 @@ int main() {
         SX_REQUIRE(buffer[bytes] == '\0');
         const std::string text(buffer, bytes);
         SX_REQUIRE(text.find("[Blackwall][tsample] t=") == 0);
-        // The header names the watchdog's own globals, so a sample alone says
-        // where the countdown stands.
-        SX_REQUIRE(text.find("pause=") != std::string::npos);
-        SX_REQUIRE(text.find("repub=") != std::string::npos);
-        SX_REQUIRE(text.find("scan=") != std::string::npos);
-        SX_REQUIRE(text.find("pub=") != std::string::npos);
-        SX_REQUIRE(text.find("stop=") != std::string::npos);
-        SX_REQUIRE(text.find("handler=") != std::string::npos);
-        SX_REQUIRE(text.find("worker_flag=") != std::string::npos);
-        SX_REQUIRE(text.find("worker_gate=") != std::string::npos);
+        // The header line carries the timestamp and nothing else: the fixed
+        // guest addresses that used to follow it are gone.
+        const size_t newline = text.find('\n');
+        SX_REQUIRE(newline != std::string::npos);
+        const std::string header = text.substr(0, newline);
+        const std::string prefix = "[Blackwall][tsample] t=";
+        SX_REQUIRE(header.size() > prefix.size() + 3);
+        SX_REQUIRE(header.compare(0, prefix.size(), prefix) == 0);
+        SX_REQUIRE(header.compare(header.size() - 3, 3, " ms") == 0);
+        const std::string stamp =
+            header.substr(prefix.size(), header.size() - prefix.size() - 3);
+        SX_REQUIRE(!stamp.empty());
+        SX_REQUIRE(stamp.find_first_not_of("0123456789") == std::string::npos);
+        SX_REQUIRE(text.find("pause=") == std::string::npos);
+        SX_REQUIRE(text.find("repub=") == std::string::npos);
+        SX_REQUIRE(text.find("scan=") == std::string::npos);
+        SX_REQUIRE(text.find("pub=") == std::string::npos);
+        SX_REQUIRE(text.find("stop=") == std::string::npos);
+        SX_REQUIRE(text.find("handler=") == std::string::npos);
+        SX_REQUIRE(text.find("worker_flag=") == std::string::npos);
+        SX_REQUIRE(text.find("worker_gate=") == std::string::npos);
         // At least the calling thread's line, with the rip as a guest RVA
         // (the test binary is a host image, so the innermost rip prints raw;
         // the field itself is what the format promises).
