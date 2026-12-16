@@ -13796,12 +13796,12 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
     vtbl[14] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
     vtbl[15] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
-    vtbl[16] = &QueueProxySignal;    // +0x80, observed
+    vtbl[16] = &QueueProxySignal;    // +0x80, observed slot
     vtbl[17] = &QueueProxyWait;
     vtbl[18] = &QueueProxyGetTimestampFrequency;
     vtbl[19] = &QueueProxyGetClockCalibration;
     vtbl[20] = &QueueProxyGetDesc;
-    vtbl[32] = &QueueProxyPresentX;  // +0x100, observed
+    vtbl[32] = &QueueProxyPresentX;  // +0x100, observed slot
     // The same pair two slots further on, at the later table's 0x118/0x120: the
     // submission a later kit's title makes instead of slot 10, and the switch
     // beside it.

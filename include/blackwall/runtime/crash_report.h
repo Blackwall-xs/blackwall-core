@@ -31,8 +31,9 @@ inline constexpr uintptr_t kGuestLimit = 0x148000000ull;
 
 // The runner's own main module sits at its load base and extends at most this
 // far past it. An address inside that span belongs to the host executable, not
-// to the guest window above, and a caller or trace return there is reported as
-// an offset from the host base.
+// to the guest window above. A caller there (`impact_counter.cpp`) is reported
+// as an offset from the host base; a trace return there (`d3d12_xs_shim.cpp`)
+// is folded into the guest window as kGuestBase plus that same offset.
 inline constexpr uintptr_t kMainModuleSpan = 0x20000000ull;
 
 // Installs the reporter. `context` names the run the crash belongs to and is
