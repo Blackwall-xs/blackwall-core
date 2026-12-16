@@ -128,6 +128,7 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12x_pso_store.cpp
     src/gpu/barrier_scope.cpp
     src/gpu/gpu_state_shadow.cpp
+    src/gpu/root_binding.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
@@ -1191,6 +1192,11 @@ blackwall_enable_warnings(test_i401_barrier_scope)
 # every clear/use sequence up to length five.
 blackwall_add_test(test_i345_gpu_state_shadow tests/test_i345_gpu_state_shadow.cpp)
 blackwall_enable_warnings(test_i345_gpu_state_shadow)
+# i402: direct root-signature binding promotion, the exact same-list pending
+# write overlap check, and the bounded cross-list constant buffer pool. Every
+# layer is a decision over plain values, so the whole set runs without a device.
+blackwall_add_test(test_i402_root_binding tests/test_i402_root_binding.cpp)
+blackwall_enable_warnings(test_i402_root_binding)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
@@ -1243,6 +1249,9 @@ blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 # i345: the state shadow and resolve table are warning-clean on their own, so
 # they opt into the strict flags even though blackwall_core as a whole does not.
 blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)
+# i402: the root binding and constant buffer pool layer is warning-clean on its
+# own, so it opts into the strict flags as well.
+blackwall_enable_warnings_for_source(src/gpu/root_binding.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with
