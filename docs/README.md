@@ -8,7 +8,7 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | Contributors | Access, core rules, licensing, cite-never-copy, branch names, PR classes |
 | [../SECURITY.md](../SECURITY.md) | Everyone | How to report a vulnerability, and the security scope of the runner |
 | [plan/README.md](plan/README.md) | Everyone | The planning record: master plan, glossary, ADRs, reverse-engineering studies and the closed task files, with where each came from |
-| [PROVENANCE.md](PROVENANCE.md) | Everyone, before touching inherited code | Where the tree came from, the ScarlettX base, what the authorisation covers and does not, and what a contributor may not copy |
+| [PROVENANCE.md](PROVENANCE.md) | Everyone, before touching inherited code | Where the tree came from, the licence, what it covers and does not, and what a contributor may not copy |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Core & shim developers | Repository layout, PE64/IAT/Zen 2 VEH execution flow, all 18 DLL shims, 14 `QueryApiImpl` tables, D3D12.X, DXR, shaders, audio, and Vulkan bridge |
 | [ROADMAP.md](ROADMAP.md) | Contributors & maintainers | Completed Tier 1 & Tier 2 milestones, Tier 3 progress, and honest remaining AAA gaps |
 | [XMEM_MAPPING.md](XMEM_MAPPING.md) | Core & memory developers | N4 XMem identity mapping: 64 KiB PFNs, 2 MiB clusters, per-adapter D3D12 heap plan, and page-op metrics |

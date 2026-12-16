@@ -12,7 +12,7 @@
 // silent version drift.
 //
 // The core language decision is ADR 0001 (docs/plan/adr/0001-cplusplus-core-language.md):
-// C++20, adapted from ScarlettX.
+// C++20, Blackwall's own core, GPL-3.0-or-later.
 #pragma once
 
 #ifndef BLACKWALL_VERSION_MAJOR

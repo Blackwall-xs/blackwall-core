@@ -18,7 +18,7 @@ adrs: [0001-cplusplus-core-language]
 
 ## What to build
 
-Initialize the Blackwall core repository (`Blackwall-xs/blackwall-core`) as the runner codebase: C++20/CMake build, GPL-3.0-or-later license, project structure, build configuration, CI workflow, and basic scaffolding. The core is adapted from ScarlettX per ADR 0001. This is the foundation for all stage 3 runner work.
+Initialize the Blackwall core repository (`Blackwall-xs/blackwall-core`) as the runner codebase: C++20/CMake build, GPL-3.0-or-later license, project structure, build configuration, CI workflow, and basic scaffolding. Blackwall's own core, per ADR 0001. This is the foundation for all stage 3 runner work.
 
 ## Scope
 

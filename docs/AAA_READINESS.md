@@ -8,7 +8,7 @@
 
 > **What the percentages cover, and what they do not.** Every phase below scores
 > the scaffolding that exists in this tree and is exercised by the synthetic test
-> suite, in three parts: the inherited ScarlettX base, the shim and translation
+> suite, in three parts: Blackwall's own core, the shim and translation
 > modules written on top of it, and the unit/integration tests that exercise
 > both. It is not a score for a commercial title running. **No title boots,
 > draws and stays playable on this runner today**, no frame-rate figure for one

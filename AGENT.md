@@ -3,7 +3,7 @@
 **Updated:** 2026-12-05  
 **Repository:** `Blackwall-xs/blackwall-core` (GPL-3.0-or-later)  
 **Default Branch:** `main` (branch from `origin/main`; this guide pins no commit)  
-**Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4). The ScarlettX base authorisation covers that base only, never another project (see `docs/PROVENANCE.md`).  
+**Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4). Blackwall's core authorisation covers this repository only, never another project (see `docs/PROVENANCE.md`).  
 **Planning Record:** in this tree, under `docs/plan/` (plan, glossary, studies `E1`–`E6`, ADRs `0001`–`0004`). The planning repository `Blackwall-xs/blackwall-plan-tasks` was folded in and is archived; see `docs/plan/README.md`
 
 ---

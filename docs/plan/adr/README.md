@@ -26,7 +26,7 @@ What this makes easier, harder or impossible.
 
 | ADR | Title | Status |
 |---|---|---|
-| 0001 | C++ as core language (ScarlettX base) | accepted |
+| 0001 | C++ as core language (Blackwall core) | accepted |
 | 0002 | Reading third-party material as reference | accepted |
 | 0003 | A native runner, no published build, access by invitation | accepted |
 | 0004 | XMem per-range memory policy | accepted |
