@@ -2,6 +2,9 @@
 #include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_sections_detail.h"
+#if defined(_WIN32)
+#include "blackwall/loader/console_insn.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -39,6 +42,20 @@ namespace blackwall {
 namespace {
 
 constexpr uint64_t kGranularity = kXMemPageBytes;
+
+// Issue #404: test hook that forces the identity-copy-fallback mapping mode so
+// the non-exact release path can be exercised on an exact host. False by
+// default, which leaves the platform's own answer untouched.
+std::atomic<bool> g_force_copy_fallback_for_test{false};
+
+// Issue #404: the VirtualQuery permission cache is keyed by a global epoch, and
+// every mapping change this engine makes bumps it so a cached committed-region
+// answer cannot outlive the mapping that backed it.
+void InvalidateHostPermissionCache() noexcept {
+#if defined(_WIN32)
+    console_insn::InvalidatePermissionCache();
+#endif
+}
 
 // Rounds a size up to alignment. Returns false instead of wrapping below the
 // requested size when value is close to the top of the address space.
@@ -403,37 +420,54 @@ Status XMemPhysicalPageStore::AllocatePages(size_t page_count, std::vector<XMemP
 }
 
 Status XMemPhysicalPageStore::FreePages(const std::vector<XMemPfn>& pfns) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    // Validate and clear in one pass so a repeated PFN is caught by the same
-    // check as an unallocated one: the first clear makes the second lookup
-    // fail. Nothing is counted or freed until every PFN is known good, and a
-    // rejected call puts the cleared bits back.
-    std::vector<XMemPfn> cleared;
-    cleared.reserve(pfns.size());
-    for (XMemPfn pfn : pfns) {
-        if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
-            for (XMemPfn done : cleared) {
-                clusters_[done / kXMemClusterPages].used_mask |= 1u << (done % kXMemClusterPages);
+    std::vector<detail::XMemSectionBacking> to_close;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // Validate and clear in one pass so a repeated PFN is caught by the same
+        // check as an unallocated one: the first clear makes the second lookup
+        // fail. Nothing is counted or freed until every PFN is known good, and a
+        // rejected call puts the cleared bits back.
+        std::vector<XMemPfn> cleared;
+        cleared.reserve(pfns.size());
+        for (XMemPfn pfn : pfns) {
+            if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
+                for (XMemPfn done : cleared) {
+                    clusters_[done / kXMemClusterPages].used_mask |= 1u << (done % kXMemClusterPages);
+                }
+                return Status::Error(StatusCode::InvalidArgument, "PFN is outside the page store");
             }
-            return Status::Error(StatusCode::InvalidArgument, "PFN is outside the page store");
-        }
-        const size_t cluster = pfn / kXMemClusterPages;
-        const uint32_t bit = 1u << (pfn % kXMemClusterPages);
-        if ((clusters_[cluster].used_mask & bit) == 0) {
-            for (XMemPfn done : cleared) {
-                clusters_[done / kXMemClusterPages].used_mask |= 1u << (done % kXMemClusterPages);
+            const size_t cluster = pfn / kXMemClusterPages;
+            const uint32_t bit = 1u << (pfn % kXMemClusterPages);
+            if ((clusters_[cluster].used_mask & bit) == 0) {
+                for (XMemPfn done : cleared) {
+                    clusters_[done / kXMemClusterPages].used_mask |= 1u << (done % kXMemClusterPages);
+                }
+                return Status::Error(StatusCode::InvalidArgument, "PFN is not allocated or is repeated in this call");
             }
-            return Status::Error(StatusCode::InvalidArgument, "PFN is not allocated or is repeated in this call");
+            clusters_[cluster].used_mask &= ~bit;
+            cleared.push_back(pfn);
         }
-        clusters_[cluster].used_mask &= ~bit;
-        cleared.push_back(pfn);
+        used_pages_ -= cleared.size();
+        for (XMemPfn pfn : cleared) {
+            const size_t cluster = pfn / kXMemClusterPages;
+            if (clusters_[cluster].used_mask == 0 && clusters_[cluster].section) {
+                // Issue #404: a section that emptied is closed off the store
+                // lock, on the bounded background release queue.
+                detail::XMemSectionBacking backing;
+                backing.section = clusters_[cluster].section;
+                backing.path = std::move(clusters_[cluster].section_path);
+                to_close.push_back(std::move(backing));
+                clusters_[cluster].section = nullptr;
+                clusters_[cluster].section_path.clear();
+            }
+        }
     }
-    used_pages_ -= cleared.size();
-    for (XMemPfn pfn : cleared) {
-        const size_t cluster = pfn / kXMemClusterPages;
-        if (clusters_[cluster].used_mask == 0) {
-            ReleaseSectionLocked(cluster);
-        }
+    // Issue #404: the section is closed after the store lock is dropped, so the
+    // close and the file removal never stall another page operation. It stays
+    // synchronous here because a caller that just emptied a cluster relies on
+    // the section file being gone when FreePages returns.
+    for (detail::XMemSectionBacking& backing : to_close) {
+        detail::CloseSectionBacking(backing);
     }
     return Status::Ok();
 }
@@ -815,11 +849,18 @@ bool XMemVirtualAllocator::DropPageView(uintptr_t address, bool exact_view) noex
 }
 
 bool XMemVirtualAllocator::ExactHostVaSupported() noexcept {
+    if (g_force_copy_fallback_for_test.load(std::memory_order_relaxed)) {
+        return false;
+    }
 #if defined(_WIN32)
     return MappingApi().exact();
 #else
     return false;
 #endif
+}
+
+void XMemVirtualAllocator::SetForceCopyFallbackForTest(bool force) noexcept {
+    g_force_copy_fallback_for_test.store(force, std::memory_order_relaxed);
 }
 
 const char* XMemVirtualAllocator::MappingModeName() noexcept {
@@ -984,6 +1025,7 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
             next_va_ = base + aligned_size;
         }
         *out_va = reinterpret_cast<void*>(base);
+        InvalidateHostPermissionCache();
         return Status::Ok();
     }
     return Status::Error(StatusCode::OutOfMemory, "Could not reserve an identity range");
@@ -1051,6 +1093,7 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
     binding.owned = owned;
     pages_[address] = binding;
     pfn_owners_[pfn] = address;
+    InvalidateHostPermissionCache();
     return Status::Ok();
 }
 
@@ -1102,6 +1145,7 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutc
     }
     pages_.erase(it);
     pfn_owners_.erase(binding.pfn);
+    InvalidateHostPermissionCache();
     return Status::Ok();
 }
 
@@ -1128,6 +1172,7 @@ void XMemVirtualAllocator::ForgetBinding(uintptr_t address) {
     // second address alias it.
     pfn_owners_.erase(binding.pfn);
     pages_.erase(it);
+    InvalidateHostPermissionCache();
 }
 
 Status XMemVirtualAllocator::RollbackBinding(uintptr_t address, detail::XMemFrameOutcome* outcome) {
@@ -1454,77 +1499,94 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
     if (!va) {
         return Status::Error(StatusCode::InvalidArgument, "Release needs an address");
     }
-    TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
-    ScopedOpTimer timer(metrics_, XMemPageOp::Release);
-
-    const uintptr_t address = reinterpret_cast<uintptr_t>(va);
-    // The whole reservation is dropped, so any address inside it selects it and
-    // not only the base. Matching the base alone would report NotFound for a
-    // release by an interior address, which the contract promises to accept.
-    auto region_it = regions_.upper_bound(address);
-    if (region_it == regions_.begin()) {
-        return Status::Error(StatusCode::NotFound, "Release address is not inside a reservation");
-    }
-    --region_it;
-    if (address < region_it->second.base ||
-        address >= region_it->second.base + region_it->second.size) {
-        return Status::Error(StatusCode::NotFound, "Release address is not inside a reservation");
-    }
-    const Region region = region_it->second;
-    // Release always drops the whole reservation, whatever size says; the
-    // argument is accepted for symmetry with Decommit.
-    (void)size;
-
-    std::vector<detail::XMemFrameOutcome> outcomes;
+    // Issue #404: the bookkeeping runs under the allocator lock and the platform
+    // teardown runs after it, off the lock and on the bounded release queue
+    // where the path allows it. A caller can therefore allocate while another
+    // thread's reservation is still being returned to the system.
+    Region region{};
     Status first_error = Status::Ok();
-    for (auto it = pages_.lower_bound(region.base);
-         it != pages_.end() && it->first < region.base + region.size;) {
-        const uintptr_t page = it->first;
-        detail::XMemFrameOutcome outcome;
-        const Status unbound = UnbindPage(page, &outcome);
-        outcomes.push_back(outcome);
-        if (!unbound.ok()) {
-            // The reservation is going away regardless, so the binding is
-            // dropped. Its frame stays out of the free list through the outcome
-            // below: a failed unbind means a platform view of the frame may
-            // still be mapped at this address, and the store must never hand out
-            // a frame an address still holds. The frame stays allocated and is
-            // never reissued, on every host. What the address space does depends
-            // on the path. On an exact-host reservation the release below fails
-            // on this address as well, so the placeholder and its reservation
-            // are not released and the address range leaks with the frame. On a
-            // non-exact region the release below succeeds, and on Linux the
-            // munmap succeeds: both reclaim the address space and leave only the
-            // frame allocated. Either way it is a bounded leak in an already
-            // failing teardown, taken over a frame that two addresses would
-            // alias.
-            if (first_error.ok()) {
-                first_error = unbound;
+    {
+        TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
+        ScopedOpTimer timer(metrics_, XMemPageOp::Release);
+
+        const uintptr_t address = reinterpret_cast<uintptr_t>(va);
+        // The whole reservation is dropped, so any address inside it selects it and
+        // not only the base. Matching the base alone would report NotFound for a
+        // release by an interior address, which the contract promises to accept.
+        auto region_it = regions_.upper_bound(address);
+        if (region_it == regions_.begin()) {
+            return Status::Error(StatusCode::NotFound, "Release address is not inside a reservation");
+        }
+        --region_it;
+        if (address < region_it->second.base ||
+            address >= region_it->second.base + region_it->second.size) {
+            return Status::Error(StatusCode::NotFound, "Release address is not inside a reservation");
+        }
+        region = region_it->second;
+        // Release always drops the whole reservation, whatever size says; the
+        // argument is accepted for symmetry with Decommit.
+        (void)size;
+
+        std::vector<detail::XMemFrameOutcome> outcomes;
+        for (auto it = pages_.lower_bound(region.base);
+             it != pages_.end() && it->first < region.base + region.size;) {
+            const uintptr_t page = it->first;
+            detail::XMemFrameOutcome outcome;
+            const Status unbound = UnbindPage(page, &outcome);
+            outcomes.push_back(outcome);
+            if (!unbound.ok()) {
+                // The reservation is going away regardless, so the binding is
+                // dropped. Its frame stays out of the free list through the outcome
+                // below: a failed unbind means a platform view of the frame may
+                // still be mapped at this address, and the store must never hand out
+                // a frame an address still holds. The frame stays allocated and is
+                // never reissued, on every host. What the address space does depends
+                // on the path. On an exact-host reservation the release below fails
+                // on this address as well, so the placeholder and its reservation
+                // are not released and the address range leaks with the frame. On a
+                // non-exact region the release below succeeds, and on Linux the
+                // munmap succeeds: both reclaim the address space and leave only the
+                // frame allocated. Either way it is a bounded leak in an already
+                // failing teardown, taken over a frame that two addresses would
+                // alias.
+                if (first_error.ok()) {
+                    first_error = unbound;
+                }
+                ForgetBinding(page);
             }
-            ForgetBinding(page);
+            it = pages_.lower_bound(region.base);
         }
-        it = pages_.lower_bound(region.base);
-    }
-    const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
-    if (!to_free.empty()) {
-        const Status freed = store_.FreePages(to_free);
-        if (first_error.ok() && !freed.ok()) {
-            first_error = freed;
+        const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
+        if (!to_free.empty()) {
+            const Status freed = store_.FreePages(to_free);
+            if (first_error.ok() && !freed.ok()) {
+                first_error = freed;
+            }
         }
+        regions_.erase(region_it);
     }
 
 #if defined(_WIN32)
     if (region.exact) {
+        // Placeholders are released synchronously off the allocator lock: the
+        // address itself is part of the reservation contract, so the next
+        // Reserve at the same hint must see it free when Release returns.
         for (uintptr_t p = region.base; p < region.base + region.size; p += kGranularity) {
             ReleasePlaceholder(p);
         }
     } else {
+        // Issue #404 review fix: a non-exact reservation is released
+        // synchronously off the allocator lock, exactly like the exact
+        // placeholder path. The region is already erased from regions_, so a
+        // queued VirtualFree would leave the range reserved in the OS while
+        // the allocator no longer saw it: Reserve at the same hint would fail
+        // and ChooseFreeVa could hand out an address inside a pending free.
         VirtualFree(reinterpret_cast<void*>(region.base), 0, MEM_RELEASE);
     }
 #else
     munmap(reinterpret_cast<void*>(region.base), region.size);
 #endif
-    regions_.erase(region_it);
+    InvalidateHostPermissionCache();
     return first_error;
 }
 
@@ -2125,6 +2187,37 @@ namespace {
 
 constexpr uint64_t kRegistryFrameBytes = kXMemPageBytes;
 
+// The shards whose 1 GiB buckets `[base, base + size)` touches. A range that
+// spans at least the whole 32-shard cycle is held in every shard; a small one
+// is held only in the one or two buckets it covers.
+std::vector<uint32_t> RegistryShardsForRange(uint64_t base, uint64_t size) {
+    std::vector<uint32_t> shards;
+    if (size == 0) {
+        return shards;
+    }
+    const uint64_t first_bucket = base >> XMemPageRegistry::kShardShift;
+    uint64_t last_bucket = first_bucket;
+    if (size - 1 > std::numeric_limits<uint64_t>::max() - base) {
+        last_bucket = std::numeric_limits<uint64_t>::max() >> XMemPageRegistry::kShardShift;
+    } else {
+        last_bucket = (base + size - 1) >> XMemPageRegistry::kShardShift;
+    }
+    if (last_bucket - first_bucket + 1 >= XMemPageRegistry::kShardCount) {
+        for (uint32_t i = 0; i < XMemPageRegistry::kShardCount; ++i) {
+            shards.push_back(i);
+        }
+        return shards;
+    }
+    for (uint64_t bucket = first_bucket; bucket <= last_bucket; ++bucket) {
+        const uint32_t index = static_cast<uint32_t>(bucket & (XMemPageRegistry::kShardCount - 1));
+        if (std::find(shards.begin(), shards.end(), index) == shards.end()) {
+            shards.push_back(index);
+        }
+    }
+    std::sort(shards.begin(), shards.end());
+    return shards;
+}
+
 }  // namespace
 
 XMemPageRegistry::XMemPageRegistry() = default;
@@ -2133,14 +2226,28 @@ Status XMemPageRegistry::Register(uint64_t base, uint64_t size, uint32_t kind, b
     if (size == 0) {
         return Status::Error(StatusCode::InvalidArgument, "A registered range names its bytes");
     }
-    XMemRegisteredRange range;
-    range.base = base;
-    range.size = size;
-    range.pages = (size + kRegistryFrameBytes - 1) / kRegistryFrameBytes;
-    range.kind = kind;
-    range.gpu_visible = gpu_visible;
-    std::lock_guard<std::mutex> lock(mutex_);
-    ranges_[base] = range;
+    auto record = std::make_shared<XMemRegisteredRange>();
+    record->base = base;
+    record->size = size;
+    record->pages = (size + kRegistryFrameBytes - 1) / kRegistryFrameBytes;
+    record->kind = kind;
+    record->gpu_visible = gpu_visible;
+    const std::vector<uint32_t> targets = RegistryShardsForRange(base, size);
+    // A replacement may have spanned other shards, so every shard is locked in
+    // ascending order and the old base is erased from all of them before the
+    // new record is placed in the shards it covers.
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(kShardCount);
+    for (uint32_t i = 0; i < kShardCount; ++i) {
+        locks.emplace_back(shards_[i].mutex);
+    }
+    for (Shard& shard : shards_) {
+        shard.ranges.erase(base);
+    }
+    const std::shared_ptr<const XMemRegisteredRange> shared = record;
+    for (uint32_t index : targets) {
+        shards_[index].ranges[base] = shared;
+    }
     return Status::Ok();
 }
 
@@ -2161,28 +2268,42 @@ Status XMemPageRegistry::RegisterPages(uint64_t base,
         return Status::Error(StatusCode::InvalidArgument,
                              "A frame table covers exactly the pages of its range");
     }
-    XMemRegisteredRange range;
-    range.base = base;
-    range.size = size;
-    range.pages = (size + kRegistryFrameBytes - 1) / kRegistryFrameBytes;
-    range.kind = kind;
-    range.gpu_visible = gpu_visible;
-    range.frame_bytes = frame_bytes;
-    range.frames = frames;
-    std::lock_guard<std::mutex> lock(mutex_);
-    ranges_[base] = std::move(range);
+    auto record = std::make_shared<XMemRegisteredRange>();
+    record->base = base;
+    record->size = size;
+    record->pages = (size + kRegistryFrameBytes - 1) / kRegistryFrameBytes;
+    record->kind = kind;
+    record->gpu_visible = gpu_visible;
+    record->frame_bytes = frame_bytes;
+    record->frames = frames;
+    const std::vector<uint32_t> targets = RegistryShardsForRange(base, size);
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(kShardCount);
+    for (uint32_t i = 0; i < kShardCount; ++i) {
+        locks.emplace_back(shards_[i].mutex);
+    }
+    for (Shard& shard : shards_) {
+        shard.ranges.erase(base);
+    }
+    const std::shared_ptr<const XMemRegisteredRange> shared = record;
+    for (uint32_t index : targets) {
+        shards_[index].ranges[base] = shared;
+    }
     return Status::Ok();
 }
 
 XMemPfn XMemPageRegistry::PageFrame(uint64_t va) const {
-    std::lock_guard<std::mutex> lock(mutex_);
+    // The range covering `va` was placed in `va`'s own shard because it touches
+    // that 1 GiB bucket, so the hot read takes one shard's lock and no other.
+    const Shard& shard = shards_[ShardIndexFor(va)];
+    std::lock_guard<std::mutex> lock(shard.mutex);
     // A range registered by address alone has no frames, and the walk goes to the
     // range before it, because a page belongs to the last range that starts at or
     // below it and covers it.
-    auto it = ranges_.upper_bound(va);
-    while (it != ranges_.begin()) {
+    auto it = shard.ranges.upper_bound(va);
+    while (it != shard.ranges.begin()) {
         --it;
-        const XMemRegisteredRange& range = it->second;
+        const XMemRegisteredRange& range = *it->second;
         if (range.frames.empty() || range.frame_bytes == 0 || va < range.base) {
             continue;
         }
@@ -2199,29 +2320,64 @@ XMemPfn XMemPageRegistry::PageFrame(uint64_t va) const {
 }
 
 Status XMemPageRegistry::Unregister(uint64_t base) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (ranges_.erase(base) == 0) {
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(kShardCount);
+    for (uint32_t i = 0; i < kShardCount; ++i) {
+        locks.emplace_back(shards_[i].mutex);
+    }
+    size_t erased = 0;
+    for (Shard& shard : shards_) {
+        erased += shard.ranges.erase(base);
+    }
+    if (erased == 0) {
         return Status::Error(StatusCode::NotFound, "No range is registered at that base");
     }
     return Status::Ok();
 }
 
 void XMemPageRegistry::Clear() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ranges_.clear();
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(kShardCount);
+    for (uint32_t i = 0; i < kShardCount; ++i) {
+        locks.emplace_back(shards_[i].mutex);
+    }
+    for (Shard& shard : shards_) {
+        shard.ranges.clear();
+    }
 }
 
 size_t XMemPageRegistry::Count() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return ranges_.size();
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(kShardCount);
+    for (uint32_t i = 0; i < kShardCount; ++i) {
+        locks.emplace_back(shards_[i].mutex);
+    }
+    // A range held in several shards is one range, so the count dedupes by base.
+    std::set<uint64_t> bases;
+    for (const Shard& shard : shards_) {
+        for (const auto& entry : shard.ranges) {
+            bases.insert(entry.first);
+        }
+    }
+    return bases.size();
 }
 
 XMemPageRegistrySnapshot XMemPageRegistry::Snapshot() const {
+    std::vector<std::unique_lock<std::mutex>> locks;
+    locks.reserve(kShardCount);
+    for (uint32_t i = 0; i < kShardCount; ++i) {
+        locks.emplace_back(shards_[i].mutex);
+    }
+    std::map<uint64_t, const XMemRegisteredRange*> unique;
+    for (const Shard& shard : shards_) {
+        for (const auto& entry : shard.ranges) {
+            unique.emplace(entry.first, entry.second.get());
+        }
+    }
     XMemPageRegistrySnapshot snapshot;
-    std::lock_guard<std::mutex> lock(mutex_);
-    snapshot.ranges = ranges_.size();
-    for (const auto& entry : ranges_) {
-        const XMemRegisteredRange& range = entry.second;
+    snapshot.ranges = unique.size();
+    for (const auto& entry : unique) {
+        const XMemRegisteredRange& range = *entry.second;
         snapshot.bytes += range.size;
         snapshot.pages += range.pages;
         if (range.gpu_visible) {

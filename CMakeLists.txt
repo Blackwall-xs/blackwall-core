@@ -76,9 +76,18 @@ endfunction()
 
 enable_testing()
 
+# The XMA2 decoder's AVX2 stage is compiled with AVX2 enabled on MSVC; the
+# runtime dispatch in xma2_decoder.cpp only calls it when the host supports it,
+# and the scalar path stays the bit-exact fallback. Other compilers use the
+# per-function target attribute in xma2_avx2.cpp.
+if(MSVC)
+    set_source_files_properties(src/shims/xma2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
+
 # Core emulator static library
 add_library(blackwall_core STATIC
     src/core/status.cpp
+    src/core/atomic_write.cpp
     src/core/memory_hotspots.cpp
     src/core/thread_placement.cpp
     src/core/thread_priority.cpp
@@ -101,6 +110,7 @@ add_library(blackwall_core STATIC
     src/kernel/xmem_mapping.cpp
     src/kernel/xmem_sections.cpp
     src/kernel/xmem_dirty_watch.cpp
+    src/kernel/xmem_release_queue.cpp
     src/kernel/xmem_section_promotion.cpp
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
@@ -118,6 +128,7 @@ add_library(blackwall_core STATIC
     src/gpu/d3d12x_pso_store.cpp
     src/gpu/barrier_scope.cpp
     src/gpu/gpu_state_shadow.cpp
+    src/gpu/root_binding.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
     src/gpu/dirty_diff.cpp
@@ -145,6 +156,7 @@ add_library(blackwall_core STATIC
     src/gpu/rdna2_lifter.cpp
     src/gpu/dxil_validator.cpp
     src/gpu/dxil_batch.cpp
+    src/gpu/structural_validators.cpp
     src/gpu/dxil_lifted_dump.cpp
     src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
@@ -160,6 +172,7 @@ add_library(blackwall_core STATIC
     src/gpu/pso_signature_coverage.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
+    src/gpu/present_recovery.cpp
     src/gpu/frame_gen_hooks.cpp
     src/gpu/submission_split.cpp
     src/gpu/fence_wait.cpp
@@ -196,6 +209,7 @@ add_library(blackwall_core STATIC
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
+    src/runtime/memory_telemetry.cpp
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
     src/runtime/diagnose_command.cpp
@@ -277,7 +291,7 @@ set_target_properties(xg_xs PROPERTIES PREFIX "" OUTPUT_NAME "xg_xs")
 target_link_libraries(xg_xs PRIVATE blackwall_core)
 target_compile_definitions(xg_xs PRIVATE BLACKWALL_BUILDING_XG_XS=1)
 
-add_library(AcpHal SHARED src/shims/acphal_shim.cpp src/shims/xma2_decoder.cpp)
+add_library(AcpHal SHARED src/shims/acphal_shim.cpp src/shims/xma2_decoder.cpp src/shims/xma2_avx2.cpp)
 set_target_properties(AcpHal PROPERTIES PREFIX "" OUTPUT_NAME "AcpHal")
 target_link_libraries(AcpHal PRIVATE blackwall_core)
 target_compile_definitions(AcpHal PRIVATE BLACKWALL_BUILDING_ACPHAL=1)
@@ -288,7 +302,8 @@ add_library(xapu SHARED
     src/shims/opus_range.cpp
     src/shims/opus_celt_tables.cpp
     src/shims/opus_celt.cpp
-    src/shims/xma2_decoder.cpp)
+    src/shims/xma2_decoder.cpp
+    src/shims/xma2_avx2.cpp)
 set_target_properties(xapu PROPERTIES PREFIX "" OUTPUT_NAME "xapu")
 target_link_libraries(xapu PRIVATE blackwall_core)
 target_compile_definitions(xapu PRIVATE BLACKWALL_BUILDING_XAPU=1)
@@ -346,7 +361,7 @@ add_library(av_trace_probe SHARED src/shims/av_trace_probe.cpp)
 set_target_properties(av_trace_probe PROPERTIES PREFIX "" OUTPUT_NAME "av_trace_probe")
 target_link_libraries(av_trace_probe PRIVATE blackwall_core)
 
-add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xma2_decoder.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
+add_library(xaudio2_9 SHARED src/shims/xaudio2_shim.cpp src/shims/xma2_decoder.cpp src/shims/xma2_avx2.cpp src/shims/xaudio2_guest.cpp src/shims/xaudio2_null_output.cpp src/shims/xaudio2_9.def)
 set_target_properties(xaudio2_9 PROPERTIES PREFIX "" OUTPUT_NAME "xaudio2_9")
 target_link_libraries(xaudio2_9 PRIVATE blackwall_core)
 target_compile_definitions(xaudio2_9 PRIVATE BLACKWALL_BUILDING_XAUDIO2=1)
@@ -917,6 +932,12 @@ blackwall_enable_warnings(test_f55_copyqueue_async_alias_writewatch)
 # take no host call, so the whole test runs wherever the library builds.
 blackwall_add_test(test_f80_hierarchical_writewatch tests/test_f80_hierarchical_writewatch.cpp)
 blackwall_enable_warnings(test_f80_hierarchical_writewatch)
+# Issue #404: the 3-level 64 KiB PageBits radix table, the 16-slot committed
+# region cache and its epoch invalidation, the 32-way sharded page registry, the
+# 16-way sharded counters and indices and the bounded background release queue.
+# Device-free and portable, so the test runs wherever the library builds.
+blackwall_add_test(test_i404_xmem_sharding tests/test_i404_xmem_sharding.cpp)
+blackwall_enable_warnings(test_i404_xmem_sharding)
 # N6 readiness gate: the synthetic pipeline test drives the gate on its own
 # clock, so boot-to-ready is measured without a title and without sleeping.
 blackwall_add_test(test_readiness_gate tests/test_readiness_gate.cpp)
@@ -962,6 +983,7 @@ blackwall_enable_warnings(test_xmem_filebacked_veh)
 blackwall_enable_warnings(test_xmem_gpu_sync)
 blackwall_enable_warnings_for_source(src/kernel/xmem_sections.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_dirty_watch.cpp)
+blackwall_enable_warnings_for_source(src/kernel/xmem_release_queue.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 # F77: the content-addressed mip upload deduplication store is portable too -
@@ -985,6 +1007,7 @@ if(NOT WIN32)
         src/kernel/xmem_mapping.cpp
         src/kernel/xmem_sections.cpp
         src/kernel/xmem_dirty_watch.cpp
+        src/kernel/xmem_release_queue.cpp
         src/kernel/xmem_section_promotion.cpp
         src/core/memory_hotspots.cpp
         src/core/status.cpp
@@ -1174,6 +1197,11 @@ blackwall_enable_warnings(test_i401_barrier_scope)
 # every clear/use sequence up to length five.
 blackwall_add_test(test_i345_gpu_state_shadow tests/test_i345_gpu_state_shadow.cpp)
 blackwall_enable_warnings(test_i345_gpu_state_shadow)
+# i402: direct root-signature binding promotion, the exact same-list pending
+# write overlap check, and the bounded cross-list constant buffer pool. Every
+# layer is a decision over plain values, so the whole set runs without a device.
+blackwall_add_test(test_i402_root_binding tests/test_i402_root_binding.cpp)
+blackwall_enable_warnings(test_i402_root_binding)
 # Issue #406: the detile scratch arena pool (16 MiB arenas, VRAM-aware burst
 # cap, wave batching and idle trimming), the 4-level VRAM pressure ladder with
 # the idle spare heap release, the in-place update fallback retention, the
@@ -1234,6 +1262,9 @@ blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 # i345: the state shadow and resolve table are warning-clean on their own, so
 # they opt into the strict flags even though blackwall_core as a whole does not.
 blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)
+# i402: the root binding and constant buffer pool layer is warning-clean on its
+# own, so it opts into the strict flags as well.
+blackwall_enable_warnings_for_source(src/gpu/root_binding.cpp)
 blackwall_add_test(test_rt_pipeline tests/test_rt_pipeline.cpp)
 target_link_libraries(test_rt_pipeline PRIVATE d3d12_xs)
 # D4: the GPU-side geometry sanitization lives in a header the shim builds with
@@ -1360,6 +1391,15 @@ target_link_libraries(test_chad_convolve PRIVATE chad)
 blackwall_add_test(test_acphal_heap tests/test_acphal_heap.cpp)
 target_link_libraries(test_acphal_heap PRIVATE AcpHal)
 
+# Issue #408: the atomic persistence retry, the periodic memory telemetry
+# format, the exclusive-fullscreen recovery classifier, and the AVX2 XMA2
+# stages checked bit-for-bit against the scalar reference. The decoder is
+# compiled into the test as well as the audio DLLs so the test can drive the
+# dispatch override directly.
+blackwall_add_test(test_i408_hardening tests/test_i408_hardening.cpp)
+target_sources(test_i408_hardening PRIVATE src/shims/xma2_decoder.cpp src/shims/xma2_avx2.cpp)
+blackwall_enable_warnings(test_i408_hardening)
+
 blackwall_add_test(test_shader_pipeline tests/test_shader_pipeline.cpp)
 target_link_libraries(test_shader_pipeline PRIVATE d3d12_xs)
 blackwall_add_test(test_rdna2_cfg tests/test_rdna2_cfg.cpp)
@@ -1375,8 +1415,19 @@ blackwall_add_test(test_i351_dxil_refusals tests/test_i351_dxil_refusals.cpp)
 blackwall_enable_warnings(test_i351_dxil_refusals)
 blackwall_add_test(test_i356_offline_validation tests/test_i356_offline_validation.cpp)
 blackwall_enable_warnings(test_i356_offline_validation)
+# #347: table-driven structural validators for DXIL bitcode/metadata tables and
+# the DXBC plus pipeline-cache record blocks. Library code exercised by the unit
+# test; no runtime path calls them yet. Pure data walks: no device, no validator
+# and no host API behind them.
+blackwall_add_test(test_i347_structural_validators tests/test_i347_structural_validators.cpp)
+blackwall_enable_warnings(test_i347_structural_validators)
+blackwall_enable_warnings_for_source(src/gpu/structural_validators.cpp)
 blackwall_add_test(test_i355_declared_by_use tests/test_i355_declared_by_use.cpp)
 blackwall_enable_warnings(test_i355_declared_by_use)
+# #403: early depth recovery, s_buffer_load coalescing, failed-translation
+# state reset, memory-safe cache writes and explicit validator teardown.
+blackwall_add_test(test_i403_lifter_hardening tests/test_i403_lifter_hardening.cpp)
+blackwall_enable_warnings(test_i403_lifter_hardening)
 blackwall_add_test(test_rdna2_alu_parity tests/test_rdna2_alu_parity.cpp)
 blackwall_add_test(test_rdna2_f41_final tests/test_rdna2_f41_final.cpp)
 blackwall_enable_warnings(test_rdna2_f41_final)
@@ -1414,6 +1465,15 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+
+# #346: the software RDNA2 compute reference oracle. The clean-room step
+# executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers
+# against hand-computed references and, when dxil.dll and an adapter are
+# present, dispatches the lifted module of the same kernels (WARP first, then
+# the hardware adapter) and compares the buffers.
+blackwall_add_test(test_rdna2_ref_oracle tests/test_rdna2_ref_oracle.cpp)
+target_sources(test_rdna2_ref_oracle PRIVATE tests/rdna2_soft_oracle.cpp)
+blackwall_enable_warnings(test_rdna2_ref_oracle)
 
 # F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
 # and the validation matrix share is a header, so the two tests drive the

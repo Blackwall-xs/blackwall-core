@@ -2,13 +2,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "xma2_decoder.h"
+#include "xma2_avx2.h"
 #include "xma2_tables.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace blackwall::xma2 {
+
+namespace {
+
+std::atomic<int> g_avx2_override{-1};
+
+}  // namespace
+
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
+bool Avx2AccelerationActive() {
+    if (!avx2::CpuSupportsAvx2()) return false;
+    const int mode = g_avx2_override.load(std::memory_order_relaxed);
+    if (mode == 0) return false;
+    if (mode > 0) return true;
+    static const bool env_disabled = [] {
+        const char* value = std::getenv("BLACKWALL_XMA_NO_AVX2");
+        return value && value[0] != '\0' && value[0] != '0';
+    }();
+    return !env_disabled;
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
+void SetAvx2DispatchOverride(int mode) {
+    g_avx2_override.store(mode == 0 ? 0 : (mode > 0 ? 1 : -1), std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -354,7 +386,11 @@ void ImdctHalf(const float* input, size_t n, float* out, float scale) {
         re[to] = a * rot.pre_re[k] - b * rot.pre_im[k];
         im[to] = a * rot.pre_im[k] + b * rot.pre_re[k];
     }
-    rot.Butterflies(re, im, m);
+    if (Avx2AccelerationActive()) {
+        avx2::Butterflies(re, im, m, rot.twiddle_re.data(), rot.twiddle_im.data());
+    } else {
+        rot.Butterflies(re, im, m);
+    }
     for (size_t k = 0; k < m; ++k) {
         const double wr = re[k] * rot.post_re[k] - im[k] * rot.post_im[k];
         const double wi = re[k] * rot.post_im[k] + im[k] * rot.post_re[k];
@@ -379,7 +415,15 @@ const std::vector<float>& GetSineWindow(size_t n) {
     return w512;
 }
 
-void WindowOverlap(float* block, size_t block_len, const std::vector<float>& window) {
+}  // namespace
+
+namespace detail {
+
+void WindowOverlapBlock(float* block, size_t block_len, const float* window) {
+    if (Avx2AccelerationActive()) {
+        avx2::WindowOverlap(block, block_len, window);
+        return;
+    }
     const size_t half = block_len / 2;
     for (size_t k = 0; k < half; ++k) {
         const size_t i = k;
@@ -393,7 +437,11 @@ void WindowOverlap(float* block, size_t block_len, const std::vector<float>& win
     }
 }
 
-}  // namespace
+void ImdctHalfBlock(const float* input, size_t n, float* out, float scale) {
+    ImdctHalf(input, n, out, scale);
+}
+
+}  // namespace detail
 
 bool ParsePacketHeader(const uint8_t* data, size_t len, size_t index, PacketHeader& out) {
     if (!data || index > (len / kPacketBytes)) return false;
@@ -887,7 +935,7 @@ bool Decoder::Subframe(Bits& b) {
             start += (winlen - subframe_len) / 2;
             winlen = subframe_len;
         }
-        WindowOverlap(ch.out + start, winlen, GetSineWindow(winlen));
+        detail::WindowOverlapBlock(ch.out + start, winlen, GetSineWindow(winlen).data());
         ch.prev_block_len = subframe_len;
     }
 

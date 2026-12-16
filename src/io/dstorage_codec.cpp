@@ -7,6 +7,8 @@
 
 #include "blackwall/io/dstorage_codec.h"
 
+#include "blackwall/core/atomic_write.h"
+
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -706,19 +708,14 @@ bool EndsWithEntrySuffix(const std::string& name) {
 // name in the same directory and replaced under one call, so a reader sees the
 // old entry or the new one and never a torn one.
 bool ReplaceFileAtomically(const std::string& temp_path, const std::string& final_path) {
-#if defined(_WIN32)
-    const std::filesystem::path temp_fs(temp_path);
-    const std::filesystem::path final_fs(final_path);
-    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
-                       MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
-#endif
+    return blackwall::ReplaceFileWithRetry(temp_path, final_path).ok;
 }
 
 // A per-process counter, so two stores of the same entry from two threads cannot
 // pick the same temporary name.
-std::atomic<uint64_t> g_bcpack_cache_temp_counter{0};
+// Issue #404: a 16-way sharded index gives every temp file a unique name
+// without a shared atomic. It replaces the single process-wide counter.
+ShardedIndex g_bcpack_cache_temp_counter;
 
 bool WriteWholeFile(const std::string& path, const void* head, size_t head_bytes,
                     const void* payload, size_t payload_bytes) {
@@ -865,7 +862,8 @@ bool BcPackDecodeCache::StoreEntry(const std::string& path, uint64_t key, uint8_
     const std::filesystem::path final_path(path);
     char text[64] = {};
     std::snprintf(text, sizeof(text), "tmp-%016llx%s",
-                  static_cast<unsigned long long>(g_bcpack_cache_temp_counter.fetch_add(1)),
+                  static_cast<unsigned long long>(
+                      g_bcpack_cache_temp_counter.Next(ShardHint())),
                   kEntrySuffix);
     const std::string temp_path = (final_path.parent_path() / text).string();
     if (!WriteWholeFile(temp_path, &header, sizeof(header), payload.data(), payload.size())) {
@@ -891,43 +889,46 @@ Status BcPackDecodeCache::Decode(uint8_t bc_format, const void* src, size_t src_
     const std::string path = EntryPath(key);
     const Read read = path.empty() ? Read::kMiss : ReadEntry(path, key, bc_format, destination_capacity, out);
     if (read == Read::kHit) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.hits++;
+        hits_.Increment();
         return Status::Ok();
     }
     if (read == Read::kCorrupt) {
         // A refused entry is deleted and healed by the decode below: the source
         // is still the authority on what the blocks are.
         std::remove(path.c_str());
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.corrupt_rejections++;
+        corrupt_rejections_.Increment();
     }
     Status status = DsDecodeBcPackSource(bc_format, static_cast<const uint8_t*>(src), src_size,
                                          destination_capacity, out);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.misses++;
-    }
+    misses_.Increment();
     if (!status.ok()) return status;
     if (!path.empty() && StoreEntry(path, key, bc_format, destination_capacity, out)) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.stores++;
-        stats_.bytes_written += out.size();
+        stores_.Increment();
+        bytes_written_.Add(out.size());
     } else if (!path.empty()) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.write_failures++;
+        write_failures_.Increment();
     }
     return status;
 }
 
 BcPackCacheStats BcPackDecodeCache::Stats() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+    BcPackCacheStats stats;
+    stats.hits = hits_.Value();
+    stats.misses = misses_.Value();
+    stats.stores = stores_.Value();
+    stats.corrupt_rejections = corrupt_rejections_.Value();
+    stats.write_failures = write_failures_.Value();
+    stats.bytes_written = bytes_written_.Value();
+    return stats;
 }
 
 void BcPackDecodeCache::ResetStats() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stats_ = BcPackCacheStats{};
+    hits_.Reset();
+    misses_.Reset();
+    stores_.Reset();
+    corrupt_rejections_.Reset();
+    write_failures_.Reset();
+    bytes_written_.Reset();
 }
 
 void BcPackDecodeCache::Clear() {

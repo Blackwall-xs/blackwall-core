@@ -20,6 +20,8 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+
+#include "blackwall/core/sharded_counter.h"
 #include <vector>
 
 #include "blackwall/core/status.h"
@@ -204,7 +206,14 @@ class BcPackDecodeCache {
     std::mutex mutex_;
     std::string directory_;
     bool directory_resolved_ = false;
-    BcPackCacheStats stats_;
+    // Issue #404: the cache's hit/miss/store counters are 16-way sharded
+    // lock-free counters, so a cache hit never takes the directory mutex.
+    ShardedCounter<16> hits_;
+    ShardedCounter<16> misses_;
+    ShardedCounter<16> stores_;
+    ShardedCounter<16> corrupt_rejections_;
+    ShardedCounter<16> write_failures_;
+    ShardedCounter<16> bytes_written_;
 };
 
 }  // namespace blackwall::io

@@ -3,9 +3,12 @@
 
 #include "blackwall/gpu/drawn_pso_hotset.h"
 
+#include "blackwall/core/atomic_write.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <fstream>
+#include <string>
 #include <utility>
 
 namespace blackwall::gpu {
@@ -130,12 +133,11 @@ bool DrawnPsoHotset::Save(const std::string& path) const {
         std::lock_guard<std::mutex> lock(mutex_);
         hot = hot_;
     }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return false;
-    out << "# drawn-pipelines.txt - the graphics pipeline states a run drew with"
-           " (F57, issue #204).\n"
-        << "# One hash per line, sixteen hex digits; a state the run released"
-           " after writing its driver blob to disk carries the 'dropped' mark.\n";
+    std::string text =
+        "# drawn-pipelines.txt - the graphics pipeline states a run drew with"
+        " (F57, issue #204).\n"
+        "# One hash per line, sixteen hex digits; a state the run released"
+        " after writing its driver blob to disk carries the 'dropped' mark.\n";
     // Sorted, so the file a run writes is the file the same set writes again:
     // a diff of two runs' files is a diff of sets, not of hash maps.
     std::vector<std::uint64_t> hashes;
@@ -146,10 +148,10 @@ bool DrawnPsoHotset::Save(const std::string& path) const {
         HotsetEntry entry;
         entry.hash = hash;
         entry.dropped_once = hot[hash];
-        out << HotsetLine(entry) << "\n";
+        text += HotsetLine(entry);
+        text += "\n";
     }
-    out.flush();
-    return static_cast<bool>(out);
+    return blackwall::WriteFileAtomicWithRetry(path, text.data(), text.size()).ok;
 }
 
 bool DrawnPsoHotset::Load(const std::string& path) {

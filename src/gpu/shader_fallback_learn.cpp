@@ -3,6 +3,8 @@
 
 #include "blackwall/gpu/shader_fallback_learn.h"
 
+#include "blackwall/core/atomic_write.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -127,32 +129,11 @@ bool LearnedShaderFallback::Save(const std::string& path) const {
         WriteU32(bytes, static_cast<uint32_t>(entry.reason));
         WriteU32(bytes, entry.removals);
     }
-    // The bytes are written beside the file and moved over it, so a reader that
-    // opens the table while it is being learned either sees the old table or the
-    // new one, never half of either.
-    const std::filesystem::path temporary = target.string() + ".tmp";
-    {
-        std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
-        if (!file) return false;
-        file.write(reinterpret_cast<const char*>(bytes.data()),
-                   static_cast<std::streamsize>(bytes.size()));
-        file.flush();
-        if (!file) return false;
-    }
-    std::filesystem::rename(temporary, target, ec);
-    if (ec) {
-        // A platform that refuses to replace an existing file gets the old one
-        // removed first, which is the only window where no table exists at all.
-        ec.clear();
-        std::filesystem::remove(target, ec);
-        ec.clear();
-        std::filesystem::rename(temporary, target, ec);
-        if (ec) {
-            std::filesystem::remove(temporary, ec);
-            return false;
-        }
-    }
-    return true;
+    // The bytes are written beside the file and moved over it, retrying a
+    // transient antivirus or indexer lock on the target, so a reader that opens
+    // the table while it is being learned either sees the old table or the new
+    // one, never half of either.
+    return blackwall::WriteFileAtomicWithRetry(target.string(), bytes.data(), bytes.size()).ok;
 }
 
 bool LearnedShaderFallback::Record(uint64_t shader_hash, ShaderStallReason reason) {

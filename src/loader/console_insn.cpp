@@ -3,6 +3,7 @@
 
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/core/memory_hotspots.h"
+#include "blackwall/kernel/xmem_region_cache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -331,31 +332,22 @@ std::optional<uint64_t> FlushTarget(const uint8_t* code, size_t avail,
 
 // F75 (#221): one region's commit/protection answer, as VirtualQuery reports
 // it, kept per thread so a tight CLZERO loop stopped by the VEH emulator does
-// not pay a kernel round-trip per 64-byte line. The cached answer is only
-// used while the permission epoch is unchanged; the HLE VirtualAlloc /
-// VirtualProtect / VirtualFree hooks and the kernel memory manager bump the
-// epoch whenever a page's protection moves under it.
-struct PermissionRegion {
-    uintptr_t base = 0;
-    uintptr_t end = 0;  // exclusive
-    bool committed = false;
-    bool readable = false;
-    bool writable = false;
-};
-
-struct PermissionCache {
-    uint64_t epoch = 0;
-    PermissionRegion region{};
-    bool valid = false;
-};
-thread_local PermissionCache t_permission_cache{};
+// not pay a kernel round-trip per 64-byte line. Issue #404 widens the single
+// slot to the bounded 16-slot XMemCommittedRegionCache: a thread that alternates
+// between several regions hits one of the 16 cached answers instead of querying
+// every line. The cached answers are used only while the permission epoch is
+// unchanged; the HLE VirtualAlloc / VirtualProtect / VirtualFree hooks and the
+// kernel memory manager bump the epoch whenever a page's protection or mapping
+// moves under it, and a lookup in the new epoch drops every slot.
+using PermissionRegion = XMemRegionInfo;
+thread_local XMemCommittedRegionCache t_permission_cache{};
 
 bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
     const uint64_t epoch = g_permission_epoch.load(std::memory_order_acquire);
-    if (t_permission_cache.valid && t_permission_cache.epoch == epoch &&
-        va >= t_permission_cache.region.base && va < t_permission_cache.region.end) {
+    PermissionRegion region;
+    if (t_permission_cache.Lookup(va, epoch, region)) {
         g_permission_cache_hits.fetch_add(1, std::memory_order_relaxed);
-        *out = t_permission_cache.region;
+        *out = region;
         return true;
     }
     MEMORY_BASIC_INFORMATION mbi{};
@@ -367,7 +359,6 @@ bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
     if (queried == 0) {
         return false;
     }
-    PermissionRegion region;
     region.base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
     region.end = region.base + mbi.RegionSize;
     region.committed = (mbi.State == MEM_COMMIT);
@@ -375,9 +366,7 @@ bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
     region.readable = region.committed && !guarded && (mbi.Protect & PAGE_NOACCESS) == 0;
     region.writable = region.committed && !guarded &&
                       (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
-    t_permission_cache.epoch = epoch;
-    t_permission_cache.region = region;
-    t_permission_cache.valid = true;
+    t_permission_cache.Store(epoch, region);
     g_permission_cache_misses.fetch_add(1, std::memory_order_relaxed);
     *out = region;
     return true;
