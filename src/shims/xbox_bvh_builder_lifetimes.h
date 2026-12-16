@@ -294,8 +294,8 @@ public:
 
     // Publishes every staged generation recorded on the title's command list.
     // The builder never sees that list's fence, so the generation it replaces
-    // is held for kDeferredGenerations further recording calls instead, the
-    // same bound the shim holds its other caller-list resources for.
+    // is held for kDeferredGenerations complete further recording calls
+    // instead, then released at the start of the recording call after them.
     size_t PublishDeferred() {
         std::lock_guard<std::mutex> lock(mutex_);
         const size_t published = PublishLocked(true, 0);
@@ -483,8 +483,11 @@ private:
     void SweepLocked(uint64_t completed_fence) {
         size_t released = 0;
         for (auto it = retired_.begin(); it != retired_.end();) {
+            // A caller-list generation is held for kDeferredGenerations complete
+            // further recording calls and released at BeginCall of the call after
+            // them (call_ - release_call == kDeferredGenerations + 1).
             const bool ready = it->on_caller_list
-                                   ? (call_ - it->release_call >= kDeferredGenerations)
+                                   ? (call_ - it->release_call > kDeferredGenerations)
                                    : (it->fence_value != 0 && completed_fence >= it->fence_value);
             if (!ready) {
                 ++it;

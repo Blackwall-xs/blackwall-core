@@ -300,8 +300,10 @@ void RunGenerationChecks() {
 
     // 3. A caller-list publication replaces the live generation at once (the
     //    same list has to see the new address) and holds the one it replaced
-    //    for kDeferredGenerations recording calls before destroying it.
+    //    for kDeferredGenerations complete further recording calls, destroying
+    //    it at BeginCall of the recording call after them.
     {
+        bvh_rt::ResetRtDiagnostics();
         GenerationHarness h;
         h.store.BeginCall();
         FakeAs* first = h.Make(64);
@@ -310,14 +312,18 @@ void RunGenerationChecks() {
         for (uint64_t i = 0; i < bvh_rt::kDeferredGenerations; ++i) h.store.BeginCall();
         FakeAs* second = h.Make(64);
         h.store.Stage(0xA000, second, 64, true);
-        SX_REQUIRE(h.store.PublishDeferred() == 1u);
+        SX_REQUIRE(h.store.PublishDeferred() == 1u);  // retires the first here
         SX_REQUIRE(h.store.FindLive(0xA000, &found));
         SX_REQUIRE(found.result == second);
         SX_REQUIRE(h.Alive() == 2u);  // the replaced generation is held
         for (uint64_t i = 0; i < bvh_rt::kDeferredGenerations - 1; ++i) h.store.BeginCall();
         SX_REQUIRE(h.Alive() == 2u);
-        h.store.BeginCall();
+        h.store.BeginCall();  // the 16th further call: still held
+        SX_REQUIRE(h.Alive() == 2u);
+        SX_REQUIRE(bvh_rt::RtDiagnosticsSnapshot().structure_generations_released == 0u);
+        h.store.BeginCall();  // the 17th further call: released at its BeginCall
         SX_REQUIRE(h.Alive() == 1u);
+        SX_REQUIRE(bvh_rt::RtDiagnosticsSnapshot().structure_generations_released == 1u);
         std::printf("[test_dxr_rt_cache] generations: a caller-list replacement waits out "
                     "the deferred bound\n");
     }
@@ -388,6 +394,8 @@ void RunGenerationChecks() {
         SX_REQUIRE(h.store.Discard(0x600, 100));
         SX_REQUIRE(h.Alive() == 1u);
         for (uint64_t i = 0; i < bvh_rt::kDeferredGenerations; ++i) h.store.BeginCall();
+        SX_REQUIRE(h.Alive() == 1u);  // still held after 16 complete further calls
+        h.store.BeginCall();
         SX_REQUIRE(h.Alive() == 0u);
         std::printf("[test_dxr_rt_cache] generations: discard is release-gated\n");
     }
