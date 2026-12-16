@@ -19,11 +19,17 @@
 // wrong bytes: the caller compares the new rows against the kept staging bytes
 // before it reuses them, and a mismatch is treated as a miss.
 //
-// The store is safe to read from several threads: Lookup takes the shared
-// side of a std::shared_mutex, and insert, trim and compaction take the
-// exclusive side. The kept bytes and entry count are atomic counters, so the
-// background compaction can run in bounded slices (CompactSlice) and report
+// The store is safe to read from several threads: Lookup and LookupCopy take
+// the shared side of a std::shared_mutex, and insert, trim and compaction take
+// the exclusive side. The kept bytes and entry count are atomic counters, so
+// the background compaction can run in bounded slices (CompactSlice) and report
 // how much is kept without scanning the map.
+//
+// Lookup returns a borrowed pointer into the store; LookupCopy takes a copy by
+// value under the shared lock. A caller that can race a writer (an insert, trim,
+// compaction, clear or reconfigure on another thread) must use LookupCopy: the
+// borrowed pointer and the `retained` handle it names are only valid until the
+// next mutating call.
 //
 // The kept copies are bounded two ways. An LRU trim cap,
 // `BLACKWALL_KEPT_MIPS_MB`, evicts the least recently used entries when their
@@ -123,7 +129,25 @@ public:
                    MipDedupReleaseFn release = nullptr);
 
     // The kept mip for `key`, or null. A hit bumps the entry's LRU stamp.
+    //
+    // Lifetime: the returned pointer points at the store's own entry, and the
+    // `retained` handle it carries is owned by the store and handed to the
+    // release callback when the entry leaves. The pointer and `retained` are
+    // valid only until the next mutating call (Insert, Trim, CompactSlice,
+    // Clear or Configure) and must not be dereferenced while a writer can run:
+    // an eviction releases `retained` under the exclusive lock, so a reader
+    // holding the pointer past that point reads a freed entry. Use LookupCopy
+    // when another thread may mutate the store.
     const MipDedupEntry* Lookup(const MipContentKey& key);
+
+    // The kept mip for `key`, copied out by value under the shared lock, or
+    // false on a miss. A hit bumps the entry's LRU stamp and the copy carries
+    // the stamp this lookup observed in `out.last_use`. The entry fields in
+    // `out` stay valid after the lock is released, whatever a writer evicts
+    // afterwards; `out.retained` is still the store-owned handle, so the caller
+    // must not use it after the entry can have been evicted (a hit is only a
+    // safe reuse while no writer can evict that id).
+    bool LookupCopy(const MipContentKey& key, MipDedupEntry& out);
 
     // Keeps one fresh upload. The LRU entries are trimmed until the new bytes
     // fit the cap, the budget tracker (when one is bound) is charged the

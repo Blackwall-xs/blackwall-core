@@ -128,6 +128,27 @@ const MipDedupEntry* MipDedupStore::Lookup(const MipContentKey& key) {
     return nullptr;
 }
 
+bool MipDedupStore::LookupCopy(const MipContentKey& key, MipDedupEntry& out) {
+    // The copy is taken while the shared lock is held, so it names an entry
+    // that still exists and cannot be torn by a concurrent writer. Once the
+    // lock is released the copy's fields stay the caller's own.
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    lookups_.fetch_add(1, std::memory_order_relaxed);
+    for (auto& [id, stored] : entries_) {
+        (void)id;
+        if (stored.entry.key == key) {
+            const uint64_t stamp =
+                use_clock_.fetch_add(1, std::memory_order_relaxed) + 1;
+            stored.last_use.store(stamp, std::memory_order_relaxed);
+            hits_.fetch_add(1, std::memory_order_relaxed);
+            out = stored.entry;
+            out.last_use = stamp;
+            return true;
+        }
+    }
+    return false;
+}
+
 bool MipDedupStore::Insert(const MipContentKey& key, void* retained, uint64_t bytes) {
     if (retained == nullptr || bytes == 0) {
         refused_.fetch_add(1, std::memory_order_relaxed);

@@ -275,7 +275,7 @@ VramPressureLevel VramPressureLadder::Update(uint64_t used_bytes, uint64_t budge
     return level_;
 }
 
-bool VramPressureLadder::RegisterSpareHeap(uint64_t id, uint64_t bytes, uint64_t now_ms) {
+bool VramPressureLadder::RegisterSpareHeap(uint64_t id, uint64_t bytes) {
     if (id == 0 || bytes == 0) {
         return false;
     }
@@ -288,13 +288,11 @@ bool VramPressureLadder::RegisterSpareHeap(uint64_t id, uint64_t bytes, uint64_t
     heap.id = id;
     heap.bytes = bytes;
     heap.in_use = false;
-    heap.idle_since_ms = now_ms;
     heaps_.push_back(heap);
     return true;
 }
 
-bool VramPressureLadder::MarkHeapInUse(uint64_t id, uint64_t now_ms) {
-    (void)now_ms;
+bool VramPressureLadder::MarkHeapInUse(uint64_t id) {
     for (Heap& heap : heaps_) {
         if (heap.id == id) {
             heap.in_use = true;
@@ -304,11 +302,10 @@ bool VramPressureLadder::MarkHeapInUse(uint64_t id, uint64_t now_ms) {
     return false;
 }
 
-bool VramPressureLadder::MarkHeapIdle(uint64_t id, uint64_t now_ms) {
+bool VramPressureLadder::MarkHeapIdle(uint64_t id) {
     for (Heap& heap : heaps_) {
         if (heap.id == id) {
             heap.in_use = false;
-            heap.idle_since_ms = now_ms;
             return true;
         }
     }
@@ -399,7 +396,11 @@ bool InPlaceTextureUpdate::Begin(uint64_t texture_id, uint32_t mip, uint32_t sli
     state_.pending = true;
     state_.fallback_visible = false;
     state_.last_failure = TextureUpdateFailure::kNone;
-    candidate_payload_.assign(payload, payload + payload_bytes);
+    candidate_payload_.clear();
+    if (payload_bytes != 0) {
+        // Only add to the null pointer when there is a range to read.
+        candidate_payload_.assign(payload, payload + payload_bytes);
+    }
     slice_read_.assign(slices, false);
     stats_.begun += 1;
     return true;
@@ -421,7 +422,9 @@ void InPlaceTextureUpdate::Fail(TextureUpdateFailure failure) {
     const bool had_visible = state_.visible_generation != 0 || !visible_payload_.empty();
     state_.pending = false;
     state_.candidate_generation = 0;
-    state_.fallback_visible = true;
+    // The flag means a previous complete texture stayed visible, so it is only
+    // true when there was one to keep.
+    state_.fallback_visible = had_visible;
     state_.last_failure = failure;
     candidate_payload_.clear();
     switch (failure) {
@@ -550,10 +553,18 @@ StreamPageOutcome TextureStreamPager::Request(uint64_t id, uint64_t bytes, uint6
     return StreamPageOutcome::kServedFresh;
 }
 
-void TextureStreamPager::ReturnToWarmPool(uint64_t id, uint64_t bytes) {
+bool TextureStreamPager::ReturnToWarmPool(uint64_t id, uint64_t bytes) {
     if (id == 0 || bytes == 0 || config_.warm_pool_max_entries == 0 ||
         config_.warm_pool_max_bytes == 0) {
-        return;
+        return false;
+    }
+    // A live page is not released yet. Pooling it as well would put the same id
+    // in both sets and charge its bytes to the budget a second time when the
+    // warm entry is served.
+    for (const LivePage& page : live_) {
+        if (page.id == id) {
+            return false;
+        }
     }
     for (size_t i = 0; i < warm_.size(); ++i) {
         if (warm_[i].id == id) {
@@ -566,6 +577,7 @@ void TextureStreamPager::ReturnToWarmPool(uint64_t id, uint64_t bytes) {
     warm_bytes_ += bytes;
     stats_.warm_pushes += 1;
     TrimWarmPool();
+    return true;
 }
 
 uint64_t TextureStreamPager::Release(uint64_t id) {

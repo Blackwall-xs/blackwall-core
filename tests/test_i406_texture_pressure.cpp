@@ -202,12 +202,12 @@ void TestDetileArenaPool() {
 
 void TestPressureLadderRelease() {
     gpu::VramPressureLadder ladder;
-    SX_REQUIRE(ladder.RegisterSpareHeap(1, 4 * kMiB, 0));
-    SX_REQUIRE(ladder.RegisterSpareHeap(2, 8 * kMiB, 0));
-    SX_REQUIRE(!ladder.RegisterSpareHeap(1, 1 * kMiB, 0));
+    SX_REQUIRE(ladder.RegisterSpareHeap(1, 4 * kMiB));
+    SX_REQUIRE(ladder.RegisterSpareHeap(2, 8 * kMiB));
+    SX_REQUIRE(!ladder.RegisterSpareHeap(1, 1 * kMiB));
     SX_REQUIRE(ladder.SpareHeapCount() == 2);
     SX_REQUIRE(ladder.SpareHeapBytes() == 12 * kMiB);
-    SX_REQUIRE(ladder.MarkHeapInUse(2, 0));
+    SX_REQUIRE(ladder.MarkHeapInUse(2));
     SX_REQUIRE(ladder.IdleSpareHeapBytes() == 4 * kMiB);
 
     // No pressure: nothing is released however long the clock runs.
@@ -231,14 +231,16 @@ void TestPressureLadderRelease() {
     SX_REQUIRE(ladder.SpareHeapBytes() == 8 * kMiB);
     SX_REQUIRE(ladder.IdleSpareHeapBytes() == 0);
 
-    // A heap marked idle under the same sustained pressure goes on the next pass.
-    SX_REQUIRE(ladder.MarkHeapIdle(2, 1200));
+    // The gate is how long the pressure has held, not how long a heap has been
+    // idle: a heap marked idle under the same sustained pressure goes on the
+    // next pass immediately.
+    SX_REQUIRE(ladder.MarkHeapIdle(2));
     SX_REQUIRE(ladder.ReleaseIdleSpareHeaps(1200) == 8 * kMiB);
     SX_REQUIRE(ladder.SpareHeapCount() == 0);
 
     // Dropping below the release level resets the timer; a new episode starts
     // the full 1 s wait again.
-    SX_REQUIRE(ladder.RegisterSpareHeap(3, 1 * kMiB, 2000));
+    SX_REQUIRE(ladder.RegisterSpareHeap(3, 1 * kMiB));
     SX_REQUIRE(ladder.Update(800, 1000, 2000) == gpu::VramPressureLevel::kElevated);
     SX_REQUIRE(ladder.Update(0, 1000, 2500) == gpu::VramPressureLevel::kNone);
     SX_REQUIRE(!ladder.UnderPressure());
@@ -249,7 +251,7 @@ void TestPressureLadderRelease() {
 
     // Critical pressure also counts as budget pressure.
     SX_REQUIRE(ladder.Update(0, 1000, 4500) == gpu::VramPressureLevel::kNone);
-    SX_REQUIRE(ladder.RegisterSpareHeap(4, 2 * kMiB, 4500));
+    SX_REQUIRE(ladder.RegisterSpareHeap(4, 2 * kMiB));
     SX_REQUIRE(ladder.Update(960, 1000, 5000) == gpu::VramPressureLevel::kCritical);
     SX_REQUIRE(ladder.ReleaseIdleSpareHeaps(5999) == 0);
     SX_REQUIRE(ladder.ReleaseIdleSpareHeaps(6000) == 2 * kMiB);
@@ -334,6 +336,28 @@ void TestInPlaceUpdateFallback() {
     SX_REQUIRE(update.Begin(7, 0, 2, 6, payload5.data(), payload5.size()));
     SX_REQUIRE(!update.Begin(7, 0, 2, 7, payload5.data(), payload5.size()));
     SX_REQUIRE(update.Abort(gpu::TextureUpdateFailure::kRefused));
+
+    // An empty payload is allowed: null with a zero byte count stages no bytes.
+    gpu::InPlaceTextureUpdate empty_update;
+    SX_REQUIRE(empty_update.Begin(7, 0, 1, 1, nullptr, 0));
+    SX_REQUIRE(empty_update.CandidatePayload().empty());
+    SX_REQUIRE(empty_update.NoteSliceRead(0));
+    SX_REQUIRE(empty_update.Commit(false));
+    SX_REQUIRE(empty_update.VisibleGeneration() == 1);
+    SX_REQUIRE(empty_update.VisiblePayload().empty());
+
+    // A first update that fails with no previous texture keeps nothing, so
+    // fallback_visible matches its meaning and no fallback is counted.
+    gpu::InPlaceTextureUpdate first_fail;
+    SX_REQUIRE(first_fail.Begin(8, 0, 2, 1, payload1.data(), payload1.size()));
+    SX_REQUIRE(!first_fail.Commit(true));
+    SX_REQUIRE(first_fail.VisibleGeneration() == 0);
+    SX_REQUIRE(first_fail.VisiblePayload().empty());
+    SX_REQUIRE(!first_fail.State().fallback_visible);
+    SX_REQUIRE(first_fail.State().last_failure == gpu::TextureUpdateFailure::kOutOfMemory);
+    SX_REQUIRE(first_fail.GetStats().failed_oom == 1);
+    SX_REQUIRE(first_fail.GetStats().fallback_retained == 0);
+
     SX_REQUIRE(std::strcmp(
                    gpu::TextureUpdateFailureName(gpu::TextureUpdateFailure::kOutOfMemory),
                    "out_of_memory") == 0);
@@ -360,16 +384,35 @@ void TestStreamPagerWarmPoolAndYield() {
     SX_REQUIRE(pager.Release(1) == 0);
     SX_REQUIRE(pager.LiveBytes() == 10 * kMiB);
 
+    // A page still live is refused from the warm pool: pooling it as well
+    // would keep the id in both sets and charge the budget twice on a later
+    // warm hit. After Release it is accepted.
+    SX_REQUIRE(!pager.ReturnToWarmPool(2, 10 * kMiB));
+    SX_REQUIRE(pager.WarmCount() == 0);
+    SX_REQUIRE(pager.LiveBytes() == 10 * kMiB);
+    SX_REQUIRE(pager.Release(2) == 10 * kMiB);
+    SX_REQUIRE(pager.ReturnToWarmPool(2, 10 * kMiB));
+    SX_REQUIRE(pager.WarmCount() == 1);
+    SX_REQUIRE(pager.WarmBytes() == 10 * kMiB);
+    // Serving it warm puts it back in the live set, and a second push is
+    // refused until it is released again.
+    SX_REQUIRE(pager.Request(2, 10 * kMiB, 5) == gpu::StreamPageOutcome::kServedWarm);
+    SX_REQUIRE(pager.WarmCount() == 0);
+    SX_REQUIRE(!pager.ReturnToWarmPool(2, 10 * kMiB));
+    SX_REQUIRE(pager.Release(2) == 10 * kMiB);
+    SX_REQUIRE(pager.GetStats().warm_hits == 1);
+    SX_REQUIRE(pager.GetStats().warm_pushes == 1);
+
     // The warm pool is LIFO and bounded by entry count: pushing a fourth
     // entry over a cap of three evicts the oldest, at the front of the stack.
-    pager.ReturnToWarmPool(10, 1 * kMiB);
-    pager.ReturnToWarmPool(11, 2 * kMiB);
-    pager.ReturnToWarmPool(12, 3 * kMiB);
+    SX_REQUIRE(pager.ReturnToWarmPool(10, 1 * kMiB));
+    SX_REQUIRE(pager.ReturnToWarmPool(11, 2 * kMiB));
+    SX_REQUIRE(pager.ReturnToWarmPool(12, 3 * kMiB));
     SX_REQUIRE(pager.WarmCount() == 3);
     SX_REQUIRE(pager.WarmBytes() == 6 * kMiB);
     SX_REQUIRE(pager.WarmEntries().front().id == 10);
     SX_REQUIRE(pager.WarmEntries().back().id == 12);
-    pager.ReturnToWarmPool(13, 4 * kMiB);
+    SX_REQUIRE(pager.ReturnToWarmPool(13, 4 * kMiB));
     SX_REQUIRE(pager.WarmCount() == 3);
     SX_REQUIRE(pager.WarmBytes() == 9 * kMiB);
     SX_REQUIRE(pager.WarmEntries().front().id == 11);
@@ -379,10 +422,10 @@ void TestStreamPagerWarmPoolAndYield() {
     // A warm hit is served from the pool without touching the budget cold
     // path, and the most recently returned page is the one that served.
     SX_REQUIRE(pager.Request(13, 4 * kMiB, 20) == gpu::StreamPageOutcome::kServedWarm);
-    SX_REQUIRE(pager.LiveBytes() == 14 * kMiB);
+    SX_REQUIRE(pager.LiveBytes() == 4 * kMiB);
     SX_REQUIRE(pager.WarmCount() == 2);
     SX_REQUIRE(pager.WarmEntries().back().id == 12);
-    SX_REQUIRE(pager.GetStats().warm_hits == 1);
+    SX_REQUIRE(pager.GetStats().warm_hits == 2);
 
     // The warm pool is also bounded by bytes.
     gpu::StreamPagerConfig byte_cap;
@@ -538,9 +581,9 @@ void TestMipDedupSharedLockAndCompaction() {
     }
 
     // Concurrent shared lookups while a background thread runs bounded
-    // compaction slices and another thread inserts new entries. Kept-byte and
-    // entry-count tracking are atomic, and every retained entry is released
-    // exactly once by the time the store is empty.
+    // compaction slices. Kept-byte and entry-count tracking are atomic, and
+    // every retained entry is released exactly once by the time the store is
+    // empty.
     {
         gpu::MipDedupStore concurrent;
         gpu::MipDedupStore::Options cap;
@@ -583,6 +626,106 @@ void TestMipDedupSharedLockAndCompaction() {
     }
 }
 
+void TestMipDedupLookupCopyUnderWriter() {
+    // A writer inserts entries and evicts them again, freeing the retained
+    // object through the release callback, while a reader takes hits out by
+    // value with LookupCopy. The copy is made under the shared lock, so every
+    // hit it returns is one complete entry of the current store and never a
+    // torn or already-evicted one. The reader never dereferences the copied
+    // `retained` handle: only the copied value fields are checked.
+    gpu::MipDedupStore store;
+    gpu::MipDedupStore::Options options;
+    options.cap_bytes = 64 * kMiB;
+    std::atomic<uint64_t> allocated{0};
+    std::atomic<uint64_t> freed{0};
+    store.Configure(options, nullptr, [&freed](const gpu::MipDedupEntry& entry) {
+        delete static_cast<RetainedMip*>(entry.retained);
+        freed.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    constexpr uint32_t kKeys = 8;
+    constexpr uint64_t kEntryBytes = 64 * 1024;
+    std::vector<std::vector<uint8_t>> rows(kKeys);
+    std::vector<gpu::MipContentKey> keys;
+    for (uint32_t i = 0; i < kKeys; ++i) {
+        rows[i].assign(16 * 256, static_cast<uint8_t>(0x20 + i));
+        keys.push_back(MipKey(rows[i], i));
+    }
+
+    // A single-entry round trip proves the copy-out carries the hit's fields
+    // and the lookup-observed LRU stamp.
+    {
+        auto* item = new RetainedMip();
+        item->bytes = rows[0];
+        allocated.fetch_add(1, std::memory_order_relaxed);
+        SX_REQUIRE(store.Insert(keys[0], item, kEntryBytes));
+        gpu::MipDedupEntry copied;
+        SX_REQUIRE(store.LookupCopy(keys[0], copied));
+        SX_REQUIRE(copied.bytes == kEntryBytes);
+        SX_REQUIRE(copied.retained == item);
+        SX_REQUIRE(copied.key == keys[0]);
+        SX_REQUIRE(copied.last_use != 0);
+        gpu::MipDedupEntry missing;
+        SX_REQUIRE(!store.LookupCopy(keys[1], missing));
+        store.Trim(0);
+        SX_REQUIRE(freed.load() == 1);
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> hits{0};
+    std::atomic<uint64_t> misses{0};
+    std::thread writer([&]() {
+        for (int round = 0; round < 400; ++round) {
+            for (uint32_t i = 0; i < kKeys; ++i) {
+                auto* item = new RetainedMip();
+                item->bytes = rows[i];
+                allocated.fetch_add(1, std::memory_order_relaxed);
+                if (!store.Insert(keys[i], item, kEntryBytes)) {
+                    delete item;
+                    allocated.fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
+            // Let the reader run against the populated store, then evict
+            // everything: the release callback frees each retained object.
+            std::this_thread::yield();
+            store.Trim(0);
+            std::this_thread::yield();
+        }
+        stop.store(true, std::memory_order_relaxed);
+    });
+    std::thread reader([&]() {
+        gpu::MipDedupEntry out;
+        while (!stop.load(std::memory_order_relaxed)) {
+            for (uint32_t i = 0; i < kKeys; ++i) {
+                out = gpu::MipDedupEntry{};
+                if (!store.LookupCopy(keys[i], out)) {
+                    misses.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                // Every field of a hit is the one entry that was inserted
+                // under this key, complete and consistent.
+                SX_REQUIRE(out.id != 0);
+                SX_REQUIRE(out.bytes == kEntryBytes);
+                SX_REQUIRE(out.retained != nullptr);
+                SX_REQUIRE(out.last_use != 0);
+                SX_REQUIRE(out.key.hash == keys[i].hash);
+                SX_REQUIRE(out.key.slice == keys[i].slice);
+                SX_REQUIRE(out.key == keys[i]);
+                hits.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    writer.join();
+    reader.join();
+    store.Clear();
+    SX_REQUIRE(hits.load() + misses.load() > 0);
+    SX_REQUIRE(store.EntryCount() == 0);
+    SX_REQUIRE(store.HeldBytes() == 0);
+    // Every retained object the writer handed over was released exactly once.
+    SX_REQUIRE(freed.load() == allocated.load());
+}
+
+
 }  // namespace
 
 int main() {
@@ -593,6 +736,7 @@ int main() {
     TestInPlaceUpdateFallback();
     TestStreamPagerWarmPoolAndYield();
     TestMipDedupSharedLockAndCompaction();
+    TestMipDedupLookupCopyUnderWriter();
     std::printf("test_i406_texture_pressure: all checks passed\n");
     return 0;
 }

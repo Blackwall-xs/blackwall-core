@@ -197,7 +197,10 @@ struct VramPressureConfig {
 // Tracks budget pressure over time and the idle spare heaps a caller holds.
 // The pressure timer runs while the sampled level is at or above release_level
 // and resets the moment it drops below. Once the timer has run idle_release_ms,
-// ReleaseIdleSpareHeaps gives back every spare heap that is not in use.
+// ReleaseIdleSpareHeaps gives back every spare heap that is not in use. The
+// gate is how long the pressure has held, not how long a heap has itself been
+// idle: a heap that is idle when sustained pressure reaches idle_release_ms is
+// released on that call.
 class VramPressureLadder {
 public:
     explicit VramPressureLadder(VramPressureConfig config = {});
@@ -206,9 +209,9 @@ public:
     VramPressureLevel Update(uint64_t used_bytes, uint64_t budget_bytes, uint64_t now_ms);
 
     // Adds an idle spare heap (an empty placed pool block, for example).
-    bool RegisterSpareHeap(uint64_t id, uint64_t bytes, uint64_t now_ms);
-    bool MarkHeapInUse(uint64_t id, uint64_t now_ms);
-    bool MarkHeapIdle(uint64_t id, uint64_t now_ms);
+    bool RegisterSpareHeap(uint64_t id, uint64_t bytes);
+    bool MarkHeapInUse(uint64_t id);
+    bool MarkHeapIdle(uint64_t id);
     bool RemoveSpareHeap(uint64_t id);
 
     // Releases the idle spare heaps when the pressure has held long enough.
@@ -240,7 +243,6 @@ private:
         uint64_t id = 0;
         uint64_t bytes = 0;
         bool in_use = false;
-        uint64_t idle_since_ms = 0;
     };
 
     VramPressureConfig config_{};
@@ -284,7 +286,8 @@ struct TextureUpdateState {
 class InPlaceTextureUpdate {
 public:
     // Starts a candidate update. Answers false when a slice count is zero or
-    // an update is already pending.
+    // an update is already pending. An empty payload is allowed: null with a
+    // zero byte count stages no bytes.
     bool Begin(uint64_t texture_id, uint32_t mip, uint32_t slices, uint64_t generation,
                const uint8_t* payload, size_t payload_bytes);
 
@@ -367,8 +370,12 @@ public:
 
     StreamPageOutcome Request(uint64_t id, uint64_t bytes, uint64_t now_ms);
 
-    // Returns a released page to the bounded LIFO warm pool.
-    void ReturnToWarmPool(uint64_t id, uint64_t bytes);
+    // Returns a released page to the bounded LIFO warm pool. Answers false and
+    // pools nothing when the page is invalid, the warm pool is disabled, or the
+    // id is still live: a live page must be released first, so pushing it would
+    // keep it in both sets and charge the budget twice on a later warm hit.
+    // The warm pool and the live set never hold the same id.
+    bool ReturnToWarmPool(uint64_t id, uint64_t bytes);
 
     // Drops a live page and answers the bytes the budget got back.
     uint64_t Release(uint64_t id);
