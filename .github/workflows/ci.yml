@@ -20,6 +20,9 @@ jobs:
       - name: Run G1 (hygiene), G2 (docs), G3 (scripts)
         run: python3 tools/check_gates.py
 
+      - name: Run tools unit tests
+        run: python3 -m unittest tests/test_tools_gates.py
+
   build-and-test:
     runs-on: windows-latest
     steps:
