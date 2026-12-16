@@ -10,6 +10,7 @@
 #include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/rdna2_wave.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -50,6 +51,7 @@ constexpr uint32_t kSop2AddI32 = 0x002;
 constexpr uint32_t kSop2AddcU32 = 0x004;
 constexpr uint32_t kSop2AndB32 = 0x00E;
 constexpr uint32_t kVop1MovB32 = 0x001;
+constexpr uint32_t kVop2AddF32 = 0x003;
 // An inline constant: 128 + n is the integer n, so 128 is zero and 193 is -1.
 constexpr uint32_t Inline(uint32_t n) { return 128u + n; }
 
@@ -74,6 +76,15 @@ struct Asm {
     }
     void vop1(uint32_t op, uint32_t vdst, uint32_t src0) {
         word((0x3Fu << 25) | (vdst << 17) | (op << 9) | src0);
+    }
+    void vop2(uint32_t op, uint32_t vdst, uint32_t src0, uint32_t vsrc1) {
+        word((op << 25) | (vdst << 17) | ((vsrc1 & 0xFFu) << 9) | (src0 & 0x1FFu));
+    }
+    /// VOP3 `v_readlane_b32 sD, vS, sN`: the lane a scalar is read from is the
+    /// second source, and the destination is a scalar.
+    void readlane(uint32_t sdst, uint32_t vsrc0, uint32_t ssrc1) {
+        word((0x35u << 26) | (0x360u << 16) | (sdst & 0xFFu));
+        word(((ssrc1 & 0xFFu) << 9) | (vsrc0 & 0x1FFu));
     }
 
     /// `s_call_b64 s[sdst:sdst+1], <label>`: a direct call whose two dwords are
@@ -605,6 +616,370 @@ void SetEntryPhiSwitch(const char* value) {
 #endif
 }
 
+// --- Reading a lifted module's block layout back (issue #512) ----------------
+//
+// The switch-on tests below assert where the lowering placed a call or an
+// alloca, so they read the emitted bitcode back: the entry function's blocks
+// in the order the writer laid them out, the calls each block holds by callee
+// name, and whether a block allocates.  `dxil::BitcodeModule::Write` emits
+// unabbreviated records at a fixed per-block width, so this is a direct mirror
+// of that writer and nothing more: a block's records are read as they are
+// written, with the value numbering `Write` gives the body reproduced so a
+// call's relative callee operand names the declared function again.
+
+struct BcRecord {
+    uint64_t code = 0;
+    std::vector<uint64_t> ops;
+};
+
+struct BcParsedBlock {
+    uint64_t id = 0;
+    std::vector<BcRecord> recs;
+    std::vector<BcParsedBlock> kids;
+};
+
+/// One bit cursor over the bitcode's 32-bit words, in the writer's bit order.
+struct BcCursor {
+    std::vector<uint32_t> words;
+    size_t at = 0;
+    uint32_t bit = 0;
+    bool ok = true;
+
+    uint64_t Bits(uint32_t n) {
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!ok || at >= words.size()) {
+                ok = false;
+                return 0;
+            }
+            const uint64_t b = (static_cast<uint64_t>(words[at]) >> bit) & 1ULL;
+            v |= b << i;
+            if (++bit == 32u) {
+                bit = 0;
+                ++at;
+            }
+        }
+        return v;
+    }
+    uint64_t Vbr(uint32_t n) {
+        if (n < 2u || n > 32u) {
+            ok = false;
+            return 0;
+        }
+        uint64_t v = 0;
+        uint32_t shift = 0;
+        const uint64_t hi = 1ULL << (n - 1u);
+        for (;;) {
+            const uint64_t chunk = Bits(n);
+            if (!ok) return 0;
+            v |= (chunk & (hi - 1ULL)) << shift;
+            if ((chunk & hi) == 0ULL) return v;
+            shift += n - 1u;
+            if (shift > 63u) {
+                ok = false;
+                return 0;
+            }
+        }
+    }
+    void Align() {
+        if (bit != 0u) {
+            bit = 0;
+            ++at;
+        }
+    }
+};
+
+/// Reads the records and child blocks of one bitcode block, up to its
+/// END_BLOCK.  The writer emits no abbreviation definitions, so a code this
+/// reader does not know is a module it cannot describe and answers false.
+bool ReadBcBlock(BcCursor& cur, uint32_t width, BcParsedBlock& out) {
+    for (;;) {
+        if (!cur.ok) return false;
+        const uint64_t kind = cur.Bits(width);
+        if (!cur.ok) return false;
+        if (kind == 0) return true;
+        if (kind == 1) {
+            const uint64_t id = cur.Vbr(8);
+            const uint64_t w = cur.Vbr(4);
+            cur.Align();
+            (void)cur.Bits(32);  // the block's length word
+            if (!cur.ok) return false;
+            BcParsedBlock child;
+            child.id = id;
+            if (!ReadBcBlock(cur, static_cast<uint32_t>(w), child)) return false;
+            cur.Align();
+            out.kids.push_back(child);
+        } else if (kind == 3) {
+            BcRecord rec;
+            rec.code = cur.Vbr(6);
+            const uint64_t n = cur.Vbr(6);
+            for (uint64_t i = 0; i < n && cur.ok; ++i) rec.ops.push_back(cur.Vbr(6));
+            if (!cur.ok) return false;
+            out.recs.push_back(rec);
+        } else {
+            return false;
+        }
+    }
+}
+
+/// One function block in the layout the writer emitted, with the callee names
+/// the block's call instructions name.
+struct LiftedBlock {
+    size_t inst_count = 0;
+    bool alloca = false;
+    bool br_terminator = false;
+    bool ret_terminator = false;
+    std::vector<uint64_t> term_ops;
+    std::vector<std::string> calls;
+};
+
+struct LiftedLayout {
+    std::vector<LiftedBlock> blocks;
+};
+
+uint32_t LeU32Bytes(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint32_t LeU32(const std::vector<uint8_t>& v, size_t off) {
+    if (off + 4u > v.size()) return 0;
+    return LeU32Bytes(v.data() + off);
+}
+
+/// Reads the entry function's block layout out of a lifted container.
+bool ReadLiftedLayout(const std::vector<uint8_t>& dxbc, LiftedLayout& out) {
+    out = LiftedLayout{};
+    if (dxbc.size() < 32u || std::memcmp(dxbc.data(), "DXBC", 4) != 0) return false;
+    const uint32_t chunk_count = LeU32(dxbc, 28u);
+    const uint8_t* bitcode = nullptr;
+    size_t bitcode_size = 0;
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+        const size_t off = LeU32(dxbc, 32u + 4u * static_cast<size_t>(i));
+        if (off + 8u > dxbc.size()) continue;
+        if (std::memcmp(dxbc.data() + off, "DXIL", 4) != 0) continue;
+        const uint32_t chunk_size = LeU32(dxbc, off + 4u);
+        if (chunk_size < 24u || off + 8u + chunk_size > dxbc.size()) return false;
+        const size_t payload = off + 8u;
+        const uint32_t bc_size = LeU32(dxbc, payload + 20u);
+        if (24u + static_cast<size_t>(bc_size) > chunk_size) return false;
+        bitcode = dxbc.data() + payload + 24u;
+        bitcode_size = bc_size;
+        break;
+    }
+    if (bitcode == nullptr || bitcode_size < 8u) return false;
+    if (bitcode[0] != 'B' || bitcode[1] != 'C' || bitcode[2] != 0xC0 || bitcode[3] != 0xDE) {
+        return false;
+    }
+    BcCursor cur;
+    cur.words.reserve(bitcode_size / 4u);
+    for (size_t i = 0; i + 4u <= bitcode_size; i += 4u) {
+        cur.words.push_back(LeU32Bytes(bitcode + i));
+    }
+    cur.at = 1;  // the four magic bytes are one whole word
+    // The module block: ENTER_SUBBLOCK (1), block id 8, width 3, then the
+    // length word and the module records.
+    if (cur.Bits(2) != 1) return false;
+    const uint64_t module_id = cur.Vbr(8);
+    const uint64_t module_width = cur.Vbr(4);
+    cur.Align();
+    (void)cur.Bits(32);
+    if (!cur.ok || module_id != 8u || module_width != 3u) return false;
+    BcParsedBlock module;
+    if (!ReadBcBlock(cur, 3, module)) return false;
+
+    const BcParsedBlock* type_block = nullptr;
+    const BcParsedBlock* const_block = nullptr;
+    const BcParsedBlock* symtab = nullptr;
+    const BcParsedBlock* fn_block = nullptr;
+    for (const BcParsedBlock& kid : module.kids) {
+        if (kid.id == 17u) type_block = &kid;
+        if (kid.id == 11u) const_block = &kid;
+        if (kid.id == 14u) symtab = &kid;
+        if (kid.id == 12u && fn_block == nullptr) fn_block = &kid;
+    }
+    if (type_block == nullptr || const_block == nullptr || symtab == nullptr ||
+        fn_block == nullptr) {
+        return false;
+    }
+
+    // The type table: one kind per type id, and the return type of each
+    // function type (record 21).  A named struct's name record (19) defines no
+    // type of its own.
+    std::vector<char> type_kind;
+    std::vector<uint32_t> type_ret;
+    for (const BcRecord& rec : type_block->recs) {
+        if (rec.code == 2u) {
+            type_kind.push_back('V');
+            type_ret.push_back(0u);
+        } else if (rec.code == 3u || rec.code == 4u) {
+            type_kind.push_back(rec.code == 3u ? 'F' : 'D');
+            type_ret.push_back(0u);
+        } else if (rec.code == 7u) {
+            type_kind.push_back('I');
+            type_ret.push_back(0u);
+        } else if (rec.code == 8u) {
+            type_kind.push_back('P');
+            type_ret.push_back(0u);
+        } else if (rec.code == 11u) {
+            type_kind.push_back('A');
+            type_ret.push_back(0u);
+        } else if (rec.code == 18u || rec.code == 20u) {
+            type_kind.push_back('S');
+            type_ret.push_back(0u);
+        } else if (rec.code == 21u) {
+            type_kind.push_back('N');
+            type_ret.push_back(rec.ops.size() > 1u ? static_cast<uint32_t>(rec.ops[1]) : 0u);
+        }
+    }
+
+    struct FnDecl {
+        uint32_t ty = 0;
+        bool body = false;
+    };
+    std::vector<FnDecl> funcs;
+    for (const BcRecord& rec : module.recs) {
+        if (rec.code == 8u && rec.ops.size() >= 3u) {
+            FnDecl d;
+            d.ty = static_cast<uint32_t>(rec.ops[0]);
+            d.body = rec.ops[2] == 0u;
+            funcs.push_back(d);
+        }
+    }
+    size_t num_globals = 0;
+    for (const BcRecord& rec : module.recs) {
+        if (rec.code == 7u) ++num_globals;
+    }
+    size_t num_consts = 0;
+    for (const BcRecord& rec : const_block->recs) {
+        if (rec.code == 3u || rec.code == 4u || rec.code == 6u || rec.code == 7u) ++num_consts;
+    }
+
+    // The symbol table names the globals first and the declared functions after
+    // them, in the order the module declares them.
+    std::vector<std::string> symbols;
+    for (const BcRecord& rec : symtab->recs) {
+        if (rec.code != 1u || rec.ops.empty()) continue;
+        const size_t idx = static_cast<size_t>(rec.ops[0]);
+        std::string name;
+        for (size_t i = 1u; i < rec.ops.size(); ++i) {
+            name.push_back(static_cast<char>(rec.ops[i] & 0xFFu));
+        }
+        if (symbols.size() <= idx) symbols.resize(idx + 1u);
+        symbols[idx] = name;
+    }
+    std::vector<std::string> func_names;
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        const size_t idx = num_globals + i;
+        func_names.push_back(idx < symbols.size() ? symbols[idx] : std::string());
+    }
+
+    // The entry function is the first declared function with a body; the value
+    // numbering starts past the module's values and its parameters.
+    size_t body_func = funcs.size();
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        if (funcs[i].body) {
+            body_func = i;
+            break;
+        }
+    }
+    if (body_func == funcs.size()) return false;
+    const uint32_t body_ty = funcs[body_func].ty;
+    if (body_ty >= type_kind.size() || type_kind[body_ty] != 'N') return false;
+    // The function type record stores its return type at operand 1 and its
+    // parameters after it, so the count is the record's operand count minus 2.
+    size_t param_count = 0;
+    size_t type_index = 0;
+    for (const BcRecord& rec : type_block->recs) {
+        const bool defines_type = rec.code == 2u || rec.code == 3u || rec.code == 4u ||
+                                  rec.code == 7u || rec.code == 8u || rec.code == 11u ||
+                                  rec.code == 18u || rec.code == 20u || rec.code == 21u;
+        if (!defines_type) continue;
+        if (type_index == body_ty && rec.code == 21u) {
+            param_count = rec.ops.size() > 2u ? rec.ops.size() - 2u : 0u;
+        }
+        ++type_index;
+    }
+    uint64_t next_id = num_globals + funcs.size() + num_consts + param_count;
+
+    LiftedBlock block;
+    auto finish_block = [&]() {
+        out.blocks.push_back(block);
+        block = LiftedBlock{};
+    };
+    for (const BcRecord& rec : fn_block->recs) {
+        if (rec.code == 1u) continue;  // the function block's own count header
+        if (rec.code == 10u || rec.code == 11u) {
+            block.br_terminator = rec.code == 11u;
+            block.ret_terminator = rec.code == 10u;
+            block.term_ops = rec.ops;
+            finish_block();
+            continue;
+        }
+        ++block.inst_count;
+        bool produces_value = true;
+        if (rec.code == 44u) produces_value = false;  // store writes no value
+        if (rec.code == 19u) block.alloca = true;
+        if (rec.code == 34u && rec.ops.size() > 3u) {
+            // Call: operand 3 is the callee as a relative value id.
+            const uint64_t rel = rec.ops[3];
+            const uint64_t abs = next_id >= rel ? next_id - rel : 0u;
+            const uint64_t fi = abs >= num_globals ? abs - num_globals : funcs.size();
+            if (fi < funcs.size()) {
+                block.calls.push_back(func_names[fi]);
+                const uint32_t fty = funcs[fi].ty;
+                if (fty < type_kind.size() && type_kind[fty] == 'N') {
+                    const uint32_t rt = type_ret[fty];
+                    produces_value = rt >= type_kind.size() || type_kind[rt] != 'V';
+                }
+            } else {
+                block.calls.push_back(std::string());
+            }
+        }
+        if (produces_value) ++next_id;
+    }
+    return !out.blocks.empty();
+}
+
+bool BlockCalls(const LiftedBlock& block, const char* name) {
+    for (const std::string& call : block.calls) {
+        if (call == name) return true;
+    }
+    return false;
+}
+
+bool AnyAlloca(const LiftedLayout& layout) {
+    for (const LiftedBlock& block : layout.blocks) {
+        if (block.alloca) return true;
+    }
+    return false;
+}
+
+/// Whether every alloca in the module is in its entry block (block 0), which is
+/// the placement rule a static alloca has to keep and the reason the prologue
+/// exists as the entry block.
+bool AllocasInModuleEntryOnly(const LiftedLayout& layout) {
+    for (size_t i = 1u; i < layout.blocks.size(); ++i) {
+        if (layout.blocks[i].alloca) return false;
+    }
+    return true;
+}
+
+/// Whether the module opens with a prologue: an entry block whose terminator is
+/// an unconditional branch to the next block and whose body is empty (the mesh
+/// and ray-query modules carry no static alloca; the entry is checked to have
+/// no allocation outside it as well).
+bool EntryIsPrologue(const LiftedLayout& layout) {
+    if (layout.blocks.size() < 2u) return false;
+    const LiftedBlock& entry = layout.blocks[0];
+    if (!entry.br_terminator || entry.term_ops.size() != 1u || entry.term_ops[0] != 1u) {
+        return false;
+    }
+    if (!entry.calls.empty()) return false;
+    if (entry.alloca) return false;
+    return entry.inst_count == 0u;
+}
+
 /// A loop whose header is the program's own first block (the back edge lands on
 /// offset 0) and whose carried counter is read before it is written there, so
 /// the counter is live in at the entry block from both the program entry and
@@ -651,6 +1026,117 @@ std::vector<uint8_t> EntryHeaderPairCode(bool pixel_export = true) {
     const Asm::Branch repeat = a.sopp(kSoppBranch);
     const size_t exit = a.pc();
     if (pixel_export) a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A mesh program whose first block is also a loop header, so the entry-edge
+/// wiring gives the guest entry block a prologue.  The mesh thread's read calls
+/// (`dx.op.flattenedThreadIdInGroup.i32`, `dx.op.waveReadLaneFirst.i32` and
+/// `dx.op.waveGetLaneIndex`) and the mesh prologue's `dx.op.setMeshOutputCounts`
+/// and `dx.op.emitIndices` are emitted into guest block 0 by the lifter:
+///
+///   header (offset 0):
+///     s1 += 1; scc = s1 < 8; if (!scc) goto exit
+///     v0..v3 = 1; exp pos0 v0..v3; exp param0 v0
+///     goto header
+///   exit: s_endpgm
+blackwall::rdna2::NativeProgram EntryHeaderMeshProgram() {
+    blackwall::rdna2::NativeProgram program{};
+    program.stage = blackwall::rdna2::HwStage::Ms;
+    program.threads = {32u, 1u, 1u};
+    program.mesh_max_vertices = 64u;
+    program.mesh_max_primitives = 32u;
+    program.mesh_topology = 2u;
+    program.wave64 = false;
+    program.vgprs = 8;
+    program.sgprs = 8;
+    Asm a;
+    const size_t header = a.pc();              // offset 0
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(1));    // s1 = s1 + 1
+    a.sopc(kSopcCmpLtU32, 1u, Inline(8));      // scc = s1 < 8
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, Inline(1));        // v0 = 1
+    a.vop1(kVop1MovB32, 1u, Inline(1));        // v1 = 1
+    a.vop1(kVop1MovB32, 2u, Inline(1));        // v2 = 1
+    a.vop1(kVop1MovB32, 3u, Inline(1));        // v3 = 1
+    // exp pos0 v0, v1, v2, v3 (target 12, en 0xF, done)
+    a.word((0x3Eu << 26) | (12u << 4) | 0xFu | (1u << 11));
+    a.word(0x00000100u);
+    // exp param0 v0 (target 32, en 0x1, done)
+    a.word((0x3Eu << 26) | (32u << 4) | 0x1u | (1u << 11));
+    a.word(0x00000100u);
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    program.code = a.code;
+    return program;
+}
+
+/// A compute program whose first block is also a loop header and whose body
+/// carries an `image_bvh_intersect_ray`, so the entry-edge wiring gives the
+/// guest entry block a prologue while the ray-query inline traversal lowers:
+///
+///   header (offset 0):
+///     s1 += 1; scc = s1 < 8; if (!scc) goto exit
+///     image_bvh_intersect_ray v[0:3], v0, s[16:23], s[0:3]
+///     goto header
+///   exit: s_endpgm
+blackwall::rdna2::NativeProgram EntryHeaderRayQueryProgram() {
+    blackwall::rdna2::NativeProgram program{};
+    program.stage = blackwall::rdna2::HwStage::Cs;
+    program.threads = {8u, 1u, 1u};
+    program.wave64 = true;
+    program.vgprs = 16;
+    program.sgprs = 16;
+    Asm a;
+    const size_t header = a.pc();              // offset 0
+    a.sop2(kSop2AddI32, 1u, 1u, Inline(1));    // s1 = s1 + 1
+    a.sopc(kSopcCmpLtU32, 1u, Inline(8));      // scc = s1 < 8
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    // image_bvh_intersect_ray v[0:3], v0, s[16:23], s[0:3]
+    a.word((0x3Cu << 26) | (0x66u << 18) | (0xFu << 8) | 1u);
+    a.word((4u << 21) | (0u << 8) | 0u);
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    program.code = a.code;
+    return program;
+}
+
+/// A whole-wave `v_add_f32` reduction loop whose header is the program's first
+/// block: the entry-edge wiring gives that header a prologue and the carried
+/// accumulator an entry phi, so the recovered-reduction rewrite runs in a
+/// module that has a prologue while the loop's exit sits past block 0 (the
+/// latch's not-taken edge is always the instruction after the latch, so its
+/// offset is above zero and it can never be the guest entry block):
+///
+///   header (offset 0):
+///     scc = s0 < s1; if (!scc) goto exit
+///     v_readlane_b32 s5, v0, s0
+///     v_mov_b32 v1, s5
+///     v_add_f32 v0, v0, v1
+///     s0 += 1; scc = s0 < s1; if (scc) goto header
+///   exit: exp mrt0, v0
+std::vector<uint8_t> EntryHeaderReductionCode() {
+    Asm a;
+    const size_t header = a.pc();              // offset 0
+    a.sopc(kSopcCmpLtU32, 0u, 1u);             // scc = s0 < s1
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.readlane(5u, 0x100u, 0u);                // s5 = v_readlane_b32 v0, s0
+    a.vop1(kVop1MovB32, 1u, 5u);               // v1 = s5
+    a.vop2(kVop2AddF32, 0u, 0x100u, 1u);       // v0 = v0 + v1
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));    // s0 += 1
+    a.sopc(kSopcCmpLtU32, 0u, 1u);             // scc = s0 < s1
+    const Asm::Branch repeat = a.sopp(kSoppCbranchScc1);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
     a.stop();
     a.bind(leave, exit);
     a.bind(repeat, header);
@@ -1277,6 +1763,146 @@ int main() {
         std::vector<uint8_t> counter_restored;
         SX_CHECK(LiftRdna2ToDxil(PixelProgram(counter_code), counter_restored).ok());
         SX_CHECK(counter_restored == counter_off);
+    }
+
+    // 12. i512: switch-on validation of the placements the #510 tests did not
+    //     cover.  A mesh program and a ray-query program whose first block is
+    //     also a loop header get the prologue when BLACKWALL_LOOP_PHI_WIRING=1;
+    //     their modules are read back to assert that the prologue is the module
+    //     entry branching to guest block 0, that the mesh thread's read calls and
+    //     the ray-query allocation still sit in guest block 0 (where the lifter
+    //     emits them, not in the prologue), that the alloca placement rule holds
+    //     (neither module carries a static alloca, and the check rejects any
+    //     alloca outside the module entry block; the one static alloca the
+    //     lifter emits is an amplification payload's, whose loop shape dxil.dll
+    //     refuses for a return without DispatchMesh, not for the alloca), and
+    //     that dxil.dll accepts each module with the optimizer on and off.
+    {
+        using namespace blackwall::rdna2;
+        const LiftOptions optimized{};
+        const LiftOptions unoptimized = UnoptimizedLift();
+
+        // 12a. The mesh_thread module.  Switch off, the mesh thread's read calls
+        //      and the mesh prologue are emitted into module block 0, and there
+        //      is no prologue.
+        const NativeProgram mesh_program = EntryHeaderMeshProgram();
+        SetEntryPhiSwitch(nullptr);
+        std::vector<uint8_t> mesh_off;
+        SX_CHECK(LiftRdna2ToDxil(mesh_program, mesh_off, unoptimized).ok());
+        LiftedLayout mesh_off_layout;
+        SX_CHECK(ReadLiftedLayout(mesh_off, mesh_off_layout));
+        SX_CHECK(!EntryIsPrologue(mesh_off_layout));
+        SX_CHECK(BlockCalls(mesh_off_layout.blocks[0], "dx.op.flattenedThreadIdInGroup.i32"));
+        SX_CHECK(BlockCalls(mesh_off_layout.blocks[0], "dx.op.setMeshOutputCounts"));
+        SX_CHECK(!AnyAlloca(mesh_off_layout));
+
+        // Switch on: prologue first, then guest block 0 with the mesh calls.
+        SetEntryPhiSwitch("1");
+        std::vector<uint8_t> mesh_on_plain, mesh_on_opt;
+        LiftReport mesh_report{};
+        SX_CHECK(LiftRdna2ToDxil(mesh_program, mesh_on_plain, unoptimized).ok());
+        SX_CHECK(LiftRdna2ToDxil(mesh_program, mesh_on_opt, optimized, &mesh_report).ok());
+        SX_CHECK(mesh_report.loop_guards == 1u);
+        SX_CHECK(mesh_on_plain != mesh_off);
+        LiftedLayout mesh_on_layout;
+        SX_CHECK(ReadLiftedLayout(mesh_on_plain, mesh_on_layout));
+        SX_CHECK(EntryIsPrologue(mesh_on_layout));
+        SX_CHECK(mesh_on_layout.blocks.size() >= 2u);
+        SX_CHECK(BlockCalls(mesh_on_layout.blocks[1], "dx.op.flattenedThreadIdInGroup.i32"));
+        SX_CHECK(BlockCalls(mesh_on_layout.blocks[1], "dx.op.waveReadLaneFirst.i32"));
+        SX_CHECK(BlockCalls(mesh_on_layout.blocks[1], "dx.op.waveGetLaneIndex"));
+        SX_CHECK(BlockCalls(mesh_on_layout.blocks[1], "dx.op.setMeshOutputCounts"));
+        SX_CHECK(BlockCalls(mesh_on_layout.blocks[1], "dx.op.emitIndices"));
+        SX_CHECK(!mesh_on_layout.blocks[0].alloca);
+        SX_CHECK(AllocasInModuleEntryOnly(mesh_on_layout));
+        SX_CHECK(!AnyAlloca(mesh_on_layout));
+        SX_CHECK(ModuleValidates(mesh_on_plain, "the entry-header mesh program, unoptimized"));
+        SX_CHECK(ModuleValidates(mesh_on_opt, "the entry-header mesh program"));
+
+        // 12b. The ray-query module.  Switch off, the one allocation sits in
+        //      module block 0, which is guest block 0 with no prologue.
+        const NativeProgram ray_program = EntryHeaderRayQueryProgram();
+        SetEntryPhiSwitch(nullptr);
+        std::vector<uint8_t> ray_off;
+        SX_CHECK(LiftRdna2ToDxil(ray_program, ray_off, unoptimized).ok());
+        LiftedLayout ray_off_layout;
+        SX_CHECK(ReadLiftedLayout(ray_off, ray_off_layout));
+        SX_CHECK(!EntryIsPrologue(ray_off_layout));
+        SX_CHECK(BlockCalls(ray_off_layout.blocks[0], "dx.op.allocateRayQuery"));
+        SX_CHECK(!AnyAlloca(ray_off_layout));
+
+        // Switch on: the allocation stays in guest block 0, the block after the
+        // prologue, and the traversal's own call is in a later block.
+        SetEntryPhiSwitch("1");
+        std::vector<uint8_t> ray_on_plain, ray_on_opt;
+        LiftReport ray_report{};
+        SX_CHECK(LiftRdna2ToDxil(ray_program, ray_on_plain, unoptimized).ok());
+        SX_CHECK(LiftRdna2ToDxil(ray_program, ray_on_opt, optimized, &ray_report).ok());
+        SX_CHECK(ray_report.ray_query_traversals == 1u);
+        SX_CHECK(ray_report.loop_guards == 1u);
+        SX_CHECK(ray_on_plain != ray_off);
+        LiftedLayout ray_on_layout;
+        SX_CHECK(ReadLiftedLayout(ray_on_plain, ray_on_layout));
+        SX_CHECK(EntryIsPrologue(ray_on_layout));
+        SX_CHECK(ray_on_layout.blocks.size() >= 2u);
+        SX_CHECK(BlockCalls(ray_on_layout.blocks[1], "dx.op.allocateRayQuery"));
+        SX_CHECK(!BlockCalls(ray_on_layout.blocks[1], "dx.op.rayQuery_TraceRayInline"));
+        SX_CHECK(!ray_on_layout.blocks[0].alloca);
+        SX_CHECK(AllocasInModuleEntryOnly(ray_on_layout));
+        SX_CHECK(!AnyAlloca(ray_on_layout));
+        SX_CHECK(ModuleValidates(ray_on_plain, "the entry-header ray-query program, unoptimized"));
+        SX_CHECK(ModuleValidates(ray_on_opt, "the entry-header ray-query program"));
+
+        // 12d. The recovered-reduction observation from the #510 review.  The
+        //      exit-block accumulator rewrite replaces every incoming of the
+        //      exit block's phi, which would include the prologue incoming if a
+        //      recovered reduction's exit block were guest block 0.  It cannot
+        //      be: the exit block is the latch branch's not-taken edge, whose
+        //      offset is the instruction right after the latch, so its offset is
+        //      above zero while guest block 0 holds offset 0, and a branch at the
+        //      end of the program is refused ("Branch falls off end").  The
+        //      shape below reaches the rewrite with a prologue present in the
+        //      module (the reduction header is guest block 0, so it gets the
+        //      entry edge and a prologue), and the assertions state both facts:
+        //      the exit is not block 0, and the module validates.
+        const std::vector<uint8_t> reduction_code = EntryHeaderReductionCode();
+        SetEntryPhiSwitch("1");
+        {
+            IrProgram ir;
+            SX_CHECK(BuildSsaIr(reduction_code.data(), reduction_code.size(), false, 16,
+                                ir, 32).ok());
+            ControlFlow flow;
+            SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+            MaskStructurisation masks;
+            SX_CHECK(StructuriseMasks(ir, flow, masks).ok());
+            WaveReductionReport reductions;
+            SX_CHECK(RecoverWaveReductions(ir, flow, masks, reductions).ok());
+            SX_CHECK(reductions.reductions.size() == 1u);
+            const WaveReduction& recovery = reductions.reductions[0];
+            SX_CHECK(recovery.header == 0u);
+            SX_CHECK(recovery.exit != 0u);
+            SX_CHECK(ir.blocks[recovery.exit].offset > 0u);
+        }
+        std::vector<uint8_t> reduction_plain, reduction_opt;
+        LiftReport reduction_report{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(reduction_code), reduction_plain, unoptimized).ok());
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(reduction_code), reduction_opt, optimized,
+                                 &reduction_report)
+                     .ok());
+        SX_CHECK(reduction_report.wave_reductions == 1u);
+        LiftedLayout reduction_layout;
+        SX_CHECK(ReadLiftedLayout(reduction_plain, reduction_layout));
+        SX_CHECK(EntryIsPrologue(reduction_layout));
+        SX_CHECK(ModuleValidates(reduction_plain,
+                                 "the entry-header reduction loop, unoptimized"));
+        SX_CHECK(ModuleValidates(reduction_opt, "the entry-header reduction loop"));
+
+        // The switch is read fresh per call: turning it off again restores the
+        // mesh baseline bytes exactly.
+        SetEntryPhiSwitch(nullptr);
+        std::vector<uint8_t> mesh_restored;
+        SX_CHECK(LiftRdna2ToDxil(mesh_program, mesh_restored, unoptimized).ok());
+        SX_CHECK(mesh_restored == mesh_off);
     }
 
     std::cout << "[PASS] test_rdna2_cfg (CFG structuring, irreducible loops, bounded "
