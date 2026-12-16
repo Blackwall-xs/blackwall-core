@@ -3474,9 +3474,13 @@ Status LiftRdna2ToDxil(
             dxil::V index{};
             dxil::V element_offset{};
             buffer_coords(b, at, stride, index, element_offset);
+            // The mask is the channel mask: bit 0 selects value0, so one
+            // dword is `1`, not the four-byte mask the console instruction
+            // carries.  A mask of `0xF` reads four dwords and extracts the
+            // first.
             const dxil::V r = mod.EmitCall(
                 b, ensure_raw_buf_load(),
-                {mod.I32(139), h, index, element_offset, mod.I8(0xF), mod.I32(4)});
+                {mod.I32(139), h, index, element_offset, mod.I8(0x1), mod.I32(4)});
             // `dx.types.ResRet.i32` holds the dword as it is.
             out.push_back(mod.EmitExtract(b, r, 0));
         }
@@ -3484,19 +3488,23 @@ Status LiftRdna2ToDxil(
     };
 
     // A raw-buffer dword store into the buffer `h` at byte `off`.  The mask
-    // picks the bytes the store writes and `align` is the least the console
-    // aligns the access to.  dxil.dll is exact about the two middle operands:
-    // a raw access carries no element offset (it must be undefined) while every
-    // value channel has to be defined, even the ones the mask does not select.
+    // names the value channels the store writes, one bit per dword, so a
+    // single-dword store is `0x1` (a mask of `0xF` writes value0 plus the three
+    // zero channels, which lands three extra dwords after the access) and
+    // `align` is the least the console aligns the access to.  dxil.dll is exact
+    // about the middle operands: a raw access carries no element offset (it
+    // must be undefined) and the value channels the mask does not select must
+    // be undefined too, because dxil.dll checks that the defined value mask
+    // equals the write mask.
     auto store_raw_dword = [&](size_t b, const dxil::V& h, const dxil::V& off,
-                               const dxil::V& val, uint8_t mask, uint32_t align,
-                               uint32_t stride = 0u) {
+                               const dxil::V& val, uint32_t align, uint32_t stride = 0u) {
         dxil::V index{};
         dxil::V element_offset{};
         buffer_coords(b, off, stride, index, element_offset);
+        const dxil::V unused = mod.Undef(i32_t);
         mod.EmitCall(b, ensure_raw_buf_store(),
-                     {mod.I32(140), h, index, element_offset, val, mod.I32(0), mod.I32(0),
-                      mod.I32(0), mod.I8(mask), mod.I32(align)});
+                     {mod.I32(140), h, index, element_offset, val, unused, unused, unused,
+                      mod.I8(0x1), mod.I32(align)});
     };
 
     // A narrow raw store: the mask names exactly the components the store has,
@@ -3515,7 +3523,7 @@ Status LiftRdna2ToDxil(
             // shift to make: the value is the merged dword.  (The field mask of a
             // four-byte field is 1 << 32, which a dword cannot hold and a shift
             // by 32 does not mean.)
-            store_raw_dword(b, h, base, val, 0xFu, align, stride);
+            store_raw_dword(b, h, base, val, align, stride);
             return;
         }
         const dxil::V old_dword = load_raw_dwords(b, h, base, 1u, stride)[0];
@@ -3536,7 +3544,7 @@ Status LiftRdna2ToDxil(
             b, dxil::Bin::Or,
             mod.EmitBin(b, dxil::Bin::And, old_dword, keep_mask),
             new_field_shifted);
-        store_raw_dword(b, h, base, merged, 0xFu, align, stride);
+        store_raw_dword(b, h, base, merged, align, stride);
     };
 
     // The byte count of a store's write mask, for the masks a console store
@@ -3628,7 +3636,7 @@ Status LiftRdna2ToDxil(
             if (k != 0u) off = mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
             const dxil::V val = data[k < data.size() ? k : data.size() - 1u];
             if (mask == 0xFu) {
-                store_raw_dword(cur, h, off, val, mask, align);
+                store_raw_dword(cur, h, off, val, align);
             } else {
                 // A scratch access's shape only ever names one byte, two bytes
                 // or a whole dword, so the mask is one of the three.
@@ -7755,14 +7763,9 @@ Status LiftRdna2ToDxil(
                         else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                         else if (name.find("dwordx4") != std::string_view::npos) count = 4;
                         // Each dword of a multi-dword store is its own raw
-                        // store instruction of one component: a mask naming
-                        // `count` components on a store that carries one dword
-                        // would write the dwords after it as well, and the
-                        // three- and four-dword masks have no byte count at all
-                        // (stage B6 audit of the note PR #67 left here).  The
-                        // mask names the components that are defined, which is
-                        // one per dword of the store.
-                        mask = 0x1;
+                        // store instruction of one component; the mask stays
+                        // the four-byte width so the loop writes each dword in
+                        // full rather than splicing a byte of it.
                         for (uint32_t k = 0; k < count; ++k) {
                             // The stored dword may be held as an f32; read its
                             // bits so the raw store names the i32 parameter
@@ -7774,12 +7777,11 @@ Status LiftRdna2ToDxil(
                         const dxil::V where = (k == 0u)
                                                   ? at
                                                   : mod.EmitBin(cur, dxil::Bin::Add, at, mod.I32(4u * k));
-                        if (mask == 0xFu) {
-                            store_raw_dword(cur, h, where, vals[k], mask, align, stride);
+                        if (*store_mask_bytes(mask) >= 4u) {
+                            store_raw_dword(cur, h, where, vals[k], align, stride);
                         } else {
-                            // The mask names exactly the components the store
-                            // has, so a short's second component is defined too
-                            // and a byte's is not.
+                            // The width names the bytes the access writes: a
+                            // short's two bytes or a byte's one.
                             store_raw_narrow(cur, h, where, vals[k],
                                              *store_mask_bytes(mask), align, stride);
                         }
@@ -8665,29 +8667,29 @@ Status LiftRdna2ToDxil(
                             if (name.find("dwordx2") != std::string_view::npos) count = 2;
                             else if (name.find("dwordx3") != std::string_view::npos) count = 3;
                             else if (name.find("dwordx4") != std::string_view::npos) count = 4;
-                            // The same rule the buffer store follows (stage B6
-                            // audit): each dword of a multi-dword store is its
-                            // own one-component store, not a `count`-component
-                            // mask on a store that carries one dword.
-                            if (count > 1u) mask = 0x1;
+                            // Each dword of a multi-dword store is its own
+                            // one-component store; the mask stays the
+                            // four-byte width so each one writes a full dword.
                         }
                         for (uint32_t k = 0; k < count; ++k) {
                             const dxil::V at = (k == 0u)
                                                   ? address()
                                                   : mod.EmitBin(cur, dxil::Bin::Add, address(),
                                                                 mod.I32(4u * k));
-                            if (has_store_value || mask != 0xFu) {
+                            if (store_mask_bytes(mask) == 4u) {
+                                store_raw_dword(cur, h, at,
+                                                read_vgpr_at(cur, inst, *flat->data, k), align);
+                            } else {
                                 // A narrow store hands over one component per
                                 // masked byte, which is what dxil.dll checks
-                                // the write mask against.  The masks this path
+                                // the write mask against.  The widths this path
                                 // can name are one byte, two bytes and the whole
-                                // dword, so the width is always there.
-                                store_raw_narrow(cur, h, at, has_store_value ? store_value
-                                                                            : read_vgpr_at(cur, inst, *flat->data, 0),
+                                // dword.
+                                store_raw_narrow(cur, h, at,
+                                                 has_store_value
+                                                     ? store_value
+                                                     : read_vgpr_at(cur, inst, *flat->data, 0),
                                                  *store_mask_bytes(mask), align);
-                            } else {
-                                store_raw_dword(cur, h, at,
-                                                read_vgpr_at(cur, inst, *flat->data, k), mask, align);
                             }
                         }
                     } else if (flat->dst.has_value()) {

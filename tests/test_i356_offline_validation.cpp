@@ -282,9 +282,30 @@ bool TestRealBatch() {
 
     // The corrupted module: a byte flipped inside the DXIL bitcode, past the
     // container's part table, so it is a container the validator must judge.
+    // The bitcode's first byte is found through the part table rather than at
+    // a fixed fraction of the file, which moved with the module's size and
+    // could land on a byte dxil.dll still accepts.
     std::vector<uint8_t> corrupted = accepted;
-    const size_t deep = corrupted.size() - corrupted.size() / 4u;
-    corrupted[deep] = static_cast<uint8_t>(corrupted[deep] ^ 0x5Au);
+    size_t bitcode_start = 0;
+    if (corrupted.size() >= 32u) {
+        uint32_t parts = 0;
+        std::memcpy(&parts, corrupted.data() + 28, 4);
+        for (uint32_t i = 0; i < parts; ++i) {
+            const size_t entry = 32u + static_cast<size_t>(i) * 4u;
+            if (entry + 4u > corrupted.size()) break;
+            uint32_t offset = 0;
+            std::memcpy(&offset, corrupted.data() + entry, 4);
+            if (static_cast<size_t>(offset) + 32u > corrupted.size()) continue;
+            if (std::memcmp(corrupted.data() + offset, "DXIL", 4) != 0) continue;
+            // The part payload is a 24-byte program header then the bitcode.
+            bitcode_start = static_cast<size_t>(offset) + 8u + 24u;
+            break;
+        }
+    }
+    if (bitcode_start == 0u || bitcode_start >= corrupted.size()) {
+        bitcode_start = corrupted.size() - corrupted.size() / 4u;
+    }
+    corrupted[bitcode_start] = static_cast<uint8_t>(corrupted[bitcode_start] ^ 0x5Au);
 
     std::vector<dxil::DxilBatchModule> modules;
     dxil::DxilBatchModule good;
