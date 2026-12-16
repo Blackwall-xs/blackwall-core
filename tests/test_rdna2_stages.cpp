@@ -211,6 +211,17 @@ blackwall::rdna2::NativeProgram MimgFormProgram(uint32_t opcode, uint32_t dmask,
     prog.vgprs = 32;
     prog.sgprs = 32;
     prog.lds_bytes = 1024u;
+    // Operand registers are initialised to distinct inline constants: v0..v2
+    // hold the address dwords, v4..v7 the VDATA dwords and s4 the sampler.
+    // Without these writes read_op answers constant 0 for every uninitialised
+    // VGPR, so a form that ignored its mip level or coordinate base would emit
+    // the same module as its non-mip sibling.
+    const uint32_t kConsts[8] = {240u, 242u, 244u, 246u, 248u, 241u, 243u, 245u};
+    for (uint32_t v = 0; v < 8u; ++v) {
+        PushU32(prog.code, (0x3Fu << 25) | (0x001u << 9) | (v << 17) | kConsts[v]);
+    }
+    // s_mov_b32 s4, 0: the sampler operand the gathers name.
+    PushU32(prog.code, (0x17Du << 23) | (0x003u << 8) | (4u << 16) | 128u);
     PushU32(prog.code, (0x3Cu << 26) | ((opcode & 0x7Fu) << 18) |
                            (((opcode >> 7) & 1u)) | (1u << 3) | ((dmask & 0xFu) << 8));
     PushU32(prog.code, (4u << 8) | ((8u >> 2) << 16) | (sampled ? (1u << 21) : 0u));
@@ -875,8 +886,35 @@ int main() {
             {0x079, "image_store_mip_pck2", 0x1, false},
             {0x07a, "image_store_mip_pck4", 0x1, false},
         };
+        std::vector<std::vector<uint8_t>> modules;
         for (const Form& f : forms) {
-            const LiftResult r = LiftWithReport(MimgFormProgram(f.opcode, f.dmask, f.sampled));
+            const blackwall::rdna2::NativeProgram prog =
+                MimgFormProgram(f.opcode, f.dmask, f.sampled);
+            // Optimizer off first: dxil.dll validation and the distinctness
+            // check below both look at the lowering's own stream.
+            blackwall::rdna2::LiftOptions unoptimized{};
+            unoptimized.optimize = false;
+            std::vector<uint8_t> unoptimized_dxbc;
+            blackwall::rdna2::LiftReport unoptimized_report{};
+            const blackwall::Status ust = blackwall::rdna2::LiftRdna2ToDxil(
+                prog, unoptimized_dxbc, unoptimized, &unoptimized_report);
+            if (!ust.ok()) {
+                std::cerr << "[test_rdna2_stages] " << f.name << " lift failed: "
+                          << ust.message << "\n";
+            }
+            SX_CHECK(ust.ok());
+            for (const std::string& op : unoptimized_report.unsupported_opcodes) {
+                SX_CHECK(op != f.name);
+            }
+            const blackwall::dxil::DxilValidationResult uvr = Validate(unoptimized_dxbc);
+            if (uvr.available && !uvr.passed) {
+                std::cerr << "[test_rdna2_stages] dxil.dll refused " << f.name
+                          << " (optimizer off): '" << uvr.error << "'\n";
+            }
+            if (uvr.available) SX_CHECK(uvr.passed);
+            modules.push_back(std::move(unoptimized_dxbc));
+
+            const LiftResult r = LiftWithReport(prog);
             if (!r.ok) {
                 std::cerr << "[test_rdna2_stages] " << f.name << " lift failed: " << r.error
                           << "\n";
@@ -891,6 +929,19 @@ int main() {
                           << vr.error << "'\n";
             }
             if (vr.available) SX_CHECK(vr.passed);
+        }
+        // The eleven forms must be eleven distinct modules: a lowering that
+        // ignored its mip level or coordinate base would collapse the mip form
+        // onto its non-mip sibling.
+        for (size_t i = 0; i < modules.size(); ++i) {
+            for (size_t j = i + 1u; j < modules.size(); ++j) {
+                if (modules[i] == modules[j]) {
+                    std::cerr << "[test_rdna2_stages] " << forms[i].name << " dmask "
+                              << forms[i].dmask << " and " << forms[j].name << " dmask "
+                              << forms[j].dmask << " lifted to the same module\n";
+                    SX_CHECK(false);
+                }
+            }
         }
     }
 

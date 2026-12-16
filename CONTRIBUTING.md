@@ -51,9 +51,24 @@ creating avoidable merge conflicts.
    ```sh
    git config core.hooksPath .githooks
    ```
-   Check it took effect with `git config --get core.hooksPath`, which must print
+   Check it took effect with `   git config --get core.hooksPath, which must print
    `.githooks`. If it is not set and you push to `main`, nothing on the server
    will stop you — and the change will have to be reverted.
+
+7. **WIP cap per contributor.** Keep at most **2–3 active `in-progress` assigned
+   issues** at a time (excluding long-running milestone trackers). Unassign idle
+   claims and restore `ready` if work is paused. Do not hoard claims.
+
+8. **Non-blocking follow-ups stay unassigned.** When you discover a non-blocking
+   bug, CI/tooling gap, or follow-up improvement while working on a PR, file it
+   as a new issue with the `ready` label and **leave it unassigned** so another
+   contributor can pick it up.
+
+9. **When to claim a newly filed blocker.** Only claim a newly filed follow-up
+   yourself if it directly **blocks** your current PR (for example, a pre-existing
+   `main` regression breaking your local `ctest` or a CI gate) and it stays within
+   your active WIP cap (rule 7). Otherwise file it `ready` and leave it unassigned
+   per rule 8.
 
 ## 2. Repositories & Claiming Work
 

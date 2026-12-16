@@ -10332,6 +10332,207 @@ Status LiftRdna2ToDxil(
 
                 if (name == "ds_nop") {
                     // no-op
+                } else if (name == "ds_bvh_stack_rtn_b32" ||
+                           name == "ds_bvh_stack_push4_pop1_rtn_b32" ||
+                           name == "ds_bvh_stack_push8_pop1_rtn_b32" ||
+                           name == "ds_bvh_stack_push8_pop2_rtn_b64") {
+                    // Issue #461: the four LDS BVH stack forms.  The model is
+                    // the one `DsBvhStackStep` states over plain integers and
+                    // `rdna2_isa.h` documents: decode the stack address in the
+                    // layout its generation uses, push the valid DATA1 dwords
+                    // in order, then return the last DATA1 dword when it is
+                    // valid or pop the stack, and write the updated address
+                    // back into the in-out ADDR VGPR.  The two-pop form makes
+                    // a second pop when the next slot holds a valid entry.  A
+                    // slot at or past the declared LDS block answers zero on a
+                    // read and is dropped on a write, the rule `rdna2_isa.h`
+                    // states: an out-of-range address never lands in dword 0.
+                    // The short-stack wrap at the configured size and the
+                    // RDNA4 status fields other than the rolling slot are
+                    // deferred, as `rdna2_isa.h` names them.
+                    if (!ds->addr.has_value() || ds->data.size() < 2u) {
+                        record_unsupported(name);
+                        for (const auto& [r, sv] : inst.writes) {
+                            val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
+                        }
+                    } else {
+                        const bool rdna4 = name != "ds_bvh_stack_rtn_b32";
+                        const bool pop2 = name == "ds_bvh_stack_push8_pop2_rtn_b64";
+                        const uint32_t pushes = (name == "ds_bvh_stack_rtn_b32" ||
+                                                 name == "ds_bvh_stack_push4_pop1_rtn_b32")
+                                                    ? 3u
+                                                    : 7u;
+                        const uint32_t data1_count =
+                            (name == "ds_bvh_stack_push8_pop1_rtn_b32" || pop2) ? 8u : 4u;
+                        const dxil::V invalid = mod.I32(kDsBvhInvalidNode);
+                        const dxil::V addr = read_op(cur, inst, *ds->addr);
+                        const dxil::V data0 = read_vgpr_n(ds->data[0], 0u);
+                        std::array<dxil::V, 8> d1{};
+                        for (uint32_t k = 0; k < data1_count; ++k) {
+                            d1[k] = read_vgpr_n(ds->data[1], k);
+                        }
+                        // A dword slot inside the declared block is read as
+                        // it stands; a slot at or past `lds_dwords` answers
+                        // zero.  The pointer itself is always kept inside the
+                        // block, so the load never names an out-of-range
+                        // element and the value it would have returned is
+                        // selected away.
+                        const auto lds_load_dw = [&](const dxil::V& dw) -> dxil::V {
+                            const dxil::V in_range = mod.EmitCmp(
+                                cur, dxil::pred::kUltI, dw, mod.I32(lds_dwords));
+                            const dxil::V bounded =
+                                mod.EmitSelect(cur, in_range, dw, mod.I32(0u));
+                            const dxil::V value =
+                                mod.EmitLoad(cur, mod.EmitElement(cur, ensure_lds(), bounded));
+                            return mod.EmitSelect(cur, in_range, value, mod.I32(0u));
+                        };
+                        dxil::V base{};
+                        dxil::V index{};
+                        if (rdna4) {
+                            base = mod.EmitBin(cur, dxil::Bin::And,
+                                               mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(15u)),
+                                               mod.I32(0x3FFFu));
+                            index = mod.EmitBin(cur, dxil::Bin::And,
+                                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(10u)),
+                                                mod.I32(0x1Fu));
+                        } else {
+                            base = mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(18u));
+                            index = mod.EmitBin(cur, dxil::Bin::And,
+                                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(2u)),
+                                                mod.I32(0x3FFFu));
+                        }
+                        const auto valid_of = [&](const dxil::V& value) -> dxil::V {
+                            const dxil::V not_invalid =
+                                mod.EmitCmp(cur, dxil::pred::kNe, value, invalid);
+                            const dxil::V last_valid =
+                                mod.EmitCmp(cur, dxil::pred::kNe, data0, invalid);
+                            const dxil::V same_as_last =
+                                mod.EmitCmp(cur, dxil::pred::kEq, value, data0);
+                            const dxil::V blocked = mod.EmitSelect(
+                                cur, last_valid, same_as_last, mod.Bool(false));
+                            return mod.EmitSelect(
+                                cur, not_invalid,
+                                mod.EmitSelect(cur, blocked, mod.Bool(false), mod.Bool(true)),
+                                mod.Bool(false));
+                        };
+                        const auto advance = [&](const dxil::V& slot) -> dxil::V {
+                            const dxil::V next = mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(1u));
+                            return mod.EmitBin(cur, dxil::Bin::And, next,
+                                               mod.I32(rdna4 ? 0x1Fu : 0x3FFFu));
+                        };
+                        const auto retreat = [&](dxil::V& slot) -> dxil::V {
+                            if (rdna4) {
+                                slot = mod.EmitBin(cur, dxil::Bin::And,
+                                                   mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(0x1Fu)),
+                                                   mod.I32(0x1Fu));
+                                return mod.Bool(true);
+                            }
+                            const dxil::V can =
+                                mod.EmitCmp(cur, dxil::pred::kUgtI, slot, mod.I32(0u));
+                            const dxil::V down =
+                                mod.EmitBin(cur, dxil::Bin::And,
+                                            mod.EmitBin(cur, dxil::Bin::Sub, slot, mod.I32(1u)),
+                                            mod.I32(0x3FFFu));
+                            slot = mod.EmitSelect(cur, can, down, slot);
+                            return can;
+                        };
+                        const auto addr_of = [&](const dxil::V& slot) -> dxil::V {
+                            return mod.EmitBin(cur, dxil::Bin::Add, base, slot);
+                        };
+                        // A store runs only when `cond` holds and the slot
+                        // lies inside the declared block, so a write at or
+                        // past `lds_dwords` is dropped instead of landing in
+                        // dword 0.  Inside the guarded block the slot is known
+                        // to be in range, so the element pointer names it
+                        // directly.
+                        const auto store_if = [&](const dxil::V& cond, const dxil::V& slot,
+                                                  const dxil::V& value) {
+                            const dxil::V dw = addr_of(slot);
+                            const dxil::V in_range = mod.EmitCmp(
+                                cur, dxil::pred::kUltI, dw, mod.I32(lds_dwords));
+                            const dxil::V go =
+                                mod.EmitSelect(cur, cond, in_range, mod.Bool(false));
+                            const size_t then_b = mod.NewBlock();
+                            const size_t join_b = mod.NewBlock();
+                            mod.Terminate(cur, dxil::Term::CondBr(go, then_b, join_b));
+                            cur = then_b;
+                            mod.EmitStore(cur, mod.EmitElement(cur, ensure_lds(), dw), value);
+                            mod.Terminate(cur, dxil::Term::Br(join_b));
+                            cur = join_b;
+                        };
+
+                        dxil::V keep = mod.Bool(true);
+                        for (uint32_t i = 0; i < pushes; ++i) {
+                            const dxil::V value = d1[i];
+                            const dxil::V valid = valid_of(value);
+                            const dxil::V push =
+                                mod.EmitSelect(cur, keep, valid, mod.Bool(false));
+                            store_if(push, index, value);
+                            index = mod.EmitSelect(cur, push, advance(index), index);
+                            // An entry equal to the last visited node ends the
+                            // push run (`keep = keep && value != data0`).  The
+                            // test is not gated on DATA0 being valid, so a
+                            // DATA0 of INVALID_NODE makes an INVALID_NODE entry
+                            // end the run too; the reference rule does the
+                            // same.
+                            const dxil::V keep_next =
+                                mod.EmitCmp(cur, dxil::pred::kNe, value, data0);
+                            keep = mod.EmitSelect(cur, keep, keep_next, mod.Bool(false));
+                        }
+
+                        const dxil::V last = d1[data1_count - 1u];
+                        const dxil::V last_valid = valid_of(last);
+                        const dxil::V do_pop =
+                            mod.EmitSelect(cur, last_valid, mod.Bool(false), mod.Bool(true));
+                        dxil::V pop_slot = index;
+                        const dxil::V pop_ok = retreat(pop_slot);
+                        const dxil::V pop_value = lds_load_dw(addr_of(pop_slot));
+                        const dxil::V pop_cond =
+                            mod.EmitSelect(cur, do_pop, pop_ok, mod.Bool(false));
+                        const dxil::V returned0 =
+                            mod.EmitSelect(cur, last_valid, last,
+                                           mod.EmitSelect(cur, pop_ok, pop_value, invalid));
+                        index = mod.EmitSelect(cur, do_pop, pop_slot, index);
+                        store_if(pop_cond, pop_slot, invalid);
+
+                        dxil::V returned1 = invalid;
+                        if (pop2) {
+                            dxil::V candidate = index;
+                            const dxil::V candidate_ok = retreat(candidate);
+                            const dxil::V candidate_value = lds_load_dw(addr_of(candidate));
+                            const dxil::V candidate_valid = valid_of(candidate_value);
+                            const dxil::V pop2_cond = mod.EmitSelect(
+                                cur, candidate_ok, candidate_valid, mod.Bool(false));
+                            index = mod.EmitSelect(cur, pop2_cond, candidate, index);
+                            returned1 =
+                                mod.EmitSelect(cur, pop2_cond, candidate_value, invalid);
+                            store_if(pop2_cond, candidate, invalid);
+                        }
+
+                        dxil::V new_addr{};
+                        if (rdna4) {
+                            const dxil::V cleared = mod.EmitBin(
+                                cur, dxil::Bin::And, addr, mod.I32(~(0x1Fu << 10u)));
+                            const dxil::V field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, index, mod.I32(0x1Fu)),
+                                mod.I32(10u));
+                            new_addr = mod.EmitBin(cur, dxil::Bin::Or, cleared, field);
+                        } else {
+                            const dxil::V cleared = mod.EmitBin(
+                                cur, dxil::Bin::And, addr, mod.I32(0xFFFF0000u));
+                            const dxil::V field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, index, mod.I32(0x3FFFu)),
+                                mod.I32(2u));
+                            new_addr = mod.EmitBin(cur, dxil::Bin::Or, cleared, field);
+                        }
+                        if (pop2) {
+                            write_results(inst, {returned0, returned1, new_addr});
+                        } else {
+                            write_results(inst, {returned0, new_addr});
+                        }
+                    }
                 } else if (name == "ds_swizzle_b32" && ds->addr.has_value()) {
                     // A swizzle names another lane of the wave, so it reads
                     // across the halves of an emulated wave as easily as a

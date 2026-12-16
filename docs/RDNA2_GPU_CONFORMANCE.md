@@ -155,9 +155,9 @@ level to `dx.op.textureLoad.f32`. A mip store's level dword is read and
 dropped, since `dx.op.textureStore` takes a UAV handle with no level operand.
 The un-packed `_by2`/`_by4` multi-element forms stay named as lift gaps, and
 the 16-bit derivative sample forms lower through the same path as their
-dword-gradient siblings. The record's
-absent list now holds only the four DS BVH stack forms, which this copy does not
-list at all. See
+dword-gradient siblings. The record's absent list is now empty: issue #461
+modelled the four DS BVH stack forms, which this copy does not list at all and
+the record now carries as unlisted. See
 [`reports/i417-absent-instructions-report-2026-12-15.md`](../reports/i417-absent-instructions-report-2026-12-15.md).
 
 ## Honest limits
