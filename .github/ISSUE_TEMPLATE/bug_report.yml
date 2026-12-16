@@ -1,0 +1,50 @@
+name: Defect / Regression Report
+description: Report a build, CTest, shader translation, or runtime defect
+title: "fix: <short bug summary>"
+labels: ["bug", "ready"]
+body:
+  - type: dropdown
+    id: subsystem
+    attributes:
+      label: Subsystem
+      description: Which part of Blackwall is affected.
+      options:
+        - RDNA2 Decoder / IR / DXIL Lifter
+        - PE Loader / Memory Mapping
+        - D3D12 / Vulkan Backend
+        - Runtime / Diagnostics
+        - Build / CI
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model & Vendor
+      description: e.g. Radeon RX 7900 XTX, AMD
+    validations:
+      required: true
+
+  - type: input
+    id: driver
+    attributes:
+      label: GPU Driver Version & OS Build
+      description: e.g. 24.20.15000.100000 / Windows 10 19045.5131
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Command
+      description: Exact steps and command to reproduce the defect.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized Logs / CTest Output
+      description: Relevant logs or CTest output. Remove personal paths, retail names, keys, and captures before posting.
+    validations:
+      required: true
