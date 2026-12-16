@@ -8,6 +8,8 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -100,10 +102,10 @@ void CorruptMagicRejected() {
         std::vector<uint8_t> bytes(16, 0x00);
         std::filesystem::path p = tmp;
         std::error_code w;
-        std::FILE* f = std::fopen(p.string().c_str(), "wb");
-        SX_REQUIRE(f != nullptr);
-        std::fwrite(bytes.data(), 1, bytes.size(), f);
-        std::fclose(f);
+        std::ofstream out(p, std::ios::binary);
+        SX_REQUIRE(out.good());
+        out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        out.close();
     }
     LearnedShaderFallback table;
     SX_REQUIRE(!table.Load(tmp.string()));
@@ -124,10 +126,10 @@ void TruncatedTableRejected() {
         bytes.push_back(2); bytes.push_back(0); bytes.push_back(0); bytes.push_back(0);  // count 2
         // Only one entry follows (16 of the required 32 bytes).
         for (int i = 0; i < 16; ++i) bytes.push_back(static_cast<uint8_t>(i));
-        std::FILE* f = std::fopen(tmp.string().c_str(), "wb");
-        SX_REQUIRE(f != nullptr);
-        std::fwrite(bytes.data(), 1, bytes.size(), f);
-        std::fclose(f);
+        std::ofstream out(tmp.string(), std::ios::binary);
+        SX_REQUIRE(out.good());
+        out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        out.close();
     }
     LearnedShaderFallback table;
     SX_REQUIRE(!table.Load(tmp.string()));
@@ -335,7 +337,7 @@ void SubmitAwaitStatusBehavior() {
 
 void FailedCompileRememberedAsBad() {
     PipelineWorkerPool pool(1, 10000, kDefaultSlowPipelineMicros, kDefaultBadPipelineStrikes);
-    SX_REQUIRE(pool.Submit(0x200ull, []() { return Status{StatusCode::InternalError}; }));
+    SX_REQUIRE(pool.Submit(0x200ull, []() { return Status{StatusCode::ShaderError}; }));
     const PipelineAwaitResult r = pool.Await(0x200ull);
     SX_REQUIRE(r.outcome == PipelineWait::kReady);  // the compile finished (and failed)
     SX_REQUIRE(pool.IsBad(0x200ull));
