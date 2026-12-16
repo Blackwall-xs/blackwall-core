@@ -280,7 +280,7 @@ uintptr_t CallerRvaFromAddress(uintptr_t address, bool* out_in_guest) {
     }
 #if defined(_WIN32)
     const uintptr_t base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-    if (base != 0 && address >= base && address < base + 0x20000000u) {
+    if (base != 0 && address >= base && address < base + kMainModuleSpan) {
         return address - base;
     }
 #endif

@@ -71,6 +71,7 @@
 #include "blackwall/core/sharded_counter.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
+#include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
@@ -2013,7 +2014,7 @@ intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyGetDesc1(void* self, uintptr_t pDesc
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 }
 
-// IDXGIAdapter::EnumOutputs (+0x38), observed at 0x1404f5290 in a title: one output.
+// IDXGIAdapter::EnumOutputs (+0x38), observed in a title: one output.
 intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* /*self*/, uintptr_t index, uintptr_t ppOutput, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppOutput);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -7774,7 +7775,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
     }
     return static_cast<intptr_t>(rem);
 }
-// ID3D12DeviceChild::GetDevice (+0x38), observed at 0x14052510b in a title.
+// ID3D12DeviceChild::GetDevice (+0x38), observed in a title.
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetDevice(void* self, uintptr_t /*riid*/, uintptr_t ppDevice, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppDevice);
@@ -13795,12 +13796,12 @@ std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
     vtbl[14] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
     vtbl[15] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
-    vtbl[16] = &QueueProxySignal;    // +0x80, observed at 0x1404f6166
+    vtbl[16] = &QueueProxySignal;    // +0x80, observed
     vtbl[17] = &QueueProxyWait;
     vtbl[18] = &QueueProxyGetTimestampFrequency;
     vtbl[19] = &QueueProxyGetClockCalibration;
     vtbl[20] = &QueueProxyGetDesc;
-    vtbl[32] = &QueueProxyPresentX;  // +0x100, observed at 0x1404f60d3
+    vtbl[32] = &QueueProxyPresentX;  // +0x100, observed
     // The same pair two slots further on, at the later table's 0x118/0x120: the
     // submission a later kit's title makes instead of slot 10, and the switch
     // beside it.
@@ -14795,7 +14796,7 @@ intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetParent(void* self, uintptr_t riid
     return 0;  // S_OK
 }
 
-// IDXGIDevice::GetAdapter (+0x38), observed at 0x1404f5274 in a title.
+// IDXGIDevice::GetAdapter (+0x38), observed in a title.
 intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppAdapter, uintptr_t, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppAdapter);
     if (!out) return static_cast<intptr_t>(0x80004003u);
@@ -15182,8 +15183,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, ui
 #if defined(_WIN32)
         const auto ret = reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS());
         const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-        if (ret >= base && ret < base + 0x20000000u) {
-            norm_ret = 0x140000000ull + (ret - base);
+        if (ret >= base && ret < base + blackwall::kMainModuleSpan) {
+            norm_ret = blackwall::kGuestBase + (ret - base);
         }
 #endif
         // The line is formatted into a local buffer with snprintf. Building it
@@ -18300,7 +18301,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
 #endif
 }
 
-// Provisional Xbox device slot 68 (+0x220), observed at 0x1405383b0 with a stack struct ptr; return value ignored.
+// Provisional Xbox device slot 68 (+0x220), observed with a stack struct ptr; return value ignored.
 intptr_t BLACKWALL_GDK_CALLBACK ProxySlot68XboxInfo(
     void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
@@ -18310,7 +18311,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySlot68XboxInfo(
     return 0;
 }
 
-// Verified Xbox device slot 73 (+0x248) from 0x140094a4c..0x140094a88:
+// Verified Xbox device slot 73 (+0x248):
 // CreateCommandListX(const D3D12XBOX_COMMAND_LIST_DESC* pDesc, ID3D12CommandAllocator* pAlloc,
 //                    ID3D12PipelineState* pInitialState, REFIID riid, void** ppCommandList)
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
@@ -18372,7 +18373,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
 #endif
 }
 
-// Observed Xbox device slot 78 (+0x270) at 0x14052f501: SetFrameIntervalX(pOutput, intervalUs=0x411b, period=2, flags=0).
+// Observed Xbox device slot 78 (+0x270): SetFrameIntervalX(pOutput, intervalUs, period, flags).
 std::atomic<uint32_t> g_frame_interval_us{0};
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetFrameIntervalX(
@@ -18390,7 +18391,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetFrameIntervalX(
     return 0;
 }
 
-// Observed Xbox device slot 79 (+0x278) at 0x14052f51e: ScheduleFrameEventX(eventType, offset, pEvent, flags).
+// Observed Xbox device slot 79 (+0x278): ScheduleFrameEventX(eventType, offset, pEvent, flags).
 intptr_t BLACKWALL_GDK_CALLBACK ProxyScheduleFrameEventX(
     void* /*self*/, uintptr_t eventType, uintptr_t offset, uintptr_t pEvent) {
     if (TraceEnabled()) {
@@ -18400,7 +18401,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyScheduleFrameEventX(
     return 0;
 }
 
-// Observed Xbox device slot 80 (+0x280) at 0x14008ced6:
+// Observed Xbox device slot 80 (+0x280):
 //   WaitFrameEventX(eventType=0, timeoutMs=INFINITE, pEvent=NULL, flags=0, pToken=&out_u64)
 std::atomic<uint64_t> g_frame_pipeline_token{1};
 
