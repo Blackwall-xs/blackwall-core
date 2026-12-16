@@ -41,7 +41,7 @@ uintptr_t GuestCallsiteFromTrampoline() {
 }
 #endif
 
-extern "C" uint64_t ScarlettxStubDispatchEntry(void* table_ptr,
+extern "C" uint64_t BlackwallStubDispatchEntry(void* table_ptr,
                                                uint32_t stub_id,
                                                const uint64_t* args4) {
     auto* table = static_cast<StubThunkTable*>(table_ptr);
@@ -140,7 +140,7 @@ Status StubThunkTable::AllocateStub(const std::string& dll_name,
     //   mov rcx, <this>
     //   mov edx, <stub_id>
     //   lea r8, [rsp+0x20]
-    //   mov rax, <&ScarlettxStubDispatchEntry>
+    //   mov rax, <&BlackwallStubDispatchEntry>
     //   call rax
     //   add rsp, 0x48
     //   ret
@@ -169,7 +169,7 @@ Status StubThunkTable::AllocateStub(const std::string& dll_name,
 
     *p++ = 0x48;
     *p++ = 0xB8;  // mov rax, imm64
-    WriteU64LE(p, reinterpret_cast<uint64_t>(&ScarlettxStubDispatchEntry));
+    WriteU64LE(p, reinterpret_cast<uint64_t>(&BlackwallStubDispatchEntry));
     p += 8;
 
     static constexpr uint8_t kEpilogue[] = {

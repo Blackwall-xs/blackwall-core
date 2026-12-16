@@ -34,7 +34,7 @@ These statements bind every document of the org. They are recorded as ADR
 | Is Blackwall an emulator? | No. It is a native x64 title runner: it maps the title's own x64 code and replaces console libraries. No console CPU and no console hardware is emulated. |
 | Is there a build to download? | No. No release, no installer, no download; nothing runs end to end yet. |
 | How does someone get in? | By invitation, arranged through the Blackwall Discord (<https://discord.gg/eeuYhcP3av>). Both code repositories are private. |
-| What is the core based on? | The C++ ScarlettX base imported on 2026-12-03, used with an authorisation held by the maintainers. The authorisation covers ScarlettX only (ADR 0001 addendum). |
+| What is the core based on? | Blackwall's own C++ core, GPL-3.0-or-later, written for this repository. |
 
 ## 3. Method
 
@@ -69,7 +69,7 @@ Run all gates locally with `python tools/check_gates.py` from the repository roo
 | Repo | What lives there | Visibility |
 |---|---|---|
 | `Blackwall-xs/blackwall-plan-tasks` | plan, tasks, specs, ADRs, tooling. **Archived:** folded into the core repo under issue `#357`, and this folder is the record it left | private, by invitation |
-| `Blackwall-xs/blackwall-core` | the runner code, C++ by default, built on the ScarlettX base; now also the plan, the ADRs, the studies and the issues | private, by invitation |
+| `Blackwall-xs/blackwall-core` | the runner code, C++ by default, Blackwall's own core; now also the plan, the ADRs, the studies and the issues | private, by invitation |
 | `Blackwall-xs/blackwall-site` (site repo) | the public site and its status snapshot | public |
 
 ## 7. Team

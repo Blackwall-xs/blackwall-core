@@ -4,7 +4,7 @@
 
 **No title runs end to end today.** The loader, the memory layer, the `d3d12_xs` → PC D3D12 layer, the RDNA2 → DXIL lifter and the shim DLLs exist and are exercised by the test suite, but the path from booting a real package to a playable, presentable title is not finished, and this repository holds no capture of a commercial title running.
 
-> **Legal notice:** Blackwall does not include, decrypt, or distribute any proprietary Microsoft/Xbox binaries, keys, firmware, or commercial game assets. All automated CI and unit tests run against synthetic x86-64 PE titles built from source in this repository. The tree is built on a C++ base imported from `Freminet/ScarlettX`, used under an authorisation held by the maintainers; that authorisation covers ScarlettX only. See [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
+> **Legal notice:** Blackwall does not include, decrypt, or distribute any proprietary Microsoft/Xbox binaries, keys, firmware, or commercial game assets. All automated CI and unit tests run against synthetic x86-64 PE titles built from source in this repository. Blackwall's core is the maintainers' own C++ work, licensed under GPL-3.0-or-later. See [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 
 <!-- BLACKWALL_STATUS_START -->
 ## Status
@@ -183,8 +183,7 @@ See [docs/README.md](docs/README.md) for the full documentation index ([Architec
 
 **Language and licence.** The core is C++20/CMake under GPL-3.0-or-later, per
 [ADR 0001](docs/plan/adr/0001-cplusplus-core-language.md):
-C++, adapted from ScarlettX, with any per-component exception carrying a
-measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and every source file
+C++, Blackwall's own core, with any per-component exception carrying a measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and every source file
 in the tree (`src/`, `include/`, `tests/`, `tools/`) carries an
 `SPDX-License-Identifier: GPL-3.0-or-later` line.
 

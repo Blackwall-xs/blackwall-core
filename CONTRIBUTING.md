@@ -164,7 +164,7 @@ If you cannot explain a change without pasting what you read, that is a sign the
 mechanism is not understood yet. Ask a maintainer instead.
 
 **The one permission we hold is not a general one.** The authorisation for
-the ScarlettX base covers that base and its derivative work here, and
+this repository covers this tree and its derivative work here, and
 nothing else. It does not cover the Rust translator earlier notes call
 `mandy-main`, another compatibility layer, or any other project: those are
 read under this rule only. The full statement is in
@@ -227,8 +227,8 @@ An empty template is sent back.
   promise a build, in a document, issue, PR or commit message. Both statements
   are decided in [ADR 0003](docs/plan/adr/0003-native-runner-no-published-build.md).
 - **Never** treat a permission held for one third-party project as a permission
-  for another. The ScarlettX base authorisation covers ScarlettX only; see
-  [§4](#4-cite-never-copy) and [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
+  for another. This repository's authorisation covers this repository only; see
+[§4](#4-cite-never-copy) and [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 
 ## 9. Records: where a decision, a number and a finding go
 

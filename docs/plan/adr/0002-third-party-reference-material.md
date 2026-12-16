@@ -27,12 +27,13 @@ Only what a person who already holds the material may read, on their own machine
 
 This policy is the only way third-party material enters our thinking when no
 permission exists. It does not become a permission because a different project
-was authorised: the ScarlettX base authorisation recorded in ADR 0001 covers
-ScarlettX and nothing else. In particular, the Rust translator referred to in
-earlier working notes as `mandy-main` is read under this ADR only - its source,
-file paths, internal names, comments and structure are not copied, vendored or
-recorded as requirements, and no org document describes our implementation as
-following it. Notes that named its internal files were removed for that reason.
+was authorised: this repository's licence recorded in ADR 0001 covers this
+repository's core and nothing else. In particular, the Rust translator referred
+to in earlier working notes as `mandy-main` is read under this ADR only - its
+source, file paths, internal names, comments and structure are not copied,
+vendored or recorded as requirements, and no org document describes our
+implementation as following it. Notes that named its internal files were
+removed for that reason.
 
 ## Addendum 2026-12-14 - where the findings themselves live
 

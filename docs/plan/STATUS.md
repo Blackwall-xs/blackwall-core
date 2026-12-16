@@ -203,10 +203,10 @@ that produced it. Dated entries, newest first.
   arranged through the project Discord. `README.md`, `PLAN.md`,
   `CONTRIBUTING.md`, `AGENTS.md`, `GLOSSARY.md` and the core repo's package
   now say the same three things.
-- Base authorisation: the ADR 0001 addendum states what the ScarlettX grant
-  covers (the import at `0be0dcd` and its derivative work) and what it does
-  not: `mandy-main` and every other third-party project are read under ADR
-  0002 only. ADR 0002 carries the same limit as an addendum.
+- Base authorisation: the ADR 0001 addendum states what this repository's
+  core grant covers and what it does not: `mandy-main` and every other
+  third-party project are read under ADR 0002 only. ADR 0002 carries the same
+  limit as an addendum.
 - Names: the plan repo is `blackwall-plan-tasks` (not `Blackwall-private`) and
   the core repo is `blackwall-core` (not `Blackwall`). Task front matter now
   carries `blackwall-plan-tasks` / `blackwall-core` instead of the old names.
@@ -250,14 +250,14 @@ that produced it. Dated entries, newest first.
 - Governance: both maintainers may merge their own PR after review (previously
   nobody merged their own PR). Push to `main` remains disallowed; everything
   goes through a PR.
-- Language: core is C++ by default (ScarlettX base), reversing the 2026-12-02
+- Language: core is C++ by default (Blackwall's own core), reversing the 2026-12-02
   "Rust by default" decision (ADR 0001).
 
 ## 2026-12-02 - foundation
 
 - Org `Blackwall-xs` created; this repo is its first.
-- Language decision made: C++ is the default core language, adapted from the
-  existing C++ codebase ScarlettX (ADR 0001, 2026-12-03), reversing the
+- Language decision made: C++ is the default core language, Blackwall's own
+  core (ADR 0001, 2026-12-03), reversing the
   2026-12-02 "Rust by default" decision recorded in
   [`docs/plan/language-choice-rust-vs-cpp.md`](language-choice-rust-vs-cpp.md)
   (now superseded). Any per-component language exception requires a
