@@ -1,0 +1,188 @@
+#!/usr/bin/env python3
+# Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Unit tests for tools/check_gates.py, tools/generate_status.py and tools/preflight_doctor.py (Issue #463).
+
+Standard library only: unittest + tempfile. No tracked files are mutated.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
+sys.path.insert(0, TOOLS_DIR)
+
+import check_gates  # noqa: E402
+import generate_status  # noqa: E402
+import preflight_doctor  # noqa: E402
+
+
+def make_file(directory, name, content):
+    path = os.path.join(directory, name)
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(content)
+    return path
+
+
+class TestGateG1(unittest.TestCase):
+    def test_personal_path_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(
+                directory,
+                "notes.txt",
+                "build at C:\\Users\\joe\\repo\\src\\main.cpp\n",
+            )
+            failures = check_gates.gate_g1_hits([path])
+            self.assertEqual(len(failures), 1)
+            self.assertIn("G1: personal path", failures[0])
+
+    def test_clean_file_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "readme.txt", "hello world\n")
+            self.assertEqual(check_gates.gate_g1_hits([path]), [])
+
+    def test_forbidden_extension_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "blob.exe", "MZ\n")
+            failures = check_gates.gate_g1_hits([path])
+            self.assertEqual(len(failures), 1)
+            self.assertIn("forbidden binary/game-asset file", failures[0])
+
+
+class TestGateG2(unittest.TestCase):
+    def test_broken_link_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "doc.md", "see [missing](missing.md)\n")
+            failures, count = check_gates.gate_g2_hits([path])
+            self.assertEqual(len(failures), 1)
+            self.assertIn("G2: broken link", failures[0])
+            self.assertEqual(count, 1)
+
+    def test_valid_link_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(directory, "target.md", "# target\n")
+            path = make_file(directory, "doc.md", "see [target](target.md)\n")
+            failures, count = check_gates.gate_g2_hits([path])
+            self.assertEqual(failures, [])
+            self.assertEqual(count, 1)
+
+
+class TestGateG3(unittest.TestCase):
+    def _run_g3(self, directory, name, content):
+        """Run gate_g3_hits on a temp file placed under a `tools/` prefix.
+
+        gate_g3_hits only considers paths starting with "tools/" and resolves
+        them relative to the current working directory, so we run inside a temp
+        cwd with a `tools/` subdirectory.
+        """
+        tools_dir = os.path.join(directory, "tools")
+        os.makedirs(tools_dir, exist_ok=True)
+        path = make_file(tools_dir, name, content)
+        previous = os.getcwd()
+        os.chdir(directory)
+        try:
+            return check_gates.gate_g3_hits(["tools/" + name])
+        finally:
+            os.chdir(previous)
+
+    def test_clean_script_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures, count = self._run_g3(directory, "good.py", "x = 1\n")
+            self.assertEqual(failures, [])
+            self.assertEqual(count, 1)
+
+    def test_syntax_error_detected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            failures, count = self._run_g3(directory, "bad.py", "def foo(:\n")
+            self.assertEqual(len(failures), 1)
+            self.assertIn("G3: syntax error", failures[0])
+            self.assertEqual(count, 1)
+
+
+class TestGenerateStatus(unittest.TestCase):
+    def test_help_exits_zero(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS_DIR, "generate_status.py"), "--help"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("dashboard", result.stdout.lower())
+
+    def test_check_exits_zero_without_mutating(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS_DIR, "generate_status.py"), "--check"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0)
+
+    def test_read_tracker_shape(self):
+        facts = generate_status.read_tracker()
+        self.assertIsInstance(facts.opcodes_tracked, int)
+        self.assertIsInstance(facts.opcodes_total, int)
+        self.assertGreaterEqual(facts.opcodes_total, facts.opcodes_tracked)
+        self.assertIsInstance(facts.tests_passed, int)
+        self.assertIsInstance(facts.tests_total, int)
+        self.assertGreaterEqual(facts.tests_total, facts.tests_passed)
+        self.assertIsInstance(facts.stages, dict)
+
+
+class TestPreflightDoctor(unittest.TestCase):
+    def test_instantiation(self):
+        doctor = preflight_doctor.PreflightDoctor()
+        self.assertEqual(
+            set(doctor.report),
+            {"gpu", "agility_sdk", "os_memory", "tdr", "summary"},
+        )
+
+    def test_json_output_shape(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(TOOLS_DIR, "preflight_doctor.py"), "--json"],
+            capture_output=True,
+            text=True,
+        )
+        report = json.loads(result.stdout)
+        self.assertIn("gpu", report)
+        self.assertIn("agility_sdk", report)
+        self.assertIn("os_memory", report)
+        self.assertIn("tdr", report)
+        self.assertIn("summary", report)
+        self.assertIsInstance(report["summary"], dict)
+
+    def test_format_bytes(self):
+        self.assertEqual(preflight_doctor.format_bytes(0), "0.00 B")
+        self.assertEqual(preflight_doctor.format_bytes(1024), "1.00 KiB")
+        self.assertEqual(preflight_doctor.format_bytes(1024 * 1024 * 1024), "1.00 GiB")
+
+    def test_shader_model_name(self):
+        self.assertEqual(preflight_doctor.shader_model_name(0), "unknown")
+        self.assertEqual(preflight_doctor.shader_model_name(0x67), "6.7")
+
+    def test_resource_binding_tier_name(self):
+        self.assertEqual(preflight_doctor.resource_binding_tier_name(1), "tier 1")
+        self.assertEqual(preflight_doctor.resource_binding_tier_name(3), "tier 3")
+        self.assertEqual(preflight_doctor.resource_binding_tier_name(9), "unknown (9)")
+
+    def test_raytracing_tier_name(self):
+        self.assertEqual(preflight_doctor.raytracing_tier_name(10), "1.0")
+        self.assertEqual(preflight_doctor.raytracing_tier_name(11), "1.1")
+        self.assertEqual(preflight_doctor.raytracing_tier_name(99), "unknown (99)")
+
+    def test_mesh_shader_tier_name(self):
+        self.assertEqual(preflight_doctor.mesh_shader_tier_name(1), "tier 1")
+        self.assertEqual(preflight_doctor.mesh_shader_tier_name(2), "tier 2")
+        self.assertEqual(preflight_doctor.mesh_shader_tier_name(5), "unknown (5)")
+
+
+if __name__ == "__main__":
+    unittest.main()
