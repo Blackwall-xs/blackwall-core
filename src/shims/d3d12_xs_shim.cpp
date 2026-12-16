@@ -45,6 +45,7 @@
 #include "blackwall/gpu/commit_headroom.h"
 #include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/mip_dedup.h"
+#include "blackwall/gpu/texture_pressure_wiring.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pass_profiler.h"
 #include "blackwall/gpu/pix3_events.h"
@@ -4889,11 +4890,548 @@ bool HashWholeSubresource(const GuestTextureMemory& mem, const blackwall::gpu::x
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #451: the texture pressure wiring (BLACKWALL_TEXTURE_STREAM_PRESSURE)
+// ---------------------------------------------------------------------------
+// The decision layer of issue #406 lives in texture_stream_pressure.h and
+// mip_dedup.h. This section is the shim side of the wiring: the pooled 16 MiB
+// detile arenas, the budget samples that feed the pressure ladder, the in-place
+// update guard around a texture's copies, the stream pager on the flush and
+// the locked copy-out for kept mip hits. The switch is read fresh on every
+// consultation and only the exact value "1" arms it. With it off (the
+// default) the helpers answer with what the shim did before they existed.
+
+uint64_t SteadyNowNs();
+
+// F30: the device's own memory budget, defined below with the shadow pool.
+uint64_t QueryShadowBudgetBytes(ID3D12Device* device);
+extern std::atomic<uint64_t> g_shadow_bytes;
+
+blackwall::gpu::pressure::TexturePressureWiring& SharedTexturePressureWiring() {
+    // Never destroyed, like the VRAM slab arena: its state names host upload
+    // buffers that belong to a device the title made, and every buffer holds
+    // its own reference on that device.
+    static blackwall::gpu::pressure::TexturePressureWiring* wiring =
+        new blackwall::gpu::pressure::TexturePressureWiring();
+    return *wiring;
+}
+
+uint64_t TexturePressureNowMs() {
+    return SteadyNowNs() / 1000000ull;
+}
+
+// The host upload buffer that stands for one pooled detile arena.
+struct TextureArenaHost {
+    ID3D12Resource* resource = nullptr;
+    void* mapped = nullptr;
+    ID3D12Device* device = nullptr;
+};
+std::mutex g_texture_arena_hosts_mutex;
+std::unordered_map<uint64_t, TextureArenaHost> g_texture_arena_hosts;
+
+// Frees the host buffers of every detile arena that left the pool.
+void ReleasePooledTextureArenas(std::vector<uint64_t>& ids) {
+    if (ids.empty()) return;
+    std::lock_guard<std::mutex> lock(g_texture_arena_hosts_mutex);
+    for (const uint64_t id : ids) {
+        const auto it = g_texture_arena_hosts.find(id);
+        if (it == g_texture_arena_hosts.end()) continue;
+        if (it->second.resource) {
+            if (it->second.mapped) it->second.resource->Unmap(0, nullptr);
+            it->second.resource->Release();
+        }
+        g_texture_arena_hosts.erase(it);
+    }
+    ids.clear();
+}
+
+void ServiceTexturePressureArenas() {
+    std::vector<uint64_t> dropped;
+    SharedTexturePressureWiring().TakeDroppedArenas(dropped);
+    ReleasePooledTextureArenas(dropped);
+}
+
+// Reads the switch fresh and lets the wiring drop what a switch edge invalidates.
+bool TexturePressureActive() {
+    const bool enabled = SharedTexturePressureWiring().ObserveSwitch();
+    ServiceTexturePressureArenas();
+    return enabled;
+}
+
+// The host buffer of one pooled arena on `device`, mapped once, or null when
+// the host refused the resource or the map.
+ID3D12Resource* EnsureTextureArenaHost(ID3D12Device* device, uint64_t arena_id,
+                                       void** out_mapped) {
+    if (out_mapped) *out_mapped = nullptr;
+    if (!device) return nullptr;
+    std::lock_guard<std::mutex> lock(g_texture_arena_hosts_mutex);
+    TextureArenaHost& host = g_texture_arena_hosts[arena_id];
+    if (host.resource != nullptr && host.device == device) {
+        if (out_mapped) *out_mapped = host.mapped;
+        return host.resource;
+    }
+    if (host.resource != nullptr) {
+        if (host.mapped != nullptr) host.resource->Unmap(0, nullptr);
+        host.resource->Release();
+        host.resource = nullptr;
+        host.mapped = nullptr;
+    }
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = blackwall::gpu::kDetileArenaBytes;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    const D3D12_RANGE no_read = {0, 0};
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&host.resource))) ||
+        host.resource == nullptr ||
+        FAILED(host.resource->Map(0, &no_read, &host.mapped)) || host.mapped == nullptr) {
+        if (host.resource) host.resource->Release();
+        host.resource = nullptr;
+        host.mapped = nullptr;
+        return nullptr;
+    }
+    host.device = device;
+    if (out_mapped) *out_mapped = host.mapped;
+    return host.resource;
+}
+
+// The VRAM budget path: one sample of the pressure ladder with the device's
+// budget, the bytes the runner holds (shadows plus pooled detile arenas) and
+// the steady clock, then the release of whatever arena host buffers the sample
+// dropped.
+void SampleTexturePressureBudget(ID3D12Device* device) {
+    auto& wiring = SharedTexturePressureWiring();
+    if (!wiring.ObserveSwitch()) {
+        ServiceTexturePressureArenas();
+        return;
+    }
+    const uint64_t budget = QueryShadowBudgetBytes(device);
+    const uint64_t used =
+        g_shadow_bytes.load(std::memory_order_relaxed) + wiring.ArenaPoolBytes();
+    (void)wiring.SampleVramBudget(used, budget, TexturePressureNowMs());
+    ServiceTexturePressureArenas();
+}
+
+// F77: one dirty subresource that missed the kept-mip store and stages its
+// rows now, to join the store after the batch.
+struct KeepCandidate {
+    size_t upload = 0;
+    size_t dirty = 0;
+    blackwall::gpu::MipContentKey key;
+    uint64_t bytes = 0;
+};
+// One kept staging range a hit is served from: the batch (buffer and mapping),
+// the range's offset in it and its placed footprint.
+struct KeptMipRef {
+    std::shared_ptr<KeptMipBatch> batch;
+    uint64_t offset = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+};
+
+// Issue #451: the detile batch when the texture pressure wiring is armed. The
+// batch is planned against the last VRAM budget sample: its staging lives in
+// pooled 16 MiB arenas leased at the VRAM-aware burst cap, the textures are
+// batched into serial waves of at most `arenas_per_wave` arenas each, a texture
+// never spans a wave, and a wave's arenas go back to the pool when its fence
+// completes. Every texture's update goes through the in-place update guard
+// before its copies are recorded: an update that cannot stage (out of memory,
+// a texture past the burst cap, an incomplete slice) keeps the previous
+// complete texture visible by recording no copy for it.
+// Answers whether the pooled path staged the batch. False means the switch
+// flipped off before the plan was taken, so the caller stages the batch through
+// the default path instead of dropping the already-consumed dirty ranges.
+bool UploadGuestTextureBatchPooled(
+    ID3D12CommandQueue* queue, ID3D12Device* device,
+    const std::vector<GuestTextureUpload>& uploads,
+    const std::vector<KeepCandidate>& keeps,
+    const std::vector<std::vector<std::pair<size_t, KeptMipRef>>>& dedup_hits,
+    uint64_t total) {
+    auto& wiring = SharedTexturePressureWiring();
+    const blackwall::gpu::pressure::TexturePressureWiring::DetileBatchPlan plan =
+        wiring.PlanDetileBatch(total);
+    if (!plan.active) return false;
+    const uint64_t arena_bytes = plan.arena_bytes;
+    // The wave cap is the plugged-in burst cap at the sampled VRAM and
+    // pressure. The plan's own arenas_per_wave is capped by the arenas the
+    // whole batch needs, and a texture is packed whole into its own arena run,
+    // so the cap a wave is leased at is the burst cap itself.
+    const uint32_t wave_cap =
+        plan.admitted
+            ? blackwall::gpu::DetileBurstArenaCap(wiring.ArenaConfig(),
+                                                  wiring.AvailableVramBytes(), plan.level)
+            : 0;
+
+    // One dirty subresource of a texture. `copyable` is false when the copy box
+    // cannot be built: the slice is not read, so the guard fails the update.
+    struct StagedSub {
+        size_t di = 0;
+        bool from_kept = false;
+        bool copyable = true;
+        uint32_t arena = 0;
+        uint64_t offset = 0;
+        uint64_t bytes = 0;
+        blackwall::gpu::xg::TexelBox box{};
+    };
+    struct TextureStage {
+        size_t ui = 0;
+        bool refused = false;
+        uint32_t arenas = 0;
+        std::vector<StagedSub> subs;
+    };
+    struct WaveBatch {
+        std::vector<size_t> textures;
+        uint32_t arenas = 0;
+    };
+    std::vector<TextureStage> staged(uploads.size());
+    std::vector<WaveBatch> waves;
+
+    // Pack every texture whole into aligned 16 MiB arena classes, then the
+    // textures into serial waves of at most the burst cap's arenas.
+    for (size_t ui = 0; ui < uploads.size(); ++ui) {
+        const GuestTextureUpload& u = uploads[ui];
+        TextureStage& tex = staged[ui];
+        tex.ui = ui;
+        const UINT subresources = static_cast<UINT>(u.desc.MipLevels) * u.desc.DepthOrArraySize;
+        uint32_t arena = 0;
+        uint64_t offset = 0;
+        bool placed = false;
+        for (size_t di = 0; di < u.dirty.size(); ++di) {
+            const auto& d = u.dirty[di];
+            const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+            StagedSub sub;
+            sub.di = di;
+            for (const auto& [hit_di, ref] : dedup_hits[ui]) {
+                (void)ref;
+                if (hit_di == di) {
+                    sub.from_kept = true;
+                    break;
+                }
+            }
+            sub.copyable = sub.from_kept ||
+                           blackwall::gpu::xg::ElementRowsTexelBox(
+                               u.pinned_memory->layout, d.mip, d.first_row, d.row_count,
+                               static_cast<uint32_t>(u.desc.Format), &sub.box);
+            if (!sub.from_kept) {
+                const uint64_t start = u.fps[s].Offset;
+                const uint64_t end = s + 1 < subresources ? u.fps[s + 1].Offset : u.size;
+                sub.bytes = end > start ? end - start : 0;
+                offset = AlignUp(offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                if (placed && offset + sub.bytes > arena_bytes) {
+                    arena += 1;
+                    offset = 0;
+                }
+                placed = true;
+                sub.arena = arena;
+                sub.offset = offset;
+                offset += sub.bytes;
+                if (sub.bytes > arena_bytes || arena + 1 > wave_cap) {
+                    tex.refused = true;
+                }
+            }
+            tex.subs.push_back(sub);
+        }
+        tex.arenas = placed ? arena + 1 : 0;
+        if (!plan.admitted) {
+            tex.refused = true;
+        }
+        if (tex.refused) {
+            continue;
+        }
+        if (waves.empty() || waves.back().arenas + tex.arenas > wave_cap) {
+            waves.push_back(WaveBatch{});
+        }
+        waves.back().textures.push_back(ui);
+        waves.back().arenas += tex.arenas;
+    }
+
+    auto begin_guard = [&wiring, &uploads](size_t ui) -> bool {
+        const GuestTextureUpload& u = uploads[ui];
+        const uint32_t mip = u.dirty.empty() ? 0 : u.dirty.front().mip;
+        return wiring.BeginTextureUpdate(u.tex->state_shadow_serial, mip,
+                                         static_cast<uint32_t>(u.dirty.size()),
+                                         wiring.NextUpdateGeneration());
+    };
+
+    // A texture whose update cannot stage keeps its previous complete texture
+    // visible: the guard records the failed update and its copies are skipped.
+    for (size_t ui = 0; ui < staged.size(); ++ui) {
+        if (!staged[ui].refused) continue;
+        if (begin_guard(ui)) {
+            (void)wiring.CommitTextureUpdate(uploads[ui].tex->state_shadow_serial, true);
+        }
+    }
+
+    // F77 kept mips: a pooled arena goes back to the pool, so the misses a
+    // kept mip stages from live in a dedicated batch buffer (mapped once) that
+    // the store keeps alive exactly as the default path's staging buffer is.
+    std::shared_ptr<KeptMipBatch> keep_batch;
+    void* keep_mapped = nullptr;
+    std::vector<const KeepCandidate*> kept_ok;
+    if (!keeps.empty()) {
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = total;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ID3D12Resource* keep_upload = nullptr;
+        if (SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                      D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                      IID_PPV_ARGS(&keep_upload))) &&
+            keep_upload != nullptr &&
+            SUCCEEDED(keep_upload->Map(0, nullptr, &keep_mapped)) && keep_mapped != nullptr) {
+            keep_batch = std::shared_ptr<KeptMipBatch>(
+                new KeptMipBatch, [](KeptMipBatch* b) {
+                    if (b->mapped != nullptr) b->buffer->Unmap(0, nullptr);
+                    if (b->buffer != nullptr) b->buffer->Release();
+                    delete b;
+                });
+            keep_batch->buffer = keep_upload;
+            keep_batch->mapped = keep_mapped;
+        } else if (keep_upload != nullptr) {
+            keep_upload->Release();
+        }
+    }
+
+    for (const WaveBatch& wave : waves) {
+        std::vector<blackwall::gpu::pressure::TexturePressureWiring::ArenaLease> leases;
+        if (wave.arenas != 0) {
+            wiring.LeaseWaveArenas(wave.arenas, wave_cap, TexturePressureNowMs(), leases);
+        }
+        bool wave_ok = wave.arenas == 0 || leases.size() == wave.arenas;
+        std::vector<ID3D12Resource*> arena_resources(wave.arenas, nullptr);
+        std::vector<void*> arena_maps(wave.arenas, nullptr);
+        if (wave_ok) {
+            for (size_t a = 0; a < wave.arenas; ++a) {
+                arena_resources[a] =
+                    EnsureTextureArenaHost(device, leases[a].id, &arena_maps[a]);
+                if (arena_resources[a] == nullptr) wave_ok = false;
+            }
+        }
+        ID3D12CommandAllocator* alloc = nullptr;
+        ID3D12GraphicsCommandList* list = nullptr;
+        ID3D12Fence* fence = nullptr;
+        if (wave_ok) {
+            wave_ok = SUCCEEDED(device->CreateCommandAllocator(
+                          D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) &&
+                      SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                          alloc, nullptr,
+                                                          IID_PPV_ARGS(&list))) &&
+                      SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                                                    IID_PPV_ARGS(&fence)));
+        }
+        if (!wave_ok) {
+            // The wave could not stage: its textures keep the previous
+            // complete texture visible and its arenas go straight back.
+            if (alloc) alloc->Release();
+            if (list) list->Release();
+            if (fence) fence->Release();
+            if (!leases.empty()) {
+                const uint64_t now_ms = TexturePressureNowMs();
+                for (const auto& lease : leases) wiring.ReleaseArena(lease.id, now_ms);
+            }
+            for (const size_t ui : wave.textures) {
+                if (begin_guard(ui)) {
+                    (void)wiring.CommitTextureUpdate(uploads[ui].tex->state_shadow_serial, true);
+                }
+            }
+            continue;
+        }
+
+        uint32_t arena_base = 0;
+        for (const size_t ui : wave.textures) {
+            const TextureStage& tex = staged[ui];
+            const GuestTextureUpload& u = uploads[ui];
+            const GuestTextureMemory& mem = *u.pinned_memory;
+            const uint64_t serial = u.tex->state_shadow_serial;
+            const bool guard_on = begin_guard(ui);
+            std::vector<blackwall::gpu::xg::DirtyCopyRequest> items;
+            items.reserve(tex.subs.size());
+            for (const StagedSub& sub : tex.subs) {
+                if (sub.from_kept || !sub.copyable || sub.bytes == 0) continue;
+                const auto& d = u.dirty[sub.di];
+                const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+                blackwall::gpu::xg::DirtyCopyRequest item;
+                item.mip = d.mip;
+                item.slice = d.slice;
+                item.first_row = d.first_row;
+                item.row_count = d.row_count;
+                item.dst = static_cast<uint8_t*>(arena_maps[arena_base + sub.arena]) + sub.offset;
+                item.dst_row_pitch = u.fps[s].Footprint.RowPitch;
+                items.push_back(item);
+            }
+            blackwall::gpu::xg::CopyRowsFromSubresourcesParallel(mem.layout, mem.base,
+                                                                items.data(), items.size());
+            if (guard_on) {
+                for (const StagedSub& sub : tex.subs) {
+                    if (sub.copyable && (sub.from_kept || sub.bytes > 0)) {
+                        (void)wiring.NoteTextureSliceRead(serial, static_cast<uint32_t>(sub.di));
+                    }
+                }
+            }
+            const blackwall::gpu::TextureUpdateFailure failure =
+                guard_on ? wiring.CommitTextureUpdate(serial, false)
+                         : blackwall::gpu::TextureUpdateFailure::kNone;
+            if (failure != blackwall::gpu::TextureUpdateFailure::kNone) {
+                // Keep-old-on-failure: no copy is recorded for this texture.
+                arena_base += tex.arenas;
+                continue;
+            }
+            // F77: the miss rows join the kept batch buffer before the arena
+            // goes back to the pool.
+            if (keep_batch != nullptr) {
+                for (const KeepCandidate& cand : keeps) {
+                    if (cand.upload != ui) continue;
+                    for (const StagedSub& sub : tex.subs) {
+                        if (sub.di != cand.dirty || sub.from_kept || sub.bytes == 0) continue;
+                        const auto& d = u.dirty[sub.di];
+                        const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+                        std::memcpy(static_cast<uint8_t*>(keep_mapped) + u.offset + u.fps[s].Offset,
+                                    static_cast<uint8_t*>(arena_maps[arena_base + sub.arena]) +
+                                        sub.offset,
+                                    static_cast<size_t>(sub.bytes));
+                        kept_ok.push_back(&cand);
+                    }
+                }
+            }
+
+            const auto state = static_cast<D3D12_RESOURCE_STATES>(
+                u.tex->tracked_state.load(std::memory_order_relaxed));
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition.pResource = u.tex->pc_res;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = state;
+            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
+            for (const StagedSub& sub : tex.subs) {
+                const auto& d = u.dirty[sub.di];
+                D3D12_TEXTURE_COPY_LOCATION dst = {};
+                dst.pResource = u.tex->pc_res;
+                dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                dst.SubresourceIndex =
+                    d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+                const KeptMipRef* kept_ref = nullptr;
+                if (sub.from_kept) {
+                    for (const auto& [hit_di, ref] : dedup_hits[ui]) {
+                        if (hit_di == sub.di) {
+                            kept_ref = &ref;
+                            break;
+                        }
+                    }
+                }
+                if (kept_ref != nullptr) {
+                    D3D12_TEXTURE_COPY_LOCATION src = {};
+                    src.pResource = kept_ref->batch->buffer;
+                    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    src.PlacedFootprint = kept_ref->footprint;
+                    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+                    continue;
+                }
+                if (!sub.copyable || sub.bytes == 0) continue;
+                D3D12_TEXTURE_COPY_LOCATION src = {};
+                src.pResource = arena_resources[arena_base + sub.arena];
+                src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint = u.fps[d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels];
+                src.PlacedFootprint.Offset = sub.offset;
+                D3D12_BOX box = {};
+                box.left = sub.box.left;
+                box.top = sub.box.top;
+                box.front = sub.box.front;
+                box.right = sub.box.right;
+                box.bottom = sub.box.bottom;
+                box.back = sub.box.back;
+                list->CopyTextureRegion(&dst, sub.box.left, sub.box.top, sub.box.front, &src, &box);
+            }
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            if (state != D3D12_RESOURCE_STATE_COPY_DEST) list->ResourceBarrier(1, &b);
+            arena_base += tex.arenas;
+        }
+
+        bool wave_complete = false;
+        if (SUCCEEDED(list->Close())) {
+            ID3D12CommandList* lists[] = {list};
+            queue->ExecuteCommandLists(1, lists);
+            if (SUCCEEDED(queue->Signal(fence, 1))) {
+                // One wave: the wave waits for its fence so its arenas can go
+                // back to the pool right away. The default path's deferred
+                // staging release is not used on the pooled path.
+                HANDLE done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (done != nullptr) {
+                    if (SUCCEEDED(fence->SetEventOnCompletion(1, done))) {
+                        const DWORD wait = WaitForSingleObject(done, 5000);
+                        wave_complete = wait == WAIT_OBJECT_0;
+                    }
+                    CloseHandle(done);
+                }
+            }
+        }
+        if (!wave_complete) {
+            // The wave did not confirm GPU completion: its command objects may
+            // still be in flight, so they are leaked rather than recycled, and
+            // its arenas are retired instead of returned to the pool.
+            wiring.NoteWaveFailed();
+            const uint64_t now_ms = TexturePressureNowMs();
+            for (const auto& lease : leases) {
+                (void)wiring.CompleteWaveArena(lease.id, now_ms, false);
+            }
+            continue;
+        }
+        if (fence) fence->Release();
+        if (list) list->Release();
+        if (alloc) alloc->Release();
+        if (!leases.empty()) {
+            const uint64_t now_ms = TexturePressureNowMs();
+            for (const auto& lease : leases) {
+                (void)wiring.CompleteWaveArena(lease.id, now_ms, true);
+            }
+        }
+    }
+
+    // F77: the misses that staged and committed join the store now, so a later
+    // batch carrying the same bytes is served from the kept copy instead.
+    if (keep_batch != nullptr && !kept_ok.empty()) {
+        blackwall::gpu::MipDedupStore& store = TextureMipDedupStore();
+        for (const KeepCandidate* cand : kept_ok) {
+            const GuestTextureUpload& u = uploads[cand->upload];
+            const auto& d = u.dirty[cand->dirty];
+            const UINT s = d.mip + static_cast<UINT>(d.slice) * u.desc.MipLevels;
+            KeptMip* kept = new KeptMip;
+            kept->batch = keep_batch;
+            kept->offset = u.offset + u.fps[s].Offset;
+            kept->footprint = u.fps[s];
+            kept->footprint.Offset = kept->offset;
+            if (!store.Insert(cand->key, kept, cand->bytes)) {
+                delete kept;
+                continue;
+            }
+            g_mip_dedup_inserts.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return true;
+}
+
 void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                              std::vector<GuestTextureUpload>& uploads) {
     if (uploads.empty()) return;
     ID3D12Device* device = nullptr;
     if (FAILED(uploads.front().tex->pc_res->GetDevice(IID_PPV_ARGS(&device))) || !device) return;
+
+    // i451: the switch is read fresh here, once per batch. Off: every step
+    // below is the path the shim always took.
+    auto& pressure_wiring = SharedTexturePressureWiring();
+    const bool pressure_on = TexturePressureActive();
 
     uint64_t total = 0;
     for (GuestTextureUpload& u : uploads) {
@@ -4933,19 +5471,6 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
     // would stage; a hash that names a kept mip whose bytes still compare
     // equal is served from that mip instead. Everything else stages as before
     // and its rows join the store after the batch goes out.
-    struct KeepCandidate {
-        size_t upload = 0;
-        size_t dirty = 0;
-        blackwall::gpu::MipContentKey key;
-        uint64_t bytes = 0;
-    };
-    // One kept staging range a hit is served from: the batch (buffer and
-    // mapping), the range's offset in it and its placed footprint.
-    struct KeptMipRef {
-        std::shared_ptr<KeptMipBatch> batch;
-        uint64_t offset = 0;
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-    };
     std::vector<KeepCandidate> keeps;
     // Per upload, the dirty indices served from a kept mip and the kept range
     // each one is served from. The shared_ptr holds the batch alive over the
@@ -4954,6 +5479,12 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
     thread_local std::vector<uint8_t> dedup_scratch;
     if (TextureMipDedupEnabled()) {
         blackwall::gpu::MipDedupStore& store = TextureMipDedupStore();
+        if (pressure_on) {
+            // i451: the budget sample drives the kept-mip compaction the store
+            // is bound to, and a hit is read through the store's locked
+            // copy-out so its fields are the caller's own once the lock drops.
+            pressure_wiring.BindMipDedupStore(&store);
+        }
         for (size_t ui = 0; ui < uploads.size(); ++ui) {
             const GuestTextureUpload& u = uploads[ui];
             const GuestTextureMemory& mem = *u.pinned_memory;
@@ -4964,14 +5495,37 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                 if (!HashWholeSubresource(mem, d, u.fps[s], u.desc.Format, dedup_scratch, &key)) {
                     continue;
                 }
-                const blackwall::gpu::MipDedupEntry* hit = store.Lookup(key);
-                if (hit != nullptr) {
-                    const KeptMip* kept = static_cast<const KeptMip*>(hit->retained);
+                const blackwall::gpu::MipDedupEntry* hit = nullptr;
+                blackwall::gpu::MipDedupEntry pressure_hit{};
+                KeptMipRef pressure_ref;
+                bool pressure_ref_ready = false;
+                if (pressure_on) {
+                    // i451: the kept-hit payload is copied out while the
+                    // store's shared lock is held, so a concurrent compactor
+                    // cannot release the store-owned KeptMip before the copy.
+                    pressure_ref_ready = pressure_wiring.LookupKeptMip(
+                        key, pressure_hit,
+                        [&pressure_ref](const blackwall::gpu::MipDedupEntry& entry) {
+                            const KeptMip* kept = static_cast<const KeptMip*>(entry.retained);
+                            pressure_ref.batch = kept->batch;
+                            pressure_ref.offset = kept->offset;
+                            pressure_ref.footprint = kept->footprint;
+                        });
+                } else {
+                    hit = store.Lookup(key);
+                }
+                if (pressure_ref_ready || hit != nullptr) {
                     KeptMipRef ref;
-                    ref.batch = kept->batch;
-                    ref.offset = kept->offset;
-                    ref.footprint = kept->footprint;
-                    if (blackwall::gpu::MipRowsMatch(
+                    if (pressure_ref_ready) {
+                        ref = std::move(pressure_ref);
+                    } else {
+                        const KeptMip* kept = static_cast<const KeptMip*>(hit->retained);
+                        ref.batch = kept->batch;
+                        ref.offset = kept->offset;
+                        ref.footprint = kept->footprint;
+                    }
+                    if (ref.batch != nullptr &&
+                        blackwall::gpu::MipRowsMatch(
                             dedup_scratch.data(), key.row_count, key.row_pitch, key.row_bytes,
                             static_cast<const uint8_t*>(ref.batch->mapped) + ref.offset,
                             ref.footprint.Footprint.RowPitch)) {
@@ -4993,6 +5547,19 @@ void UploadGuestTextureBatch(ID3D12CommandQueue* queue,
                 keeps.push_back(cand);
             }
         }
+    }
+
+    if (pressure_on) {
+        // i451: the pooled detile path. One budget sample feeds the pressure
+        // ladder (and the kept-mip compaction) before the batch is planned.
+        SampleTexturePressureBudget(device);
+        ReleaseCompletedTextureUploads();
+        if (UploadGuestTextureBatchPooled(queue, device, uploads, keeps, dedup_hits, total)) {
+            device->Release();
+            return;
+        }
+        // The switch flipped off before the plan was taken: fall through to
+        // the default staging path so the consumed dirty ranges still stage.
     }
 
     D3D12_HEAP_PROPERTIES hp = {};
@@ -5292,10 +5859,69 @@ double PendingDirtyRowFraction(const GuestTextureMemory& mem, const D3D12_RESOUR
     return static_cast<double>(dirty_rows) / static_cast<double>(whole_rows);
 }
 
+// The dirty subresources of `ranges`, sorted and merged per subresource box:
+// two ranges of the same texture can name the same subresource, so the wider
+// row box wins. False when a range cannot be resolved to subresources.
+bool MergedDirtySubresources(const GuestTextureMemory& mem, const D3D12_RESOURCE_DESC& d,
+                             const std::vector<blackwall::gpu::DirtyRange>& ranges,
+                             std::vector<blackwall::gpu::xg::DirtySubresource>& out) {
+    out.clear();
+    std::vector<blackwall::gpu::xg::DirtySubresource> dirty;
+    for (const blackwall::gpu::DirtyRange& range : ranges) {
+        if (!blackwall::gpu::xg::DirtySubresources(mem.layout, d.MipLevels, d.DepthOrArraySize,
+                                                   range.offset, range.size, dirty)) {
+            return false;
+        }
+    }
+    if (dirty.empty()) return true;
+    std::sort(dirty.begin(), dirty.end(), [](const auto& a, const auto& b) {
+        return a.mip != b.mip ? a.mip < b.mip : a.slice < b.slice;
+    });
+    out.reserve(dirty.size());
+    for (const auto& entry : dirty) {
+        if (!out.empty() && out.back().mip == entry.mip && out.back().slice == entry.slice) {
+            auto& last = out.back();
+            const uint32_t last_end = last.first_row + last.row_count;
+            const uint32_t this_end = entry.first_row + entry.row_count;
+            const uint32_t new_first = std::min(last.first_row, entry.first_row);
+            const uint32_t new_end = std::max(last_end, this_end);
+            const uint64_t tile_first = std::min(last.first_tile, entry.first_tile);
+            const uint64_t tile_end =
+                std::max(last.first_tile + last.tile_count, entry.first_tile + entry.tile_count);
+            last.first_row = new_first;
+            last.row_count = new_end - new_first;
+            last.first_tile = tile_first;
+            last.tile_count = tile_end - tile_first;
+            continue;
+        }
+        out.push_back(entry);
+    }
+    return true;
+}
+
 // Uploads every guest-memory texture the title has written to since the last call.
 void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
     const bool detile = TextureDetilingEnabled();
+    // i451: the texture pressure wiring, read fresh on every flush. Off: every
+    // branch below is the flush the shim always ran. On: one budget sample
+    // feeds the pressure ladder, critical pressure defers the flush with the
+    // dirty state whole, and each streamed texture's staging page goes through
+    // the pager's refusal yield and bounded warm pool before its dirty ranges
+    // are consumed.
+    auto& pressure_wiring = SharedTexturePressureWiring();
+    const bool pressure_on = TexturePressureActive();
+    ID3D12Device* flush_device = nullptr;
+    if (pressure_on && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&flush_device)))) {
+        SampleTexturePressureBudget(flush_device);
+    }
+    struct FlushDeviceGuard {
+        ID3D12Device* device;
+        ~FlushDeviceGuard() {
+            if (device) device->Release();
+        }
+    } flush_device_guard{flush_device};
+    std::vector<std::pair<uint64_t, uint64_t>> paged_textures;
     // F71: the placement mutex is held only while the dirty state is read and
     // the batch described; the detile itself runs outside it, on the staging
     // copy the batch builds.
@@ -5307,7 +5933,6 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
         const uint64_t debounce_ns = TextureUploadDebounceNs();
         std::vector<blackwall::gpu::DirtyRange> peek;
         std::vector<blackwall::gpu::DirtyRange> ranges;
-        std::vector<blackwall::gpu::xg::DirtySubresource> dirty;
         for (XboxD3D12ResourceProxy* tex : g_guest_textures) {
             GuestTextureMemory& mem = *tex->guest_memory;
             if (!mem.watch) {
@@ -5344,6 +5969,90 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
                 blackwall::gpu::d3d12x::TextureUploadTiming::UploadNow) {
                 continue;
             }
+            if (pressure_on) {
+                // Critical pressure: nothing is staged this flush. The dirty
+                // state stays whole and is retried on a later flush.
+                if (pressure_wiring.Level() ==
+                    blackwall::gpu::VramPressureLevel::kCritical) {
+                    continue;
+                }
+                // The stream pager: one staging page per texture, charged before
+                // the take. A refusal yield or a deferral inside the yield
+                // interval skips the texture with its dirty state whole. A page
+                // too large for the whole budget is not paged at all: the
+                // detile wave cap decides it instead.
+                uint64_t page_bytes = 0;
+                for (const blackwall::gpu::DirtyRange& range : peek) page_bytes += range.size;
+                const blackwall::gpu::StreamPageOutcome outcome =
+                    pressure_wiring.RequestStreamPage(tex->state_shadow_serial, page_bytes,
+                                                      TexturePressureNowMs());
+                if (outcome == blackwall::gpu::StreamPageOutcome::kRefusedYield ||
+                    outcome == blackwall::gpu::StreamPageOutcome::kDeferredYield) {
+                    continue;
+                }
+                const bool paged = outcome == blackwall::gpu::StreamPageOutcome::kServedWarm ||
+                                   outcome == blackwall::gpu::StreamPageOutcome::kServedFresh;
+                if (paged) {
+                    paged_textures.push_back({tex->state_shadow_serial, page_bytes});
+                }
+                // The staged detile must fit one wave of pooled 16 MiB arenas at
+                // the burst cap the budget sample set. A texture that cannot
+                // fit keeps its dirty state whole and is retried later instead
+                // of staging half an update.
+                if (flush_device != nullptr) {
+                    std::vector<blackwall::gpu::xg::DirtySubresource> probe;
+                    const bool resolved =
+                        MergedDirtySubresources(mem, d, peek, probe) && !probe.empty();
+                    bool refused = false;
+                    if (resolved) {
+                        const UINT subresources =
+                            static_cast<UINT>(d.MipLevels) * d.DepthOrArraySize;
+                        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> probe_fps(subresources);
+                        UINT64 probe_size = 0;
+                        flush_device->GetCopyableFootprints(&d, 0, subresources, 0,
+                                                            probe_fps.data(), nullptr, nullptr,
+                                                            &probe_size);
+                        const auto& arena_config = pressure_wiring.ArenaConfig();
+                        const uint32_t wave_cap = blackwall::gpu::DetileBurstArenaCap(
+                            arena_config, pressure_wiring.AvailableVramBytes(),
+                            pressure_wiring.Level());
+                        uint32_t arena = 0;
+                        bool placed = false;
+                        uint64_t offset = 0;
+                        refused = wave_cap == 0;
+                        for (const auto& entry : probe) {
+                            const UINT s = entry.mip + static_cast<UINT>(entry.slice) * d.MipLevels;
+                            const uint64_t start = probe_fps[s].Offset;
+                            const uint64_t end = s + 1 < subresources ? probe_fps[s + 1].Offset
+                                                                      : probe_size;
+                            const uint64_t bytes = end > start ? end - start : 0;
+                            if (bytes > arena_config.arena_bytes) {
+                                refused = true;
+                                break;
+                            }
+                            offset = AlignUp(offset, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+                            if (placed && offset + bytes > arena_config.arena_bytes) {
+                                arena += 1;
+                                offset = 0;
+                            }
+                            placed = true;
+                            offset += bytes;
+                            if (arena + 1 > wave_cap) {
+                                refused = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (refused) {
+                        if (paged) {
+                            pressure_wiring.ReleaseStreamPage(tex->state_shadow_serial,
+                                                              page_bytes);
+                            paged_textures.pop_back();
+                        }
+                        continue;
+                    }
+                }
+            }
             // The take resets the watch and re-arms it atomically with the
             // read, so a write that lands while the staging copy is built is
             // already owned by the next take and is never missed.
@@ -5358,43 +6067,8 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
             // arrived through command-list copies, so copying them would put
             // the console memory's older bytes over the host texture's newer
             // ones.
-            dirty.clear();
-            for (const blackwall::gpu::DirtyRange& range : ranges) {
-                if (!blackwall::gpu::xg::DirtySubresources(mem.layout, d.MipLevels,
-                                                          d.DepthOrArraySize,
-                                                          range.offset, range.size, dirty)) {
-                    dirty.clear();
-                    break;
-                }
-            }
-            if (dirty.empty()) continue;
-            // Two ranges of the same texture can name the same subresource;
-            // the copy is planned per subresource, so the wider row box wins.
-            std::sort(dirty.begin(), dirty.end(), [](const auto& a, const auto& b) {
-                return a.mip != b.mip ? a.mip < b.mip : a.slice < b.slice;
-            });
             std::vector<blackwall::gpu::xg::DirtySubresource> merged;
-            merged.reserve(dirty.size());
-            for (const auto& entry : dirty) {
-                if (!merged.empty() && merged.back().mip == entry.mip &&
-                    merged.back().slice == entry.slice) {
-                    auto& last = merged.back();
-                    const uint32_t last_end = last.first_row + last.row_count;
-                    const uint32_t this_end = entry.first_row + entry.row_count;
-                    const uint32_t new_first = std::min(last.first_row, entry.first_row);
-                    const uint32_t new_end = std::max(last_end, this_end);
-                    const uint64_t tile_first = std::min(last.first_tile, entry.first_tile);
-                    const uint64_t tile_end =
-                        std::max(last.first_tile + last.tile_count,
-                                 entry.first_tile + entry.tile_count);
-                    last.first_row = new_first;
-                    last.row_count = new_end - new_first;
-                    last.first_tile = tile_first;
-                    last.tile_count = tile_end - tile_first;
-                    continue;
-                }
-                merged.push_back(entry);
-            }
+            if (!MergedDirtySubresources(mem, d, ranges, merged) || merged.empty()) continue;
             GuestTextureUpload u;
             u.tex = tex;
             u.dirty = std::move(merged);
@@ -5415,6 +6089,11 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
         }
     } pins_guard{&uploads};
     UploadGuestTextureBatch(queue, uploads);
+    if (pressure_on) {
+        for (const auto& [id, bytes] : paged_textures) {
+            pressure_wiring.ReleaseStreamPage(id, bytes);
+        }
+    }
     if (TraceEnabled() && !uploads.empty()) {
         std::cerr << "[Blackwall][d3d12_xs] uploaded " << uploads.size()
                   << " guest texture(s) in one batch\n";
@@ -6273,6 +6952,12 @@ void AttachBufferShadow(XboxD3D12ResourceProxy* obj,
     // F30: the pool is held to a share of the device's budget, and the least
     // recently used shadows make room for the one being admitted.
     const uint64_t budget = QueryShadowBudgetBytes(device);
+    // i451: the shadow pool's budget path samples the texture pressure ladder
+    // with the bytes the runner holds, so idle spare detile arenas are released
+    // once pressure has held its ~1 s rule. Off: nothing is sampled.
+    if (TexturePressureActive()) {
+        SampleTexturePressureBudget(device);
+    }
     blackwall::gpu::ShadowResidencyDecision decision = blackwall::gpu::DecideShadowResidency(
         budget, g_shadow_bytes.load(std::memory_order_relaxed), size, kMaxShadowTotalBytes);
     while (decision.admit && decision.evict_bytes != 0) {
@@ -7064,6 +7749,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         ReleaseBufferShadow(obj);
         ReleaseGuestTextureMemory(obj);
         ReleaseTiledResource(obj);
+        // i451: the texture's update guard state and any live stream page go
+        // with the resource, so a later texture never inherits them.
+        SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
         // F8: the address this resource carried is no longer one the runner can
         // resolve, so a bottom-of-pipe write to it is refused from here on.
         ForgetBottomOfPipeRange(obj);
