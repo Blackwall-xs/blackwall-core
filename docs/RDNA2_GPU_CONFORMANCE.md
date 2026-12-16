@@ -145,14 +145,19 @@ The 28 instructions that comparison found and the decoder named nowhere are
 modelled now (issue #417): 27 MIMG forms - the multi-element `_by2`/`_by4` and
 `_pck2`/`_pck4` loads and stores, the three half-precision gathers and the eight
 16-bit derivative sample forms - and the VOP3P `v_dot8_i32_i4`. The MIMG table
-holds all 130 opcodes the copy's family lists and the VOP3P table all 29. The
-lift models one texel per image instruction, so the multi-element and
-half-gather forms are named as gaps by it instead of being lowered as the
-single-element form they are spelled after; the 16-bit derivative sample forms
-lower through the same path as their dword-gradient siblings. The record's
-absent list is now empty: issue #461 modelled the four DS BVH stack forms,
-which this copy does not list at all and the record now carries as unlisted.
-See
+holds all 130 opcodes the copy's family lists and the VOP3P table all 29. Issue
+#459 lifts the three half-precision gathers and the eight packed-channel load
+and store forms: the horizontal gathers read a 4x1 or 8x1 row of texels with
+`dx.op.sampleLevel.f32` at level 0 and pack the selected channels into f16
+pairs, the packed-channel loads and stores issue one access per horizontal
+element over the DMASK-selected channels, and the mip load forms pass their
+level to `dx.op.textureLoad.f32`. A mip store's level dword is read and
+dropped, since `dx.op.textureStore` takes a UAV handle with no level operand.
+The un-packed `_by2`/`_by4` multi-element forms stay named as lift gaps, and
+the 16-bit derivative sample forms lower through the same path as their
+dword-gradient siblings. The record's absent list is now empty: issue #461
+modelled the four DS BVH stack forms, which this copy does not list at all and
+the record now carries as unlisted. See
 [`reports/i417-absent-instructions-report-2026-12-15.md`](../reports/i417-absent-instructions-report-2026-12-15.md).
 
 ## Honest limits

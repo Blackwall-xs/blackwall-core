@@ -39,6 +39,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1303,7 +1304,10 @@ void CheckVop3pDot8() {
 // the decoder is not enough: the lowering models one texel per image
 // instruction, so a `_by2` load lowered as its single-element sibling would
 // answer a different question silently.  They are named as gaps instead, and a
-// program that uses one is refused by name under `kReject`.
+// program that uses one is refused by name under `kReject`.  Issue #459 lifts
+// the packed-channel `_pck2`/`_pck4` load and store forms and the three
+// half-precision gathers, so those no longer appear as gaps; the un-packed
+// `_by2`/`_by4` forms stay refused.
 void CheckMultiElementFormsAreRefused() {
     auto program = [](uint32_t opcode) {
         NativeProgram prog{};
@@ -1322,21 +1326,28 @@ void CheckMultiElementFormsAreRefused() {
         }
         return prog;
     };
-    auto named_gap = [](const NativeProgram& prog, bool* lifted) {
+    auto named_gap = [](const NativeProgram& prog, const char* form, bool* lifted) {
         std::vector<uint8_t> dxbc;
         LiftReport report{};
         const Status st = LiftRdna2ToDxil(prog, dxbc, LiftOptions{}, &report);
         if (lifted != nullptr) *lifted = st.ok();
         for (const std::string& op : report.unsupported_opcodes) {
-            if (op == "image_load_by2") return true;
+            if (op == form) return true;
         }
         return false;
     };
 
-    bool lifted = false;
-    const bool named = named_gap(program(0x042), &lifted);
-    Report(lifted, "a program with an image_load_by2 did not lift at all");
-    Report(named, "an image_load_by2 program lifted without naming the form as a gap");
+    for (const auto& [opcode, form] :
+         {std::pair<uint32_t, const char*>{0x042u, "image_load_by2"},
+          std::pair<uint32_t, const char*>{0x043u, "image_load_by4"},
+          std::pair<uint32_t, const char*>{0x052u, "image_store_by2"},
+          std::pair<uint32_t, const char*>{0x053u, "image_store_by4"}}) {
+        bool lifted = false;
+        const bool named = named_gap(program(opcode), form, &lifted);
+        Report(lifted, std::string("a program with an ") + form + " did not lift at all");
+        Report(named, std::string("an ") + form +
+                          " program lifted without naming the form as a gap");
+    }
 
     // The single-element form it is spelled after lowers, so the refusal is the
     // multi-element one and not the whole image path.
@@ -1349,6 +1360,103 @@ void CheckMultiElementFormsAreRefused() {
         if (op == "image_load") plain_named = true;
     }
     Report(!plain_named, "an image_load program named image_load as a gap");
+}
+
+// Issue #459: the 11 MIMG packed-channel and half-precision forms that the lift
+// used to name as gaps now lower.  Each one lifts with no gap named for it, so
+// the form reaches its lowering instead of being zero-filled, and the module it
+// produces is validated against dxil.dll in `test_rdna2_stages`.  The operand
+// VGPRs are initialised to distinct inline constants so the lowering reads real
+// values and the eleven modules are pairwise distinct.
+void CheckMimgPackedAndHalfLift() {
+    struct Case {
+        uint32_t opcode;
+        const char* name;
+        uint32_t dmask;
+        bool sampled;
+    };
+    const Case cases[] = {
+        {0x061, "image_gather4h", 0x1, true},
+        {0x062, "image_gather4h_pck", 0x3, true},
+        {0x063, "image_gather8h_pck", 0x1, true},
+        {0x070, "image_load_pck2", 0x3, false},
+        {0x071, "image_load_pck4", 0x1, false},
+        {0x073, "image_load_mip_pck2", 0x1, false},
+        {0x074, "image_load_mip_pck4", 0x1, false},
+        {0x076, "image_store_pck2", 0x3, false},
+        {0x077, "image_store_pck4", 0x1, false},
+        {0x079, "image_store_mip_pck2", 0x1, false},
+        {0x07a, "image_store_mip_pck4", 0x1, false},
+    };
+    // v0..v2 hold the address dwords and v4..v7 the VDATA dwords; the distinct
+    // inline constants make every form's reads visible in its module.
+    const uint32_t kConsts[8] = {240u, 242u, 244u, 246u, 248u, 241u, 243u, 245u};
+    std::vector<std::vector<uint8_t>> modules;
+    for (const Case& one : cases) {
+        NativeProgram prog{};
+        prog.stage = HwStage::Cs;
+        prog.threads = {64u, 1u, 1u};
+        prog.wave64 = false;
+        prog.vgprs = 32;
+        prog.sgprs = 32;
+        prog.lds_bytes = 1024u;
+        std::vector<uint32_t> words;
+        for (uint32_t v = 0; v < 8u; ++v) {
+            words.push_back(Vop1Word(0x001u, v, kConsts[v]));  // v_mov_b32 v, const
+        }
+        // s_mov_b32 s4, 0: the sampler operand the gathers name.
+        words.push_back((0x17Du << 23) | (0x003u << 8) | (4u << 16) | 128u);
+        uint32_t w1 = MimgWord1(0, 4, 8, false);
+        if (one.sampled) w1 |= (1u << 21);  // sampler s4
+        words.push_back(MimgWord0(one.opcode, 0, 1, one.dmask));
+        words.push_back(w1);
+        words.push_back((0x17Fu << 23) | (1u << 16));  // s_endpgm
+        for (uint32_t w : words) {
+            for (int i = 0; i < 4; ++i) {
+                prog.code.push_back(static_cast<uint8_t>((w >> (8 * i)) & 0xFFu));
+            }
+        }
+        // Lift once with the optimizer off, so the modules compared below are
+        // the lowering's own stream, and once with the default options.
+        LiftOptions unoptimized{};
+        unoptimized.optimize = false;
+        std::vector<uint8_t> dxbc;
+        LiftReport report{};
+        const Status st = LiftRdna2ToDxil(prog, dxbc, unoptimized, &report);
+        Report(st.ok(), std::string(one.name) + " did not lift: " +
+                            (st.ok() ? "" : st.message));
+        bool named = false;
+        for (const std::string& op : report.unsupported_opcodes) {
+            if (op == one.name) named = true;
+        }
+        Report(!named, std::string(one.name) + " was still named as an unsupported gap");
+        Report(!dxbc.empty(), std::string(one.name) + " produced no DXBC container");
+        modules.push_back(std::move(dxbc));
+        std::vector<uint8_t> optimized;
+        LiftReport optimized_report{};
+        const Status st_opt = LiftRdna2ToDxil(prog, optimized, LiftOptions{}, &optimized_report);
+        Report(st_opt.ok(), std::string(one.name) + " did not lift optimized: " +
+                                (st_opt.ok() ? "" : st_opt.message));
+        bool named_opt = false;
+        for (const std::string& op : optimized_report.unsupported_opcodes) {
+            if (op == one.name) named_opt = true;
+        }
+        Report(!named_opt,
+               std::string(one.name) + " was still named as an unsupported gap (optimized)");
+        Report(!optimized.empty(),
+               std::string(one.name) + " produced no DXBC container (optimized)");
+    }
+    // The eleven forms must be eleven distinct modules: a lowering that
+    // ignored its mip level or coordinate base would collapse the load_mip or
+    // store_mip form onto its non-mip sibling.
+    for (size_t i = 0; i < modules.size(); ++i) {
+        for (size_t j = i + 1u; j < modules.size(); ++j) {
+            if (modules[i] == modules[j]) {
+                Fail(std::string(cases[i].name) + " and " + cases[j].name +
+                     " produced the same module");
+            }
+        }
+    }
 }
 
 // --- 8. the four LDS BVH stack forms (issue #461) ---------------------------
@@ -1508,6 +1616,7 @@ int Run(int argc, char** argv) {
     CheckVop3pDot8();
     CheckDsBvhStack();
     CheckMultiElementFormsAreRefused();
+    CheckMimgPackedAndHalfLift();
     CheckTailDwords();
 
     if (!g_failures.empty()) {
