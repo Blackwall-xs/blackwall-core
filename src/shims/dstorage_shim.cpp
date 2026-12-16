@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "blackwall/core/sharded_counter.h"
 #include "blackwall/loader/xvd_container.h"
 #include "blackwall/io/dstorage_codec.h"
 #include "blackwall/io/streaming_pagefault.h"
@@ -96,10 +97,11 @@ struct QueueObject {
     bool busy = false;
     DSTORAGE_ERROR_RECORD error_record{};
     int32_t last_batch_hr = kS_OK;
-    // What the queue has moved; the worker writes these under `mu`.
-    uint64_t bytes_read = 0;
-    uint64_t requests_completed = 0;
-    uint64_t requests_failed = 0;
+    // What the queue has moved; issue #404 shards these 16 ways so the worker
+    // updates them without the queue mutex and a stats read sums them lock-free.
+    blackwall::ShardedCounter<16> bytes_read;
+    blackwall::ShardedCounter<16> requests_completed;
+    blackwall::ShardedCounter<16> requests_failed;
     std::thread worker;
     std::thread::id worker_id;
 };
@@ -252,14 +254,11 @@ void QueueWorkerLoop(std::shared_ptr<QueueObject> q) {
             // Cancelled requests retire in queue order without recording a failure.
             uint64_t bytes_read = 0;
             const int32_t hr = item.cancelled ? kS_OK : ExecuteRequest(item.req, &bytes_read);
-            {
-                std::lock_guard<std::mutex> lk(q->mu);
-                if (hr >= 0) {
-                    q->requests_completed++;
-                    q->bytes_read += bytes_read;
-                } else {
-                    q->requests_failed++;
-                }
+            if (hr >= 0) {
+                q->requests_completed.Increment();
+                q->bytes_read.Add(bytes_read);
+            } else {
+                q->requests_failed.Increment();
             }
             if (hr < 0) {
                 std::lock_guard<std::mutex> lk(q->mu);
@@ -479,10 +478,10 @@ int32_t DStorageGetStats(uint64_t factory, DSTORAGE_STATS* out_stats) {
 
     DSTORAGE_STATS total{};
     for (const auto& queue : queues) {
+        total.BytesRead += queue->bytes_read.Value();
+        total.RequestsCompleted += queue->requests_completed.Value();
+        total.RequestsFailed += queue->requests_failed.Value();
         std::lock_guard<std::mutex> lk(queue->mu);
-        total.BytesRead += queue->bytes_read;
-        total.RequestsCompleted += queue->requests_completed;
-        total.RequestsFailed += queue->requests_failed;
         if (queue->busy || queue->submitted_count != 0) {
             total.BusyQueues++;
         }

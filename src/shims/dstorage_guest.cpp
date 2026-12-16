@@ -37,6 +37,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/core/sharded_counter.h"
 #include "blackwall/gpu/bcpack_gpu.h"
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_codec.h"
@@ -328,9 +329,12 @@ struct Queue : Object {
     // The queue's error record, written by the worker and drained by
     // RetrieveErrorRecord.  Both are under `mu`.
     ErrorRecord record{};
-    uint64_t bytes_completed = 0;
-    uint64_t requests_completed = 0;
-    uint64_t requests_failed = 0;
+    // Issue #404: the queue's moving totals are 16-way sharded lock-free
+    // counters, so the worker does not take the queue mutex to add to them and
+    // a Query reads them without the lock.
+    blackwall::ShardedCounter<16> bytes_completed;
+    blackwall::ShardedCounter<16> requests_completed;
+    blackwall::ShardedCounter<16> requests_failed;
 };
 
 // ---- scheduling: one request engine, weighted round robin over the queues ----
@@ -636,26 +640,26 @@ void RunEntry(Queue* queue, const Entry& entry) {
     }
 
     if (counted) {
-        std::lock_guard<std::mutex> relock(queue->mu);
         if (hr >= 0) {
-            queue->requests_completed++;
+            queue->requests_completed.Increment();
             if (entry.kind == EntryKind::kRequest) {
-                queue->bytes_completed += entry.request.source_size;
+                queue->bytes_completed.Add(entry.request.source_size);
             }
         } else {
-            queue->requests_failed++;
-            if (entry.kind == EntryKind::kRequest && queue->record.failure_count == 0) {
-                queue->record.first_failure = hr;
-                queue->record.command_type = 1;  // a read followed by a decode
-                queue->record.reserved = 0;
-                std::memset(queue->record.failed_request_name, 0,
-                            sizeof(queue->record.failed_request_name));
-                if (entry.request.name) {
-                    std::strncpy(queue->record.failed_request_name, entry.request.name,
-                                 sizeof(queue->record.failed_request_name) - 1);
-                }
-            }
+            queue->requests_failed.Increment();
             if (entry.kind == EntryKind::kRequest) {
+                std::lock_guard<std::mutex> relock(queue->mu);
+                if (queue->record.failure_count == 0) {
+                    queue->record.first_failure = hr;
+                    queue->record.command_type = 1;  // a read followed by a decode
+                    queue->record.reserved = 0;
+                    std::memset(queue->record.failed_request_name, 0,
+                                sizeof(queue->record.failed_request_name));
+                    if (entry.request.name) {
+                        std::strncpy(queue->record.failed_request_name, entry.request.name,
+                                     sizeof(queue->record.failed_request_name) - 1);
+                    }
+                }
                 queue->record.failure_count++;
                 if (queue->first_failure >= 0) queue->first_failure = hr;
             }
@@ -828,6 +832,15 @@ void WINAPI QueueQuery(Object* self, uint32_t info_type, void* info, uint32_t in
     auto* queue = static_cast<Queue*>(self);
     if (out_size) *out_size = 0;
     if (!out_size) return;
+    if (info_type == kQueueInfoBytesCompleted) {
+        // Issue #404: the moving total is read lock-free from its sharded
+        // counters rather than taking the queue mutex.
+        if (!info || info_size < sizeof(uint64_t)) return;
+        const uint64_t completed = queue->bytes_completed.Value();
+        std::memcpy(info, &completed, sizeof(uint64_t));
+        *out_size = sizeof(uint64_t);
+        return;
+    }
     std::lock_guard<std::mutex> lock(queue->mu);
     switch (info_type) {
         case kQueueInfoDescription: {
@@ -846,12 +859,6 @@ void WINAPI QueueQuery(Object* self, uint32_t info_type, void* info, uint32_t in
                 (queue->pending.empty() && queue->submitted.empty()) ? 1u : 0u;
             std::memcpy(info, &empty, sizeof(empty));
             *out_size = sizeof(empty);
-            return;
-        }
-        case kQueueInfoBytesCompleted: {
-            if (!info || info_size < sizeof(uint64_t)) return;
-            std::memcpy(info, &queue->bytes_completed, sizeof(uint64_t));
-            *out_size = sizeof(uint64_t);
             return;
         }
         default:
