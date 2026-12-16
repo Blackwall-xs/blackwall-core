@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -564,6 +565,106 @@ void TestOffLockTeardownUnderConcurrency() {
 }
 
 // ---------------------------------------------------------------------------
+// Release on the identity-copy-fallback path
+// ---------------------------------------------------------------------------
+
+// Issue #404 review fix: Release on the non-exact path erased the region from
+// the allocator under the lock and queued the VirtualFree, so until the worker
+// ran the range was reserved in the OS but invisible to the allocator. Release
+// now frees the range synchronously off the lock, like the exact placeholder
+// path, so a Reserve at the same hint succeeds as soon as Release returns.
+void TestCopyFallbackReleaseThenReserveSameHint() {
+    const std::string native_mode = XMemVirtualAllocator::MappingModeName();
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(true);
+    SX_REQUIRE(!XMemVirtualAllocator::ExactHostVaSupported());
+    SX_REQUIRE(std::string(XMemVirtualAllocator::MappingModeName()) == "identity-copy-fallback");
+
+    // Hold the release queue worker on a gate task: a release that still
+    // depended on the queue could not have run before the next Reserve at the
+    // same hint. The fixed release runs off the lock and does not use the queue.
+    XMemReleaseQueue& queue = XMemReleaseQueue::Instance();
+    queue.ClearPressureOverride();
+    queue.Flush();
+    queue.SetPressureOverride(false);
+    std::atomic<bool> gate{false};
+    std::atomic<bool> gate_started{false};
+    queue.Enqueue(
+        [&gate, &gate_started]() {
+            gate_started.store(true);
+            while (!gate.load()) {
+                std::this_thread::yield();
+            }
+        },
+        1);
+    for (int spin = 0; spin < 100000 && !gate_started.load(); ++spin) {
+        std::this_thread::yield();
+    }
+    SX_REQUIRE(gate_started.load());
+
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    constexpr uintptr_t kHint = 0x0000015000000000ull;
+    constexpr size_t kReservation = 2 * kXMemPageBytes;
+    const size_t free_before = store.FreePageCount();
+
+    bool ok = true;
+    for (int round = 0; round < 16 && ok; ++round) {
+        void* base = nullptr;
+        ok = allocator
+                 .Reserve(reinterpret_cast<void*>(kHint), kReservation,
+                          XMemPageSize::Page64KB, &base)
+                 .ok() &&
+             reinterpret_cast<uintptr_t>(base) == kHint;
+        if (ok) {
+            ok = allocator.Commit(base, kReservation, XMemPageSize::Page64KB).ok() &&
+                 allocator.MappedPageCount() == 2;
+        }
+        if (ok) {
+            auto* bytes = static_cast<uint8_t*>(base);
+            bytes[0] = static_cast<uint8_t>(0x40 + round);
+            bytes[kReservation - 1] = static_cast<uint8_t>(0xA0 + round);
+            ok = allocator.Release(base, kReservation).ok() &&
+                 allocator.MappedPageCount() == 0 &&
+                 store.FreePageCount() == free_before;
+        }
+        // The next round's Reserve at the same hint is the check: it must find
+        // the address free in the allocator and in the OS.
+    }
+
+    // One last Reserve at the same hint after the loop's final Release.
+    if (ok) {
+        void* base = nullptr;
+        ok = allocator
+                 .Reserve(reinterpret_cast<void*>(kHint), kReservation,
+                          XMemPageSize::Page64KB, &base)
+                 .ok() &&
+             reinterpret_cast<uintptr_t>(base) == kHint &&
+             allocator.Release(base, kReservation).ok();
+    }
+
+    // With no hint the allocator stays healthy and hands out a range outside
+    // the released one.
+    void* chosen = nullptr;
+    if (ok) {
+        ok = allocator.Reserve(nullptr, kReservation, XMemPageSize::Page64KB, &chosen).ok() &&
+             reinterpret_cast<uintptr_t>(chosen) != kHint &&
+             allocator.Release(chosen, kReservation).ok();
+    }
+
+    gate.store(true);
+    queue.Flush();
+    queue.ClearPressureOverride();
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(false);
+
+    SX_REQUIRE(ok);
+    SX_REQUIRE(store.FreePageCount() == free_before);
+    SX_REQUIRE(store.UsedPageCount() == 1);  // only the invalid PFN 0 stays allocated
+    SX_REQUIRE(std::string(XMemVirtualAllocator::MappingModeName()) == native_mode);
+}
+
+// ---------------------------------------------------------------------------
 // The read-only dirty-page watch over the PageBits sparse scan
 // ---------------------------------------------------------------------------
 
@@ -647,6 +748,7 @@ int main() {
     TestRegistrySharding();
     TestReleaseQueueOffLockAndBound();
     TestOffLockTeardownUnderConcurrency();
+    TestCopyFallbackReleaseThenReserveSameHint();
     TestDirtyWatchSparseScan();
     std::printf("i404 xmem sharding: all checks passed\n");
     return 0;

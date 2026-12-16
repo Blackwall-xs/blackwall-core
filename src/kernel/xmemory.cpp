@@ -218,10 +218,14 @@ Status UnifiedMemoryManager::Allocate(size_t size,
     }
     std::memset(mem, 0, aligned_size);
 
-    const GpuVirtualAddress va = AlignUp(static_cast<size_t>(next_gpu_va_), alignment);
+    GpuVirtualAddress va = 0;
     UnifiedMemoryBlock block{};
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // The address is derived under the table lock: reading next_gpu_va_
+        // before the lock let two concurrent allocations pick the same address
+        // and overwrite each other's block record.
+        va = AlignUp(static_cast<size_t>(next_gpu_va_), alignment);
         next_gpu_va_ = va + aligned_size;
 
         block.host_ptr = mem;

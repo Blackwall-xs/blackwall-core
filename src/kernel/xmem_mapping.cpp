@@ -1,7 +1,6 @@
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/core/memory_hotspots.h"
 #include "blackwall/kernel/xmem_dirty_watch.h"
-#include "blackwall/kernel/xmem_release_queue.h"
 #include "blackwall/kernel/xmem_sections_detail.h"
 #if defined(_WIN32)
 #include "blackwall/loader/console_insn.h"
@@ -43,6 +42,11 @@ namespace blackwall {
 namespace {
 
 constexpr uint64_t kGranularity = kXMemPageBytes;
+
+// Issue #404: test hook that forces the identity-copy-fallback mapping mode so
+// the non-exact release path can be exercised on an exact host. False by
+// default, which leaves the platform's own answer untouched.
+std::atomic<bool> g_force_copy_fallback_for_test{false};
 
 // Issue #404: the VirtualQuery permission cache is keyed by a global epoch, and
 // every mapping change this engine makes bumps it so a cached committed-region
@@ -845,11 +849,18 @@ bool XMemVirtualAllocator::DropPageView(uintptr_t address, bool exact_view) noex
 }
 
 bool XMemVirtualAllocator::ExactHostVaSupported() noexcept {
+    if (g_force_copy_fallback_for_test.load(std::memory_order_relaxed)) {
+        return false;
+    }
 #if defined(_WIN32)
     return MappingApi().exact();
 #else
     return false;
 #endif
+}
+
+void XMemVirtualAllocator::SetForceCopyFallbackForTest(bool force) noexcept {
+    g_force_copy_fallback_for_test.store(force, std::memory_order_relaxed);
 }
 
 const char* XMemVirtualAllocator::MappingModeName() noexcept {
@@ -1564,10 +1575,13 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
             ReleasePlaceholder(p);
         }
     } else {
-        const uintptr_t base = region.base;
-        XMemReleaseQueue::Instance().Enqueue(
-            [base]() { VirtualFree(reinterpret_cast<void*>(base), 0, MEM_RELEASE); },
-            region.size);
+        // Issue #404 review fix: a non-exact reservation is released
+        // synchronously off the allocator lock, exactly like the exact
+        // placeholder path. The region is already erased from regions_, so a
+        // queued VirtualFree would leave the range reserved in the OS while
+        // the allocator no longer saw it: Reserve at the same hint would fail
+        // and ChooseFreeVa could hand out an address inside a pending free.
+        VirtualFree(reinterpret_cast<void*>(region.base), 0, MEM_RELEASE);
     }
 #else
     munmap(reinterpret_cast<void*>(region.base), region.size);

@@ -442,6 +442,11 @@ public:
     static bool ExactHostVaSupported() noexcept;
     static const char* MappingModeName() noexcept;
 
+    // Issue #404: test hook that forces the identity-copy-fallback mapping
+    // mode, so the non-exact release path can be exercised on a host whose
+    // platform answers exact. The default is false and leaves the platform's
+    // own answer untouched; no production caller sets it.
+    static void SetForceCopyFallbackForTest(bool force) noexcept;
     // One bound page of a span, the shape the section promotion reads: the
     // identity address and the frame behind it. F71.
     struct XMemSpanPage {
