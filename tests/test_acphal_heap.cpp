@@ -426,6 +426,14 @@ void TestCommandQueue() {
     CHECK_EQ(stats.commandsRejected, 2u);
     CHECK_EQ(pop(acphal, message), 1u);
 
+    // 5b. Strict overlapping-buffer rejection: a PCM copy whose source bytes
+    //     overlap its own APU destination is refused instead of racing the copy.
+    CHECK_EQ(submit(acphal, BLACKWALL_ACP_CMD_PCM_COPY, target_device, 0u, bytes + 8, 16u), 0);
+    CHECK_EQ(BlackwallAcpHalGetStats(acphal, &stats), 0);
+    CHECK_EQ(stats.commandsRejected, 3u);
+    CHECK_EQ(pop(acphal, message), 1u);
+    CHECK(static_cast<int32_t>(message[2]) < 0);
+
     // 6. Disconnect's message comes after whatever the queue still holds, and the
     //    buffer it fills starts with the 0x80 a title's Disconnect expects.
     CHECK_EQ(disconnect(acphal), 0);

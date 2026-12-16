@@ -3,6 +3,8 @@
 
 #include "blackwall/gpu/rdna2_lifter.h"
 
+#include "blackwall/core/atomic_write.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -12231,14 +12233,7 @@ bool HasEntrySuffix(const std::string& name) {
 // temporary file in the same directory and the entry is replaced under one call,
 // so a reader sees the old entry or the new one and never a torn one.
 bool ReplaceFileAtomically(const std::string& temp_path, const std::string& final_path) {
-#if defined(_WIN32)
-    const std::filesystem::path temp_fs(temp_path);
-    const std::filesystem::path final_fs(final_path);
-    return MoveFileExW(temp_fs.wstring().c_str(), final_fs.wstring().c_str(),
-                       MOVEFILE_REPLACE_EXISTING) != 0;
-#else
-    return std::rename(temp_path.c_str(), final_path.c_str()) == 0;
-#endif
+    return blackwall::ReplaceFileWithRetry(temp_path, final_path).ok;
 }
 
 // A per-process counter, so two writes of the same entry from two threads cannot

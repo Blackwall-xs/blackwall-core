@@ -122,13 +122,24 @@ int main() {
 
     // Alt+Enter covers the monitor without a frame, and a second one undoes it.
     const LPARAM alt_enter = 1 << 29;
+    const LPARAM alt_enter_repeat = alt_enter | (1 << 30);
     SX_REQUIRE(SendMessageTimeoutA(hwnd, WM_SYSKEYDOWN, VK_RETURN, alt_enter, SMTO_ABORTIFHUNG, 10000, &result) != 0);
     MONITORINFO mi = {sizeof(mi)};
     RECT rc = {};
     SX_REQUIRE(GetMonitorInfoA(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi) && GetWindowRect(hwnd, &rc));
     SX_REQUIRE(EqualRect(&rc, &mi.rcMonitor));
     SX_REQUIRE((GetWindowLongPtrA(hwnd, GWL_STYLE) & WS_CAPTION) == 0);
+    // A key repeat (bit 30 set) must not toggle the window back out.
+    SX_REQUIRE(SendMessageTimeoutA(hwnd, WM_SYSKEYDOWN, VK_RETURN, alt_enter_repeat, SMTO_ABORTIFHUNG,
+                                   10000, &result) != 0);
+    SX_REQUIRE(GetWindowRect(hwnd, &rc) && EqualRect(&rc, &mi.rcMonitor));
     SX_REQUIRE(Call(queue, kQueuePresentX, uintptr_t{1}, plane, static_cast<void*>(nullptr)) == 0);
+    SX_REQUIRE(SendMessageTimeoutA(hwnd, WM_SYSKEYDOWN, VK_RETURN, alt_enter, SMTO_ABORTIFHUNG, 10000, &result) != 0);
+    SX_REQUIRE(GetWindowRect(hwnd, &rc) && !EqualRect(&rc, &mi.rcMonitor));
+    SX_REQUIRE((GetWindowLongPtrA(hwnd, GWL_STYLE) & WS_CAPTION) != 0);
+    // A second full cycle: the saved placement is re-captured and restored again.
+    SX_REQUIRE(SendMessageTimeoutA(hwnd, WM_SYSKEYDOWN, VK_RETURN, alt_enter, SMTO_ABORTIFHUNG, 10000, &result) != 0);
+    SX_REQUIRE(GetWindowRect(hwnd, &rc) && EqualRect(&rc, &mi.rcMonitor));
     SX_REQUIRE(SendMessageTimeoutA(hwnd, WM_SYSKEYDOWN, VK_RETURN, alt_enter, SMTO_ABORTIFHUNG, 10000, &result) != 0);
     SX_REQUIRE(GetWindowRect(hwnd, &rc) && !EqualRect(&rc, &mi.rcMonitor));
     SX_REQUIRE((GetWindowLongPtrA(hwnd, GWL_STYLE) & WS_CAPTION) != 0);

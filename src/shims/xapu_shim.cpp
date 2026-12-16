@@ -9,6 +9,8 @@
 #include "xma2_decoder.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -17,6 +19,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -34,6 +38,16 @@ bool TraceEnabled() {
 
 uint32_t ChannelsOf(const Packet& packet) {
     return packet.stereo ? 2u : 1u;
+}
+
+bool RangesOverlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t a1 = a0 + a_bytes;
+    const uintptr_t b1 = b0 + b_bytes;
+    if (a1 < a0 || b1 < b0) return true;
+    return a0 < b1 && b0 < a1;
 }
 
 // Renders every frame of a parsed packet into interleaved float PCM.
@@ -117,6 +131,16 @@ int32_t DecodeOpusInto(
         }
         return XAPU_STATUS_INVALID_PACKET;
     }
+    info->Channels = ChannelsOf(packet);
+    // Strict overlapping-buffer rejection: the packet bytes and the PCM the
+    // decoder writes must not share memory, or the output write corrupts the
+    // packet the range decoder is still reading.
+    if (pcm != nullptr &&
+        RangesOverlap(data, size, pcm, static_cast<size_t>(pcm_capacity_frames) * info->Channels *
+                                             sizeof(float))) {
+        info->Status = XAPU_STATUS_INVALID_PACKET;
+        return XAPU_STATUS_INVALID_PACKET;
+    }
     std::unique_ptr<blackwall::audio::opus::CeltDecoder> own_decoder;
     if (decoder == nullptr) {
         own_decoder = std::make_unique<blackwall::audio::opus::CeltDecoder>(ChannelsOf(packet),
@@ -146,6 +170,10 @@ int32_t DecodeXma2Command(const XAPU_COMMAND_ID& command, uint32_t channels) {
     if (command.InputBuffer == nullptr || command.InputSize < blackwall::xma2::kPacketBytes) {
         return XAPU_STATUS_INVALID_PACKET;
     }
+    if (command.OutputBuffer != nullptr && command.OutputSize > 0 &&
+        RangesOverlap(command.InputBuffer, command.InputSize, command.OutputBuffer, command.OutputSize)) {
+        return XAPU_STATUS_INVALID_PACKET;
+    }
     std::vector<float> pcm;
     uint32_t frames = 0;
     if (!blackwall::xma2::DecodeXma2Packets(static_cast<const uint8_t*>(command.InputBuffer), command.InputSize,
@@ -169,15 +197,115 @@ int32_t DecodeXma2Command(const XAPU_COMMAND_ID& command, uint32_t channels) {
 
 }  // namespace
 
+// One result slot of the lock-free queue. `sequence` is the slot's own state:
+// equal to the slot's global position when the producer may write it (empty),
+// and position + 1 once the result is published for the consumer. A slot's
+// state is the only thing touched, so a producer and a consumer never take a
+// lock on each other's path.
+struct XapuResultSlot {
+    std::atomic<uint64_t> sequence{0};
+    XAPU_RESULT result{};
+};
+
 struct XAPU_CONNECTION {
+    // Guards the per-stream decoder table and serialises a stream's decode; the
+    // result slots themselves are lock-free.
     std::mutex mutex;
     uint32_t max_commands = 256;
-    std::deque<XAPU_RESULT> results;
+    uint32_t slot_capacity = 64;
+    uint32_t slot_mask = 63;
+    std::unique_ptr<XapuResultSlot[]> slots;
+    std::atomic<uint64_t> enqueue_pos{0};
+    std::atomic<uint64_t> dequeue_pos{0};
     // One spectral decoder per stream: an Opus stream's consecutive packets share
     // the previous frame's band envelope and the overlap of its transform, and a
     // second stream's packets must not touch them.
     std::map<uint32_t, std::unique_ptr<blackwall::audio::opus::CeltDecoder>> opus_streams;
+
+    explicit XAPU_CONNECTION(uint32_t capacity) {
+        uint32_t cap = 1024;
+        while (cap < capacity && cap < (1u << 20)) cap <<= 1;
+        slot_capacity = cap;
+        slot_mask = cap - 1;
+        slots.reset(new (std::nothrow) XapuResultSlot[cap]);
+        if (slots) {
+            for (uint32_t i = 0; i < cap; ++i) {
+                slots[i].sequence.store(i, std::memory_order_relaxed);
+            }
+        }
+    }
 };
+
+// Number of results that are published and ready to dequeue, counted from the
+// slot sequences themselves. Walking from the head stops at the first slot not
+// yet published, so the count can never report a result ahead of an unpublished
+// head slot the way a separate counter pair could. A pop racing the snapshot
+// only makes the count smaller, never larger.
+uint32_t ResultCount(const XAPU_CONNECTION* connection) {
+    if (!connection->slots) return 0;
+    uint64_t pos = connection->dequeue_pos.load(std::memory_order_acquire);
+    const uint64_t reserved = connection->enqueue_pos.load(std::memory_order_acquire);
+    uint32_t ready = 0;
+    while (pos < reserved) {
+        const XapuResultSlot& slot = connection->slots[pos & connection->slot_mask];
+        if (slot.sequence.load(std::memory_order_acquire) != pos + 1) break;
+        ++pos;
+        ++ready;
+    }
+    return ready;
+}
+
+// Reserves the next result position without waiting. Returns false when the
+// ring is full, so an enqueue fails fast instead of blocking the calling thread
+// on a consumer that is not draining results.
+bool TryReserveSlot(XAPU_CONNECTION* connection, uint64_t* out_pos, XapuResultSlot** out_slot) {
+    if (!connection->slots) return false;
+    uint64_t pos = connection->enqueue_pos.load(std::memory_order_relaxed);
+    for (;;) {
+        XapuResultSlot* slot = &connection->slots[pos & connection->slot_mask];
+        const uint64_t seq = slot->sequence.load(std::memory_order_acquire);
+        const int64_t diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos);
+        if (diff == 0) {
+            if (connection->enqueue_pos.compare_exchange_weak(pos, pos + 1,
+                                                              std::memory_order_relaxed)) {
+                *out_pos = pos;
+                *out_slot = slot;
+                return true;
+            }
+        } else if (diff < 0) {
+            return false;  // the bounded ring is full
+        } else {
+            pos = connection->enqueue_pos.load(std::memory_order_relaxed);
+        }
+    }
+}
+
+void PublishResult(XapuResultSlot* slot, uint64_t pos, const XAPU_RESULT& result) {
+    slot->result = result;
+    slot->sequence.store(pos + 1, std::memory_order_release);
+}
+
+bool PopResult(XAPU_CONNECTION* connection, XAPU_RESULT* out) {
+    if (!connection->slots) return false;
+    uint64_t pos = connection->dequeue_pos.load(std::memory_order_relaxed);
+    for (;;) {
+        XapuResultSlot* slot = &connection->slots[pos & connection->slot_mask];
+        const uint64_t seq = slot->sequence.load(std::memory_order_acquire);
+        const int64_t diff = static_cast<int64_t>(seq) - static_cast<int64_t>(pos + 1);
+        if (diff == 0) {
+            if (connection->dequeue_pos.compare_exchange_weak(pos, pos + 1,
+                                                              std::memory_order_relaxed)) {
+                *out = slot->result;
+                slot->sequence.store(pos + connection->slot_capacity, std::memory_order_release);
+                return true;
+            }
+        } else if (diff < 0) {
+            return false;
+        } else {
+            pos = connection->dequeue_pos.load(std::memory_order_relaxed);
+        }
+    }
+}
 
 // The decoder of `stream`, made on first use with the packet's own channel count.
 blackwall::audio::opus::CeltDecoder* StreamDecoder(
@@ -199,13 +327,14 @@ int32_t BLACKWALL_XAPU_CALL XApuConnect(
     if (!out_handle) {
         return static_cast<int32_t>(0x80070057u);
     }
-    auto* conn = new (std::nothrow) XAPU_CONNECTION();
-    if (!conn) {
+    uint32_t requested = 256;
+    if (input && input->MaxPendingCommands > 0) requested = input->MaxPendingCommands;
+    auto* conn = new (std::nothrow) XAPU_CONNECTION(requested);
+    if (!conn || !conn->slots) {
+        delete conn;
         return static_cast<int32_t>(0x8007000Eu);
     }
-    if (input && input->MaxPendingCommands > 0) {
-        conn->max_commands = input->MaxPendingCommands;
-    }
+    conn->max_commands = requested;
     if (output) {
         output->Size = sizeof(XAPU_CONNECT_OUTPUT);
         output->MaxCommands = conn->max_commands;
@@ -231,6 +360,16 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
     if (!handle || !command) {
         return static_cast<int32_t>(0x80070057u);
     }
+    // Take a result slot before doing the work: a full queue fails fast without
+    // touching the caller's output buffer, and the reserved position is what
+    // the result is published under when the command finishes.
+    uint64_t result_pos = 0;
+    XapuResultSlot* result_slot = nullptr;
+    if (!TryReserveSlot(handle, &result_pos, &result_slot)) {
+        if (out_total) *out_total = ResultCount(handle);
+        return kE_OUTOFMEMORY;
+    }
+
     XAPU_RESULT res{};
     res.StreamId = command->StreamId;
     res.Status = XAPU_STATUS_OK;
@@ -249,14 +388,17 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
                     ? static_cast<uint32_t>(command->OutputSize / (sizeof(float) * channels))
                     : 0u;
             XAPU_OPUS_INFO info{};
-            blackwall::audio::opus::CeltDecoder* stream_decoder = nullptr;
             {
+                // The stream's decoder is stateful (overlap and envelope carry
+                // between packets), so the stream lock is held across the decode
+                // itself and two commands on the same stream cannot race it.
                 std::lock_guard<std::mutex> stream_lock(handle->mutex);
-                stream_decoder = StreamDecoder(handle, command->StreamId, channels);
+                blackwall::audio::opus::CeltDecoder* stream_decoder =
+                    StreamDecoder(handle, command->StreamId, channels);
+                res.Status = DecodeOpusInto(static_cast<const uint8_t*>(command->InputBuffer),
+                                            command->InputSize, static_cast<float*>(command->OutputBuffer),
+                                            capacity_frames, &info, stream_decoder);
             }
-            res.Status = DecodeOpusInto(static_cast<const uint8_t*>(command->InputBuffer), command->InputSize,
-                                        static_cast<float*>(command->OutputBuffer), capacity_frames, &info,
-                                        stream_decoder);
             res.BytesWritten = static_cast<uint32_t>(
                 std::min<size_t>(command->OutputSize, static_cast<size_t>(info.Samples) * info.Channels *
                                                           sizeof(float)));
@@ -272,6 +414,14 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
             if (command->OutputBuffer && command->OutputSize > 0) {
                 const uint32_t bytes =
                     command->InputBuffer ? std::min(command->OutputSize, command->InputSize) : 0u;
+                // Strict overlapping-buffer rejection: the APU's copy path does
+                // not accept a source that overlaps its own destination.
+                if (command->InputBuffer &&
+                    RangesOverlap(command->InputBuffer, command->InputSize, command->OutputBuffer,
+                                  command->OutputSize)) {
+                    res.Status = XAPU_STATUS_INVALID_PACKET;
+                    break;
+                }
                 if (bytes > 0) {
                     std::memcpy(command->OutputBuffer, command->InputBuffer, bytes);
                 }
@@ -293,10 +443,9 @@ int32_t BLACKWALL_XAPU_CALL XApuEnqueueCommand(
         }
     }
 
-    std::lock_guard<std::mutex> lock(handle->mutex);
-    handle->results.push_back(res);
+    PublishResult(result_slot, result_pos, res);
     if (out_total) {
-        *out_total = static_cast<uint32_t>(handle->results.size());
+        *out_total = ResultCount(handle);
     }
     return 0;
 }
@@ -307,12 +456,9 @@ int32_t BLACKWALL_XAPU_CALL XApuDequeueResult(
     if (!handle || !out_result) {
         return static_cast<int32_t>(0x80070057u);
     }
-    std::lock_guard<std::mutex> lock(handle->mutex);
-    if (handle->results.empty()) {
+    if (!PopResult(handle, out_result)) {
         return 1;  // S_FALSE (no pending result)
     }
-    *out_result = handle->results.front();
-    handle->results.pop_front();
     return 0;
 }
 
@@ -323,8 +469,7 @@ uint32_t BLACKWALL_XAPU_CALL XApuGetResultCount(
         if (out_total) *out_total = 0;
         return 0;
     }
-    std::lock_guard<std::mutex> lock(handle->mutex);
-    const uint32_t n = static_cast<uint32_t>(handle->results.size());
+    const uint32_t n = ResultCount(handle);
     if (out_total) *out_total = n;
     return n;
 }

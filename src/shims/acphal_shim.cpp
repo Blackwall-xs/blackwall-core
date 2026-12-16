@@ -148,6 +148,83 @@ ApuState& State() {
     return s;
 }
 
+bool RangesOverlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
+    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    const uintptr_t a1 = a0 + a_bytes;
+    const uintptr_t b1 = b0 + b_bytes;
+    if (a1 < a0 || b1 < b0) return true;
+    return a0 < b1 && b0 < a1;
+}
+
+// Active-slot bitset of APU command destinations. Two command threads writing
+// overlapping device ranges would race the title's mixer, so a submission whose
+// destination overlaps an in-flight one is refused instead of dispatched.
+constexpr size_t kMaxActiveCommandSlots = 16;
+struct ActiveCommandSlots {
+    std::atomic<uint32_t> bits{0};
+    std::atomic_flag spin = ATOMIC_FLAG_INIT;
+    uint32_t address[kMaxActiveCommandSlots]{};
+    uint32_t bytes[kMaxActiveCommandSlots]{};
+};
+
+ActiveCommandSlots& CommandSlots() {
+    static ActiveCommandSlots slots;
+    return slots;
+}
+
+void LockCommandSlots(ActiveCommandSlots& slots) {
+    while (slots.spin.test_and_set(std::memory_order_acquire)) {
+    }
+}
+
+void UnlockCommandSlots(ActiveCommandSlots& slots) {
+    slots.spin.clear(std::memory_order_release);
+}
+
+bool DeviceRangesOverlap(uint32_t a, uint32_t a_bytes, uint32_t b, uint32_t b_bytes) {
+    const uint64_t a1 = static_cast<uint64_t>(a) + a_bytes;
+    const uint64_t b1 = static_cast<uint64_t>(b) + b_bytes;
+    if (a1 > 0x100000000ull || b1 > 0x100000000ull) return true;
+    return a < b1 && b < a1;
+}
+
+// Returns the slot index, or -1 when the destination overlaps an active one or
+// every slot is in use.
+int AcquireCommandSlot(uint32_t device, uint32_t bytes) {
+    ActiveCommandSlots& slots = CommandSlots();
+    LockCommandSlots(slots);
+    const uint32_t active = slots.bits.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < kMaxActiveCommandSlots; ++i) {
+        if ((active & (1u << i)) == 0) continue;
+        if (DeviceRangesOverlap(device, bytes, slots.address[i], slots.bytes[i])) {
+            UnlockCommandSlots(slots);
+            return -1;
+        }
+    }
+    for (size_t i = 0; i < kMaxActiveCommandSlots; ++i) {
+        if ((active & (1u << i)) != 0) continue;
+        slots.address[i] = device;
+        slots.bytes[i] = bytes;
+        slots.bits.store(active | (1u << i), std::memory_order_release);
+        UnlockCommandSlots(slots);
+        return static_cast<int>(i);
+    }
+    UnlockCommandSlots(slots);
+    return -1;
+}
+
+void ReleaseCommandSlot(int slot) {
+    if (slot < 0) return;
+    ActiveCommandSlots& slots = CommandSlots();
+    LockCommandSlots(slots);
+    slots.address[static_cast<size_t>(slot)] = 0;
+    slots.bytes[static_cast<size_t>(slot)] = 0;
+    slots.bits.fetch_and(~(1u << static_cast<unsigned>(slot)), std::memory_order_release);
+    UnlockCommandSlots(slots);
+}
+
 uint64_t AlignUp(uint64_t value, uint32_t alignment) {
     return (value + alignment - 1u) & ~static_cast<uint64_t>(alignment - 1u);
 }
@@ -292,8 +369,16 @@ int32_t DispatchXma2Decode(uint32_t id, uint32_t flags, const void* data, uint32
         frames == 0) {
         return static_cast<int32_t>(0x80004005u);  // E_FAIL: the packet stream is not well formed
     }
-    std::memcpy(destination, pcm.data(), pcm.size() * sizeof(float));
-    *out_bytes = static_cast<uint32_t>(pcm.size() * sizeof(float));
+    const uint32_t decoded_bytes = static_cast<uint32_t>(pcm.size() * sizeof(float));
+    // Strict overlapping-buffer rejection: a decode whose source packet bytes
+    // overlap its destination would corrupt its own input, and one whose
+    // destination overlaps another in-flight command would race the mixer.
+    if (RangesOverlap(data, extra, destination, decoded_bytes)) return kE_INVALIDARG;
+    const int slot = AcquireCommandSlot(id, decoded_bytes);
+    if (slot < 0) return kE_INVALIDARG;
+    std::memcpy(destination, pcm.data(), decoded_bytes);
+    ReleaseCommandSlot(slot);
+    *out_bytes = decoded_bytes;
     *out_frames = frames;
     return kS_OK;
 }
@@ -304,7 +389,11 @@ int32_t DispatchPcmCopy(uint32_t id, const void* data, uint32_t extra, uint32_t*
     if (data == nullptr || extra == 0) return kE_INVALIDARG;
     void* destination = ApuMapApuAddress(id);
     if (destination == nullptr) return kE_INVALIDARG;
+    if (RangesOverlap(data, extra, destination, extra)) return kE_INVALIDARG;
+    const int slot = AcquireCommandSlot(id, extra);
+    if (slot < 0) return kE_INVALIDARG;
     std::memcpy(destination, data, extra);
+    ReleaseCommandSlot(slot);
     *out_bytes = extra;
     return kS_OK;
 }
