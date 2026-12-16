@@ -150,8 +150,9 @@ lift models one texel per image instruction, so the multi-element and
 half-gather forms are named as gaps by it instead of being lowered as the
 single-element form they are spelled after; the 16-bit derivative sample forms
 lower through the same path as their dword-gradient siblings. The record's
-absent list now holds only the four DS BVH stack forms, which this copy does not
-list at all. See
+absent list is now empty: issue #461 modelled the four DS BVH stack forms,
+which this copy does not list at all and the record now carries as unlisted.
+See
 [`reports/i417-absent-instructions-report-2026-12-15.md`](../reports/i417-absent-instructions-report-2026-12-15.md).
 
 ## Honest limits

@@ -583,8 +583,12 @@ uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
 // Modelled:
 //   * the stack address decode, in the two layouts the later ISAs state:
 //       - RDNA3 `ds_bvh_stack_rtn_b32`: base is ADDR[31:18] (a dword index in
-//         LDS), index is ADDR[15:0] in bytes (bits 1:0 zero), so the dword
-//         slot is (ADDR & 0xFFFF) >> 2; bits 17:16 are preserved;
+//         LDS), the index is modelled as ADDR[15:0] in bytes (bits 1:0 zero),
+//         so the dword slot is (ADDR & 0xFFFF) >> 2, and bits 17:16 are
+//         modelled as carried through untouched rather than as index bits
+//         (a narrower reading than the later public driver sources state; the
+//         deferred stack-size wrap makes it unreachable in the modelled
+//         subset);
 //       - RDNA4 push forms: base is ADDR[28:15] (a dword index in LDS), the
 //         rolling slot is ADDR[14:10] (five bits, one dword per slot), and the
 //         remaining status fields are preserved;
@@ -592,7 +596,9 @@ uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
 //     slots;
 //   * the DATA_VALID rule: `INVALID_NODE` (0xFFFFFFFF) is never pushed, and
 //     neither is an entry equal to DATA0 (the last visited node), where an
-//     entry equal to DATA0 also ends the push run;
+//     entry equal to DATA0 also ends the push run.  The end-of-run test is
+//     not gated on DATA0 being valid, so a DATA0 of INVALID_NODE makes an
+//     INVALID_NODE entry end the push run as well;
 //   * after the pushes, returning the last DATA1 dword when it is valid, or
 //     popping the stack otherwise: the popped slot is read, overwritten with
 //     INVALID_NODE and the stack index retreats by one;
@@ -605,7 +611,8 @@ uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
 // Deferred (stated here so the model is not read as the whole instruction):
 //   * the wrap of the short stack at the configured stack size (the RDNA3
 //     form carries its size in OFFSET1[5:4], the RDNA4 forms in OFFSET0[4:0]);
-//     the model carries the index linearly and lets the LDS bounds clamp it;
+//     the model carries the index linearly and bounds every slot access by
+//     the declared LDS block instead;
 //   * the RDNA4 status fields other than the rolling slot (`valid_entries`,
 //     `entries_to_tlas`, `has_tlas_in_stack`, `has_overflowed`,
 //     `blas_to_tlas_pop`) are carried through unchanged, not recomputed;
@@ -627,10 +634,11 @@ struct DsBvhStackResult {
 };
 
 // One execution of a BVH stack form over a lane's `ADDR`, `DATA0` and
-// `DATA1` dwords.  `lds` is the group-shared block as dwords: reads past the
-// block answer zero and writes past it are dropped, the same clamping the
-// lowering applies.  `data1_count` is 4 for the push-4 forms and 8 for the
-// push-8 forms.
+// `DATA1` dwords.  `lds` is the group-shared block as dwords: a slot at or
+// past `lds_dwords` answers zero on a read and is dropped on a write, so an
+// out-of-range access never lands in dword 0.  That is the same rule the
+// lowering applies (`src/gpu/rdna2_lifter.cpp`).  `data1_count` is 4 for the
+// push-4 forms and 8 for the push-8 forms.
 DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t data0,
                                 const uint32_t* data1, uint8_t data1_count,
                                 uint32_t* lds, uint32_t lds_dwords);

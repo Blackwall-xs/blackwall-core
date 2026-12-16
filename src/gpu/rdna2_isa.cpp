@@ -1781,7 +1781,10 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
     // two-pop form's second pop.  The stack-size wrap and the RDNA4 status
     // fields are the deferred parts named there; the index is carried linearly
     // (the RDNA4 rolling slot within its five bits) and every slot access is
-    // clamped to the declared LDS block.
+    // bounded by the declared LDS block: a slot at or past `lds_dwords`
+    // answers zero on a read and is dropped on a write, never folded onto
+    // dword 0.  `src/gpu/rdna2_lifter.cpp` applies the same rule over DXIL
+    // values.
     const bool rdna4 = form != DsBvhStackForm::kRtnB32;
     const uint8_t pushes = (form == DsBvhStackForm::kRtnB32 ||
                             form == DsBvhStackForm::kPush4Pop1B32)
@@ -1800,6 +1803,12 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
         base = (addr >> 15u) & 0x3FFFu;
         index = (addr >> 10u) & 0x1Fu;
     } else {
+        // RDNA3 layout: the base is the dword index at ADDR[31:18] and the
+        // index is read as a 16-bit byte offset at ADDR[15:0], so its dword
+        // slot is (ADDR & 0xFFFF) >> 2.  Bits 17:16 are carried through the
+        // writeback untouched here; the later public driver sources describe
+        // them as part of a 0-17 index, which the deferred stack-size wrap
+        // keeps out of reach of the modelled subset.
         base = addr >> 18u;
         index = (addr & 0xFFFFu) >> 2u;
     }
@@ -1828,6 +1837,9 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
         if (value == kDsBvhInvalidNode) return false;
         return !(data0 != kDsBvhInvalidNode && value == data0);
     };
+    // Note: the end-of-run test below is `value == data0` on its own, so when
+    // DATA0 is INVALID_NODE an INVALID_NODE entry both fails `valid` and ends
+    // the push run.  The lowering repeats that pair of tests exactly.
 
     bool keep = true;
     for (uint8_t i = 0; i < pushes && i < data1_count; ++i) {
@@ -1837,8 +1849,8 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
             store(index, value);
             advance(index);
         } else if (value == data0) {
-            // The ISA's `elsif DATA1[i] == last_node_ptr: break`: an entry
-            // that matches the last visited node ends the push run.
+            // An entry that matches the last visited node ends the push run:
+            // nothing after it is pushed.
             keep = false;
         }
     }
@@ -1861,8 +1873,8 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
     }
 
     if (second_pop) {
-        // "Attempt a second pop": the next slot is popped only when the value
-        // it holds is itself valid.  The RDNA4 ISA leaves the upper dword
+        // The second pop: the next slot is popped only when the value it
+        // holds is itself valid.  The RDNA4 ISA leaves the upper dword
         // unspecified when the attempt fails; the model answers INVALID_NODE.
         uint32_t candidate = index;
         if (retreat(candidate)) {
@@ -1883,6 +1895,8 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
         const uint32_t cleared = addr & ~(0x1Fu << 10u);
         out.new_addr = cleared | ((index & 0x1Fu) << 10u);
     } else {
+        // Writeback of the RDNA3 index into ADDR[15:0]; bits 31:16, including
+        // bits 17:16, are carried through from the incoming address.
         const uint32_t cleared = addr & 0xFFFF0000u;
         out.new_addr = cleared | ((index & 0x3FFFu) << 2u);
     }

@@ -10054,10 +10054,13 @@ Status LiftRdna2ToDxil(
                     // in order, then return the last DATA1 dword when it is
                     // valid or pop the stack, and write the updated address
                     // back into the in-out ADDR VGPR.  The two-pop form makes
-                    // a second pop when the next slot holds a valid entry.  The
-                    // short-stack wrap at the configured size and the RDNA4
-                    // status fields other than the rolling slot are deferred,
-                    // as `rdna2_isa.h` names them.
+                    // a second pop when the next slot holds a valid entry.  A
+                    // slot at or past the declared LDS block answers zero on a
+                    // read and is dropped on a write, the rule `rdna2_isa.h`
+                    // states: an out-of-range address never lands in dword 0.
+                    // The short-stack wrap at the configured size and the
+                    // RDNA4 status fields other than the rolling slot are
+                    // deferred, as `rdna2_isa.h` names them.
                     if (!ds->addr.has_value() || ds->data.size() < 2u) {
                         record_unsupported(name);
                         for (const auto& [r, sv] : inst.writes) {
@@ -10079,11 +10082,20 @@ Status LiftRdna2ToDxil(
                         for (uint32_t k = 0; k < data1_count; ++k) {
                             d1[k] = read_vgpr_n(ds->data[1], k);
                         }
-                        auto lds_at_dw = [&](dxil::V dw) -> dxil::V {
-                            const dxil::V bounded = mod.EmitSelect(
-                                cur, mod.EmitCmp(cur, dxil::pred::kUltI, dw, mod.I32(lds_dwords)),
-                                dw, mod.I32(0u));
-                            return mod.EmitElement(cur, ensure_lds(), bounded);
+                        // A dword slot inside the declared block is read as
+                        // it stands; a slot at or past `lds_dwords` answers
+                        // zero.  The pointer itself is always kept inside the
+                        // block, so the load never names an out-of-range
+                        // element and the value it would have returned is
+                        // selected away.
+                        const auto lds_load_dw = [&](const dxil::V& dw) -> dxil::V {
+                            const dxil::V in_range = mod.EmitCmp(
+                                cur, dxil::pred::kUltI, dw, mod.I32(lds_dwords));
+                            const dxil::V bounded =
+                                mod.EmitSelect(cur, in_range, dw, mod.I32(0u));
+                            const dxil::V value =
+                                mod.EmitLoad(cur, mod.EmitElement(cur, ensure_lds(), bounded));
+                            return mod.EmitSelect(cur, in_range, value, mod.I32(0u));
                         };
                         dxil::V base{};
                         dxil::V index{};
@@ -10138,13 +10150,24 @@ Status LiftRdna2ToDxil(
                         const auto addr_of = [&](const dxil::V& slot) -> dxil::V {
                             return mod.EmitBin(cur, dxil::Bin::Add, base, slot);
                         };
+                        // A store runs only when `cond` holds and the slot
+                        // lies inside the declared block, so a write at or
+                        // past `lds_dwords` is dropped instead of landing in
+                        // dword 0.  Inside the guarded block the slot is known
+                        // to be in range, so the element pointer names it
+                        // directly.
                         const auto store_if = [&](const dxil::V& cond, const dxil::V& slot,
                                                   const dxil::V& value) {
+                            const dxil::V dw = addr_of(slot);
+                            const dxil::V in_range = mod.EmitCmp(
+                                cur, dxil::pred::kUltI, dw, mod.I32(lds_dwords));
+                            const dxil::V go =
+                                mod.EmitSelect(cur, cond, in_range, mod.Bool(false));
                             const size_t then_b = mod.NewBlock();
                             const size_t join_b = mod.NewBlock();
-                            mod.Terminate(cur, dxil::Term::CondBr(cond, then_b, join_b));
+                            mod.Terminate(cur, dxil::Term::CondBr(go, then_b, join_b));
                             cur = then_b;
-                            mod.EmitStore(cur, lds_at_dw(addr_of(slot)), value);
+                            mod.EmitStore(cur, mod.EmitElement(cur, ensure_lds(), dw), value);
                             mod.Terminate(cur, dxil::Term::Br(join_b));
                             cur = join_b;
                         };
@@ -10158,7 +10181,11 @@ Status LiftRdna2ToDxil(
                             store_if(push, index, value);
                             index = mod.EmitSelect(cur, push, advance(index), index);
                             // An entry equal to the last visited node ends the
-                            // push run (`keep = keep && value != data0`).
+                            // push run (`keep = keep && value != data0`).  The
+                            // test is not gated on DATA0 being valid, so a
+                            // DATA0 of INVALID_NODE makes an INVALID_NODE entry
+                            // end the run too; the reference rule does the
+                            // same.
                             const dxil::V keep_next =
                                 mod.EmitCmp(cur, dxil::pred::kNe, value, data0);
                             keep = mod.EmitSelect(cur, keep, keep_next, mod.Bool(false));
@@ -10170,8 +10197,7 @@ Status LiftRdna2ToDxil(
                             mod.EmitSelect(cur, last_valid, mod.Bool(false), mod.Bool(true));
                         dxil::V pop_slot = index;
                         const dxil::V pop_ok = retreat(pop_slot);
-                        const dxil::V pop_ptr = lds_at_dw(addr_of(pop_slot));
-                        const dxil::V pop_value = mod.EmitLoad(cur, pop_ptr);
+                        const dxil::V pop_value = lds_load_dw(addr_of(pop_slot));
                         const dxil::V pop_cond =
                             mod.EmitSelect(cur, do_pop, pop_ok, mod.Bool(false));
                         const dxil::V returned0 =
@@ -10184,8 +10210,7 @@ Status LiftRdna2ToDxil(
                         if (pop2) {
                             dxil::V candidate = index;
                             const dxil::V candidate_ok = retreat(candidate);
-                            const dxil::V candidate_value =
-                                mod.EmitLoad(cur, lds_at_dw(addr_of(candidate)));
+                            const dxil::V candidate_value = lds_load_dw(addr_of(candidate));
                             const dxil::V candidate_valid = valid_of(candidate_value);
                             const dxil::V pop2_cond = mod.EmitSelect(
                                 cur, candidate_ok, candidate_valid, mod.Bool(false));
