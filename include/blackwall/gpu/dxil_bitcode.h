@@ -259,6 +259,13 @@ public:
     /// still does, because the writer emits it.
     bool UsesWaveOps() const;
 
+    /// Whether the module still holds a typed UAV load: a `dx.op.textureLoad`
+    /// whose mip/sample-index operand is `undef`, the form a UAV handle takes
+    /// (the lifter's sampled loads pass a level or zero there).  dxil.dll
+    /// requires the TypedUAVLoadAdditionalFormats shader flag for a
+    /// multi-component typed UAV load and refuses it otherwise.
+    bool UsesTypedUavLoad() const;
+
     /// Whether the module asks for D3D 11.1's double extensions: it holds a
     /// double division or a conversion between an integer and a double.  The
     /// flag is that narrow in the validator's own collection (the doubles flag

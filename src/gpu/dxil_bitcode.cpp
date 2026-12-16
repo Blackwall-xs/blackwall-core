@@ -1254,6 +1254,23 @@ bool BitcodeModule::UsesWaveOps() const {
     return false;
 }
 
+bool BitcodeModule::UsesTypedUavLoad() const {
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        for (const uint32_t id : blocks_[b].body) {
+            if (id >= insts_.size() || (id < folded_.size() && folded_[id] != 0u)) continue;
+            const InstDef& inst = insts_[id];
+            if (inst.kind != InstDef::Kind::Call || inst.u32 >= funcs_.size()) continue;
+            const std::string& name = funcs_[inst.u32].name;
+            if (name.rfind("dx.op.textureLoad", 0) != 0) continue;
+            if (inst.args.size() <= 2u || inst.args[2].kind != V::Kind::Const) continue;
+            const uint32_t cid = inst.args[2].id;
+            if (cid < consts_.size() && consts_[cid].kind == ConstDef::Kind::Undef) return true;
+        }
+    }
+    return false;
+}
+
 bool BitcodeModule::UsesDoubleExtensions() const {
     auto is_double = [&](Ty t) -> bool {
         return t.id < types_.size() && types_[t.id].kind == TypeDef::Kind::Double;

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -2579,6 +2580,12 @@ Status LiftRdna2ToDxil(
     // makes the module state the console's own kind, space, shape and size
     // instead of the lowering's four-f32 default.
     std::vector<const ResourceBinding*> binding_meta;
+    // Issue #459: the typed UAV shapes the image store lowerings resolve their
+    // handle against (four f32 components, so the resource record states the
+    // return type the handle annotation and dx.op.textureStore.f32 agree on).
+    // They are owned here because the `dx.resources` and PSV builds read the
+    // bindings after the instruction loop.
+    std::vector<std::unique_ptr<ResourceBinding>> image_store_shapes;
     // Stage F59: the library-resource globals the lowering made, keyed by the
     // descriptor class and the range's lower bound.  The `dx.resources` build
     // names each record's variable with the global the body loads, which is
@@ -8136,20 +8143,14 @@ Status LiftRdna2ToDxil(
                     write_results(inst, vals);
                 }
             } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
-                // Issue #417: the decoder names the multi-element image forms
-                // (`_by2`/`_by4`, `_pck2`/`_pck4`) and the half-precision
-                // gathers, and the lowering below models one texel per image
-                // instruction.  Lowering one of these as the single-element
-                // form it is spelled after would answer a different question,
-                // so they are named as gaps and leave their destinations
-                // zeroed, the same as every other form the lift does not
-                // model.
+                // Issue #417 named the multi-element image forms as gaps because
+                // the lowering modelled one texel per image instruction.  Issue
+                // #459 lifts the packed-channel `_pck2`/`_pck4` loads and stores
+                // and the half-precision gathers below; the un-packed
+                // `_by2`/`_by4` multi-element forms still have no lowering, so
+                // they stay named gaps and leave their destinations zeroed.
                 if (name.find("_by2") != std::string_view::npos ||
-                    name.find("_by4") != std::string_view::npos ||
-                    name.find("_pck2") != std::string_view::npos ||
-                    name.find("_pck4") != std::string_view::npos ||
-                    name == "image_gather4h" || name == "image_gather4h_pck" ||
-                    name == "image_gather8h_pck") {
+                    name.find("_by4") != std::string_view::npos) {
                     record_unsupported(name);
                     for (const auto& [r, sv] : inst.writes) {
                         val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
@@ -8268,7 +8269,8 @@ Status LiftRdna2ToDxil(
                     const bool is_store = name.starts_with("image_store");
                     const bool is_resinfo = (name == "image_get_resinfo");
                     const bool is_lod = (name == "image_get_lod");
-                    const bool is_gather = name.starts_with("image_gather4");
+                    const bool is_gather = name.starts_with("image_gather4") ||
+                                           name.starts_with("image_gather8h");
                     const bool is_sample = name.starts_with("image_sample");
                     uint32_t kind = 2u;
                     uint32_t ncoords = 2u;
@@ -8412,19 +8414,124 @@ Status LiftRdna2ToDxil(
                                       {mod.EmitCast(cur, dxil::Cast::Bitcast, clamped, i32_t),
                                        mod.EmitCast(cur, dxil::Cast::Bitcast, raw, i32_t)});
                     } else if (is_store) {
+                        const ResolvedBinding store_binding =
+                            resolve_binding(1u, img->rsrc.code);
+                        const uint32_t uav_slot = bound_slot(store_binding, img->rsrc.code);
                         record_descriptor_binding(7u, kind, 1u, img->rsrc.code);  // UAV
-                        const dxil::V h = make_descriptor_handle(cur, 1, img->rsrc.code);
-                        std::vector<dxil::V> vals;
-                        for (uint32_t k = 0; k < 4u; ++k) {
-                            vals.push_back(mod.EmitCast(
-                                cur, dxil::Cast::Bitcast,
-                                read_vgpr_at(cur, inst, img->data, k), f32_t));
+                        // The typed UAV the store writes: four f32 components, the
+                        // shape dx.op.textureStore.f32 writes whole and the handle
+                        // annotation states.  The resource record needs the element
+                        // type too, which the fallback for a binding with no table
+                        // metadata does not carry, so the shape is recorded here.
+                        ResourceBinding shape{};
+                        shape.cls = ResourceClass::kUav;
+                        shape.dxil_kind =
+                            store_binding.meta != nullptr &&
+                                    store_binding.meta->dxil_kind != 0u
+                                ? store_binding.meta->dxil_kind
+                                : kind;
+                        shape.space =
+                            store_binding.meta != nullptr ? store_binding.meta->space : 0u;
+                        shape.lower_bound = uav_slot;
+                        shape.range =
+                            store_binding.meta != nullptr
+                                ? std::max<uint32_t>(1u, store_binding.meta->range)
+                                : 1u;
+                        shape.element_type =
+                            store_binding.meta != nullptr &&
+                                    store_binding.meta->element_type != 0u
+                                ? store_binding.meta->element_type
+                                : 9u;
+                        shape.components = 4u;
+                        image_store_shapes.push_back(std::make_unique<ResourceBinding>(shape));
+                        const ResourceBinding* view_meta = image_store_shapes.back().get();
+                        for (size_t i = 0; i < bindings.size(); ++i) {
+                            if (bindings[i].kind == 7u && bindings[i].reg == uav_slot) {
+                                binding_meta[i] = view_meta;
+                                break;
+                            }
                         }
-                        mod.EmitCall(
-                            cur, ensure_tex_store_f32(),
-                            {mod.I32(67), h, coord_i32(0), coord_i32(1), coord_i32(2),
-                             vals[0], vals[1], vals[2], vals[3],
-                             mod.I8(img->dmask != 0u ? img->dmask : 0xFu)});
+                        const dxil::V h = make_handle(cur, 1u, uav_slot, store_binding.use,
+                                                      view_meta);
+                        // The channels a store writes: the DMASK bits in ascending
+                        // order, or channel 0 when the mask is empty.
+                        uint32_t channels[4] = {0u, 0u, 0u, 0u};
+                        uint32_t ncomps = 0u;
+                        for (uint32_t c = 0; c < 4u; ++c) {
+                            if (((img->dmask >> c) & 1u) != 0u) channels[ncomps++] = c;
+                        }
+                        if (ncomps == 0u) {
+                            channels[0] = 0u;
+                            ncomps = 1u;
+                        }
+                        const bool store_pck =
+                            name == "image_store_pck2" || name == "image_store_pck4" ||
+                            name == "image_store_mip_pck2" || name == "image_store_mip_pck4";
+                        const bool store_mip =
+                            name == "image_store_mip" || name == "image_store_mip_pck2" ||
+                            name == "image_store_mip_pck4";
+                        // A mip store's level dword leads its address register; the
+                        // coordinates follow it.  DXIL's textureStore takes a UAV
+                        // handle and a coordinate with no level operand, so the
+                        // level dword is read and dropped.
+                        const uint32_t base = store_mip ? 1u : 0u;
+                        const auto store_coord = [&](uint32_t k) -> dxil::V {
+                            if (k >= ncoords) return mod.I32(0);
+                            return read_vgpr(cur, inst, addr_reg(base + k));
+                        };
+                        // Issue #459: a packed-channel store writes `N` horizontal
+                        // elements (2 or 4) from VDATA, each element carrying the
+                        // DMASK-selected channels in ascending order.  dxil.dll
+                        // requires a typed UAV store to write all four components
+                        // with mask 0xF, so when DMASK selects fewer the texel is
+                        // read through textureLoad first and the selected channels
+                        // are merged in, leaving the unselected channels as they
+                        // were.
+                        const uint32_t elements =
+                            store_pck
+                                ? (name.find("_pck4") != std::string_view::npos ? 4u : 2u)
+                                : 1u;
+                        const dxil::V cx = store_coord(0);
+                        const dxil::V cy = store_coord(1);
+                        const dxil::V cz = store_coord(2);
+                        for (uint32_t e = 0; e < elements; ++e) {
+                            const dxil::V x =
+                                e == 0u ? cx
+                                        : mod.EmitBin(cur, dxil::Bin::Add, cx,
+                                                      mod.I32(e));
+                            std::array<dxil::V, 4> vals{mod.F32Bits(0u), mod.F32Bits(0u),
+                                                        mod.F32Bits(0u), mod.F32Bits(0u)};
+                            if (ncomps == 4u) {
+                                for (uint32_t ci = 0; ci < 4u; ++ci) {
+                                    const uint32_t slot = store_pck ? e * 4u + ci : ci;
+                                    vals[ci] = mod.EmitCast(
+                                        cur, dxil::Cast::Bitcast,
+                                        read_vgpr_at(cur, inst, img->data, slot), f32_t);
+                                }
+                            } else {
+                                // A typed UAV load carries no mip level or texel
+                                // offset: dxil.dll requires both operands undef on
+                                // a UAV handle.
+                                const dxil::V old = mod.EmitCall(
+                                    cur, ensure_tex_load(),
+                                    {mod.I32(66), h, mod.Undef(i32_t), x, cy, cz,
+                                     mod.Undef(i32_t), mod.Undef(i32_t),
+                                     mod.Undef(i32_t)});
+                                for (uint32_t c = 0; c < 4u; ++c) {
+                                    vals[c] = mod.EmitExtract(cur, old, c);
+                                }
+                                for (uint32_t ci = 0; ci < ncomps; ++ci) {
+                                    const uint32_t slot = store_pck ? e * ncomps + ci : ci;
+                                    vals[channels[ci]] = mod.EmitCast(
+                                        cur, dxil::Cast::Bitcast,
+                                        read_vgpr_at(cur, inst, img->data, slot), f32_t);
+                                }
+                            }
+                            mod.EmitCall(
+                                cur, ensure_tex_store_f32(),
+                                {mod.I32(67), h, x, cy, cz, vals[0], vals[1], vals[2],
+                                 vals[3], mod.I8(0xFu)});
+                        }
                     } else if (is_atomic) {
                         record_descriptor_binding(7u, kind, 1u, img->rsrc.code);  // UAV
                         const dxil::V h = make_descriptor_handle(cur, 1, img->rsrc.code);
@@ -8456,34 +8563,170 @@ Status LiftRdna2ToDxil(
                             write_results(inst, {old});
                         }
                     } else if (is_gather) {
-                        record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
-                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
+                        const ResourceBinding* gather_meta =
+                            record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
                         // The gather is a sample-class op: its sampler rides
                         // the call beside the texture (i316 fix, see the
                         // prototype's note above).
                         record_descriptor_binding(1u, 14u, 3u, img->sampler->code);  // sampler
+                        const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
                         const dxil::V sh =
                             make_descriptor_handle(cur, 3, img->sampler->code);
-                        std::vector<dxil::V> cs;
-                        for (uint32_t k = 0; k < 4u; ++k) {
-                            cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
+                        const bool half_gather =
+                            name == "image_gather4h" || name == "image_gather4h_pck" ||
+                            name == "image_gather8h_pck";
+                        if (half_gather) {
+                            // Issue #459: the half-precision gathers read a 4x1 row
+                            // (`gather4h`, `gather4h_pck`) or an 8x1 row
+                            // (`gather8h_pck`) of texels, each component a half packed
+                            // two per dword.  DXIL has no horizontal gather op, so the
+                            // row is read one texel at a time through
+                            // `dx.op.sampleLevel.f32`: the row starts at the same
+                            // texel-pair anchor a 2x2 gather uses (`floor(coord * size
+                            // - 0.5)`), is extended symmetrically to 2 or 4 texels
+                            // either side of that anchor, clamped to the view's
+                            // dimensions and sampled at the texel centre, level 0,
+                            // with the access's own sampler.  The selected channels
+                            // are converted to f16 and packed texel-major, two halves
+                            // per dword, low half first.
+                            const uint32_t texels = name == "image_gather8h_pck" ? 8u : 4u;
+                            const uint32_t dm = img->dmask & 0xFu;
+                            std::vector<uint32_t> channels;
+                            if (name == "image_gather4h") {
+                                channels.push_back(
+                                    dm != 0u ? static_cast<uint32_t>(std::countr_zero(dm)) : 0u);
+                            } else {
+                                for (uint32_t c = 0; c < 4u; ++c) {
+                                    if (((dm >> c) & 1u) != 0u) channels.push_back(c);
+                                }
+                            }
+                            if (channels.empty()) channels.push_back(0u);
+                            uint32_t declared_ncoords = ncoords;
+                            if (gather_meta != nullptr && gather_meta->dxil_kind != 0u) {
+                                switch (gather_meta->dxil_kind) {
+                                    case 1u: declared_ncoords = 1u; break;
+                                    case 2u: case 6u: declared_ncoords = 2u; break;
+                                    case 4u: case 5u: case 7u: declared_ncoords = 3u; break;
+                                    case 9u: declared_ncoords = 4u; break;
+                                    default: break;
+                                }
+                            }
+                            const dxil::V dims = mod.EmitCall(
+                                cur, ensure_get_dims(), {mod.I32(72), h, mod.I32(0)});
+                            const dxil::V width = mod.EmitExtract(cur, dims, 0);
+                            const dxil::V height = mod.EmitExtract(cur, dims, 1);
+                            const dxil::V wf =
+                                mod.EmitCast(cur, dxil::Cast::UiToFp, width, f32_t);
+                            const dxil::V hf =
+                                mod.EmitCast(cur, dxil::Cast::UiToFp, height, f32_t);
+                            // floor(t) as an integer: truncate toward zero, then step
+                            // down when t is negative and not already integral.
+                            const auto anchor = [&](dxil::V coord, dxil::V extent) -> dxil::V {
+                                dxil::V t = mod.EmitBin(cur, dxil::Bin::Mul, coord, extent);
+                                t = mod.EmitBin(cur, dxil::Bin::Sub, t, float_const(0.5f));
+                                const dxil::V ti =
+                                    mod.EmitCast(cur, dxil::Cast::FpToSi, t, i32_t);
+                                const dxil::V tf =
+                                    mod.EmitCast(cur, dxil::Cast::SiToFp, ti, f32_t);
+                                const dxil::V frac_neg =
+                                    mod.EmitCmp(cur, dxil::pred::kOlt, t, tf);
+                                const dxil::V down =
+                                    mod.EmitSelect(cur, frac_neg, mod.I32(1), mod.I32(0));
+                                return mod.EmitBin(cur, dxil::Bin::Sub, ti, down);
+                            };
+                            const dxil::V x0 = anchor(coord_f32(0), wf);
+                            const dxil::V y0 = anchor(
+                                ncoords > 1u ? coord_f32(1) : float_const(0.0f), hf);
+                            const dxil::V max_x =
+                                mod.EmitBin(cur, dxil::Bin::Sub, width, mod.I32(1));
+                            const dxil::V max_y =
+                                mod.EmitBin(cur, dxil::Bin::Sub, height, mod.I32(1));
+                            const auto clamp_axis = [&](dxil::V v, dxil::V hi) -> dxil::V {
+                                const dxil::V below =
+                                    mod.EmitCmp(cur, dxil::pred::kSlt, v, mod.I32(0));
+                                const dxil::V lo_done = mod.EmitSelect(cur, below, mod.I32(0), v);
+                                const dxil::V above =
+                                    mod.EmitCmp(cur, dxil::pred::kSgt, lo_done, hi);
+                                return mod.EmitSelect(cur, above, hi, lo_done);
+                            };
+                            const auto texel_center = [&](dxil::V ci, dxil::V extent) -> dxil::V {
+                                dxil::V f = mod.EmitCast(cur, dxil::Cast::SiToFp, ci, f32_t);
+                                f = mod.EmitBin(cur, dxil::Bin::Add, f, float_const(0.5f));
+                                // A float division is the bitcode's division opcode
+                                // over a float type, the same form the double
+                                // reciprocals above use.
+                                return mod.EmitBin(cur, dxil::Bin::SDiv, f, extent);
+                            };
+                            const dxil::V yc = clamp_axis(y0, max_y);
+                            const dxil::V ycoord = texel_center(yc, hf);
+                            const uint32_t spatial =
+                                (img->dim & 7u) == 2u ? 3u
+                                : (((img->dim & 7u) == 0u || (img->dim & 7u) == 4u) ? 1u : 2u);
+                            std::vector<dxil::V> os = {mod.Undef(i32_t), mod.Undef(i32_t),
+                                                       mod.Undef(i32_t)};
+                            for (uint32_t k = 0; k < 2u && k < spatial; ++k) os[k] = mod.I32(0);
+                            // The row is centred on the gather anchor: the first
+                            // texel is `N/2 - 1` steps left of it.
+                            const uint32_t left_span = texels / 2u - 1u;
+                            std::vector<dxil::V> halves;
+                            halves.reserve(texels * channels.size());
+                            for (uint32_t t = 0; t < texels; ++t) {
+                                const int32_t dx = static_cast<int32_t>(t) -
+                                                   static_cast<int32_t>(left_span);
+                                const dxil::V xc = clamp_axis(
+                                    mod.EmitBin(cur, dxil::Bin::Add, x0,
+                                                mod.I32(static_cast<uint32_t>(dx))),
+                                    max_x);
+                                const dxil::V ucoord = texel_center(xc, wf);
+                                std::vector<dxil::V> cs = {
+                                    ucoord,
+                                    declared_ncoords > 1u ? ycoord : mod.Undef(f32_t),
+                                    declared_ncoords > 2u ? coord_f32(2) : mod.Undef(f32_t),
+                                    declared_ncoords > 3u ? coord_f32(3) : mod.Undef(f32_t)};
+                                const dxil::V res = mod.EmitCall(
+                                    cur, ensure_tex_sample_level(),
+                                    {mod.I32(62), h, sh, cs[0], cs[1], cs[2], cs[3], os[0],
+                                     os[1], os[2], float_const(0.0f)});
+                                for (uint32_t ch : channels) {
+                                    const dxil::V sampled = mod.EmitExtract(cur, res, ch);
+                                    halves.push_back(mod.EmitBin(
+                                        cur, dxil::Bin::And, to_f16(sampled),
+                                        mod.I32(0xFFFFu)));
+                                }
+                            }
+                            std::vector<dxil::V> vals;
+                            for (size_t j = 0; j < halves.size(); j += 2u) {
+                                dxil::V d = halves[j];
+                                if (j + 1u < halves.size()) {
+                                    const dxil::V hi = mod.EmitBin(
+                                        cur, dxil::Bin::Shl, halves[j + 1u], mod.I32(16));
+                                    d = mod.EmitBin(cur, dxil::Bin::Or, d, hi);
+                                }
+                                vals.push_back(d);
+                            }
+                            write_results(inst, vals);
+                        } else {
+                            std::vector<dxil::V> cs;
+                            for (uint32_t k = 0; k < 4u; ++k) {
+                                cs.push_back(k < ncoords ? coord_f32(k) : mod.Undef(f32_t));
+                            }
+                            // The channel the gather reads is the one bit the
+                            // dmask carries; the reference lowerings pass its
+                            // index (countr_zero), which a full-mask word keeps
+                            // at 0.
+                            const uint32_t component =
+                                img->dmask != 0u ? static_cast<uint32_t>(std::countr_zero(img->dmask & 0xFu)) : 0u;
+                            const dxil::V res = mod.EmitCall(
+                                cur, ensure_tex_gather(),
+                                {mod.I32(73), h, sh, cs[0], cs[1], cs[2], cs[3], mod.I32(0),
+                                 mod.I32(0), mod.I32(component)});
+                            std::vector<dxil::V> vals;
+                            for (uint32_t k = 0; k < 4u; ++k) {
+                                vals.push_back(mod.EmitCast(
+                                    cur, dxil::Cast::Bitcast, mod.EmitExtract(cur, res, k), i32_t));
+                            }
+                            write_results(inst, vals);
                         }
-                        // The channel the gather reads is the one bit the
-                        // dmask carries; the reference lowerings pass its
-                        // index (countr_zero), which a full-mask word keeps
-                        // at 0.
-                        const uint32_t component =
-                            img->dmask != 0u ? static_cast<uint32_t>(std::countr_zero(img->dmask & 0xFu)) : 0u;
-                        const dxil::V res = mod.EmitCall(
-                            cur, ensure_tex_gather(),
-                            {mod.I32(73), h, sh, cs[0], cs[1], cs[2], cs[3], mod.I32(0),
-                             mod.I32(0), mod.I32(component)});
-                        std::vector<dxil::V> vals;
-                        for (uint32_t k = 0; k < 4u; ++k) {
-                            vals.push_back(mod.EmitCast(
-                                cur, dxil::Cast::Bitcast, mod.EmitExtract(cur, res, k), i32_t));
-                        }
-                        write_results(inst, vals);
                     } else if (is_sample) {
                         const ResourceBinding* view_meta =
                             record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
@@ -8640,7 +8883,12 @@ Status LiftRdna2ToDxil(
                         const ResourceBinding* view_meta =
                             record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
                         const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
-                        const bool with_mip = (name == "image_load_mip");
+                        const bool load_pck_multi =
+                            name == "image_load_pck2" || name == "image_load_pck4" ||
+                            name == "image_load_mip_pck2" || name == "image_load_mip_pck4";
+                        const bool with_mip =
+                            name == "image_load_mip" || name == "image_load_mip_pck2" ||
+                            name == "image_load_mip_pck4";
                         const dxil::V mip =
                             with_mip ? read_vgpr(cur, inst, addr_reg(0)) : mod.I32(0);
                         const uint32_t base = with_mip ? 1u : 0u;
@@ -8660,21 +8908,62 @@ Status LiftRdna2ToDxil(
                             case 5u: case 9u: off_dims = 0u; break;
                             default: break;
                         }
-                        const dxil::V res = mod.EmitCall(
-                            cur, ensure_tex_load(),
-                            {mod.I32(66), h, mip,
-                             (base + 0u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 0u)) : mod.I32(0),
-                             (base + 1u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 1u)) : mod.I32(0),
-                             (base + 2u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 2u)) : mod.I32(0),
-                             off_dims > 0u ? mod.I32(0) : mod.Undef(i32_t),
-                             off_dims > 1u ? mod.I32(0) : mod.Undef(i32_t),
-                             off_dims > 2u ? mod.I32(0) : mod.Undef(i32_t)});
-                        std::vector<dxil::V> vals;
-                        for (uint32_t k = 0; k < 4u; ++k) {
-                            vals.push_back(mod.EmitCast(
-                                cur, dxil::Cast::Bitcast, mod.EmitExtract(cur, res, k), i32_t));
+                        const dxil::V off0 =
+                            off_dims > 0u ? mod.I32(0) : mod.Undef(i32_t);
+                        const dxil::V off1 =
+                            off_dims > 1u ? mod.I32(0) : mod.Undef(i32_t);
+                        const dxil::V off2 =
+                            off_dims > 2u ? mod.I32(0) : mod.Undef(i32_t);
+                        const dxil::V cx =
+                            (0u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 0u))
+                                           : mod.I32(0);
+                        const dxil::V cy =
+                            (1u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 1u))
+                                           : mod.I32(0);
+                        const dxil::V cz =
+                            (2u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 2u))
+                                           : mod.I32(0);
+                        if (load_pck_multi) {
+                            // Issue #459: a packed-channel load reads `N` horizontal
+                            // elements (2 or 4) from the level, each element carrying
+                            // the DMASK-selected channels in ascending order, and
+                            // writes them element-major into VDATA.  The mip forms
+                            // take their level from the address register's first
+                            // dword, exactly like `image_load_mip`.
+                            const uint32_t elements =
+                                name.find("_pck4") != std::string_view::npos ? 4u : 2u;
+                            std::vector<uint32_t> channels;
+                            for (uint32_t c = 0; c < 4u; ++c) {
+                                if (((img->dmask >> c) & 1u) != 0u) channels.push_back(c);
+                            }
+                            if (channels.empty()) channels.push_back(0u);
+                            std::vector<dxil::V> vals;
+                            for (uint32_t e = 0; e < elements; ++e) {
+                                const dxil::V x =
+                                    e == 0u ? cx
+                                            : mod.EmitBin(cur, dxil::Bin::Add, cx,
+                                                          mod.I32(e));
+                                const dxil::V res = mod.EmitCall(
+                                    cur, ensure_tex_load(),
+                                    {mod.I32(66), h, mip, x, cy, cz, off0, off1, off2});
+                                for (uint32_t ch : channels) {
+                                    vals.push_back(mod.EmitCast(
+                                        cur, dxil::Cast::Bitcast,
+                                        mod.EmitExtract(cur, res, ch), i32_t));
+                                }
+                            }
+                            write_results(inst, vals);
+                        } else {
+                            const dxil::V res = mod.EmitCall(
+                                cur, ensure_tex_load(),
+                                {mod.I32(66), h, mip, cx, cy, cz, off0, off1, off2});
+                            std::vector<dxil::V> vals;
+                            for (uint32_t k = 0; k < 4u; ++k) {
+                                vals.push_back(mod.EmitCast(
+                                    cur, dxil::Cast::Bitcast, mod.EmitExtract(cur, res, k), i32_t));
+                            }
+                            write_results(inst, vals);
                         }
-                        write_results(inst, vals);
                     }
                 }
             } else if (const auto* flat = std::get_if<FlatFields>(&inst.fields)) {
@@ -11660,6 +11949,14 @@ Status LiftRdna2ToDxil(
     if (use_ray_query) {
         shader_flags |= (1ull << 25);  // RAYTRACING_TIER_1_1
     }
+    // Issue #459: a partial-mask image store reads the texel through
+    // `dx.op.textureLoad.f32` on its typed four-component UAV before merging
+    // the selected channels, and dxil.dll requires the flag that typed UAV
+    // loads take.  The answer comes off the module so a folded-away or dead
+    // load does not leave the flag declared.
+    if (mod.UsesTypedUavLoad()) {
+        shader_flags |= (1ull << 13);  // TYPED_UAV_LOAD_ADDITIONAL_FORMATS
+    }
     // F4: a module that indexes a descriptor heap says which one here, the same
     // bits dxc sets for `ResourceDescriptorHeap[...]` / `SamplerDescriptorHeap[...]`.
     if (use_resource_heap) {
@@ -11668,18 +11965,12 @@ Status LiftRdna2ToDxil(
     if (use_sampler_heap) {
         shader_flags |= (1ull << 31);  // SAMPLER_DESCRIPTOR_HEAP_INDEXING
     }
-    // A module that names a UAV says so here (bit 4, "UAVs"): dxil.dll checks
-    // the flags against the resources the module declares.
-    for (const auto& b : bindings) {
-        if (b.kind == 7u) {
-            shader_flags |= (1ull << 4);
-            break;
-        }
-    }
     // A module that names a raw or structured buffer says so here (bit 4,
     // "enable raw and structured buffers"), which is what dxil.dll collects
     // from the resources the module declares - a raw or structured SRV or UAV
-    // sets it whatever stage reads or writes it.
+    // sets it whatever stage reads or writes it.  A typed UAV alone does not
+    // set it (a typed UAV store validated with the bit declared and no raw or
+    // structured declaration is refused: "Flags declared=8208, actual=8192").
     for (const auto& b : bindings) {
         if (b.dxil_kind == 11u || b.dxil_kind == 12u) {
             shader_flags |= (1ull << 4);
@@ -11976,6 +12267,7 @@ Status LiftRdna2ToDxil(
     if (shader_flags & (1ull << 30)) sfi0_features |= 0x2000000ull;  // RESOURCE_DESCRIPTOR_HEAP_INDEXING
     if (shader_flags & (1ull << 31)) sfi0_features |= 0x4000000ull;  // SAMPLER_DESCRIPTOR_HEAP_INDEXING
     if (shader_flags & (1ull << 25)) sfi0_features |= 0x100000ull;   // D3D_SHADER_FEATURE_RAYTRACING_TIER_1_1
+    if (shader_flags & (1ull << 13)) sfi0_features |= 0x800ull;      // TYPED_UAV_LOAD_ADDITIONAL_FORMATS
     std::vector<uint8_t> sfi0(8u, 0u);
     std::memcpy(sfi0.data(), &sfi0_features, sizeof(sfi0_features));
     const std::vector<uint8_t> isg1 = dxil::BuildSignaturePart(inputs, true);

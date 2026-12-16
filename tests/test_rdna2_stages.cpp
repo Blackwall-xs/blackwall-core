@@ -198,6 +198,26 @@ blackwall::rdna2::NativeProgram SampledGeometryProgram() {
     return prog;
 }
 
+// Issue #459: a compute program holding one MIMG form, `image_* v[4:...], v[0:1],
+// s[8:15], s[4:7]`, followed by s_endpgm.  Word 0 carries ENC_MIMG (0x3C), the
+// opcode split across bit 0 and bits 18-24, dimension 2D and the DMASK; word 1
+// carries VADDR v0, VDATA v4, SRSRC s8 and, for the sampled forms, SSAMP s4.
+blackwall::rdna2::NativeProgram MimgFormProgram(uint32_t opcode, uint32_t dmask,
+                                               bool sampled) {
+    blackwall::rdna2::NativeProgram prog{};
+    prog.stage = blackwall::rdna2::HwStage::Cs;
+    prog.threads = {64u, 1u, 1u};
+    prog.wave64 = false;
+    prog.vgprs = 32;
+    prog.sgprs = 32;
+    prog.lds_bytes = 1024u;
+    PushU32(prog.code, (0x3Cu << 26) | ((opcode & 0x7Fu) << 18) |
+                           (((opcode >> 7) & 1u)) | (1u << 3) | ((dmask & 0xFu) << 8));
+    PushU32(prog.code, (4u << 8) | ((8u >> 2) << 16) | (sampled ? (1u << 21) : 0u));
+    PushU32(prog.code, (0x17Fu << 23) | (1u << 16));
+    return prog;
+}
+
 struct LiftResult {
     bool ok = false;
     std::string error;
@@ -826,9 +846,57 @@ int main() {
         std::filesystem::remove_all(dir, ec);
     }
 
+    // 10. Issue #459: the 11 MIMG packed-channel and half-precision forms.  Each
+    //     one lifts whole in a compute program, is not named as a gap, and
+    //     dxil.dll accepts the module the lowering wrote (a wrong intrinsic name,
+    //     signature or operand type is what the validator refuses).
+    {
+        struct Form {
+            uint32_t opcode;
+            const char* name;
+            uint32_t dmask;
+            bool sampled;
+        };
+        const Form forms[] = {
+            {0x061, "image_gather4h", 0x1, true},
+            {0x062, "image_gather4h_pck", 0x3, true},
+            {0x063, "image_gather8h_pck", 0x1, true},
+            {0x070, "image_load_pck2", 0x3, false},
+            {0x071, "image_load_pck4", 0x1, false},
+            {0x073, "image_load_mip_pck2", 0x1, false},
+            {0x074, "image_load_mip_pck4", 0x1, false},
+            {0x076, "image_store_pck2", 0x3, false},
+            // The decoder models a full four-channel DMASK on the packed stores
+            // (the ISA calls it illegal past two/one components); validating it
+            // covers the direct four-component write as well as the partial-mask
+            // read-modify-write the two lines above exercise.
+            {0x076, "image_store_pck2", 0xF, false},
+            {0x077, "image_store_pck4", 0x1, false},
+            {0x079, "image_store_mip_pck2", 0x1, false},
+            {0x07a, "image_store_mip_pck4", 0x1, false},
+        };
+        for (const Form& f : forms) {
+            const LiftResult r = LiftWithReport(MimgFormProgram(f.opcode, f.dmask, f.sampled));
+            if (!r.ok) {
+                std::cerr << "[test_rdna2_stages] " << f.name << " lift failed: " << r.error
+                          << "\n";
+            }
+            SX_CHECK(r.ok);
+            for (const std::string& op : r.report.unsupported_opcodes) {
+                SX_CHECK(op != f.name);
+            }
+            const blackwall::dxil::DxilValidationResult vr = Validate(r.dxbc);
+            if (vr.available && !vr.passed) {
+                std::cerr << "[test_rdna2_stages] dxil.dll refused " << f.name << ": '"
+                          << vr.error << "'\n";
+            }
+            if (vr.available) SX_CHECK(vr.passed);
+        }
+    }
+
     std::cout << "[PASS] test_rdna2_stages (hull, domain and geometry stages; SM 6.6 sampler "
                  "binding; lib_6_6 DXR exports and the inline RayQuery traversal loop; "
                  "F46 vertex OutputPositionPresent, hull control-point reads and the "
-                 "shader override loader)\n";
+                 "shader override loader; MIMG packed-channel and half-precision forms)\n";
     return 0;
 }
