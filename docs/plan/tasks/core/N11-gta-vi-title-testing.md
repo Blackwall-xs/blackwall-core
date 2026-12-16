@@ -18,7 +18,7 @@ adrs: []
 
 ## What to build
 
-Run the first title (GTA VI) end-to-end through the Blackwall runner and measure fidelity and reach per title. This is the Stage 4 gate: "Measured per title." The title lives at `E:\Jogos\GTA6.Xbox.v1.0.2.1-CYBERLEEK` and must not be read, copied, or included in any repository.
+Run the first title (GTA VI) end-to-end through the Blackwall runner and measure fidelity and reach per title. This is the Stage 4 gate: "Measured per title." The title lives at `<game folder>` and must not be read, copied, or included in any repository.
 
 ## Scope
 

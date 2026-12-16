@@ -1,11 +1,11 @@
 #!/bin/bash
 # F60 build: configure + build + ctest for the Vulkan 1.3 backend parity work.
-# Release, warnings as errors. Toolchain: VS Build Tools at D:/Programas/VSBuildTools.
+# Release, warnings as errors. Toolchain: VS Build Tools at <tools folder>.
 set -u
 cd "$(dirname "$0")/.."
-CMAKE='D:\Programas\VSBuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-CTEST='D:\Programas\VSBuildTools\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe'
-VCVARS='D:\Programas\VSBuildTools\VC\Auxiliary\Build\vcvars64.bat'
+CMAKE='<tools folder>\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+CTEST='<tools folder>\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\ctest.exe'
+VCVARS='<tools folder>\VC\Auxiliary\Build\vcvars64.bat'
 BUILD=build-f60
 if [ ! -f "$BUILD/CMakeCache.txt" ]; then
   cmd //c "$VCVARS >nul 2>&1 && $CMAKE -S . -B $BUILD -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON" || exit 1

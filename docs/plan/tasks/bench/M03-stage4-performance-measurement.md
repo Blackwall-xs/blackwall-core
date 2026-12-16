@@ -18,7 +18,7 @@ adrs: []
 
 ## What to build
 
-Set up the performance measurement scaffolding for Stage 4 (Fidelity and reach): a repeatable way to measure frame time, page-op cost, bytes copied per frame, rendered vs presented fps, RAM and commit, and a resolution ladder, all gated per title. The first title is GTA VI (`E:\Jogos\GTA6.Xbox.v1.0.2.1-CYBERLEEK`), which must not be read or included in any repository.
+Set up the performance measurement scaffolding for Stage 4 (Fidelity and reach): a repeatable way to measure frame time, page-op cost, bytes copied per frame, rendered vs presented fps, RAM and commit, and a resolution ladder, all gated per title. The first title is GTA VI (`<game folder>`), which must not be read or included in any repository.
 
 ## Scope
 

@@ -233,7 +233,7 @@ section 7. Everything below is the tool's own output, quoted as counts.
 | Declared architecture | AMD RDNA 2 |
 | Declared schema version | 1.1.1 |
 | Document markers | AMD Public Use, MIT, release date 2026-02-20 |
-| Extracted to | `E:\Workspace\Projects\Blackwall\external\amd-isa-spec\` |
+| Extracted to | `Blackwall\external\amd-isa-spec\` |
 
 The archive sits outside every worktree of this repository (the checkout root is
 `Blackwall\Blackwall`, the copy is in `Blackwall\external`), so nothing about it
