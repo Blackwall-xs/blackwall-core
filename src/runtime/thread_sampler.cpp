@@ -64,49 +64,12 @@ void AppendRva(char* out, size_t cap, size_t& used, uintptr_t address) {
     out[used] = '\0';
 }
 
-// One safe read of a guest global for the sample header. An unreadable slot
-// prints through the `ok` flag instead of ending the sample.
-unsigned long long ReadGuest(unsigned rva, unsigned bytes, bool* ok) {
-    const void* address = reinterpret_cast<const void*>(kGuestBase + rva);
-    MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(address, &mbi, sizeof(mbi)) == 0 || mbi.State != MEM_COMMIT) {
-        if (ok) *ok = false;
-        return 0;
-    }
-    __try {
-        if (ok) *ok = true;
-        if (bytes == 1) {
-            return *static_cast<volatile const unsigned char*>(address);
-        }
-        return *static_cast<volatile const unsigned long long*>(address);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (ok) *ok = false;
-        return 0;
-    }
-}
-
-// The boot watchdog's own globals, read for the header line so every sample
-// says where the countdown stands without a second tool.
+// The sample's opening line: the capture timestamp, so a sample log reads in
+// order and each block of thread lines is marked.
 size_t AppendHeader(char* out, size_t cap, unsigned long long sample_ms) {
-    bool ok = false;
-    const unsigned long long pause = ReadGuest(0x71B6330, 1, &ok);
-    const bool pause_ok = ok;
-    const unsigned long long republish = ReadGuest(0x71B6331, 1, &ok);
-    const unsigned long long scan = ReadGuest(0x71B6334, 8, &ok);
-    const unsigned long long pub = ReadGuest(0x71B6338, 8, &ok);
-    const unsigned long long stop = ReadGuest(0x71B6340, 8, &ok);
-    const unsigned long long handler = ReadGuest(0x71B6348, 8, &ok);
-    // The byte the worker-loop entry 0x1C82B20 sets to 1 (any entry into the
-    // runtime worker loop), and the byte the pool gate 0x9DAAC0 reads.
-    const unsigned long long worker_flag = ReadGuest(0xAB731E0, 1, &ok);
-    const unsigned long long worker_gate = ReadGuest(0xAB731E4, 1, &ok);
-    char line[512];
-    const int len = std::snprintf(
-        line, sizeof(line),
-        "[Blackwall][tsample] t=%llu ms pause=%llu%s repub=%llu scan=%llu pub=%llx "
-        "stop=%llx handler=%llx worker_flag=%llu worker_gate=%llu\n",
-        static_cast<unsigned long long>(sample_ms), pause, pause_ok ? "" : "?",
-        republish, scan, pub, stop, handler, worker_flag, worker_gate);
+    char line[64];
+    const int len = std::snprintf(line, sizeof(line), "[Blackwall][tsample] t=%llu ms\n",
+                                  static_cast<unsigned long long>(sample_ms));
     if (len <= 0 || static_cast<size_t>(len) >= cap) return 0;
     std::memcpy(out, line, static_cast<size_t>(len));
     return static_cast<size_t>(len);
