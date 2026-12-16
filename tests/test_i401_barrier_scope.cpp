@@ -6,8 +6,11 @@
 //
 // Every check here runs without a device, because the decision layer holds no
 // device: a barrier is a decision over the state a list believes a resource is
-// in and the keys it knows apart. Five groups.
+// in and the keys it knows apart. Six groups.
 //
+//  * The switch. Only the exact value "1" arms the wiring, and the environment
+//    is read fresh on every consultation, so a run without it takes the barrier
+//    calls it took before this layer existed.
 //  * Scoping. A drain scoped to resources is refused when the list has no
 //    resource to scope it to, when the title named a range nothing owns, when the
 //    stage pair is not a handoff this layer admits, and when there are more
@@ -28,6 +31,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 
 #include "blackwall/gpu/barrier_scope.h"
 
@@ -36,6 +40,52 @@
 using namespace blackwall::gpu::barriers;
 
 namespace {
+
+// The switch lives in this process's environment so the test flips the real one
+// the shim reads. An empty value removes the variable on Windows, which is what
+// `_putenv_s` does, so absent and empty answer the same.
+void SetSwitch(const char* value) {
+#if defined(_MSC_VER)
+    _putenv_s(kScopeSwitchEnvVar, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(kScopeSwitchEnvVar);
+    } else {
+        setenv(kScopeSwitchEnvVar, value, 1);
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 0. The switch
+// ---------------------------------------------------------------------------
+
+void TestSwitchIsOptIn() {
+    SX_REQUIRE(!BarrierScopeSwitchIsOn(nullptr));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn(""));
+    SX_REQUIRE(BarrierScopeSwitchIsOn("1"));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn("0"));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn("true"));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn("on"));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn(" 1"));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn("1 "));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn("11"));
+    SX_REQUIRE(!BarrierScopeSwitchIsOn("01"));
+
+    // Off by default, and read fresh on every call so a test can flip it.
+    SetSwitch(nullptr);
+    SX_REQUIRE(!BarrierScopeWiringEnabled());
+    SetSwitch("");
+    SX_REQUIRE(!BarrierScopeWiringEnabled());
+    SetSwitch("0");
+    SX_REQUIRE(!BarrierScopeWiringEnabled());
+    SetSwitch("true");
+    SX_REQUIRE(!BarrierScopeWiringEnabled());
+    SetSwitch("1");
+    SX_REQUIRE(BarrierScopeWiringEnabled());
+    SetSwitch(nullptr);
+    SX_REQUIRE(!BarrierScopeWiringEnabled());
+}
 
 // Stand-ins for host resources. Only their addresses matter.
 int g_depth_texture_object = 0;
@@ -627,6 +677,8 @@ void TestTwoAccessesOfOneBufferAreTwoBarriers() {
 }  // namespace
 
 int main() {
+    TestSwitchIsOptIn();
+
     TestPlaneOfEveryResourceShape();
     TestKeyIdentityIncludesSubresourceAndPlane();
     TestOnlyTheSameKeySharesADomain();

@@ -8272,6 +8272,10 @@ std::atomic<uint64_t> g_barriers_redundant{0};
 // and the stages that read one, clear one or copy one are the consumers. They are
 // not written into a legacy barrier, which has no such field; they are what
 // decides whether the pair is one this layer describes.
+//
+// The caller reads `BarrierScopeWiringEnabled()` fresh before calling this: with
+// the switch off the sync point emits the whole-GPU pair it emitted before this
+// scoping existed, and this function is not called.
 void RecordRangedUavDrain(XboxD3D12GraphicsCommandListProxy* obj, uintptr_t address) {
     if (obj == nullptr || obj->pc_list == nullptr) return;
     D3D12_RESOURCE_BARRIER barrier{};
@@ -8327,12 +8331,17 @@ void RecordWholeGpuUavDrain(XboxD3D12GraphicsCommandListProxy* obj) {
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
     barrier.UAV.pResource = nullptr;
-    g_barriers_broad.fetch_add(1, std::memory_order_relaxed);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] uav drain: "
-                  << blackwall::gpu::barriers::UavVerdictName(
-                         blackwall::gpu::barriers::UavVerdict::NoBoundTargets)
-                  << " (whole-gpu flush)\n";
+    // The barrier is the same with the switch off, so only the feature's own
+    // reading and its trace line are gated: a switched-off run leaves the
+    // barrier counters at zero.
+    if (blackwall::gpu::barriers::BarrierScopeWiringEnabled()) {
+        g_barriers_broad.fetch_add(1, std::memory_order_relaxed);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] uav drain: "
+                      << blackwall::gpu::barriers::UavVerdictName(
+                             blackwall::gpu::barriers::UavVerdict::NoBoundTargets)
+                      << " (whole-gpu flush)\n";
+        }
     }
     obj->pc_list->ResourceBarrier(1, &barrier);
 }
@@ -8453,6 +8462,9 @@ blackwall::gpu::barriers::Plane PlaneOfResourceState(ID3D12Resource* resource, u
 void NoteRecordedCopy(XboxD3D12GraphicsCommandListProxy* obj, ID3D12Resource* dest,
                       ID3D12Resource* source) {
     if (obj == nullptr || dest == nullptr || source == nullptr) return;
+    // Off by default: with the switch off a copy leaves the coherence map
+    // untouched, as it was before this map existed.
+    if (!blackwall::gpu::barriers::BarrierScopeWiringEnabled()) return;
     const auto dest_key = blackwall::gpu::barriers::BarrierKey{
         dest, blackwall::gpu::barriers::kAllSubresources,
         PlaneOfResourceState(dest, 0)};
@@ -8811,6 +8823,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
     using blackwall::gpu::barriers::CallBarrier;
     using blackwall::gpu::barriers::CallBarrierKind;
     using blackwall::gpu::barriers::CallSlotVerdict;
+    // i401: the whole of the planning below is off by default. Read fresh per
+    // call, so a run without BLACKWALL_GPU_BARRIER_SCOPE=1 emits the barriers
+    // the translation produced before this layer existed.
+    const bool scope_enabled = blackwall::gpu::barriers::BarrierScopeWiringEnabled();
     // One slot per barrier the title named, in the order it named them, so
     // coalescing a transition never moves a barrier past another one. `raw` is
     // what this slot's barrier looks like once translated, which is what the host
@@ -8868,11 +8884,14 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
             // A transition into a writable state is a write for the coherence
             // map, so a later copy of the source is counted apart from the
             // source's own writes. A transition into a readable state is the
-            // sync that makes the bytes current.
-            if (IsWriteState(after)) {
-                obj->coherence.NoteWrite(key);
-            } else {
-                obj->coherence.NoteSync(key);
+            // sync that makes the bytes current. The map is only fed while the
+            // switch is on.
+            if (scope_enabled) {
+                if (IsWriteState(after)) {
+                    obj->coherence.NoteWrite(key);
+                } else {
+                    obj->coherence.NoteSync(key);
+                }
             }
             // i443: a texture transition is a use of the surface, so the
             // resolve table learns the compression state the transition leaves
@@ -8922,6 +8941,27 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num
         }
         raw.push_back(b);
         call.push_back(slot);
+    }
+
+    // i401 off path: every barrier the translation carried is handed to the
+    // host in the order the title named it, with a transition that names one
+    // state on both sides dropped. That is the call this shim made before the
+    // planning layer existed, so nothing folds, cancels or counts.
+    if (!scope_enabled) {
+        std::vector<D3D12_RESOURCE_BARRIER> translated;
+        translated.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            if (!call[i].carries) continue;
+            if (call[i].kind == CallBarrierKind::Transition &&
+                call[i].before == call[i].after) {
+                continue;
+            }
+            translated.push_back(raw[i]);
+        }
+        if (!translated.empty()) {
+            obj->pc_list->ResourceBarrier(static_cast<UINT>(translated.size()), translated.data());
+        }
+        return 0;
     }
 
     // The plan is final only once its last segment is settled: a fold can still
@@ -11210,6 +11250,10 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
     std::vector<D3D12_BARRIER_GROUP> translated(numGroups);
     std::vector<std::vector<D3D12_TEXTURE_BARRIER>> textures(numGroups);
     std::vector<std::vector<D3D12_BUFFER_BARRIER>> buffers(numGroups);
+    // i401: the buffer-barrier planning below is off by default. Read fresh per
+    // call, so a run without BLACKWALL_GPU_BARRIER_SCOPE=1 hands the host every
+    // group and every buffer barrier the guest recorded.
+    const bool scope_enabled = blackwall::gpu::barriers::BarrierScopeWiringEnabled();
     // The groups that are actually sent. A group whose every buffer barrier was
     // folded away or dropped is left out rather than sent empty: an empty group
     // is a global barrier to the host, which is the opposite of what was asked.
@@ -11227,6 +11271,19 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
             translated[g].pTextureBarriers = textures[g].data();
             emitted.push_back(translated[g]);
         } else if (groups[g].Type == D3D12_BARRIER_TYPE_BUFFER && groups[g].pBufferBarriers) {
+            if (!scope_enabled) {
+                // i401 off: the group is sent as the guest wrote it, with only
+                // the resource translation applied, as it was before the batch.
+                buffers[g].assign(groups[g].pBufferBarriers,
+                                  groups[g].pBufferBarriers + groups[g].NumBarriers);
+                for (D3D12_BUFFER_BARRIER& barrier : buffers[g]) {
+                    barrier.pResource = HostResourceOf(
+                        reinterpret_cast<uintptr_t>(barrier.pResource));
+                }
+                translated[g].pBufferBarriers = buffers[g].data();
+                emitted.push_back(translated[g]);
+                continue;
+            }
             // i401: the call's buffer barriers are planned together. A barrier
             // the guest repeats inside one call is one barrier, and a barrier
             // that names no stage at all is dropped. Every other barrier is the
@@ -11309,6 +11366,20 @@ intptr_t CmdListSyncPointXImpl(void* self, uintptr_t sync, uintptr_t control,
                       static_cast<unsigned long long>(address),
                       static_cast<unsigned long long>(size));
         std::fputs(line, stderr);
+    }
+    // i401 off: the point is the widest legal pair the host has, one call, as it
+    // was before the range was consulted. The switch is read fresh per call.
+    if (!blackwall::gpu::barriers::BarrierScopeWiringEnabled()) {
+        D3D12_RESOURCE_BARRIER barriers[2];
+        barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barriers[0].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barriers[0].UAV.pResource = nullptr;
+        barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        barriers[1].Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        barriers[1].Aliasing.pResourceBefore = nullptr;
+        barriers[1].Aliasing.pResourceAfter = nullptr;
+        obj->pc_list->ResourceBarrier(2, barriers);
+        return 0;
     }
     // i401: the range the point names is what the write-back and invalidate are
     // about, so the unordered-access half is scoped to the resource that owns

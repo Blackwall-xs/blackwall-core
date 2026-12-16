@@ -4,8 +4,38 @@
 #include "blackwall/gpu/barrier_scope.h"
 
 #include <cstddef>
+#include <cstdlib>
 
 namespace blackwall::gpu::barriers {
+
+// ---------------------------------------------------------------------------
+// 0. The switch
+// ---------------------------------------------------------------------------
+
+bool BarrierScopeSwitchIsOn(const char* value) noexcept {
+    // Opt-in: the one exact value "1" arms the wiring. Everything else,
+    // including a value that only starts with a 1 or carries spaces, leaves the
+    // barrier paths unchanged.
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool BarrierScopeWiringEnabled() noexcept {
+    // Read on every call rather than cached: a test that flips the variable in
+    // its own process must see the flip, and one environment read per barrier
+    // call is not the switched-off path's cost to hide.
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kScopeSwitchEnvVar) != 0) {
+        value = nullptr;
+    }
+    const bool enabled = BarrierScopeSwitchIsOn(value);
+    std::free(value);
+    return enabled;
+#else
+    return BarrierScopeSwitchIsOn(std::getenv(kScopeSwitchEnvVar));
+#endif
+}
 
 namespace {
 
