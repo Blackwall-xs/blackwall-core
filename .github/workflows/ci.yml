@@ -39,7 +39,10 @@ jobs:
       - name: Build
         run: cmake --build build
 
+      # bash runs the block with -e, so a failing first ctest line fails the step;
+      # the Windows default PowerShell shell only reports the last command's code.
       - name: Run CTest
+        shell: bash
         run: |
           ctest --test-dir build -L cpu --output-on-failure
           ctest --test-dir build -LE cpu --output-on-failure
