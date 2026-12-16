@@ -78,7 +78,7 @@ referenced:
 | Repository | Purpose |
 | :--- | :--- |
 | `Blackwall-xs/blackwall-core` | This repository: the runner core, HLE shims, tests and CI. It also owns the plan, the architecture decision records and the reverse-engineering studies, under [`docs/plan/`](docs/plan/README.md). |
-| `Blackwall-xs/blackwall-site` | The public project site. |
+| `Blackwall-xs/Blackwall-xs.github.io` | The public project site. |
 
 The planning repository `Blackwall-xs/blackwall-plan-tasks` was folded into this
 tree and is archived. Its material lives in [`docs/plan/`](docs/plan/README.md),
