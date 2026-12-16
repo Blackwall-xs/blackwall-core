@@ -6,11 +6,10 @@ creating avoidable merge conflicts.
 
 ## 0. Access and what this project is
 
-- **Access is by invitation.** This repository is private and entered by
-  invitation. The way in is the Blackwall Discord
-  (<https://discord.gg/eeuYhcP3av>): join it, say what you want to work on, and
-  a maintainer sends the invitation. There is no public issue tracker and no
-  anonymous contribution path.
+- **This repository is public.** Anyone can read the tree, open an issue and
+  send a pull request; there is no invitation and no private gate. The
+  Blackwall Discord (<https://discord.gg/eeuYhcP3av>) is for coordination, not
+  access.
 - **No build is published.** No release, no installer, no download and no CI
   artifact to install, because nothing runs end to end yet. What you run is
   what you build from your own checkout.
@@ -45,15 +44,16 @@ creating avoidable merge conflicts.
 5. **Keep `main` fresh locally.** Before starting a new branch, run
    `git fetch origin` and branch from `origin/main`.
 6. **Enable the local pre-push guard.** This is expected of every clone, not an
-   optional extra: GitHub private repositories on the free plan do not offer
-   server-side branch protection, so `.githooks/pre-push` is what actually stops
-   a direct push to `main` here. Enable it once per clone:
+   optional extra. `main` is protected by the repository ruleset
+   `protect-main` (required pull request and four required checks);
+   `.githooks/pre-push` is a fast local guard, not the only protection. Set it
+   once per clone:
    ```sh
    git config core.hooksPath .githooks
    ```
-   Check it took effect with `   git config --get core.hooksPath, which must print
-   `.githooks`. If it is not set and you push to `main`, nothing on the server
-   will stop you — and the change will have to be reverted.
+   Check it took effect with `git config --get core.hooksPath`, which must print
+   `.githooks`. A direct push to `main` is rejected by the ruleset, and the
+   change will have to be reverted.
 
 7. **WIP cap per contributor.** Keep at most **2–3 active `in-progress` assigned
    issues** at a time (excluding long-running milestone trackers). Unassign idle
@@ -72,8 +72,9 @@ creating avoidable merge conflicts.
 
 ## 2. Repositories & Claiming Work
 
-There are two repositories, and each name is written in full wherever it is
-referenced:
+There are two active code repositories plus the org `.github` repository (the
+organisation profile and brand assets), and each name is written in full
+wherever it is referenced:
 
 | Repository | Purpose |
 | :--- | :--- |
@@ -85,10 +86,8 @@ tree and is archived. Its material lives in [`docs/plan/`](docs/plan/README.md),
 and every issue, study, ADR and planning decision now belongs in
 `Blackwall-xs/blackwall-core` like any other change.
 
-`Blackwall-xs/blackwall-core` is **private and entered by invitation**: you are
-reading it because a maintainer invited you, so there is no public issue tracker
-and no anonymous contribution path. The maintainers are `7lokii` (owner),
-`xydrogen-z` (CI and documentation) and `MarcosJava24`.
+The repository is public. The maintainers are `hexcess` (owner) and
+`xydrogen-z` (CI and documentation), with `MarcosJava24` as a collaborator.
 
 Work is claimed, never assigned silently: pick an issue in this repository that
 is labelled `ready` and unassigned, assign yourself and move the label to
@@ -150,12 +149,13 @@ New source files carry the SPDX identifier as their first line:
 ```
 
 Every `.cpp`, `.h` and `.hpp` you touch keeps that line if it already has one, so
-a file that gains a header never loses it in a later edit. The existing tree does
-not carry these headers yet (none of the files under `src/`, `include/` or
-`tests/` does today), and it is being brought into line gradually — **do not
-retrofit headers across the tree in this pull request or in any other ordinary
-change**. Adding a header is a mechanical change and belongs in a dedicated
-commit that touches nothing else.
+a file that gains a header never loses it in a later edit. Most source files
+carry an `SPDX-License-Identifier: GPL-3.0-or-later` line: 533 of 555 C/C++
+files under `src/`, `include` and `tests/` already do, the remaining 22 are
+being brought into line, and new files carry it from their first commit.
+**Do not retrofit headers across the tree in this pull request or in any other
+ordinary change**. Adding a header is a mechanical change and belongs in a
+dedicated commit that touches nothing else.
 
 ## 4. Cite, Never Copy
 

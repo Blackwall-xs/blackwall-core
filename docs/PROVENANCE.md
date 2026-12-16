@@ -15,8 +15,9 @@ tree, and none is compiled or linked.
 ## The licence question
 
 The licence of this repository is **GPL-3.0-or-later** (see [`LICENSE`](../LICENSE)).
-Every source file in the tree (`src/`, `include/`, `tests/`, `tools/`) carries
-an `SPDX-License-Identifier: GPL-3.0-or-later` line.
+Most source files in the tree (`src/`, `include/`, `tests/`, `tools/`) carry
+an `SPDX-License-Identifier: GPL-3.0-or-later` line, the remaining ones are
+being brought into line, and new files carry it from their first commit.
 
 ## What the licence covers, and what it does not
 

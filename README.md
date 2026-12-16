@@ -103,8 +103,8 @@ performance: passing tests on WARP say nothing about frame rate.
 
 ## Fresh clone
 
-These steps assume nothing beyond a fresh Windows machine with `git` and a
-GitHub account a maintainer has invited.
+These steps assume a fresh Windows machine with `git` and a GitHub account; the
+repository is public, so no invitation is needed.
 
 1. **Install the build tools.** In the Visual Studio Installer, install
    **Visual Studio 2022 Build Tools** (or any Visual Studio 2022 edition) with the
@@ -132,8 +132,8 @@ GitHub account a maintainer has invited.
    `ctest` must pass in full (`100% tests passed, 0 tests failed`) before you open
    a pull request.
 5. **Enable the repository hooks.** This is expected of every clone, not an
-   optional extra — private repositories on the free plan have no server-side
-   branch protection, so the hook is what stops an accidental push to `main`:
+   optional extra: the `protect-main` ruleset stops direct pushes to `main` on
+   the server, and the hook is a fast local guard:
    ```bat
    git config core.hooksPath .githooks
    ```
@@ -145,10 +145,12 @@ GitHub account a maintainer has invited.
    status (the committed status artifacts are exactly what `python
    tools/generate_status.py` produces, and every document quotes the opcode figure,
    CTest baseline and AAA readiness total the Tier 3 tracker carries). After you open
-   the pull request, `.github/workflows/ci.yml` runs `gates` (G1–G4 on
+   the pull request, `.github/workflows/ci.yml` runs `gates` (G1-G4 on
    `ubuntu-latest`), `build-and-test` (the Release configure, build and full `ctest`
-   run above on `windows-latest`) and `xmem-mapping-linux` (the mapping engine target
-   on `ubuntu-latest`).
+   run above on `windows-latest`), `stage4-bench` (the Stage 4 bench report),
+   `cpu-shader-linux` (the RDNA2 CPU smoke host test) and `xmem-mapping-linux` (the
+   mapping engine target on `ubuntu-latest`). The `protect-main` ruleset requires
+   the `gates`, `build-and-test`, `stage4-bench` and `xmem-mapping-linux` checks.
 
 ## Architecture Overview
 
@@ -158,12 +160,12 @@ GitHub account a maintainer has invited.
 | **GDK Runtime (`xgameruntime.dll`)** | C ABI for `XGameRuntime*`, `XTaskQueue*`, `XAsync*`, `XUser*` (offline profile, XUID, gamertag components, gamer picture, offline `XBL3.0` tokens/signatures, privileges, deferrals), disk-backed `XGameSave*`, `XSystem*`, `XThread*`, `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications (`RegisterApp*ChangeNotification`), **14** `QueryApiImpl` COM tables (`XAsync`/`XTaskQueue`, `XNetworking`, `XGame`, `XSystem`, `XUser`, `XGameSave`, `XFeature`, `XGameEvent`, `XPackage`, `XStore`, `XGameUI`, `XPersistentLocalStorage`, `XDisplay`, `XSpeechSynthesizer`), plus offline `Xbl*` XSAPI & `XWinRT*` helpers | **Synthetic tests (core GDK); offline shims (XSAPI/Store/UI)** |
 | **Console Memory (`xmem.dll` / `xgameruntime.dll`)** | `XMemAlloc`/`Free` hooks, `XMemVirtualAlloc`/`Free` (`MEM_GRAPHICS`, 64 KB/2 MB/4 MB pages, Win32 `MEM_RESERVE_PLACEHOLDER`), 64 KiB physical page table (`XMemAllocatePhysicalPages`, `FreePhysicalPages`, `MapPhysicalPages` via `MapViewOfFile3`, `MapPhysicalPagesScatter`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `XMemIsToolsMemAvailable`, and `UnifiedMemoryManager` physical-virtual aliasing | **Tier 2 complete + tests** |
 | **Graphics (`d3d12_xs.dll` / `xg_xs.dll`)** | `d3d12_xs.dll` Xbox COM proxy wrappers over PC D3D12 (`--gpu` or `--warp`: device, queues `0x2`/`0x10`, fences, descriptor heaps, allocators, root signatures, PSOs, `CreateHeap`/`CreatePlacedResource`, residency/tiling slots, `FlushPipelineX`, `PresentX` frame pacing, guest texture upload) + `xg_xs.dll` (`XGComputeOptimalSwizzleMode`, `XGSuggestSwizzleMode`, `XGCreateTexture2DComputer`, `XGCreateTextureComputer`, console `4KB_S` swizzle layout) | **Synthetic tests only; AAA slots in progress** |
-| **Ray Tracing (`XboxBvhBuilder.dll` / DXR)** | 8 C exports + all **12** MSVC-mangled `XboxBvhBuilder` C++ ABI exports, `ID3D12Device5` Hardware DXR BLAS/TLAS & `ID3D12StateObject` RTPSO, `D3D12XboxGetShaderIdentifier`, SBT validation, `D3D12XboxDispatchRays`, `D3D12XboxTraceRayInline`, and deterministic software BVH fallback (`rt_bvh.cpp`) | **Tier 2/3 shims + tests** |
+| **Ray Tracing (`XboxBvhBuilder.dll` / DXR)** | 8 C exports + all **16** MSVC-mangled `XboxBvhBuilder` C++ ABI exports, `ID3D12Device5` Hardware DXR BLAS/TLAS & `ID3D12StateObject` RTPSO, `D3D12XboxGetShaderIdentifier`, SBT validation, `D3D12XboxDispatchRays`, `D3D12XboxTraceRayInline`, and deterministic software BVH fallback (`rt_bvh.cpp`) | **Tier 2/3 shims + tests** |
 | **Shader Pipeline & Vulkan Bridge** | DXIL/DXBC/`XDAT`/`FSPX`/`XS2` container parser & Xbox-chunk stripper; GFX10/RDNA2 → DXIL lifter (ISA/operand decoder, SSA IR, LLVM 3.7 bitcode, control-flow structuring, `PSV0`/`ISG1`/`OSG1`/`PSG1`, `dx.resources`, `dxil.dll` validation — **468 of the 468 GFX10 opcodes the tracker counts**); dynamic `VulkanBackend` (`vulkan-1`/`libvulkan`, `vkd3d-proton` probe, device/queue/buffer copy, live SPIR-V pipelines and Win32 swapchain present, `d3d12_xs` dispatch bridge) | **Tier 3 in progress** |
 | **DirectStorage & XVD (`dstorage_xs.dll` / `dstorage.dll` / `xcrdapi.dll`)** | Async worker queues, file/memory/XVD reads, fence callbacks, status arrays, cancellation, `GDeflate` (`0x04 0xFB` 32-lane DEFLATE), multi-lane rANS `BCPack` (BC1–BC7, pinned by byte-exact synthetic vectors) & `'SXCR'` codecs, unencrypted `.xvd` parser + `PackageVfs::MountXvd`, caller-keyed AES-128-CBC / SHA-256 XVD decryption (`SetContentKey`), demand-paged streaming of XVD-backed reads with a resident page budget, read-ahead and page-fault counters (`DStorageSetStreamingConfiguration` / `DStorageGetPageFaultStats` / `DStorageGetStats` / `DStorageGetConfiguration`), and the container's own SHA-256 hash tree over its stored blocks (per-block verification against the header's root hash, tampered pages refused) with a mutable logical-to-physical block table the reads remap through (`VerifyHashTree` / `MapMutableBlock`, `test_xvd_container`) | **Tier 2 complete + tests** |
 | **Audio (`xaudio2_9.dll` / `AcpHal.dll` / `xapu.dll` / `chad.dll`)** | Guest-facing `IXAudio2` & voices over host XAudio2 2.9 (or silent headless output), 2048-byte `XMA2` / WMA Pro 512-sample MDCT decoder, `AcpHal.dll` APU/SHAPE memory & context shims, `xapu.dll` command/result queue, and `chad.dll` hardware DSP stream shim | **Synthetic tests (XAudio2); shims (AcpHal/xapu/chad)** |
-| **Input (`GameInput.dll`)** | Ordinal `#1` (`GameInputCreate`), virtual Xbox Series controller & keyboard, reading history (`Current`/`Next`/`Previous`), deterministic input injection, XInput host controller polling & dual-motor rumble forwarding | **Synthetic tests** |
-| **Middleware & Networking (`Bink2Scarlett`, `amd_fidelityfx_*`, `libHttpClient.GDK`, `XCurl`)** | `Bink2Scarlett.dll` (`KB2` frame table + BT.601 `Y420`/`Y42A`/`YRLE` → `RGBA8`), `amd_fidelityfx_loader/upscaler_xbox.dll` (CPU + D3D12 compute FSR EASU/RCAS), and deterministic offline `libHttpClient.GDK.dll` / `XCurl.dll` registries | **Offline/partial shims + tests** |
+| **Input (`GameInput.dll`)** | Ordinal `#1` (`GameInputCreate`), virtual Xbox Series controller, keyboard and mouse, raw HID DualShock 4/DualSense reports (USB and Bluetooth), a configurable keyboard + mouse to gamepad map, reading history (`Current`/`Next`/`Previous`), deterministic input injection, XInput host controller polling and rumble forwarding, and the pads' own haptics output reports: the console's four motors reach a DualSense over HID (two on a DualShock 4, two on XInput) through the same GameInput call | **Synthetic tests** |
+| **Middleware & Networking (`Bink2Scarlett`, `amd_fidelityfx_*`, `libHttpClient.GDK`, `XCurl`)** | `Bink2Scarlett.dll` (36 exports): `KB2` bitstream frames whose skip packets keep the previous picture instead of failing the stream, intra/inter/skip macroblocks with half-pel motion compensation and dequantized DCT residuals written as planar YUV/alpha into the title's frame buffers, slice-coded frames with the in-loop deblocking filter, the `KB2` header revisions with declared track formats, and the MDCT, block DCT-IV and lapped RDFT audio tracks decoded to PCM with track selection and audio/video timestamp sync; `amd_fidelityfx_loader/upscaler_xbox.dll` (22 exports): FSR 2/3 temporal history, and a CPU RGBA path beside an `ffx_upscaler_shim` dispatch with the DX12 `ID3D12Resource*`/`ID3D12GraphicsCommandList*` shape (FSR EASU/RCAS); and deterministic offline `libHttpClient.GDK.dll` / `XCurl.dll` registries | **Offline/partial shims + tests** |
 
 ## What runs today
 
@@ -173,7 +175,7 @@ GitHub account a maintainer has invited.
 
 ## Current Limitations
 
-* **RDNA2 shader opcode coverage:** The `XS2` → DXIL lifter validates through `dxil.dll` for the 468 of the 468 GFX10 opcodes the tracker counts, and the forms outside that count (the relative-index family, the wave-mask writes, the device-wide wave sync, the group-shared queue counters and the VOP3-encoded f16 interpolation forms) are named in `LiftReport::unsupported_opcodes` instead of being silently zeroed, which the strict policy turns into a refusal — that is Tier 3 work, listed batch by batch in `docs/TIER3_PROGRESS.md`.
+* **RDNA2 shader opcode coverage:** The `XS2` → DXIL lifter validates through `dxil.dll` for the 468 of the 468 GFX10 opcodes the tracker counts. The forms outside that count (the relative-index family, the wave-mask writes, `s_swappc_b64`, `s_rfe_b64` and the three VOP3-encoded f16 interpolation forms), as listed in `docs/TIER3_PROGRESS.md`, are named in `LiftReport::unsupported_opcodes` instead of being silently zeroed, which the strict policy turns into a refusal; that is Tier 3 work.
 * **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by the synthetic packages; a commercial title will hit unimplemented Xbox-specific slots. `VulkanBackend` runs live graphics and compute SPIR-V pipelines and a Win32 swapchain (`test_vulkan_backend`), but the runner itself still presents through D3D12 on Windows, so that path is the cross-platform bridge rather than the path a title takes here.
 * **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). A present is paced to `SetFrameIntervalX`'s interval by the display's own vblank (`IDXGIOutput::WaitForVBlank`) when the swap chain's output answers one, and by the runner's high-resolution timer when it does not (`BLACKWALL_PRESENT_VSYNC=0` forces the timer; `--fcap N` states a rate ahead of the title's own). `D3D12XboxGetPresentPacingStats` reports the frames presented, the missed and late frames, the waits each clock was handed and the present latency. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` entropy decoding is checked for shape rather than against a byte-exact real stream, and `Bink2` decodes `B2BS` bit-packed frames rather than every shipped variant. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations: there is no live Xbox Live connectivity, and retail XVD decryption needs keys the caller already holds (acquiring them is out of scope per ADR 0003).
@@ -183,9 +185,10 @@ See [docs/README.md](docs/README.md) for the full documentation index ([Architec
 
 **Language and licence.** The core is C++20/CMake under GPL-3.0-or-later, per
 [ADR 0001](docs/plan/adr/0001-cplusplus-core-language.md):
-C++, Blackwall's own core, with any per-component exception carrying a measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text, and every source file
-in the tree (`src/`, `include/`, `tests/`, `tools/`) carries an
-`SPDX-License-Identifier: GPL-3.0-or-later` line.
+C++, Blackwall's own core, with any per-component exception carrying a measurement. [`LICENSE`](LICENSE) holds the GPL-3.0 text. Most source files
+in the tree (`src/`, `include/`, `tests/`, `tools/`) carry an
+`SPDX-License-Identifier: GPL-3.0-or-later` line, the remaining ones are being
+brought into line, and new files carry it from their first commit.
 
 ## Building & Running Tests
 
