@@ -558,6 +558,82 @@ uint32_t DsWrapRtnB32(uint32_t old_bits, uint32_t down, uint32_t up);
 // pass either end of the dword stops there instead of wrapping.
 uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append);
 
+// --- Issue #461: the four LDS BVH stack forms ------------------------------
+//
+// These instructions keep a per-lane BVH traversal stack in LDS.  `ADDR` is
+// both a source and a destination: it packs the lane's stack base and the
+// moving stack index, and the instruction writes the updated address back.
+// `VDST` takes the returned node pointer (two dwords for the two-pop form).
+//
+// The RDNA2 specification copy lists no BVH stack form.  The opcode slots and
+// the operand shapes are the ones the later ISA documents assign them: 0xad
+// for the RDNA3 push-4/pop-1 form (called `ds_bvh_stack_rtn_b32` there) and
+// 0xe0-0xe2 for the RDNA4 push/pop forms, where the two-pop form returns a
+// 64-bit pair and is named `ds_bvh_stack_push8_pop2_rtn_b64`.  The four slots
+// are free in the DS table, and the decoding repeats the DS pattern the rest
+// of the family uses: VDST, ADDR (in-out), DATA0 (one dword) and DATA1 (four
+// dwords on the push-4 forms, eight on the push-8 forms).  OFFSET0/OFFSET1
+// carry the stack size and the flags rather than a byte offset, so the
+// lowering does not add them to the LDS address.
+//
+// The rule below is stated over plain integers so `tests/test_rdna2_lds_tail`
+// can check it against hand-computed answers; `src/gpu/rdna2_lifter.cpp`
+// repeats the same arithmetic over DXIL values and has to be changed with it.
+//
+// Modelled:
+//   * the stack address decode, in the two layouts the later ISAs state:
+//       - RDNA3 `ds_bvh_stack_rtn_b32`: base is ADDR[31:18] (a dword index in
+//         LDS), index is ADDR[15:0] in bytes (bits 1:0 zero), so the dword
+//         slot is (ADDR & 0xFFFF) >> 2; bits 17:16 are preserved;
+//       - RDNA4 push forms: base is ADDR[28:15] (a dword index in LDS), the
+//         rolling slot is ADDR[14:10] (five bits, one dword per slot), and the
+//         remaining status fields are preserved;
+//   * pushing the DATA1 dwords that are valid, in order, at consecutive stack
+//     slots;
+//   * the DATA_VALID rule: `INVALID_NODE` (0xFFFFFFFF) is never pushed, and
+//     neither is an entry equal to DATA0 (the last visited node), where an
+//     entry equal to DATA0 also ends the push run;
+//   * after the pushes, returning the last DATA1 dword when it is valid, or
+//     popping the stack otherwise: the popped slot is read, overwritten with
+//     INVALID_NODE and the stack index retreats by one;
+//   * the second pop of the two-pop form: the next slot is popped only when
+//     its value is itself valid, and the upper dword answers INVALID_NODE
+//     when the pop does not happen (the ISA leaves that dword unspecified);
+//   * writing the updated stack index back into ADDR, preserving every other
+//     bit of the address.
+//
+// Deferred (stated here so the model is not read as the whole instruction):
+//   * the wrap of the short stack at the configured stack size (the RDNA3
+//     form carries its size in OFFSET1[5:4], the RDNA4 forms in OFFSET0[4:0]);
+//     the model carries the index linearly and lets the LDS bounds clamp it;
+//   * the RDNA4 status fields other than the rolling slot (`valid_entries`,
+//     `entries_to_tlas`, `has_tlas_in_stack`, `has_overflowed`,
+//     `blas_to_tlas_pop`) are carried through unchanged, not recomputed;
+//   * the triangle-pair and primitive-range flags in OFFSET1;
+//   * the sorted order of the node pointers the hardware returns.
+enum class DsBvhStackForm : uint8_t {
+    kRtnB32,        // ds_bvh_stack_rtn_b32
+    kPush4Pop1B32,  // ds_bvh_stack_push4_pop1_rtn_b32
+    kPush8Pop1B32,  // ds_bvh_stack_push8_pop1_rtn_b32
+    kPush8Pop2B64,  // ds_bvh_stack_push8_pop2_rtn_b64
+};
+
+inline constexpr uint32_t kDsBvhInvalidNode = 0xFFFFFFFFu;
+
+struct DsBvhStackResult {
+    uint32_t returned0 = kDsBvhInvalidNode;
+    uint32_t returned1 = kDsBvhInvalidNode;
+    uint32_t new_addr = 0;
+};
+
+// One execution of a BVH stack form over a lane's `ADDR`, `DATA0` and
+// `DATA1` dwords.  `lds` is the group-shared block as dwords: reads past the
+// block answer zero and writes past it are dropped, the same clamping the
+// lowering applies.  `data1_count` is 4 for the push-4 forms and 8 for the
+// push-8 forms.
+DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t data0,
+                                const uint32_t* data1, uint8_t data1_count,
+                                uint32_t* lds, uint32_t lds_dwords);
 
 struct SopFields {
     std::optional<Operand> dst;

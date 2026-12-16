@@ -411,6 +411,19 @@ bool IsDsPair(std::string_view name) {
     return false;
 }
 
+// The four LDS BVH stack forms (issue #461).  Their shared DS shape is VDST,
+// ADDR (in-out), DATA0 and DATA1; the push-4 forms take four DATA1 dwords and
+// the push-8 forms eight, and the two-pop form writes a 64-bit VDST pair.  The
+// encoding is the same DS word every other row of the table uses; the opcode
+// slots and names are the ones the later ISA documents assign these forms (see
+// `rdna2_opcodes.h` and `DsBvhStackStep` in `rdna2_isa.h`).
+bool IsDsBvhStack(std::string_view name) {
+    return name == "ds_bvh_stack_rtn_b32" ||
+           name == "ds_bvh_stack_push4_pop1_rtn_b32" ||
+           name == "ds_bvh_stack_push8_pop1_rtn_b32" ||
+           name == "ds_bvh_stack_push8_pop2_rtn_b64";
+}
+
 uint8_t TypeDwords(std::string_view token) {
     if (token == "b64" || token == "u64" || token == "i64" || token == "f64") return 2;
     return 1;
@@ -1760,6 +1773,122 @@ uint32_t DsAppendCount(uint32_t old_bits, uint32_t active, bool append) {
     return (active > old_bits) ? 0u : (old_bits - active);
 }
 
+DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t data0,
+                                const uint32_t* data1, uint8_t data1_count,
+                                uint32_t* lds, uint32_t lds_dwords) {
+    // The model `rdna2_isa.h` states: the two address layouts the later ISAs
+    // give these forms, the DATA_VALID push run, the return-or-pop step and the
+    // two-pop form's second pop.  The stack-size wrap and the RDNA4 status
+    // fields are the deferred parts named there; the index is carried linearly
+    // (the RDNA4 rolling slot within its five bits) and every slot access is
+    // clamped to the declared LDS block.
+    const bool rdna4 = form != DsBvhStackForm::kRtnB32;
+    const uint8_t pushes = (form == DsBvhStackForm::kRtnB32 ||
+                            form == DsBvhStackForm::kPush4Pop1B32)
+                               ? 3u
+                               : 7u;
+    const bool second_pop = (form == DsBvhStackForm::kPush8Pop2B64);
+    if (data1 == nullptr || data1_count == 0u) {
+        DsBvhStackResult out{};
+        out.new_addr = addr;
+        return out;
+    }
+
+    uint32_t base = 0;
+    uint32_t index = 0;  // dword slot within the lane's stack / rolling slot
+    if (rdna4) {
+        base = (addr >> 15u) & 0x3FFFu;
+        index = (addr >> 10u) & 0x1Fu;
+    } else {
+        base = addr >> 18u;
+        index = (addr & 0xFFFFu) >> 2u;
+    }
+
+    const auto load = [&](uint32_t slot) -> uint32_t {
+        const uint32_t at = base + slot;
+        return (lds != nullptr && at < lds_dwords) ? lds[at] : 0u;
+    };
+    const auto store = [&](uint32_t slot, uint32_t value) {
+        const uint32_t at = base + slot;
+        if (lds != nullptr && at < lds_dwords) lds[at] = value;
+    };
+    const auto advance = [&](uint32_t& slot) {
+        slot = rdna4 ? ((slot + 1u) & 0x1Fu) : ((slot + 1u) & 0x3FFFu);
+    };
+    const auto retreat = [&](uint32_t& slot) -> bool {
+        if (rdna4) {
+            slot = (slot + 0x1Fu) & 0x1Fu;
+            return true;
+        }
+        if (slot == 0u) return false;
+        slot = (slot - 1u) & 0x3FFFu;
+        return true;
+    };
+    const auto valid = [&](uint32_t value) -> bool {
+        if (value == kDsBvhInvalidNode) return false;
+        return !(data0 != kDsBvhInvalidNode && value == data0);
+    };
+
+    bool keep = true;
+    for (uint8_t i = 0; i < pushes && i < data1_count; ++i) {
+        const uint32_t value = data1[i];
+        if (!keep) continue;
+        if (valid(value)) {
+            store(index, value);
+            advance(index);
+        } else if (value == data0) {
+            // The ISA's `elsif DATA1[i] == last_node_ptr: break`: an entry
+            // that matches the last visited node ends the push run.
+            keep = false;
+        }
+    }
+
+    DsBvhStackResult out{};
+    const uint32_t last = data1[data1_count - 1u];
+    if (valid(last)) {
+        out.returned0 = last;
+    } else {
+        // The pop reads the last pushed slot: the index retreats first, then
+        // the slot is read and overwritten with INVALID_NODE.  On the RDNA3
+        // layout an index already at zero has no slot below it, so the answer
+        // is INVALID_NODE and the index stays put (the modelled underflow).
+        if (retreat(index)) {
+            out.returned0 = load(index);
+            store(index, kDsBvhInvalidNode);
+        } else {
+            out.returned0 = kDsBvhInvalidNode;
+        }
+    }
+
+    if (second_pop) {
+        // "Attempt a second pop": the next slot is popped only when the value
+        // it holds is itself valid.  The RDNA4 ISA leaves the upper dword
+        // unspecified when the attempt fails; the model answers INVALID_NODE.
+        uint32_t candidate = index;
+        if (retreat(candidate)) {
+            const uint32_t value = load(candidate);
+            if (valid(value)) {
+                out.returned1 = value;
+                store(candidate, kDsBvhInvalidNode);
+                index = candidate;
+            } else {
+                out.returned1 = kDsBvhInvalidNode;
+            }
+        } else {
+            out.returned1 = kDsBvhInvalidNode;
+        }
+    }
+
+    if (rdna4) {
+        const uint32_t cleared = addr & ~(0x1Fu << 10u);
+        out.new_addr = cleared | ((index & 0x1Fu) << 10u);
+    } else {
+        const uint32_t cleared = addr & 0xFFFF0000u;
+        out.new_addr = cleared | ((index & 0x3FFFu) << 2u);
+    }
+    return out;
+}
+
 DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
     const uint8_t lanes = (wave_size == 32) ? 1 : 2;
     const std::string_view name = inst.name ? std::string_view(inst.name) : std::string_view{};
@@ -1858,6 +1987,7 @@ DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
         case Encoding::Ds: {
             const uint8_t ty = DataDwords(name);
             const bool pair = IsDsPair(name);
+            const bool bvh_stack = IsDsBvhStack(name);
             const bool returns = Contains(name, "read") || Contains(name, "_rtn") ||
                                  name == "ds_swizzle_b32" || name == "ds_permute_b32" ||
                                  name == "ds_bpermute_b32" || name == "ds_append" ||
@@ -1876,15 +2006,35 @@ DecodedFields DecodeFields(const Instruction& inst, uint8_t wave_size) {
             }
             DsFields ds{};
             if (returns) {
-                ds.dst = Operand::Vector(
-                    static_cast<uint8_t>(w1 >> 24),
-                    static_cast<uint8_t>(ty * (1u + (pair ? 1u : 0u))));
+                // The BVH stack forms are their own shape: the push-4 forms
+                // return one dword and the two-pop form returns a pair, while
+                // the generic rule below would read `ty` from the name token.
+                uint8_t dst_dwords = static_cast<uint8_t>(ty * (1u + (pair ? 1u : 0u)));
+                if (bvh_stack) {
+                    dst_dwords = (name == "ds_bvh_stack_push8_pop2_rtn_b64") ? 2u : 1u;
+                }
+                ds.dst = Operand::Vector(static_cast<uint8_t>(w1 >> 24), dst_dwords);
             }
             if (!no_addr) {
                 ds.addr = Operand::Vector(static_cast<uint8_t>(w1 & 0xFFu), 1);
             }
-            for (uint8_t i = 0; i < data_count; ++i) {
-                ds.data.push_back(Operand::Vector(static_cast<uint8_t>((w1 >> (8u + 8u * i)) & 0xFFu), ty));
+            if (bvh_stack) {
+                // DATA0 is the last visited node pointer (one dword); DATA1 is
+                // the four or eight dwords the form pushes and returns from.
+                const uint8_t data1_dwords =
+                    (name == "ds_bvh_stack_push8_pop1_rtn_b32" ||
+                     name == "ds_bvh_stack_push8_pop2_rtn_b64")
+                        ? 8u
+                        : 4u;
+                ds.data.push_back(
+                    Operand::Vector(static_cast<uint8_t>((w1 >> 8) & 0xFFu), 1u));
+                ds.data.push_back(
+                    Operand::Vector(static_cast<uint8_t>((w1 >> 16) & 0xFFu), data1_dwords));
+            } else {
+                for (uint8_t i = 0; i < data_count; ++i) {
+                    ds.data.push_back(Operand::Vector(
+                        static_cast<uint8_t>((w1 >> (8u + 8u * i)) & 0xFFu), ty));
+                }
             }
             ds.offset0 = static_cast<uint8_t>(w0 & 0xFFu);
             ds.offset1 = static_cast<uint8_t>((w0 >> 8) & 0xFFu);

@@ -941,6 +941,13 @@ inline constexpr OpcodeEntry DS[] = {
     {0x0a5, "ds_read_i8_d16_hi"},
     {0x0a6, "ds_read_u16_d16"},
     {0x0a7, "ds_read_u16_d16_hi"},
+    // The four LDS BVH stack forms (issue #461).  Their DS encoding is the one
+    // every row here uses (tag 0x36, opcode in bits 25:18, VDST/DATA1/DATA0/ADDR
+    // in the second word).  The RDNA2 specification copy lists no BVH stack
+    // form, so the slots are the ones the later RDNA ISA documents assign
+    // them: 0xad for the RDNA3 push-4/pop-1 form and 0xe0-0xe2 for the RDNA4
+    // push/pop forms.  All four are free slots in this table.
+    {0x0ad, "ds_bvh_stack_rtn_b32"},
     {0x0b0, "ds_write_addtid_b32"},
     {0x0b1, "ds_read_addtid_b32"},
     {0x0b2, "ds_permute_b32"},
@@ -962,10 +969,13 @@ inline constexpr OpcodeEntry DS[] = {
     {0x0d3, "ds_max_src2_f64"},
     {0x0de, "ds_write_b96"},
     {0x0df, "ds_write_b128"},
+    {0x0e0, "ds_bvh_stack_push4_pop1_rtn_b32"},
+    {0x0e1, "ds_bvh_stack_push8_pop1_rtn_b32"},
+    {0x0e2, "ds_bvh_stack_push8_pop2_rtn_b64"},
     {0x0fe, "ds_read_b96"},
     {0x0ff, "ds_read_b128"},
 };
-inline constexpr size_t DS_COUNT = 154;
+inline constexpr size_t DS_COUNT = 158;
 
 inline constexpr OpcodeEntry MUBUF[] = {
     {0x000, "buffer_load_format_x"},

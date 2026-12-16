@@ -52,7 +52,11 @@ namespace {
 
 using blackwall::rdna2::DecodeProgram;
 using blackwall::rdna2::DsAppendCount;
+using blackwall::rdna2::DsBvhStackForm;
+using blackwall::rdna2::DsBvhStackResult;
+using blackwall::rdna2::DsBvhStackStep;
 using blackwall::rdna2::DsWrapRtnB32;
+using blackwall::rdna2::kDsBvhInvalidNode;
 using blackwall::rdna2::HwStage;
 using blackwall::rdna2::Instruction;
 using blackwall::rdna2::LiftOptions;
@@ -238,6 +242,112 @@ int main() {
         SX_CHECK(DsAppendCount(0u, 1u, false) != UINT32_MAX);
     }
 
+    // 2b. The four LDS BVH stack forms (issue #461): the reference rule the
+    //     lowering repeats.  The RDNA4 layout packs the base dword at bits
+    //     28:15 and the rolling slot at bits 14:10; the RDNA3 layout packs the
+    //     base at bits 31:18 and the byte index at bits 15:0.  The status bits,
+    //     the DATA_VALID rules and the two-pop form are each checked.
+    {
+        const uint32_t data0 = 0x100u;
+        const uint32_t addr4 = (8u << 15) | (1u << 29);  // base 8, slot 0, flag 29
+        // Push three, return DATA1[3] when it is valid: no pop, slot 3.
+        std::vector<uint32_t> lds(64, 0u);
+        const uint32_t d_push[8] = {0x200u, 0x300u, 0x400u, 0x500u, 0u, 0u, 0u, 0u};
+        const DsBvhStackResult pushed = DsBvhStackStep(
+            DsBvhStackForm::kPush4Pop1B32, addr4, data0, d_push, 4u, lds.data(),
+            static_cast<uint32_t>(lds.size()));
+        SX_CHECK(pushed.returned0 == 0x500u);
+        SX_CHECK(pushed.returned1 == kDsBvhInvalidNode);
+        SX_CHECK(lds[8] == 0x200u && lds[9] == 0x300u && lds[10] == 0x400u);
+        SX_CHECK(((pushed.new_addr >> 10) & 0x1Fu) == 3u);
+        SX_CHECK((pushed.new_addr & 0x1Fu) == 0u);           // status preserved
+        SX_CHECK((pushed.new_addr & (1u << 29)) != 0u);      // flag preserved
+        SX_CHECK((pushed.new_addr & (0x3FFFu << 15)) == (8u << 15));
+
+        // DATA1[3] invalid => pop the last pushed slot (0x400), leave
+        // INVALID_NODE there and retreat the rolling slot to 2.
+        std::vector<uint32_t> lds_pop(64, 0u);
+        const uint32_t d_pop[8] = {0x200u, 0x300u, 0x400u, kDsBvhInvalidNode,
+                                   0u, 0u, 0u, 0u};
+        const DsBvhStackResult popped = DsBvhStackStep(
+            DsBvhStackForm::kPush4Pop1B32, addr4, data0, d_pop, 4u, lds_pop.data(),
+            static_cast<uint32_t>(lds_pop.size()));
+        SX_CHECK(popped.returned0 == 0x400u);
+        SX_CHECK(lds_pop[10] == kDsBvhInvalidNode);
+        SX_CHECK(((popped.new_addr >> 10) & 0x1Fu) == 2u);
+        SX_CHECK(popped.new_addr != pushed.new_addr);
+
+        // An entry equal to DATA0 is not pushed and ends the push run; the
+        // entry after it is not reached, and a valid DATA1[3] still returns.
+        std::vector<uint32_t> lds_last(64, 0u);
+        const uint32_t d_last[8] = {0x200u, data0, 0x400u, 0x500u, 0u, 0u, 0u, 0u};
+        const DsBvhStackResult matched = DsBvhStackStep(
+            DsBvhStackForm::kPush4Pop1B32, addr4, data0, d_last, 4u, lds_last.data(),
+            static_cast<uint32_t>(lds_last.size()));
+        SX_CHECK(lds_last[8] == 0x200u);
+        SX_CHECK(lds_last[9] == 0u);  // 0x400 was not pushed after the break
+        SX_CHECK(matched.returned0 == 0x500u);
+        SX_CHECK(((matched.new_addr >> 10) & 0x1Fu) == 1u);
+
+        // Push eight's seven entries, then pop one and the tri-pop second: the
+        // two returned dwords are the top two entries, 7 then 6, and both
+        // slots become INVALID_NODE.
+        std::vector<uint32_t> lds_two(64, 0u);
+        const uint32_t d_two[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, kDsBvhInvalidNode};
+        const DsBvhStackResult twice = DsBvhStackStep(
+            DsBvhStackForm::kPush8Pop2B64, addr4, data0, d_two, 8u, lds_two.data(),
+            static_cast<uint32_t>(lds_two.size()));
+        SX_CHECK(twice.returned0 == 7u);
+        SX_CHECK(twice.returned1 == 6u);
+        SX_CHECK(lds_two[14] == kDsBvhInvalidNode && lds_two[13] == kDsBvhInvalidNode);
+        SX_CHECK(((twice.new_addr >> 10) & 0x1Fu) == 5u);
+
+        // The second pop happens only when the next slot holds a valid entry;
+        // an all-INVALID stack leaves the upper dword INVALID_NODE.
+        std::vector<uint32_t> lds_none(64, kDsBvhInvalidNode);
+        const uint32_t d_none[8] = {kDsBvhInvalidNode, kDsBvhInvalidNode, kDsBvhInvalidNode,
+                                    kDsBvhInvalidNode, kDsBvhInvalidNode, kDsBvhInvalidNode,
+                                    kDsBvhInvalidNode, 0x900u};
+        const DsBvhStackResult none = DsBvhStackStep(
+            DsBvhStackForm::kPush8Pop2B64, addr4, data0, d_none, 8u, lds_none.data(),
+            static_cast<uint32_t>(lds_none.size()));
+        SX_CHECK(none.returned0 == 0x900u);
+        SX_CHECK(none.returned1 == kDsBvhInvalidNode);
+        SX_CHECK(((none.new_addr >> 10) & 0x1Fu) == 0u);
+
+        // The RDNA3 layout: base 4 at bits 31:18, byte index at bits 15:0.
+        std::vector<uint32_t> lds3(64, 0u);
+        const uint32_t addr3 = (4u << 18);
+        const uint32_t d_rtn[8] = {0xau, 0xbu, 0xcu, 0xdu, 0u, 0u, 0u, 0u};
+        const DsBvhStackResult rtn = DsBvhStackStep(
+            DsBvhStackForm::kRtnB32, addr3, data0, d_rtn, 4u, lds3.data(),
+            static_cast<uint32_t>(lds3.size()));
+        SX_CHECK(lds3[4] == 0xau && lds3[5] == 0xbu && lds3[6] == 0xcu);
+        SX_CHECK(rtn.returned0 == 0xdu);
+        SX_CHECK((rtn.new_addr >> 18) == 4u);
+        SX_CHECK((rtn.new_addr & 0xFFFFu) == 12u);
+        // All four DATA1 entries are invalid: this call pushes nothing and
+        // pops the previous call's top entry (0xc) off the stack it built.
+        const uint32_t d_back[8] = {kDsBvhInvalidNode, kDsBvhInvalidNode,
+                                     kDsBvhInvalidNode, kDsBvhInvalidNode, 0u, 0u, 0u, 0u};
+        const DsBvhStackResult back = DsBvhStackStep(
+            DsBvhStackForm::kRtnB32, rtn.new_addr, data0, d_back, 4u, lds3.data(),
+            static_cast<uint32_t>(lds3.size()));
+        SX_CHECK(back.returned0 == 0xcu);
+        SX_CHECK((back.new_addr & 0xFFFFu) == 8u);
+        SX_CHECK(lds3[6] == kDsBvhInvalidNode);
+
+        // An empty RDNA3 stack answers INVALID_NODE and does not underflow the
+        // byte index below zero.
+        const uint32_t d_empty[8] = {kDsBvhInvalidNode, kDsBvhInvalidNode, kDsBvhInvalidNode,
+                                     kDsBvhInvalidNode, 0u, 0u, 0u, 0u};
+        const DsBvhStackResult empty = DsBvhStackStep(
+            DsBvhStackForm::kRtnB32, addr3, data0, d_empty, 4u, lds3.data(),
+            static_cast<uint32_t>(lds3.size()));
+        SX_CHECK(empty.returned0 == kDsBvhInvalidNode);
+        SX_CHECK(empty.new_addr == addr3);
+    }
+
     // 3. Every tail form decodes under the name the table gives it.
     {
         for (const Form& form : kForms) {
@@ -353,7 +463,46 @@ int main() {
         SX_CHECK(barrier != release_all);
     }
 
+    // 8. The four LDS BVH stack forms (issue #461): each decodes under its
+    //    table name, lifts over the group-shared block with nothing left in the
+    //    report and passes `dxil.dll`, with the optimizer off and on.  The four
+    //    forms must be four different modules: the RDNA3 and RDNA4 address
+    //    layouts differ, the push-4 and push-8 forms read different DATA1
+    //    widths, and the two-pop form writes a second result dword.
+    {
+        const Form bvh[] = {
+            {"ds_bvh_stack_rtn_b32", 0x0adu, 2u, 1u},
+            {"ds_bvh_stack_push4_pop1_rtn_b32", 0x0e0u, 2u, 1u},
+            {"ds_bvh_stack_push8_pop1_rtn_b32", 0x0e1u, 2u, 1u},
+            {"ds_bvh_stack_push8_pop2_rtn_b64", 0x0e2u, 2u, 2u},
+        };
+        std::vector<std::vector<uint8_t>> modules;
+        for (const Form& form : bvh) {
+            if (DecodedName(ProgramOf(form)) != form.name) {
+                std::cerr << "[test_rdna2_lds_tail] BVH stack opcode 0x" << std::hex
+                          << form.opcode << std::dec << " decoded as '"
+                          << DecodedName(ProgramOf(form)) << "'\n";
+                SX_CHECK(false);
+            }
+            std::vector<uint8_t> dxbc;
+            SX_CHECK(LiftAndValidate(ProgramOf(form), form.name, &dxbc));
+            modules.push_back(dxbc);
+            const NativeProgram prog = MakeCompute(ProgramOf(form));
+            std::vector<uint8_t> optimized;
+            LiftReport report{};
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, optimized, LiftOptions{}, &report).ok());
+            SX_CHECK(report.unsupported_opcodes.empty());
+            SX_CHECK(Validates(optimized, form.name));
+        }
+        for (size_t i = 0; i < modules.size(); ++i) {
+            for (size_t j = i + 1u; j < modules.size(); ++j) {
+                SX_CHECK(modules[i] != modules[j]);
+            }
+        }
+    }
+
     std::cout << "[test_rdna2_lds_tail] " << (sizeof(kForms) / sizeof(kForms[0]))
-              << " group-shared tail forms lowered and validated\n";
+              << " group-shared tail forms lowered and validated, 4 BVH stack forms"
+              << " lowered and validated\n";
     return 0;
 }
