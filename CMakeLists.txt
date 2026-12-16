@@ -1402,6 +1402,10 @@ blackwall_enable_warnings(test_i347_structural_validators)
 blackwall_enable_warnings_for_source(src/gpu/structural_validators.cpp)
 blackwall_add_test(test_i355_declared_by_use tests/test_i355_declared_by_use.cpp)
 blackwall_enable_warnings(test_i355_declared_by_use)
+# #403: early depth recovery, s_buffer_load coalescing, failed-translation
+# state reset, memory-safe cache writes and explicit validator teardown.
+blackwall_add_test(test_i403_lifter_hardening tests/test_i403_lifter_hardening.cpp)
+blackwall_enable_warnings(test_i403_lifter_hardening)
 blackwall_add_test(test_rdna2_alu_parity tests/test_rdna2_alu_parity.cpp)
 blackwall_add_test(test_rdna2_f41_final tests/test_rdna2_f41_final.cpp)
 blackwall_enable_warnings(test_rdna2_f41_final)
