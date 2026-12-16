@@ -1579,7 +1579,25 @@ Status LiftRdna2ToDxil(
     std::vector<uint8_t>& out_dxbc,
     const LiftOptions& options,
     LiftReport* report) {
+    // Issue #403: the per-shader compiler state is local to this call, and the
+    // caller-visible output and report are cleared on entry and again on any
+    // failed translation.  A worker that reuses its result buffer or report
+    // across shaders therefore never inherits the previous shader's state
+    // when the next one is refused.
+    struct LiftResetGuard {
+        std::vector<uint8_t>& out;
+        LiftReport* report;
+        bool ok = false;
+        ~LiftResetGuard() {
+            if (!ok) {
+                out.clear();
+                if (report != nullptr) *report = LiftReport{};
+            }
+        }
+    };
+    LiftResetGuard reset_guard{out_dxbc, report, false};
     out_dxbc.clear();
+    if (report != nullptr) *report = LiftReport{};
 
     // The wave the emitted DXIL declares, and whether a 64-lane program is
     // emulated on 32-lane host waves.  The emulation splits every guest wave in
@@ -2878,6 +2896,10 @@ Status LiftRdna2ToDxil(
     // Stage F65: the LDS wave fences emitted after a plain group-shared store,
     // counted only when the caller asked for them.
     uint32_t lds_fences_emitted = 0;
+    // Issue #403: the scalar buffer reads folded into wider loads, and the
+    // wider load operations that emitted for them.
+    uint32_t coalesced_buffer_loads = 0;
+    uint32_t coalesced_buffer_load_ops = 0;
     // Stage F65: the fence an Intel Xe-HPG or Xe2 driver needs after a plain
     // group-shared store, so a wave that reads the store through afterwards
     // sees it instead of the dword that was there before.  It is the same
@@ -2908,6 +2930,39 @@ Status LiftRdna2ToDxil(
         for (size_t k = 0; k < inst.writes.size() && k < vals.size(); ++k) {
             val_map[inst.writes[k].second] = vals[k];
         }
+    };
+
+    // Issue #403: whether two scalar SMEM loads read the same descriptor and
+    // scalar offset.  The SSA values are compared as well as the register
+    // codes, so a load that overwrites the base or the offset between them
+    // cannot be coalesced with the next.
+    auto smem_read_ssa = [](const IrInst& in, Reg r) -> Value {
+        for (const auto& [rr, sv] : in.reads) {
+            if (rr == r) return sv;
+        }
+        return kNoValue;
+    };
+    auto same_smem_source = [&](const IrInst& a, const IrInst& b, const SmemFields& sa,
+                                const SmemFields& sb) -> bool {
+        if (sa.base.kind != sb.base.kind || sa.base.code != sb.base.code ||
+            sa.base.dwords != sb.base.dwords) {
+            return false;
+        }
+        for (uint8_t k = 0; k < sa.base.dwords; ++k) {
+            const Reg r = Reg::S(static_cast<uint8_t>(sa.base.code + k));
+            if (smem_read_ssa(a, r) != smem_read_ssa(b, r)) return false;
+        }
+        const auto no_soffset = [](const Operand& op) {
+            return op.kind != Operand::Kind::Scalar || op.code == 0x7Fu ||
+                   op.code == kOperandNull;
+        };
+        if (no_soffset(sa.soffset) != no_soffset(sb.soffset)) return false;
+        if (no_soffset(sa.soffset)) return true;
+        if (sa.soffset.kind != sb.soffset.kind || sa.soffset.code != sb.soffset.code) {
+            return false;
+        }
+        return smem_read_ssa(a, Reg::S(sa.soffset.code)) ==
+               smem_read_ssa(b, Reg::S(sb.soffset.code));
     };
 
     // A 6.6 module states what a handle is: its resource kind, whether it is a
@@ -3689,6 +3744,18 @@ Status LiftRdna2ToDxil(
         return mod.EmitExtract(b, r, (byte >> 2) & 3u);
     };
 
+    // One dword of a loaded constant-buffer row, selected by the run-time
+    // component the byte address names.
+    auto select_cbuf_component = [&](size_t b, const dxil::V& r,
+                                     const dxil::V& comp) -> dxil::V {
+        dxil::V x = mod.EmitExtract(b, r, 0);
+        for (uint32_t j = 1; j < 4; ++j) {
+            const dxil::V same = mod.EmitCmp(b, dxil::pred::kEq, comp, mod.I32(j));
+            x = mod.EmitSelect(b, same, mod.EmitExtract(b, r, j), x);
+        }
+        return x;
+    };
+
     // The dword at the byte address `at` of the constant buffer `h`: the row
     // is the address over sixteen, the dword the two bits after it.
     auto cbuffer_dword_v = [&](size_t b, const dxil::V& h, const dxil::V& at) -> dxil::V {
@@ -3696,12 +3763,7 @@ Status LiftRdna2ToDxil(
         const dxil::V r = mod.EmitCall(b, ensure_cbuf_load(), {mod.I32(59), h, row});
         const dxil::V comp = mod.EmitBin(
             b, dxil::Bin::And, mod.EmitBin(b, dxil::Bin::LShr, at, mod.I32(2)), mod.I32(3));
-        dxil::V x = mod.EmitExtract(b, r, 0);
-        for (uint32_t j = 1; j < 4; ++j) {
-            const dxil::V same = mod.EmitCmp(b, dxil::pred::kEq, comp, mod.I32(j));
-            x = mod.EmitSelect(b, same, mod.EmitExtract(b, r, j), x);
-        }
-        return x;
+        return select_cbuf_component(b, r, comp);
     };
 
     // The value of a buffer store in the format `info` says: the bits of
@@ -6623,7 +6685,8 @@ Status LiftRdna2ToDxil(
         for (uint32_t half = 0; half < halves; ++half) {
             val_map.half = static_cast<uint8_t>(half);
             cur = db;
-            for (const auto& inst : block.insts) {
+            for (size_t inst_index = 0; inst_index < block.insts.size(); ++inst_index) {
+            const IrInst& inst = block.insts[inst_index];
             if (block_ended) break;
             const std::string_view name =
                 inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
@@ -7507,6 +7570,66 @@ Status LiftRdna2ToDxil(
                         metadata_driven
                             ? resource_plan.FindUse(ResourceClass::kUav, smem->base.code)
                             : nullptr;
+                    // Issue #403: collect a run of up to four consecutive scalar
+                    // `s_buffer_load_dword` reads over the same descriptor and
+                    // scalar offset at contiguous byte offsets.  The run is
+                    // lowered through wider constant-buffer or raw-buffer loads
+                    // below; a single read keeps the old path unchanged.
+                    size_t coalesce_run = 1;
+                    if (fetch == nullptr && name == "s_buffer_load_dword" &&
+                        smem->data.has_value() &&
+                        smem->data->kind == Operand::Kind::Scalar &&
+                        smem->data->dwords == 1u && inst.writes.size() == 1u &&
+                        inst.writes[0].first.kind == Reg::Kind::S) {
+                        const bool first_srv = root_srv != nullptr;
+                        const bool first_uav = root_srv == nullptr && root_uav != nullptr;
+                        const bool first_cbv = root_srv == nullptr && root_uav == nullptr;
+                        for (size_t r = 1; r < 4u; ++r) {
+                            if (inst_index + r >= block.insts.size()) break;
+                            const IrInst& next = block.insts[inst_index + r];
+                            const std::string_view next_name =
+                                next.machine.name ? std::string_view(next.machine.name)
+                                                  : std::string_view{};
+                            if (next_name != "s_buffer_load_dword") break;
+                            const auto* next_smem = std::get_if<SmemFields>(&next.fields);
+                            if (next_smem == nullptr || !next_smem->data.has_value() ||
+                                next_smem->data->kind != Operand::Kind::Scalar ||
+                                next_smem->data->dwords != 1u || next.writes.size() != 1u ||
+                                next.writes[0].first.kind != Reg::Kind::S) {
+                                break;
+                            }
+                            if (next_smem->offset !=
+                                smem->offset + static_cast<int32_t>(4u * r)) {
+                                break;
+                            }
+                            if (!same_smem_source(inst, next, *smem, *next_smem)) break;
+                            const DescriptorFetch* next_fetch =
+                                metadata_driven
+                                    ? resource_plan.FindFetch(next.writes[0].first.index)
+                                    : nullptr;
+                            if (next_fetch != nullptr) break;
+                            const DescriptorUse* next_srv =
+                                metadata_driven
+                                    ? resource_plan.FindUse(ResourceClass::kSrv,
+                                                            next_smem->base.code)
+                                    : nullptr;
+                            const DescriptorUse* next_uav =
+                                metadata_driven
+                                    ? resource_plan.FindUse(ResourceClass::kUav,
+                                                            next_smem->base.code)
+                                    : nullptr;
+                            const bool next_srv_flag = next_srv != nullptr;
+                            const bool next_uav_flag =
+                                next_srv == nullptr && next_uav != nullptr;
+                            const bool next_cbv_flag =
+                                next_srv == nullptr && next_uav == nullptr;
+                            if (next_cbv_flag != first_cbv || next_srv_flag != first_srv ||
+                                next_uav_flag != first_uav) {
+                                break;
+                            }
+                            ++coalesce_run;
+                        }
+                    }
                     if (fetch != nullptr) {
                         // The fetched dwords are the descriptor itself, so the
                         // registers they land in hold nothing a DXIL module
@@ -7528,22 +7651,134 @@ Status LiftRdna2ToDxil(
                         const uint32_t stride = StructuredStride(meta);
                         const dxil::V h =
                             make_descriptor_handle(cur, uav ? 1u : 0u, smem->base.code);
-                        dxil::V at = mod.I32(static_cast<uint32_t>(smem->offset));
-                        if (has_soffset) {
-                            at = mod.EmitBin(cur, dxil::Bin::Add, at,
-                                             read_op(cur, inst, smem->soffset));
+                        // A wide raw-buffer load covers four consecutive dwords
+                        // without wrapping; a run whose static addresses cross
+                        // the 32-bit boundary, or one with a run-time offset,
+                        // keeps its per-dword loads so every wrapped address is
+                        // still computed on its own.
+                        bool raw_coalesce = coalesce_run >= 2u && !has_soffset && stride == 0u;
+                        if (raw_coalesce) {
+                            const uint64_t last =
+                                static_cast<uint64_t>(static_cast<uint32_t>(smem->offset)) +
+                                4ull * static_cast<uint64_t>(coalesce_run - 1u);
+                            if (last > 0xFFFFFFFFull) raw_coalesce = false;
                         }
-                        const uint32_t count = static_cast<uint32_t>(inst.writes.size());
-                        write_results(inst, load_raw_dwords(cur, h, at, count, stride));
+                        if (raw_coalesce) {
+                            const uint32_t addr = static_cast<uint32_t>(smem->offset);
+                            const dxil::V index = mod.I32(addr);
+                            const dxil::V element_offset = mod.Undef(i32_t);
+                            const uint8_t mask =
+                                static_cast<uint8_t>((1u << coalesce_run) - 1u);
+                            const dxil::V r = mod.EmitCall(
+                                cur, ensure_raw_buf_load(),
+                                {mod.I32(139), h, index, element_offset, mod.I8(mask),
+                                 mod.I32(4)});
+                            for (size_t k = 0; k < coalesce_run; ++k) {
+                                const IrInst& item = block.insts[inst_index + k];
+                                val_map[item.writes[0].second] =
+                                    mod.EmitExtract(cur, r, static_cast<uint32_t>(k));
+                            }
+                            coalesced_buffer_loads += static_cast<uint32_t>(coalesce_run);
+                            coalesced_buffer_load_ops += 1u;
+                            inst_index += coalesce_run - 1u;
+                        } else {
+                            dxil::V at = mod.I32(static_cast<uint32_t>(smem->offset));
+                            if (has_soffset) {
+                                at = mod.EmitBin(cur, dxil::Bin::Add, at,
+                                                 read_op(cur, inst, smem->soffset));
+                            }
+                            const uint32_t count = static_cast<uint32_t>(inst.writes.size());
+                            write_results(inst, load_raw_dwords(cur, h, at, count, stride));
+                        }
                     } else {
                         record_descriptor_binding(2u, 13u, 2u, smem->base.code);  // CBV
                         const dxil::V h = make_descriptor_handle(cur, 2u, smem->base.code);
                         const uint32_t count = static_cast<uint32_t>(inst.writes.size());
-                        if (!has_soffset) {
-                            const uint32_t base = static_cast<uint32_t>(smem->offset);
+                        if (coalesce_run >= 2u) {
+                            const dxil::V base = mod.I32(static_cast<uint32_t>(smem->offset));
+                            if (!has_soffset) {
+                                // Each byte address is computed with 32-bit
+                                // wrapping; the distinct 16-byte rows the run
+                                // touches are loaded once each, up to four
+                                // dwords from one row.
+                                std::vector<std::pair<uint32_t, dxil::V>> rows;
+                                for (size_t k = 0; k < coalesce_run; ++k) {
+                                    const IrInst& item = block.insts[inst_index + k];
+                                    const uint32_t addr =
+                                        static_cast<uint32_t>(smem->offset) +
+                                        static_cast<uint32_t>(4u * k);
+                                    const uint32_t row = addr >> 4;
+                                    dxil::V ret{};
+                                    bool found = false;
+                                    for (const auto& entry : rows) {
+                                        if (entry.first == row) {
+                                            ret = entry.second;
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    if (!found) {
+                                        ret = mod.EmitCall(cur, ensure_cbuf_load(),
+                                                           {mod.I32(59), h, mod.I32(row)});
+                                        rows.emplace_back(row, ret);
+                                    }
+                                    const uint32_t comp = (addr >> 2) & 3u;
+                                    val_map[item.writes[0].second] =
+                                        mod.EmitExtract(cur, ret, comp);
+                                }
+                                coalesced_buffer_load_ops +=
+                                    static_cast<uint32_t>(rows.size());
+                            } else {
+                                // A run-time base address can sit anywhere in
+                                // the 32-bit space.  The first row is the
+                                // address over sixteen and the second is the
+                                // next row with the 28-bit row index wrapping
+                                // like the byte address does, so a run that
+                                // crosses 0xFFFFFFFF still reads the wrapped
+                                // row instead of one past the end.
+                                const dxil::V so = read_op(cur, inst, smem->soffset);
+                                const dxil::V at0 =
+                                    mod.EmitBin(cur, dxil::Bin::Add, base, so);
+                                const dxil::V row0 =
+                                    mod.EmitBin(cur, dxil::Bin::LShr, at0, mod.I32(4));
+                                const dxil::V row1 = mod.EmitBin(
+                                    cur, dxil::Bin::And,
+                                    mod.EmitBin(cur, dxil::Bin::Add, row0, mod.I32(1)),
+                                    mod.I32(0x0FFFFFFFu));
+                                const dxil::V r0 = mod.EmitCall(
+                                    cur, ensure_cbuf_load(),
+                                    {mod.I32(59), h, row0});
+                                const dxil::V r1 = mod.EmitCall(
+                                    cur, ensure_cbuf_load(),
+                                    {mod.I32(59), h, row1});
+                                const dxil::V comp0 = mod.EmitBin(
+                                    cur, dxil::Bin::And,
+                                    mod.EmitBin(cur, dxil::Bin::LShr, at0, mod.I32(2)),
+                                    mod.I32(3));
+                                for (size_t k = 0; k < coalesce_run; ++k) {
+                                    const IrInst& item = block.insts[inst_index + k];
+                                    const dxil::V index = mod.EmitBin(
+                                        cur, dxil::Bin::Add, comp0, mod.I32(static_cast<uint32_t>(k)));
+                                    const dxil::V comp = mod.EmitBin(
+                                        cur, dxil::Bin::And, index, mod.I32(3));
+                                    const dxil::V next_row = mod.EmitCmp(
+                                        cur, dxil::pred::kUgeI, index, mod.I32(4));
+                                    const dxil::V x0 =
+                                        select_cbuf_component(cur, r0, comp);
+                                    const dxil::V x1 =
+                                        select_cbuf_component(cur, r1, comp);
+                                    val_map[item.writes[0].second] =
+                                        mod.EmitSelect(cur, next_row, x1, x0);
+                                }
+                                coalesced_buffer_load_ops += 2u;
+                            }
+                            coalesced_buffer_loads += static_cast<uint32_t>(coalesce_run);
+                            inst_index += coalesce_run - 1u;
+                        } else if (!has_soffset) {
+                            const uint32_t base_off = static_cast<uint32_t>(smem->offset);
                             for (uint32_t k = 0; k < count; ++k) {
                                 val_map[inst.writes[k].second] =
-                                    cbuffer_dword_at(cur, h, base + 4u * k);
+                                    cbuffer_dword_at(cur, h, base_off + 4u * k);
                             }
                         } else {
                             const dxil::V so = read_op(cur, inst, smem->soffset);
@@ -10943,6 +11178,31 @@ Status LiftRdna2ToDxil(
         mod.FunctionBody(patch_constant_fn, {pc_block});
     }
 
+    // Issue #403: recover early depth testing for an eligible pixel program.
+    // A pixel program that writes depth (the RDNA2 MRTZ export, target 8) or
+    // discards (the null export with the valid-mask bit, target 9) makes its
+    // depth relation depend on the shader's own execution, so only a program
+    // with neither export states the early-depth flag.  The flag is the
+    // `earlydepthstencil` bit dxc writes in the entry properties.
+    bool early_depth_stencil = program.stage == HwStage::Ps;
+    if (early_depth_stencil) {
+        for (const IrBlock& block : ir.blocks) {
+            for (const IrInst& inst : block.insts) {
+                const auto* exp = std::get_if<ExpFields>(&inst.fields);
+                if (exp == nullptr) continue;
+                if (exp->target == 8u) {
+                    early_depth_stencil = false;
+                    break;
+                }
+                if (exp->target == 9u && exp->vm && exp->src[3].has_value()) {
+                    early_depth_stencil = false;
+                    break;
+                }
+            }
+            if (!early_depth_stencil) break;
+        }
+    }
+
     // ---- DXIL module metadata ----
     // A mesh program and an inline RayQuery ask for shader model 6.5, a
     // compute program for 6.6 (whose wave size and 64-bit support it uses).
@@ -11389,6 +11649,9 @@ Status LiftRdna2ToDxil(
     }
     if (module_double_extension) {
         shader_flags |= (1ull << 6);  // 11_1_DOUBLE_EXTENSIONS
+    }
+    if (early_depth_stencil) {
+        shader_flags |= (1ull << 3);  // FORCE_EARLY_DEPTH_STENCIL (earlydepthstencil)
     }
     if (use_ray_query) {
         shader_flags |= (1ull << 25);  // RAYTRACING_TIER_1_1
@@ -11915,6 +12178,11 @@ Status LiftRdna2ToDxil(
         report->wave_reductions = wave_reductions_applied;
         // Stage F65: the fences the Intel Arc path asked for.
         report->lds_fences_emitted = lds_fences_emitted;
+        // Issue #403: the early-depth declaration and the buffer-load
+        // coalescing the lowering applied.
+        report->early_depth_stencil = early_depth_stencil;
+        report->coalesced_buffer_loads = coalesced_buffer_loads;
+        report->coalesced_buffer_load_ops = coalesced_buffer_load_ops;
         // Stage i354: the loops bounded with an iteration counter and a guard
         // edge, and the cap the counter reaches before the guard leaves.  A
         // caller that reads a count here knows the module cannot spin a loop
@@ -11930,6 +12198,7 @@ Status LiftRdna2ToDxil(
             report->dxr_attribute_bytes = program.dxr_attribute_bytes;
         }
     }
+    reset_guard.ok = true;
     return Status::Ok();
 }
 
@@ -12043,7 +12312,7 @@ void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
 // entry written by the older build is refused rather than served as if it were
 // this build's answer; stage F5's paired mapping and its LDS bound are such a
 // change.
-constexpr uint64_t kLifterAbiVersion = 4;
+constexpr uint64_t kLifterAbiVersion = 5;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
 // eight bytes alone.
@@ -12426,6 +12695,10 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
 Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
                        std::vector<uint8_t>& out_dxbc, uint64_t contract_digest,
                        LiftReport* report) {
+    // Issue #403: a failed translation leaves no stale module or report in a
+    // caller that reuses its output across shaders on one worker.
+    out_dxbc.clear();
+    if (report != nullptr) *report = LiftReport{};
     const LiftKey key = MakeLiftKey(program, options, contract_digest);
     if (Lookup(key, out_dxbc)) {
         // A cached module is the module a lift emits, so what it needs at run time
@@ -12440,17 +12713,27 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
     }
     std::vector<uint8_t> lifted;
     Status st = LiftRdna2ToDxil(program, lifted, options, report);
-    if (!st.ok()) return st;
+    if (!st.ok()) {
+        out_dxbc.clear();
+        return st;
+    }
     {
         std::lock_guard<std::mutex> lock(mutex_);
         memory_[key.combined] = lifted;
     }
-    if (WriteEntry(key, lifted)) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++stats_.writes;
-    }
-    RecordLiftInBook(key, static_cast<uint64_t>(lifted.size()));
     out_dxbc = std::move(lifted);
+    // Issue #403: the lifted module is already in memory and in the caller's
+    // output.  A disk write that fails, is locked or throws, and a book record
+    // that cannot be written, are diagnostics rather than translation failures:
+    // the bytecode stays usable and the next lookup is answered from memory.
+    try {
+        if (WriteEntry(key, out_dxbc)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            ++stats_.writes;
+        }
+        RecordLiftInBook(key, static_cast<uint64_t>(out_dxbc.size()));
+    } catch (...) {
+    }
     return Status::Ok();
 }
 

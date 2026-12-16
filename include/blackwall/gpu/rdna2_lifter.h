@@ -222,6 +222,14 @@ struct LiftReport {
     // them.  Zero for a program that stores nothing, or one lifted with the
     // option off.
     uint32_t lds_fences_emitted = 0;
+    // Issue #403: whether the lift declared early depth testing
+    // (`earlydepthstencil`) on an eligible pixel program that neither writes
+    // depth nor discards, and how many consecutive scalar `s_buffer_load`
+    // reads were folded into wider loads (and the number of wider load
+    // operations that emitted).
+    bool early_depth_stencil = false;
+    uint32_t coalesced_buffer_loads = 0;
+    uint32_t coalesced_buffer_load_ops = 0;
     // How many loops the lift lowered onto `dx.op.waveActiveOp`/
     // `waveActiveBit` instead of iterating: the console's whole-wave reduction
     // loops.  A loop the recovery left alone - a prefix scan, or a wave reduced

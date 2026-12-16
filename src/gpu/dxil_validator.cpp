@@ -177,12 +177,51 @@ static F VtableMethod(Object obj, size_t slot) {
     return reinterpret_cast<F>(vtable[slot]);
 }
 
-static void ReleaseCom(Object obj) {
-    if (obj && *obj) {
+// One COM interface owned by this call: released exactly once when it is reset
+// or when the guard goes out of scope.  The guard is always declared after the
+// dxil.dll module handle so every interface is released before the module is
+// unloaded.
+struct ComObject {
+    void* raw = nullptr;
+
+    ComObject() = default;
+    ComObject(const ComObject&) = delete;
+    ComObject& operator=(const ComObject&) = delete;
+    ~ComObject() { Reset(); }
+
+    Object Get() const { return static_cast<Object>(raw); }
+    bool Valid() const { return raw != nullptr; }
+    // DxcCreateInstance writes a bare interface pointer (void*), while the
+    // vtable calls take the same pointer as Object (void**).
+    void** OutVoid() { return &raw; }
+    Object* OutObject() { return reinterpret_cast<Object*>(&raw); }
+
+    void Reset() {
+        if (raw == nullptr) return;
+        Object obj = static_cast<Object>(raw);
+        raw = nullptr;
         auto release = VtableMethod<uint32_t(__stdcall*)(Object)>(obj, 2);
         release(obj);
     }
-}
+};
+
+// The loaded dxil.dll, unloaded explicitly after every COM interface it
+// created has been released.
+struct ModuleHandle {
+    HMODULE mod = nullptr;
+
+    ModuleHandle() = default;
+    ModuleHandle(const ModuleHandle&) = delete;
+    ModuleHandle& operator=(const ModuleHandle&) = delete;
+    ~ModuleHandle() { Unload(); }
+
+    void Unload() {
+        if (mod == nullptr) return;
+        HMODULE current = mod;
+        mod = nullptr;
+        FreeLibrary(current);
+    }
+};
 
 // Minimal IDxcBlob implementation for passing container data to the validator.
 struct BlobVtable;
@@ -281,35 +320,36 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
     const std::string dll_path = FindDxilDllPath();
     result.dll_path = dll_path;
 
-    // Load dxil.dll
+    // Load dxil.dll.  The module is declared before every COM guard so it is
+    // unloaded only after all of them have been released, including on the
+    // early-return paths.
     std::wstring wpath;
     if (!dll_path.empty()) {
         wpath.assign(dll_path.begin(), dll_path.end());
     }
-    HMODULE mod = wpath.empty() ? LoadLibraryW(L"dxil.dll") : LoadLibraryW(wpath.c_str());
-    if (!mod) {
+    ModuleHandle module;
+    module.mod = wpath.empty() ? LoadLibraryW(L"dxil.dll") : LoadLibraryW(wpath.c_str());
+    if (!module.mod) {
         result.error = dll_path.empty() ? "dxil.dll not found in search path"
                                          : "cannot load " + dll_path;
         return result;
     }
 
     auto create_fn = reinterpret_cast<Hresult(__stdcall*)(const Guid*, const Guid*, void**)>(
-        GetProcAddress(mod, "DxcCreateInstance"));
+        GetProcAddress(module.mod, "DxcCreateInstance"));
     if (!create_fn) {
-        FreeLibrary(mod);
         result.error = "dxil.dll lacks DxcCreateInstance";
         return result;
     }
 
     // Create IDxcValidator
-    void* validator_raw = nullptr;
-    Hresult hr = create_fn(&kClsidDxcValidator, &kIidIdxcValidator, &validator_raw);
-    if (hr < 0 || !validator_raw) {
-        FreeLibrary(mod);
+    ComObject validator;
+    Hresult hr = create_fn(&kClsidDxcValidator, &kIidIdxcValidator, validator.OutVoid());
+    if (hr < 0 || !validator.Valid()) {
+        validator.Reset();
         result.error = "DxcCreateInstance(validator) failed: " + std::to_string(hr);
         return result;
     }
-    Object validator = static_cast<Object>(validator_raw);
     result.available = true;
 
     // Prepare blob with a mutable copy of the container (InPlaceEdit may modify it)
@@ -318,17 +358,18 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
 
     // Call IDxcValidator::Validate (vtable slot 3)
     using ValidateFn = Hresult(__stdcall*)(Object, Blob*, uint32_t, Object*);
-    auto validate = VtableMethod<ValidateFn>(validator, 3);
-    Object op_result = nullptr;
-    hr = validate(validator, &blob, kInPlaceEdit, &op_result);
-    if (hr < 0 || !op_result) {
+    auto validate = VtableMethod<ValidateFn>(validator.Get(), 3);
+    ComObject op_result;
+    hr = validate(validator.Get(), &blob, kInPlaceEdit, op_result.OutObject());
+    if (hr < 0 || !op_result.Valid()) {
         // The tool failed on this call: dxil.dll has been seen to answer one
         // with a bare error HRESULT and no operation result, which says nothing
         // about the container.  The caller gets `call_failed` so it can pass
         // the module through with its own accounting instead of treating the
-        // call's failure as the container's verdict.
-        ReleaseCom(validator);
-        FreeLibrary(mod);
+        // call's failure as the container's verdict.  Release any result it
+        // still returned, then the validator, before the module unloads.
+        op_result.Reset();
+        validator.Reset();
         result.call_failed = true;
         result.call_hr = static_cast<uint32_t>(hr);
         char call_buf[32];
@@ -339,30 +380,30 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
 
     // GetStatus (slot 3 of IDxcOperationResult)
     using GetStatusFn = Hresult(__stdcall*)(Object, Hresult*);
-    auto get_status = VtableMethod<GetStatusFn>(op_result, 3);
+    auto get_status = VtableMethod<GetStatusFn>(op_result.Get(), 3);
     Hresult status = 0;
-    get_status(op_result, &status);
+    get_status(op_result.Get(), &status);
 
     if (status >= 0) {
         result.passed = true;
     } else {
         // GetErrorBuffer (slot 5 of IDxcOperationResult)
         using GetErrorsFn = Hresult(__stdcall*)(Object, Object*);
-        auto get_errors = VtableMethod<GetErrorsFn>(op_result, 5);
-        Object err_blob = nullptr;
-        if (get_errors(op_result, &err_blob) >= 0 && err_blob && *err_blob) {
+        auto get_errors = VtableMethod<GetErrorsFn>(op_result.Get(), 5);
+        ComObject err_blob;
+        if (get_errors(op_result.Get(), err_blob.OutObject()) >= 0 && err_blob.Valid()) {
             using BufPtrFn = uint8_t*(__stdcall*)(Object);
             using BufSizeFn = size_t(__stdcall*)(Object);
-            auto ptr_fn = VtableMethod<BufPtrFn>(err_blob, 3);
-            auto size_fn = VtableMethod<BufSizeFn>(err_blob, 4);
-            const uint8_t* p = ptr_fn(err_blob);
-            size_t n = size_fn(err_blob);
+            auto ptr_fn = VtableMethod<BufPtrFn>(err_blob.Get(), 3);
+            auto size_fn = VtableMethod<BufSizeFn>(err_blob.Get(), 4);
+            const uint8_t* p = ptr_fn(err_blob.Get());
+            size_t n = size_fn(err_blob.Get());
             if (p && n > 0) {
                 // Trim trailing NULs and whitespace
                 while (n > 0 && (p[n - 1] == '\0' || p[n - 1] == '\n' || p[n - 1] == '\r')) --n;
                 result.error.assign(reinterpret_cast<const char*>(p), n);
             }
-            ReleaseCom(err_blob);
+            err_blob.Reset();
         }
         if (result.error.empty()) {
             char buf_hex[32];
@@ -371,9 +412,11 @@ DxilValidationResult ValidateDxbcContainer(const std::vector<uint8_t>& container
         }
     }
 
-    ReleaseCom(op_result);
-    ReleaseCom(validator);
-    FreeLibrary(mod);
+    // Explicit teardown order: error result first (already reset above), then
+    // the operation result, then the validator, then dxil.dll itself.
+    op_result.Reset();
+    validator.Reset();
+    module.Unload();
     return result;
 }
 
