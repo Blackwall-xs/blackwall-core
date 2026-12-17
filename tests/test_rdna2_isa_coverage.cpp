@@ -799,7 +799,8 @@ void CheckSdwa() {
     // A plain VOP1 must not grow a modifier it did not carry.
     const auto plain = Decode({Vop1Word(0x001, 2, 0)});
     if (plain.has_value() && !plain->empty()) {
-        const ValuFields* plain_valu = Valu(DecodeFields(plain->front()));
+        const auto plain_fields = DecodeFields(plain->front());
+        const ValuFields* plain_valu = Valu(plain_fields);
         if (plain_valu != nullptr) {
             Report(!plain_valu->sdwa.has_value() && !plain_valu->dpp.has_value(),
                    "a plain v_mov_b32 reported a modifier");
