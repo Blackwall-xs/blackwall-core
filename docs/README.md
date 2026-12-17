@@ -11,6 +11,7 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [PROVENANCE.md](PROVENANCE.md) | Everyone, before touching inherited code | Where the tree came from, the licence, what it covers and does not, and what a contributor may not copy |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Core & shim developers | Repository layout, PE64/IAT/Zen 2 VEH execution flow, all 18 DLL shims, 14 `QueryApiImpl` tables, D3D12.X, DXR, shaders, audio, and Vulkan bridge |
 | [ENV_SWITCHES.md](ENV_SWITCHES.md) | Everyone, contributors | Every `BLACKWALL_*` environment switch read by the runner or the tests: name, default, effect and where it is read |
+| [LAUNCHER_REQUIREMENTS.md](LAUNCHER_REQUIREMENTS.md) | Launcher & runner developers, maintainers | The future launcher's requirements and the runner-published contracts it consumes: typed configuration, the settings-to-environment table, run stages, safe-mode retry, log and crash evidence, cache ownership, presets, migration steps, packaging rules, traps and the runner-side follow-ups |
 | [ROADMAP.md](ROADMAP.md) | Contributors & maintainers | Completed Tier 1 & Tier 2 milestones, Tier 3 progress, and honest remaining AAA gaps |
 | [XMEM_MAPPING.md](XMEM_MAPPING.md) | Core & memory developers | N4 XMem identity mapping: 64 KiB PFNs, 2 MiB clusters, per-adapter D3D12 heap plan, and page-op metrics |
 | [TIER3_PROGRESS.md](TIER3_PROGRESS.md) | Contributors & AI agents | Living Tier 3 checklist, opcode/module parity counts, and next-step handoff |
