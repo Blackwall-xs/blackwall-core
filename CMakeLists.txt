@@ -1312,6 +1312,11 @@ blackwall_enable_warnings(test_i530_device_class_defaults)
 # switch, kept in sync with docs/ENV_SWITCHES.md. Device-free.
 blackwall_add_test(test_i532_warm_manifest tests/test_i532_warm_manifest.cpp)
 blackwall_enable_warnings(test_i532_warm_manifest)
+# i564: unlowered RDNA2 forms surfaced on ShaderTranslationResult and the
+# BLACKWALL_UNSUPPORTED_OPCODE_POLICY switch. Device-free; the dxil.dll
+# validation half skips when the validator is absent, as the cpu rule allows.
+blackwall_add_test(test_i564_unsupported_opcode_policy tests/test_i564_unsupported_opcode_policy.cpp)
+blackwall_enable_warnings(test_i564_unsupported_opcode_policy)
 # i584: the warm cache coverage report (schema blackwall.warm-cache-coverage/1),
 # computed from a verified warm manifest: recorded/hit/miss/corrupt states, blob
 # bytes and coverage pct, tolerating missing or corrupt blobs without aborting.
@@ -1683,6 +1688,7 @@ set_tests_properties(
     test_f57_scoped_cache_keys
     test_i531_view_heap_clamp
     test_playability_verifier
+    test_i564_unsupported_opcode_policy
     test_mesh_shader_emulate
     test_i356_offline_validation
     test_i347_structural_validators

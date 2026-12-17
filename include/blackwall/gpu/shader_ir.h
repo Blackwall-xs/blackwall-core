@@ -84,7 +84,59 @@ struct ShaderTranslationResult {
     // say why a shader was lifted the way it was instead of leaving it a mystery
     // in a driver that stopped hanging.
     bool learned_quad_fallback = false;
+    // Issue #564: the program's unlowered instructions, by name, sorted and
+    // deduplicated, copied from `rdna2::LiftReport::unsupported_opcodes`. A name
+    // here is an instruction that fell through to the lifter's conservative
+    // fallback; an empty list is a module that lowered whole, or a translation
+    // the lift cache answered: the cache stores the module bytes and not the
+    // report, the same limit `LiftReport::loop_guards` and
+    // `LiftReport::view_index_clamps` state. Under
+    // `BLACKWALL_UNSUPPORTED_OPCODE_POLICY=reject` the translation is refused
+    // with the same names in the status message and this list is still filled,
+    // so a caller learns which forms caused the refusal from the result as well
+    // as from the error.
+    std::vector<std::string> unsupported_opcodes;
 };
+
+// Issue #564: what a translation does with a program that uses an RDNA2 form
+// the lifter has no DXIL lowering for. `kDiagnose` (the default) keeps the
+// conservative zero fallback, names the forms in
+// `ShaderTranslationResult::unsupported_opcodes`, logs one line and counts the
+// program; `kReject` refuses the translation with the forms named in the
+// error, so a frame is never drawn from a partial module.
+inline constexpr const char* kUnsupportedOpcodePolicyEnv =
+    "BLACKWALL_UNSUPPORTED_OPCODE_POLICY";
+
+enum class UnsupportedOpcodePolicy : uint8_t {
+    kDiagnose = 0,
+    kReject = 1,
+};
+
+// The policy as the docs, the log line and the tests spell it:
+// "diagnose" or "reject".
+const char* UnsupportedOpcodePolicyName(UnsupportedOpcodePolicy policy) noexcept;
+
+// Parses one spelling of `BLACKWALL_UNSUPPORTED_OPCODE_POLICY`. `reject`
+// (case-insensitive) selects kReject; unset, empty, `diagnose` or any other
+// value keeps kDiagnose. A value that is neither word reports itself through
+// `out_unparseable` when the caller passes one, so a typo cannot pass for a
+// deliberate spelling.
+UnsupportedOpcodePolicy ResolveUnsupportedOpcodePolicy(const char* env_value,
+                                                        bool* out_unparseable = nullptr) noexcept;
+
+// Issue #564: what the process's translations have done with programs that use
+// an unlowered form since the counters were last reset. `diagnosed` counts
+// translations that kept the fallback and named their forms, `refused` counts
+// translations the reject policy refused. Read by the shim's `[STATS]` line and
+// by tests; process-wide and atomic, so any translation call site's work is
+// counted once per translation.
+struct ShaderUnsupportedOpcodeCounters {
+    uint64_t diagnosed = 0;
+    uint64_t refused = 0;
+};
+
+ShaderUnsupportedOpcodeCounters GetShaderUnsupportedOpcodeCounters();
+void ResetShaderUnsupportedOpcodeCounters();
 
 uint64_t HashShaderBytes(const uint8_t* data, size_t size);
 
@@ -112,6 +164,15 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
 // a pixel program with the `kImmediateExit` quad-helper fallback, and the lift
 // options are part of the cache's contract digest, so a cached module from before
 // the shader was learned is never answered for a learned one.
+//
+// Issue #564: a program that uses an instruction the lift has no DXIL lowering
+// for is answered by `BLACKWALL_UNSUPPORTED_OPCODE_POLICY`. Under `diagnose`
+// (unset, empty or any other value) the lift keeps the conservative fallback,
+// the result names the forms and one line is logged with the program digest;
+// under `reject` the translation fails with `StatusCode::UnsupportedFormat` and
+// the forms in the message. The switch is read fresh on every translation and
+// the policy is part of the lift key, so a cached module from one policy is
+// never answered for the other.
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
     ShaderTranslationResult& out_result,
