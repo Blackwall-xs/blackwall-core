@@ -776,6 +776,27 @@ endif()
 
 # ---------------------------------------------------------------------------
 # Autonomous Test Suite
+#
+# CTest label contract (issue #570). Every managed CTest target carries labels
+# from this vocabulary only; docs/TESTING.md states the contract and the local
+# commands for each set, and `python tools/check_gates.py` (G6) fails when a
+# managed target carries no valid label:
+#
+#   win32        the target is defined on Windows only (blackwall_core is a
+#                Windows library, so every blackwall_add_test target is win32)
+#   linux-safe   the target is defined on a non-Windows host and passes there
+#                with no display and no GPU
+#   cpu          audited to run and pass with no graphics adapter, no WARP
+#                device requirement and no dxil.dll dependency
+#   gpu          the GPU-capable lane: may create a D3D12 or Vulkan device or
+#                need a graphics adapter, WARP, or the Windows runner
+#   vulkan       exercises the Vulkan backend, bridge, quirk, descriptor-heap
+#                or udmabuf path
+#
+# Every target carries exactly one platform label (win32 or linux-safe) and
+# exactly one lane label (cpu or gpu). A target added through
+# blackwall_add_test defaults to "win32;gpu"; it joins the cpu lane only after
+# it is audited to the rule above, by replacing the default labels explicitly.
 # ---------------------------------------------------------------------------
 function(blackwall_add_test name src)
     add_executable(${name} ${src})
@@ -789,6 +810,9 @@ function(blackwall_add_test name src)
         BLACKWALL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
     )
     add_test(NAME ${name} COMMAND ${name})
+    # Default contract labels: Windows-only, GPU-capable lane. The audited cpu
+    # set and the Vulkan targets replace this list below.
+    set_tests_properties(${name} PROPERTIES LABELS "win32;gpu")
 endfunction()
 
 blackwall_add_test(test_version tests/test_version.cpp)
@@ -1089,6 +1113,7 @@ if(NOT WIN32)
     target_link_libraries(test_xmem_mapping_host PRIVATE Threads::Threads)
     blackwall_enable_warnings(test_xmem_mapping_host)
     add_test(NAME test_xmem_mapping_host COMMAND test_xmem_mapping_host)
+    set_tests_properties(test_xmem_mapping_host PROPERTIES LABELS "linux-safe;cpu")
     # Issue #454: the RDNA2 ISA smoke test runs as a host CPU build on Linux so
     # the opcode tables and the decoder are exercised without a GPU or a
     # Windows-only runner dependency.
@@ -1105,6 +1130,7 @@ if(NOT WIN32)
     )
     blackwall_enable_warnings(test_rdna2_cpu_host)
     add_test(NAME test_rdna2_cpu_host COMMAND test_rdna2_cpu_host)
+    set_tests_properties(test_rdna2_cpu_host PROPERTIES LABELS "linux-safe;cpu")
     # Issue #551: the CFG structuring and ISA coverage tests are host CPU tests
     # too. Both lift programs to DXIL, so they link the portable RDNA2 and DXIL
     # sources the lifter needs, built once in a shared static library so the
@@ -1143,6 +1169,7 @@ if(NOT WIN32)
     target_link_libraries(test_rdna2_cfg_host PRIVATE blackwall_rdna2_host)
     blackwall_enable_warnings(test_rdna2_cfg_host)
     add_test(NAME test_rdna2_cfg_host COMMAND test_rdna2_cfg_host)
+    set_tests_properties(test_rdna2_cfg_host PROPERTIES LABELS "linux-safe;cpu")
     add_executable(test_rdna2_isa_coverage_host EXCLUDE_FROM_ALL
         tests/test_rdna2_isa_coverage.cpp
     )
@@ -1156,6 +1183,71 @@ if(NOT WIN32)
     target_link_libraries(test_rdna2_isa_coverage_host PRIVATE blackwall_rdna2_host)
     blackwall_enable_warnings(test_rdna2_isa_coverage_host)
     add_test(NAME test_rdna2_isa_coverage_host COMMAND test_rdna2_isa_coverage_host)
+    set_tests_properties(test_rdna2_isa_coverage_host PROPERTIES LABELS "linux-safe;cpu")
+    # Issue #570: the portable Vulkan tests, built standalone for a non-Windows
+    # host with no display and no GPU. The quirks table, the descriptor-heap
+    # gate and the udmabuf plan pass with no device; the bridge translation
+    # half runs with no device and its live half records a named skip reason
+    # in the log when the host has no Vulkan device. The Linux Vulkan CI job
+    # builds these four targets by name and runs them through the vulkan label.
+    add_executable(test_vulkan_quirks_host EXCLUDE_FROM_ALL
+        tests/test_vulkan_quirks.cpp
+        src/gpu/vulkan_quirks.cpp
+    )
+    target_include_directories(test_vulkan_quirks_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_vulkan_quirks_host)
+    add_test(NAME test_vulkan_quirks_host COMMAND test_vulkan_quirks_host)
+    set_tests_properties(test_vulkan_quirks_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
+    add_executable(test_vulkan_descriptor_heap_host EXCLUDE_FROM_ALL
+        tests/test_vulkan_descriptor_heap.cpp
+        src/gpu/vulkan_descriptor_heap.cpp
+        src/gpu/vulkan_quirks.cpp
+    )
+    target_include_directories(test_vulkan_descriptor_heap_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_vulkan_descriptor_heap_host)
+    add_test(NAME test_vulkan_descriptor_heap_host COMMAND test_vulkan_descriptor_heap_host)
+    set_tests_properties(test_vulkan_descriptor_heap_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
+    add_executable(test_udmabuf_host EXCLUDE_FROM_ALL
+        tests/test_udmabuf.cpp
+        src/gpu/udmabuf.cpp
+    )
+    target_include_directories(test_udmabuf_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_udmabuf_host)
+    add_test(NAME test_udmabuf_host COMMAND test_udmabuf_host)
+    set_tests_properties(test_udmabuf_host PROPERTIES LABELS "linux-safe;cpu;vulkan")
+    # The reusable Vulkan sources are not warning-clean at -Werror on GCC (the
+    # Windows build keeps blackwall_core out of the strict set for the same
+    # reason), so this target builds without the warnings-as-errors flag.
+    add_executable(test_vulkan_bridge_host EXCLUDE_FROM_ALL
+        tests/test_vulkan_bridge.cpp
+        src/gpu/vulkan_backend.cpp
+        src/gpu/vulkan_bridge.cpp
+        src/gpu/vulkan_translate.cpp
+        src/gpu/vulkan_descriptor_heap.cpp
+        src/gpu/vulkan_quirks.cpp
+        src/gpu/frame_capture.cpp
+        src/gpu/frame_replay.cpp
+        src/gpu/barrier_scope.cpp
+        src/gpu/gpu_state_shadow.cpp
+        src/gpu/state_shadow_wiring.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_vulkan_bridge_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(test_vulkan_bridge_host PRIVATE Threads::Threads dl)
+    add_test(NAME test_vulkan_bridge_host COMMAND test_vulkan_bridge_host)
+    set_tests_properties(test_vulkan_bridge_host PROPERTIES LABELS "linux-safe;gpu;vulkan")
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
@@ -1191,7 +1283,7 @@ target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_
 blackwall_enable_warnings(test_preflight_doctor)
 blackwall_add_test(test_settings_catalog tests/test_settings_catalog.cpp)
 blackwall_enable_warnings(test_settings_catalog)
-set_tests_properties(test_settings_catalog PROPERTIES LABELS "cpu")
+set_tests_properties(test_settings_catalog PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
 blackwall_add_test(test_guest_cpu_topology tests/test_guest_cpu_topology.cpp)
@@ -1234,7 +1326,7 @@ blackwall_enable_warnings_for_source(src/gpu/present_pacing.cpp)
 # device, no audio hardware, no thread and no host clock behind it.
 blackwall_add_test(test_audio_video_sync tests/test_audio_video_sync.cpp)
 blackwall_enable_warnings(test_audio_video_sync)
-set_tests_properties(test_audio_video_sync PROPERTIES LABELS "cpu")
+set_tests_properties(test_audio_video_sync PROPERTIES LABELS "win32;cpu")
 # F79: the host-side render-pass hooks a frame's post-render work runs through,
 # with no device: the planes a frame binds, the planes each pass may touch, and
 # the HUD plane that reaches only the composite.
@@ -1360,7 +1452,7 @@ blackwall_enable_warnings(test_i564_unsupported_opcode_policy)
 # bytes and coverage pct, tolerating missing or corrupt blobs without aborting.
 blackwall_add_test(test_warm_cache_coverage tests/test_warm_cache_coverage.cpp)
 blackwall_enable_warnings(test_warm_cache_coverage)
-set_tests_properties(test_warm_cache_coverage PROPERTIES LABELS "cpu")
+set_tests_properties(test_warm_cache_coverage PROPERTIES LABELS "win32;cpu")
 # i401: what a barrier is allowed to drain. The stage scope of a full drain, the
 # scoping of a drain to the resources a list holds, the coalescing of adjacent
 # transitions, and the tracking of a depth texture apart from its colour copy are
@@ -1450,7 +1542,7 @@ blackwall_enable_warnings(test_f57_commit_headroom)
 blackwall_add_test(test_low4g_cushion tests/test_low4g_cushion.cpp)
 blackwall_enable_warnings(test_low4g_cushion)
 blackwall_enable_warnings_for_source(src/runtime/low4g_cushion.cpp)
-set_tests_properties(test_low4g_cushion PROPERTIES LABELS "cpu")
+set_tests_properties(test_low4g_cushion PROPERTIES LABELS "win32;cpu")
 if(WIN32)
     # The same static core linked into a separate DLL and into the test
     # executable: reserve through the module, release through the runner copy,
@@ -1463,7 +1555,7 @@ if(WIN32)
     blackwall_add_test(test_low4g_cushion_split tests/test_low4g_cushion_split.cpp)
     target_link_libraries(test_low4g_cushion_split PRIVATE test_low4g_cushion_module)
     blackwall_enable_warnings(test_low4g_cushion_split)
-    set_tests_properties(test_low4g_cushion_split PROPERTIES LABELS "cpu")
+    set_tests_properties(test_low4g_cushion_split PROPERTIES LABELS "win32;cpu")
 endif()
 blackwall_add_test(test_d3d12_descriptor_mirror tests/test_d3d12_descriptor_mirror.cpp)
 blackwall_enable_warnings(test_d3d12_descriptor_mirror)
@@ -1513,24 +1605,29 @@ target_include_directories(test_dxr_rt_cache PRIVATE
 )
 blackwall_add_test(test_vulkan_backend tests/test_vulkan_backend.cpp)
 target_link_libraries(test_vulkan_backend PRIVATE d3d12_xs)
+set_tests_properties(test_vulkan_backend PROPERTIES LABELS "win32;gpu;vulkan")
 # F60, scope item 4: the extension quirk table. Pure table logic: no device,
 # no loader, no Vulkan, so the same test runs wherever the library builds.
 blackwall_add_test(test_vulkan_quirks tests/test_vulkan_quirks.cpp)
 blackwall_enable_warnings(test_vulkan_quirks)
+set_tests_properties(test_vulkan_quirks PROPERTIES LABELS "win32;cpu;vulkan")
 # F60, scope item 3: the /dev/udmabuf guest-memory path. The plan and the
 # budget are pure and run everywhere; the live memfd-plus-ioctl path compiles
 # on Linux, where the CI job builds it.
 blackwall_add_test(test_udmabuf tests/test_udmabuf.cpp)
 blackwall_enable_warnings(test_udmabuf)
+set_tests_properties(test_udmabuf PROPERTIES LABELS "win32;cpu;vulkan")
 # F60, scope item 5: the descriptor-heap path's gate and heaps. Pure logic
 # over the quirk table and the slot accounting: no device behind it.
 blackwall_add_test(test_vulkan_descriptor_heap tests/test_vulkan_descriptor_heap.cpp)
 blackwall_enable_warnings(test_vulkan_descriptor_heap)
+set_tests_properties(test_vulkan_descriptor_heap PROPERTIES LABELS "win32;cpu;vulkan")
 # The command bridge: the whole-list translation of a recorded frame (pure,
 # always runs) and the same translated list on the host's own device (skipped
 # when the host has no Vulkan).
 blackwall_add_test(test_vulkan_bridge tests/test_vulkan_bridge.cpp)
 blackwall_enable_warnings(test_vulkan_bridge)
+set_tests_properties(test_vulkan_bridge PROPERTIES LABELS "win32;gpu;vulkan")
 blackwall_add_test(test_mesh_shader_emulate tests/test_mesh_shader_emulate.cpp)
 blackwall_enable_warnings(test_mesh_shader_emulate)
 blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
@@ -1707,7 +1804,7 @@ blackwall_enable_warnings(test_shader_cpu_units)
 # Rule for the "cpu" label: a labelled target runs and passes with no GPU, no
 # WARP device requirement and no dxil.dll, and is deterministic. A target that
 # hard-requires dxil.dll stays unlabelled, even when it is otherwise CPU-only.
-set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units test_guest_cpu_topology PROPERTIES LABELS "cpu")
+set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units test_guest_cpu_topology PROPERTIES LABELS "win32;cpu")
 # Issue #550: the deterministic pure-CPU shader, IR and validation targets.
 # Each one was audited against its source: it creates no D3D12 device, asks no
 # WARP and touches no host adapter. Where dxil.dll is consulted the test skips
@@ -1716,7 +1813,7 @@ set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg
 # unlabelled.
 # Issue #566: the XGameSave persistence test touches only the filesystem, so it
 # carries the cpu label as well.
-set_tests_properties(test_xgamesave_persistence PROPERTIES LABELS "cpu")
+set_tests_properties(test_xgamesave_persistence PROPERTIES LABELS "win32;cpu")
 set_tests_properties(
     test_dxil_lifted_dump
     test_pso_signature_coverage
@@ -1734,7 +1831,7 @@ set_tests_properties(
     test_rdna2_dxil_opt_mesh
     test_rdna2_as_mesh_flat
     test_rdna2_stages
-    PROPERTIES LABELS "cpu"
+    PROPERTIES LABELS "win32;cpu"
 )
 
 # F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
@@ -1845,6 +1942,7 @@ add_test(
     NAME test_boot_hello_scarlett
     COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/hello_scarlett" --mode child --headless --warp --frames 2
 )
+set_tests_properties(test_boot_hello_scarlett PROPERTIES LABELS "win32;gpu")
 # F9: the offline warm-up subcommand. The book is written here so the command has
 # a shard to plan; no shader blob is recorded, which the command reports without
 # failing.
@@ -1858,10 +1956,12 @@ add_test(
     NAME test_warm_pipeline_cache
     COMMAND $<TARGET_FILE:blackwall> warm-pipeline-cache "${CMAKE_BINARY_DIR}/warmup-book" --processes 2 --dry-run
 )
+set_tests_properties(test_warm_pipeline_cache PROPERTIES LABELS "win32;gpu")
 add_test(
     NAME test_boot_rt_showcase
     COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/rt_showcase" --mode child --headless --warp --frames 2 --rt-dump "${CMAKE_BINARY_DIR}/rt_showcase_frame.ppm"
 )
+set_tests_properties(test_boot_rt_showcase PROPERTIES LABELS "win32;gpu")
 if(WIN32)
     # Issue #563: the default boot path with no mode flag. The probe guest
     # reads its TLS slot 0, imports a console-only symbol and presents.
@@ -1869,4 +1969,5 @@ if(WIN32)
         NAME test_boot_default_interactive
         COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/default_boot_probe"
     )
+    set_tests_properties(test_boot_default_interactive PROPERTIES LABELS "win32;gpu")
 endif()
