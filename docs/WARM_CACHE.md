@@ -122,3 +122,48 @@ when the classification and the switch table drift apart.
   driver blobs and the lifted DXIL entries in the cache directory. It does
   not cover a title's own package data or a host driver cache.
 - No retail title was run; the evidence is the synthetic tests.
+
+## Warm cache coverage report
+
+Issue #584. `ComputeWarmCacheCoverage` (declared in
+`include/blackwall/gpu/warm_manifest.h`) walks one warm cache directory's
+manifest and reports how many of the pipeline states it records are backed by
+cache blobs that are present and valid, how many are missing, how many are
+corrupt, and the total bytes of the valid blobs. It tolerates missing and
+corrupt blobs without aborting: each is counted and named, never fatal.
+
+The report carries the schema `blackwall.warm-cache-coverage/1`:
+
+- `recorded_states` — pipeline records the manifest lists.
+- `hit_count` — states whose named blobs are all present and digest-clean.
+- `miss_count` — states with at least one named blob missing from the cache.
+- `corrupt_count` — states with at least one named blob present but failing
+  its kind, identity, size or digest check (and no missing blob).
+- `blob_bytes` — total bytes of the artifacts that passed their digest check.
+- `coverage_pct` — `hit_count / recorded_states` as a percentage, zero when
+  nothing was recorded.
+- `missing_or_corrupt` — the deduplicated artifact names that are missing or
+  corrupt.
+
+`FormatWarmCacheCoverageJson` renders one report as the pretty-printed JSON
+document `blackwall.warm-cache-coverage/1` names:
+
+```json
+{
+  "schema": "blackwall.warm-cache-coverage/1",
+  "recorded_states": 3,
+  "hit_count": 2,
+  "miss_count": 1,
+  "corrupt_count": 0,
+  "blob_bytes": 12288,
+  "coverage_pct": 66.666667,
+  "missing_or_corrupt": [
+    "shader-0000000000002222.bin"
+  ]
+}
+```
+
+The offline warm-up (`src/gpu/pipeline_warmup.cpp`) computes this coverage over
+the directory it verified and the title JSON writer
+(`src/bench/title_json.cpp`) embeds it under `warm_cache_coverage`, so a title
+report can state how much of its warm cache a boot could actually reuse.

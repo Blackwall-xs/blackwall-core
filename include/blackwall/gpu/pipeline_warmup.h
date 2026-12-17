@@ -69,6 +69,8 @@ struct WarmupSummary {
     // whether a whole-book warm-up wrote a fresh manifest afterwards.
     WarmManifestVerify manifest{};
     bool manifest_written = false;
+    // Issue #584: the coverage of the warm cache this warm start verified.
+    WarmCacheCoverageReport coverage{};
 };
 
 // Runs one shard of the book in `options.book_directory`. A directory with no

@@ -400,6 +400,25 @@ void WriteComparison(JsonWriter& writer, const AdapterComparison& comparison) {
     writer.CloseObject();
 }
 
+void WriteWarmCacheCoverage(JsonWriter& writer, const blackwall::gpu::WarmCacheCoverageReport& report) {
+    writer.Name("warm_cache_coverage");
+    writer.OpenObject();
+    writer.Field("schema", report.schema);
+    writer.Field("recorded_states", report.recorded_states);
+    writer.Field("hit_count", report.hit_count);
+    writer.Field("miss_count", report.miss_count);
+    writer.Field("corrupt_count", report.corrupt_count);
+    writer.Field("blob_bytes", report.blob_bytes);
+    writer.Field("coverage_pct", report.coverage_pct);
+    writer.Name("missing_or_corrupt");
+    writer.OpenArray();
+    for (const std::string& name : report.missing_or_corrupt) {
+        writer.String(name);
+    }
+    writer.CloseArray();
+    writer.CloseObject();
+}
+
 }  // namespace
 
 Status WriteTitleJson(const TitleMeasurement& measurement, std::string& out) {
@@ -435,6 +454,7 @@ Status WriteTitleJson(const TitleMeasurement& measurement, std::string& out) {
     writer.CloseArray();
     WriteComparison(writer, measurement.Compare());
     WriteStage4(writer, measurement.stage4);
+    WriteWarmCacheCoverage(writer, measurement.warm_cache_coverage);
     writer.Name("notes");
     writer.OpenArray();
     for (const std::string& note : measurement.notes) {

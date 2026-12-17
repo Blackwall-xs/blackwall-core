@@ -33,6 +33,7 @@
 
 #include "blackwall/bench/targets.h"
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 namespace blackwall::bench {
@@ -608,6 +609,10 @@ struct TitleMeasurement {
     // `EvaluateStage4`. Empty `stage4.title_id` means the run was not evaluated,
     // and the report then carries no verdict rather than a pass by default.
     Stage4Verdict stage4;
+
+    // Issue #584: the warm-cache coverage report for the directory this title
+    // ran against. Zeroed when no coverage was measured.
+    blackwall::gpu::WarmCacheCoverageReport warm_cache_coverage;
 
     // The comparison the writer reports, computed from `adapters`.
     AdapterComparison Compare() const { return CompareAdapters(adapters); }
