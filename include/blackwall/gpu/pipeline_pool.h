@@ -127,6 +127,11 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 
 // Only a plain decimal number is a wait; anything else leaves the default.
 uint32_t PipelineWaitMsFromValue(const char* value);
+
+// Issue #616: true on a thread the pool's worker loop is running, false on every
+// other thread. A compile submitted from a worker and one submitted from the
+// title's own thread are named apart by it in the stall log line.
+bool OnPipelineWorkerThread() noexcept;
 // The worker count a published value names, clamped to [1, kMaxPipelineWorkers].
 uint32_t PipelineWorkersFromValue(const char* value);
 
@@ -159,6 +164,15 @@ public:
     void Acquire();
     void Release();
 
+    // Issue #616: the same acquire, answering which of the cap's slots in
+    // [0, cap()) the caller now holds, and the matching release by index. A
+    // numbered holder counts against the same cap as an unnumbered one, and its
+    // index stays its own until `ReleaseSlot` hands it back, so a refusal can
+    // name the slot a parked compile still held. `ReleaseSlot` of an index that
+    // is not held does nothing, which makes a second release harmless.
+    uint32_t AcquireSlot();
+    void ReleaseSlot(uint32_t slot);
+
     uint32_t cap() const noexcept { return cap_; }
     uint32_t in_flight();
     uint32_t peak();
@@ -173,6 +187,8 @@ private:
     uint32_t peak_ = 0;
     uint64_t acquisitions_ = 0;
     uint64_t contended_ = 0;
+    // One flag per numbered slot, grown on the first numbered acquire.
+    std::vector<bool> slot_used_;
 };
 
 // The worker plan of one warm-up burst. The request (0 means the machine's own

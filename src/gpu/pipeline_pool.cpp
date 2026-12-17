@@ -35,6 +35,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Issue #616: the per-thread marker set by the pool's own worker threads.
+thread_local bool t_pipeline_worker = false;
+
 uint64_t MicrosSince(Clock::time_point start) {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
@@ -97,6 +100,8 @@ std::string HexKey(uint64_t key) {
 }
 
 }  // namespace
+
+bool OnPipelineWorkerThread() noexcept { return t_pipeline_worker; }
 
 uint32_t PipelineWaitMsFromValue(const char* value) {
     if (value == nullptr || value[0] == '\0') return kDefaultPipelineWaitMs;
@@ -247,6 +252,34 @@ void PipelineCompileJobGate::Acquire() {
 void PipelineCompileJobGate::Release() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (in_flight_ != 0) --in_flight_;
+    slots_cv_.notify_one();
+}
+
+uint32_t PipelineCompileJobGate::AcquireSlot() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (in_flight_ >= cap_) {
+        ++contended_;
+        slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
+    }
+    ++in_flight_;
+    ++acquisitions_;
+    if (in_flight_ > peak_) peak_ = in_flight_;
+    if (slot_used_.size() != cap_) slot_used_.assign(cap_, false);
+    // A free flag always exists here: the numbered holders are a subset of the
+    // in-flight holders, and those are below the cap.
+    uint32_t slot = 0;
+    while (slot < cap_ && slot_used_[slot]) ++slot;
+    if (slot >= cap_) slot = cap_ - 1;
+    slot_used_[slot] = true;
+    return slot;
+}
+
+void PipelineCompileJobGate::ReleaseSlot(uint32_t slot) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (slot < slot_used_.size() && slot_used_[slot]) {
+        slot_used_[slot] = false;
+        if (in_flight_ != 0) --in_flight_;
+    }
     slots_cv_.notify_one();
 }
 
@@ -474,6 +507,9 @@ struct PipelineWorkerPool::Impl {
             const ThreadPlacement placement =
                 i < plan.placements.size() ? plan.placements[i] : ThreadPlacement{};
             threads.emplace_back([this, placement, demand]() {
+                // Issue #616: the marker a bounded compile reads to name its
+                // submitter as a pool worker.
+                t_pipeline_worker = true;
                 // A null handle places the calling thread, which is this worker
                 // for its whole life.
                 ApplyThreadPlacement(placement);

@@ -1,0 +1,447 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Issue #616: the bounded compile dispatcher.
+//
+// A fake compile sink stands in for the host's CreateGraphicsPipelineState and
+// CreateComputePipelineState, so every case here is proven without a device: the
+// switch parsing and its default, a bound that returns the named refusal with
+// the compile-job slot handed back, a second submission of the same state
+// refused without a new sink call, a late answer discarded once with no slot
+// released twice and no slot handed out twice, an answer in time passed through,
+// a zero bound that runs inline on the calling thread, a throwing job answered
+// as a failed compile, and a dispatcher destroyed while a compile is still
+// parked.
+
+#include "sx_check.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <iostream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "blackwall/gpu/pipeline_stall.h"
+
+using namespace blackwall::gpu;
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+void SleepMicros(uint64_t micros) {
+    std::this_thread::sleep_for(std::chrono::microseconds(micros));
+}
+
+uint64_t MillisSince(Clock::time_point start) {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+}
+
+// Polls `done` until it answers or two seconds pass. A late answer runs on the
+// parked thread, so the test waits for it rather than assuming it has landed.
+bool WaitUntil(const std::function<bool()>& done) {
+    const Clock::time_point start = Clock::now();
+    while (!done()) {
+        if (MillisSince(start) > 5000) return false;
+        SleepMicros(1000);
+    }
+    return true;
+}
+
+// The fake compile sink: a driver call that either answers at once with a value
+// of its own, or blocks until the test releases it. `Run` is what the job's work
+// calls; `Discard` is what the job's discard hook calls for a value the caller
+// never took.
+struct FakeSink {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool blocking = false;
+    bool released = false;
+    int32_t hr = 0;
+    int payload = 0x616;
+    std::atomic<uint64_t> calls{0};
+    std::atomic<uint64_t> discards{0};
+    std::atomic<void*> discarded{nullptr};
+    std::atomic<std::thread::id> caller_thread{};
+
+    FakeSink() = default;
+    FakeSink(const FakeSink&) = delete;
+    FakeSink& operator=(const FakeSink&) = delete;
+
+    PipelineCompileAnswer Run() {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        caller_thread.store(std::this_thread::get_id());
+        if (blocking) {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [this]() { return released; });
+        }
+        PipelineCompileAnswer answer;
+        answer.hr = hr;
+        answer.value = hr == 0 ? static_cast<void*>(&payload) : nullptr;
+        return answer;
+    }
+
+    void Discard(void* value) {
+        discarded.store(value);
+        discards.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void Release() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+PipelineCompileDispatcher::Job MakeJob(FakeSink& sink) {
+    PipelineCompileDispatcher::Job job;
+    job.work = [&sink]() { return sink.Run(); };
+    job.discard = [&sink](void* value) { sink.Discard(value); };
+    return job;
+}
+
+// The environment spellings, the default that leaves the bound off, and the
+// named refusal the refusal path returns.
+void TheSwitchParsesAndDefaultsOff() {
+    // The constants go through locals on purpose: comparing two constants is a
+    // C4127 warning under the warnings policy.
+    uint32_t default_bound = kDefaultPipelineStallMs;
+    uint32_t ceiling = kMaxPipelineStallMs;
+    uint32_t refusal_bits = kPipelineCompileStalledHrBits;
+    int32_t refusal_hr = kPipelineCompileStalledHr;
+    SX_REQUIRE(default_bound == 0u);
+    SX_REQUIRE(PipelineStallMsFromValue(nullptr) == default_bound);
+    SX_REQUIRE(PipelineStallMsFromValue("") == default_bound);
+    SX_REQUIRE(PipelineStallMsFromValue("0") == default_bound);
+    SX_REQUIRE(PipelineStallMsFromValue("250") == 250u);
+    SX_REQUIRE(PipelineStallMsFromValue("60000") == ceiling);
+    SX_REQUIRE(PipelineStallMsFromValue("60001") == default_bound);
+    SX_REQUIRE(PipelineStallMsFromValue("abc") == default_bound);
+    SX_REQUIRE(PipelineStallMsFromValue("25x") == default_bound);
+    SX_REQUIRE(PipelineStallMsFromValue("-5") == default_bound);
+    // SEVERITY_ERROR | FACILITY_ITF | 0x0616, the named refusal.
+    SX_REQUIRE(refusal_bits == 0x80040616u);
+    SX_REQUIRE(refusal_hr == static_cast<int32_t>(0x80040616u));
+    SX_REQUIRE(std::string(PipelineCompileRoleName(PipelineCompileRole::kCaller)) == "caller");
+    SX_REQUIRE(std::string(PipelineCompileRoleName(PipelineCompileRole::kWorker)) == "worker");
+}
+
+// The bound: the caller stops waiting at the switch's value with the named
+// refusal, the gate slot comes back, the hook sees one line, and a second
+// submission of the same state is refused with no new sink call.
+void TheBoundRefusesAndHandsTheSlotBack() {
+    PipelineCompileJobGate gate(2);
+    FakeSink sink;
+    sink.blocking = true;
+    struct StallCall {
+        uint64_t state = 0;
+        uint32_t wait_ms = 0;
+        uint32_t slot = 0;
+        PipelineCompileRole role = PipelineCompileRole::kCaller;
+    };
+    std::mutex hook_mutex;
+    std::vector<StallCall> stalls;
+    PipelineCompileDispatcher dispatcher(
+        gate, PipelineCompileDispatcher::Hooks{
+                  [&](uint64_t state, uint32_t wait_ms, uint32_t slot, PipelineCompileRole role) {
+                      std::lock_guard<std::mutex> lock(hook_mutex);
+                      StallCall call;
+                      call.state = state;
+                      call.wait_ms = wait_ms;
+                      call.slot = slot;
+                      call.role = role;
+                      stalls.push_back(call);
+                  }});
+
+    const uint64_t state = 0x6160a5a5ull;
+    const Clock::time_point start = Clock::now();
+    const PipelineCompileDispatcher::Result first =
+        dispatcher.Run(state, 50, MakeJob(sink), PipelineCompileRole::kCaller);
+    const uint64_t elapsed_ms = MillisSince(start);
+
+    SX_REQUIRE(first.stalled);
+    SX_REQUIRE(!first.refused_before);
+    SX_REQUIRE(!first.ok());
+    SX_REQUIRE(first.hr == kPipelineCompileStalledHr);
+    SX_REQUIRE(first.value == nullptr);
+    SX_REQUIRE(first.wait_ms == 50u);
+    SX_REQUIRE(first.slot < gate.cap());
+    SX_REQUIRE(elapsed_ms >= 40u);
+    SX_REQUIRE(elapsed_ms < 5000u);
+    // The sink started on the job's own thread, not on this one.
+    SX_REQUIRE(sink.calls.load() == 1u);
+    SX_REQUIRE(sink.caller_thread.load() != std::this_thread::get_id());
+    // No slot leak: the gate slot came back and the whole width is free.
+    SX_REQUIRE(gate.in_flight() == 0u);
+    const PipelineStallStats after_first = dispatcher.Stats();
+    SX_REQUIRE(after_first.bounded == 1u);
+    SX_REQUIRE(after_first.completed == 0u);
+    SX_REQUIRE(after_first.stalled == 1u);
+    SX_REQUIRE(after_first.parked_threads == 1u);
+    SX_REQUIRE(after_first.slot_handovers == 1u);
+    SX_REQUIRE(after_first.late == 0u);
+    SX_REQUIRE(dispatcher.IsStalled(state));
+    {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        SX_REQUIRE(stalls.size() == 1u);
+        SX_REQUIRE(stalls[0].state == state);
+        SX_REQUIRE(stalls[0].wait_ms == 50u);
+        SX_REQUIRE(stalls[0].slot == first.slot);
+        SX_REQUIRE(stalls[0].role == PipelineCompileRole::kCaller);
+    }
+
+    // The same state again: refused before any thread or sink call, whatever
+    // the role it is asked from.
+    const PipelineCompileDispatcher::Result second =
+        dispatcher.Run(state, 50, MakeJob(sink), PipelineCompileRole::kWorker);
+    SX_REQUIRE(second.refused_before);
+    SX_REQUIRE(!second.stalled);
+    SX_REQUIRE(!second.ok());
+    SX_REQUIRE(second.hr == kPipelineCompileStalledHr);
+    SX_REQUIRE(second.value == nullptr);
+    SX_REQUIRE(sink.calls.load() == 1u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    SX_REQUIRE(dispatcher.Stats().refused == 1u);
+    SX_REQUIRE(dispatcher.Stats().bounded == 1u);
+    {
+        std::lock_guard<std::mutex> lock(hook_mutex);
+        SX_REQUIRE(stalls.size() == 1u);
+    }
+
+    // Let the parked compile answer now. Its value is discarded once, the gate
+    // does not lose a second slot, and the answer is counted as late.
+    sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return dispatcher.Stats().late == 1u; }));
+    SX_REQUIRE(sink.discards.load() == 1u);
+    SX_REQUIRE(sink.discarded.load() == static_cast<void*>(&sink.payload));
+    SX_REQUIRE(gate.in_flight() == 0u);
+    SX_REQUIRE(dispatcher.Stats().parked_threads == 1u);
+    SX_REQUIRE(dispatcher.Stats().slot_handovers == 1u);
+}
+
+// The late answer must not free a slot a later compile is holding under the
+// same index, and must not free its own twice. A second job is parked on the
+// slot the handover returned; releasing the first sink must leave exactly one
+// slot in flight and must not hand the same index out twice.
+void ALateAnswerLeavesAnotherJobsSlotAlone() {
+    PipelineCompileJobGate gate(2);
+    FakeSink first_sink;
+    first_sink.blocking = true;
+    FakeSink second_sink;
+    second_sink.blocking = true;
+    PipelineCompileDispatcher dispatcher(gate);
+
+    const uint64_t first_state = 0x61600001ull;
+    const uint64_t second_state = 0x61600002ull;
+    const PipelineCompileDispatcher::Result first =
+        dispatcher.Run(first_state, 30, MakeJob(first_sink), PipelineCompileRole::kCaller);
+    SX_REQUIRE(first.stalled);
+    SX_REQUIRE(gate.in_flight() == 0u);
+
+    // The second job takes the slot the handover returned and stays parked
+    // inside its sink.
+    PipelineCompileDispatcher::Result second;
+    std::thread second_caller([&]() {
+        second = dispatcher.Run(second_state, 5000, MakeJob(second_sink),
+                                PipelineCompileRole::kWorker);
+    });
+    SX_REQUIRE(WaitUntil([&]() {
+        return second_sink.calls.load() == 1u && gate.in_flight() == 1u;
+    }));
+    SX_REQUIRE(gate.in_flight() == 1u);
+
+    // The first parked compile answers now: it must discard its value and
+    // release nothing, because the slot is the second job's.
+    first_sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return dispatcher.Stats().late == 1u; }));
+    SX_REQUIRE(first_sink.discards.load() == 1u);
+    SX_REQUIRE(second_sink.discards.load() == 0u);
+    SX_REQUIRE(gate.in_flight() == 1u);
+
+    // The first job held slot 0 and the second job took it from the handover,
+    // so the one free slot is index 1. A probe must get that index: a duplicate
+    // of the held one would mean the late answer freed the wrong slot.
+    const uint32_t probe = gate.AcquireSlot();
+    SX_REQUIRE(probe == 1u);
+    SX_REQUIRE(gate.in_flight() == 2u);
+    gate.ReleaseSlot(probe);
+    SX_REQUIRE(gate.in_flight() == 1u);
+
+    // The second job answers in time: its value is handed back and the slot
+    // released exactly once.
+    second_sink.Release();
+    second_caller.join();
+    SX_REQUIRE(second.ok());
+    SX_REQUIRE(second.hr == 0);
+    SX_REQUIRE(second.value == static_cast<void*>(&second_sink.payload));
+    SX_REQUIRE(second_sink.discards.load() == 0u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    const PipelineStallStats stats = dispatcher.Stats();
+    SX_REQUIRE(stats.completed == 1u);
+    SX_REQUIRE(stats.stalled == 1u);
+    SX_REQUIRE(stats.late == 1u);
+    SX_REQUIRE(stats.parked_threads == 1u);
+}
+
+// An answer that arrives inside the bound is handed back with its slot, the
+// driver's own HRESULT included, and nothing is discarded.
+void AnAnswerInTimeIsHandedBack() {
+    PipelineCompileJobGate gate(1);
+    FakeSink sink;
+    PipelineCompileDispatcher dispatcher(gate);
+    const PipelineCompileDispatcher::Result ready =
+        dispatcher.Run(0x61600010ull, 5000, MakeJob(sink), PipelineCompileRole::kCaller);
+    SX_REQUIRE(ready.ok());
+    SX_REQUIRE(!ready.stalled);
+    SX_REQUIRE(!ready.refused_before);
+    SX_REQUIRE(ready.hr == 0);
+    SX_REQUIRE(ready.value == static_cast<void*>(&sink.payload));
+    SX_REQUIRE(ready.slot == 0u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    SX_REQUIRE(sink.calls.load() == 1u);
+    SX_REQUIRE(sink.discards.load() == 0u);
+    const PipelineStallStats stats = dispatcher.Stats();
+    SX_REQUIRE(stats.completed == 1u);
+    SX_REQUIRE(stats.stalled == 0u);
+    SX_REQUIRE(stats.parked_threads == 0u);
+    SX_REQUIRE(stats.late == 0u);
+    SX_REQUIRE(!dispatcher.IsStalled(0x61600010ull));
+
+    // A driver refusal inside the bound is the job's own answer, not the
+    // dispatcher's refusal, and it is not recorded as stalled.
+    FakeSink refusing;
+    refusing.hr = static_cast<int32_t>(0x80070057u);
+    const PipelineCompileDispatcher::Result refused =
+        dispatcher.Run(0x61600011ull, 5000, MakeJob(refusing), PipelineCompileRole::kWorker);
+    SX_REQUIRE(refused.ok());
+    SX_REQUIRE(refused.hr == refusing.hr);
+    SX_REQUIRE(refused.value == nullptr);
+    SX_REQUIRE(!dispatcher.IsStalled(0x61600011ull));
+    SX_REQUIRE(gate.in_flight() == 0u);
+}
+
+// A zero bound is the unbounded call: the work runs inline on the calling
+// thread, no job thread is parked, and the slot still comes back.
+void AZeroBoundRunsInlineOnTheCaller() {
+    PipelineCompileJobGate gate(1);
+    PipelineCompileDispatcher dispatcher(gate);
+    std::atomic<std::thread::id> ran_on{};
+    int payload = 0x617;
+    PipelineCompileDispatcher::Job job;
+    job.work = [&]() -> PipelineCompileAnswer {
+        ran_on.store(std::this_thread::get_id());
+        PipelineCompileAnswer answer;
+        answer.hr = 0;
+        answer.value = &payload;
+        return answer;
+    };
+    const PipelineCompileDispatcher::Result result =
+        dispatcher.Run(0x61600020ull, 0, std::move(job), PipelineCompileRole::kCaller);
+    SX_REQUIRE(result.ok());
+    SX_REQUIRE(result.wait_ms == 0u);
+    SX_REQUIRE(result.value == &payload);
+    SX_REQUIRE(ran_on.load() == std::this_thread::get_id());
+    SX_REQUIRE(gate.in_flight() == 0u);
+    const PipelineStallStats stats = dispatcher.Stats();
+    SX_REQUIRE(stats.completed == 1u);
+    SX_REQUIRE(stats.parked_threads == 0u);
+}
+
+// A job that throws is a failed compile, not a terminated process, and its
+// slot still comes back.
+void AThrowingJobIsAFailedAnswer() {
+    PipelineCompileJobGate gate(1);
+    PipelineCompileDispatcher dispatcher(gate);
+    volatile bool boom = true;
+    PipelineCompileDispatcher::Job job;
+    job.work = [&boom]() -> PipelineCompileAnswer {
+        if (boom) throw std::runtime_error("the compile threw");
+        return PipelineCompileAnswer{};
+    };
+    const PipelineCompileDispatcher::Result result =
+        dispatcher.Run(0x61600030ull, 5000, std::move(job), PipelineCompileRole::kCaller);
+    SX_REQUIRE(result.ok());
+    SX_REQUIRE(result.hr == static_cast<int32_t>(0x80004005u));
+    SX_REQUIRE(result.value == nullptr);
+    SX_REQUIRE(gate.in_flight() == 0u);
+}
+
+// The worker role reaches the hook. The barrier is the path the shim reads to
+// tell a pool worker's compile from the title's own.
+void TheWorkerRoleReachesTheHook() {
+    PipelineCompileJobGate gate(1);
+    FakeSink sink;
+    sink.blocking = true;
+    std::atomic<int> seen_role{-1};
+    std::atomic<uint32_t> seen_wait{0};
+    PipelineCompileDispatcher dispatcher(
+        gate, PipelineCompileDispatcher::Hooks{
+                  [&](uint64_t /*state*/, uint32_t wait_ms, uint32_t /*slot*/,
+                      PipelineCompileRole role) {
+                      seen_wait.store(wait_ms);
+                      seen_role.store(role == PipelineCompileRole::kWorker ? 1 : 0);
+                  }});
+    const PipelineCompileDispatcher::Result result =
+        dispatcher.Run(0x61600040ull, 20, MakeJob(sink), PipelineCompileRole::kWorker);
+    SX_REQUIRE(result.stalled);
+    SX_REQUIRE(seen_role.load() == 1);
+    SX_REQUIRE(seen_wait.load() == 20u);
+    sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return sink.discards.load() == 1u; }));
+    SX_REQUIRE(gate.in_flight() == 0u);
+}
+
+// The parked thread holds the last reference to the job's shared state, so a
+// dispatcher destroyed before the sink is released is safe: the late answer is
+// still discarded once and no lock of the dispatcher is touched.
+void TheDispatcherMayGoBeforeTheParkedAnswer() {
+    PipelineCompileJobGate gate(1);
+    FakeSink sink;
+    sink.blocking = true;
+    uint32_t stalled_slot = gate.cap();
+    {
+        PipelineCompileDispatcher dispatcher(gate);
+        const PipelineCompileDispatcher::Result result =
+            dispatcher.Run(0x61600050ull, 20, MakeJob(sink), PipelineCompileRole::kCaller);
+        SX_REQUIRE(result.stalled);
+        stalled_slot = result.slot;
+    }
+    // The dispatcher is gone; the gate slot was already handed back.
+    SX_REQUIRE(stalled_slot < gate.cap());
+    SX_REQUIRE(gate.in_flight() == 0u);
+    sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return sink.discards.load() == 1u; }));
+    SX_REQUIRE(sink.discards.load() == 1u);
+    SX_REQUIRE(sink.discarded.load() == static_cast<void*>(&sink.payload));
+    SX_REQUIRE(gate.in_flight() == 0u);
+    // The slot is still usable afterwards: the gate's width is whole.
+    const uint32_t slot = gate.AcquireSlot();
+    SX_REQUIRE(slot < gate.cap());
+    SX_REQUIRE(gate.in_flight() == 1u);
+    gate.ReleaseSlot(slot);
+    SX_REQUIRE(gate.in_flight() == 0u);
+}
+
+}  // namespace
+
+int main() {
+    TheSwitchParsesAndDefaultsOff();
+    TheBoundRefusesAndHandsTheSlotBack();
+    ALateAnswerLeavesAnotherJobsSlotAlone();
+    AnAnswerInTimeIsHandedBack();
+    AZeroBoundRunsInlineOnTheCaller();
+    AThrowingJobIsAFailedAnswer();
+    TheWorkerRoleReachesTheHook();
+    TheDispatcherMayGoBeforeTheParkedAnswer();
+    std::cout << "[test_i616_pipeline_compile_stall] all checks passed\n";
+    return 0;
+}
