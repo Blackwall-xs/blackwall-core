@@ -7,9 +7,9 @@
 // What is checked here, all device-free:
 //  * the probe: the effective limit a published BLACKWALL_DESCRIPTOR_HOST_LIMIT
 //    value names (default 1,000,000, floor 64, an unusable value keeps the
-//    default), the null slot at limit - 1, the one log line naming the
-//    effective limit, and that the process probe resolves once and moves when
-//    the switch is republished;
+//    default), the null slot at limit - 1 with the typed null bank below it,
+//    the one log line naming the effective limit, and that the process probe
+//    resolves once and moves when the switch is republished;
 //  * the clamp: a computed heap index (`dx.op.createHandleFromHeap`, the
 //    waterfall path) is clamped to the heap's null slot and the module
 //    validates with dxil.dll; a computed table index
@@ -17,10 +17,10 @@
 //    descriptor and validates; a statically indexed program emits no clamp
 //    and its module is byte for byte the same under two limits;
 //  * the heap ceiling: `PlanConsoleDescriptorHeap` builds any shader-visible
-//    view or sampler heap above the effective limit at the limit with its null
-//    slot at limit - 1 and a mirror pool of limit - 1 slots, whether or not the
-//    mirror switch is armed, and a DescriptorMirror over that pool never hands
-//    out the null slot;
+//    view or sampler heap above the effective limit at the limit with its
+//    five-slot typed null bank (the generic null at limit - 1) and a mirror
+//    pool of limit - 5 slots, whether or not the mirror switch is armed, and a
+//    DescriptorMirror over that pool never hands out a bank slot;
 //  * the cache key: the probed limit is folded into LiftOptionsDigest and the
 //    combined lift key, and an in-memory LiftCache entry written under one
 //    limit is a miss under another.
@@ -656,16 +656,17 @@ int main() {
 
     // 8. Issue #531: the effective limit is a ceiling on every shader-visible
     //    view or sampler heap. The plan is the device-free rule both shim heap
-    //    paths call: a heap above the limit is built at the limit with its null
-    //    slot at limit - 1 and a mirror pool of limit - 1 slots, whether or not
-    //    BLACKWALL_DESCRIPTOR_MIRROR is armed.
+    //    paths call: a heap above the limit is built at the limit with its typed
+    //    null bank in the top five slots (issue #583) and a mirror pool of
+    //    limit - 5 slots, whether or not BLACKWALL_DESCRIPTOR_MIRROR is armed.
     {
         const uint32_t default_limit = blackwall::gpu::kDefaultHostDescriptorLimit;
         const uint32_t floor_limit = blackwall::gpu::kMinHostDescriptorPool;
 
         // A 2,000,000-slot shader-visible view heap on a non-Intel adapter
         // (adapter ceiling 0) with the mirror switch off: still built at the
-        // limit, never whole, with the null slot and pool at limit - 1.
+        // limit, never whole, with the bank at limit - 5 to limit - 1 and the
+        // pool at limit - 5.
         const ConsoleDescriptorHeapPlan big =
             PlanConsoleDescriptorHeap(2000000u, true, true, false, default_limit, 0u);
         I531_CHECK(big.mirrored);

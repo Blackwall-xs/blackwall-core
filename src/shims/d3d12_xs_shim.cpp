@@ -1806,8 +1806,9 @@ void WriteNullDescriptorBank(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE ty
 }
 
 // Issue #583: the format family a UAV null is typed with: the float formats the
-// shim already classified as float, the typedbuffer formats as raw, everything
-// else as uint. Unknown formats keep the uint form they had under F56.
+// shim already classified as float, the typeless formats and a structure
+// stride as raw, everything else as uint. A DXGI_FORMAT_UNKNOWN descriptor is
+// the raw form, as the raw console UAV path already wrote it under F56.
 blackwall::gpu::DescriptorSlotKind UavSlotKindOfFormat(uint32_t format,
                                                        uint32_t structure_stride,
                                                        uint32_t view_dimension) {
@@ -17454,8 +17455,6 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
             return 0;  // the pool had no slot to give; the write is refused
         }
-        NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
-                              blackwall::gpu::DescriptorSlotKind::ShaderResource);
         // F27: a guest buffer view whose byte range runs past 4 GiB has no element
         // form, so on a device that does not create byte-offset views it is
         // written as a null SRV rather than as a view the driver removes the
@@ -17470,6 +17469,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
             const uint64_t byte_size = static_cast<uint64_t>(d->Buffer.NumElements) * element_bytes;
             if (byte_offset + byte_size > blackwall::gpu::kMaxElementBufferViewBytes) {
                 WriteNullBufferSrv(obj->pc_device, static_cast<uint32_t>(d->Format), stride, h);
+                NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                                      blackwall::gpu::DescriptorSlotKind::ShaderResource);
                 return 0;
             }
         }
@@ -17607,6 +17608,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         } else {
             obj->pc_device->CreateShaderResourceView(pc_res, out, h);
         }
+        // Issue #583: the slot is recorded only after a view was written into
+        // it; the F71 refusal above returns before this and leaves the side
+        // table untouched for the slot the write did not replace.
+        NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                              blackwall::gpu::DescriptorSlotKind::ShaderResource);
     }
 #endif
     return 0;
@@ -20848,7 +20854,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     // nothing is written and the host is not asked to write over memory it
     // does not own.
     if (!IsKnownDescriptorHandle(h)) return 0;
-    if (!TranslateMirroredDescriptorHandle(h)) return 0;
+    XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+    uint32_t mirrored_slot = 0;
+    if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) return 0;
     // The stand-in until the console sampler block is decoded: linear wrap,
     // the least surprising filter a title's fallback texture path expects.
     D3D12_SAMPLER_DESC desc{};
@@ -20861,6 +20869,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     desc.MinLOD = 0.0f;
     desc.MaxLOD = D3D12_FLOAT32_MAX;
     obj->pc_device->CreateSampler(&desc, h);
+    // Issue #583: a sampler written through the Xbox sampler entry is recorded
+    // like the console sampler write, so the side table does not read stale.
+    NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                          blackwall::gpu::DescriptorSlotKind::Sampler);
     return 0;
 #else
     (void)pDesc; (void)record;
@@ -24867,8 +24879,34 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
     switch (decoded.kind) {
         case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer: {
             D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
-            d.BufferLocation = plan.cbv.buffer_location;
-            d.SizeInBytes = plan.cbv.size_in_bytes;
+            // A console constant buffer view names a console address, which is
+            // not a host GPU address. When the address falls inside a host
+            // resource registered through D3D12XboxRegisterResourceRange the
+            // view is placed on that resource's own GPU address, clamped to the
+            // bytes the resource has left there. An address no host resource
+            // backs becomes the canonical null CBV, the same view the COM
+            // CreateConstantBufferView path serves (I295); the debug layer
+            // fails the process on a CBV naming an unmapped GPU address.
+            void* cbv_resource = nullptr;
+            uint64_t cbv_offset = 0;
+            if (LookupResourceRange(dev, decoded.address, cbv_resource, cbv_offset) &&
+                cbv_resource != nullptr) {
+                auto* host_buffer = static_cast<ID3D12Resource*>(cbv_resource);
+                const D3D12_RESOURCE_DESC host_desc = host_buffer->GetDesc();
+                const uint64_t host_va = host_buffer->GetGPUVirtualAddress();
+                if (host_va != 0 && host_desc.Width > cbv_offset) {
+                    uint64_t size = plan.cbv.size_in_bytes;
+                    const uint64_t remaining = host_desc.Width - cbv_offset;
+                    if (size > remaining) size = remaining;
+                    size -= size % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+                    const uint64_t location = host_va + cbv_offset;
+                    if (size >= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT &&
+                        location % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0u) {
+                        d.BufferLocation = location;
+                        d.SizeInBytes = static_cast<uint32_t>(size);
+                    }
+                }
+            }
             native_dev->CreateConstantBufferView(&d, handle);
             break;
         }

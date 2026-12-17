@@ -750,10 +750,17 @@ void DescriptorMirror::NoteBinding(uint32_t console_slot, uint64_t resource_toke
         resources_released_.fetch_add(1, std::memory_order_relaxed);
     }
     if (null_kind != DescriptorUavKind::None) {
-        slot_kind_[host_slot].store(
-            static_cast<uint8_t>(DescriptorSlotKindOfUavKind(null_kind)),
-            std::memory_order_release);
-        kind_updates_.fetch_add(1, std::memory_order_relaxed);
+        // Issue #583: a NoteSlotKind call for the same write already recorded
+        // the kind, so the UAV form is written and counted only when it
+        // changes; one write records one kind update.
+        const DescriptorSlotKind kind = DescriptorSlotKindOfUavKind(null_kind);
+        const DescriptorSlotKind current = static_cast<DescriptorSlotKind>(
+            slot_kind_[host_slot].load(std::memory_order_acquire));
+        if (current != kind) {
+            slot_kind_[host_slot].store(static_cast<uint8_t>(kind),
+                                        std::memory_order_release);
+            kind_updates_.fetch_add(1, std::memory_order_relaxed);
+        }
     } else {
         // A None clears a stale UAV type; a CBV, SRV or sampler kind recorded
         // by NoteSlotKind is wider than the F56 form and stays.

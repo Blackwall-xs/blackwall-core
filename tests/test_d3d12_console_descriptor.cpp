@@ -893,6 +893,11 @@ int TestBulkDescriptorCopyThroughMirror() {
 
     SX_CHECK_EQ(CallComSlot(heap, kComSlotRelease), 0);
     SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
+    // The device is released here so no live device is left in the process
+    // when the typed-null test below enables the debug layer: enabling it while
+    // another device is alive makes the next WARP creation fail with
+    // DXGI_ERROR_DEVICE_REMOVED.
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     return 0;
 }
 
@@ -1094,7 +1099,7 @@ int TestOversizedBufferSrvIsSanitized() {
 
 // ---------------------------------------------------------------------------
 // Issue #583: the per-slot kind side table and the typed null bank, live on
-// WARP with the debug layer on.
+// WARP, with the host debug layer requested through the shim device path.
 // ---------------------------------------------------------------------------
 //
 // A mirrored heap is created at the 64-slot limit the environment publishes and
@@ -1103,13 +1108,47 @@ int TestOversizedBufferSrvIsSanitized() {
 // The mirror's side table records each kind (KindUpdates), a fill past the pool
 // recycles slots and reports the stale kinds cleared with them (KindClears).
 // The typed null SRV at console slot 1 is then bound as a one-entry root SRV
-// table and read by a real compute shader on WARP with the debug layer enabled:
-// the shader reads zeros and the debug layer stores no error or corruption.
+// table and read by a real compute shader on WARP.
+//
+// Debug layer: the test asks the host for the debug layer (D3D12GetDebugInterface
+// then EnableDebugLayer) before the synthetic device exists and passes
+// ProcessDebugFlags = 1 so the shim device path forwards the same request to
+// D3D12Backend::Initialize. The device then exposes an ID3D12InfoQueue, and the
+// assertion below fails on any stored error or corruption message caused by the
+// typed null read. Only on a host where D3D12GetDebugInterface fails (the
+// Graphics Tools debug layer is not installed) does the test skip the
+// assertion, and it prints the HRESULT. The debug layer is enabled for this
+// last test alone, after the earlier tests have finished: once enabled it stays
+// on for the whole process, and enabling it while another device is alive makes
+// the next WARP creation fail with DXGI_ERROR_DEVICE_REMOVED.
 int TestTypedNullBankAndSideTable() {
+    // Ask for the debug layer before any device is created in this process.
+    HRESULT debug_hr = E_FAIL;
+    bool debug_requested = false;
+    {
+        ID3D12Debug* debug_ctrl = nullptr;
+        debug_hr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug_ctrl));
+        if (SUCCEEDED(debug_hr) && debug_ctrl != nullptr) {
+            debug_ctrl->EnableDebugLayer();
+            debug_ctrl->Release();
+            debug_requested = true;
+        } else if (debug_ctrl != nullptr) {
+            debug_ctrl->Release();
+        }
+        if (!debug_requested) {
+            std::cerr << "[test_d3d12_console_descriptor] debug layer unavailable: "
+                         "D3D12GetDebugInterface returned 0x"
+                      << std::hex << static_cast<unsigned long>(debug_hr) << std::dec
+                      << " (Graphics Tools debug layer not installed on this host); the "
+                         "typed null read runs on WARP without the debug-error assertion\n";
+        }
+    }
+
     uint64_t device = 0;
     D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
     params.Version = 1;
     params.PreferWarp = 1;
+    params.ProcessDebugFlags = debug_requested ? D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG : 0u;
     SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
     SX_CHECK(device != 0);
 
@@ -1119,11 +1158,16 @@ int TestTypedNullBankAndSideTable() {
     auto* native_device = static_cast<ID3D12Device*>(native);
 
     // The debug layer's queue is drained after creation so only messages this
-    // test causes are judged. A host without the debug layer has no queue and
-    // the error assertion is reported as skipped.
+    // test causes are judged. When the debug layer was requested the queue must
+    // be there: its absence is a failure, not a skip.
     ID3D12InfoQueue* info_queue = nullptr;
-    const bool debug_layer =
+    const bool info_queue_present =
         SUCCEEDED(native_device->QueryInterface(IID_PPV_ARGS(&info_queue))) && info_queue != nullptr;
+    if (debug_requested && !info_queue_present) {
+        std::cerr << "[test_d3d12_console_descriptor] FAILED: the debug layer was enabled "
+                     "but the device exposes no ID3D12InfoQueue\n";
+        return 1;
+    }
     if (info_queue != nullptr) {
         info_queue->ClearStoredMessages();
     }
@@ -1231,7 +1275,7 @@ int TestTypedNullBankAndSideTable() {
         SX_CHECK_EQ(out[i], 0u);
     }
 
-    if (debug_layer && info_queue != nullptr) {
+    if (info_queue != nullptr) {
         const UINT64 stored = info_queue->GetNumStoredMessages();
         uint32_t errors = 0;
         for (UINT64 i = 0; i < stored; ++i) {
@@ -1249,11 +1293,12 @@ int TestTypedNullBankAndSideTable() {
         }
         if (errors != 0u) {
             info_queue->Release();
-            SX_CHECK_EQ(errors, 0u);
+            std::cerr << "[test_d3d12_console_descriptor] FAILED: debug layer stored "
+                      << errors << " error or corruption message(s) for the typed null read\n";
+            return 1;
         }
-    } else {
-        std::cout << "[test_d3d12_console_descriptor] debug layer unavailable; "
-                     "typed null read ran without validation\n";
+        std::cout << "[test_d3d12_console_descriptor] debug layer on: "
+                  << stored << " stored message(s) drained, 0 error or corruption\n";
     }
     if (info_queue != nullptr) info_queue->Release();
 

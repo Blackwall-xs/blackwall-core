@@ -492,9 +492,11 @@ public:
     // `kNoKeptDescriptorResource` records a null view. A different nonzero token
     // overwriting the slot reports the old one through `TakeReleasedResources`,
     // so the caller releases the reference at the moment the descriptor stops
-    // naming it. Issue #583: the UAV forms update the slot-kind side table, and
-    // a `None` clears a stale UAV kind without disturbing a CBV, SRV or sampler
-    // kind a NoteSlotKind call recorded.
+    // naming it. Issue #583: the UAV forms update the slot-kind side table when
+    // the recorded kind differs (one write records one kind update even when a
+    // NoteSlotKind call already recorded the same kind), and a `None` clears a
+    // stale UAV kind without disturbing a CBV, SRV or sampler kind a
+    // NoteSlotKind call recorded.
     void NoteBinding(uint32_t console_slot, uint64_t resource_token,
                      DescriptorUavKind null_kind);
 
