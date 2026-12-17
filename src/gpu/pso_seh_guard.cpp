@@ -42,6 +42,18 @@ constexpr uint32_t kLoggedAddresses = 32;
 uint64_t g_logged_addresses[kLoggedAddresses] = {};
 uint32_t g_logged_count = 0;
 
+// Case-insensitive comparison against one lower-case word, whole string only.
+bool MatchesWord(const char* value, const char* word) {
+    if (value == nullptr || word == nullptr) return false;
+    size_t i = 0;
+    for (; value[i] != '\0' && word[i] != '\0'; ++i) {
+        char c = value[i];
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        if (c != word[i]) return false;
+    }
+    return value[i] == '\0' && word[i] == '\0';
+}
+
 void CopyText(char* destination, size_t capacity, const char* source) {
     if (destination == nullptr || capacity == 0) return;
     destination[0] = '\0';
@@ -144,12 +156,19 @@ void RecordFault(uint32_t exception_code, uint64_t fault_address, const char* wh
 // `RecordFault` after the guarded call has returned.
 static long BwPsoCaptureFaultOf(struct _EXCEPTION_POINTERS* information, uint32_t* exception_code,
                                uint64_t* fault_address) {
-    if (information != nullptr && information->ExceptionRecord != nullptr) {
-        if (exception_code != nullptr) *exception_code = information->ExceptionRecord->ExceptionCode;
-        if (fault_address != nullptr) {
-            *fault_address =
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(information->ExceptionRecord->ExceptionAddress));
-        }
+    if (information == nullptr || information->ExceptionRecord == nullptr) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const uint32_t code = information->ExceptionRecord->ExceptionCode;
+    // Only the access-violation class is the driver compiler fault this guard
+    // contains. Any other exception is handed on to the process's own handlers.
+    if (BwPsoGuardHandlesCode(code) == 0) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (exception_code != nullptr) *exception_code = code;
+    if (fault_address != nullptr) {
+        *fault_address =
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(information->ExceptionRecord->ExceptionAddress));
     }
     return EXCEPTION_EXECUTE_HANDLER;
 }
@@ -182,6 +201,37 @@ extern "C" long BW_PSO_SEH_CALL BwPsoGuardedCompile(BwPsoCompileBody body, void*
         RecordFault(exception_code, fault_address, what, state_digest, shader_hash, out_fault);
     }
     return result;
+}
+
+extern "C" int32_t BW_PSO_SEH_CALL BwPsoGuardHandlesCode(uint32_t exception_code) {
+    // EXCEPTION_ACCESS_VIOLATION and EXCEPTION_IN_PAGE_ERROR. The numeric codes
+    // are spelled here so this header needs no Windows SDK.
+    return exception_code == 0xC0000005u || exception_code == 0xC0000006u ? 1 : 0;
+}
+
+extern "C" BwPsoGuardPolicy BW_PSO_SEH_CALL BwPsoGuardPolicyFromValue(int32_t is_amd,
+                                                                     const char* value) {
+    BwPsoGuardPolicy policy{};
+    policy.enabled = is_amd != 0 ? 1 : 0;
+    if (value == nullptr || value[0] == '\0') return policy;
+    if (MatchesWord(value, "on") || MatchesWord(value, "1") || MatchesWord(value, "true") ||
+        MatchesWord(value, "yes")) {
+        policy.enabled = 1;
+        policy.from_environment = 1;
+        return policy;
+    }
+    if (MatchesWord(value, "off") || MatchesWord(value, "0") || MatchesWord(value, "false") ||
+        MatchesWord(value, "no")) {
+        policy.enabled = 0;
+        policy.from_environment = 1;
+        return policy;
+    }
+    if (!MatchesWord(value, "auto")) {
+        // Garbage behaves as auto, and is reported so a typo cannot silently
+        // choose the side a run took.
+        policy.unparseable = 1;
+    }
+    return policy;
 }
 
 extern "C" uint64_t BW_PSO_SEH_CALL BwPsoGuardFaultCount(void) {

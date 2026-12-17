@@ -45,6 +45,7 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/adapter_vendor.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
@@ -55,6 +56,7 @@
 #include "blackwall/gpu/shader_ir.h"
 
 #if defined(_WIN32)
+#include <windows.h>
 #include <d3d12.h>
 #include <dxgi1_6.h>
 #endif
@@ -1161,7 +1163,77 @@ int TestPsoResidency() {
     return 0;
 }
 
+#if defined(_WIN32)
+namespace {
+
+struct NonAccessFaultBody {
+    int32_t called = 0;
+};
+
+extern "C" long BW_PSO_SEH_CALL NonAccessFaultingBody(void* context) {
+    auto* body = static_cast<NonAccessFaultBody*>(context);
+    body->called = 1;
+    // STATUS_INTEGER_DIVIDE_BY_ZERO: not an access-violation class fault.
+    RaiseException(0xC0000094u, 0, 0, nullptr);
+    return 0;
+}
+
+// Calls the guard with a body that raises a non-access-violation exception. The
+// guard's filter must decline it, so this outer handler is the one that sees it
+// and the guard records nothing.
+int ProbeNonAccessFaultPassThrough(int32_t* out_called, uint64_t* out_guard_faults) {
+    int caught = 0;
+    int32_t called = 0;
+    uint64_t recorded = 0;
+    BwPsoGuardResetFaults();
+    const uint64_t before = BwPsoGuardFaultCount();
+    NonAccessFaultBody body;
+    __try {
+        BwPsoGuardedCompile(&NonAccessFaultingBody, &body, "non-access", 1, 2, nullptr);
+        called = body.called;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        caught = 1;
+        called = body.called;
+    }
+    recorded = BwPsoGuardFaultCount() - before;
+    if (out_called != nullptr) *out_called = called;
+    if (out_guard_faults != nullptr) *out_guard_faults = recorded;
+    return caught;
+}
+
+}  // namespace
+#endif
+
 int TestPsoCompilerGuard() {
+    // ---- Issue #525: the switch resolves auto to on for an AMD adapter only ----
+    {
+        const BwPsoGuardPolicy amd_auto = BwPsoGuardPolicyFromValue(1, nullptr);
+        SX_CHECK(amd_auto.enabled == 1);
+        SX_CHECK(amd_auto.from_environment == 0);
+        SX_CHECK(amd_auto.unparseable == 0);
+        const BwPsoGuardPolicy other_auto = BwPsoGuardPolicyFromValue(0, nullptr);
+        SX_CHECK(other_auto.enabled == 0);
+        SX_CHECK(other_auto.from_environment == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue(0, "on").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue(1, "off").enabled == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue(1, "OFF").from_environment == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue(0, "true").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue(1, "false").enabled == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue(0, "auto").enabled == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue(1, "auto").enabled == 1);
+        const BwPsoGuardPolicy typo = BwPsoGuardPolicyFromValue(1, "sometimes");
+        SX_CHECK(typo.enabled == 1);
+        SX_CHECK(typo.unparseable == 1);
+        SX_CHECK(typo.from_environment == 0);
+    }
+    // ---- Issue #525: only the access-violation class is caught ----
+    SX_CHECK(BwPsoGuardHandlesCode(0xC0000005u) == 1);
+    SX_CHECK(BwPsoGuardHandlesCode(0xC0000006u) == 1);
+    SX_CHECK(BwPsoGuardHandlesCode(0xC0000094u) == 0);
+    SX_CHECK(BwPsoGuardHandlesCode(0xE06D7363u) == 0);
+    SX_CHECK(BwPsoGuardHandlesCode(0xC00000FDu) == 0);
+    SX_CHECK(BwPsoGuardHandlesCode(0x80000003u) == 0);
+    SX_CHECK(BwPsoGuardHandlesCode(0) == 0);
     // ---- A clean call is answered with the body's own result ----
     {
         struct Clean {
@@ -1233,6 +1305,17 @@ int TestPsoCompilerGuard() {
                     BW_PSO_SEH_E_FAIL);
         SX_CHECK_EQ(again.code, uint32_t{0xC0000005u});
         SX_CHECK(BwPsoGuardFaultCount() == before + 2);
+    }
+    // ---- Issue #525: a non-access-violation fault is not swallowed ----
+    {
+        int32_t called = 0;
+        uint64_t guard_faults = 1;
+        const int caught = ProbeNonAccessFaultPassThrough(&called, &guard_faults);
+        SX_CHECK_EQ(caught, 1);
+        SX_CHECK_EQ(called, int32_t{1});
+        SX_CHECK_EQ(guard_faults, uint64_t{0});
+        BwPsoCompileFault recorded{};
+        SX_CHECK_EQ(BwPsoGuardFaultAt(0, &recorded), int32_t{-1});
     }
     std::cout << "[test_d3d12_pipeline_library] F29 SEH guard: an access violation inside a "
                  "pipeline compile is caught, recorded with its module and RVA and the state "

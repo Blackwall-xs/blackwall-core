@@ -29,6 +29,7 @@
 #include <queue>
 #include <thread>
 
+#include "blackwall/gpu/adapter_vendor.h"
 #include "blackwall/gpu/async_submit.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/gpu/d3d12_backend.h"
@@ -3347,7 +3348,59 @@ std::atomic<uint64_t> g_pso_compiler_faults{0};
 // of two says the caller compiled a state the pool had already built.
 std::atomic<uint64_t> g_guarded_graphics_compiles{0};
 
-// One graphics compile, under the guard. A fault is counted and answered with
+// Issue #525: the guard switch, resolved once from the active adapter's vendor
+// class and the published value, and logged so a trace states which side a run
+// took and why. Auto is on for an AMD adapter and off otherwise.
+bool PsoCompilerGuardEnabled() {
+    static const bool enabled = []() {
+        const std::string name(blackwall::gpu::kPsoCompilerGuardEnvVar);
+        const char* raw = std::getenv(name.c_str());
+        const blackwall::gpu::AdapterVendorClass vendor =
+            blackwall::gpu::ActiveAdapterVendorClass(/*prefer_warp=*/false);
+        const BwPsoGuardPolicy policy =
+            BwPsoGuardPolicyFromValue(vendor == blackwall::gpu::AdapterVendorClass::kAmd ? 1 : 0,
+                                      raw);
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] PSO compiler guard: %s=%s vendor=%s -> %s\n",
+                     name.c_str(), raw != nullptr ? raw : "(unset)",
+                     blackwall::gpu::AdapterVendorClassName(vendor),
+                     policy.enabled != 0 ? "on" : "off");
+        if (policy.unparseable != 0) {
+            std::fprintf(stderr,
+                         "[Blackwall][d3d12_xs] PSO compiler guard: '%s' is not one of "
+                         "auto/on/off, behaving as auto\n",
+                         raw != nullptr ? raw : "");
+        }
+        std::fflush(stderr);
+        return policy.enabled != 0;
+    }();
+    return enabled;
+}
+
+// Issue #525: the one process-wide in-flight driver compile job gate. Every
+// Create*PipelineState path in this shim takes a slot before the driver call, so
+// a pool wider than the cap (or a caller-thread compile beside the workers)
+// cannot put more than eight jobs in flight.
+blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
+    static blackwall::gpu::PipelineCompileJobGate gate([]() {
+        const std::string name(blackwall::gpu::kCompileJobCapEnvVar);
+        return blackwall::gpu::CompileJobCapFromValue(std::getenv(name.c_str()));
+    }());
+    static const bool logged = []() {
+        const std::string name(blackwall::gpu::kCompileJobCapEnvVar);
+        const char* raw = std::getenv(name.c_str());
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] compile-job cap: %s=%s -> %u in flight\n",
+                     name.c_str(), raw != nullptr ? raw : "(unset)", gate.cap());
+        std::fflush(stderr);
+        return true;
+    }();
+    (void)logged;
+    return gate;
+}
+
+// One graphics compile, under the guard when the policy is on. The driver call
+// holds one compile-job slot either way. A fault is counted and answered with
 // E_FAIL, and nothing is handed back: the driver built no state.
 HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
                                       const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
@@ -3360,9 +3413,17 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded = BwPsoGuardedCompile(&GraphicsCompileBody, &call,
-                                             "CreateGraphicsPipelineState", state_digest,
-                                             shader_hash, &fault);
+    long guarded = BW_PSO_SEH_E_FAIL;
+    {
+        blackwall::gpu::PipelineCompileJobSlot slot(DriverCompileGate());
+        if (PsoCompilerGuardEnabled()) {
+            guarded = BwPsoGuardedCompile(&GraphicsCompileBody, &call,
+                                          "CreateGraphicsPipelineState", state_digest,
+                                          shader_hash, &fault);
+        } else {
+            guarded = GraphicsCompileBody(&call);
+        }
+    }
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
@@ -3376,7 +3437,7 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     return hr;
 }
 
-// One compute compile, under the same guard.
+// One compute compile, under the same guard and the same compile-job slot.
 HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
@@ -3387,9 +3448,17 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded = BwPsoGuardedCompile(&ComputeCompileBody, &call,
-                                             "CreateComputePipelineState", state_digest,
-                                             shader_hash, &fault);
+    long guarded = BW_PSO_SEH_E_FAIL;
+    {
+        blackwall::gpu::PipelineCompileJobSlot slot(DriverCompileGate());
+        if (PsoCompilerGuardEnabled()) {
+            guarded = BwPsoGuardedCompile(&ComputeCompileBody, &call,
+                                          "CreateComputePipelineState", state_digest,
+                                          shader_hash, &fault);
+        } else {
+            guarded = ComputeCompileBody(&call);
+        }
+    }
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
@@ -9629,7 +9698,7 @@ ID3D12PipelineState* MaskedVariantOf(XboxD3D12SimpleObjectProxy* pso, uint32_t m
     desc.pRootSignature = UnwrapRootSignature(desc.pRootSignature);
     desc.SampleMask = mask;
     ID3D12PipelineState* variant = nullptr;
-    const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&variant));
+    const HRESULT hr = GuardedCreateGraphicsPipeline(device, desc, &variant, 0, 0);
     device->Release();
     if (FAILED(hr) || !variant) return nullptr;
     // The description points into `graphics_state`, which the state keeps alive;

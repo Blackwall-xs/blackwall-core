@@ -553,6 +553,213 @@ void AnIdlePoolIsQuiet() {
     SX_REQUIRE(stats.compiled == 0u);
 }
 
+// Issue #525: the in-flight driver compile job cap is a single digit, parses
+// with a safe default, and the gate never lets more jobs than its cap run at
+// once.
+void TheCompileJobCapBoundsTheGate() {
+    SX_REQUIRE(CompileJobCapFromValue(nullptr) == kDefaultCompileJobCap);
+    SX_REQUIRE(CompileJobCapFromValue("") == kDefaultCompileJobCap);
+    SX_REQUIRE(CompileJobCapFromValue("0") == kDefaultCompileJobCap);
+    SX_REQUIRE(CompileJobCapFromValue("1") == 1u);
+    SX_REQUIRE(CompileJobCapFromValue("3") == 3u);
+    SX_REQUIRE(CompileJobCapFromValue("8") == 8u);
+    SX_REQUIRE(CompileJobCapFromValue("9") == kMaxCompileJobCap);
+    SX_REQUIRE(CompileJobCapFromValue("999") == kMaxCompileJobCap);
+    SX_REQUIRE(CompileJobCapFromValue("abc") == kDefaultCompileJobCap);
+    uint32_t single_digit_ceiling = kMaxCompileJobCap;
+    SX_REQUIRE(single_digit_ceiling == 8u);
+
+    // A gate built past the single-digit ceiling is still capped at eight.
+    PipelineCompileJobGate wide(64);
+    SX_REQUIRE(wide.cap() == kMaxCompileJobCap);
+
+    PipelineCompileJobGate gate(3);
+    SX_REQUIRE(gate.cap() == 3u);
+    std::atomic<int> current{0};
+    std::atomic<int> peak{0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 9; ++i) {
+        threads.emplace_back([&gate, &current, &peak]() {
+            gate.Acquire();
+            const int now = current.fetch_add(1) + 1;
+            int seen = peak.load();
+            while (now > seen && !peak.compare_exchange_weak(seen, now)) {
+            }
+            SleepMicros(2000);
+            current.fetch_sub(1);
+            gate.Release();
+        });
+    }
+    for (std::thread& t : threads) t.join();
+    SX_REQUIRE(peak.load() <= 3);
+    SX_REQUIRE(peak.load() == 3);
+    SX_REQUIRE(gate.peak() == 3u);
+    SX_REQUIRE(gate.acquisitions() == 9u);
+    SX_REQUIRE(gate.contended() >= 1u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+}
+
+// Issue #525: the startup warm-up burst's worker plan is bounded by the
+// machine's RAM band and by the compile job cap, whichever is smaller.
+void TheWarmupWorkerPlanIsRamBoundedAndCapped() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+    // 64 cores and 128 GiB: the machine asks for 24, the job cap holds it at 8.
+    WarmupWorkerPlan wide = PlanWarmupWorkers(0, 64, 128 * gib, kDefaultCompileJobCap);
+    SX_REQUIRE(wide.machine_workers == kMaxPipelineWorkers);
+    SX_REQUIRE(wide.ram_cap_workers == kMaxPipelineWorkers);
+    SX_REQUIRE(wide.workers == 8u);
+    // 15 GiB: the RAM band holds even an explicit wide request at four.
+    WarmupWorkerPlan small = PlanWarmupWorkers(16, 64, 15 * gib, kDefaultCompileJobCap);
+    SX_REQUIRE(small.ram_cap_workers == 4u);
+    SX_REQUIRE(small.workers == 4u);
+    // A lower job cap wins over the RAM band.
+    WarmupWorkerPlan capped = PlanWarmupWorkers(0, 16, 32 * gib - 1, 3);
+    SX_REQUIRE(capped.workers == 3u);
+    SX_REQUIRE(capped.job_cap == 3u);
+    // An explicit small request stays small; a wide one clamps.
+    SX_REQUIRE(PlanWarmupWorkers(2, 64, 64 * gib, 8).workers == 2u);
+    SX_REQUIRE(PlanWarmupWorkers(16, 64, 64 * gib, 8).workers == 8u);
+    // Nothing readable: the smallest safe pool.
+    WarmupWorkerPlan none = PlanWarmupWorkers(0, 0, 0, 8);
+    SX_REQUIRE(none.workers == 2u);
+}
+
+// Issue #525: the warm-start preload ceiling is six tenths of the card budget
+// with RAM and commit headroom floors, and unknown figures never stop a preload.
+void ThePreloadCeilingStopsAtSixTenthsWithFloors() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+    SX_REQUIRE(PreloadCardTenthsFromValue(nullptr) == 6u);
+    SX_REQUIRE(PreloadCardTenthsFromValue("") == 6u);
+    SX_REQUIRE(PreloadCardTenthsFromValue("0") == 6u);
+    SX_REQUIRE(PreloadCardTenthsFromValue("7") == 7u);
+    SX_REQUIRE(PreloadCardTenthsFromValue("11") == 10u);
+    SX_REQUIRE(PreloadCardTenthsFromValue("abc") == 6u);
+    SX_REQUIRE(PreloadRamFloorBytesFromValue(nullptr) == 2048ull * 1024ull * 1024ull);
+    SX_REQUIRE(PreloadRamFloorBytesFromValue("0") == 2048ull * 1024ull * 1024ull);
+    SX_REQUIRE(PreloadRamFloorBytesFromValue("1024") == gib);
+    SX_REQUIRE(PreloadRamFloorBytesFromValue("abc") == 2048ull * 1024ull * 1024ull);
+    SX_REQUIRE(std::string(PreloadStopReasonName(PreloadStopReason::kCardBudget)) ==
+               "card-budget");
+    SX_REQUIRE(std::string(PreloadStopReasonName(PreloadStopReason::kRamHeadroom)) ==
+               "ram-headroom");
+    SX_REQUIRE(std::string(PreloadStopReasonName(PreloadStopReason::kCommitHeadroom)) ==
+               "commit-headroom");
+
+    // Card ceiling: 6 tenths of 1000 bytes is 600; used 500 leaves room for 100.
+    PreloadCeilingLimits limits;
+    PreloadMemoryFacts facts;
+    facts.card_budget_bytes = 1000;
+    facts.card_used_bytes = 500;
+    facts.free_physical_ram_bytes = 8 * gib;
+    facts.commit_headroom_bytes = 8 * gib;
+    WarmStartPreloadCeiling ceiling(limits, facts);
+    SX_REQUIRE(ceiling.card_limit_bytes() == 600u);
+    SX_REQUIRE(ceiling.Admit(40));
+    SX_REQUIRE(ceiling.Admit(40));
+    SX_REQUIRE(ceiling.admitted_count() == 2u);
+    SX_REQUIRE(ceiling.admitted_bytes() == 80u);
+    SX_REQUIRE(!ceiling.Admit(40));  // 580 + 40 > 600
+    SX_REQUIRE(ceiling.stop_reason() == PreloadStopReason::kCardBudget);
+    // The ceiling latches: even a state that would fit stays deferred.
+    SX_REQUIRE(!ceiling.Admit(1));
+    SX_REQUIRE(ceiling.deferred_count() == 2u);
+    SX_REQUIRE(ceiling.deferred_bytes() == 41u);
+    SX_REQUIRE(ceiling.Describe().find("card-budget") != std::string::npos);
+
+    // RAM floor: 1 GiB free is under the 2 GiB floor even with no card figures.
+    PreloadMemoryFacts low_ram;
+    low_ram.free_physical_ram_bytes = gib;
+    WarmStartPreloadCeiling ram_ceiling(limits, low_ram);
+    SX_REQUIRE(!ram_ceiling.Admit(0));
+    SX_REQUIRE(ram_ceiling.stop_reason() == PreloadStopReason::kRamHeadroom);
+
+    // Commit headroom floor.
+    PreloadMemoryFacts low_commit;
+    low_commit.commit_headroom_bytes = gib;
+    WarmStartPreloadCeiling commit_ceiling(limits, low_commit);
+    SX_REQUIRE(!commit_ceiling.Admit(0));
+    SX_REQUIRE(commit_ceiling.stop_reason() == PreloadStopReason::kCommitHeadroom);
+
+    // Unknown figures never stop a preload.
+    WarmStartPreloadCeiling unknown(limits, PreloadMemoryFacts{});
+    SX_REQUIRE(unknown.Admit(1ull << 40));
+    SX_REQUIRE(unknown.stop_reason() == PreloadStopReason::kNone);
+}
+
+// Issue #525: the warm-up stops submitting entries at the ceiling and reports
+// them as deferred to on-demand loading, with no failure counted.
+void TheWarmupStopsPreloadingAtTheCeiling() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+    PipelineWorkerPool pool(2, 100);
+    std::vector<PipelineBookEntry> shard;
+    for (uint32_t i = 0; i < 5; ++i) {
+        PipelineBookEntry entry;
+        entry.key = 0x7100ull + i;
+        entry.kind = "graphics";
+        entry.shader_bytes = 40u;
+        shard.push_back(entry);
+    }
+    PreloadCeilingLimits limits;
+    PreloadMemoryFacts facts;
+    facts.card_budget_bytes = 1000u;
+    facts.card_used_bytes = 500u;  // 100 bytes under the 600-byte ceiling
+    facts.free_physical_ram_bytes = 8 * gib;
+    facts.commit_headroom_bytes = 8 * gib;
+    WarmStartPreloadCeiling ceiling(limits, facts);
+    std::atomic<int> compiled{0};
+    const WarmupReport report =
+        WarmPipelineShard(shard, pool,
+                          [&compiled](const PipelineBookEntry&) {
+                              compiled.fetch_add(1);
+                              return Status::Ok();
+                          },
+                          &ceiling);
+    SX_REQUIRE(report.unique == 5u);
+    SX_REQUIRE(report.warmed == 2u);
+    SX_REQUIRE(report.deferred_by_ceiling == 3u);
+    SX_REQUIRE(report.deferred_bytes == 120u);
+    SX_REQUIRE(report.failed == 0u);
+    SX_REQUIRE(report.preload_stop == PreloadStopReason::kCardBudget);
+    SX_REQUIRE(compiled.load() == 2);
+
+    // A dry run against a fresh pool plans the same stop and compiles nothing.
+    PipelineWorkerPool dry_pool(2, 100);
+    WarmStartPreloadCeiling dry_ceiling(limits, facts);
+    const WarmupReport plan = WarmPipelineShard(shard, dry_pool, nullptr, &dry_ceiling);
+    SX_REQUIRE(plan.warmed == 2u);
+    SX_REQUIRE(plan.deferred_by_ceiling == 3u);
+    SX_REQUIRE(plan.deferred_bytes == 120u);
+    SX_REQUIRE(plan.failed == 0u);
+}
+
+// Issue #525: the book warm-up takes its ceiling facts from WarmupOptions.
+void TheBookWarmupKeepsTheCeilingFromItsOptions() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+    TempDirectory temp("bw-pipeline-warmup-ceiling");
+    const std::string book_path = temp.child(std::string(kPipelineBookFileName));
+    for (uint32_t i = 0; i < 5; ++i) {
+        PipelineBookEntry entry;
+        entry.key = 0x9200ull + i;
+        entry.kind = "graphics";
+        entry.shader_bytes = 40u;
+        SX_REQUIRE(AppendPipelineBook(book_path, entry));
+    }
+    WarmupOptions options;
+    options.book_directory = temp.path();
+    options.workers = 2;
+    options.preload_memory.card_budget_bytes = 1000u;
+    options.preload_memory.card_used_bytes = 500u;
+    options.preload_memory.free_physical_ram_bytes = 8 * gib;
+    options.preload_memory.commit_headroom_bytes = 8 * gib;
+    const WarmupSummary summary = WarmPipelineBook(options);
+    SX_REQUIRE(summary.report.unique == 5u);
+    SX_REQUIRE(summary.report.warmed == 2u);
+    SX_REQUIRE(summary.report.deferred_by_ceiling == 3u);
+    SX_REQUIRE(summary.report.deferred_bytes == 120u);
+    SX_REQUIRE(summary.report.failed == 0u);
+    SX_REQUIRE(summary.skipped_no_blob == 2u);
+}
+
 }  // namespace
 
 int main() {
@@ -572,6 +779,11 @@ int main() {
     CompileNowIsTheCallersThread();
     AnIdlePoolIsQuiet();
     TheBookWarmupRunsFromDisk();
+    TheCompileJobCapBoundsTheGate();
+    TheWarmupWorkerPlanIsRamBoundedAndCapped();
+    ThePreloadCeilingStopsAtSixTenthsWithFloors();
+    TheWarmupStopsPreloadingAtTheCeiling();
+    TheBookWarmupKeepsTheCeilingFromItsOptions();
     std::cout << "[test_d3d12_pipeline_worker_pool] all checks passed\n";
     return 0;
 }
