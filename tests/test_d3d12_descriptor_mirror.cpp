@@ -339,6 +339,97 @@ void TypedNullKindsAreKeptAndCleared() {
     SX_REQUIRE(!mirror.TakeReleasedResources().empty());
 }
 
+// Issue #583: the per-slot kind side table records every kind on a write,
+// follows a copy, clears a stale kind with the slot, and reports the kind the
+// recycled slot owed for its typed null clear.
+void SlotKindSideTableRecordsWritesCopiesAndRecycle() {
+    const DescriptorSlotKind kinds[6] = {
+        DescriptorSlotKind::ConstantBuffer, DescriptorSlotKind::ShaderResource,
+        DescriptorSlotKind::UnorderedAccessFloat, DescriptorSlotKind::UnorderedAccessUint,
+        DescriptorSlotKind::UnorderedAccessRaw, DescriptorSlotKind::Sampler};
+    DescriptorMirror mirror(16, 12, 1);
+
+    // Nothing written yet: every slot reads Unknown, in range and out of it.
+    SX_REQUIRE(mirror.SlotKind(0) == DescriptorSlotKind::Unknown);
+    SX_REQUIRE(mirror.SlotKind(15) == DescriptorSlotKind::Unknown);
+    SX_REQUIRE(mirror.SlotKind(16) == DescriptorSlotKind::Unknown);
+    SX_REQUIRE(mirror.SlotKindForHostSlot(99) == DescriptorSlotKind::Unknown);
+    mirror.NoteSlotKind(3, DescriptorSlotKind::ShaderResource);  // no host slot yet
+    SX_REQUIRE(mirror.SlotKind(3) == DescriptorSlotKind::Unknown);
+    SX_REQUIRE(mirror.Stats().kind_updates == 0u);
+
+    // Every kind is recorded on its host slot and read back.
+    for (uint32_t i = 0; i < 6u; ++i) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(i);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        mirror.NoteSlotKind(i, kinds[i]);
+        mirror.CommitWrite(i);
+        SX_REQUIRE(mirror.SlotKind(i) == kinds[i]);
+        SX_REQUIRE(mirror.SlotKindForHostSlot(target.host_slot) == kinds[i]);
+        SX_REQUIRE(mirror.NullKind(i) == DescriptorUavKindOfSlotKind(kinds[i]));
+        SX_REQUIRE(mirror.NullKindForHostSlot(target.host_slot) ==
+                   DescriptorUavKindOfSlotKind(kinds[i]));
+    }
+    SX_REQUIRE(mirror.Stats().kind_updates == 6u);
+
+    // A wider kind survives an F56 NoteBinding with None, while a UAV kind is
+    // still replaced by the null form the binding names.
+    mirror.NoteBinding(1, 0x1111ull, DescriptorUavKind::None);
+    SX_REQUIRE(mirror.SlotKind(1) == DescriptorSlotKind::ShaderResource);
+    mirror.NoteBinding(3, 0x2222ull, DescriptorUavKind::Float);
+    SX_REQUIRE(mirror.SlotKind(3) == DescriptorSlotKind::UnorderedAccessFloat);
+    mirror.NoteBinding(3, 0x2222ull, DescriptorUavKind::None);
+    SX_REQUIRE(mirror.SlotKind(3) == DescriptorSlotKind::Unknown);
+    SX_REQUIRE(mirror.NullKind(3) == DescriptorUavKind::None);
+
+    // A kind change on a resident slot overwrites the record: no stale type.
+    mirror.NoteSlotKind(0, DescriptorSlotKind::Sampler);
+    SX_REQUIRE(mirror.SlotKind(0) == DescriptorSlotKind::Sampler);
+    mirror.NoteSlotKind(0, DescriptorSlotKind::ConstantBuffer);
+    SX_REQUIRE(mirror.SlotKind(0) == DescriptorSlotKind::ConstantBuffer);
+
+    // A copy carries the source slot's kind to the destination; a source with no
+    // resident slot clears the destination's stale kind instead of keeping it.
+    const DescriptorMirror::WriteTarget dst = mirror.BeginWrite(10);
+    SX_REQUIRE(dst.host_slot != kInvalidDescriptorSlot);
+    mirror.NoteSlotKind(10, DescriptorSlotKind::UnorderedAccessUint);
+    mirror.NoteSlotKindCopied(1, 10);  // slot 1 is ShaderResource
+    SX_REQUIRE(mirror.SlotKind(10) == DescriptorSlotKind::ShaderResource);
+    mirror.NoteSlotKindCopied(14, 10);  // slot 14 has no host slot
+    SX_REQUIRE(mirror.SlotKind(10) == DescriptorSlotKind::Unknown);
+
+    // Filling the pool and writing one more recycles a slot: every resident
+    // slot is made a typed float UAV first, so the clear the recycle reports is
+    // known, and the side table entry is cleared with the slot.
+    for (uint32_t slot = 0; slot < 12u; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        mirror.NoteSlotKind(slot, DescriptorSlotKind::UnorderedAccessFloat);
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.TakeSlotClears().empty());
+    const DescriptorMirror::WriteTarget ninth = mirror.BeginWrite(12);
+    SX_REQUIRE(ninth.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(ninth.recycled);
+    const std::vector<DescriptorSlotClear> clears = mirror.TakeSlotClears();
+    SX_REQUIRE(!clears.empty());
+    bool saw_typed_clear = false;
+    for (const DescriptorSlotClear& clear : clears) {
+        if (clear.host_slot == ninth.host_slot) {
+            SX_REQUIRE(clear.kind == DescriptorSlotKind::UnorderedAccessFloat);
+            saw_typed_clear = true;
+        }
+    }
+    SX_REQUIRE(saw_typed_clear);
+    SX_REQUIRE(mirror.SlotKindForHostSlot(ninth.host_slot) == DescriptorSlotKind::Unknown);
+    SX_REQUIRE(mirror.NullKindForHostSlot(ninth.host_slot) == DescriptorUavKind::None);
+    SX_REQUIRE(mirror.Stats().kind_clears >= 1u);
+    mirror.CommitWrite(12);
+    // A second write records a new kind on the recycled slot.
+    mirror.NoteSlotKind(12, DescriptorSlotKind::ShaderResource);
+    SX_REQUIRE(mirror.SlotKind(12) == DescriptorSlotKind::ShaderResource);
+}
+
 // F56: a host slot the GPU is still naming is not recycled until the fence
 // that named it has completed, and a completion behind the last one never
 // moves the mirror's point backwards.
@@ -443,6 +534,7 @@ int main() {
     MoreThanAMillionSlotsUnderConcurrentWrites();
     RetainedResourcesFollowTheSlot();
     TypedNullKindsAreKeptAndCleared();
+    SlotKindSideTableRecordsWritesCopiesAndRecycle();
     ASlotInFlightIsRecycledOnlyAfterTheFencePasses();
     TheStagingRingWrapsAndCounts();
     std::cout << "[test_d3d12_descriptor_mirror] all checks passed\n";

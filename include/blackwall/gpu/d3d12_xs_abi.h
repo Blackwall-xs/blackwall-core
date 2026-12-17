@@ -751,8 +751,8 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     uint32_t Mirrored;
     // The slots the title asked for, and the host slots the heap can place
     // console descriptors in: for a mirrored heap the mirror's pool (the
-    // effective limit minus the reserved null slot), for a heap the host made
-    // whole its own slot count.
+    // effective limit minus the reserved typed null bank), for a heap the host
+    // made whole its own slot count.
     uint32_t ConsoleSlots;
     uint32_t HostSlots;
     // Writes answered with a host slot, and the writes that reached the dirty
@@ -777,6 +777,10 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     uint64_t SlotsRetired;
     // Evictions refused because the candidate slot was still in flight.
     uint64_t DelayedRecycles;
+    // Issue #583: side-table kind entries recorded on writes and copies, and
+    // stale kinds cleared when a host slot was recycled.
+    uint64_t KindUpdates;
+    uint64_t KindClears;
 } D3D12XBOX_DESCRIPTOR_MIRROR_STATS;
 
 // The counters of the mirrored COM descriptor heap `guest_heap` is, or -1 when
