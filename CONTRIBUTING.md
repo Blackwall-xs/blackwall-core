@@ -269,3 +269,66 @@ An empty template is sent back.
   ```sh
   python tools/check_gates.py
   ```
+
+## 10. Contributing Without a GPU
+
+Every check in this section runs with no graphics adapter and no title package.
+The static gates and the Python unit tests need only Python 3. The CTest and host
+target commands need CMake and a compiler.
+
+### Static gates and Python unit tests (no build)
+
+These are the two commands of the `gates` job in `.github/workflows/ci.yml`, and
+they are plain Python, so they run the same way on Windows, Linux and macOS:
+
+```sh
+python tools/check_gates.py
+python -m unittest tests/test_tools_gates.py
+```
+
+`tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
+script syntax and G4 status artifacts, and exits 0 only when all four pass. The
+unit tests cover the gate scripts themselves, use only the standard library and
+mutate no tracked file. On a Linux host where the interpreter is named `python3`,
+use `python3` in both commands, as CI does.
+
+### CPU-labelled CTest targets
+
+`ctest -L cpu` selects only the tests that `CMakeLists.txt` tags with the `cpu`
+label. The `build-and-test` job runs that selection first and the rest of the
+suite after it. The labelled set changes as targets are added to it, so list it
+from your build tree instead of assuming a count:
+
+```sh
+ctest --test-dir build -N -L cpu
+ctest --test-dir build -L cpu --output-on-failure
+```
+
+Both lines need a configured build tree. On Windows that is the Release configure
+and build from [Building & Running Tests](README.md#building--running-tests) in
+the README, which CI configures with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`. The CI
+`windows-latest` job runs the `cpu` selection first; a test that carries the
+label is expected to pass on a machine with no graphics adapter. The remaining
+tests (`ctest --test-dir build -LE cpu --output-on-failure`, the second CTest
+line in CI) are outside the CPU-only set.
+
+### Linux host targets
+
+Two test targets are defined only when CMake configures on a non-Windows host:
+`test_xmem_mapping_host` (the mapping engine) and `test_rdna2_cpu_host` (the
+RDNA2 ISA smoke test). Both are excluded from the default build and carry no
+`cpu` label, so build them by name and select them with `-R`:
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+cmake --build build --target test_xmem_mapping_host
+ctest --test-dir build -R test_xmem_mapping_host --output-on-failure
+cmake --build build --target test_rdna2_cpu_host
+ctest --test-dir build -R test_rdna2_cpu_host --output-on-failure
+```
+
+The `cpu-shader-linux` and `xmem-mapping-linux` jobs in
+`.github/workflows/ci.yml` run these build and test steps; `xmem-mapping-linux`
+configures with `-DCMAKE_BUILD_TYPE=Release` alone. Neither target exists on a
+Windows checkout, so on Windows they run only in CI. The gates in [§9](#9-records-where-a-decision-a-number-and-a-finding-go)
+run before every pull request whatever hardware you have.
