@@ -22,6 +22,7 @@
 #include "../io/bcpack_tables.h"
 
 #include "bcpack_kernels.h"
+#include "blackwall/runtime/low4g_cushion.h"
 
 namespace blackwall::gpu {
 namespace {
@@ -272,6 +273,8 @@ public:
         if (SUCCEEDED(adapter->GetDesc1(&desc))) {
             software = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
         }
+        // Issue #526: hold the low-4 GiB cushion before this host device.
+        blackwall::runtime::EnsureLow4gCushionBeforeDevice();
         const HRESULT created =
             D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device));
         adapter->Release();

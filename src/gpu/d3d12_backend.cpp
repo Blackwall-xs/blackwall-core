@@ -7,6 +7,7 @@
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/fence_wait.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/runtime/low4g_cushion.h"
 
 #include <cstdio>
 #include <cstring>
@@ -184,6 +185,11 @@ void* D3D12Backend::NativeDevice5() const noexcept {
 
 Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
     Shutdown();
+
+    // Issue #526: hold the low-4 GiB virtual cushion before the host device is
+    // created, so the driver's shader compiler cannot exhaust the range the
+    // title's 32-bit allocations need. The switch is on by default.
+    blackwall::runtime::EnsureLow4gCushionBeforeDevice();
 
     if (enable_debug_layer) {
         ID3D12Debug* debug_ctrl = nullptr;
