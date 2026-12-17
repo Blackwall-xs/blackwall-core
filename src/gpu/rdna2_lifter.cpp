@@ -11466,8 +11466,7 @@ Status LiftRdna2ToDxil(
                 list += op;
             }
             return Status::Error(StatusCode::UnsupportedFormat,
-                                 "a program uses instructions this lifter has no DXIL "
-                                 "lowering for: " + list);
+                                 std::string(kUnsupportedOpcodeRefusalPrefix) + list);
         }
         unsupported_opcodes = std::move(sorted);
     }

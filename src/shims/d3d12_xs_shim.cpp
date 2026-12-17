@@ -9704,12 +9704,17 @@ void MaybePrintStats(uint64_t frame) {
         const uint64_t wb_bytes = g_writeback_bytes.load();
         const uint64_t elided = g_writeback_elided.load();
         const uint64_t diff = g_gpu_diff_passes.load();
+        // Issue #564: the shader translations that named an unlowered RDNA2 form,
+        // diagnosed with the conservative fallback or refused under the reject
+        // policy, cumulative since process start.
+        const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
+            blackwall::GetShaderUnsupportedOpcodeCounters();
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
-                     "elided/f=%.2f diff/f=%.2f dedup/f=%.2f %s\n",
+                     "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu %s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -9718,6 +9723,8 @@ void MaybePrintStats(uint64_t frame) {
                      (wb_us - last_wb_us) / 1000.0 / f,
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
                      (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f,
+                     static_cast<unsigned long long>(unsupported.diagnosed),
+                     static_cast<unsigned long long>(unsupported.refused),
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();

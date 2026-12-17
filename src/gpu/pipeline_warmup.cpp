@@ -94,8 +94,11 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     std::atomic<uint64_t> skipped_no_blob{0};
     std::atomic<uint64_t> shaders{0};
     std::atomic<uint64_t> bytes{0};
+    // Issue #564: the shaders whose translation named an unlowered RDNA2 form,
+    // counted here so the warm-up reports them beside the other totals.
+    std::atomic<uint64_t> unsupported{0};
     const std::function<Status(const PipelineBookEntry&)> compile =
-        [&directory, &skipped_no_blob, &shaders, &bytes](
+        [&directory, &skipped_no_blob, &shaders, &bytes, &unsupported](
             const PipelineBookEntry& entry) -> Status {
         if (entry.vs_blob.empty() && entry.ps_blob.empty()) {
             // A lift record names a module the book does not carry the bytes of;
@@ -115,6 +118,9 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
             if (!status.ok()) return status;
             shaders.fetch_add(1, std::memory_order_relaxed);
             bytes.fetch_add(translated.pc_bytecode.size(), std::memory_order_relaxed);
+            if (!translated.unsupported_opcodes.empty()) {
+                unsupported.fetch_add(1, std::memory_order_relaxed);
+            }
         }
         return Status::Ok();
     };
@@ -129,6 +135,15 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     summary.skipped_no_blob = skipped_no_blob.load(std::memory_order_relaxed);
     summary.shaders_translated = shaders.load(std::memory_order_relaxed);
     summary.translated_bytes = bytes.load(std::memory_order_relaxed);
+    summary.shaders_with_unsupported_opcodes = unsupported.load(std::memory_order_relaxed);
+    if (summary.shaders_with_unsupported_opcodes != 0u) {
+        std::fprintf(stderr,
+                     "[Blackwall][warmup] unsupported opcodes: %llu of %llu shaders used an "
+                     "unlowered RDNA2 form\n",
+                     static_cast<unsigned long long>(summary.shaders_with_unsupported_opcodes),
+                     static_cast<unsigned long long>(summary.shaders_translated));
+        std::fflush(stderr);
+    }
     // F29: the shader work a driver update invalidates is not the only cache the
     // warm-up can keep clean. The per-PSO driver blobs beside the book belong to
     // one adapter and one driver build; the ones another build wrote are deleted

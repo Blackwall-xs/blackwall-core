@@ -10,6 +10,7 @@
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -191,6 +192,75 @@ bool Psv0StageMatches(uint8_t psv_stage, ShaderStage stage) {
     }
 }
 
+// Issue #564: what the process's translations have done with programs that used
+// a form the RDNA2 lifter has no DXIL lowering for.
+std::atomic<uint64_t> g_unsupported_diagnosed{0};
+std::atomic<uint64_t> g_unsupported_refused{0};
+
+// The digest the lifter's own loop-cap report names a program by: FNV-1a over
+// the program's code with the lift cache's constants. The unsupported-opcode
+// log line names the same digest, so one program is recognisable in both.
+uint64_t ProgramCodeDigest(const rdna2::NativeProgram& program) {
+    uint64_t h = rdna2::kLiftCacheFnvOffsetBasis;
+    for (uint8_t byte : program.code) {
+        h ^= static_cast<uint64_t>(byte);
+        h *= rdna2::kLiftCacheFnvPrime;
+    }
+    return h;
+}
+
+// Sorts and deduplicates a form list, so two lifts of one program agree and a
+// program that repeats a form names it once.
+void NormaliseUnsupportedForms(std::vector<std::string>& forms) {
+    std::sort(forms.begin(), forms.end());
+    forms.erase(std::unique(forms.begin(), forms.end()), forms.end());
+}
+
+std::string JoinUnsupportedForms(const std::vector<std::string>& forms) {
+    std::string joined;
+    for (const std::string& form : forms) {
+        if (!joined.empty()) joined += ",";
+        joined += form;
+    }
+    return joined;
+}
+
+// Splits the comma-separated form list a reject refusal carries after
+// `rdna2::kUnsupportedOpcodeRefusalPrefix`.
+std::vector<std::string> FormsFromRefusalMessage(const std::string& message) {
+    std::vector<std::string> forms;
+    const std::string prefix(rdna2::kUnsupportedOpcodeRefusalPrefix);
+    if (message.rfind(prefix, 0) != 0) return forms;
+    const std::string tail = message.substr(prefix.size());
+    size_t start = 0;
+    while (start < tail.size()) {
+        const size_t comma = tail.find(", ", start);
+        const std::string name = comma == std::string::npos
+                                     ? tail.substr(start)
+                                     : tail.substr(start, comma - start);
+        if (!name.empty()) forms.push_back(name);
+        if (comma == std::string::npos) break;
+        start = comma + 2;
+    }
+    NormaliseUnsupportedForms(forms);
+    return forms;
+}
+
+// One line per program whose translation named an unlowered form: the program
+// digest, the stage, the policy in force and the forms, so a wrong frame can be
+// traced to the instruction that fell back instead of being a mystery.
+void LogUnsupportedOpcodeProgram(uint64_t program_digest, ShaderStage stage,
+                                 const std::vector<std::string>& forms,
+                                 UnsupportedOpcodePolicy policy) {
+    std::fprintf(stderr,
+                 "[Blackwall][shader] unsupported opcodes: program=%016llx stage=%u "
+                 "forms=%zu policy=%s names=%s\n",
+                 static_cast<unsigned long long>(program_digest),
+                 static_cast<unsigned>(stage), forms.size(),
+                 UnsupportedOpcodePolicyName(policy), JoinUnsupportedForms(forms).c_str());
+    std::fflush(stderr);
+}
+
 }  // namespace
 
 uint64_t HashShaderBytes(const uint8_t* data, size_t size) {
@@ -203,6 +273,44 @@ uint64_t HashShaderBytes(const uint8_t* data, size_t size) {
         h *= kFnvPrime;
     }
     return h;
+}
+
+const char* UnsupportedOpcodePolicyName(UnsupportedOpcodePolicy policy) noexcept {
+    return policy == UnsupportedOpcodePolicy::kReject ? "reject" : "diagnose";
+}
+
+UnsupportedOpcodePolicy ResolveUnsupportedOpcodePolicy(const char* env_value,
+                                                        bool* out_unparseable) noexcept {
+    if (out_unparseable != nullptr) *out_unparseable = false;
+    if (env_value == nullptr || env_value[0] == '\0') {
+        return UnsupportedOpcodePolicy::kDiagnose;
+    }
+    auto equals_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+            if (ca != cb) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (equals_ci(env_value, "reject")) return UnsupportedOpcodePolicy::kReject;
+    if (equals_ci(env_value, "diagnose")) return UnsupportedOpcodePolicy::kDiagnose;
+    if (out_unparseable != nullptr) *out_unparseable = true;
+    return UnsupportedOpcodePolicy::kDiagnose;
+}
+
+ShaderUnsupportedOpcodeCounters GetShaderUnsupportedOpcodeCounters() {
+    ShaderUnsupportedOpcodeCounters counters;
+    counters.diagnosed = g_unsupported_diagnosed.load(std::memory_order_relaxed);
+    counters.refused = g_unsupported_refused.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void ResetShaderUnsupportedOpcodeCounters() {
+    g_unsupported_diagnosed.store(0, std::memory_order_relaxed);
+    g_unsupported_refused.store(0, std::memory_order_relaxed);
 }
 
 Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModuleInfo& out_info) {
@@ -900,6 +1008,18 @@ Status TranslateXboxShaderToPc(
         // is the console container's own, so an entry that named this shader names
         // it again on the next boot.
         rdna2::LiftOptions options{};
+        // Issue #564: the unsupported-opcode policy switch, read fresh on every
+        // translation. Under `diagnose` (unset, empty, `diagnose` or any other
+        // value) the lift keeps the conservative zero fallback and reports the
+        // forms; under `reject` the lifter refuses the program with the forms in
+        // the error, so a frame is never drawn from a partial module. The policy
+        // is folded into the lift key through the option, so a cached module
+        // lifted under one policy is never answered for the other.
+        const UnsupportedOpcodePolicy opcode_policy =
+            ResolveUnsupportedOpcodePolicy(std::getenv(kUnsupportedOpcodePolicyEnv));
+        options.unsupported_opcode = opcode_policy == UnsupportedOpcodePolicy::kReject
+                                         ? rdna2::LiftOptions::UnsupportedOpcode::kReject
+                                         : rdna2::LiftOptions::UnsupportedOpcode::kDiagnose;
         // Issue #530: the translator defaults the host's device class gates,
         // from the facts resolved once at device creation. Before a device
         // exists (or on an unprobed host) they derive the choices the tree had
@@ -970,7 +1090,30 @@ Status TranslateXboxShaderToPc(
         } else {
             st = rdna2::LiftRdna2ToDxil(*chosen, out_result.pc_bytecode, options, &report);
         }
-        if (!st.ok()) return st;
+        if (!st.ok()) {
+            // A reject refusal names the forms it refused, so the caller's result
+            // still carries them and the refusal is logged and counted like a
+            // diagnosed program instead of disappearing into a bare error code.
+            if (opcode_policy == UnsupportedOpcodePolicy::kReject &&
+                st.code == StatusCode::UnsupportedFormat) {
+                std::vector<std::string> forms = FormsFromRefusalMessage(st.message);
+                if (!forms.empty()) {
+                    out_result.unsupported_opcodes = forms;
+                    g_unsupported_refused.fetch_add(1, std::memory_order_relaxed);
+                    LogUnsupportedOpcodeProgram(ProgramCodeDigest(*chosen),
+                                                out_result.source_info.stage, forms,
+                                                opcode_policy);
+                }
+            }
+            return st;
+        }
+        out_result.unsupported_opcodes = report.unsupported_opcodes;
+        NormaliseUnsupportedForms(out_result.unsupported_opcodes);
+        if (!out_result.unsupported_opcodes.empty()) {
+            g_unsupported_diagnosed.fetch_add(1, std::memory_order_relaxed);
+            LogUnsupportedOpcodeProgram(ProgramCodeDigest(*chosen), out_result.source_info.stage,
+                                        out_result.unsupported_opcodes, opcode_policy);
+        }
         out_result.uses_spill_arena = report.uses_spill_arena;
         out_result.translated_hash =
             HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
