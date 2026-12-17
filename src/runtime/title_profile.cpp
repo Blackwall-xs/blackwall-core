@@ -193,6 +193,10 @@ bool ApplyField(const std::string& key, const std::string& value, TitleProfile& 
         profile.present_vsync = parsed;
         return true;
     }
+    if (key == "guest_cpu_topology") {
+        profile.guest_cpu_topology = value;
+        return true;
+    }
     // Unknown keys are ignored: the file may carry future knobs.
     return true;
 }
@@ -293,6 +297,9 @@ void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
     if (profile.present_vsync.has_value()) {
         set_if_absent("BLACKWALL_PRESENT_VSYNC",
                       std::optional<std::string>(*profile.present_vsync ? "1" : "0"));
+    }
+    if (profile.guest_cpu_topology.has_value()) {
+        set_if_absent("BLACKWALL_GUEST_CPU_TOPOLOGY", profile.guest_cpu_topology);
     }
 }
 

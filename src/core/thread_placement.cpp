@@ -76,6 +76,34 @@ bool ParseU32(std::string_view token, uint32_t* out) {
     return true;
 }
 
+// The cache complex whose primary threads the planner prefers to keep its
+// threads in: the one carrying the heaviest primary-thread weight (a
+// performance core counts for two, an efficiency core for one). Ties keep the
+// lowest CCD id.
+uint32_t BestHomeCcd(const CpuTopology& topology) {
+    std::vector<uint32_t> ccd_ids;
+    for (const LogicalProcessor& processor : topology.processors()) {
+        if (std::find(ccd_ids.begin(), ccd_ids.end(), processor.ccd) == ccd_ids.end()) {
+            ccd_ids.push_back(processor.ccd);
+        }
+    }
+    std::sort(ccd_ids.begin(), ccd_ids.end());
+    uint32_t home = ccd_ids.empty() ? 0u : ccd_ids.front();
+    size_t best = 0;
+    for (const uint32_t ccd : ccd_ids) {
+        size_t primary = 0;
+        for (const LogicalProcessor& processor : topology.processors()) {
+            if (processor.ccd != ccd || processor.smt_index != 0) continue;
+            primary += processor.core_class == CoreClass::Efficiency ? 1u : 2u;
+        }
+        if (primary > best) {
+            best = primary;
+            home = ccd;
+        }
+    }
+    return home;
+}
+
 }  // namespace
 
 const char* CoreClassName(CoreClass core_class) {
@@ -98,6 +126,181 @@ const char* ThreadRoleName(ThreadRole role) {
         case ThreadRole::Count: break;
     }
     return "unknown";
+}
+
+const char* ThreadRoleClassName(ThreadRoleClass role_class) {
+    switch (role_class) {
+        case ThreadRoleClass::Render: return "render";
+        case ThreadRoleClass::Worker: return "worker";
+        case ThreadRoleClass::System: return "system";
+    }
+    return "system";
+}
+
+ThreadRoleClass ClassifyThreadRole(ThreadRole role) {
+    switch (role) {
+        case ThreadRole::Render:
+        case ThreadRole::Rhi:
+            return ThreadRoleClass::Render;
+        case ThreadRole::JobWorker:
+            return ThreadRoleClass::Worker;
+        case ThreadRole::AsyncIo:
+        case ThreadRole::Audio:
+        case ThreadRole::Background:
+        default:
+            return ThreadRoleClass::System;
+    }
+}
+
+uint64_t GuestCpuTopology::active_mask() const noexcept {
+    const uint32_t logical = logical_processor_count();
+    if (logical == 0) return 0;
+    if (logical >= 64) return ~0ull;
+    return (1ull << logical) - 1ull;
+}
+
+uint64_t GuestCpuTopology::core_mask(uint32_t core) const noexcept {
+    if (core >= physical_cores) return 0;
+    const uint32_t first = core * threads_per_core;
+    if (first >= 64) return 0;
+    const uint32_t width = std::min<uint32_t>(threads_per_core, 64u - first);
+    if (width >= 64) return ~0ull;
+    return ((1ull << width) - 1ull) << first;
+}
+
+std::string GuestCpuTopology::Describe() const {
+    return Format("guest topology: %u cores, %u thread(s) per core, %u logical processor(s), %u cache complex(es)",
+                  physical_cores, threads_per_core, logical_processor_count(), cache_complexes);
+}
+
+GuestTopologySetting ParseGuestCpuTopologySetting(std::string_view spec) {
+    GuestTopologySetting setting;
+    const std::string text = TrimLower(spec);
+    if (text.empty() || text == "auto" || text == "automatic" || text == "console" ||
+        text == "default") {
+        return setting;
+    }
+    if (text == "off" || text == "host" || text == "none" || text == "disable" ||
+        text == "disabled") {
+        setting.enabled = false;
+        return setting;
+    }
+    if (text == "smt-off" || text == "nosmt" || text == "no-smt") {
+        setting.topology.threads_per_core = 1;
+        return setting;
+    }
+    // "<cores>c<threads>t": both numbers must be plain decimals, the logical
+    // count in 1..64 (one processor group), the threads a whole multiple of the
+    // cores.
+    const size_t c_at = text.find('c');
+    const size_t t_at = text.size() > 0 ? text.find_last_of('t') : std::string::npos;
+    if (c_at == std::string::npos || t_at == std::string::npos || t_at + 1 != text.size() ||
+        t_at <= c_at + 1) {
+        setting.valid = false;
+        return setting;
+    }
+    uint32_t cores = 0;
+    uint32_t threads = 0;
+    if (!ParseU32(std::string_view(text).substr(0, c_at), &cores) ||
+        !ParseU32(std::string_view(text).substr(c_at + 1, t_at - c_at - 1), &threads) || cores == 0 ||
+        threads == 0 || threads < cores || threads > 64 || threads % cores != 0) {
+        setting.valid = false;
+        return setting;
+    }
+    setting.topology.physical_cores = cores;
+    setting.topology.threads_per_core = threads / cores;
+    setting.topology.cache_complexes = kConsoleCacheComplexes;
+    return setting;
+}
+
+uint32_t ParseReservedCoreCount(std::string_view spec, bool* valid) {
+    if (valid) *valid = true;
+    const std::string text = TrimLower(spec);
+    if (text.empty() || text == "auto" || text == "automatic" || text == "default" ||
+        text == "off" || text == "none" || text == "disable" || text == "disabled" ||
+        text == "0") {
+        return 0;
+    }
+    uint32_t count = 0;
+    if (!ParseU32(text, &count)) {
+        if (valid) *valid = false;
+        return 0;
+    }
+    return count;
+}
+
+ReservedCoreSplit ReserveHostCores(const CpuTopology& topology, uint32_t reserved_cores) {
+    ReservedCoreSplit split;
+    if (reserved_cores == 0 || topology.empty()) {
+        split.guest = topology;
+        return split;
+    }
+
+    struct HostCore {
+        uint32_t group = 0;
+        uint32_t core_id = 0;
+        CoreClass core_class = CoreClass::Unknown;
+        uint32_t ccd = 0;
+        uint32_t primary_index = 0;
+        bool has_primary = false;
+    };
+    std::vector<HostCore> cores;
+    for (const LogicalProcessor& processor : topology.processors()) {
+        HostCore* found = nullptr;
+        for (HostCore& core : cores) {
+            if (core.group == processor.group && core.core_id == processor.core_id) {
+                found = &core;
+                break;
+            }
+        }
+        if (found == nullptr) {
+            cores.push_back(HostCore{processor.group, processor.core_id, processor.core_class,
+                                     processor.ccd, processor.index, false});
+            found = &cores.back();
+        }
+        if (processor.smt_index == 0 || !found->has_primary) {
+            found->primary_index = processor.index;
+            found->has_primary = true;
+        }
+    }
+
+    const uint32_t home_ccd = BestHomeCcd(topology);
+    const bool heterogeneous = topology.heterogeneous();
+    std::stable_sort(cores.begin(), cores.end(), [&](const HostCore& a, const HostCore& b) {
+        if (heterogeneous) {
+            const int rank_a = ClassRank(a.core_class);
+            const int rank_b = ClassRank(b.core_class);
+            if (rank_a != rank_b) return rank_a < rank_b;
+        }
+        const bool home_a = a.ccd == home_ccd;
+        const bool home_b = b.ccd == home_ccd;
+        if (home_a != home_b) return home_a;
+        if (a.ccd != b.ccd) return a.ccd < b.ccd;
+        return a.primary_index < b.primary_index;
+    });
+
+    const size_t take = std::min<size_t>(cores.size(), reserved_cores);
+    std::vector<std::pair<uint32_t, uint32_t>> reserved_keys;
+    reserved_keys.reserve(take);
+    for (size_t i = 0; i < take; ++i) {
+        reserved_keys.emplace_back(cores[i].group, cores[i].core_id);
+    }
+    const auto is_reserved = [&](const LogicalProcessor& processor) {
+        return std::find(reserved_keys.begin(), reserved_keys.end(),
+                         std::make_pair(processor.group, processor.core_id)) != reserved_keys.end();
+    };
+    std::vector<LogicalProcessor> guest_processors;
+    std::vector<LogicalProcessor> reserved_processors;
+    for (const LogicalProcessor& processor : topology.processors()) {
+        if (is_reserved(processor)) {
+            reserved_processors.push_back(processor);
+        } else {
+            guest_processors.push_back(processor);
+        }
+    }
+    split.guest = CpuTopology::FromProcessors(std::move(guest_processors));
+    split.reserved = CpuTopology::FromProcessors(std::move(reserved_processors));
+    return split;
 }
 
 std::string CoreSelection::Describe() const {
@@ -388,19 +591,7 @@ PlacementPlan PlanThreadPlacement(
 
     uint32_t home_ccd = ccd_ids.front();
     if (policy.pack_onto_one_ccd) {
-        size_t best = 0;
-        for (const uint32_t ccd : ccd_ids) {
-            size_t primary = 0;
-            for (const LogicalProcessor& processor : topology.processors()) {
-                if (processor.ccd != ccd || processor.smt_index != 0) continue;
-                // A performance core counts for more than an efficiency core here.
-                primary += processor.core_class == CoreClass::Efficiency ? 1u : 2u;
-            }
-            if (primary > best) {
-                best = primary;
-                home_ccd = ccd;
-            }
-        }
+        home_ccd = BestHomeCcd(topology);
     }
 
     std::vector<uint32_t> allowed_ccds = ccd_ids;
@@ -444,6 +635,11 @@ PlacementPlan PlanThreadPlacement(
     uint32_t ccds_spilled_to = 0;
     bool used_efficiency_core = false;
     bool used_primary_only_fallback = false;
+    const bool has_reserved = !policy.reserved_processors.empty();
+    const auto is_reserved_candidate = [&](const Candidate& candidate) {
+        return std::find(policy.reserved_processors.begin(), policy.reserved_processors.end(),
+                         candidate.processor.index) != policy.reserved_processors.end();
+    };
 
     // Assign by role priority; the placements vector keeps the request order.
     for (uint32_t priority = 0; priority < static_cast<uint32_t>(ThreadRole::Count); ++priority) {
@@ -451,16 +647,28 @@ PlacementPlan PlanThreadPlacement(
         const bool primary_only =
             policy.keep_render_threads_on_primary_threads &&
             (role == ThreadRole::Render || role == ThreadRole::Rhi);
-        for (size_t slot = 0; slot < requested_slots.size(); ++slot) {
-            if (requested_slots[slot].role != role) continue;
-
-            long chosen = -1;
-            for (size_t i = 0; i < candidates.size() && chosen < 0; ++i) {
+        // Render and system threads prefer the reserved host cores; workers
+        // prefer the guest-visible processors. When the preferred set has no
+        // room the plan falls back to any candidate the policy allows, so a
+        // reservation never strands a thread.
+        const bool prefer_reserved = has_reserved && ClassifyThreadRole(role) != ThreadRoleClass::Worker;
+        const auto pick_candidate = [&](bool require_preferred_set) -> long {
+            for (size_t i = 0; i < candidates.size(); ++i) {
                 if (used[i]) continue;
                 if (!policy.use_smt_siblings && candidates[i].processor.smt_index != 0) continue;
                 if (primary_only && candidates[i].processor.smt_index != 0) continue;
-                chosen = static_cast<long>(i);
+                if (require_preferred_set && is_reserved_candidate(candidates[i]) != prefer_reserved) {
+                    continue;
+                }
+                return static_cast<long>(i);
             }
+            return -1;
+        };
+        for (size_t slot = 0; slot < requested_slots.size(); ++slot) {
+            if (requested_slots[slot].role != role) continue;
+
+            long chosen = has_reserved ? pick_candidate(true) : -1;
+            if (chosen < 0) chosen = pick_candidate(false);
             // A render thread on a sibling is still better than no render
             // thread at all, but the plan says so.
             if (chosen < 0 && primary_only && policy.use_smt_siblings) {
@@ -526,6 +734,11 @@ PlacementPlan PlanThreadPlacement(
     }
     if (!policy.use_smt_siblings) {
         plan.notes.push_back("SMT siblings are excluded by policy");
+    }
+    if (has_reserved) {
+        plan.notes.push_back(Format(
+            "%zu reserved host processor(s) are kept for render and system threads",
+            policy.reserved_processors.size()));
     }
     if (!topology.heterogeneous() && policy.prefer_performance_cores) {
         plan.notes.push_back("the host reports one core class, so the preference picks any core");
@@ -918,10 +1131,15 @@ ThreadPlacementService& ThreadPlacementService::Instance() {
     return service;
 }
 
-void ThreadPlacementService::Configure(bool enabled, std::string_view core_selection) {
+void ThreadPlacementService::Configure(bool enabled, std::string_view core_selection,
+                                       std::string_view reserved_cores) {
     const CoreSelection selection = ParseCoreSelection(core_selection);
+    bool reserved_valid = true;
+    const uint32_t reserved = ParseReservedCoreCount(reserved_cores, &reserved_valid);
     std::lock_guard<std::mutex> lock(mu_);
     selection_ = selection;
+    reserved_cores_ = reserved;
+    reserved_valid_ = reserved_valid;
     // A selection of "off" overrides the switch: the operator asked the runner
     // to keep the host's own scheduling. An unreadable setting leaves the switch
     // as the caller asked and the selection at Automatic.
@@ -941,10 +1159,17 @@ CoreSelection ThreadPlacementService::selection() const {
     return selection_;
 }
 
+void ThreadPlacementService::RefreshSplitLocked() const {
+    const ReservedCoreSplit split = ReserveHostCores(topology_, reserved_cores_);
+    guest_topology_ = split.guest;
+    reserved_topology_ = split.reserved;
+    topology_loaded_ = true;
+}
+
 CpuTopology ThreadPlacementService::LoadTopologyLocked() const {
     if (!topology_loaded_) {
         topology_ = ApplyCoreSelection(QueryHostTopology(), selection_);
-        topology_loaded_ = true;
+        RefreshSplitLocked();
     }
     return topology_;
 }
@@ -952,6 +1177,12 @@ CpuTopology ThreadPlacementService::LoadTopologyLocked() const {
 CpuTopology ThreadPlacementService::Topology() const {
     std::lock_guard<std::mutex> lock(mu_);
     return LoadTopologyLocked();
+}
+
+CpuTopology ThreadPlacementService::GuestTopology() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    LoadTopologyLocked();
+    return guest_topology_;
 }
 
 PlacementPlan ThreadPlacementService::Plan(const std::vector<ThreadRequest>& requests) const {
@@ -971,7 +1202,12 @@ PlacementPlan ThreadPlacementService::Plan(const std::vector<ThreadRequest>& req
         plan.notes.push_back("thread placement: off; the host schedules every thread");
         return plan;
     }
-    return PlanThreadPlacement(LoadTopologyLocked(), requests);
+    LoadTopologyLocked();
+    PlacementPolicy policy;
+    for (const LogicalProcessor& processor : reserved_topology_.processors()) {
+        policy.reserved_processors.push_back(processor.index);
+    }
+    return PlanThreadPlacement(topology_, requests, policy);
 }
 
 AffinityRemap ThreadPlacementService::Remap(uint64_t console_mask) const {
@@ -981,7 +1217,10 @@ AffinityRemap ThreadPlacementService::Remap(uint64_t console_mask) const {
         remap.note = "thread placement: off; the console affinity mask passes through";
         return remap;
     }
-    return RemapConsoleAffinity(LoadTopologyLocked(), console_mask);
+    LoadTopologyLocked();
+    // The guest mask is planned against the guest-visible processors only, so
+    // a reserved host core can never appear in a mask a title receives.
+    return RemapConsoleAffinity(guest_topology_, console_mask);
 }
 
 void ThreadPlacementService::RecordRemap(bool applied) const noexcept {
@@ -1010,6 +1249,11 @@ std::string ThreadPlacementService::Summary() const {
     }
     std::string summary = "thread placement: on; " + selection_.Describe();
     if (!selection_.valid) summary += " (the setting could not be read; using the automatic selection)";
+    if (reserved_cores_ > 0) {
+        summary += Format("; %u host core(s) reserved for render and system threads",
+                          reserved_topology_.physical_core_count());
+    }
+    if (!reserved_valid_) summary += " (the reserved-core setting could not be read; none reserved)";
     summary += "; " + LoadTopologyLocked().Describe();
     summary += Format("; %u remap(s), %u failure(s)", remaps_, remap_failures_);
     return summary;
@@ -1018,7 +1262,7 @@ std::string ThreadPlacementService::Summary() const {
 void ThreadPlacementService::SetTopologyForTest(CpuTopology topology) const {
     std::lock_guard<std::mutex> lock(mu_);
     topology_ = std::move(topology);
-    topology_loaded_ = true;
+    RefreshSplitLocked();
 }
 
 }  // namespace blackwall
