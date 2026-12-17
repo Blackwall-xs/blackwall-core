@@ -141,6 +141,28 @@ int main() {
         SX_REQUIRE(line.find("loops 1,3") != std::string::npos);
     }
 
+    // 6. Issue #527 review note 8: a long report-on run cannot grow the sink
+    // map without bound; distinct programs past the cap are refused and
+    // counted instead of stored.
+    {
+        LoopCapReportSink report;
+        for (uint32_t i = 0; i < LoopCapReportSink::kMaxPrograms; ++i) {
+            SX_REQUIRE(report.Record(static_cast<uint64_t>(i) + 1u, {0u}));
+        }
+        SX_REQUIRE(report.programs() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(report.entries() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(report.refused() == 0u);
+        SX_REQUIRE(!report.Record(0xFFFFFFFFFFFFFFFFull, {2u}));
+        SX_REQUIRE(report.refused() == 1u);
+        SX_REQUIRE(report.programs() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(report.entries() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(!report.Reported(0xFFFFFFFFFFFFFFFFull));
+        // An already recorded program still answers false without being
+        // counted as refused.
+        SX_REQUIRE(!report.Record(1u, {0u}));
+        SX_REQUIRE(report.refused() == 1u);
+    }
+
     fs::remove_all(kDumpDir);
     SetDumpDir(kDumpDir);
     std::printf("test_dxil_lifted_dump: all checks passed\n");

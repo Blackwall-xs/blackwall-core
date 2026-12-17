@@ -12,7 +12,6 @@
 #include <utility>
 #include <vector>
 
-#include "blackwall/gpu/rdna2_cfg.h"
 
 namespace blackwall::rdna2 {
 
@@ -1168,154 +1167,10 @@ void RemoveTrivialPhis(std::vector<IrBlock>& blocks, uint32_t num_values) {
 
 }  // namespace
 
-// Issue #527: the literal-counted exemption.  A loop whose own latch advances
-// a scalar counter by a constant and whose branch leaves the loop on a scalar
-// compare of that counter against a loop-invariant constant has a finite
-// iteration count the program states itself, so the stage-scaled cap does not
-// bound it; the lift leaves such a loop unguarded.  The test is deliberately
-// narrow - one latch, a header phi, an add by a constant and a compare with a
-// constant that controls an exit edge - and every shape it cannot prove stays
-// capped.
-bool LoopIsLiteralCounted(const IrProgram& program, const LoopRegion& loop) {
-    if (loop.latches.size() != 1u) return false;
-    if (loop.header >= program.blocks.size()) return false;
-    const size_t latch = loop.latches[0];
-    if (latch >= program.blocks.size()) return false;
-    const IrBlock& header = program.blocks[loop.header];
-    if (loop.blocks.empty()) return false;
-    auto in_loop = [&](size_t b) {
-        return std::binary_search(loop.blocks.begin(), loop.blocks.end(), b);
-    };
-
-    // Where each SSA value is defined, so a compare operand or an increment can
-    // be followed to the instruction that made it.
-    struct Def {
-        size_t block = 0;
-        const IrInst* inst = nullptr;
-    };
-    std::unordered_map<Value, Def> defs;
-    for (size_t b = 0; b < program.blocks.size(); ++b) {
-        for (const IrInst& inst : program.blocks[b].insts) {
-            for (const auto& [reg, value] : inst.writes) {
-                (void)reg;
-                if (value != kNoValue && defs.find(value) == defs.end()) {
-                    defs.emplace(value, Def{b, &inst});
-                }
-            }
-        }
-    }
-    auto read_value = [](const IrInst& inst, Reg reg) -> Value {
-        for (const auto& [r, v] : inst.reads) {
-            if (r == reg) return v;
-        }
-        return kNoValue;
-    };
-    auto machine_name = [](const IrInst& inst) -> std::string_view {
-        return inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
-    };
-    // The constant an operand states, either inline in the instruction or
-    // through a scalar move that sits outside the loop and never changes.
-    auto constant_operand = [&](const IrInst& inst, const Operand& op)
-        -> std::optional<uint32_t> {
-        if (const auto c = ConstantOperand(inst.machine, op)) return c;
-        if (op.kind != Operand::Kind::Scalar) return std::nullopt;
-        const Value v = read_value(inst, Reg::S(op.code));
-        if (v == kNoValue) return std::nullopt;
-        const auto it = defs.find(v);
-        if (it == defs.end() || it->second.inst == nullptr) return std::nullopt;
-        if (in_loop(it->second.block)) return std::nullopt;
-        const IrInst& def = *it->second.inst;
-        if (machine_name(def) != "s_mov_b32") return std::nullopt;
-        const auto* sop = std::get_if<SopFields>(&def.fields);
-        if (sop == nullptr || sop->src.empty()) return std::nullopt;
-        return ConstantOperand(def.machine, sop->src[0]);
-    };
-
-    for (const Phi& phi : header.phis) {
-        if (phi.reg.kind != Reg::Kind::S) continue;
-        // The incoming value the back edge hands the counter phi.
-        Value latch_in = kNoValue;
-        for (size_t k = 0; k < header.preds.size() && k < phi.args.size(); ++k) {
-            if (header.preds[k] == latch) latch_in = phi.args[k];
-        }
-        if (latch_in == kNoValue) continue;
-        // That value must be the counter plus (or minus) a constant, emitted
-        // in the latch block.
-        const auto inc_def = defs.find(latch_in);
-        if (inc_def == defs.end() || inc_def->second.inst == nullptr) continue;
-        if (inc_def->second.block != latch) continue;
-        const IrInst& inc = *inc_def->second.inst;
-        const std::string_view inc_name = machine_name(inc);
-        if (inc_name != "s_add_u32" && inc_name != "s_add_i32") continue;
-        const auto* inc_sop = std::get_if<SopFields>(&inc.fields);
-        if (inc_sop == nullptr || inc_sop->src.size() < 2u) continue;
-        bool inc_counter = false;
-        bool inc_constant = false;
-        for (const Operand& op : inc_sop->src) {
-            const auto constant = constant_operand(inc, op);
-            if (constant.has_value()) {
-                // A zero step never changes the counter, so the loop would not
-                // terminate by it.
-                inc_constant = *constant != 0u;
-            } else if (op.kind == Operand::Kind::Scalar && op.code == phi.reg.index &&
-                       read_value(inc, phi.reg) == phi.value) {
-                inc_counter = true;
-            }
-        }
-        if (!inc_counter || !inc_constant) continue;
-
-        // A scalar compare of that counter against a constant, anywhere in the
-        // loop, whose SCC result drives a branch that leaves the loop.
-        for (size_t b : loop.blocks) {
-            if (b >= program.blocks.size()) continue;
-            const IrBlock& blk = program.blocks[b];
-            for (const IrInst& inst : blk.insts) {
-                const std::string_view name = machine_name(inst);
-                // Only an ordering compare against the constant proves the
-                // counter reaches the exit (an equality compare can be missed
-                // by a step that is not 1).
-                const bool ordering =
-                    name == "s_cmp_gt_i32" || name == "s_cmp_ge_i32" ||
-                    name == "s_cmp_lt_i32" || name == "s_cmp_le_i32" ||
-                    name == "s_cmp_gt_u32" || name == "s_cmp_ge_u32" ||
-                    name == "s_cmp_lt_u32" || name == "s_cmp_le_u32";
-                if (!ordering) continue;
-                const auto* sop = std::get_if<SopFields>(&inst.fields);
-                if (sop == nullptr || sop->src.size() < 2u) continue;
-                Value scc_value = kNoValue;
-                for (const auto& [reg, value] : inst.writes) {
-                    if (reg.kind == Reg::Kind::Scc) scc_value = value;
-                }
-                if (scc_value == kNoValue) continue;
-                bool cmp_counter = false;
-                bool cmp_constant = false;
-                for (const Operand& op : sop->src) {
-                    if (op.kind == Operand::Kind::Scalar && op.code == phi.reg.index) {
-                        const Value v = read_value(inst, phi.reg);
-                        if (v == phi.value || v == latch_in) cmp_counter = true;
-                    } else if (constant_operand(inst, op).has_value()) {
-                        cmp_constant = true;
-                    }
-                }
-                if (!cmp_counter || !cmp_constant) continue;
-                for (size_t branch_block : loop.blocks) {
-                    if (branch_block >= program.blocks.size()) continue;
-                    const IrBlock& branching = program.blocks[branch_block];
-                    if (branching.exit.kind != Exit::Kind::Branch) continue;
-                    if (branching.insts.empty()) continue;
-                    Value tested = kNoValue;
-                    for (const auto& [reg, value] : branching.insts.back().reads) {
-                        if (reg.kind == Reg::Kind::Scc) tested = value;
-                    }
-                    if (tested != scc_value) continue;
-                    const bool taken_inside = in_loop(branching.exit.taken);
-                    const bool not_taken_inside = in_loop(branching.exit.not_taken);
-                    if (taken_inside != not_taken_inside) return true;
-                }
-            }
-        }
-    }
-    return false;
+// Issue #527: the literal-counted test in rdna2_cfg.cpp reads constants the same
+// way the SSA builder does, so the one decoder-side helper is shared.
+std::optional<uint32_t> ConstantOperandValue(const Instruction& inst, const Operand& op) {
+    return ConstantOperand(inst, op);
 }
 
 Status BuildSsaIr(

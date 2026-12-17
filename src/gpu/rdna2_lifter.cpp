@@ -11488,6 +11488,7 @@ Status LiftRdna2ToDxil(
     };
     // First the guards, so a header that is also a latch of another loop has
     // already moved its edge when the counters below are wired.
+    LiteralCountedLookup literal_counted(ir);
     for (size_t loop_index = 0; loop_index < control_flow.loops.size(); ++loop_index) {
         const LoopRegion& loop = control_flow.loops[loop_index];
         const size_t header = loop.header;
@@ -11496,7 +11497,7 @@ Status LiftRdna2ToDxil(
         // Issue #527: a loop that counts itself to a literal constant has a
         // finite iteration count the program states, so it keeps its own exit
         // and no stage-scaled guard is put on it.
-        if (LoopIsLiteralCounted(ir, loop)) {
+        if (literal_counted.Qualifies(loop)) {
             ++loop_literal_exempt;
             continue;
         }

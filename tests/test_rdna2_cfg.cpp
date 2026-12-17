@@ -44,6 +44,8 @@ constexpr uint32_t kSop1MovB32 = 0x003;
 constexpr uint32_t kSop1AndSaveexecB32 = 0x03C;
 constexpr uint32_t kSop1SetpcB64 = 0x020;
 constexpr uint32_t kSopcCmpEqU32 = 0x006;
+constexpr uint32_t kSopcCmpGtU32 = 0x008;
+constexpr uint32_t kSopcCmpGeU32 = 0x009;
 constexpr uint32_t kSopcCmpLtU32 = 0x00A;
 constexpr uint32_t kSopcCmpLgU64 = 0x013;
 constexpr uint32_t kSop2AddU32 = 0x000;
@@ -70,6 +72,12 @@ struct Asm {
     }
     void sopc(uint32_t op, uint32_t ssrc0, uint32_t ssrc1) {
         word((0x17Eu << 23) | (op << 16) | (ssrc1 << 8) | ssrc0);
+    }
+    /// `s_cmp_* ssrc0, <32-bit literal>`: a second source word carries the
+    /// literal, named by the 0xFF source code in the high byte.
+    void sopc_literal(uint32_t op, uint32_t ssrc0, uint32_t literal) {
+        word((0x17Eu << 23) | (op << 16) | (0xFFu << 8) | ssrc0);
+        word(literal);
     }
     void sop2(uint32_t op, uint32_t sdst, uint32_t ssrc0, uint32_t ssrc1) {
         word((0x2u << 30) | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0);
@@ -173,6 +181,21 @@ blackwall::rdna2::NativeProgram ComputeProgram(const std::vector<uint8_t>& code)
     blackwall::rdna2::NativeProgram program{};
     program.stage = blackwall::rdna2::HwStage::Cs;
     program.threads = {64u, 1u, 1u};
+    program.wave64 = false;
+    program.vgprs = 16;
+    program.sgprs = 32;
+    program.code = code;
+    return program;
+}
+
+/// A hull program: its module holds two function bodies, the entry and the
+/// patch constant function the entry names (stage F46).  The loop-shape
+/// normalizer runs per body, so this is the shape that catches a pass merging
+/// one body's return block into the other's (issue #527 finding 2).
+blackwall::rdna2::NativeProgram HullProgram(const std::vector<uint8_t>& code) {
+    blackwall::rdna2::NativeProgram program{};
+    program.stage = blackwall::rdna2::HwStage::Hs;
+    program.threads = {1u, 1u, 1u};
     program.wave64 = false;
     program.vgprs = 16;
     program.sgprs = 32;
@@ -328,6 +351,184 @@ std::vector<uint8_t> NonLiteralLoopCode() {
     a.export_mrt0(0u, 0u);
     a.stop();
     a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The ordinary `while (i-- > 0)` shape with a runtime counter: `s0` starts
+/// from the scalar input `s1`, the latch subtracts one and compares against the
+/// constant zero.  The entry value is not a literal, so nothing proves the
+/// count and the loop must keep its stage-scaled guard (issue #527 finding 1).
+///
+///   s0 = s1 (input)
+/// header: s0 += -1; scc = (s0 > 0); if (scc) goto header
+///   v0 = s0
+/// exit:  exp mrt0, v0
+std::vector<uint8_t> RuntimeInitialisedLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, 1u);              // s0 = s1, a runtime input
+    const size_t header = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, 193u);      // s0 += -1
+    a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0
+    a.sopc(kSopcCmpGtU32, 0u, Inline(0));     // scc = s0 > 0
+    const Asm::Branch repeat = a.sopp(kSoppCbranchScc1);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A literal counter that starts on the far side of its bound: `s0 = 10` with
+/// a back edge that stays while `s0 >= 5`.  The compare only turns false after
+/// the counter wraps through about four billion values, so the loop must stay
+/// guarded (issue #527 finding 1).
+///
+///   s0 = 10; s1 = 5
+/// header: scc = (s0 >= s1); if (!scc) goto exit
+///   v0 = s0
+///   s0 += 1; goto header
+/// exit:  exp mrt0, v0
+std::vector<uint8_t> LiteralFarSideLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(10));     // s0 = 10
+    a.sop1(kSop1MovB32, 1u, Inline(5));      // s1 = 5
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpGeU32, 0u, 1u);           // scc = s0 >= s1
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 0u);             // v0 = s0
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));  // s0 += 1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A literal count far above the pass bound: `s0 = 0` while `s0 < 0xFFFFFFF0`
+/// needs about four billion passes, so the loop must stay guarded (issue #527
+/// finding 1).  The bound is a real 32-bit literal operand.
+std::vector<uint8_t> HugeLiteralBoundLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    const size_t header = a.pc();
+    a.sopc_literal(kSopcCmpLtU32, 0u, 0xFFFFFFF0u);  // scc = s0 < 0xFFFFFFF0
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A literal count just under the pass bound: `s0 = 0` while `s0 < 1 << 19`
+/// takes 524288 passes, within the 1 << 20 bound, so the loop is exempt.
+std::vector<uint8_t> LiteralWithinBoundLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    const size_t header = a.pc();
+    a.sopc_literal(kSopcCmpLtU32, 0u, 1u << 19);  // scc = s0 < 524288
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A literal count just over the pass bound: `s0 = 0` while `s0 < (1 << 20) + 1`
+/// needs more than 1 << 20 passes, so the loop keeps its guard.
+std::vector<uint8_t> LiteralPastBoundLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    const size_t header = a.pc();
+    a.sopc_literal(kSopcCmpLtU32, 0u, (1u << 20) + 1u);  // scc = s0 < 1048577
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A literal count that steps down to its bound: `s0 = 4` while `s0 > 0` with
+/// a -1 step.  The step sign and the compare direction agree, it leaves after
+/// four passes, so the loop is exempt.
+std::vector<uint8_t> NegativeStepLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(4));       // s0 = 4
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpGtU32, 0u, Inline(0));     // scc = s0 > 0
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0
+    a.sop2(kSop2AddI32, 0u, 0u, 193u);      // s0 += -1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A hull program with a counted loop in its entry body and two exits out of
+/// that loop.  The module has two function bodies (the entry and the patch
+/// constant function), each with its own return block, and the loop has two
+/// exit targets that join before one shared export block: the loop-shape
+/// normalizer must normalize each body on its own and the module must still
+/// validate (issue #527 finding 2).
+///
+///   s0 = 0; s1 = 4; v0..v3 = position constants
+/// header: scc = (s0 < s1); if (!scc) goto exit_a
+///   scc = (s0 == 2); if (scc) goto exit_b
+///   v4 = s0; s0 += 1; goto header
+/// exit_a: goto done
+/// exit_b: goto done
+/// done:   exp param0, v4; exp pos3, v0..v3; endpgm
+std::vector<uint8_t> HullLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    a.sop1(kSop1MovB32, 1u, Inline(4));       // s1 = 4
+    a.vop1(kVop1MovB32, 0u, 242u);            // v0 = 1.0f
+    a.vop1(kVop1MovB32, 1u, 128u);            // v1 = 0.0f
+    a.vop1(kVop1MovB32, 2u, 240u);            // v2 = 0.5f
+    a.vop1(kVop1MovB32, 3u, 242u);            // v3 = 1.0f
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 1u);            // scc = s0 < s1
+    const Asm::Branch leave_a = a.sopp(kSoppCbranchScc0);
+    a.sopc(kSopcCmpEqU32, 0u, Inline(2));     // scc = s0 == 2
+    const Asm::Branch leave_b = a.sopp(kSoppCbranchScc1);
+    a.vop1(kVop1MovB32, 4u, 0u);              // v4 = s0, one attribute
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit_a = a.pc();
+    const Asm::Branch to_done_a = a.sopp(kSoppBranch);
+    const size_t exit_b = a.pc();
+    const Asm::Branch to_done_b = a.sopp(kSoppBranch);
+    const size_t done = a.pc();
+    a.word((0x3Eu << 26) | (0u << 4) | 0x1u); // exp param0, v4
+    a.word(4u);
+    a.word((0x3Eu << 26) | (12u << 4) | 0xFu);  // exp pos3, v0..v3
+    a.word(0u | (1u << 8) | (2u << 16) | (3u << 24));
+    a.stop();
+    a.bind(leave_a, exit_a);
+    a.bind(leave_b, exit_b);
+    a.bind(to_done_a, done);
+    a.bind(to_done_b, done);
     a.bind(repeat, header);
     return a.code;
 }
@@ -1616,6 +1817,59 @@ int main() {
         SX_CHECK(non_literal_report.loop_literal_exempt == 0u);
         SX_CHECK(LiftValidates(NonLiteralLoopCode(), "a non-literal loop"));
 
+        // Issue #527 finding 1: the exemption must prove its own termination.
+        // Each shape below is a loop whose count is not proven (runtime entry,
+        // start past the bound that exits only on wrap, huge literal bound,
+        // bound past the pass cap) and must keep its stage-scaled guard.
+        struct GuardedShape {
+            const char* name;
+            std::vector<uint8_t> code;
+        };
+        const std::vector<GuardedShape> guarded_shapes = {
+            {"a runtime-initialised counter with a constant step and bound",
+             RuntimeInitialisedLoopCode()},
+            {"a literal start on the far side of the bound", LiteralFarSideLoopCode()},
+            {"a huge literal bound", HugeLiteralBoundLoopCode()},
+            {"a literal bound past the pass cap", LiteralPastBoundLoopCode()},
+        };
+        for (const GuardedShape& shape : guarded_shapes) {
+            LiftReport guarded_report;
+            std::vector<uint8_t> guarded_module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(shape.code), guarded_module,
+                                     LiftOptions{}, &guarded_report)
+                         .ok());
+            if (guarded_report.loop_guards != 1u ||
+                guarded_report.loop_literal_exempt != 0u) {
+                std::cerr << "[test_rdna2_cfg] loop shape '" << shape.name
+                          << "' should stay guarded\n";
+                return 1;
+            }
+            SX_CHECK(ModuleValidates(guarded_module, shape.name));
+        }
+        // The same shape within the pass bound and one with a negative step
+        // whose direction agrees with its compare are exempt.
+        struct ExemptShape {
+            const char* name;
+            std::vector<uint8_t> code;
+        };
+        const std::vector<ExemptShape> exempt_shapes = {
+            {"a literal count within the pass bound", LiteralWithinBoundLoopCode()},
+            {"a negative step to the bound", NegativeStepLoopCode()},
+        };
+        for (const ExemptShape& shape : exempt_shapes) {
+            LiftReport exempt_report;
+            std::vector<uint8_t> exempt_module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(shape.code), exempt_module,
+                                     LiftOptions{}, &exempt_report)
+                         .ok());
+            if (exempt_report.loop_guards != 0u || exempt_report.loop_literal_exempt != 1u) {
+                std::cerr << "[test_rdna2_cfg] loop shape '" << shape.name
+                          << "' should be exempt\n";
+                return 1;
+            }
+            SX_CHECK(ModuleValidates(exempt_module, shape.name));
+        }
+
         // Issue #527: the report and loop-shape switches are read fresh, are
         // part of the lift key, and leave the default lift unchanged.
         {
@@ -1670,6 +1924,24 @@ int main() {
             SX_CHECK(ModuleValidates(shaped_counted, "shape switch on, counted loop"));
             SX_CHECK(ModuleValidates(shaped_folded, "shape switch on, folded loop"));
             SX_CHECK(ModuleValidates(shaped_self, "shape switch on, self-latch loop"));
+
+            // Issue #527 finding 2: a hull module has two function bodies, the
+            // entry and the patch constant function, each with its own return
+            // blocks.  With BLACKWALL_LOOP_SHAPE=1 the normalizer must keep
+            // each body's return block inside that body and the module must
+            // still validate with dxil.dll.
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, "1");
+            std::vector<uint8_t> shaped_hull;
+            LiftReport hull_shape_report;
+            SX_CHECK(LiftRdna2ToDxil(HullProgram(HullLoopCode()), shaped_hull, LiftOptions{},
+                                     &hull_shape_report)
+                         .ok());
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, nullptr);
+            std::vector<uint8_t> plain_hull;
+            SX_CHECK(LiftRdna2ToDxil(HullProgram(HullLoopCode()), plain_hull, LiftOptions{}).ok());
+            SX_CHECK(shaped_hull != plain_hull);
+            SX_CHECK(ModuleValidates(plain_hull, "hull loop, loop-shape switch off"));
+            SX_CHECK(ModuleValidates(shaped_hull, "hull loop, loop-shape switch on"));
 
             // Report on: the host sink records the program and the module is
             // unchanged by the report.

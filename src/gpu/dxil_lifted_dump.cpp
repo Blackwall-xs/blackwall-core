@@ -96,6 +96,10 @@ bool LoopCapReportSink::Record(uint64_t program_hash,
                                const std::vector<uint32_t>& loop_indices) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (programs_.find(program_hash) != programs_.end()) return false;
+    if (programs_.size() >= kMaxPrograms) {
+        ++refused_;
+        return false;
+    }
     std::vector<uint32_t> sorted = loop_indices;
     std::sort(sorted.begin(), sorted.end());
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
@@ -112,6 +116,11 @@ uint32_t LoopCapReportSink::programs() const noexcept {
 uint32_t LoopCapReportSink::entries() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return entries_;
+}
+
+uint32_t LoopCapReportSink::refused() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return refused_;
 }
 
 bool LoopCapReportSink::Reported(uint64_t program_hash) const {
