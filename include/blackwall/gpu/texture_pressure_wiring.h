@@ -218,6 +218,21 @@ public:
     // Bytes the pool holds live right now, idle arenas included.
     uint64_t ArenaPoolBytes() const;
 
+    // ---- the commit-headroom valve (issue #580) ----
+
+    // Bytes the pool holds in idle detile arenas right now, the staging buffers
+    // the commit valve may trim. Zero while the wiring is off.
+    uint64_t IdleArenaBytes() const;
+
+    // Frees idle arenas until at least `max_bytes` is given back, or none is
+    // left, and answers the bytes actually freed. Arenas are chosen least
+    // recently idle first, with the id as the tie-break, and each is freed
+    // whole, so the answer can exceed `max_bytes` by less than one arena. Every
+    // arena that leaves is reported through TakeDroppedArenas as usual, so the
+    // caller releases its host buffer. Zero while the wiring is off or nothing
+    // is idle.
+    uint64_t TrimArenasForCommitValve(uint64_t max_bytes, uint64_t now_ms);
+
     // The arena configuration the pool was built with (16 MiB arenas, the
     // burst caps and the idle trim delay). Immutable for the wiring's life.
     const DetileArenaConfig& ArenaConfig() const noexcept { return arena_config_; }
