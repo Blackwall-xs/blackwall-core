@@ -37,9 +37,7 @@ constexpr uint32_t kSoppBranch = 0x002;
 constexpr uint32_t kSoppCbranchScc0 = 0x004;
 constexpr uint32_t kSoppCbranchScc1 = 0x005;
 constexpr uint32_t kSoppCbranchVccz = 0x006;
-constexpr uint32_t kSoppCbranchVccnz = 0x007;
 constexpr uint32_t kSoppCbranchExecz = 0x008;
-constexpr uint32_t kSoppCbranchExecnz = 0x009;
 constexpr uint32_t kSop1MovB32 = 0x003;
 constexpr uint32_t kSop1AndSaveexecB32 = 0x03C;
 constexpr uint32_t kSop1SetpcB64 = 0x020;
@@ -321,7 +319,6 @@ std::vector<uint8_t> SelfLatchLoopCode() {
     a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0, a body DCE cannot drop
     a.sopc(kSopcCmpLtU32, 0u, 1u);            // scc = s0 < s1
     const Asm::Branch repeat = a.sopp(kSoppCbranchScc1);  // taken: header again
-    const size_t exit = a.pc();
     a.export_mrt0(0u, 0u);                    // exp mrt0, v0, v0
     a.stop();
     a.bind(repeat, header);
@@ -372,7 +369,6 @@ std::vector<uint8_t> RuntimeInitialisedLoopCode() {
     a.vop1(kVop1MovB32, 0u, 0u);              // v0 = s0
     a.sopc(kSopcCmpGtU32, 0u, Inline(0));     // scc = s0 > 0
     const Asm::Branch repeat = a.sopp(kSoppCbranchScc1);
-    const size_t exit = a.pc();
     a.export_mrt0(0u, 0u);
     a.stop();
     a.bind(repeat, header);
@@ -833,7 +829,7 @@ bool ModuleValidates(const std::vector<uint8_t>& dxbc, const char* what) {
 /// variable on Windows, which is what `_putenv_s` does, so absent and empty
 /// answer the same.
 void SetEntryPhiSwitch(const char* value) {
-#if defined(_MSC_VER)
+#if defined(_WIN32)
     _putenv_s(blackwall::rdna2::kEntryPhiWiringEnvVar, value == nullptr ? "" : value);
 #else
     if (value == nullptr) {
@@ -845,7 +841,7 @@ void SetEntryPhiSwitch(const char* value) {
 }
 
 void SetEnvSwitch(const char* name, const char* value) {
-#if defined(_MSC_VER)
+#if defined(_WIN32)
     _putenv_s(name, value == nullptr ? "" : value);
 #else
     if (value == nullptr) {

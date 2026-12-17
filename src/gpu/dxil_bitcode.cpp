@@ -145,12 +145,18 @@ bool BitcodeModule::IsVoid(Ty t) const {
     return types_[t.id].kind == TypeDef::Kind::Void;
 }
 
-Ty BitcodeModule::Void() { return InternType({TypeDef::Kind::Void}); }
-Ty BitcodeModule::Int(uint32_t bits) { return InternType({TypeDef::Kind::Int, bits}); }
-Ty BitcodeModule::Float() { return InternType({TypeDef::Kind::Float}); }
-Ty BitcodeModule::Double() { return InternType({TypeDef::Kind::Double}); }
-Ty BitcodeModule::Ptr(Ty to, uint32_t space) { return InternType({TypeDef::Kind::Ptr, to.id, space}); }
-Ty BitcodeModule::Array(uint32_t n, Ty elem) { return InternType({TypeDef::Kind::Array, n, elem.id}); }
+Ty BitcodeModule::Void() { return InternType({TypeDef::Kind::Void, 0, 0, std::nullopt, {}}); }
+Ty BitcodeModule::Int(uint32_t bits) {
+    return InternType({TypeDef::Kind::Int, bits, 0, std::nullopt, {}});
+}
+Ty BitcodeModule::Float() { return InternType({TypeDef::Kind::Float, 0, 0, std::nullopt, {}}); }
+Ty BitcodeModule::Double() { return InternType({TypeDef::Kind::Double, 0, 0, std::nullopt, {}}); }
+Ty BitcodeModule::Ptr(Ty to, uint32_t space) {
+    return InternType({TypeDef::Kind::Ptr, to.id, space, std::nullopt, {}});
+}
+Ty BitcodeModule::Array(uint32_t n, Ty elem) {
+    return InternType({TypeDef::Kind::Array, n, elem.id, std::nullopt, {}});
+}
 Ty BitcodeModule::Struct(std::vector<Ty> fields) {
     return InternType({TypeDef::Kind::Struct, 0, 0, std::nullopt, std::move(fields)});
 }

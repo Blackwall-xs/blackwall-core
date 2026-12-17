@@ -525,8 +525,8 @@ private:
             for (size_t i = 0; i < out.bindings.size(); ++i) {
                 if (out.bindings[i].root_slot == static_cast<int32_t>(root_slot) &&
                     out.bindings[i].cls == cls &&
-                    out.bindings[i].dxil_kind == static_cast<int32_t>(ur.resource_type) &&
-                    out.bindings[i].space == static_cast<int32_t>(ur.register_space) &&
+                    out.bindings[i].dxil_kind == static_cast<uint32_t>(ur.resource_type) &&
+                    out.bindings[i].space == static_cast<uint32_t>(ur.register_space) &&
                     out.bindings[i].stride == ur.stride) {
                     index = i;
                     found = true;
@@ -2467,7 +2467,7 @@ Status LiftRdna2ToDxil(
         }
         return atomic_cmpxchg_fn;
     };
-    auto ensure_buffer_load = [&]() -> dxil::V {
+    [[maybe_unused]] auto ensure_buffer_load = [&]() -> dxil::V {
         if (!use_buffer_load) {
             use_buffer_load = true;
             buffer_load_fn = mod.Function(
@@ -2475,7 +2475,7 @@ Status LiftRdna2ToDxil(
         }
         return buffer_load_fn;
     };
-    auto ensure_buffer_store = [&]() -> dxil::V {
+    [[maybe_unused]] auto ensure_buffer_store = [&]() -> dxil::V {
         if (!use_buffer_store) {
             use_buffer_store = true;
             buffer_store_fn = mod.Function(
@@ -2491,7 +2491,7 @@ Status LiftRdna2ToDxil(
         }
         return tex_store_f32_fn;
     };
-    auto ensure_tex_store_i32 = [&]() -> dxil::V {
+    [[maybe_unused]] auto ensure_tex_store_i32 = [&]() -> dxil::V {
         if (!use_tex_store_i32) {
             use_tex_store_i32 = true;
             tex_store_i32_fn = mod.Function(
@@ -3704,7 +3704,7 @@ Status LiftRdna2ToDxil(
     // immediate offset, and the console's pointers are 32 bits wide, so the
     // low half of the base is the byte the access is at.
     constexpr uint32_t kScratchSlot = 1u;
-    auto scratch_load = [&](const IrInst& inst, std::string_view op,
+    auto scratch_load = [&](const IrInst&, std::string_view op,
                             const dxil::V& at) -> std::vector<dxil::V> {
         record_binding(7u, 11u, kScratchSlot);  // UAV
         const dxil::V h = make_handle(cur, 1u, kScratchSlot, nullptr, nullptr);
@@ -8013,7 +8013,6 @@ Status LiftRdna2ToDxil(
                     const uint32_t stride = StructuredStride(meta);
                     const dxil::V h = make_descriptor_handle(cur, 1, buf->rsrc.code);
                     const dxil::V at = byte_offset();
-                    const dxil::V undef_i = mod.Undef(i32_t);
                     // A raw store writes up to four dwords; the mask says how
                     // many bytes of the access are written.
                     uint32_t count = 1;
@@ -9226,7 +9225,6 @@ Status LiftRdna2ToDxil(
                     } else if (is_store) {
                         record_binding(7u, 11u, kGlobalSlot);  // UAV
                         const dxil::V h = make_handle(cur, 1, kGlobalSlot, nullptr, nullptr);
-                        const dxil::V undef_i = mod.Undef(i32_t);
                         uint32_t count = 1;
                         uint32_t align = 4;
                         uint8_t mask = 0xF;
@@ -12489,7 +12487,7 @@ Status LiftRdna2ToDxil(
     // `dx.typeAnnotations` at all, which is what the parameterless exports'
     // validation needs nothing from.
     if (export_takes_payload || export_takes_attributes) {
-        auto members = [&](dxil::Ty ty, uint32_t bytes) -> dxil::Md {
+        auto members = [&](dxil::Ty, uint32_t bytes) -> dxil::Md {
             std::vector<std::optional<dxil::Md>> ops;
             ops.push_back(md_i32(bytes));
             uint32_t at = 0;

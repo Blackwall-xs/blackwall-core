@@ -1057,6 +1057,57 @@ if(NOT WIN32)
     )
     blackwall_enable_warnings(test_rdna2_cpu_host)
     add_test(NAME test_rdna2_cpu_host COMMAND test_rdna2_cpu_host)
+    # Issue #551: the CFG structuring and ISA coverage tests are host CPU tests
+    # too. Both lift programs to DXIL, so they link the portable RDNA2 and DXIL
+    # sources the lifter needs, built once in a shared static library so the
+    # lifter is not compiled twice. The validator's non-Windows body reports
+    # itself unavailable, so no dxil.dll and no GPU are required, and the
+    # assertions that depend on it are skipped there.
+    add_library(blackwall_rdna2_host STATIC EXCLUDE_FROM_ALL
+        src/gpu/rdna2_isa.cpp
+        src/gpu/rdna2_native.cpp
+        src/gpu/rdna2_ir.cpp
+        src/gpu/rdna2_cfg.cpp
+        src/gpu/rdna2_bdd.cpp
+        src/gpu/rdna2_wave.cpp
+        src/gpu/rdna2_waterfall.cpp
+        src/gpu/rdna2_lifter.cpp
+        src/gpu/dxil_bitcode.cpp
+        src/gpu/dxil_validator.cpp
+        src/gpu/descriptor_mirror.cpp
+        src/gpu/dxil_lifted_dump.cpp
+        src/gpu/pipeline_pool.cpp
+        src/core/atomic_write.cpp
+        src/core/thread_placement.cpp
+        src/core/thread_priority.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(blackwall_rdna2_host PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(blackwall_rdna2_host PUBLIC Threads::Threads)
+    blackwall_enable_warnings(blackwall_rdna2_host)
+    add_executable(test_rdna2_cfg_host EXCLUDE_FROM_ALL tests/test_rdna2_cfg.cpp)
+    target_include_directories(test_rdna2_cfg_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(test_rdna2_cfg_host PRIVATE blackwall_rdna2_host)
+    blackwall_enable_warnings(test_rdna2_cfg_host)
+    add_test(NAME test_rdna2_cfg_host COMMAND test_rdna2_cfg_host)
+    add_executable(test_rdna2_isa_coverage_host EXCLUDE_FROM_ALL
+        tests/test_rdna2_isa_coverage.cpp
+    )
+    target_include_directories(test_rdna2_isa_coverage_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_compile_definitions(test_rdna2_isa_coverage_host PRIVATE
+        BLACKWALL_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    target_link_libraries(test_rdna2_isa_coverage_host PRIVATE blackwall_rdna2_host)
+    blackwall_enable_warnings(test_rdna2_isa_coverage_host)
+    add_test(NAME test_rdna2_isa_coverage_host COMMAND test_rdna2_isa_coverage_host)
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
