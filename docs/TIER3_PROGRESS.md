@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `f51b6c9` merged into `n/save-crash-safety-quota` (the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `71b8218` merged into `n/save-crash-safety-quota` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -13,7 +13,7 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
 > ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **190/190** on
-> this tree's branch `n/save-crash-safety-quota` (`main` at `f51b6c9` carries 189 registered CTest targets, and this stage adds `test_xgamesave_persistence`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 189/190).
+> this tree's branch `n/save-crash-safety-quota` (`main` at `71b8218` carries 189 registered CTest targets, unchanged from `f51b6c9`, and this stage adds `test_xgamesave_persistence` as target 190; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 189/190).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81
