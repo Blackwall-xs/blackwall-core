@@ -373,19 +373,42 @@ void TestSessionMetadata() {
     CHECK(blackwall::FrameLogSessionHeaderLine(absent).empty());
     CHECK(!absent.present);
 
-    // A comment that is not a session line is not metadata.
+    // A comment that is not a session line leaves *out unchanged on failure: a
+    // valid session line parsed earlier is not reset by an ordinary comment.
+    const FrameLogSessionMetadata unchanged = parsed;
     CHECK(!ParseFrameLogSessionMetadata("# just a comment", &parsed));
-    CHECK(!parsed.present);
+    CHECK(parsed.present == unchanged.present);
+    CHECK(parsed.build_id == unchanged.build_id);
+    CHECK(parsed.adapter == unchanged.adapter);
+    CHECK(parsed.resolution == unchanged.resolution);
+    CHECK(parsed.target_fps == unchanged.target_fps);
+    CHECK(parsed.switches == unchanged.switches);
+    CHECK(parsed.session_start_utc == unchanged.session_start_utc);
 
-    // Malformed metadata is refused.
+    // Malformed metadata is refused and leaves *out unchanged.
     const std::vector<std::string> bad = {
         "# blackwall-frame-log session schema=abc build_id=x adapter=x resolution=x "
         "target_fps=0 switches=x session_start_utc=x",
         "# blackwall-frame-log session build_id=x adapter=x resolution=x switches=x "
         "session_start_utc=x bogus=1",
+        // A value with a space breaks the no-space charset encoding.
+        "# blackwall-frame-log session schema=1 build_id=cl 1234 adapter=Gen9 "
+        "resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 "
+        "session_start_utc=2026-12-17T12:00:00Z",
+        // An unknown key is refused: it is not treated as an old log.
+        "# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 "
+        "resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 "
+        "session_start_utc=2026-12-17T12:00:00Z title=x",
+        // A future schema is refused: it is not treated as an old log.
+        "# blackwall-frame-log session schema=2 build_id=cl-1234 adapter=Gen9 "
+        "resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 "
+        "session_start_utc=2026-12-17T12:00:00Z",
     };
     for (const std::string& record : bad) {
+        const FrameLogSessionMetadata before = parsed;
         CHECK(!ParseFrameLogSessionMetadata(record, &parsed));
+        CHECK(parsed.present == before.present);
+        CHECK(parsed.build_id == before.build_id);
     }
 
     // Identical sessions produce no mismatches.
@@ -560,6 +583,52 @@ void TestWriterOpenFailure() {
     CHECK(!empty.ok());
     blackwall::FrameLogWriter missing(TempPath("no_such_dir_529/test_frame_log.txt"));
     CHECK(!missing.ok());
+}
+
+// A two-frame log written with metadata reads back two samples with intact
+// metadata, and the session header line ends with a newline.
+void TestWriterRoundTrip() {
+    using blackwall::FrameLogSessionMetadata;
+    const std::string path = TempPath("test_frame_log_writer_roundtrip.txt");
+    std::remove(path.c_str());
+
+    FrameLogSessionMetadata metadata{};
+    metadata.present = true;
+    metadata.build_id = "cl-1234";
+    metadata.adapter = "Gen9";
+    metadata.resolution = "1920x1080";
+    metadata.target_fps = 60;
+    metadata.switches = "BLACKWALL_FRAME_LOG=1";
+    metadata.session_start_utc = "2026-12-17T12:00:00Z";
+
+    blackwall::FrameLogWriter writer(path, metadata);
+    CHECK(writer.ok());
+    writer.Record(MakeSample(0, 500));
+    writer.Record(MakeSample(1, 12345));
+    writer.Flush();
+
+    std::vector<FrameLogSample> samples;
+    FrameLogSessionMetadata out{};
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &out, &error));
+    CHECK(error.empty());
+    CHECK(samples.size() == 2);
+    CHECK(samples[0].frame == 0 && samples[0].cpu_us == 500);
+    CHECK(samples[1].frame == 1 && samples[1].cpu_us == 12345);
+    CHECK(out.present);
+    CHECK(out.build_id == "cl-1234");
+    CHECK(out.adapter == "Gen9");
+    CHECK(out.resolution == "1920x1080");
+    CHECK(out.target_fps == 60);
+    CHECK(out.switches == "BLACKWALL_FRAME_LOG=1");
+    CHECK(out.session_start_utc == "2026-12-17T12:00:00Z");
+
+    // A metadata value with a space is never written: the writer refuses to
+    // emit an ambiguous session line.
+    FrameLogSessionMetadata bad = metadata;
+    bad.build_id = "cl 1234";
+    blackwall::FrameLogWriter broken(TempPath("test_frame_log_writer_space.txt"), bad);
+    CHECK(!broken.ok());
 }
 
 // End to end: the built tool over two synthetic files, its exit codes and JSON.
@@ -740,6 +809,7 @@ int main(int argc, char** argv) {
     TestPacerEmission();
     TestSwitchOff();
     TestWriterOpenFailure();
+    TestWriterRoundTrip();
     TestToolCli();
 
     if (g_failures == 0) {

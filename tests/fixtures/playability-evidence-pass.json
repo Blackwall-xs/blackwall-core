@@ -1,0 +1,27 @@
+{
+  "schema": "blackwall.playability.evidence/1",
+  "title_id": "synthetic-playable-run",
+  "tier": "60fps",
+  "boot_report": {
+    "schema": "blackwall.boot-report/1",
+    "exit_class": "clean",
+    "frames_presented": 3600,
+    "device_lost": false,
+    "fault": null
+  },
+  "sustained": {
+    "presented_fps": 60.2,
+    "seconds": 60.0
+  },
+  "input": {
+    "present": true
+  },
+  "audio": {
+    "present": true
+  },
+  "memory": {
+    "measured": true,
+    "peak_commit_bytes": 3435973836,
+    "budget_bytes": 8589934592
+  }
+}
