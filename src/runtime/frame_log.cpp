@@ -173,7 +173,10 @@ bool ParseFrameLogSessionMetadata(const std::string& line,
     if (!out) return false;
     FrameLogSessionMetadata parsed{};
     parsed.present = true;
-    std::vector<std::string> tokens = SplitTokens(line.substr(sizeof(prefix) - 1));
+    // Skip the space between the prefix and the first key=value token.
+    size_t token_start = sizeof(prefix) - 1;
+    while (token_start < line.size() && line[token_start] == ' ') ++token_start;
+    std::vector<std::string> tokens = SplitTokens(line.substr(token_start));
     for (const std::string& token : tokens) {
         const size_t equals = token.find('=');
         if (equals == std::string::npos || equals == 0) return false;

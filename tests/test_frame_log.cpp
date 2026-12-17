@@ -585,6 +585,53 @@ void TestToolCli() {
         return args;
     };
 
+    // Session metadata comparison uses separate temp files so the threshold
+    // JSON tests below keep the 30-frame baseline and candidate.
+    const std::string session_baseline_path = TempPath("test_frame_log_session_baseline.txt");
+    const std::string session_candidate_path = TempPath("test_frame_log_session_candidate.txt");
+    std::vector<blackwall::FrameLogSample> single;
+    single.push_back(MakeSample(0, 1000));
+    const std::string header = FrameLogHeaderLine() + "\n";
+    blackwall::FrameLogSessionMetadata same{};
+    same.present = true;
+    same.build_id = "cl-1234";
+    same.adapter = "Gen9";
+    same.resolution = "1920x1080";
+    same.target_fps = 60;
+    same.switches = "BLACKWALL_FRAME_LOG=1";
+    same.session_start_utc = "2026-12-17T12:00:00Z";
+    const std::string session_line = blackwall::FrameLogSessionHeaderLine(same) + "\n";
+    WriteFile(session_baseline_path, header + session_line + LogText(single));
+    WriteFile(session_candidate_path, header + session_line + LogText(single));
+    const auto session_common = std::vector<std::string>{"--baseline", session_baseline_path,
+                                                         "--candidate", session_candidate_path};
+    const auto session_with = [&session_common](std::vector<std::string> extra) {
+        std::vector<std::string> args = session_common;
+        args.insert(args.end(), extra.begin(), extra.end());
+        return args;
+    };
+
+    // Identical sessions pass.
+    CHECK(RunTool(tool, session_with({})) == 0);
+
+    blackwall::FrameLogSessionMetadata different = same;
+    different.build_id = "cl-9999";
+    const std::string different_session = blackwall::FrameLogSessionHeaderLine(different) + "\n";
+    WriteFile(session_candidate_path, header + different_session + LogText(single));
+    CHECK(RunTool(tool, session_with({})) == 3);
+    CHECK(RunTool(tool, session_with({"--allow-mismatch"})) == 0);
+
+    // Older logs without metadata match anything and never exit 3.
+    WriteFile(session_baseline_path, header + LogText(single));
+    WriteFile(session_candidate_path, header + different_session + LogText(single));
+    CHECK(RunTool(tool, session_with({})) == 0);
+    WriteFile(session_baseline_path, header + session_line + LogText(single));
+    WriteFile(session_candidate_path, header + LogText(single));
+    CHECK(RunTool(tool, session_with({})) == 0);
+
+    std::remove(session_baseline_path.c_str());
+    std::remove(session_candidate_path.c_str());
+
     // No thresholds requested: exit 0, and the JSON report still names the window.
     CHECK(RunTool(tool, with({"--json", json_path})) == 0);
     std::ifstream quiet_in(json_path);
@@ -607,41 +654,6 @@ void TestToolCli() {
     // A missing file is a usage/read error, not a quiet pass.
     CHECK(RunTool(tool, {"--baseline", baseline_path, "--candidate",
                          TempPath("test_frame_log_absent.txt"), "--quiet"}) == 2);
-
-    // Session metadata comparison: identical sessions pass, mismatches exit 3,
-    // --allow-mismatch proceeds, and older logs without metadata match anything.
-    WriteFile(baseline_path, LogText(baseline));
-    WriteFile(candidate_path, LogText(candidate));
-    std::vector<blackwall::FrameLogSample> single;
-    single.push_back(MakeSample(0, 1000));
-    const std::string header = FrameLogHeaderLine() + "\n";
-    blackwall::FrameLogSessionMetadata same{};
-    same.present = true;
-    same.build_id = "cl-1234";
-    same.adapter = "Gen9";
-    same.resolution = "1920x1080";
-    same.target_fps = 60;
-    same.switches = "BLACKWALL_FRAME_LOG=1";
-    same.session_start_utc = "2026-12-17T12:00:00Z";
-    const std::string session_line = blackwall::FrameLogSessionHeaderLine(same) + "\n";
-    WriteFile(baseline_path, header + session_line + LogText(single));
-    WriteFile(candidate_path, header + session_line + LogText(single));
-    CHECK(RunTool(tool, with({})) == 0);
-
-    blackwall::FrameLogSessionMetadata different = same;
-    different.build_id = "cl-9999";
-    const std::string different_session = blackwall::FrameLogSessionHeaderLine(different) + "\n";
-    WriteFile(candidate_path, header + different_session + LogText(single));
-    CHECK(RunTool(tool, with({})) == 3);
-    CHECK(RunTool(tool, with({"--allow-mismatch"})) == 0);
-
-    // Older logs without metadata match anything and never exit 3.
-    WriteFile(baseline_path, header + LogText(single));
-    WriteFile(candidate_path, header + different_session + LogText(single));
-    CHECK(RunTool(tool, with({})) == 0);
-    WriteFile(baseline_path, header + session_line + LogText(single));
-    WriteFile(candidate_path, header + LogText(single));
-    CHECK(RunTool(tool, with({})) == 0);
 
     // Help is a normal exit, not a usage error.
     CHECK(RunTool(tool, {"--help"}) == 0);
