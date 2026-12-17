@@ -526,15 +526,16 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
         uint32_t padded_h =
             AlignUp32(std::max<uint32_t>(1, (he[0] + (1u << i) - 1) >> i), block_h);
         if (thin) {
-            // A thin level grows its pitch a micro-tile at a time until the
-            // level's byte size is a whole number of 256-byte quanta. With the
-            // element sizes the family accepts the loop ends within four steps.
-            for (uint32_t step = 0; step < kThin1DMicroTileEdge &&
-                                     (static_cast<uint64_t>(padded_w) * padded_h * bpe) %
-                                             kThin1DLevelAlignmentBytes !=
-                                         0;
-                 ++step) {
-                padded_w += block_w;
+            // The family's padding rule (height to the micro-tile edge, then the
+            // pitch a micro-tile at a time until the level is a whole number of
+            // 256-byte quanta) is stated once, in Thin1DPaddedExtent. The
+            // accepted element sizes end the growth within four steps, and the
+            // guard there cannot fire for a mip the pattern already admitted.
+            uint32_t thin_pitch = padded_w;
+            uint32_t thin_height = padded_h;
+            if (Thin1DPaddedExtent(padded_w, padded_h, bpe, &thin_pitch, &thin_height)) {
+                padded_w = thin_pitch;
+                padded_h = thin_height;
             }
         }
         ml.PaddedWidthElements = padded_w;

@@ -6,9 +6,11 @@
 // must agree with the console's. Texel addressing is implemented for the console
 // swizzle families the RDNA2 hardware carries: the 256-byte, 4 KB and 64 KB
 // blocks, in the standard, display, Z-order and render variants, including the
-// 64 KB modes' mip tail and the depth pitch of a volume, and for the 1D thin
-// family below, the 8x8 element micro-tile in Morton order laid out a tile row
-// at a time.
+// 64 KB modes' mip tail and the depth pitch of a volume. Alongside them this
+// library models the 1D thin family below, the 8x8 element micro-tile in Morton
+// order laid out a tile row at a time. The console's verified XG_SWIZZLE_MODE
+// values name no thin tiling, so the family is reached only through this
+// library's own selector constant `kSwizzleMode1DThin`, documented below.
 //
 // The blocks of the families whose pattern is XOR-shaped by the GPU's pipe
 // configuration (`64KB_*_X`) carry that configuration's block XOR as well: a

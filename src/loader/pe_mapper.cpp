@@ -9,6 +9,7 @@
 #include "blackwall/loader/tls_slot0.h"
 #include "blackwall/loader/title_thread_attach.h"
 #include "blackwall/runtime/boot_trace.h"
+#include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/hle_api.h"
 
 #include "guest_modules.h"
@@ -659,6 +660,12 @@ Status MappedPeImage::MapFile(const std::string& pe_path,
         export_dir_rva_ = exp.VirtualAddress;
         export_dir_size_ = exp.Size;
     }
+
+    // Issue #646: the title image range was reserved at process entry. The
+    // image mapping is the guest allocation it was held for, so the reservation
+    // is handed back right before the preferred-base allocation. A run with the
+    // reservation unarmed or already released has nothing to give back.
+    runtime::ReleaseConsoleRange(runtime::ConsoleReservationPurpose::TitleImage);
 
     // 1. Allocate image memory. When force_relocate is set, reserve a dummy page
     //    at preferred_image_base_ only if needed, or simply pass nullptr to
