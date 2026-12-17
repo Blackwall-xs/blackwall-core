@@ -653,41 +653,16 @@ bool IsCacheAffectingEnvSwitch(std::string_view name) {
 
 namespace {
 
-// Reads one manifest `b` line's fields back out by name, so the coverage pass
-// can compare a blob against its recorded kind, identity, size and digest
-// without re-parsing the whole manifest per blob.
-struct ManifestArtifact {
-    std::string kind;
-    uint64_t identity = 0;
-    uint64_t size = 0;
-    uint64_t digest = 0;
-    bool found = false;
-};
-ManifestArtifact FindManifestArtifact(const std::vector<std::string>& lines,
-                                      const std::string& name) {
-    ManifestArtifact out;
-    for (size_t i = 1; i + 1 < lines.size(); ++i) {
-        const std::vector<std::string> fields = SplitSpaces(lines[i]);
-        if (fields.size() < 6 || fields[0] != "b" || fields[5] != name) continue;
-        ParseHex16(fields[2], &out.identity);
-        ParseHex16(fields[3], &out.digest);
-        ParseDecimal(fields[4], &out.size);
-        out.kind = fields[1];
-        out.found = true;
-        break;
-    }
-    return out;
-}
-
 // A blob that passes its recorded check: present, readable, and matching the
 // manifest's own kind, identity, size and digest. A corrupt or missing blob is
 // counted by the caller and never fatal.
 bool ArtifactBlobValid(const std::filesystem::path& dir, const std::string& name,
                        uint64_t* size_out,
-                       const std::vector<std::string>& lines) {
+                       const std::map<std::string, ArtifactRecord>& artifacts) {
     if (!IsBlackwallWarmArtifactName(name)) return false;
-    const ManifestArtifact recorded = FindManifestArtifact(lines, name);
-    if (!recorded.found) return false;
+    const auto it = artifacts.find(name);
+    if (it == artifacts.end()) return false;
+    const ArtifactRecord& recorded = it->second;
     std::error_code ec;
     const std::filesystem::path file = dir / name;
     if (!std::filesystem::exists(file, ec)) return false;
@@ -768,7 +743,7 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
         const auto it = blob_valid_cache.find(name);
         if (it != blob_valid_cache.end()) return it->second;
         uint64_t size = 0;
-        const bool ok = ArtifactBlobValid(dir, name, &size, lines);
+        const bool ok = ArtifactBlobValid(dir, name, &size, artifacts);
         blob_valid_cache.emplace(name, ok);
         return ok;
     };
@@ -776,7 +751,7 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
     report.blob_bytes = 0;
     for (const auto& [name, record] : artifacts) {
         uint64_t size = 0;
-        if (ArtifactBlobValid(dir, name, &size, lines)) {
+        if (ArtifactBlobValid(dir, name, &size, artifacts)) {
             report.blob_bytes += size;
         }
     }
@@ -804,6 +779,11 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
                 corrupt = true;
                 missing_or_corrupt.insert(*blob);
             }
+        }
+        // The pipeline's own digest over its entry and artifacts must match:
+        // a mismatched pipeline record is corrupt even when its blobs hold.
+        if (PipelineDigest(record.entry, artifacts) != record.digest) {
+            corrupt = true;
         }
         if (missing) {
             ++report.miss_count;
@@ -885,7 +865,10 @@ private:
         std::string s(text);
         if (s.find('.') != std::string::npos) {
             const size_t last = s.find_last_not_of('0');
-            if (s[last] == '.') s.push_back('0');
+            // When the last non-zero digit is the decimal point, step past it
+            // so we keep one trailing zero: 0.0 stays "0.0", 100.0 stays
+            // "100.0" (never "0." / "100.").
+            if (s[last] == '.') ++last;
             s.erase(last + 1);
         }
         return s;

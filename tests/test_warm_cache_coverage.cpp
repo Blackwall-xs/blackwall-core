@@ -36,10 +36,8 @@
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/warm_manifest.h"
-#include "blackwall/bench/benchmark.h"
 
 using namespace blackwall::gpu;
-using namespace blackwall::bench;
 
 namespace {
 
@@ -192,6 +190,9 @@ void JsonFormCarriesSchemaAndCounters() {
     SX_REQUIRE(json.find("\"miss_count\": 0") != std::string::npos);
     SX_REQUIRE(json.find("\"corrupt_count\": 0") != std::string::npos);
     SX_REQUIRE(json.find("\"missing_or_corrupt\": []") != std::string::npos);
+    // coverage_pct must be a valid JSON number with a decimal point and no
+    // trailing dot: "100.0", never "100." or "0.".
+    SX_REQUIRE(json.find("\"coverage_pct\": 100.0") != std::string::npos);
 }
 
 }  // namespace

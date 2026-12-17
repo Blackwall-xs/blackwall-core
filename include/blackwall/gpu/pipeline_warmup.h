@@ -53,6 +53,9 @@ struct WarmupOptions {
     uint32_t shard_count = 1;
     // A dry run plans the shard and translates nothing.
     bool dry_run = false;
+    // When non-empty, `prepare-shaders` writes FormatWarmCacheCoverageJson
+    // of the verified manifest coverage to this path beside the manifest.
+    std::string coverage_json_path;
 };
 
 struct WarmupSummary {

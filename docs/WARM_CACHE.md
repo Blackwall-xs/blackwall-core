@@ -134,15 +134,15 @@ corrupt blobs without aborting: each is counted and named, never fatal.
 
 The report carries the schema `blackwall.warm-cache-coverage/1`:
 
-- `recorded_states` — pipeline records the manifest lists.
-- `hit_count` — states whose named blobs are all present and digest-clean.
-- `miss_count` — states with at least one named blob missing from the cache.
-- `corrupt_count` — states with at least one named blob present but failing
+- `recorded_states` - pipeline records the manifest lists.
+- `hit_count` - states whose named blobs are all present and digest-clean.
+- `miss_count` - states with at least one named blob missing from the cache.
+- `corrupt_count` - states with at least one named blob present but failing
   its kind, identity, size or digest check (and no missing blob).
-- `blob_bytes` — total bytes of the artifacts that passed their digest check.
-- `coverage_pct` — `hit_count / recorded_states` as a percentage, zero when
+- `blob_bytes` - total bytes of the artifacts that passed their digest check.
+- `coverage_pct` - `hit_count / recorded_states` as a percentage, zero when
   nothing was recorded.
-- `missing_or_corrupt` — the deduplicated artifact names that are missing or
+- `missing_or_corrupt` - the deduplicated artifact names that are missing or
   corrupt.
 
 `FormatWarmCacheCoverageJson` renders one report as the pretty-printed JSON
@@ -163,7 +163,7 @@ document `blackwall.warm-cache-coverage/1` names:
 }
 ```
 
-The offline warm-up (`src/gpu/pipeline_warmup.cpp`) computes this coverage over
-the directory it verified and the title JSON writer
-(`src/bench/title_json.cpp`) embeds it under `warm_cache_coverage`, so a title
-report can state how much of its warm cache a boot could actually reuse.
+`prepare-shaders --coverage-json <path>` (declared in `src/main.cpp`) writes
+`FormatWarmCacheCoverageJson` of the verified manifest coverage to `<path>`
+beside the manifest, and prints one coverage summary line
+(`coverage=NN% (hit/recorded states, missing, corrupt, blob bytes)`).

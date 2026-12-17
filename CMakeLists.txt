@@ -1295,6 +1295,8 @@ set_tests_properties(test_warm_cache_coverage PROPERTIES LABELS "cpu")
 # scoping of a drain to the resources a list holds, the coalescing of adjacent
 # transitions, and the tracking of a depth texture apart from its colour copy are
 # all decisions over plain values, so the whole layer runs without a device.
+blackwall_add_test(test_i401_barrier_scope tests/test_i401_barrier_scope.cpp)
+blackwall_enable_warnings(test_i401_barrier_scope)
 # i345: the GPU state shadow and the bounded fast-clear/compression resolve
 # transition table. Both are decisions over plain values and keyed surfaces, so
 # the whole layer runs without a device: dirty state groups, deduplicated state
