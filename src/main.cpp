@@ -86,6 +86,14 @@ void PrintUsage() {
               << "    finds them cached. --shard covers one shard of the book; --processes N runs\n"
               << "    N child processes, one per shard; --dry-run plans the shard and compiles\n"
               << "    nothing. The book is written by a run with BLACKWALL_PIPELINE_BOOK set.\n"
+              << "  blackwall prepare-shaders <book_dir> [--verify] [--workers N] [--wait-ms N]\n"
+              << "         [--dry-run]\n"
+              << "    Offline shader preparation for a launcher pre-run stage: warms the shader\n"
+              << "    cache from the book and writes the warm pipeline manifest; --verify checks\n"
+              << "    the manifest and the cache without translating or deleting anything.\n"
+              << "    Exit codes: 0 ok, 1 usage, 2 warm-up or manifest write failed,\n"
+              << "    3 manifest absent or damaged, 4 an entry mismatched, 5 an entry is\n"
+              << "    missing.\n"
               << "  blackwall xmem-selftest [--gpu] [--existing-heaps] [--large]\n"
               << "    --gpu uses the hardware adapter instead of WARP.\n"
               << "    --existing-heaps runs the D3D12 existing-heap probe over synthetic memory.\n"
@@ -473,6 +481,87 @@ int main(int argc, char** argv) {
         }
         return failures == 0 ? 0 : 1;
 #endif
+    }
+
+    if (cmd == "prepare-shaders" && argc >= 3) {
+        // Issue #532: offline preparation and manifest verify, usable as a
+        // launcher pre-run stage. No title is launched on this path.
+        blackwall::gpu::WarmupOptions options;
+        options.book_directory = argv[2];
+        options.preload_memory = blackwall::gpu::QueryHostPreloadMemoryFacts();
+        bool verify_only = false;
+        const auto parse_number = [&](int& i, uint32_t& out) -> bool {
+            if (i + 1 >= argc) return false;
+            char* end = nullptr;
+            const unsigned long value = std::strtoul(argv[++i], &end, 10);
+            if (end == argv[i] || *end != '\0' || value > 100000ul) return false;
+            out = static_cast<uint32_t>(value);
+            return true;
+        };
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--verify") {
+                verify_only = true;
+            } else if (arg == "--workers") {
+                if (!parse_number(i, options.workers) || options.workers == 0) {
+                    std::cerr << "[prepare-shaders] --workers needs a positive number\n";
+                    return 1;
+                }
+            } else if (arg == "--wait-ms") {
+                if (!parse_number(i, options.wait_ms)) {
+                    std::cerr << "[prepare-shaders] --wait-ms needs a number\n";
+                    return 1;
+                }
+            } else if (arg == "--dry-run") {
+                options.dry_run = true;
+            } else {
+                std::cerr << "[prepare-shaders] unknown option: " << arg << "\n";
+                PrintUsage();
+                return 1;
+            }
+        }
+        const auto report = [](const char* result, int code,
+                               const blackwall::gpu::WarmManifestVerify& verify,
+                               uint64_t warmed, uint64_t failed) {
+            std::cout << "[prepare-shaders] result=" << result << " exit=" << code
+                      << " expected=" << verify.expected << " loaded=" << verify.loaded
+                      << " mismatched=" << verify.mismatched << " skipped=" << verify.skipped
+                      << " warmed=" << warmed << " failed=" << failed << "\n";
+            return code;
+        };
+        uint64_t warmed = 0;
+        uint64_t failed = 0;
+        if (!verify_only) {
+            const blackwall::gpu::WarmupSummary summary =
+                blackwall::gpu::WarmPipelineBook(options);
+            warmed = summary.report.warmed;
+            failed = summary.report.failed;
+            if (summary.report.failed != 0) {
+                const blackwall::gpu::WarmManifestVerify verify =
+                    blackwall::gpu::VerifyWarmManifest(options.book_directory);
+                return report("warmup-failed", 2, verify, warmed, failed);
+            }
+            if (!summary.manifest_written && !options.dry_run) {
+                const blackwall::gpu::WarmManifestVerify verify =
+                    blackwall::gpu::VerifyWarmManifest(options.book_directory);
+                return report("manifest-write-failed", 2, verify, warmed, failed);
+            }
+        }
+        const blackwall::gpu::WarmManifestVerify verify =
+            blackwall::gpu::VerifyWarmManifest(options.book_directory);
+        if (!verify.present) {
+            return report("manifest-missing", 3, verify, warmed, failed);
+        }
+        if (verify.damaged) {
+            return report("manifest-damaged", 3, verify, warmed, failed);
+        }
+        if (verify.mismatched != 0) {
+            return report("manifest-mismatch", 4, verify, warmed, failed);
+        }
+        if (verify.skipped != 0) {
+            return report("manifest-missing-entry", 5, verify, warmed, failed);
+        }
+        return report("ok", 0, verify, warmed, failed);
     }
 
     if (cmd == "diagnose") {
