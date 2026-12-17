@@ -53,6 +53,9 @@ struct WarmupOptions {
     uint32_t shard_count = 1;
     // A dry run plans the shard and translates nothing.
     bool dry_run = false;
+    // When non-empty, `prepare-shaders` writes FormatWarmCacheCoverageJson
+    // of the verified manifest coverage to this path beside the manifest.
+    std::string coverage_json_path;
 };
 
 struct WarmupSummary {
@@ -69,6 +72,8 @@ struct WarmupSummary {
     // whether a whole-book warm-up wrote a fresh manifest afterwards.
     WarmManifestVerify manifest{};
     bool manifest_written = false;
+    // Issue #584: the coverage of the warm cache this warm start verified.
+    WarmCacheCoverageReport coverage{};
 };
 
 // Runs one shard of the book in `options.book_directory`. A directory with no

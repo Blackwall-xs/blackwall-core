@@ -1305,6 +1305,12 @@ blackwall_enable_warnings(test_i530_device_class_defaults)
 # switch, kept in sync with docs/ENV_SWITCHES.md. Device-free.
 blackwall_add_test(test_i532_warm_manifest tests/test_i532_warm_manifest.cpp)
 blackwall_enable_warnings(test_i532_warm_manifest)
+# i584: the warm cache coverage report (schema blackwall.warm-cache-coverage/1),
+# computed from a verified warm manifest: recorded/hit/miss/corrupt states, blob
+# bytes and coverage pct, tolerating missing or corrupt blobs without aborting.
+blackwall_add_test(test_warm_cache_coverage tests/test_warm_cache_coverage.cpp)
+blackwall_enable_warnings(test_warm_cache_coverage)
+set_tests_properties(test_warm_cache_coverage PROPERTIES LABELS "cpu")
 # i401: what a barrier is allowed to drain. The stage scope of a full drain, the
 # scoping of a drain to the resources a list holds, the coalescing of adjacent
 # transitions, and the tracking of a depth texture apart from its colour copy are

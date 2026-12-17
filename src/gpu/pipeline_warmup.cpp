@@ -18,6 +18,7 @@
 
 #include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/warm_manifest.h"
 
 namespace blackwall::gpu {
 namespace {
@@ -147,6 +148,9 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     if (!options.dry_run && options.shard_count <= 1) {
         summary.manifest_written = BuildWarmManifest(options.book_directory).ok;
     }
+    // Issue #584: report the warm-cache coverage the verified manifest covers.
+    // A missing or corrupt blob is counted and named but never aborts.
+    summary.coverage = ComputeWarmCacheCoverage(options.book_directory);
     return summary;
 }
 

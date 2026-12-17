@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -14,6 +15,7 @@
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/shader_heap.h"
+#include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
@@ -514,6 +516,8 @@ int main(int argc, char** argv) {
                 }
             } else if (arg == "--dry-run") {
                 options.dry_run = true;
+            } else if (arg == "--coverage-json" && i + 1 < argc) {
+                options.coverage_json_path = argv[++i];
             } else {
                 std::cerr << "[prepare-shaders] unknown option: " << arg << "\n";
                 PrintUsage();
@@ -561,6 +565,24 @@ int main(int argc, char** argv) {
         if (verify.skipped != 0) {
             return report("manifest-missing-entry", 5, verify, warmed, failed);
         }
+        const blackwall::gpu::WarmCacheCoverageReport coverage =
+            blackwall::gpu::ComputeWarmCacheCoverage(options.book_directory);
+        if (!options.coverage_json_path.empty()) {
+            std::ofstream out(options.coverage_json_path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                std::cerr << "[prepare-shaders] could not write "
+                          << options.coverage_json_path << "\n";
+                return 1;
+            }
+            out << blackwall::gpu::FormatWarmCacheCoverageJson(coverage);
+            out.put('\n');
+        }
+        std::cout << "[prepare-shaders] coverage="
+                  << coverage.coverage_pct << "% (" << coverage.hit_count << "/"
+                  << coverage.recorded_states << " states, "
+                  << coverage.miss_count << " missing, "
+                  << coverage.corrupt_count << " corrupt, "
+                  << coverage.blob_bytes << " blob bytes)\n";
         return report("ok", 0, verify, warmed, failed);
     }
 
