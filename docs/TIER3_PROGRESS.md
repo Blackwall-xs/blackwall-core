@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `8c86cb2` merged into `n/i529-frame-log-compare` (the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `e65026a` merged into `n/view-heap-limit-clamp` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -12,8 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **186/186** on
-> this tree's branch `n/i529-frame-log-compare` (`main` at `8c86cb2` carries 185 registered CTest targets, and this stage adds `test_frame_log`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 185/186).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **187/187** on
+> this tree's branch `n/view-heap-limit-clamp` (`main` at `e65026a` carries 186 registered CTest targets, and this stage adds `test_i531_view_heap_clamp`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 186/187).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81

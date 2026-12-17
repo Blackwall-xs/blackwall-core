@@ -27,6 +27,7 @@
 #include <windows.h>
 #endif
 
+#include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/pipeline_pool.h"
@@ -2932,6 +2933,15 @@ Status LiftRdna2ToDxil(
     // Stage F65: the LDS wave fences emitted after a plain group-shared store,
     // counted only when the caller asked for them.
     uint32_t lds_fences_emitted = 0;
+    // Issue #531: the host view-heap limit and its reserved null slot, probed
+    // before the first translation. A view index the shader computes is
+    // clamped so an index past the heap reads a null view instead of a handle
+    // outside the heap; an index statically known to be inside the heap is
+    // left untouched, so a module whose descriptor indices are all constants
+    // stays byte for byte what it was.
+    const blackwall::gpu::DescriptorViewHeapLimit view_heap =
+        blackwall::gpu::ProbedDescriptorViewHeapLimit();
+    uint32_t view_index_clamps = 0;
     // Issue #403: the scalar buffer reads folded into wider loads, and the
     // wider load operations that emitted for them.
     uint32_t coalesced_buffer_loads = 0;
@@ -3126,10 +3136,19 @@ Status LiftRdna2ToDxil(
             const bool scalarize =
                 program.stage == HwStage::Ps &&
                 options.pixel_heap_index == LiftOptions::PixelHeapIndex::kFirstLane;
-            const dxil::V index =
+            dxil::V index =
                 scalarize
                     ? mod.EmitCall(b, ensure_wave_read_first(), {mod.I32(118u), lane_index})
                     : lane_index;
+            // Issue #531: the lane's heap index is computed at run time, so it
+            // is clamped to the heap's null slot: an index past the heap reads
+            // a null view instead of an out-of-bounds handle.
+            if (view_heap.limit != 0u) {
+                const dxil::V inside =
+                    mod.EmitCmp(b, dxil::pred::kUltI, index, mod.I32(view_heap.null_slot));
+                index = mod.EmitSelect(b, inside, index, mod.I32(view_heap.null_slot));
+                ++view_index_clamps;
+            }
             const dxil::V h = mod.EmitCall(b, ensure_create_handle_from_heap(),
                                            {mod.I32(218), index, mod.Bool(sampler),
                                             mod.Bool(!scalarize)});
@@ -3166,6 +3185,19 @@ Status LiftRdna2ToDxil(
                 options.pixel_heap_index == LiftOptions::PixelHeapIndex::kFirstLane) {
                 index = mod.EmitCall(b, ensure_wave_read_first(), {mod.I32(118u), index});
                 non_uniform = false;
+            }
+            // Issue #531: the range index is computed at run time, so it is
+            // clamped to the range's last descriptor. The index is a
+            // range-relative offset, not a heap slot, so the range's own size
+            // is the bound that keeps the handle inside the table; a static
+            // index inside the range never reaches this branch and no clamp
+            // is emitted for it.
+            if (view_heap.limit != 0u) {
+                const uint32_t last = range_size > 0u ? range_size - 1u : 0u;
+                const dxil::V inside =
+                    mod.EmitCmp(b, dxil::pred::kUltI, index, mod.I32(last));
+                index = mod.EmitSelect(b, inside, index, mod.I32(last));
+                ++view_index_clamps;
             }
         }
         const dxil::V range = mod.Aggregate(
@@ -12775,6 +12807,8 @@ Status LiftRdna2ToDxil(
         report->loop_guards = loop_guards;
         report->loop_counter_cap = loop_counter_cap;
         report->loop_literal_exempt = loop_literal_exempt;
+        // Issue #531: the computed view indices the lift clamped.
+        report->view_index_clamps = view_index_clamps;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
@@ -12963,6 +12997,10 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, LoopCounterCap(program.stage));
     h = Fold(h, LoopReportEnabled() ? 1u : 0u);
     h = Fold(h, LoopShapeEnabled() ? 1u : 0u);
+    // Issue #531: the probed host view-heap limit decides the null slot a
+    // computed view index is clamped to, so a run under another limit never
+    // reuses an entry made under this one.
+    h = Fold(h, blackwall::gpu::ProbedDescriptorViewHeapLimit().limit);
     // i322: the extra output rows a consumer's pairing asks the lift to
     // declare change the module's signature metadata, so they are part of
     // what the option digest signs too. A lift under one row set is never

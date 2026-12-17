@@ -274,6 +274,14 @@ struct LiftReport {
     // here and not bounded by `loop_guards` was never a natural loop the
     // structuring named.
     uint32_t loop_literal_exempt = 0;
+    // Issue #531: how many computed view indices the lift clamped, one per
+    // emitted clamp.  A heap index (`dx.op.createHandleFromHeap`) clamps to the
+    // probed view heap's null slot, so a read past the heap returns a null view;
+    // a run-time table index (`dx.op.createHandleFromBinding`) clamps to the
+    // binding range's last descriptor.  Zero for a module whose descriptor
+    // indices are all constants: the clamp is neutral there and the module is
+    // byte for byte the one the lift emitted before.
+    uint32_t view_index_clamps = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative

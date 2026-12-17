@@ -46,6 +46,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -73,6 +74,32 @@ inline constexpr uint32_t kDefaultHostDescriptorLimit = 1000000u;
 // less gets this instead of a pool that refuses everything.
 inline constexpr uint32_t kMinHostDescriptorPool = 64u;
 
+// Issue #531: the view-heap limit as a contract with the translated shaders.
+//
+// A host view heap is built at the probed effective limit, and its last slot
+// (limit - 1) is reserved as the null slot: the shim writes a null view there
+// once when the heap is made, and no console descriptor is placed in it. A view
+// index a shader computes past the heap is clamped to that slot by the lifter,
+// so the read returns a null view instead of a handle outside the heap. The
+// limit is probed once before the first pipeline is translated, because a
+// translated module carries the clamp it was built with, and the same limit is
+// folded into the lift cache key so a run under another limit never reuses an
+// entry made under this one. An index statically known to be inside the heap
+// is left untouched: the clamp emits nothing for it.
+
+// The null slot index of a heap with `limit` slots: the last one.
+inline constexpr uint32_t DescriptorNullSlotOf(uint32_t limit) noexcept {
+    return limit == 0u ? 0u : limit - 1u;
+}
+
+// What the probe resolved: the effective host view-heap limit and the null slot
+// the clamp names, plus whether the value came from the switch or the default.
+struct DescriptorViewHeapLimit {
+    uint32_t limit = kDefaultHostDescriptorLimit;
+    uint32_t null_slot = kDefaultHostDescriptorLimit - 1u;
+    bool from_environment = false;
+};
+
 // How many shards the slot table and the pool are cut into. A write picks the
 // shard its console slot hashes to; sizeof(std::mutex) times this is the whole
 // synchronization cost of the mirror.
@@ -88,6 +115,31 @@ bool DescriptorMirrorSwitchIsOn(const char* value);
 // The host limit a published value names. A value that is absent, empty, not a
 // plain decimal number or zero is not a limit and leaves the default in place.
 uint32_t HostDescriptorLimitFromValue(const char* value);
+
+// Issue #531: the effective host view-heap limit a published switch value names:
+// the value `HostDescriptorLimitFromValue` reads, raised to `kMinHostDescriptorPool`.
+uint32_t EffectiveHostDescriptorLimit(const char* value) noexcept;
+
+// The pure probe: the effective limit and its null slot for a published value.
+DescriptorViewHeapLimit ResolveDescriptorViewHeapLimit(const char* published) noexcept;
+
+// The one line the probe logs, naming the effective limit, the null slot and
+// whether the switch or the default answered.
+std::string DescriptorViewHeapLimitLine(const DescriptorViewHeapLimit& resolved);
+
+// The process probe, run before the first pipeline is translated: it resolves
+// `BLACKWALL_DESCRIPTOR_HOST_LIMIT` once, records the answer and logs one line.
+// Every later call answers the recorded value without logging again.
+DescriptorViewHeapLimit ProbedDescriptorViewHeapLimit();
+
+// Runs the probe again from the environment, records the new answer and logs
+// it. Tests use it to pin that a switch change moves the limit and the lift
+// key; the runner never needs it.
+DescriptorViewHeapLimit ReprobeDescriptorViewHeapLimit();
+
+// The clamp a shader-side view index gets: an index inside the heap is answered
+// unchanged, one at or past the null slot becomes the null slot.
+uint32_t ClampViewIndexToNullSlot(uint32_t index, uint32_t limit) noexcept;
 
 // F56: the typed null form a cleared UAV slot is written as. A driver that
 // validates the type of a null view against the shader's declared type removes
