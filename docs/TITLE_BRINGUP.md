@@ -328,6 +328,11 @@ tiers:
 | `memory_headroom` | Measured peak commit stayed inside the run's memory budget. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes` |
 | `evidence_completeness` | Every required field is present and has the right type. | the whole record |
 
+The `audio` object may be the `blackwall.av-sync.evidence/1` document of
+[AV_SYNC.md](AV_SYNC.md): it carries `present`, the measured drift, underrun
+and overrun counters against their budgets, and the failures with the clock and
+sample they name; the verifier ignores its extra members.
+
 **The performance budget tiers.** `tier` names one of the two generic
 performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
 rung thresholds are defined by issue

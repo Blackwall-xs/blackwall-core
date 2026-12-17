@@ -192,6 +192,7 @@ add_library(blackwall_core STATIC
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
+    src/runtime/av_sync_harness.cpp
     src/runtime/timer_resolution.cpp
     src/runtime/ecoqos.cpp
     src/runtime/unbuffered_file.cpp
@@ -545,6 +546,7 @@ add_executable(blackwall_playability_verify src/bench/playability_verify_main.cp
 target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
+blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
@@ -1226,6 +1228,13 @@ set_tests_properties(test_d3d12_frame_pacing PROPERTIES ENVIRONMENT "BLACKWALL_R
 blackwall_add_test(test_present_pacing tests/test_present_pacing.cpp)
 blackwall_enable_warnings(test_present_pacing)
 blackwall_enable_warnings_for_source(src/gpu/present_pacing.cpp)
+# Issue #586: the audio and video sync harness with injectable audio and frame
+# clocks, its drift, underrun and overrun budgets, and the machine-readable
+# evidence document the playability verifier's `audio` member accepts. No
+# device, no audio hardware, no thread and no host clock behind it.
+blackwall_add_test(test_audio_video_sync tests/test_audio_video_sync.cpp)
+blackwall_enable_warnings(test_audio_video_sync)
+set_tests_properties(test_audio_video_sync PROPERTIES LABELS "cpu")
 # F79: the host-side render-pass hooks a frame's post-render work runs through,
 # with no device: the planes a frame binds, the planes each pass may touch, and
 # the HUD plane that reaches only the composite.
