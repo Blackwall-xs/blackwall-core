@@ -1,0 +1,23 @@
+{
+  "schema": "blackwall.bench.title/1",
+  "title_id": "blackwall-synthetic",
+  "profile": "blackwall-synthetic",
+  "host_class": "windows-latest / Microsoft Basic Render Driver",
+  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter while real regressions fail",
+  "metrics": {
+    "frame_time_mean_ms": {
+      "target": 27.0,
+      "unit": "ms",
+      "direction": "at_most",
+      "tolerance_pct": 50.0,
+      "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 18.923-35.4 ms mean); 50% tolerance covers CI VM jitter, real regressions still fail"
+    },
+    "frame_time_p99_ms": {
+      "target": 45.0,
+      "unit": "ms",
+      "direction": "at_most",
+      "tolerance_pct": 75.0,
+      "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 24.912-68.8 ms p99); 75% tolerance covers CI VM jitter, real regressions still fail"
+    }
+  }
+}

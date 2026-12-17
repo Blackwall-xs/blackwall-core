@@ -34,6 +34,8 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/core/status.h"
+
 namespace blackwall::bench {
 
 // The per-title report the gate reads. Declared here so this header does not
@@ -115,6 +117,9 @@ struct Stage4Verdict {
     // against. Empty `title_id` means the report was not evaluated.
     std::string title_id;
     std::string profile;
+    // The generic budget tier the thresholds came from (`30fps` or `60fps`),
+    // empty when the profile was selected by title id alone.
+    std::string budget_tier;
     // Where the profile's thresholds come from, in one sentence, so a stored
     // report says what it was judged against without the profile file.
     std::string source;
@@ -139,10 +144,66 @@ struct Stage4Target {
     double value = 0.0;
 };
 
+// The generic performance budget tiers any title or package can select.
+//
+// A tier is a shared acceptance bar derived from one frame-rate target, not a
+// profile measured for one title. The two tiers are `30fps` and `60fps`; the
+// stable id is what a report carries and what `ParseStage4BudgetTier` accepts.
+// Selecting a tier needs no synthetic title id and no three-rung ladder.
+enum class Stage4BudgetTier : uint32_t {
+    Fps30 = 0,
+    Fps60,
+};
+
+// The stable id of `tier`: `30fps` or `60fps`.
+const char* Stage4BudgetTierName(Stage4BudgetTier tier) noexcept;
+
+// Reads a tier id into `out`. The ids are `30fps` and `60fps` (lowercase).
+//
+// A refused id leaves `out` untouched and returns a named error: `malformed`
+// when the text is not a frame rate followed by `fps`, `unknown` when it is one
+// but names no tier this build defines, and the message always names the
+// refused id and the known tier ids. Both use StatusCode::InvalidArgument.
+Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out);
+
+// The thresholds of one generic tier, each in its metric's own unit: frame
+// times in milliseconds, rates in frames per second, rung counts as counts.
+//
+// The rule is fixed per tier: the mean frame-time ceiling is the frame budget
+// (1000 / tier fps), the p95 ceiling is 1.5x the budget and the p99 ceiling is
+// 2x the budget; both fps rows have the tier fps as a floor; the ladder needs
+// at least one rung and at least zero scaled rungs, so no scaled rung and no
+// three-rung synthetic ladder is required. The memory and copy rows are not
+// part of a tier: those ceilings belong to the harness's own path, not to a
+// package's frame budget.
+struct Stage4TierBudget {
+    Stage4BudgetTier tier = Stage4BudgetTier::Fps30;
+    // Stable id, `30fps` or `60fps`.
+    const char* id = "";
+    // Floor, in fps, for the rendered and the presented rate.
+    double target_fps = 0.0;
+    // Ceiling, in ms, for the mean frame interval.
+    double frame_time_mean_ms = 0.0;
+    // Ceiling, in ms, for the p95 frame interval.
+    double frame_time_p95_ms = 0.0;
+    // Ceiling, in ms, for the p99 frame interval.
+    double frame_time_p99_ms = 0.0;
+    // Floor, in count of rungs, for the resolution ladder.
+    double ladder_rungs = 0.0;
+    // Floor, in count of rungs, for the scaled rungs of the ladder.
+    double ladder_scaled_rungs = 0.0;
+};
+
+// The thresholds of `tier` in every unit above.
+Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept;
+
 // The targets one title is measured against.
 struct Stage4Targets {
     // The title id the profile belongs to.
     std::string title_id;
+    // The generic budget tier that set the thresholds, `30fps` or `60fps`, or
+    // empty when the profile came from the title id alone.
+    std::string budget_tier;
     // Where the numbers come from: a run of this harness, an ADR, a reference
     // measurement. One sentence, and it reaches the report.
     std::string source;
@@ -166,6 +227,12 @@ struct Stage4Targets {
 // new title starts in: its numbers are collected before its targets are chosen,
 // because a target picked before the first measurement is a guess.
 Stage4Targets DefaultStage4Targets(const std::string& title_id);
+
+// The targets `tier` sets for `title_id`, whatever the title id is: the generic
+// tier wins over any title-id profile, so a title or package can select its
+// acceptance bar without the synthetic ladder. `budget_tier` carries the tier
+// id into the verdict and the report.
+Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier);
 
 // Judges `measurement` against `targets`, and fills the verdict.
 //

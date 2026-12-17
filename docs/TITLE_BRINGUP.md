@@ -323,14 +323,14 @@ tiers:
 
 **The performance budget tiers.** `tier` names one of the two generic
 performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
-rung thresholds are specified by issue
-[#567](https://github.com/Blackwall-xs/blackwall-core/issues/567), which adds
-them to the Stage 4 budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section 6,
-and they are not on this tree yet, so they are not repeated here. Until that
-work lands, the tier ids `30fps` and `60fps` and the nominal rate each one
-names are this stage's contract. The sustained criterion uses the tier's
-nominal rate as its floor and requires the measurement window to be at least 60
-seconds.
+rung thresholds are defined by issue
+[#567](https://github.com/Blackwall-xs/blackwall-core/issues/567) in the Stage 4
+budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section 6.3.1 (`Stage4TierBudgetFor`
+in `include/blackwall/bench/targets.h`, merged on `main` as PR #596) and are not
+repeated here. The verifier reads the tier ids `30fps` and `60fps` and uses the
+nominal rate each one names as its contract. The sustained criterion uses the
+tier's nominal rate as its floor and requires the measurement window to be at
+least 60 seconds.
 
 **The boot report.** The `boot_report` object is the boot-wide report under the
 `blackwall.boot-report/1` schema of

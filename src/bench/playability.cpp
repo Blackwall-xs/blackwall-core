@@ -328,9 +328,8 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
     }
 
     // 3. sustained_frame_rate: the selected tier's floor held over the minimum
-    // window. The floor comes from the tier id; the tier's own thresholds are
-    // specified by the Stage 4 budget tiers (issue #567) and are not on this
-    // tree yet.
+    // window. The floor comes from the tier id (the nominal rate; the tier's
+    // full thresholds are Stage4TierBudgetFor in targets.h, issue #567).
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::SustainedFrameRate);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);

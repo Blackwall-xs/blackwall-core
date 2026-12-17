@@ -12,16 +12,21 @@ concurrency:
 
 jobs:
   gates:
+    # The display name is the required "Gates G1-G4" status context in the
+    # protect-main ruleset, so it stays unchanged while this job also runs G5.
     name: Gates G1-G4
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run G1 (hygiene), G2 (docs), G3 (scripts) and G4 (status)
+      - name: Run G1 (hygiene), G2 (docs), G3 (scripts), G4 (status) and G5 (asset policy)
         run: python3 tools/check_gates.py
 
       - name: Run tools unit tests
-        run: python3 -m unittest tests/test_tools_gates.py
+        run: |
+          python3 -m unittest tests/test_tools_gates.py
+          python3 -m unittest tests/test_gates_asset_policy.py
+          python3 -m unittest tests/test_stage4_perf_gate.py
 
   build-and-test:
     runs-on: windows-latest
@@ -81,6 +86,9 @@ jobs:
 
       - name: Run the Stage 4 frame loop
         run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+
+      - name: Run the Stage 4 performance regression gate
+        run: python tools/stage4_perf_gate.py --report stage4-bench.json
 
       # Kept even when the gate fails: the report is what says which metric had
       # no reading, so losing it would leave the failure unexplained.

@@ -71,16 +71,17 @@ below, judged at one of the two generic performance budget tiers (`30fps` or
 | `memory_headroom` | Measured peak commit stayed inside the run's memory budget |
 | `evidence_completeness` | Every required evidence field is present and valid |
 
-The tier thresholds are specified by issue #567 (the Stage 4 budget tiers of
-[BENCHMARKS.md](../BENCHMARKS.md) section 6) and are not on this tree yet; the
-boot report schema is the `blackwall.boot-report/1` contract of
+The tier thresholds are defined by issue #567 (the Stage 4 budget tiers of
+[BENCHMARKS.md](../BENCHMARKS.md) section 6.3.1, merged on `main` as PR #596); the
+verifier reads the tier by id and the sustained criterion uses the tier's nominal
+rate without restating the thresholds. The boot report schema is the
+`blackwall.boot-report/1` contract of
 [LAUNCHER_REQUIREMENTS.md](../LAUNCHER_REQUIREMENTS.md) section 4 (issue #569)
-and is not implemented on this tree yet either. Until they land, the tier ids
-`30fps` and `60fps` and the boot report member names this stage reads are this
-stage's contract; the sustained criterion uses the tier's nominal rate and does
-not restate the tier numbers. The full statement and the
-`blackwall_playability_verify` tool that checks a record against the criteria
-are in [TITLE_BRINGUP.md](../TITLE_BRINGUP.md) sections 9 and 10.
+and is not implemented on this tree yet. The tier ids `30fps` and `60fps` and the
+boot report member names this stage reads are this stage's contract. The full
+statement and the `blackwall_playability_verify` tool that checks a record
+against the criteria are in [TITLE_BRINGUP.md](../TITLE_BRINGUP.md) sections 9
+and 10.
 
 ## 5. Gates
 
