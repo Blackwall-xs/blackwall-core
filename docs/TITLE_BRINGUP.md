@@ -91,15 +91,15 @@ runs:
 
 ```
 [Blackwall][crash] in-process native entry point of game_scarlett_master.exe
-  BREAKPOINT (0x80000003) at 0x0000000141E1D3A7
-  #0 0x0000000141E1D3A7 game_scarlett_master.exe+0x1E1D3A7 (guest)
+  BREAKPOINT (0x80000003) at <guest_entry>
+  #0 <guest_entry> <title_module+<entry_rva>> (guest)
   ...
 ```
 
 The image is mapped at its preferred base, so the frame reads directly as an
 offset into the title's own `.text`, which is 96 MB of the image's 185 MB. The
 title exports no `ScarlettGuestMain`, so the run enters at the image's own PE
-entry point (`0x56A1EC8`) rather than at a console guest entry. What
+entry point (`<image_entry_point>`) rather than at a console guest entry. What
 the run has established, and what it has not:
 
 - **Established.** The loader maps the image, resolves 587 imports, relocates
@@ -171,7 +171,7 @@ logging.
 blackwall boot <package> --headless --in-process --boot-trace
 ...
 [Blackwall][crash] in-process native entry point of game_scarlett_master.exe
-  BREAKPOINT (0x80000003) at 0x0000000141E1D3A7
+  BREAKPOINT (0x80000003) at <guest_entry>
   ...
 [Blackwall][boot-trace] in-process start-up, times are ms after the trace was armed
   files opened:         12  last +1831.4 ms  <path> [failed, host error 2]
@@ -218,7 +218,7 @@ import routing, and the shim logs nothing at that point, so the opened archive
 path is never recorded by the runner.
 
 Excluded as the `STATUS_BREAKPOINT` class: the trap is a deterministic `int3` in
-the title's own `.text` at `0x141E1D3A7`, reached before any shim call was
+the title's own `.text` at `<guest_entry>`, reached before any shim call was
 logged and before any D3D12 call. No archive open was in flight when the trap
 fired. An archive-open failure would surface as an `HRESULT` from
 `DStorageOpenXvdFile`, not as an `int3`. Not confirmed as the class; it remains
