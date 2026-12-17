@@ -1172,6 +1172,8 @@ target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_
 blackwall_enable_warnings(test_preflight_doctor)
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
+blackwall_add_test(test_guest_cpu_topology tests/test_guest_cpu_topology.cpp)
+blackwall_enable_warnings(test_guest_cpu_topology)
 blackwall_add_test(test_thread_priority tests/test_thread_priority.cpp)
 blackwall_enable_warnings(test_thread_priority)
 blackwall_add_test(test_ecoqos tests/test_ecoqos.cpp)
@@ -1319,6 +1321,12 @@ blackwall_enable_warnings(test_i530_device_class_defaults)
 # switch, kept in sync with docs/ENV_SWITCHES.md. Device-free.
 blackwall_add_test(test_i532_warm_manifest tests/test_i532_warm_manifest.cpp)
 blackwall_enable_warnings(test_i532_warm_manifest)
+# i584: the warm cache coverage report (schema blackwall.warm-cache-coverage/1),
+# computed from a verified warm manifest: recorded/hit/miss/corrupt states, blob
+# bytes and coverage pct, tolerating missing or corrupt blobs without aborting.
+blackwall_add_test(test_warm_cache_coverage tests/test_warm_cache_coverage.cpp)
+blackwall_enable_warnings(test_warm_cache_coverage)
+set_tests_properties(test_warm_cache_coverage PROPERTIES LABELS "cpu")
 # i401: what a barrier is allowed to drain. The stage scope of a full drain, the
 # scoping of a drain to the resources a list holds, the coalescing of adjacent
 # transitions, and the tracking of a depth texture apart from its colour copy are
@@ -1665,7 +1673,7 @@ blackwall_enable_warnings(test_shader_cpu_units)
 # Rule for the "cpu" label: a labelled target runs and passes with no GPU, no
 # WARP device requirement and no dxil.dll, and is deterministic. A target that
 # hard-requires dxil.dll stays unlabelled, even when it is otherwise CPU-only.
-set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units PROPERTIES LABELS "cpu")
+set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units test_guest_cpu_topology PROPERTIES LABELS "cpu")
 # Issue #550: the deterministic pure-CPU shader, IR and validation targets.
 # Each one was audited against its source: it creates no D3D12 device, asks no
 # WARP and touches no host adapter. Where dxil.dll is consulted the test skips
