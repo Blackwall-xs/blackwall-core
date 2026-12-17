@@ -193,6 +193,7 @@ add_library(blackwall_core STATIC
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
     src/runtime/av_sync_harness.cpp
+    src/runtime/input_evidence.cpp
     src/runtime/timer_resolution.cpp
     src/runtime/ecoqos.cpp
     src/runtime/unbuffered_file.cpp
@@ -547,6 +548,7 @@ target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
+blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
@@ -1575,6 +1577,13 @@ blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
 target_link_libraries(test_gameinput_hid PRIVATE GameInput)
 blackwall_add_test(test_gameinput_haptics tests/test_gameinput_haptics.cpp)
 target_link_libraries(test_gameinput_haptics PRIVATE GameInput)
+# Issue #620: the input evidence record, its GameInput shim counters and the
+# `blackwall.input-evidence/1` document the playability verifier's
+# `input_present` criterion reads.
+blackwall_add_test(test_input_evidence tests/test_input_evidence.cpp)
+target_link_libraries(test_input_evidence PRIVATE GameInput)
+blackwall_enable_warnings(test_input_evidence)
+set_tests_properties(test_input_evidence PROPERTIES LABELS "cpu")
 blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
 target_link_libraries(test_xapu_opus PRIVATE xapu)
 

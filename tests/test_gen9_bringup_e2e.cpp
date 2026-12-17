@@ -55,7 +55,9 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/xg_layout.h"
 #include "blackwall/io/dstorage_abi.h"
+#include "blackwall/input/input_evidence.h"
 #include "blackwall/loader/xvd_container.h"
+#include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/emulator.h"
 #include "sx_check.h"
 #include "synthetic_games/gen9_bringup/bringup_assets.h"
@@ -744,6 +746,59 @@ void JudgePacingTelemetry() {
     CHECK(stats.MaxPresentLatencyUs >= stats.LastPresentLatencyUs);
 }
 
+// Issue #620: a run with BLACKWALL_INPUT_EVIDENCE armed writes the input
+// evidence document. The title polls its gamepad once per frame for 24 frames
+// and pulses the A button, so the document carries present true, non-zero poll
+// and change counts, and a well-formed latency sample list.
+void LegInputEvidence(const std::filesystem::path& package_dir, const std::filesystem::path& xvd_path,
+                      uint64_t bundle_size) {
+    const std::filesystem::path evidence_path = package_dir / "input_evidence_gen9.json";
+    std::error_code ec;
+    std::filesystem::remove(evidence_path, ec);
+    SetEnv(blackwall::input::kInputEvidenceSwitchName, evidence_path.string());
+    BootTitle(package_dir, xvd_path, "gen9_bringup_input.txt", bundle_size, true, nullptr);
+    SetEnv(blackwall::input::kInputEvidenceSwitchName, "");
+
+    std::ifstream in(evidence_path, std::ios::binary);
+    CHECK(in.good());
+    if (!in.good()) return;
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    blackwall::diag::Json doc;
+    std::string parse_error;
+    CHECK(blackwall::diag::Json::Parse(text, &doc, &parse_error));
+    const blackwall::diag::Json* schema = doc.Find("schema");
+    CHECK(schema != nullptr && schema->text == blackwall::input::kInputEvidenceSchema);
+    const blackwall::diag::Json* present = doc.Find("present");
+    CHECK(present != nullptr && present->type == blackwall::diag::Json::Type::kBool && present->boolean);
+    const blackwall::diag::Json* counts = doc.Find("counts");
+    CHECK(counts != nullptr);
+    const blackwall::diag::Json* gamepad = counts != nullptr ? counts->Find("gamepad") : nullptr;
+    CHECK(gamepad != nullptr);
+    const blackwall::diag::Json* polls = gamepad != nullptr ? gamepad->Find("polls") : nullptr;
+    const blackwall::diag::Json* changes = gamepad != nullptr ? gamepad->Find("changes") : nullptr;
+    CHECK(polls != nullptr && polls->number >= 24.0);
+    CHECK(changes != nullptr && changes->number > 0.0);
+    const blackwall::diag::Json* samples = doc.Find("latency_samples");
+    const blackwall::diag::Json* sample_count = doc.Find("latency_sample_count");
+    CHECK(samples != nullptr && samples->type == blackwall::diag::Json::Type::kArray);
+    CHECK(sample_count != nullptr &&
+          sample_count->number == static_cast<double>(samples != nullptr ? samples->array.size() : 0));
+    CHECK(samples != nullptr && !samples->array.empty());
+    if (samples != nullptr) {
+        for (const blackwall::diag::Json& sample : samples->array) {
+            CHECK(sample.Find("kind") != nullptr);
+            CHECK(sample.Find("sequence") != nullptr);
+            CHECK(sample.Find("frames") != nullptr);
+        }
+    }
+    const blackwall::diag::Json* high_water = doc.Find("high_water");
+    CHECK(high_water != nullptr);
+    std::printf("[gen9] input evidence: present=%s gamepad polls=%.0f changes=%.0f samples=%zu\n",
+                present != nullptr && present->boolean ? "true" : "false",
+                polls != nullptr ? polls->number : 0.0, changes != nullptr ? changes->number : 0.0,
+                samples != nullptr ? samples->array.size() : 0);
+}
+
 }  // namespace
 
 int main() {
@@ -786,6 +841,11 @@ int main() {
                     "boot's exit code and the telemetry below\n");
     }
     JudgePacingTelemetry();
+
+    // 3b. The input evidence document a run with BLACKWALL_INPUT_EVIDENCE armed
+    //     writes: the title's gamepad polls and state changes are counted and
+    //     the document passes the playability verifier's input_present row.
+    LegInputEvidence(package_dir, xvd_path, package.bundle.size());
 
     // 4. The same package twice as a child process, where the title's report lands
     //    in its own package: the numbers have to be the same both times, so the run

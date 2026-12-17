@@ -54,6 +54,7 @@
 #include "blackwall/gpu/pix3_events.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/present_recovery.h"
+#include "blackwall/input/input_evidence.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/gpu/pso_seh_guard.h"
@@ -22044,6 +22045,10 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     dev.last_presented_token = dev.next_frame_token++;
     dev.last_present_time = std::chrono::steady_clock::now();
     dev.presented_frame_count++;
+    // Issue #620: with BLACKWALL_INPUT_EVIDENCE set, the input evidence record
+    // stamps its change events with this present counter. With it unset the
+    // call is one armed check and nothing is written.
+    blackwall::input::InputEvidenceNotePresentedFrame();
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
@@ -22205,6 +22210,9 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     dev.last_present_time = now;
     dev.last_presented_token = params->Token;
     dev.presented_frame_count++;
+    // Issue #620: publish the frame into the shared present counter the input
+    // evidence change events are stamped with. Inert with the switch unset.
+    blackwall::input::InputEvidenceNotePresentedFrame();
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
