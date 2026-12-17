@@ -517,6 +517,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
