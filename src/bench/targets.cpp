@@ -8,6 +8,7 @@
 
 #include "blackwall/bench/targets.h"
 
+#include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
@@ -23,6 +24,17 @@ constexpr double kMebibyte = 1024.0 * 1024.0;
 // The synthetic title id a run uses when it measures the harness itself rather
 // than a game. It is the one id with a built-in profile.
 constexpr const char* kSyntheticTitleId = "blackwall-synthetic";
+
+// How a generic tier's percentile ceilings grow from its frame budget: the same
+// factors the synthetic 60 fps profile uses (25 ms p95 and 33.333 ms p99 on a
+// 16.667 ms budget).
+constexpr double kP95BudgetFactor = 1.5;
+constexpr double kP99BudgetFactor = 2.0;
+
+// The rung floors of a generic tier: one rung so a ladder ran, no scaled rung,
+// so selecting a tier does not require the synthetic three-rung ladder.
+constexpr double kGenericTierLadderRungs = 1.0;
+constexpr double kGenericTierLadderScaledRungs = 0.0;
 
 // One metric's reading from one adapter row.
 struct AdapterReading {
@@ -273,6 +285,85 @@ const char* Stage4MetricUnit(Stage4Metric metric) noexcept {
     return "count";
 }
 
+const char* Stage4BudgetTierName(Stage4BudgetTier tier) noexcept {
+    switch (tier) {
+        case Stage4BudgetTier::Fps30: return "30fps";
+        case Stage4BudgetTier::Fps60: return "60fps";
+    }
+    return "unknown";
+}
+
+Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out) {
+    const std::string known = "30fps and 60fps";
+    const std::string suffix = "fps";
+    // Well formed means one or more digits followed by `fps`; anything else is a
+    // malformed id rather than a tier this build does not know.
+    bool well_formed = text.size() > suffix.size() &&
+                       text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
+    for (size_t index = 0; well_formed && index < text.size() - suffix.size(); ++index) {
+        well_formed = std::isdigit(static_cast<unsigned char>(text[index])) != 0;
+    }
+    if (!well_formed) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "malformed budget tier id '" + text +
+                                 "': expected a frame rate followed by 'fps', one of " + known);
+    }
+    if (text == Stage4BudgetTierName(Stage4BudgetTier::Fps30)) {
+        out = Stage4BudgetTier::Fps30;
+        return Status::Ok();
+    }
+    if (text == Stage4BudgetTierName(Stage4BudgetTier::Fps60)) {
+        out = Stage4BudgetTier::Fps60;
+        return Status::Ok();
+    }
+    return Status::Error(StatusCode::InvalidArgument,
+                         "unknown budget tier id '" + text + "': known tiers are " + known);
+}
+
+Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept {
+    Stage4TierBudget budget;
+    budget.tier = tier;
+    budget.id = Stage4BudgetTierName(tier);
+    budget.target_fps = tier == Stage4BudgetTier::Fps30    ? 30.0
+                        : tier == Stage4BudgetTier::Fps60  ? 60.0
+                                                           : 0.0;
+    const double frame_budget_ms = budget.target_fps > 0.0 ? 1000.0 / budget.target_fps : 0.0;
+    budget.frame_time_mean_ms = frame_budget_ms;
+    budget.frame_time_p95_ms = kP95BudgetFactor * frame_budget_ms;
+    budget.frame_time_p99_ms = kP99BudgetFactor * frame_budget_ms;
+    budget.ladder_rungs = kGenericTierLadderRungs;
+    budget.ladder_scaled_rungs = kGenericTierLadderScaledRungs;
+    return budget;
+}
+
+Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier) {
+    const Stage4TierBudget budget = Stage4TierBudgetFor(tier);
+    Stage4Targets targets;
+    targets.title_id = title_id;
+    targets.budget_tier = budget.id;
+    targets.source =
+        std::string("The generic ") + budget.id + " performance budget tier: a " +
+        detail::FormatFixed(budget.frame_time_mean_ms) + " ms mean frame-time ceiling (the " +
+        detail::FormatFixed(budget.target_fps, 1) + " fps frame budget), " +
+        detail::FormatFixed(budget.frame_time_p95_ms) + " ms p95 and " +
+        detail::FormatFixed(budget.frame_time_p99_ms) + " ms p99 ceilings (1.5x and 2x the budget), " +
+        "rendered and presented fps floors at " + detail::FormatFixed(budget.target_fps, 1) +
+        ", at least " + std::to_string(static_cast<uint32_t>(budget.ladder_rungs)) +
+        " ladder rung with " +
+        std::to_string(static_cast<uint32_t>(budget.ladder_scaled_rungs)) +
+        " scaled rungs required. The memory and copy rows are measured and carry no tier threshold.";
+    targets.targets = {
+        {Stage4Metric::FrameTimeMeanMs, budget.frame_time_mean_ms},
+        {Stage4Metric::FrameTimeP95Ms, budget.frame_time_p95_ms},
+        {Stage4Metric::FrameTimeP99Ms, budget.frame_time_p99_ms},
+        {Stage4Metric::RenderedFps, budget.target_fps},
+        {Stage4Metric::PresentedFps, budget.target_fps},
+        {Stage4Metric::LadderRungs, budget.ladder_rungs},
+        {Stage4Metric::LadderScaledRungs, budget.ladder_scaled_rungs},
+    };
+    return targets;
+}
+
 Stage4Targets DefaultStage4Targets(const std::string& title_id) {
     if (title_id == kSyntheticTitleId) {
         return SyntheticProfile();
@@ -291,6 +382,7 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
     verdict.title_id = measurement.title_id;
     verdict.targets_enforced = enforce_targets;
     verdict.profile = targets.title_id;
+    verdict.budget_tier = targets.budget_tier;
     verdict.source = targets.source;
 
     for (const Stage4Metric metric : kAllMetrics) {
@@ -386,7 +478,11 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
         }
     }
     if (!verdict.title_id.empty()) {
-        summary += " (profile: " + verdict.profile + ")";
+        summary += " (profile: " + verdict.profile;
+        if (!verdict.budget_tier.empty()) {
+            summary += ", budget tier: " + verdict.budget_tier;
+        }
+        summary += ")";
     }
     verdict.summary = summary;
     return verdict;

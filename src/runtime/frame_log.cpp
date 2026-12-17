@@ -150,6 +150,65 @@ std::string JsonEscape(const std::string& text) {
     return out;
 }
 
+}  // namespace
+
+// "# blackwall-frame-log session schema=1 build_id=... adapter=... ..."
+std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata) {
+    if (!metadata.present) return std::string();
+    std::string line = "# blackwall-frame-log session";
+    line += " schema=" + std::to_string(metadata.schema_version);
+    line += " build_id=" + metadata.build_id;
+    line += " adapter=" + metadata.adapter;
+    line += " resolution=" + metadata.resolution;
+    line += " target_fps=" + std::to_string(metadata.target_fps);
+    line += " switches=" + metadata.switches;
+    line += " session_start_utc=" + metadata.session_start_utc;
+    return line;
+}
+
+bool ParseFrameLogSessionMetadata(const std::string& line,
+                                  FrameLogSessionMetadata* out) noexcept {
+    if (out) *out = FrameLogSessionMetadata{};
+    const char prefix[] = "# blackwall-frame-log session";
+    if (line.rfind(prefix, 0) != 0) return false;
+    if (!out) return false;
+    FrameLogSessionMetadata parsed{};
+    parsed.present = true;
+    // Skip the space between the prefix and the first key=value token.
+    size_t token_start = sizeof(prefix) - 1;
+    while (token_start < line.size() && line[token_start] == ' ') ++token_start;
+    std::vector<std::string> tokens = SplitTokens(line.substr(token_start));
+    for (const std::string& token : tokens) {
+        const size_t equals = token.find('=');
+        if (equals == std::string::npos || equals == 0) return false;
+        const std::string key = token.substr(0, equals);
+        const std::string value = token.substr(equals + 1);
+        if (key == "schema") {
+            uint64_t value_u64 = 0;
+            if (!ParseU64(value, &value_u64) || value_u64 > UINT32_MAX) return false;
+            parsed.schema_version = static_cast<uint32_t>(value_u64);
+        } else if (key == "build_id") {
+            parsed.build_id = value;
+        } else if (key == "adapter") {
+            parsed.adapter = value;
+        } else if (key == "resolution") {
+            parsed.resolution = value;
+        } else if (key == "target_fps") {
+            uint64_t value_u64 = 0;
+            if (!ParseU64(value, &value_u64) || value_u64 > UINT32_MAX) return false;
+            parsed.target_fps = static_cast<uint32_t>(value_u64);
+        } else if (key == "switches") {
+            parsed.switches = value;
+        } else if (key == "session_start_utc") {
+            parsed.session_start_utc = value;
+        } else {
+            return false;
+        }
+    }
+    *out = parsed;
+    return true;
+}
+
 void WriteStatisticsJson(std::string& out, const char* name, const FrameLogStatistics& stats) {
     out += "  \"";
     out += name;
@@ -161,8 +220,6 @@ void WriteStatisticsJson(std::string& out, const char* name, const FrameLogStati
            ", \"pacing_misses\": " + Unsigned(stats.pacing_misses) +
            ", \"dropped\": " + Unsigned(stats.dropped) + "}";
 }
-
-}  // namespace
 
 const char* FramePresentModeName(FramePresentMode mode) noexcept {
     switch (mode) {
@@ -196,8 +253,14 @@ std::string FormatFrameLogSample(const FrameLogSample& sample) {
 
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        std::string* error) {
+    return ParseFrameLogText(text, samples, static_cast<FrameLogSessionMetadata*>(nullptr), error);
+}
+
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       FrameLogSessionMetadata* metadata, std::string* error) {
     if (samples) samples->clear();
     if (error) error->clear();
+    if (metadata) *metadata = FrameLogSessionMetadata{};
     const std::string header = FrameLogHeaderLine();
     bool seen_header = false;
     std::vector<FrameLogSample> parsed;
@@ -208,7 +271,11 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
         std::string line = text.substr(start, end - start);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         start = newline == std::string::npos ? text.size() + 1 : newline + 1;
-        if (line.empty() || line.front() == '#') continue;
+        if (line.empty()) continue;
+        if (line.front() == '#') {
+            if (metadata && ParseFrameLogSessionMetadata(line, metadata)) continue;
+            continue;
+        }
         if (!seen_header) {
             if (line != header) {
                 if (error) *error = "unsupported header '" + line + "', expected '" + header + "'";
@@ -241,6 +308,12 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
 
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       std::string* error) {
+    return ReadFrameLogFile(path, samples, static_cast<FrameLogSessionMetadata*>(nullptr), error);
+}
+
+bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
+                      FrameLogSessionMetadata* metadata, std::string* error) {
+    if (metadata) *metadata = FrameLogSessionMetadata{};
     std::FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) {
         if (error) *error = "cannot open '" + path + "'";
@@ -251,20 +324,27 @@ bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samp
     size_t read = 0;
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
     std::fclose(file);
-    return ParseFrameLogText(text, samples, error);
+    return ParseFrameLogText(text, samples, metadata, error);
 }
+
 
 bool FrameLogSwitchOn(const char* value) noexcept {
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
-FrameLogWriter::FrameLogWriter(const std::string& path) {
+FrameLogWriter::FrameLogWriter(const std::string& path,
+                               const FrameLogSessionMetadata& metadata) {
     if (path.empty()) return;
     file_ = std::fopen(path.c_str(), "wb");
     if (!file_) return;
     const std::string header = FrameLogHeaderLine() + "\n";
-    if (std::fwrite(header.data(), 1, header.size(), file_) != header.size() ||
-        std::fflush(file_) != 0) {
+    const std::string session = FrameLogSessionHeaderLine(metadata);
+    const bool wrote_header = std::fwrite(header.data(), 1, header.size(), file_) == header.size();
+    bool wrote_session = true;
+    if (!session.empty()) {
+        wrote_session = std::fwrite(session.data(), 1, session.size(), file_) == session.size();
+    }
+    if (!wrote_header || !wrote_session || std::fflush(file_) != 0) {
         Fail();
     }
 }
@@ -333,6 +413,31 @@ FrameLogStatistics SummarizeFrameLog(const std::vector<FrameLogSample>& samples)
     stats.p95_us = bench::NearestRank(times, 0.95);
     stats.p99_us = bench::NearestRank(times, 0.99);
     return stats;
+}
+
+std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(
+    const FrameLogSessionMetadata& baseline,
+    const FrameLogSessionMetadata& candidate) noexcept {
+    std::vector<FrameLogSessionMismatch> mismatches;
+    // Fields absent on either side are older logs without metadata and are not
+    // mismatches: nothing can be said about a field one log never recorded.
+    if (!baseline.build_id.empty() && !candidate.build_id.empty() &&
+        baseline.build_id != candidate.build_id) {
+        mismatches.push_back({"build_id", baseline.build_id, candidate.build_id});
+    }
+    if (!baseline.adapter.empty() && !candidate.adapter.empty() &&
+        baseline.adapter != candidate.adapter) {
+        mismatches.push_back({"adapter", baseline.adapter, candidate.adapter});
+    }
+    if (!baseline.resolution.empty() && !candidate.resolution.empty() &&
+        baseline.resolution != candidate.resolution) {
+        mismatches.push_back({"resolution", baseline.resolution, candidate.resolution});
+    }
+    if (!baseline.switches.empty() && !candidate.switches.empty() &&
+        baseline.switches != candidate.switches) {
+        mismatches.push_back({"switches", baseline.switches, candidate.switches});
+    }
+    return mismatches;
 }
 
 std::vector<FrameTimingWindow> FindFrameTimingWindows(

@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `f51b6c9` as the base (189 CTest targets there; this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive` for a head total of 191; the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `ca3340f` as the base, merged into this branch (189 CTest targets there, the same count as `f51b6c9` because the four PRs merged since then, `#594`, `#596`, `#597` and `#600`, add no CTest target; this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive` for a head total of 191; the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -13,7 +13,7 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
 > ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **191/191** on
-> this branch over `main` at `f51b6c9` (`main` at `f51b6c9` registers 189 CTest targets and this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive`; the `n/view-heap-limit-clamp`, `n/warm-pipeline-manifest` and pure-CPU-label stages are merged there; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 190/191).
+> this branch over `main` at `ca3340f` (`main` at `ca3340f` registers 189 CTest targets, unchanged from `f51b6c9` because `#594`, `#596`, `#597` and `#600` add no CTest target, and this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive`; the `n/view-heap-limit-clamp`, `n/warm-pipeline-manifest` and pure-CPU-label stages are merged there; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 190/191).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81
