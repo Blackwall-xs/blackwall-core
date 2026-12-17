@@ -28,6 +28,11 @@ extern "C" __declspec(dllimport) int32_t WINAPI BlackwallDStorageGuestQueueStats
     blackwall::io::QueueScheduleStats* out, uint32_t capacity);
 extern "C" __declspec(dllimport) int32_t WINAPI BlackwallDStorageGuestBcPackCacheStats(
     blackwall::io::BcPackCacheStats* out);
+// The guest shim's slot-name table and its unanswered-slot counters.
+extern "C" __declspec(dllimport) const char* WINAPI BlackwallDStorageGuestSlotName(
+    uint32_t interface_id, uint32_t slot);
+extern "C" __declspec(dllimport) uint32_t WINAPI BlackwallDStorageGuestUnansweredSlotCalls(
+    uint32_t interface_id, uint32_t slot);
 
 #define SX_CHECK(...)                                                           \
     do {                                                                        \
@@ -81,6 +86,25 @@ struct ErrorRecord {
     char failed_request_name[64];
 };
 
+// The console's DSTORAGE_PRIORITY_STATS and DSTORAGE_STATS (public GDK layout).
+struct PriorityStats {
+    uint32_t current_queue_count, max_queue_count, cumulative_queue_count, total_status_count,
+        total_fence_count, pending_request_count, total_request_count;
+    uint64_t total_request_source_byte_count, total_request_destination_byte_count;
+};
+struct FactoryStats {
+    PriorityStats priority[4];  // low, normal, high, realtime
+    uint8_t current_open_virtual_disk_count, max_open_virtual_disk_count;
+    uint32_t cumulative_open_virtual_disk_count, pending_storage_request_count,
+        total_storage_request_count, storage_retries, storage_errors,
+        pending_decompression_request_count, total_decompression_request_count,
+        decompression_errors, staging_buffer_stall_count, current_open_file_count,
+        max_open_file_count, cumulative_open_file_count, current_title_memory_usage_bytes,
+        max_title_memory_usage_bytes, error_count;
+};
+static_assert(sizeof(PriorityStats) == 48 && sizeof(FactoryStats) == 256,
+              "console DSTORAGE_STATS layout");
+
 // The request option bits this test drives (see src/shims/dstorage_guest.cpp).
 constexpr uint64_t kZlib = 1ull << 0;
 constexpr uint64_t kBcFormatShift = 1;
@@ -91,17 +115,37 @@ constexpr uint64_t kSourcePhysical = 1ull << 23;
 constexpr uint64_t kGDeflate = 1ull << 24;
 constexpr uint64_t kBcPack = 1ull << 25;
 
+// The factory's slots: IDStorageFactoryX's creation trio, its three setters,
+// IDStorageFactoryX1::GetStats and IDStorageFactoryX2::CreateQueue1.
 constexpr int kCreateQueue = 3, kOpenFile = 4, kCreateStatusArray = 5;
+constexpr int kSetCpuAffinity = 6, kSetDebugFlags = 7, kSetStagingBufferSize = 8, kGetStats = 9;
 constexpr int kCreateQueueXbox = 10;
+// IDStorageQueueX in the public dstorage_xs.h declaration order: EnqueueRequest,
+// EnqueueStatus, EnqueueSignal, Submit, CancelRequestsWithTag, Close,
+// GetErrorEvent, RetrieveErrorRecord, Query. EnqueueSetEvent (12) and Query1 (13)
+// are the IDStorageQueueX1/X2 extension slots this shim does not answer.
 constexpr int kEnqueueRequest = 3, kEnqueueStatus = 4, kEnqueueSignal = 5, kSubmit = 6;
-constexpr int kCancelRequestsWithTag = 7, kQuery = 9, kRetrieveErrorRecord = 10;
+constexpr int kCancelRequestsWithTag = 7;
+constexpr int kQueueClose = 8, kQueueGetErrorEvent = 9, kRetrieveErrorRecord = 10, kQuery = 11;
+constexpr int kQueueEnqueueSetEvent = 12, kQueueQuery1 = 13;
 constexpr int kFileClose = 3, kFileGetHandle = 4;
 constexpr int kIsComplete = 3, kGetHResult = 4;
 constexpr int kRelease = 2;
 
+// The interface ids the shim's slot table and unanswered-slot counters use.
+constexpr uint32_t kFactoryInterface = 0, kQueueInterface = 1, kFileInterface = 2,
+                   kStatusArrayInterface = 3;
+
 constexpr int32_t kFailed = static_cast<int32_t>(0x80004005u);
+constexpr int32_t kInvalidArg = static_cast<int32_t>(0x80070057u);
+constexpr int32_t kNotImpl = static_cast<int32_t>(0x80004001u);
 
 uint8_t Pattern(size_t i) { return static_cast<uint8_t>(i * 7 + (i >> 8) + 3); }
+
+bool SlotIs(uint32_t interface_id, uint32_t slot, const char* expected) {
+    const char* name = BlackwallDStorageGuestSlotName(interface_id, slot);
+    return name != nullptr && std::strcmp(name, expected) == 0;
+}
 
 bool WaitComplete(void* status, uint32_t index) {
     for (int i = 0; i < 5000; ++i) {
@@ -439,6 +483,59 @@ int main() {
     SX_CHECK(DStorageGetFactory(&kAnyIid, &again) == 0 && again == factory);
     VCall<uint32_t>(again, kRelease);
 
+    // Every vtable slot is named in the public dstorage_xs.h declaration order,
+    // and the factory's formerly unnamed slots answer from the factory's own
+    // state: the setters record what they were given and GetStats reports the
+    // open queues, files and failures. Slots past the documented tables are named
+    // by nothing, are counted, and answer E_NOTIMPL rather than 0.
+    {
+        SX_CHECK(SlotIs(kFactoryInterface, kCreateQueue, "CreateQueue"));
+        SX_CHECK(SlotIs(kFactoryInterface, kSetCpuAffinity, "SetCpuAffinity"));
+        SX_CHECK(SlotIs(kFactoryInterface, kSetDebugFlags, "SetDebugFlags"));
+        SX_CHECK(SlotIs(kFactoryInterface, kSetStagingBufferSize, "SetStagingBufferSize"));
+        SX_CHECK(SlotIs(kFactoryInterface, kGetStats, "GetStats"));
+        SX_CHECK(SlotIs(kFactoryInterface, kCreateQueueXbox, "CreateQueue1"));
+        SX_CHECK(BlackwallDStorageGuestSlotName(kFactoryInterface, 11) == nullptr);
+        SX_CHECK(SlotIs(kQueueInterface, kQueueClose, "Close"));
+        SX_CHECK(SlotIs(kQueueInterface, kQueueGetErrorEvent, "GetErrorEvent"));
+        SX_CHECK(SlotIs(kQueueInterface, kRetrieveErrorRecord, "RetrieveErrorRecord"));
+        SX_CHECK(SlotIs(kQueueInterface, kQuery, "Query"));
+        SX_CHECK(SlotIs(kQueueInterface, kQueueEnqueueSetEvent, "EnqueueSetEvent"));
+        SX_CHECK(SlotIs(kQueueInterface, kQueueQuery1, "Query1"));
+        SX_CHECK(BlackwallDStorageGuestSlotName(kQueueInterface, 14) == nullptr);
+        SX_CHECK(SlotIs(kFileInterface, kFileClose, "Close"));
+        SX_CHECK(SlotIs(kFileInterface, kFileGetHandle, "GetHandle"));
+        SX_CHECK(BlackwallDStorageGuestSlotName(kFileInterface, 5) == nullptr);
+        SX_CHECK(SlotIs(kStatusArrayInterface, kIsComplete, "IsComplete"));
+        SX_CHECK(SlotIs(kStatusArrayInterface, kGetHResult, "GetHResult"));
+        SX_CHECK(BlackwallDStorageGuestSlotName(kStatusArrayInterface, 5) == nullptr);
+
+        // Factory 6 SetCpuAffinity and 7 SetDebugFlags record what they were
+        // given and answer without a failure.
+        SX_CHECK(VCall<int32_t>(factory, kSetCpuAffinity, 0xFFull) == 0);
+        VCall<void>(factory, kSetDebugFlags, 1u);
+        // Factory 8 SetStagingBufferSize: the documented sizes are accepted while
+        // no queue or file exists, and anything else is refused.
+        SX_CHECK(VCall<int32_t>(factory, kSetStagingBufferSize, 24u << 20) == 0);
+        SX_CHECK(VCall<int32_t>(factory, kSetStagingBufferSize, 0u) == 0);
+        SX_CHECK(VCall<int32_t>(factory, kSetStagingBufferSize, 32u << 20) == 0);
+        SX_CHECK(VCall<int32_t>(factory, kSetStagingBufferSize, 12345u) == kInvalidArg);
+        // Factory 9 GetStats: an empty factory reports no queues, files or errors.
+        FactoryStats stats{};
+        VCall<void>(factory, kGetStats, &stats);
+        for (int i = 0; i < 4; ++i) {
+            SX_CHECK(stats.priority[i].current_queue_count == 0 &&
+                     stats.priority[i].total_request_count == 0);
+        }
+        SX_CHECK(stats.current_open_file_count == 0 && stats.error_count == 0);
+        // Factory 11 is past IDStorageFactoryX2's table, slot 15 is past even the
+        // padded guards' table: counted, logged and E_NOTIMPL, not 0.
+        SX_CHECK(VCall<int32_t>(factory, 11) == kNotImpl);
+        SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kFactoryInterface, 11) == 1);
+        SX_CHECK(VCall<int32_t>(factory, 15) == kNotImpl);
+        SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kFactoryInterface, 15) == 1);
+    }
+
     QueueDesc desc{};
     desc.capacity = 0x80;
     desc.name = "test queue";
@@ -460,6 +557,9 @@ int main() {
         SX_CHECK(VCall<uint32_t>(xbox_queue, kRelease) == 0);
     }
 
+    // With a queue alive the staging buffer size can no longer change.
+    SX_CHECK(VCall<int32_t>(factory, kSetStagingBufferSize, 16u << 20) == kInvalidArg);
+
     void* status = nullptr;
     SX_CHECK(VCall<int32_t>(factory, kCreateStatusArray, 4u, "test status", &kAnyIid, &status) == 0 && status != nullptr);
     SX_CHECK(VCall<int32_t>(status, kIsComplete, 0u) != 0);
@@ -469,6 +569,13 @@ int main() {
     SX_CHECK(VCall<int32_t>(factory, kOpenFile, static_cast<const wchar_t*>(path), &kAnyIid, &file) == 0 && file != nullptr);
     void* missing = &bad;
     SX_CHECK(VCall<int32_t>(factory, kOpenFile, L"Z:\\no\\such\\file.bin", &kAnyIid, &missing) < 0 && missing == nullptr);
+
+    // Slot 5 of the status array and of the file is past their documented tables:
+    // counted and E_NOTIMPL, not 0.
+    SX_CHECK(VCall<int32_t>(status, 5) == kNotImpl);
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kStatusArrayInterface, 5) == 1);
+    SX_CHECK(VCall<int32_t>(file, 5) == kNotImpl);
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kFileInterface, 5) == 1);
 
     // A title sizes the file through a handle it then closes itself.
     {
@@ -516,7 +623,34 @@ int main() {
         SX_CHECK(info_size == 0u);
     }
 
+    // Factory 9 GetStats reports that queue from the queue's own counters: two
+    // requests enqueued and finished, one status entry, 51,000 source bytes, one
+    // open file and no failure yet.
+    {
+        FactoryStats stats{};
+        VCall<void>(factory, kGetStats, &stats);
+        // Two normal-priority queues were created (this one and the released Xbox
+        // queue), never more than two at once.
+        SX_CHECK(stats.priority[1].current_queue_count == 1 && stats.priority[1].max_queue_count == 2);
+        SX_CHECK(stats.priority[1].pending_request_count == 0);
+        SX_CHECK(stats.priority[1].total_request_count == 2);
+        SX_CHECK(stats.priority[1].total_status_count == 1);
+        SX_CHECK(stats.priority[1].total_fence_count == 0);
+        SX_CHECK(stats.priority[1].total_request_source_byte_count == 1000u + 50000u);
+        SX_CHECK(stats.priority[1].cumulative_queue_count == 2);  // the released Xbox queue and this one
+        SX_CHECK(stats.priority[0].current_queue_count == 0 && stats.priority[2].current_queue_count == 0 &&
+                 stats.priority[3].current_queue_count == 0);
+        SX_CHECK(stats.current_open_file_count == 1 && stats.max_open_file_count == 1 &&
+                 stats.cumulative_open_file_count == 1);
+        SX_CHECK(stats.error_count == 0);
+    }
+
     // A read past the end fails its status entry; the next batch is clean again.
+    // GetErrorEvent (slot 9) hands the title an event the queue signals when a
+    // request fails, and it is quiet until the failure has happened.
+    HANDLE error_event = VCall<HANDLE>(queue, kQueueGetErrorEvent);
+    SX_CHECK(error_event != nullptr && error_event != INVALID_HANDLE_VALUE);
+    SX_CHECK(WaitForSingleObject(error_event, 0) == WAIT_TIMEOUT);
     std::vector<uint8_t> c(64);
     Request rc = FileRead(file, kFileSize - 10, c.data(), static_cast<uint32_t>(c.size()));
     rc.name = "past the end";
@@ -528,16 +662,24 @@ int main() {
     SX_CHECK(WaitComplete(status, 1));
     SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) < 0);
     SX_CHECK(Matches(a, 0));
+    SX_CHECK(WaitForSingleObject(error_event, 2000) == WAIT_OBJECT_0);
 
-    // The failure is in the queue's own record, which the reader drains.
+    // The failure is in the queue's own record, which the reader drains; the
+    // drain also disarms the event, because no failure is left to retrieve. A
+    // second GetErrorEvent handle names the same event and is the title's to close.
     {
         ErrorRecord record{};
         VCall<void>(queue, kRetrieveErrorRecord, &record);
         SX_CHECK(record.failure_count == 1u && record.first_failure < 0);
         SX_CHECK(std::strcmp(record.failed_request_name, "past the end") == 0);
+        SX_CHECK(WaitForSingleObject(error_event, 0) == WAIT_TIMEOUT);
         ErrorRecord empty_record{};
         VCall<void>(queue, kRetrieveErrorRecord, &empty_record);
         SX_CHECK(empty_record.failure_count == 0u);
+        HANDLE same_event = VCall<HANDLE>(queue, kQueueGetErrorEvent);
+        SX_CHECK(same_event != nullptr && same_event != INVALID_HANDLE_VALUE && same_event != error_event);
+        SX_CHECK(CloseHandle(same_event));
+        SX_CHECK(CloseHandle(error_event));
     }
 
     VCall<void>(queue, kEnqueueRequest, &rb);
@@ -835,6 +977,38 @@ int main() {
         SX_CHECK(drop[0] == 0x5A && keep[0] == Pattern(0));
     }
 
+    // Close (slot 8) submits what is enqueued and blocks until every entry has
+    // run: a request and a status write enqueued without a Submit are both done
+    // when Close returns, and the queue ignores what is enqueued after it.
+    {
+        std::vector<uint8_t> out(1024, 0);
+        Request r = MemoryWrite(src.data(), 1024, out.data(), 1024);
+        VCall<void>(mem_queue, kEnqueueRequest, &r);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 1u);
+        VCall<void>(mem_queue, kQueueClose);
+        SX_CHECK(VCall<int32_t>(status, kIsComplete, 1u) != 0);
+        SX_CHECK(VCall<int32_t>(status, kGetHResult, 1u) == 0);
+        SX_CHECK(out == std::vector<uint8_t>(src.begin(), src.begin() + 1024));
+
+        std::vector<uint8_t> after(1024, 0xAB);
+        Request late = MemoryWrite(src.data(), 1024, after.data(), 1024);
+        VCall<void>(mem_queue, kEnqueueRequest, &late);
+        VCall<void>(mem_queue, kEnqueueStatus, status, 2u);
+        VCall<void>(mem_queue, kSubmit);
+        Sleep(20);
+        SX_CHECK(after[0] == 0xAB && after[1023] == 0xAB);
+    }
+
+    // The queue's X1/X2 extension slots (EnqueueSetEvent 12, Query1 13) are named
+    // and answer E_NOTIMPL; slot 14 is past the documented table. All three are
+    // counted, and none of them answers 0.
+    SX_CHECK(VCall<int32_t>(queue, kQueueEnqueueSetEvent) == kNotImpl);
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, kQueueEnqueueSetEvent) == 1);
+    SX_CHECK(VCall<int32_t>(queue, kQueueQuery1) == kNotImpl);
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, kQueueQuery1) == 1);
+    SX_CHECK(VCall<int32_t>(queue, 14) == kNotImpl);
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, 14) == 1);
+
     // The scheduler's policy on its own: a priority is a weight, and the
     // weighted round robin serves the queues that have work in that proportion.
     {
@@ -1049,9 +1223,9 @@ int main() {
     for (const std::wstring& entry : CacheEntries(cache_dir)) DeleteFileW(entry.c_str());
     RemoveDirectoryW(cache_dir.c_str());
 
-    std::cout << "[PASS] test_dstorage_guest (factory, file, queues, status array, zlib, GDeflate, "
-                 "BCPack, decoded BCPack disk cache, priority scheduling, swizzle, physical views, "
-                 "signals, cancel, query, error record)\n";
+    std::cout << "[PASS] test_dstorage_guest (factory, file, queues, status array, slot names, zlib, "
+                 "GDeflate, BCPack, decoded BCPack disk cache, priority scheduling, swizzle, physical "
+                 "views, signals, cancel, close, error event, query, error record, factory stats)\n";
     return 0;
 }
 

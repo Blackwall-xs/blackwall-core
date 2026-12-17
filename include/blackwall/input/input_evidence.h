@@ -15,13 +15,16 @@
 //
 // A shim is a DLL with its own copy of this module (blackwall_core is a static
 // library), so the counters live in one page every module of the process maps,
-// keyed by the process id, the same shape av_trace.cpp uses. The input reading
-// path allocates nothing: it adds one relaxed add for a reading served and
-// one relaxed load of the pending-change flag, and a poll that observes a
-// state change or closes a pending one also takes the page spin lock, so the
-// lock is taken at most once per change. The change-event ring and the
-// snapshot take the same small spin lock, because they are rare: a state
-// change and the end of the run.
+// keyed by the process id, the same shape av_trace.cpp uses. The evidence
+// counters in the input reading path allocate nothing: the path adds one
+// relaxed add for a reading served and one relaxed load of the pending-change
+// flag, and a poll that observes a state change or closes a pending one also
+// takes the page spin lock, so the lock is taken at most once per change. The
+// change-event ring and the snapshot take the same small spin lock, because
+// they are rare: a state change and the end of the run. This holds for the
+// evidence counters only: the shim's scripted C keyboard path copies its key
+// vector on each keyboard poll while the switch is armed, and that copy can
+// allocate.
 //
 // The switch is unset or empty by default, and the path is then inert: nothing
 // is counted beyond one cached armed check per reading path and no document is
