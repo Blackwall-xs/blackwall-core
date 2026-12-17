@@ -26,6 +26,7 @@ jobs:
         run: |
           python3 -m unittest tests/test_tools_gates.py
           python3 -m unittest tests/test_gates_asset_policy.py
+          python3 -m unittest tests/test_stage4_perf_gate.py
 
   build-and-test:
     runs-on: windows-latest
@@ -85,6 +86,9 @@ jobs:
 
       - name: Run the Stage 4 frame loop
         run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+
+      - name: Run the Stage 4 performance regression gate
+        run: python tools/stage4_perf_gate.py --report stage4-bench.json
 
       # Kept even when the gate fails: the report is what says which metric had
       # no reading, so losing it would leave the failure unexplained.

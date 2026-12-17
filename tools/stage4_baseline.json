@@ -1,0 +1,22 @@
+{
+  "schema": "blackwall.bench.title/1",
+  "title_id": "blackwall-synthetic",
+  "profile": "blackwall-synthetic",
+  "source": "M2 recorded ladder with headroom (docs/BENCHMARKS.md section 6.3): slowest recorded rung at 2560x1440 on WARP, 9.292 ms mean / 11.233 ms p99; the floor is 60 fps (16.7 ms) at three rungs",
+  "metrics": {
+    "frame_time_mean_ms": {
+      "target": 16.667,
+      "unit": "ms",
+      "direction": "at_most",
+      "tolerance_pct": 5.0,
+      "note": "ceiling from the blackwall-synthetic profile; a run that halves the frame rate fails, a merely slow runner does not"
+    },
+    "frame_time_p99_ms": {
+      "target": 33.333,
+      "unit": "ms",
+      "direction": "at_most",
+      "tolerance_pct": 5.0,
+      "note": "ceiling from the blackwall-synthetic profile; p99 nearest-rank over the run's frame intervals"
+    }
+  }
+}
