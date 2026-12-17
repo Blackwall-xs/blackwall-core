@@ -11,6 +11,7 @@
 
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -160,6 +161,30 @@ bool ParseInt(const std::string& text, int32_t& out) {
     return true;
 }
 
+bool ParseEnvironmentBool(const char* text, bool& out) {
+    if (text == nullptr || *text == '\0') return false;
+    std::string lower(text);
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lower == "1" || lower == "true" || lower == "on" || lower == "yes") {
+        out = true;
+        return true;
+    }
+    if (lower == "0" || lower == "false" || lower == "off" || lower == "no") {
+        out = false;
+        return true;
+    }
+    return false;
+}
+
+bool ResolveModeFlag(const std::optional<bool>& explicit_value, bool default_value,
+                     const std::optional<bool>& profile_value, const char* env_name) {
+    if (explicit_value.has_value()) return *explicit_value;
+    bool env_value = false;
+    if (ParseEnvironmentBool(std::getenv(env_name), env_value)) return env_value;
+    if (profile_value.has_value()) return *profile_value;
+    return default_value;
+}
+
 bool ApplyField(const std::string& key, const std::string& value, TitleProfile& profile) {
     if (key == "prefer_warp") {
         bool parsed = false;
@@ -191,6 +216,30 @@ bool ApplyField(const std::string& key, const std::string& value, TitleProfile& 
         bool parsed = false;
         if (!ParseBool(value, parsed)) return false;
         profile.present_vsync = parsed;
+        return true;
+    }
+    if (key == "in_process") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.in_process = parsed;
+        return true;
+    }
+    if (key == "import_routing") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.import_routing = parsed;
+        return true;
+    }
+    if (key == "tls_slot0_redirect") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.tls_slot0_redirect = parsed;
+        return true;
+    }
+    if (key == "headless") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.headless = parsed;
         return true;
     }
     // Unknown keys are ignored: the file may carry future knobs.
@@ -294,6 +343,39 @@ void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
         set_if_absent("BLACKWALL_PRESENT_VSYNC",
                       std::optional<std::string>(*profile.present_vsync ? "1" : "0"));
     }
+    if (profile.in_process.has_value()) {
+        set_if_absent("BLACKWALL_IN_PROCESS",
+                      std::optional<std::string>(*profile.in_process ? "1" : "0"));
+    }
+    if (profile.import_routing.has_value()) {
+        set_if_absent("BLACKWALL_IMPORT_ROUTING",
+                      std::optional<std::string>(*profile.import_routing ? "1" : "0"));
+    }
+    if (profile.tls_slot0_redirect.has_value()) {
+        set_if_absent("BLACKWALL_TLS_SLOT0_REDIRECT",
+                      std::optional<std::string>(*profile.tls_slot0_redirect ? "1" : "0"));
+    }
+    if (profile.headless.has_value()) {
+        set_if_absent("BLACKWALL_HEADLESS",
+                      std::optional<std::string>(*profile.headless ? "1" : "0"));
+    }
+}
+
+BootModeSettings ResolveBootModeSettings(const EmulatorConfig& config,
+                                         const TitleProfile& profile) {
+    const BootModeSettings defaults = BootModeDefaults(kDefaultBootMode);
+    BootModeSettings settings;
+    settings.headless = ResolveModeFlag(config.headless, defaults.headless, profile.headless,
+                                        "BLACKWALL_HEADLESS");
+    settings.in_process = ResolveModeFlag(config.in_process, defaults.in_process,
+                                          profile.in_process, "BLACKWALL_IN_PROCESS");
+    settings.import_routing = ResolveModeFlag(config.import_routing, defaults.import_routing,
+                                              profile.import_routing, "BLACKWALL_IMPORT_ROUTING");
+    settings.tls_slot0_redirect = ResolveModeFlag(config.tls_slot0_redirect,
+                                                  defaults.tls_slot0_redirect,
+                                                  profile.tls_slot0_redirect,
+                                                  "BLACKWALL_TLS_SLOT0_REDIRECT");
+    return settings;
 }
 
 }  // namespace blackwall

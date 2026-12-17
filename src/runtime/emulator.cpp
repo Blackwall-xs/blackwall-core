@@ -221,7 +221,6 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         set_env("PATH", new_path.c_str());
     }
 
-    set_env("BLACKWALL_HEADLESS", config_.headless ? "1" : "0");
     set_env("BLACKWALL_PREFER_WARP", config_.prefer_warp ? "1" : "0");
     set_env("BLACKWALL_TRACE", config_.trace ? "1" : "0");
     set_env("BLACKWALL_BOOT_TRACE", config_.boot_trace ? "1" : "0");
@@ -241,6 +240,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         (void)blackwall::LoadTitleProfile(*config_.profile_path, profile);
     }
     blackwall::PublishProfileEnvironment(profile);
+
+    // Issue #563: resolve the named interactive boot mode. Explicit overrides
+    // win over environment, environment over profile, profile over the default.
+    const BootModeSettings boot_mode = ResolveBootModeSettings(config_, profile);
+    const bool in_process = boot_mode.in_process;
+    const bool import_routing = boot_mode.import_routing;
+    const bool tls_slot0_redirect = boot_mode.tls_slot0_redirect;
+    set_env("BLACKWALL_HEADLESS", boot_mode.headless ? "1" : "0");
+    set_env("BLACKWALL_IN_PROCESS", in_process ? "1" : "0");
+    set_env("BLACKWALL_IMPORT_ROUTING", import_routing ? "1" : "0");
+    set_env("BLACKWALL_TLS_SLOT0_REDIRECT", tls_slot0_redirect ? "1" : "0");
 
     const std::string abs_pkg_dir = std::filesystem::absolute(package_dir).string();
     set_env("BLACKWALL_PACKAGE_ROOT", abs_pkg_dir.c_str());
@@ -322,7 +332,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     }
 
-    if (config_.in_process) {
+    if (in_process) {
         // N12: the start-up trace is armed before the image is mapped, so the
         // import resolutions and the package's own opens are part of what it
         // records. With the switch off it is never armed and the mapping binds
@@ -335,10 +345,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         map_opts.auto_stub_missing = true;
         map_opts.shim_directory = shim_dir;
         map_opts.title_module_directory = abs_pkg_dir;
-        map_opts.import_routing = config_.import_routing;
+        map_opts.import_routing = import_routing;
         // F33: only a run that asks for it rewrites the title's `gs:[0x58]`
         // loads; with the switch off the image is mapped exactly as before.
-        map_opts.redirect_tls_slot0 = config_.tls_slot0_redirect;
+        map_opts.redirect_tls_slot0 = tls_slot0_redirect;
 
         Status map_st = image.MapFile(report.executable_path, redirects_, hle_registry, map_opts);
         if (!map_st.ok()) {
@@ -351,11 +361,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                   << ", relocs=" << image.RelocationsApplied()
                   << ", imports=" << image.Resolutions().size()
                   << ", stubs=" << image.Stubs().StubCount() << ")" << std::endl;
-        if (config_.tls_slot0_redirect) {
+        if (tls_slot0_redirect) {
             std::cout << "[Blackwall][loader] TLS slot-0 redirect: " << image.TlsSlot0SitesPatched()
                       << " site(s) patched" << std::endl;
         }
-        if (config_.import_routing) {
+        if (import_routing) {
             const ImportRoutingSummary routing = image.RoutingSummary();
             std::cout << "[Blackwall][loader] Routing: replacement=" << routing.replacement
                       << ", title_dll=" << routing.title_dll
@@ -465,7 +475,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // does not prints it beside the crash report instead.
         std::cout << FormatBootTrace();
         std::cout.flush();
-        if (config_.import_routing && !config_.report_path.empty() &&
+        if (import_routing && !config_.report_path.empty() &&
             config_.report_path != "-") {
             const Status report_st = WriteRunReportJson(config_.report_path,
                                                         image.RoutingSummary(),

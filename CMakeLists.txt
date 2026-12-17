@@ -740,6 +740,28 @@ add_custom_command(TARGET gen9_bringup POST_BUILD
         "$<TARGET_FILE_DIR:gen9_bringup>"
 )
 
+# Issue #563: the smallest retail-shaped synthetic guest. It reads its own TLS
+# slot 0, imports a console-only d3d12_xs symbol and presents one frame, so a
+# boot through the default interactive mode has to resolve, patch and present
+# with no boot flag set.
+if(WIN32)
+    add_executable(default_boot_probe tests/synthetic_games/default_boot_probe/main.cpp)
+    target_link_libraries(default_boot_probe PRIVATE d3d12_xs xgameruntime)
+    target_include_directories(default_boot_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(default_boot_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/default_boot_probe"
+    )
+    add_custom_command(TARGET default_boot_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/default_boot_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:default_boot_probe>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:d3d12_xs>"
+            "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE_DIR:default_boot_probe>"
+    )
+endif()
+
 # ---------------------------------------------------------------------------
 # Autonomous Test Suite
 # ---------------------------------------------------------------------------
@@ -760,6 +782,13 @@ endfunction()
 blackwall_add_test(test_version tests/test_version.cpp)
 blackwall_enable_warnings(test_version)
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
+# Issue #563: the named boot modes, the four profile keys, their precedence and
+# a default interactive boot of the synthetic probe guest.
+blackwall_add_test(test_boot_mode_defaults tests/test_boot_mode_defaults.cpp)
+blackwall_enable_warnings(test_boot_mode_defaults)
+if(WIN32)
+    add_dependencies(test_boot_mode_defaults default_boot_probe d3d12_xs xgameruntime)
+endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
 blackwall_add_test(test_import_router tests/test_import_router.cpp)
@@ -1762,7 +1791,7 @@ add_dependencies(test_scarlett_arena_e2e
 
 add_test(
     NAME test_boot_hello_scarlett
-    COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/hello_scarlett" --headless --warp --frames 2
+    COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/hello_scarlett" --mode child --headless --warp --frames 2
 )
 # F9: the offline warm-up subcommand. The book is written here so the command has
 # a shard to plan; no shader blob is recorded, which the command reports without
@@ -1779,5 +1808,13 @@ add_test(
 )
 add_test(
     NAME test_boot_rt_showcase
-    COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/rt_showcase" --headless --warp --frames 2 --rt-dump "${CMAKE_BINARY_DIR}/rt_showcase_frame.ppm"
+    COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/rt_showcase" --mode child --headless --warp --frames 2 --rt-dump "${CMAKE_BINARY_DIR}/rt_showcase_frame.ppm"
 )
+if(WIN32)
+    # Issue #563: the default boot path with no mode flag. The probe guest
+    # reads its TLS slot 0, imports a console-only symbol and presents.
+    add_test(
+        NAME test_boot_default_interactive
+        COMMAND $<TARGET_FILE:blackwall> boot "${CMAKE_BINARY_DIR}/packages/default_boot_probe"
+    )
+endif()

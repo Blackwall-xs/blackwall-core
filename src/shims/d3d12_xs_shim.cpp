@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -12680,6 +12681,19 @@ LRESULT CALLBACK BlackwallPresentWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 // moving or sizing the window) that do not return until the user is done; on
 // the thread that calls PresentX that would stop the title's submissions, and
 // a title treats a fence that does not advance as a lost device.
+// Issue #563: the runner publishes BLACKWALL_HEADLESS=0 in the default
+// interactive mode and 1 for a headless run. A headless run still needs the
+// window for its swap chain, so the window is created hidden instead of shown.
+bool PresentWindowHiddenByEnvironment() {
+    const char* value = std::getenv("BLACKWALL_HEADLESS");
+    if (value == nullptr || *value == '\0') return false;
+    std::string lower(value);
+    for (char& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return lower == "1" || lower == "true" || lower == "on" || lower == "yes";
+}
+
 DWORD WINAPI PresentWindowThread(void* param) {
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(param);
     // Keep this module loaded for as long as the thread runs its code.
@@ -12696,18 +12710,21 @@ DWORD WINAPI PresentWindowThread(void* param) {
     wc.hCursor = LoadCursorA(nullptr, IDC_ARROW);
     RegisterClassExA(&wc);
 
+    const bool hidden = PresentWindowHiddenByEnvironment();
     RECT rc{0, 0, 1280, 720};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     const HWND hwnd = CreateWindowExA(
         0, cls_name, "Blackwall - Xbox Series X|S",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        WS_OVERLAPPEDWINDOW | (hidden ? 0u : WS_VISIBLE),
         CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
         nullptr, nullptr, wc.hInstance, nullptr);
     if (hwnd) {
         FullscreenRestore* restore = new FullscreenRestore{};
         SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(restore));
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        if (!hidden) {
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+        }
     }
     obj->present_hwnd = hwnd;
     SetEvent(obj->present_window_ready);  // obj is not used past this point
