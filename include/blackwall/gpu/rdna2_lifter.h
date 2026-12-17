@@ -717,7 +717,8 @@ public:
     // The on-disk format this build reads and writes.  Format 2 was the F57
     // key (the options digest folds the invoked passes' own ABI versions instead
     // of one global one); format 3 is the issue #530 key, which folds the host
-    // device class tag and the device-class-gated defaults. An entry of an
+    // device class tag and the device-class-gated defaults, and issue #531 adds
+    // the probed view-heap limit to the same options digest. An entry of an
     // earlier format is a key this build would never compute again and is
     // refused and deleted rather than served.
     static constexpr uint32_t kFormatVersion = 3;

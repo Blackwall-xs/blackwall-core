@@ -1,0 +1,649 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "blackwall/gpu/warm_manifest.h"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "blackwall/core/atomic_write.h"
+#include "blackwall/gpu/pipeline_pool.h"
+
+namespace blackwall::gpu {
+namespace {
+
+constexpr uint64_t kFnvOffset = 1469598103934665603ull;
+constexpr uint64_t kFnvPrime = 1099511628211ull;
+constexpr std::string_view kShaderPrefix = kPipelineShaderPrefix;
+constexpr std::string_view kPsoPrefix = kPsoBlobPrefix;
+constexpr std::string_view kBinSuffix = ".bin";
+constexpr std::string_view kLiftSuffix = ".dxilcache";
+
+uint64_t FoldBytes(uint64_t hash, const void* data, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    if (bytes == nullptr) return hash;
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= kFnvPrime;
+    }
+    return hash;
+}
+
+uint64_t FoldU64(uint64_t hash, uint64_t value) {
+    uint8_t bytes[8] = {};
+    for (size_t i = 0; i < 8; ++i) bytes[i] = static_cast<uint8_t>(value >> (8 * i));
+    return FoldBytes(hash, bytes, sizeof(bytes));
+}
+
+uint64_t FoldString(uint64_t hash, std::string_view text) {
+    hash = FoldU64(hash, static_cast<uint64_t>(text.size()));
+    return FoldBytes(hash, text.data(), text.size());
+}
+
+std::string Hex16(uint64_t value) {
+    char text[32] = {};
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+    return std::string(text);
+}
+
+bool ParseHex16(std::string_view text, uint64_t* out) {
+    if (text.size() != 16) return false;
+    for (char c : text) {
+        const bool digit = c >= '0' && c <= '9';
+        const bool lower = c >= 'a' && c <= 'f';
+        if (!digit && !lower) return false;
+    }
+    const std::string copy(text);
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(copy.c_str(), &end, 16);
+    if (end == nullptr || *end != '\0') return false;
+    if (out != nullptr) *out = static_cast<uint64_t>(parsed);
+    return true;
+}
+
+bool ParseDecimal(std::string_view text, uint64_t* out) {
+    if (text.empty()) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10u) return false;
+        value = value * 10u + digit;
+    }
+    if (out != nullptr) *out = value;
+    return true;
+}
+
+bool IsHexName(std::string_view name, std::string_view prefix, std::string_view suffix) {
+    if (name.size() != prefix.size() + 16 + suffix.size()) return false;
+    if (name.substr(0, prefix.size()) != prefix) return false;
+    if (name.substr(name.size() - suffix.size()) != suffix) return false;
+    return ParseHex16(name.substr(prefix.size(), 16), nullptr);
+}
+
+bool IsLiftCacheName(std::string_view name) {
+    return name.size() == 16 + kLiftSuffix.size() && name.substr(16) == kLiftSuffix &&
+           ParseHex16(name.substr(0, 16), nullptr);
+}
+
+bool IsShaderBlobName(std::string_view name) {
+    return IsHexName(name, kShaderPrefix, kBinSuffix);
+}
+
+std::string ArtifactKind(std::string_view name) {
+    if (IsHexName(name, kShaderPrefix, kBinSuffix)) return "shader";
+    if (IsHexName(name, kPsoPrefix, kBinSuffix)) return "psoblob";
+    if (IsLiftCacheName(name)) return "dxilcache";
+    return std::string();
+}
+
+uint64_t ArtifactIdentity(std::string_view name) {
+    uint64_t key = 0;
+    if (IsHexName(name, kShaderPrefix, kBinSuffix)) {
+        ParseHex16(name.substr(kShaderPrefix.size(), 16), &key);
+    } else if (IsHexName(name, kPsoPrefix, kBinSuffix)) {
+        ParseHex16(name.substr(kPsoPrefix.size(), 16), &key);
+    } else if (IsLiftCacheName(name)) {
+        ParseHex16(name.substr(0, 16), &key);
+    }
+    return key;
+}
+
+bool ReadWholeFile(const std::filesystem::path& path, std::vector<uint8_t>& out) {
+    out.clear();
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0) return false;
+    in.seekg(0, std::ios::beg);
+    out.resize(static_cast<size_t>(size));
+    if (size > 0) in.read(reinterpret_cast<char*>(out.data()), size);
+    return in.good() || in.eof();
+}
+
+bool KindValid(std::string_view kind) {
+    if (kind.empty()) return false;
+    for (char c : kind) {
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        if (!alnum && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+struct ArtifactRecord {
+    std::string kind;
+    uint64_t identity = 0;
+    uint64_t digest = 0;
+    uint64_t size = 0;
+    std::string name;
+};
+
+struct PipelineRecord {
+    uint64_t key = 0;
+    uint64_t digest = 0;
+    PipelineBookEntry entry;
+};
+
+uint64_t PipelineDigest(const PipelineBookEntry& entry,
+                        const std::map<std::string, ArtifactRecord>& artifacts) {
+    uint64_t hash = kFnvOffset;
+    hash = FoldString(hash, entry.kind);
+    hash = FoldU64(hash, entry.key);
+    hash = FoldU64(hash, entry.vs_digest);
+    hash = FoldU64(hash, entry.ps_digest);
+    hash = FoldU64(hash, entry.root_signature_digest);
+    hash = FoldU64(hash, entry.shader_bytes);
+    hash = FoldU64(hash, entry.rtv_format);
+    hash = FoldU64(hash, entry.sample_count);
+    const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
+    for (const std::string* blob : blobs) {
+        if (blob->empty()) {
+            hash = FoldU64(hash, 0);
+            continue;
+        }
+        const auto it = artifacts.find(*blob);
+        if (it == artifacts.end()) {
+            hash = FoldU64(hash, 0);
+            continue;
+        }
+        hash = FoldU64(hash, 1);
+        hash = FoldU64(hash, it->second.size);
+        hash = FoldU64(hash, it->second.digest);
+    }
+    return hash;
+}
+
+std::vector<std::string> SplitSpaces(const std::string& line) {
+    std::vector<std::string> fields;
+    size_t start = 0;
+    while (start <= line.size()) {
+        const size_t space = line.find(' ', start);
+        if (space == std::string::npos) {
+            fields.push_back(line.substr(start));
+            break;
+        }
+        fields.push_back(line.substr(start, space - start));
+        start = space + 1;
+    }
+    return fields;
+}
+
+std::string ArtifactLine(const ArtifactRecord& record) {
+    return "b " + record.kind + " " + Hex16(record.identity) + " " + Hex16(record.digest) +
+           " " + std::to_string(record.size) + " " + record.name;
+}
+
+std::string PipelineLine(const PipelineRecord& record) {
+    const PipelineBookEntry& entry = record.entry;
+    const std::string vs_blob = entry.vs_blob.empty() ? "-" : entry.vs_blob;
+    const std::string ps_blob = entry.ps_blob.empty() ? "-" : entry.ps_blob;
+    return "p " + Hex16(record.key) + " " + Hex16(record.digest) + " " + entry.kind + " " +
+           Hex16(entry.vs_digest) + " " + Hex16(entry.ps_digest) + " " +
+           Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
+           std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
+           vs_blob + " " + ps_blob;
+}
+
+bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* out) {
+    if (fields.size() != 6 || fields[0] != "b") return false;
+    if (!KindValid(fields[1])) return false;
+    if (!ParseHex16(fields[2], &out->identity)) return false;
+    if (!ParseHex16(fields[3], &out->digest)) return false;
+    if (!ParseDecimal(fields[4], &out->size)) return false;
+    out->kind = fields[1];
+    out->name = fields[5];
+    return true;
+}
+
+bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* out) {
+    if (fields.size() != 12 || fields[0] != "p") return false;
+    if (!ParseHex16(fields[1], &out->key)) return false;
+    if (!ParseHex16(fields[2], &out->digest)) return false;
+    if (!KindValid(fields[3])) return false;
+    PipelineBookEntry& entry = out->entry;
+    entry.key = out->key;
+    entry.kind = fields[3];
+    if (!ParseHex16(fields[4], &entry.vs_digest)) return false;
+    if (!ParseHex16(fields[5], &entry.ps_digest)) return false;
+    if (!ParseHex16(fields[6], &entry.root_signature_digest)) return false;
+    if (!ParseDecimal(fields[7], &entry.shader_bytes)) return false;
+    uint64_t rtv = 0;
+    uint64_t samples = 0;
+    if (!ParseDecimal(fields[8], &rtv) || rtv > 0xFFFFFFFFull) return false;
+    if (!ParseDecimal(fields[9], &samples) || samples > 0xFFFFFFFFull) return false;
+    entry.rtv_format = static_cast<uint32_t>(rtv);
+    entry.sample_count = static_cast<uint32_t>(samples);
+    if (fields[10] == "-") {
+        entry.vs_blob.clear();
+    } else {
+        entry.vs_blob = fields[10];
+    }
+    if (fields[11] == "-") {
+        entry.ps_blob.clear();
+    } else {
+        entry.ps_blob = fields[11];
+    }
+    return true;
+}
+
+}  // namespace
+
+uint64_t WarmManifestDigest64(const void* data, size_t size) {
+    return FoldBytes(kFnvOffset, data, size);
+}
+
+uint64_t WarmManifestBodyDigest(std::string_view body) {
+    return FoldBytes(kFnvOffset, body.data(), body.size());
+}
+
+bool IsBlackwallWarmArtifactName(std::string_view name) {
+    return !ArtifactKind(name).empty();
+}
+
+bool IsBlackwallWarmFileName(std::string_view name) {
+    if (IsBlackwallWarmArtifactName(name)) return true;
+    return name == kPipelineBookFileName || name == kPipelineJournalFileName ||
+           name == kWarmManifestFileName;
+}
+
+WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
+    WarmManifestBuildResult result;
+    const std::filesystem::path dir(directory);
+    std::error_code ec;
+    if (directory.empty() || !std::filesystem::is_directory(dir, ec)) return result;
+    result.path = (dir / std::string(kWarmManifestFileName)).string();
+
+    // Artifacts first: only names Blackwall itself writes are considered, and
+    // a foreign file in the directory is counted and left alone.
+    std::vector<std::string> names;
+    for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (!IsBlackwallWarmArtifactName(name)) {
+            if (!IsBlackwallWarmFileName(name)) ++result.ignored_foreign;
+            continue;
+        }
+        names.push_back(name);
+    }
+    std::sort(names.begin(), names.end());
+    std::map<std::string, ArtifactRecord> artifacts;
+    std::vector<ArtifactRecord> artifact_lines;
+    for (const std::string& name : names) {
+        std::vector<uint8_t> bytes;
+        if (!ReadWholeFile(dir / name, bytes)) continue;
+        ArtifactRecord record;
+        record.kind = ArtifactKind(name);
+        record.identity = ArtifactIdentity(name);
+        record.size = static_cast<uint64_t>(bytes.size());
+        record.digest = WarmManifestDigest64(bytes.data(), bytes.size());
+        record.name = name;
+        artifacts.emplace(name, record);
+        artifact_lines.push_back(std::move(record));
+    }
+
+    // Pipelines from the book the shim wrote, deduplicated by identity with
+    // the last record winning, ordered by identity so the manifest is stable.
+    std::map<uint64_t, PipelineBookEntry> book;
+    for (const PipelineBookEntry& entry :
+         ReadPipelineBook((dir / std::string(kPipelineBookFileName)).string())) {
+        book[entry.key] = entry;
+    }
+    std::vector<PipelineRecord> pipeline_lines;
+    for (const auto& [key, entry] : book) {
+        if (!KindValid(entry.kind)) {
+            ++result.skipped_entries;
+            continue;
+        }
+        bool covered = true;
+        const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
+        for (const std::string* blob : blobs) {
+            if (blob->empty()) continue;
+            if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
+                covered = false;
+                break;
+            }
+        }
+        if (!covered) {
+            ++result.skipped_entries;
+            continue;
+        }
+        PipelineRecord record;
+        record.key = key;
+        record.entry = entry;
+        record.digest = PipelineDigest(entry, artifacts);
+        pipeline_lines.push_back(std::move(record));
+    }
+
+    std::string body;
+    for (const ArtifactRecord& record : artifact_lines) {
+        body += ArtifactLine(record);
+        body.push_back('\n');
+    }
+    for (const PipelineRecord& record : pipeline_lines) {
+        body += PipelineLine(record);
+        body.push_back('\n');
+    }
+    std::string text;
+    text += kWarmManifestHeader;
+    text.push_back('\n');
+    text += body;
+    text += "# end ";
+    text += Hex16(WarmManifestBodyDigest(body));
+    text.push_back('\n');
+    const AtomicWriteOutcome outcome =
+        WriteFileAtomicWithRetry(result.path, text.data(), text.size());
+    result.ok = outcome.ok;
+    result.artifacts = artifact_lines.size();
+    result.pipelines = pipeline_lines.size();
+    return result;
+}
+
+WarmManifestVerify VerifyWarmManifest(const std::string& directory) {
+    WarmManifestVerify summary;
+    const std::filesystem::path dir(directory);
+    const std::filesystem::path path = dir / std::string(kWarmManifestFileName);
+    std::vector<uint8_t> bytes;
+    if (!ReadWholeFile(path, bytes)) return summary;
+    summary.present = true;
+    const std::string text(bytes.begin(), bytes.end());
+
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t newline = text.find('\n', start);
+        std::string line = newline == std::string::npos ? text.substr(start)
+                                                        : text.substr(start, newline - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    if (lines.size() < 2 || lines.front() != kWarmManifestHeader) {
+        summary.damaged = true;
+        return summary;
+    }
+    const std::string& trailer = lines.back();
+    constexpr std::string_view kTrailerPrefix = "# end ";
+    uint64_t recorded_body = 0;
+    if (trailer.size() != kTrailerPrefix.size() + 16 ||
+        trailer.compare(0, kTrailerPrefix.size(), kTrailerPrefix) != 0 ||
+        !ParseHex16(trailer.substr(kTrailerPrefix.size()), &recorded_body)) {
+        summary.damaged = true;
+        return summary;
+    }
+    std::string body;
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        body += lines[i];
+        body.push_back('\n');
+    }
+    if (WarmManifestBodyDigest(body) != recorded_body) {
+        summary.damaged = true;
+        return summary;
+    }
+
+    std::map<std::string, ArtifactRecord> artifacts;
+    std::vector<PipelineRecord> pipelines;
+    std::vector<std::string> mismatched_lines;
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        const std::vector<std::string> fields = SplitSpaces(lines[i]);
+        if (fields.empty()) continue;
+        if (fields[0] == "b") {
+            ArtifactRecord record;
+            if (!ParseArtifactLine(fields, &record)) {
+                mismatched_lines.push_back(lines[i]);
+                continue;
+            }
+            artifacts.emplace(record.name, record);
+        } else if (fields[0] == "p") {
+            PipelineRecord record;
+            if (!ParsePipelineLine(fields, &record)) {
+                mismatched_lines.push_back(lines[i]);
+                continue;
+            }
+            pipelines.push_back(std::move(record));
+        } else {
+            mismatched_lines.push_back(lines[i]);
+        }
+    }
+
+    summary.expected = artifacts.size() + pipelines.size() + mismatched_lines.size();
+    summary.mismatched = mismatched_lines.size();
+    for (const auto& [name, record] : artifacts) {
+        if (!IsBlackwallWarmArtifactName(name)) {
+            ++summary.mismatched;
+            continue;
+        }
+        std::error_code ec;
+        const std::filesystem::path file = dir / name;
+        if (!std::filesystem::exists(file, ec)) {
+            ++summary.skipped;
+            continue;
+        }
+        std::vector<uint8_t> content;
+        if (!ReadWholeFile(file, content)) {
+            ++summary.mismatched;
+            continue;
+        }
+        const std::string kind = ArtifactKind(name);
+        const bool matches = kind == record.kind && ArtifactIdentity(name) == record.identity &&
+                             static_cast<uint64_t>(content.size()) == record.size &&
+                             WarmManifestDigest64(content.data(), content.size()) == record.digest;
+        if (matches) {
+            ++summary.loaded;
+        } else {
+            ++summary.mismatched;
+        }
+    }
+    for (const PipelineRecord& record : pipelines) {
+        bool ok = true;
+        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        for (const std::string* blob : blobs) {
+            if (blob->empty()) continue;
+            if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            ++summary.mismatched;
+            continue;
+        }
+        if (PipelineDigest(record.entry, artifacts) == record.digest) {
+            ++summary.loaded;
+        } else {
+            ++summary.mismatched;
+        }
+    }
+    return summary;
+}
+
+std::string DescribeWarmManifestVerify(const WarmManifestVerify& summary) {
+    return "present=" + std::string(summary.present ? "yes" : "no") +
+           " damaged=" + std::string(summary.damaged ? "yes" : "no") +
+           " expected=" + std::to_string(summary.expected) +
+           " loaded=" + std::to_string(summary.loaded) +
+           " mismatched=" + std::to_string(summary.mismatched) +
+           " skipped=" + std::to_string(summary.skipped);
+}
+
+std::string DescribeWarmStartManifestLine(const WarmManifestVerify& summary) {
+    return "warm-start manifest: expected=" + std::to_string(summary.expected) +
+           " loaded=" + std::to_string(summary.loaded) +
+           " mismatched=" + std::to_string(summary.mismatched) +
+           " skipped=" + std::to_string(summary.skipped) +
+           " present=" + (summary.present ? "yes" : "no") +
+           " damaged=" + (summary.damaged ? "yes" : "no");
+}
+
+const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
+    static const std::vector<WarmEnvSwitchClass> kClasses = {
+        {"BLACKWALL_ASYNC_SUBMIT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_AUDIO_RATE_STRETCH", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_AV_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CORES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_D3D12_DEBUG", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_D3D12X_EXTENDED_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_D3D12X_FORMAT_PARITY", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_D3D12X_TRANSLATE", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #531 folds the probed view-heap limit into the lift cache key, so
+        // changing this switch invalidates cached translations.
+        {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_DESCRIPTOR_MIRROR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DEVPROXY_WATCH", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DISABLE_ECOQOS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DRED", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DUMP_FRAME", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DUMP_FRAME_AT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DXIL", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DXIL_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_DXIL_PASSTHROUGH", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_DXIL_VALIDATE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_EMULATE_MESH_SHADERS", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_FCAP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_LOG", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_LOG_PATH", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GBV", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_BACKEND", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_GPU_BARRIER_SCOPE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_BCPACK", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_DIFF", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_DUMP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_PROBE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_SKIP_DISPATCH", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_STATE_SHADOW", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPU_UPLOAD", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GPUVA_FAULTS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GUEST_BP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_GUEST_REGPROBE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_HDR10", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_HEADLESS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_INT3_SKIP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_KEPT_MIPS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_KEPT_MIPS_MB", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_LDS_WAVE_FENCES", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_LEARNED_FALLBACK", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_LOCALE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_LOOP_COUNTER_CAP", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_LOOP_PHI_WIRING", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_LOOP_REPORT", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_LOOP_SHAPE", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_LOW4G_CUSHION", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_MAX_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_MINIDUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_NET_HOST_SOCKETS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PACKAGE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_BOOK", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_WARMUP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_WORKERS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIX3_EVENTS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIX3_TIMING", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIXEL_LANE", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_PREFER_WARP", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_PRELOAD_CARD_TENTHS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PRELOAD_RAM_FLOOR_MB", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PRESENT_VSYNC", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PRESENT_PACE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_BLOB_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_COMPILER_GUARD", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_EVICT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_HOTSET_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_OOM_GUARD", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_RESIDENT_MAX", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_RASTER_DUMP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_RDNA2_CLASS", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_REAL_TITLE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_RESIDENCY_HEARTBEAT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_ROOT_BINDING_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_RT_DUMP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SHADER_HEAP_CEILING", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SHADER_HEAP_LIMIT_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SHADER_OVERRIDE_DIR", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_SHADOW_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SKIP_BINK", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SMART_ADAPTER", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SPILL_ARENA", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SPILL_ARENA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SPLIT_SUBMISSIONS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_STATS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SYNC_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TEXTURE_DETILE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TEXTURE_STREAM_PRESSURE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_THREAD_PLACEMENT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_THREAD_PRIORITY", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_THREAD_SAMPLE_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TITLE_ID", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TRACE_AV", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TRIM_DRIVER_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_UAV_WRITEBACK", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_VRAM_SLABS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_WATCHDOG_THRESHOLD_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XAUDIO2_SILENT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XGR_DISCOVER", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMA_NO_AVX2", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_FILEBACKED", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_OPEN_HEAP", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_SECTION_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_VEH_WATCH", WarmEnvCacheClass::kRuntimeOnly},
+    };
+    return kClasses;
+}
+
+bool IsCacheAffectingEnvSwitch(std::string_view name) {
+    for (const WarmEnvSwitchClass& entry : WarmEnvSwitchClassifications()) {
+        if (name == entry.name) {
+            return entry.cache_class == WarmEnvCacheClass::kCacheAffecting;
+        }
+    }
+    return false;
+}
+
+}  // namespace blackwall::gpu

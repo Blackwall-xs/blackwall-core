@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `66bb327` merged into `n/view-heap-limit-clamp` (the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `b82fdd0` merged into `n/view-heap-limit-clamp` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -12,8 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **188/188** on
-> this tree's branch `n/view-heap-limit-clamp` merged with `main` at `66bb327` (`main` carries 187 registered CTest targets: 186 at `e65026a` plus `test_i530_device_class_defaults`, and this stage adds `test_i531_view_heap_clamp`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 187/188).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **189/189** on
+> this tree's branch `n/view-heap-limit-clamp` merged with `main` at `b82fdd0` (`main` at `b82fdd0` carries 188 registered CTest targets: 187 at `66bb327` plus `test_i532_warm_manifest`, and this branch adds `test_i531_view_heap_clamp`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 188/189).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81
