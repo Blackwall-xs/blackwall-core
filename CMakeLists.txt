@@ -1629,6 +1629,29 @@ blackwall_enable_warnings(test_rdna2_ref_oracle)
 blackwall_add_test(test_shader_cpu_units tests/test_shader_cpu_units.cpp)
 blackwall_enable_warnings(test_shader_cpu_units)
 set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_rdna2_alu_parity test_pe_loader test_shader_cpu_units PROPERTIES LABELS "cpu")
+# Issue #550: the deterministic pure-CPU shader, IR and validation targets.
+# Each one was audited against its source: it creates no D3D12 device, asks no
+# WARP and touches no host adapter. Where dxil.dll is consulted the test skips
+# the validator-only checks when it is absent, as test_rdna2_cfg above does;
+# targets that fail without dxil.dll, or that create a host device, stay
+# unlabelled.
+set_tests_properties(
+    test_dxil_lifted_dump
+    test_pso_signature_coverage
+    test_i378_dxil_passthrough
+    test_i530_device_class_defaults
+    test_d3d12x_translate
+    test_f57_scoped_cache_keys
+    test_i531_view_heap_clamp
+    test_mesh_shader_emulate
+    test_i356_offline_validation
+    test_i347_structural_validators
+    test_rdna2_f64_softops
+    test_rdna2_dxil_opt_mesh
+    test_rdna2_as_mesh_flat
+    test_rdna2_stages
+    PROPERTIES LABELS "cpu"
+)
 
 # F70 (#216): the mini-AAA synthetic torture harness. The kernel the harness
 # and the validation matrix share is a header, so the two tests drive the
