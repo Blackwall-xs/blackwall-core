@@ -142,8 +142,42 @@ uint32_t Log2(uint32_t v) {
 
 uint32_t AlignUp32(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
+// The element sizes the 1D thin family tiles: 1, 2, 4, 8 and 16 bytes, the same
+// five the swizzle families' pattern tables carry. A 12-byte format has no thin
+// tiling in this file.
+bool IsThin1DElementSize(uint32_t bytes_per_element) {
+    return bytes_per_element == 1 || bytes_per_element == 2 || bytes_per_element == 4 ||
+           bytes_per_element == 8 || bytes_per_element == 16;
+}
+
+// The 1D thin family's micro-tile pattern: 8x8 elements in Morton order. The
+// byte offset of an element inside its micro-tile is its Morton code times the
+// element size, so the six code bits sit at the address bits above the element
+// size's own log2: code bit 0 is x bit 0, bit 1 is y bit 0, bit 2 is x bit 1,
+// and so on. The micro-tile's byte size is 64 times the element size.
+bool Thin1DPatternFor(uint32_t bytes_per_element, BlockPattern* out) {
+    if (!out || !IsThin1DElementSize(bytes_per_element)) return false;
+    const uint32_t bpe_log2 = Log2(bytes_per_element);
+    BlockPattern& pattern = *out;
+    pattern = BlockPattern{};
+    pattern.bytes = 64u * bytes_per_element;
+    pattern.bits = 6u + bpe_log2;
+    pattern.x_bits = 3;
+    pattern.y_bits = 3;
+    // A zeroed Term reads as x bit 0, so every address bit the family does not
+    // carry a coordinate for is named plainly.
+    for (uint32_t i = 0; i < 16; ++i) pattern.terms[i] = kNone;
+    for (uint32_t k = 0; k < 6; ++k) {
+        const Term term{static_cast<uint8_t>((k & 1u) != 0 ? kAxisY : kAxisX),
+                        static_cast<uint8_t>(k / 2)};
+        pattern.terms[bpe_log2 + k] = term;
+    }
+    return true;
+}
+
 bool PatternFor(uint32_t swizzle_mode, uint32_t bytes_per_element, BlockPattern* out) {
     if (!out || bytes_per_element == 0) return false;
+    if (swizzle_mode == kSwizzleMode1DThin) return Thin1DPatternFor(bytes_per_element, out);
     const SwizzleModeInfo* info = FindSwizzleMode(swizzle_mode);
     if (!info) return false;
     const uint32_t bpe_log2 = Log2(bytes_per_element);
@@ -208,6 +242,7 @@ uint32_t AxisOrigin(const BlockPattern& pattern, uint8_t axis, uint64_t offset, 
 uint32_t TailRegionBytes(uint32_t slot) { return slot == 0 ? 0x800u : (slot == 1 ? 0x200u : 0x100u); }
 
 uint32_t BlockBytesForMode(uint32_t mode) {
+    if (mode == kSwizzleMode1DThin) return kThin1DLevelAlignmentBytes;
     if (mode <= 3) return 256;
     if (mode <= 7 || (mode >= 20 && mode <= 23)) return 4096;
     return 65536;
@@ -411,10 +446,17 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
 
     BlockPattern pattern;
     const bool swizzled = PatternFor(shape.swizzle_mode, bpe, &pattern);
+    // The 1D thin family lays its levels out in 256-byte quanta while its block
+    // pattern spans an 8x8 element micro-tile, so the layout's block (the
+    // alignment and tail unit) is the 256-byte quantum and not the pattern's
+    // own byte size.
+    const bool thin = swizzled && shape.swizzle_mode == kSwizzleMode1DThin;
 
     // Block shape in elements. For modes without texel addressing only the
     // padding is modelled, with a near-square block of the mode's size.
-    const uint32_t block_bytes = swizzled ? pattern.bytes : BlockBytesForMode(shape.swizzle_mode);
+    const uint32_t block_bytes =
+        swizzled ? (thin ? kThin1DLevelAlignmentBytes : pattern.bytes)
+                 : BlockBytesForMode(shape.swizzle_mode);
     uint32_t block_w = 0, block_h = 0;
     if (swizzled) {
         block_w = 1u << pattern.x_bits;
@@ -439,9 +481,17 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
     uint32_t first_tail = mips;
     const uint32_t max_mips_in_tail = MaxMipsInTail(block_bytes);
     // The largest mip a tail block holds: the block's own width halved, which is
-    // the console's rule for every thin mode.
-    const uint32_t tail_dim_w = std::max<uint32_t>(1, block_w / 2);
-    const uint32_t tail_dim_h = block_h;
+    // the console's rule for every swizzle family. A thin tail block is one
+    // 256-byte quantum, which holds one micro-tile whole only at 4 bytes per
+    // element, so the extent it can hold is the one its pattern spans inside
+    // the quantum for this element size.
+    uint32_t tail_dim_w = std::max<uint32_t>(1, block_w / 2);
+    uint32_t tail_dim_h = block_h;
+    if (thin) {
+        const uint32_t quantum_bits = Log2(block_bytes);
+        tail_dim_w = 1u << AxisBits(pattern, kAxisX, quantum_bits);
+        tail_dim_h = 1u << AxisBits(pattern, kAxisY, quantum_bits);
+    }
     for (uint32_t m = 0; m < mips; ++m) {
         const uint32_t mw = std::max<uint32_t>(1, width >> m);
         const uint32_t mh = std::max<uint32_t>(1, height >> m);
@@ -471,10 +521,24 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
     for (uint32_t i = first_tail; i-- > 0;) {
         XG_MIPLEVEL_LAYOUT& ml = plane.MipLayout[i];
         // Padding rounds the mip size up, while the reported size rounds down.
-        ml.PaddedWidthElements =
+        uint32_t padded_w =
             AlignUp32(std::max<uint32_t>(1, (we[0] + (1u << i) - 1) >> i), block_w);
-        ml.PaddedHeightElements =
+        uint32_t padded_h =
             AlignUp32(std::max<uint32_t>(1, (he[0] + (1u << i) - 1) >> i), block_h);
+        if (thin) {
+            // A thin level grows its pitch a micro-tile at a time until the
+            // level's byte size is a whole number of 256-byte quanta. With the
+            // element sizes the family accepts the loop ends within four steps.
+            for (uint32_t step = 0; step < kThin1DMicroTileEdge &&
+                                     (static_cast<uint64_t>(padded_w) * padded_h * bpe) %
+                                             kThin1DLevelAlignmentBytes !=
+                                         0;
+                 ++step) {
+                padded_w += block_w;
+            }
+        }
+        ml.PaddedWidthElements = padded_w;
+        ml.PaddedHeightElements = padded_h;
         ml.PitchPixels = ml.PaddedWidthElements * (bc ? 4u : 1u);
         ml.PitchBytes = ml.PaddedWidthElements * bpe;
         ml.AlignmentBytes = block_bytes;
@@ -501,7 +565,10 @@ void ComputeTextureLayout(const TextureShape& shape, XG_RESOURCE_LAYOUT* out_ptr
         ml.PitchPixels = ml.PaddedWidthElements * (bc ? 4u : 1u);
         ml.PitchBytes = ml.PaddedWidthElements * bpe;
         ml.AlignmentBytes = 256;
-        ml.SwizzleMode = XG_SWIZZLE_MODE_256B_S;
+        // A thin tail level keeps the family's name; its bytes sit in the
+        // family's first micro-tile, so the standard 256-byte pattern's name
+        // would describe a pattern it is not addressed with.
+        ml.SwizzleMode = thin ? shape.swizzle_mode : XG_SWIZZLE_MODE_256B_S;
         ml.SizeBytes = region;
         ml.Slice2DSizeBytes = region;
         ml.OffsetBytes = mip_offset;
@@ -553,6 +620,7 @@ bool IsBlockCompressed(uint32_t dxgi_format) {
 }
 
 uint32_t SwizzleBlockBytes(uint32_t swizzle_mode) {
+    if (swizzle_mode == kSwizzleMode1DThin) return kThin1DLevelAlignmentBytes;
     const SwizzleModeInfo* info = FindSwizzleMode(swizzle_mode);
     return info ? info->block_bytes : 0;
 }
@@ -575,7 +643,8 @@ uint32_t SuggestSwizzleMode(uint32_t dimension, uint32_t format, uint32_t width,
     if (render_target) return XG_SWIZZLE_MODE_64KB_R_X;
     // A sampled or copy-only texture is 4KB_S, the mode the titles here were
     // given for one. The console's choice for a volume is one of the 64 KB
-    // `_T` modes and is not made here.
+    // `_T` modes and is not made here. No described resource shape is known to
+    // pick the 1D thin family, so no branch here returns `kSwizzleMode1DThin`.
     return XG_SWIZZLE_MODE_4KB_S;
 }
 
@@ -591,6 +660,77 @@ bool IsAddressable(const XG_RESOURCE_LAYOUT& layout) {
     const XG_PLANE_LAYOUT& plane = layout.Plane[0];
     BlockPattern pattern;
     return PatternFor(plane.MipLayout[0].SwizzleMode, plane.BytesPerElement, &pattern);
+}
+
+uint32_t Thin1DMortonIndex(uint32_t x, uint32_t y) {
+    uint32_t code = 0;
+    for (uint32_t bit = 0; bit < 3; ++bit) {
+        code |= ((x >> bit) & 1u) << (2 * bit);
+        code |= ((y >> bit) & 1u) << (2 * bit + 1);
+    }
+    return code;
+}
+
+bool Thin1DPaddedExtent(uint32_t width_elements, uint32_t height_elements,
+                        uint32_t bytes_per_element, uint32_t* pitch_elements,
+                        uint32_t* padded_height_elements) {
+    if (!pitch_elements || !padded_height_elements) return false;
+    if (width_elements == 0 || height_elements == 0) return false;
+    // Extents past this bound would overflow the padded pitch; no console
+    // texture reaches it.
+    if (width_elements > 0x40000000u || height_elements > 0x40000000u) return false;
+    if (!IsThin1DElementSize(bytes_per_element)) return false;
+    const uint32_t padded_h = AlignUp32(height_elements, kThin1DMicroTileEdge);
+    uint32_t padded_w = AlignUp32(width_elements, kThin1DMicroTileEdge);
+    // Grow the pitch a micro-tile at a time until the level's byte size is a
+    // whole number of 256-byte quanta. The accepted element sizes end this
+    // within four steps; the bound is a guard, not an expected path.
+    for (uint32_t step = 0; step <= kThin1DMicroTileEdge &&
+                             (static_cast<uint64_t>(padded_w) * padded_h * bytes_per_element) %
+                                     kThin1DLevelAlignmentBytes !=
+                                 0;
+         ++step) {
+        if (step == kThin1DMicroTileEdge) return false;
+        padded_w += kThin1DMicroTileEdge;
+    }
+    *pitch_elements = padded_w;
+    *padded_height_elements = padded_h;
+    return true;
+}
+
+bool Thin1DTiledOffset(uint32_t x, uint32_t y, uint32_t pitch_elements,
+                       uint32_t bytes_per_element, uint64_t* offset) {
+    if (!offset || !IsThin1DElementSize(bytes_per_element)) return false;
+    if (pitch_elements == 0 || pitch_elements % kThin1DMicroTileEdge != 0) return false;
+    if (x >= pitch_elements) return false;
+    const uint64_t tiles_wide = pitch_elements / kThin1DMicroTileEdge;
+    const uint64_t tile_row = y / kThin1DMicroTileEdge;
+    const uint64_t tile_index = tile_row * tiles_wide + x / kThin1DMicroTileEdge;
+    const uint64_t code = Thin1DMortonIndex(x % kThin1DMicroTileEdge, y % kThin1DMicroTileEdge);
+    *offset = (tile_index * 64u + code) * bytes_per_element;
+    return true;
+}
+
+bool Thin1DLinearPosition(uint64_t offset, uint32_t pitch_elements,
+                          uint32_t bytes_per_element, uint32_t* x, uint32_t* y) {
+    if (!x || !y || !IsThin1DElementSize(bytes_per_element)) return false;
+    if (pitch_elements == 0 || pitch_elements % kThin1DMicroTileEdge != 0) return false;
+    if (offset % bytes_per_element != 0) return false;
+    const uint64_t element = offset / bytes_per_element;
+    const uint64_t code = element % 64u;
+    const uint64_t tile = element / 64u;
+    const uint64_t tiles_wide = pitch_elements / kThin1DMicroTileEdge;
+    uint32_t local_x = 0, local_y = 0;
+    for (uint32_t bit = 0; bit < 3; ++bit) {
+        local_x |= static_cast<uint32_t>((code >> (2 * bit)) & 1u) << bit;
+        local_y |= static_cast<uint32_t>((code >> (2 * bit + 1)) & 1u) << bit;
+    }
+    const uint64_t px = (tile % tiles_wide) * kThin1DMicroTileEdge + local_x;
+    const uint64_t py = (tile / tiles_wide) * kThin1DMicroTileEdge + local_y;
+    if (px > 0xFFFFFFFFull || py > 0xFFFFFFFFull) return false;
+    *x = static_cast<uint32_t>(px);
+    *y = static_cast<uint32_t>(py);
+    return true;
 }
 
 bool TexelElementOffset(const XG_RESOURCE_LAYOUT& layout, uint32_t mip, uint32_t slice,
