@@ -226,17 +226,41 @@ bool DetileScratchArenaPool::Release(uint64_t id, uint64_t now_ms) {
     return false;
 }
 
-uint32_t DetileScratchArenaPool::TrimIdle(uint64_t now_ms) {
+uint32_t DetileScratchArenaPool::TrimIdle(uint64_t now_ms, uint32_t max_arenas) {
     const uint64_t delay = config_.idle_trim_ms;
+    std::vector<size_t> eligible;
+    for (size_t i = 0; i < arenas_.size(); ++i) {
+        const Arena& arena = arenas_[i];
+        if (arena.in_use) {
+            continue;
+        }
+        if (now_ms < arena.idle_since_ms || now_ms - arena.idle_since_ms < delay) {
+            continue;
+        }
+        eligible.push_back(i);
+    }
+    std::sort(eligible.begin(), eligible.end(), [this](size_t left, size_t right) {
+        if (arenas_[left].idle_since_ms != arenas_[right].idle_since_ms) {
+            return arenas_[left].idle_since_ms < arenas_[right].idle_since_ms;
+        }
+        return arenas_[left].id < arenas_[right].id;
+    });
+    if (max_arenas != 0 && eligible.size() > max_arenas) {
+        eligible.resize(max_arenas);
+    }
+    if (eligible.empty()) {
+        return 0;
+    }
+    std::vector<uint64_t> ids;
+    ids.reserve(eligible.size());
+    for (const size_t index : eligible) {
+        ids.push_back(arenas_[index].id);
+    }
     const size_t before = arenas_.size();
     arenas_.erase(
         std::remove_if(arenas_.begin(), arenas_.end(),
-                       [now_ms, delay](const Arena& arena) {
-                           if (arena.in_use) {
-                               return false;
-                           }
-                           return now_ms >= arena.idle_since_ms &&
-                                  now_ms - arena.idle_since_ms >= delay;
+                       [&ids](const Arena& arena) {
+                           return std::find(ids.begin(), ids.end(), arena.id) != ids.end();
                        }),
         arenas_.end());
     const uint64_t trimmed = static_cast<uint64_t>(before - arenas_.size());
