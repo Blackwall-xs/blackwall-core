@@ -76,6 +76,57 @@ No title binary, asset, offset or capture is used by either.
   than only against a table. `D3D12AdapterInfo` now carries the DXGI memory
   sizes and the D3D12 `UMA` capability that the classification reads.
 
+## Console address space reservation (#646)
+
+The default boot path maps the title in-process, so the console layout ranges
+share one address space with the runner's window class, CRT heaps, pipe and
+driver allocations. The reservation table in
+`include/blackwall/runtime/console_reservation.h` and
+`src/runtime/console_reservation.cpp`, beside the low-4 GiB cushion module,
+reserves the layout at process entry, before any window, device or pipe exists,
+and gives each range back when the guest allocation it was held for commits.
+
+| Range | Request | Released when |
+| :--- | :--- | :--- |
+| `title-image` | the guest title image window `[kGuestBase, kGuestLimit)`, fixed base, `MEM_RESERVE` and `PAGE_NOACCESS` only | the loader commits the guest image in `src/loader/pe_mapper.cpp`, right before the preferred-base allocation |
+| `low4g-cushion` | the 512 MiB low-4 GiB cushion of `#526`, allocator-chosen below 4 GiB | the host no-room path in `src/runtime/hle_api.cpp` releases the cushion |
+
+Each row records its range, purpose and outcome (pending, reserved, refused,
+released) and the reason of a refusal. One `[Blackwall][console]` line is
+written per range with its base, size and result, and one summary line names
+every range and its result. A range that cannot be reserved logs its reason and
+never aborts the boot, and an answer at the wrong base or outside the low-4-GiB
+bound is handed back and refused. The release paths are idempotent: a second
+release answers false and calls no allocator. The table reads the public console
+address space ceiling (1 TiB) as its bound, and the range sizes are this
+project's own rather than a clone's constants.
+
+Behind `BLACKWALL_CONSOLE_RESERVATION` (exact `1`, off by default): with the
+switch off no range is reserved and every path is unchanged. On an in-process
+`boot` run the entry step resolves in-process from the CLI flags and
+`BLACKWALL_IN_PROCESS` before the boot parser and the title profile run; a
+child-process run reserves nothing in the parent, and when a profile key turns
+in-process off the boot resolver releases the entry reservation before the child
+process is created. The low-4-GiB row delegates to the process cushion of
+`#526`, so the device-time ensure finds the entry reservation already held and
+no second cushion is taken.
+
+Verified in `test_console_reservation_order` (`cpu` label): over an injectable
+allocator the rows are reserved in table order before the first window or device
+request, a refused range logs its outcome and does not stop the rows after it, a
+wrong-base or above-4-GiB answer is handed back and refused, the release path is
+idempotent, and a child-process or switch-off run reserves nothing. A manual
+smoke run of `blackwall boot` on the synthetic `default_boot_probe` package with
+the switch armed logged the two range lines and the summary before the vfs and
+loader lines, mapped the probe at its preferred base with no relocation and
+exited cleanly; the same run with the switch unset wrote no
+`[Blackwall][console]` line, and `--mode child` with the switch armed wrote none
+in the parent. *Honest gaps:* the effect on a real in-process title run (the address layout after the
+window, pipe and driver allocations) is not measured; the entry step does not
+read a title profile, so a profile-only `in_process: false` reserves at entry
+and releases at boot resolution; and the title image range is the whole guest
+window rather than a per-title image size.
+
 ## Section backing and the dirty-page watch
 
 Two host facts decide how a title's physical memory is served, and both are run
