@@ -1244,6 +1244,11 @@ blackwall_enable_warnings(test_i406_texture_pressure)
 # decision is a plain value, so the target runs without a device.
 blackwall_add_test(test_i451_texture_pressure_wiring tests/test_i451_texture_pressure_wiring.cpp)
 blackwall_enable_warnings(test_i451_texture_pressure_wiring)
+# Issue #524: heartbeat-bounded residency waits with device-removal checks and
+# a named timeout, the heartbeat time-to-shed signal, idle caps per residency
+# object and out-of-lock shedding, all behind BLACKWALL_RESIDENCY_HEARTBEAT.
+blackwall_add_test(test_i524_residency_heartbeat tests/test_i524_residency_heartbeat.cpp)
+blackwall_enable_warnings(test_i524_residency_heartbeat)
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
