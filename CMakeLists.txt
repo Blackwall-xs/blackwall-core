@@ -215,6 +215,7 @@ add_library(blackwall_core STATIC
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
+    src/runtime/settings_catalog.cpp
     src/runtime/memory_telemetry.cpp
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
@@ -1003,6 +1004,7 @@ blackwall_enable_warnings_for_source(src/core/memory_hotspots.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/settings_catalog.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
@@ -1156,6 +1158,9 @@ blackwall_enable_warnings_for_source(src/gpu/d3d12_core_probe.cpp)
 blackwall_add_test(test_preflight_doctor tests/test_preflight_doctor.cpp)
 target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 blackwall_enable_warnings(test_preflight_doctor)
+blackwall_add_test(test_settings_catalog tests/test_settings_catalog.cpp)
+blackwall_enable_warnings(test_settings_catalog)
+set_tests_properties(test_settings_catalog PROPERTIES LABELS "cpu")
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
 blackwall_add_test(test_guest_cpu_topology tests/test_guest_cpu_topology.cpp)
