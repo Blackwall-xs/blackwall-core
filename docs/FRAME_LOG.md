@@ -5,7 +5,8 @@ presented frame, and `blackwall_frame_log_compare` compares two logs offline:
 frame-time percentiles, frame-period statistics with hitch counts, timeout and
 pacing-miss counts, and the synthetic timing windows where one run differs from
 the other by more than a threshold. Issue #568 adds the frame-period statistics,
-the hitch counts and the period thresholds.
+the hitch counts and the period thresholds; issue #589 adds an optional session
+metadata comment line, compared on mismatch (exit 3).
 
 Nothing here names a title, a package or a capture. A record is the runner's own
 frame schedule, and the comparison runs on any host with no device, no clock and
@@ -94,16 +95,54 @@ prepend a comment without breaking the reader.
 
 The values above are made up to show the shape; they are not a measurement.
 
-### Session summary line
+Two different things in this format carry the word "session": the optional
+metadata comment line above (`# blackwall-frame-log session ...`, issue #589)
+and the `session frames=N ...` summary record a closed v2 log ends with (issue
+#568). The first is a comment line of its own schema (`schema=1`); the second is
+a schema v2 record.
 
-`FrameLogWriter` appends one `session` line when it closes (`Finish()`, which the
-destructor calls), so a process that exits normally ends its log with the
-session totals. The keys are `frames`, `period_mean_us`, `period_p95_us`,
-`period_p99_us`, `period_low1_us`, `period_max_us`, `hitches` and
-`hitch_threshold_us`, all required, each once. The statistics are the ones
+### Session metadata comment line, optional
+
+Logs written by a runner that records session metadata carry one comment line
+immediately after the version header and before the first record:
+
+```
+blackwall-frame-log v1
+# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9
+resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1
+session_start_utc=2026-12-17T12:00:00Z
+frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `schema` | Session metadata schema version, currently `1`. |
+| `build_id` | The build the log came from (changelist, content hash, or the like). |
+| `adapter` | The adapter the run used. |
+| `resolution` | The render resolution, e.g. `1920x1080`. |
+| `target_fps` | The fixed frame rate the run was paced to, or `0` when unpaced. |
+| `switches` | The title/run switches that shaped the log. |
+| `session_start_utc` | ISO-8601 UTC when the session started, e.g. `2026-12-17T12:00:00Z`. |
+
+The line is a comment, so older readers that do not understand it skip it and
+keep reading the versioned records; it stays backward compatible with older
+frame logs that lack metadata. `ReadFrameLogFile(path, &samples, &metadata, &error)` captures
+the line when present and leaves `metadata` unchanged otherwise. None of the
+fields name a title, a package, a capture or a user path.
+
+`FrameLogWriter` takes an optional `FrameLogSessionMetadata` and writes the line
+right after the header; without it the file is exactly as before.
+
+### Session summary record
+
+`FrameLogWriter` appends one `session` line (no `#` prefix) when it closes
+(`Finish()`, which the destructor calls), so a process that exits normally ends
+its log with the session totals. The keys are `frames`, `period_mean_us`,
+`period_p95_us`, `period_p99_us`, `period_low1_us`, `period_max_us`, `hitches`
+and `hitch_threshold_us`, all required, each once. The statistics are the ones
 defined above over the periods of the records in that log.
 
-The reader refuses a session line when:
+The reader refuses a session summary record when:
 
 - the header is v1 (the summary record is a v2 addition);
 - a key is missing, repeated, unknown or not a decimal number;
@@ -119,7 +158,9 @@ session summary. A reader accepts both `blackwall-frame-log v1` and
 that was cut off before the writer closed (no session line), both parse with the
 frame records intact and `FrameLogSessionSummary::present == false`; the
 comparison tool recomputes every statistic from the records, so a v1 log and a
-v2 log with a summary compare the same way.
+v2 log with a summary compare the same way. One reader fills both the metadata
+comment line and the session summary record; the shorter `ParseFrameLogText`
+overloads expose one output at a time.
 
 ## Comparison tool
 
@@ -140,12 +181,25 @@ blackwall_frame_log_compare --baseline base.log --candidate cand.log [options]
 | `--max-period-p95-delta-us N` | Exit 1 when the candidate frame-period p95 exceeds the baseline frame-period p95 by more than N microseconds. |
 | `--max-period-low1-delta-us N` | Exit 1 when the candidate frame-period 1 percent low exceeds the baseline by more than N microseconds. |
 | `--max-hitch-delta N` | Exit 1 when the candidate hitch count exceeds the baseline hitch count by more than N. Plain decimal, 0 or more. |
+| `--allow-mismatch` | Proceed with the comparison even when baseline and candidate session metadata differ. Without it, any mismatch on `build_id`, `adapter`, `resolution` or `switches` (when both logs record them) exits 3 before any threshold is checked. |
 | `--json PATH` | Also write the report as JSON. `-` writes only the JSON report to stdout; the text report (and the `--quiet` verdict lines) is suppressed so stdout stays valid JSON. The exit status still reports the threshold verdict. |
 | `--quiet` | Print only the threshold verdict lines. |
 
 Exit status: `0` no requested threshold was exceeded, `1` a requested threshold
-was exceeded, `2` usage or read error (including a missing file and a malformed
-or negative threshold value). A request with no threshold option exits 0.
+was exceeded, `2` usage or read error (a missing or unreadable file, an
+unparseable number, or a negative value where the option takes a count or a
+threshold: `--max-windows`, `--hitch-threshold-us`, `--max-hitch-delta`), `3`
+incompatible session metadata (mismatched build, adapter, resolution or switches)
+unless `--allow-mismatch` is passed. A request with no threshold option exits 0.
+
+The delta budgets (`--max-median-delta-us`, `--max-p95-delta-us`,
+`--max-period-p95-delta-us`, `--max-period-low1-delta-us`) take any signed
+number with no sign guard: a negative budget is accepted as written and fails on
+any candidate delta above it. `--window-threshold-us` takes the magnitude of the
+number it is given.
+
+Older logs that carry no session metadata never mismatch: absent fields on either
+side are not reported, so an old log compares against any other log.
 
 ### What it prints
 
@@ -164,8 +218,10 @@ or negative threshold value). A request with no threshold option exits 0.
   peak delta of the window. A gap or a frame under the threshold closes the
   window.
 - One `threshold exceeded:` line per violated threshold, or `thresholds: ok`.
+- On a session metadata mismatch, one line per mismatching field on stderr, then
+exit 3, unless `--allow-mismatch` is passed.
 
-Frame time in the v1 summary and in the timing windows is `cpu_us` only, the
+Frame time in the frame-time summary and in the timing windows is `cpu_us` only, the
 post-slot work. A difference that lands in `gpu_wait_us` (a pacing-bound change)
 does not move those numbers, so the frame-period block is the place to see it:
 the period of a record is `cpu_us + gpu_wait_us`, and the period thresholds are
@@ -187,9 +243,12 @@ The JSON form carries the same numbers under `baseline`, `candidate`,
 `hitch_delta`, `hitch_threshold_us`, `windows`, `thresholds_exceeded` and
 `violations`, with `"schema": "blackwall-frame-log-compare"` and
 `"version": 2` (version 1 was the report before the frame-period block).
+The session metadata mismatch check runs before the report and exits 3, so it
+changes neither the text nor the JSON shape.
 
 Both forms are deterministic: identical inputs give identical output, since the
 tool reads no clock, no environment and no host state.
+
 
 ## Tests
 
@@ -207,5 +266,7 @@ the text and JSON reports (including the frame-period block and JSON version
 on its even schedule with rebase, timeout and dropped flags, the effective
 interval under a fixed interval and the smooth limiter, frame ids across a
 reconfigure, the switch-off path through a child process, and the built tool's
-exit codes, help exit, JSON-only stdout and mixed v1/v2 inputs over synthetic
-log files.
+exit codes, help exit, JSON-only stdout, the negative period delta budget and
+mixed v1/v2 inputs over synthetic log files. It also covers session metadata:
+identical sessions pass, each mismatch class exits 3, `--allow-mismatch`
+proceeds, and older logs without metadata match anything.

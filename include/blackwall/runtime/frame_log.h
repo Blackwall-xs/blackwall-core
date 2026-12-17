@@ -7,6 +7,8 @@
 // Issue #568: the per-session frame-period statistics appended when the log
 // closes, with hitch counts and configurable period thresholds in the
 // comparison.
+// Issue #589: the optional session metadata comment line written after the
+// version header, compared by the offline tool on mismatch.
 //
 // The log is a header line, one line per presented frame and (in schema v2) one
 // session summary line when the writer closes, written only when the run asks
@@ -40,6 +42,23 @@ inline constexpr char kFrameLogPathName[] = "BLACKWALL_FRAME_LOG_PATH";
 // functions take the threshold as a parameter; this is the value they use when
 // a caller sets none, and the value the writer records in the session summary.
 inline constexpr uint64_t kFrameLogHitchThresholdUs = 50000;
+
+// Optional session metadata comment line, written right after the version
+// header (issue #589). It is a `#` comment line, distinct from the schema v2
+// `session` summary record written when the writer closes. Old readers skip it
+// as a comment line; new readers parse it. All values are plain strings except
+// schema_version and target_fps, and none of them name a title, a package, a
+// capture or a user path.
+struct FrameLogSessionMetadata {
+    uint32_t schema_version = 1;
+    std::string build_id;          // e.g. the build changelist / content hash
+    std::string adapter;           // e.g. the adapter the run used
+    std::string resolution;        // e.g. "1920x1080"
+    uint32_t target_fps = 0;       // 0 when not paced to a fixed frame rate
+    std::string switches;          // the title/run switches that shaped the log
+    std::string session_start_utc; // ISO-8601 UTC, e.g. "2026-12-17T12:00:00Z"
+    bool present = false;          // true when the log carried a session line
+};
 
 // How the frame reached its slot, as the pacer's PacingPath names it.
 enum class FramePresentMode : uint8_t {
@@ -99,22 +118,46 @@ struct FrameLogSessionSummary {
 
 // "blackwall-frame-log v2"
 std::string FrameLogHeaderLine();
+// The optional session metadata comment line (#589), or empty when
+// `metadata.present` is false. Written immediately after the version header,
+// before the first record. Old readers skip it as a comment; new readers parse
+// it. It is not the schema v2 `session` summary record written on close.
+std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata);
+// Parses one session metadata comment line. Returns false (leaving *out
+// unchanged) when the line is not a session metadata line or is malformed.
+bool ParseFrameLogSessionMetadata(const std::string& line,
+                                  FrameLogSessionMetadata* out) noexcept;
 // One record line, without its newline.
 std::string FormatFrameLogSample(const FrameLogSample& sample);
 // Reads a whole log written in any schema version from kFrameLogMinReadVersion
-// to kFrameLogVersion. Blank lines and lines starting with '#' are skipped; a
-// malformed record, a repeated key in one record, a frame id that does not
-// strictly ascend, or a malformed session summary is an error and leaves
-// `samples` empty.
+// to kFrameLogVersion. Blank lines and lines starting with '#' are skipped, and
+// the optional session metadata comment line (#589) is captured when a caller
+// asks for it; a malformed record, a repeated key in one record, a frame id
+// that does not strictly ascend, or a malformed session summary is an error and
+// leaves `samples` empty. One reader fills both the metadata (#589) and the v2
+// session summary (#568); the overloads below expose it one output at a time.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        std::string* error);
-// The same read, also answering the v2 session summary line. `summary->present`
+// The same read, also answering the v2 `session` summary record. `summary->present`
 // is false for a v1 log or a v2 log that closed without a summary (a run cut
 // off before the writer closed), and the parse still succeeds.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionSummary* summary, std::string* error);
+// The same read, also capturing the optional session metadata comment line when
+// the log carries one. A log without metadata leaves `metadata->present` false.
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       FrameLogSessionMetadata* metadata, std::string* error);
+// The combined read: one pass fills both the metadata comment line (#589) and
+// the v2 session summary record (#568). Either output may be null.
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
+                       std::string* error);
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       std::string* error);
+// Same as above, but also captures the optional session metadata header when the
+// log carries one. Older logs that lack metadata leave `metadata` unchanged.
+bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
+                      FrameLogSessionMetadata* metadata, std::string* error);
 
 FramePeriodStatistics SummarizeFramePeriods(
     const std::vector<FrameLogSample>& samples,
@@ -134,7 +177,8 @@ bool FrameLogSwitchOn(const char* value) noexcept;
 // v2), so a process that exits normally ends its log with the session totals.
 class FrameLogWriter {
 public:
-    explicit FrameLogWriter(const std::string& path);
+    explicit FrameLogWriter(const std::string& path,
+                            const FrameLogSessionMetadata& metadata = FrameLogSessionMetadata{});
     ~FrameLogWriter();
     FrameLogWriter(const FrameLogWriter&) = delete;
     FrameLogWriter& operator=(const FrameLogWriter&) = delete;
@@ -243,5 +287,19 @@ std::string FormatFrameLogComparison(const FrameLogComparison& comparison,
                                      const FrameLogComparisonOptions& options);
 std::string FormatFrameLogComparisonJson(const FrameLogComparison& comparison,
                                          const FrameLogComparisonOptions& options);
+
+
+// Compares the session metadata that matters for a like-for-like comparison:
+// build, adapter, resolution and switches. Fields absent on either side (older
+// logs that carry no metadata) are not mismatches and are not reported.
+struct FrameLogSessionMismatch {
+    std::string field;           // "build_id", "adapter", "resolution" or "switches"
+    std::string baseline_value;
+    std::string candidate_value;
+};
+
+std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(
+    const FrameLogSessionMetadata& baseline,
+    const FrameLogSessionMetadata& candidate) noexcept;
 
 }  // namespace blackwall
