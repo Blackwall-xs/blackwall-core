@@ -257,9 +257,10 @@ Status ComputeEffects(
         !std::holds_alternative<SmemFields>(fields);
 
     if (const auto* sop = std::get_if<SopFields>(&fields)) {
-        if (name == "s_rfe_b64") {
-            return Status::Error(StatusCode::UnsupportedFormat, "Unsupported scalar control/relative instruction");
-        }
+        // `s_rfe_b64` is a control transfer: its source pair is the address it
+        // jumps to, and the block's exit path lowers the transfer, so the
+        // generic operand walk below records the pair it reads and nothing it
+        // writes.
         // A relative move reaches whichever register M0 names, which the IR
         // cannot fold: the whole range from the operand's own register to the
         // end of the file is a read (a relative source) or a read and a write
@@ -618,11 +619,17 @@ FlowInfo ComputeFlow(const Instruction& inst, size_t code_size) {
         // (stage F25).
         return {FlowKind::Branch, branch_target()};
     }
-    if (inst.encoding == Encoding::Sop1 && nm == "s_setpc_b64") {
-        // An `s_setpc_b64` whose address the decoder folded into a `getpc` +
-        // offset pair is a plain jump and never reaches this.  What is left is
-        // an indirect jump, which the block graph follows only once its target
-        // set is known to be bounded (see ResolveBoundedIndirectExits).
+    if (inst.encoding == Encoding::Sop1 &&
+        (nm == "s_setpc_b64" || nm == "s_rfe_b64" || nm == "s_swappc_b64")) {
+        // The three transfers that load the program counter from a register
+        // pair: an indirect jump, an exception return (the same transfer with
+        // the privilege bit cleared, which a lifted module does not carry) and
+        // the indirect call, whose source pair names the callee and whose
+        // destination pair takes the return address.  Each is followed only
+        // once its target set is known to be bounded (see
+        // ResolveBoundedIndirectExits); the call's return point is the
+        // instruction after it and is reached through the callee's own
+        // `s_setpc_b64` site.
         return {FlowKind::Indirect, 0};
     }
     (void)code_size;
@@ -832,7 +839,7 @@ void ResolveBoundedIndirectExits(const std::vector<Instruction>& list,
         const IrInst& last = block.insts.back();
         const std::string_view name =
             last.machine.name ? std::string_view(last.machine.name) : std::string_view{};
-        if (name != "s_setpc_b64") continue;
+        if (name != "s_setpc_b64" && name != "s_rfe_b64" && name != "s_swappc_b64") continue;
         const auto* sop = std::get_if<SopFields>(&last.fields);
         if (sop == nullptr || sop->src.empty() || sop->src[0].kind != Operand::Kind::Scalar) {
             continue;
@@ -1197,10 +1204,43 @@ Status BuildSsaIr(
     flows.reserve(list.size());
     std::vector<size_t> leaders = {0};
 
+    // An indirect transfer's targets have to start blocks before the block graph
+    // can follow them: a bounded `s_setpc_b64`/`s_rfe_b64` jump, and the callee
+    // an `s_swappc_b64` call reaches through its source pair.  The walk that
+    // names them is the same one ResolveBoundedIndirectExits uses; an offset
+    // that is not an instruction's own is not a block, so it is dropped here.
+    const std::vector<size_t> call_returns = CallReturnOffsets(list);
+    std::vector<size_t> instruction_offsets;
+    instruction_offsets.reserve(list.size());
+    for (const Instruction& inst : list) instruction_offsets.push_back(inst.offset);
+    auto bounded_indirect_offsets = [&](size_t i) -> std::vector<size_t> {
+        const Instruction& inst = list[i];
+        const std::string_view nm =
+            inst.name ? std::string_view(inst.name) : std::string_view{};
+        if (nm != "s_setpc_b64" && nm != "s_rfe_b64" && nm != "s_swappc_b64") return {};
+        const DecodedFields fields = DecodeFields(inst, wave64 ? 64 : 32);
+        const auto* sop = std::get_if<SopFields>(&fields);
+        if (sop == nullptr || sop->src.empty() || sop->src[0].kind != Operand::Kind::Scalar) {
+            return {};
+        }
+        BoundedAddressWalk walk{list, call_returns, 0};
+        std::vector<size_t> targets;
+        for (size_t value : walk.Resolve(sop->src[0].code, i)) {
+            if (std::binary_search(instruction_offsets.begin(), instruction_offsets.end(),
+                                   value)) {
+                targets.push_back(value);
+            }
+        }
+        return targets;
+    };
+
     for (size_t i = 0; i < list.size(); ++i) {
         FlowInfo f = ComputeFlow(list[i], size);
         if (f.kind == FlowKind::Jump || f.kind == FlowKind::Branch) {
             leaders.push_back(f.target);
+        }
+        for (size_t target : bounded_indirect_offsets(i)) {
+            leaders.push_back(target);
         }
         if (f.kind != FlowKind::Next && i + 1 < list.size()) {
             leaders.push_back(list[i + 1].offset);

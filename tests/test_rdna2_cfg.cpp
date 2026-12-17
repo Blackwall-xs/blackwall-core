@@ -18,6 +18,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #define SX_CHECK(cond)                                                     \
@@ -40,7 +41,10 @@ constexpr uint32_t kSoppCbranchVccz = 0x006;
 constexpr uint32_t kSoppCbranchExecz = 0x008;
 constexpr uint32_t kSop1MovB32 = 0x003;
 constexpr uint32_t kSop1AndSaveexecB32 = 0x03C;
+constexpr uint32_t kSop1GetpcB64 = 0x01F;
 constexpr uint32_t kSop1SetpcB64 = 0x020;
+constexpr uint32_t kSop1SwappcB64 = 0x021;
+constexpr uint32_t kSop1RfeB64 = 0x022;
 constexpr uint32_t kSopcCmpEqU32 = 0x006;
 constexpr uint32_t kSopcCmpGtU32 = 0x008;
 constexpr uint32_t kSopcCmpGeU32 = 0x009;
@@ -79,6 +83,12 @@ struct Asm {
     }
     void sop2(uint32_t op, uint32_t sdst, uint32_t ssrc0, uint32_t ssrc1) {
         word((0x2u << 30) | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0);
+    }
+    /// `s_add_u32 sdst, ssrc0, <32-bit literal>`: the second source word carries
+    /// the literal, named by the 0xFF source code in the high byte.
+    void sop2_literal(uint32_t op, uint32_t sdst, uint32_t ssrc0, uint32_t literal) {
+        word((0x2u << 30) | (op << 23) | (sdst << 16) | (0xFFu << 8) | ssrc0);
+        word(literal);
     }
     void vop1(uint32_t op, uint32_t vdst, uint32_t src0) {
         word((0x3Fu << 25) | (vdst << 17) | (op << 9) | src0);
@@ -731,6 +741,73 @@ std::vector<uint8_t> SubroutineCallCode() {
     a.stop();
     a.bind_call(call, sub);
     a.bind(done, after);
+    return a.code;
+}
+
+/// An indirect call through `s_swappc_b64`: the target pair is the getpc pair
+/// plus a literal delta, the call writes the address after it into the pair
+/// its destination names, and the callee returns through that pair.
+///
+///   s_getpc_b64 s[4:5]
+///   s_add_u32 s4, s4, <sub - 4>
+///   s_swappc_b64 s[6:7], s[4:5]   ; s[6:7] = return address, jump to sub
+///   v0 = s6                       ; the return point reads the saved address
+///   s_branch done
+/// sub: v1 = 2                     ; the callee, reached only by the swap-call
+///   s_setpc_b64 s[6:7]            ; the return
+/// done: exp mrt0, v0
+std::vector<uint8_t> SwappcCallCode() {
+    Asm a;
+    const size_t getpc_at = a.pc();
+    a.sop1(kSop1GetpcB64, 4u, 0u);            // s[4:5] = pc + 4
+    a.sop2_literal(kSop2AddU32, 4u, 4u, 0u);  // literal patched below
+    const size_t literal_at = a.code.size() - 4u;
+    a.sop1(kSop1SwappcB64, 6u, 4u);           // s_swappc_b64 s[6:7], s[4:5]
+    a.vop1(kVop1MovB32, 0u, 0x80u | 6u);      // v0 = s6, the saved address
+    const Asm::Branch done = a.sopp(kSoppBranch);
+    const size_t sub = a.pc();
+    a.vop1(kVop1MovB32, 1u, Inline(2));       // the callee's body
+    a.sop1(kSop1SetpcB64, 0u, 6u);            // s_setpc_b64 s[6:7]
+    const size_t after = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(done, after);
+    // A getpc pair reads the address of the instruction after the getpc.
+    const uint32_t delta = static_cast<uint32_t>(sub - (getpc_at + 4u));
+    for (int i = 0; i < 4; ++i) {
+        a.code[literal_at + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((delta >> (8 * i)) & 0xFFu);
+    }
+    return a.code;
+}
+
+/// An exception return through `s_rfe_b64`: the source pair is a constant getpc
+/// target, so the transfer is a bounded indirect exit and the code between the
+/// return and its target is skipped.
+///
+///   s_getpc_b64 s[0:1]
+///   s_add_u32 s0, s0, <target - 4>
+///   s_rfe_b64 s[0:1]              ; jump to target
+///   v1 = 1                        ; skipped
+/// target: v0 = s0                ; the address the pair holds
+///   exp mrt0, v0
+std::vector<uint8_t> RfeExitCode() {
+    Asm a;
+    const size_t getpc_at = a.pc();
+    a.sop1(kSop1GetpcB64, 0u, 0u);            // s[0:1] = pc + 4
+    a.sop2_literal(kSop2AddU32, 0u, 0u, 0u);  // literal patched below
+    const size_t literal_at = a.code.size() - 4u;
+    a.sop1(kSop1RfeB64, 0u, 0u);              // s_rfe_b64 s[0:1]
+    a.vop1(kVop1MovB32, 1u, Inline(1));       // skipped by the transfer
+    const size_t target = a.pc();
+    a.vop1(kVop1MovB32, 0u, 0x80u | 0u);      // v0 = s0, the target address
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    const uint32_t delta = static_cast<uint32_t>(target - (getpc_at + 4u));
+    for (int i = 0; i < 4; ++i) {
+        a.code[literal_at + static_cast<size_t>(i)] =
+            static_cast<uint8_t>((delta >> (8 * i)) & 0xFFu);
+    }
     return a.code;
 }
 
@@ -1556,7 +1633,110 @@ int main() {
         SX_CHECK(LiftValidates(code, "bounded s_setpc_b64 subroutine return"));
     }
 
-    // 5c. Pixel helper lanes and discard: `s_wqm_b64` keeps the quad's lanes and
+    // 5c. An indirect call through `s_swappc_b64`: the target pair is a
+    //     constant getpc pair plus a literal delta, so the decoder and the IR
+    //     both bound the callee; the call writes the return address pair like
+    //     `s_call_b64`, and the callee's `s_setpc_b64` returns through it.  The
+    //     module differs from the zero destination the old fallback left.
+    {
+        const std::vector<uint8_t> code = SwappcCallCode();
+        IrProgram ir;
+        SX_CHECK(BuildsIr(code, ir));
+        size_t call_exits = 0;
+        size_t return_exits = 0;
+        for (const auto& block : ir.blocks) {
+            const std::string_view name =
+                block.insts.back().machine.name
+                    ? std::string_view(block.insts.back().machine.name)
+                    : std::string_view{};
+            if (name == "s_swappc_b64") {
+                ++call_exits;
+                SX_CHECK(block.exit.kind == Exit::Kind::Indirect);
+                SX_CHECK(block.exit.targets.size() == 1u);
+                SX_CHECK(block.exit.targets[0] < ir.blocks.size());
+            } else if (name == "s_setpc_b64") {
+                ++return_exits;
+                SX_CHECK(block.exit.kind == Exit::Kind::Indirect);
+                SX_CHECK(block.exit.targets.size() == 1u);
+                SX_CHECK(block.exit.targets[0] < ir.blocks.size());
+            }
+        }
+        SX_CHECK(call_exits == 1u);
+        SX_CHECK(return_exits == 1u);
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+
+        const NativeProgram program = PixelProgram(code);
+        std::vector<uint8_t> dxbc;
+        LiftReport report{};
+        SX_CHECK(LiftRdna2ToDxil(program, dxbc, UnoptimizedLift(), &report).ok());
+        SX_CHECK(report.unsupported_opcodes.empty());
+        SX_CHECK(ModuleValidates(dxbc, "s_swappc_b64 indirect call"));
+
+        // The previous fallback left the destination pair at zero.
+        Asm zero;
+        zero.sop1(kSop1MovB32, 6u, Inline(0));
+        zero.sop1(kSop1MovB32, 7u, Inline(0));
+        zero.vop1(kVop1MovB32, 0u, 0x80u | 6u);
+        zero.export_mrt0(0u, 0u);
+        zero.stop();
+        std::vector<uint8_t> zero_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(zero.code), zero_dxbc, UnoptimizedLift()).ok());
+        SX_CHECK(zero_dxbc != dxbc);
+
+        LiftOptions strict{};
+        strict.unsupported_opcode = LiftOptions::UnsupportedOpcode::kReject;
+        std::vector<uint8_t> strict_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(program, strict_dxbc, strict).ok());
+    }
+
+    // 5d. An exception return through `s_rfe_b64`: its source pair is a
+    //     constant getpc target, so the transfer leaves through the bounded
+    //     indirect exit path and the target block is part of the module.  The
+    //     form was refused in the IR before; the module differs from a zero
+    //     return.
+    {
+        const std::vector<uint8_t> code = RfeExitCode();
+        IrProgram ir;
+        SX_CHECK(BuildsIr(code, ir));
+        size_t rfe_exits = 0;
+        for (const auto& block : ir.blocks) {
+            const std::string_view name =
+                block.insts.back().machine.name
+                    ? std::string_view(block.insts.back().machine.name)
+                    : std::string_view{};
+            if (name != "s_rfe_b64") continue;
+            ++rfe_exits;
+            SX_CHECK(block.exit.kind == Exit::Kind::Indirect);
+            SX_CHECK(block.exit.targets.size() == 1u);
+            SX_CHECK(block.exit.targets[0] < ir.blocks.size());
+        }
+        SX_CHECK(rfe_exits == 1u);
+        ControlFlow flow;
+        SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+
+        const NativeProgram program = PixelProgram(code);
+        std::vector<uint8_t> dxbc;
+        LiftReport report{};
+        SX_CHECK(LiftRdna2ToDxil(program, dxbc, UnoptimizedLift(), &report).ok());
+        SX_CHECK(report.unsupported_opcodes.empty());
+        SX_CHECK(ModuleValidates(dxbc, "s_rfe_b64 control-flow exit"));
+
+        Asm zero;
+        zero.vop1(kVop1MovB32, 0u, Inline(0));
+        zero.export_mrt0(0u, 0u);
+        zero.stop();
+        std::vector<uint8_t> zero_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(zero.code), zero_dxbc, UnoptimizedLift()).ok());
+        SX_CHECK(zero_dxbc != dxbc);
+
+        LiftOptions strict{};
+        strict.unsupported_opcode = LiftOptions::UnsupportedOpcode::kReject;
+        std::vector<uint8_t> strict_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(program, strict_dxbc, strict).ok());
+    }
+
+    // 5e. Pixel helper lanes and discard: `s_wqm_b64` keeps the quad's lanes and
     //     the null export ends the lanes whose keep bit is clear.  Both spellings
     //     of the helper-lane model lower to a validated module, and the
     //     immediate-exit fallback is a different module from the inline one,

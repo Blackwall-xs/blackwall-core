@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (694 of 695 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `560` · **Tests:** `191/191` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (694 of 695 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `560` · **Tests:** `192/192` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -183,7 +183,7 @@ repository is public, so no invitation is needed.
 * **D3D12.X & Vulkan coverage:** `d3d12_xs` COM proxies cover the vtable slots exercised by the synthetic packages; a commercial title will hit unimplemented Xbox-specific slots. `VulkanBackend` runs live graphics and compute SPIR-V pipelines and a Win32 swapchain (`test_vulkan_backend`), but the runner itself still presents through D3D12 on Windows, so that path is the cross-platform bridge rather than the path a title takes here.
 * **Presentation & guest uploads:** Alt+Enter toggles borderless fullscreen (no exclusive fullscreen). A present is paced to `SetFrameIntervalX`'s interval by the display's own vblank (`IDXGIOutput::WaitForVBlank`) when the swap chain's output answers one, and by the runner's high-resolution timer when it does not (`BLACKWALL_PRESENT_VSYNC=0` forces the timer; `--fcap N` states a rate ahead of the title's own). `D3D12XboxGetPresentPacingStats` reports the frames presented, the missed and late frames, the waits each clock was handed and the present latency. Guest CPU writes to texture addresses are uploaded once per presented frame before the first submit.
 * **Audio, codecs & online services:** `XAudio2` effect chains are not forwarded to the host. `BCPack` entropy decoding is checked for shape rather than against a byte-exact real stream, and `Bink2` decodes `B2BS` bit-packed frames rather than every shipped variant. `libHttpClient`, `XCurl`, `Xbl*` XSAPI, `XStore`, and `XWinRT*` are offline shim implementations: there is no live Xbox Live connectivity, and retail XVD decryption needs keys the caller already holds (acquiring them is out of scope per ADR 0003).
-* **Child-process boot:** The default boot is in-process; with `--mode child` (or `--child-process`, `--no-in-process`) Blackwall sets the shim directory ahead of `System32`, but any DLL placed directly beside the guest executable still takes loader precedence.
+* **Child-process boot:** The default boot is in-process; with `--mode child` Blackwall sets the shim directory ahead of `System32` and fixes all four boot-mode switches to their child defaults. `--child-process` and `--no-in-process` turn off only in-process mapping, so import routing, the TLS slot-0 redirect and the window keep the interactive defaults. Any DLL placed directly beside the guest executable still takes loader precedence.
 
 See [docs/README.md](docs/README.md) for the full documentation index ([Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Handoff](docs/HANDOFF.md)). The plan, the glossary, the ADRs, the reverse-engineering studies and the closed task files live in [docs/plan/](docs/plan/README.md), together with the gates that used to run in their own repository.
 

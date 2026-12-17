@@ -187,6 +187,12 @@ Status DecodeOne(const uint8_t* code, size_t size, size_t offset, Instruction& o
 
 enum class FlowKind { Next, Stop, Jump, Branch };
 
+// Folds the address-forming instructions just ahead of a control transfer into
+// the byte address its source pair names.  The pair is named by the transfer's
+// own SSRC0 field: a `s_getpc_b64` pair plus a literal delta, or a constant
+// `s_mov_b32` literal, which is the address itself.  The transfer can be a
+// `s_setpc_b64`, an `s_rfe_b64` or the source pair of an `s_swappc_b64`; all
+// three shape their source field the same way.
 bool ResolveFarJump(const std::map<size_t, Instruction>& found, const Instruction& setpc, size_t len, size_t& out_target) {
     const uint32_t n = setpc.words[0] & 0xFFu;
     bool has_delta = false;
@@ -203,6 +209,17 @@ bool ResolveFarJump(const std::map<size_t, Instruction>& found, const Instructio
         const uint32_t ssrc0 = w & 0xFFu;
         const uint32_t ssrc1 = (w >> 8) & 0xFFu;
         const std::string_view pnorm = prev.name ? std::string_view(prev.name) : std::string_view{};
+        if (prev.encoding == Encoding::Sop1 && pnorm == "s_mov_b32" && sdst == n) {
+            if (!has_delta && ssrc0 == 0xFFu && prev.words.size() > 1) {
+                const size_t target = static_cast<size_t>(prev.words[1]);
+                if (target >= len) return false;
+                out_target = target;
+                return true;
+            }
+            // A move of another value into the pair ends the search: an older
+            // instruction no longer states the address the transfer uses.
+            break;
+        }
         if (prev.encoding == Encoding::Sop2 && (pnorm == "s_add_u32" || pnorm == "s_sub_u32") &&
             sdst == n && ssrc0 == n && ssrc1 == 0xFFu && !has_delta && prev.words.size() > 1) {
             const int64_t lit = static_cast<int32_t>(prev.words[1]);
@@ -312,9 +329,27 @@ Status DecodeProgram(const uint8_t* code, size_t size, std::vector<Instruction>&
             } else if (inst.encoding == Encoding::Sopk && nm == "s_call_b64") {
                 if (!compute_branch()) return Status::Error(StatusCode::ShaderError, "Call target outside code");
                 fk = FlowKind::Branch;
-            } else if (inst.encoding == Encoding::Sop1 && nm == "s_setpc_b64") {
+            } else if (inst.encoding == Encoding::Sop1 &&
+                       (nm == "s_setpc_b64" || nm == "s_rfe_b64")) {
+                // Both load the program counter from their source pair; an
+                // exception return is the same transfer with the privilege
+                // clear the lifted module has no state for.  A folded pair is
+                // a plain jump, anything else ends the decoded path and leaves
+                // the branch to the IR's bounded-target walk.
                 if (ResolveFarJump(found, inst, size, branch_target)) {
                     fk = FlowKind::Jump;
+                } else {
+                    fk = FlowKind::Stop;
+                }
+            } else if (inst.encoding == Encoding::Sop1 && nm == "s_swappc_b64") {
+                // An indirect call: the instruction after it is the return
+                // address it writes into its destination pair and the target is
+                // the address the source pair names.  When that pair folds to a
+                // constant the decoder follows the callee as a call edge and
+                // carries on at the return point; an unbounded target stops the
+                // decoded path here like an unresolved `s_setpc_b64`.
+                if (ResolveFarJump(found, inst, size, branch_target)) {
+                    fk = FlowKind::Branch;
                 } else {
                     fk = FlowKind::Stop;
                 }
