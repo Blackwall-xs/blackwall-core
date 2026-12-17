@@ -22,6 +22,7 @@
 #include <string>
 
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/warm_manifest.h"
 
 namespace blackwall::gpu {
 
@@ -64,6 +65,10 @@ struct WarmupSummary {
     // F29: the per-PSO blob files the warm-up kept and pruned, so a run reports
     // what a driver update did to the cache rather than silently rewriting it.
     uint64_t pso_blobs_pruned = 0;
+    // Issue #532: the warm manifest verify taken before this warm start, and
+    // whether a whole-book warm-up wrote a fresh manifest afterwards.
+    WarmManifestVerify manifest{};
+    bool manifest_written = false;
 };
 
 // Runs one shard of the book in `options.book_directory`. A directory with no

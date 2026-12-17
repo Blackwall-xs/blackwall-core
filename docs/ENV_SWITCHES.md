@@ -155,3 +155,34 @@ These switches are read only by the test harness or the synthetic test titles un
 | `BLACKWALL_GEN9_XVD` | `gen9_bringup_assets.xvd` | Path to the gen9_bringup XVD asset. | `tests/synthetic_games/gen9_bringup/main.cpp` |
 | `BLACKWALL_REF_ORACLE_STRICT` | off | A value starting with `1` makes reference-oracle differences fail the test. | `tests/test_rdna2_ref_oracle.cpp` |
 | `BLACKWALL_TEST_BC` | 1 | Lowest BC format number the BCPack GPU decode parity test runs. | `tests/test_bcpack_gpu.cpp` |
+
+## Cache classification of the runner switches
+
+Every runner switch in the table above is classified once as runtime-only or
+cache-affecting in `include/blackwall/gpu/warm_manifest.h`
+(`WarmEnvSwitchClassifications`), and `tests/test_i532_warm_manifest` fails
+when that classification and this table drift apart. A cache-affecting switch
+changes the identity or the cached bytes of a pipeline or shader: it selects
+the backend, the device-class facts, a translator option folded into the lift
+key, or an override or fallback source. Every other runner switch is
+runtime-only and leaves the cache identity unchanged (logging, pacing, memory
+policy, paths and residency or diagnostics controls).
+
+Cache-affecting runner switches:
+
+- `BLACKWALL_D3D12X_FORMAT_PARITY`
+- `BLACKWALL_D3D12X_TRANSLATE`
+- `BLACKWALL_DXIL_PASSTHROUGH`
+- `BLACKWALL_EMULATE_MESH_SHADERS`
+- `BLACKWALL_GPU_BACKEND`
+- `BLACKWALL_HOST_WAVE`
+- `BLACKWALL_LDS_WAVE_FENCES`
+- `BLACKWALL_LEARNED_FALLBACK`
+- `BLACKWALL_LOOP_COUNTER_CAP`
+- `BLACKWALL_LOOP_PHI_WIRING`
+- `BLACKWALL_LOOP_REPORT`
+- `BLACKWALL_LOOP_SHAPE`
+- `BLACKWALL_PIXEL_LANE`
+- `BLACKWALL_PREFER_WARP`
+- `BLACKWALL_RDNA2_CLASS`
+- `BLACKWALL_SHADER_OVERRIDE_DIR`

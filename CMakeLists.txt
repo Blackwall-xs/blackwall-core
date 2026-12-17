@@ -165,6 +165,7 @@ add_library(blackwall_core STATIC
     src/gpu/descriptor_mirror.cpp
     src/gpu/pipeline_pool.cpp
     src/gpu/pipeline_warmup.cpp
+    src/gpu/warm_manifest.cpp
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
     src/gpu/texture_stream_pressure.cpp
@@ -1228,6 +1229,11 @@ blackwall_enable_warnings(test_i378_dxil_passthrough)
 # functions, so the whole table runs without a device.
 blackwall_add_test(test_i530_device_class_defaults tests/test_i530_device_class_defaults.cpp)
 blackwall_enable_warnings(test_i530_device_class_defaults)
+# i532: the warm pipeline manifest (build from Blackwall's own cache files, verify
+# without deleting, ownership guard) and the cache classification of every runner
+# switch, kept in sync with docs/ENV_SWITCHES.md. Device-free.
+blackwall_add_test(test_i532_warm_manifest tests/test_i532_warm_manifest.cpp)
+blackwall_enable_warnings(test_i532_warm_manifest)
 # i401: what a barrier is allowed to drain. The stage scope of a full drain, the
 # scoping of a drain to the resources a list holds, the coalescing of adjacent
 # transitions, and the tracking of a depth texture apart from its colour copy are
@@ -1340,6 +1346,7 @@ blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_enable_warnings_for_source(src/gpu/descriptor_mirror.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_pool.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
+blackwall_enable_warnings_for_source(src/gpu/warm_manifest.cpp)
 blackwall_enable_warnings_for_source(src/gpu/commit_headroom.cpp)
 blackwall_enable_warnings_for_source(src/gpu/drawn_pso_hotset.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)

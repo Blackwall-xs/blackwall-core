@@ -73,6 +73,13 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     std::fprintf(stderr, "[Blackwall][warmup] warm-start preload ceiling: %s\n",
                  ceiling.Describe().c_str());
     std::fflush(stderr);
+    // Issue #532: one summary line per warm start, taken before anything is
+    // translated, so a stale entry is reported instead of trusted. Verify reads
+    // and hashes the cache and deletes nothing.
+    summary.manifest = VerifyWarmManifest(options.book_directory);
+    std::fprintf(stderr, "[Blackwall][warmup] %s\n",
+                 DescribeWarmStartManifestLine(summary.manifest).c_str());
+    std::fflush(stderr);
     PipelineWorkerPool pool(plan.workers, options.wait_ms);
     // The journal a previous run wrote is loaded first, so a state it already
     // found bad is skipped before this process pays to find out again.
@@ -134,6 +141,12 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     // What this warm-up learned about states that cannot build is written back,
     // so the next warm-up and the next title run start from it.
     pool.SaveJournal((directory / std::string(kPipelineJournalFileName)).string());
+    // Issue #532: a whole-book warm-up refreshes the manifest over what the
+    // cache holds now, so the next warm start verifies a current index. A sharded
+    // run leaves it to the caller because several processes share the directory.
+    if (!options.dry_run && options.shard_count <= 1) {
+        summary.manifest_written = BuildWarmManifest(options.book_directory).ok;
+    }
     return summary;
 }
 
