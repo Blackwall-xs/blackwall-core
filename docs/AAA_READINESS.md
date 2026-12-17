@@ -264,8 +264,9 @@ This file is the **single source of truth** for driving Blackwall from its curre
 4. **Verify before opening a PR:**
    - Build under Visual Studio x64 (`vcvars64.bat`) + Ninja and run `ctest --test-dir build --output-on-failure` (**100% pass required**).
    - Add targeted unit tests in `tests/` (`dxil.dll` validation for shader stages).
+   - Run the Stage 4 performance regression gate, `python tools/stage4_perf_gate.py --report stage4-bench.json --baseline tools/stage4_baseline.json`, and its unit tests `python -m unittest tests/test_stage4_perf_gate.py`; a regression or malformed report exits non-zero.
    - Update `docs/AAA_READINESS.md` (check `[x]`, update phase % and total %) in the same PR.
 5. **Open the PR with the full template & issue link:**
    - Fill every section of `.github/pull_request_template.md` (`## PR class`, `## What this change proves`, `## What it does not prove`, `## Local gates`, `## Ran in the game`, `## Verdict`, `## Task`).
    - Put `Closes #<number>` in `## Task` (the pull-request template requires it; only trivial Class A docs may use `no task`).
-   - Request review from the other maintainers (`--reviewer 7lokii,MarcosJava24`).
+   - Request review from the other maintainers (`--reviewer hexcess,MarcosJava24`).
