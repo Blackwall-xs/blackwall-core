@@ -817,7 +817,7 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
     report.missing_or_corrupt.assign(missing_or_corrupt.begin(),
                                      missing_or_corrupt.end());
     if (report.recorded_states > 0) {
-        report.coverage_pct = static_cast<double>(report.hit_count) /
+        report.coverage_pct = (static_cast<double>(report.hit_count) * 100.0) /
                               static_cast<double>(report.recorded_states);
     }
     return report;
