@@ -1134,6 +1134,50 @@ void CheckMimgMultiElement() {
     }
 }
 
+// --- issue #456: generic `image_load` DMASK-driven data span (0x000) ---------
+//
+// This pins the generic `image_load` at opcode 0x000, whose element count rides
+// in DMASK: DMASK 0x3 reads two components (two data dwords) and DMASK 0xf
+// reads four components (four data dwords).  It intentionally does NOT pin
+// `image_load_by2`/`image_load_by4`; those are distinct forms already modeled
+// at opcode 0x042/0x043 (from #430) and pinned separately by
+// CheckMimgMultiElement.  `CheckImageLoadMultiChannel` only pins that opcode
+// 0x000 still resolves to `image_load` and reports the DMASK-driven data span.
+
+void CheckImageLoadMultiChannel() {
+    struct Case {
+        uint32_t opcode;
+        uint32_t dmask;
+        uint8_t data;
+        const char* what;
+    };
+    const Case cases[] = {
+        {0x000, 0x3, 2, "image_load DMASK 0x3 reads two components"},
+        {0x000, 0xf, 4, "image_load DMASK 0xf reads four components"},
+    };
+    for (const Case& one : cases) {
+        const DecodedImage decoded = DecodeImageForm(one.opcode, 1, one.dmask, 0, 4, 8);
+        if (!decoded.ok) {
+            Fail(std::string("image_load DMASK 0x") + Hex(one.dmask) +
+                 " did not decode to MIMG fields");
+            continue;
+        }
+        const std::string where = std::string(one.what) + ": ";
+        Report(decoded.inst.encoding == Encoding::Mimg && decoded.inst.opcode == one.opcode,
+               where + "decoded as the wrong encoding/opcode");
+        Report(decoded.inst.name != nullptr &&
+                   std::string_view(decoded.inst.name) == "image_load",
+               where + "decoded carrying " +
+                   Quote(decoded.inst.name == nullptr ? "(nothing)" : decoded.inst.name) +
+                   " instead of 'image_load'");
+        Report(decoded.img.data.dwords == one.data,
+               where + "the data operand spans " +
+                   std::to_string(decoded.img.data.dwords) +
+                   " dwords instead of " + std::to_string(one.data));
+        Report(decoded.img.dmask == one.dmask, where + "the DMASK did not survive decoding");
+    }
+}
+
 void CheckMimgHalfGather() {
     // A gather reads one dword per texel of one component, and the half forms
     // carry two of them per dword.  The packed forms take the channel count
@@ -1607,6 +1651,7 @@ int Run(int argc, char** argv) {
     CheckBvh();
     CheckImageFormsModeled();
     CheckMimgMultiElement();
+    CheckImageLoadMultiChannel();
     CheckMimgHalfGather();
     CheckMimgSampleG16();
     CheckVop3pDot8();
