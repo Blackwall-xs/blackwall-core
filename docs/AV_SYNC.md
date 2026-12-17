@@ -1,0 +1,118 @@
+# Audio and Video Sync Harness
+
+Issue [#586](https://github.com/Blackwall-xs/blackwall-core/issues/586). The
+harness measures audio-to-video alignment and audio queue health with both
+clocks and the audio callback injected, so it runs deterministically without a
+title, an audio device, a thread or a host clock.
+
+- Header: [`../include/blackwall/audio/av_sync_harness.h`](../include/blackwall/audio/av_sync_harness.h)
+- Source: [`../src/runtime/av_sync_harness.cpp`](../src/runtime/av_sync_harness.cpp)
+- Tests: [`../tests/test_audio_video_sync.cpp`](../tests/test_audio_video_sync.cpp) (`test_audio_video_sync`, `cpu` label)
+
+## Model
+
+The frame clock is the reference timeline. A presented frame `k` is expected to
+line up with audio sample `round(k * sample_rate / video_hz)`: at 60 Hz and
+48 kHz that is 800 samples per frame.
+
+- `SetFrameClock` injects the timestamp of frame `k` in microseconds on the
+  shared timeline. The default is the nominal `video_hz` grid from zero.
+- `SetAudioClock` injects the timestamp of audio callback `c` in microseconds on
+  the same timeline. The default is the nominal sample-rate grid shifted by
+  `audio_clock_skew_ppm`; a positive skew is a fast audio clock, so callbacks
+  land sooner on the frame clock.
+- `SetAudioCallback` injects how many samples the title produces at callback
+  `c` when the device asks for `frames_per_audio_block`. The default fills the
+  request; zero models a stalled audio thread and a large value models a burst
+  that can overrun the queue.
+
+The device consumes samples continuously at `sample_rate` shifted by
+`audio_clock_skew_ppm` against the frame clock. Produced samples enter a bounded
+queue of `budgets.max_queue_samples` samples. Consumption progress and the
+queue are exact integer arithmetic over the injected timestamps.
+
+## Budgets and failures
+
+`SyncBudgets` carries explicit limits:
+
+| Field | Meaning | Default |
+| :--- | :--- | :---: |
+| `max_drift_samples` | Largest absolute `played - expected` sample offset allowed at a presented frame | 48 (1 ms at 48 kHz) |
+| `max_underruns` | Largest number of contiguous starvation stretches allowed | 0 |
+| `max_overruns` | Largest number of production overruns allowed | 0 |
+| `max_queue_samples` | Queue ceiling before the excess is dropped as an overrun | 48000 |
+
+A failure is recorded when a limit is exceeded. It carries the offending clock
+(`frame` or `audio`), the frame index, the offending sample index, the measured
+value, the budget and one sentence detailing both the clock name and the sample
+number:
+
+- Drift: measured at each presented frame as `played_samples - expected_samples`.
+  The clock named is the one whose timestamp is furthest from its own nominal
+  grid at that point, so a skewed audio clock names `audio` and a burst of video
+  frames names `frame`.
+- Underrun: a contiguous stretch where the device wanted samples and the queue
+  was empty. The sample is the first missing sample and the count is the number
+  of starvation stretches.
+- Overrun: a callback offered more samples than the queue ceiling could take.
+  The sample is the first dropped sample and the count is the number of overrun
+  events.
+
+A run is `within_budget` when no limit is exceeded. Up to 64 failures are kept
+in order; the counters and the verdict still reflect every violation past that.
+
+## Evidence
+
+`AvSyncEvidenceJson(result)` emits one `blackwall.av-sync.evidence/1` document:
+rates, skew, budgets, frames presented, callbacks, samples produced, played,
+dropped and missing, underrun and overrun counts, queue high-water mark, worst
+drift and frame, failure count and the failure objects (each with `kind`,
+`clock`, `frame`, `sample`, `measured`, `budget` and `detail`).
+
+`present` is always `true` for a run that executed (audio evidence was
+recorded); `within_budget` is the verdict. The document is valid JSON and its
+`present` member is the boolean the Stage 4 playability record's `audio.present`
+field reads, so the whole document can be used as the `audio` member of a
+`blackwall.playability.evidence/1` record
+([TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.1). The verifier ignores
+unknown members, so the extra measurements travel with the evidence.
+
+## What the tests cover
+
+`test_audio_video_sync` runs the harness with no device and no host time:
+
+- **Nominal playback**: 60 Hz video, 48 kHz audio, 480-sample blocks, 300
+  frames. No failures, no underruns or overruns, drift within one sample, and
+  two runs produce byte-identical evidence.
+- **Presented frame alignment**: the frame timestamps come from the real
+  `PresentPacer` schedule driven through its injected clock, timer wait and spin
+  wait; the audio sample stays within the drift budget of the frame index.
+- **Clock skew**: `+2000` and `-2000` ppm audio clocks drift past the 48-sample
+  budget and every drift failure names the `audio` clock and its sample.
+- **Stalled audio thread**: five callbacks that produce nothing empty the queue
+  into one 2400-sample underrun beginning at sample 4800, named on the `audio`
+  clock at sample 4800; the same stall passes with an underrun budget of one and
+  a drift budget of 3000, and fails one event past the allowed count.
+- **Burst of video frames**: frames 60 to 89 delivered at 2000 fps drift by -776
+  samples at frame 61, sample 48024, named on the `frame` clock.
+- **Overrun**: a 1441-sample production against a 960-sample queue drops 481
+  samples at sample 3360, named on the `audio` clock.
+- **Evidence**: the emitted document parses as JSON, and a nominal run's
+  document works as the `audio` member of a playability evidence record that
+  `VerifyPlayabilityEvidence` accepts, with the `audio_present` criterion
+  passing.
+
+## Honest gaps
+
+- The harness is a synthetic model, not a capture: no retail title, no live
+  XAudio2 output and no host WASAPI device has been measured through it yet.
+- The live shims (`xaudio2_guest.cpp`, `xma2_decoder.cpp`) and the present pacer
+  are not modified; the pacer is exercised through its existing injected clock
+  and waits, and a live run still needs a real producer of frame timestamps and
+  audio callback fill counts.
+- The queue model consumes continuously at the skewed clock rate rather than
+  modelling a host audio callback's own jitter; an underrun is one contiguous
+  starvation stretch, not one per sampled event.
+- Audio clock skew is clamped to +/-500000 ppm and a run stops audio callbacks
+  at four times the nominal count plus 256, so an injected clock that repeats a
+  timestamp forever cannot spin the harness.
