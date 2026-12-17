@@ -222,6 +222,9 @@ public:
     const VramPressureConfig& Config() const noexcept { return config_; }
     VramPressureLevel Level() const noexcept { return level_; }
     bool UnderPressure() const noexcept { return pressure_active_; }
+    // The heartbeat time-to-shed signal: true once pressure has held for the
+    // configured idle release delay at `now_ms`.
+    bool TimeToShed(uint64_t now_ms) const noexcept;
     uint64_t PressureSinceMs() const noexcept { return pressure_active_ ? pressure_since_ms_ : 0; }
     uint32_t SpareHeapCount() const noexcept { return static_cast<uint32_t>(heaps_.size()); }
     uint64_t SpareHeapBytes() const noexcept;
@@ -341,6 +344,9 @@ struct StreamPagerConfig {
     // LIFO stack with the most recent page at the back.
     uint32_t warm_pool_max_entries = 8;
     uint64_t warm_pool_max_bytes = 64ull * 1024ull * 1024ull;
+    // Idle byte cap for one residency object (one warm page). Zero keeps the
+    // pool's own entry and byte caps only, so the default is unchanged.
+    uint64_t warm_page_max_bytes = 0;
     // After a budget refusal the pager yields this long before trying again.
     uint64_t refusal_yield_ms = 16;
 };
@@ -404,6 +410,7 @@ public:
         uint64_t invalid = 0;
         uint64_t warm_pushes = 0;
         uint64_t warm_evictions = 0;
+        uint64_t warm_cap_refusals = 0;
     };
     Stats GetStats() const noexcept { return stats_; }
 

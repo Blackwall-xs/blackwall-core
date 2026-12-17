@@ -105,6 +105,10 @@ struct WiringCounts {
     uint64_t budget_samples = 0;
     uint64_t pressure_releases = 0;
     uint64_t pressure_released_bytes = 0;
+    // Heartbeat-gated out-of-lock shed decisions.
+    uint64_t heartbeat_sheds = 0;
+    uint64_t heartbeat_sheds_skipped = 0;
+    uint64_t stream_idle_cap_refusals = 0;
     // The in-place texture update guard.
     uint64_t updates_begun = 0;
     uint64_t updates_committed = 0;
@@ -146,8 +150,24 @@ public:
     // and trims arenas idle past the pool's idle trim delay when no pressure is
     // held. A bound kept-mip store gets one bounded compaction slice when the
     // sampled level is elevated or worse. Off: kNone and no state is touched.
+    // With the heartbeat switch armed the shed decision and mip compaction run
+    // after the residency lock drops, from `PollResidencyShed`.
     VramPressureLevel SampleVramBudget(uint64_t used_bytes, uint64_t budget_bytes,
                                        uint64_t now_ms);
+
+    struct ResidencyShedDecision {
+        bool due = false;
+        bool shed = false;
+        VramPressureLevel level = VramPressureLevel::kNone;
+        uint32_t idle_arenas = 0;
+        uint64_t released_arena_bytes = 0;
+        uint32_t compacted_entries = 0;
+        uint64_t compacted_bytes = 0;
+    };
+    // The heartbeat time-to-shed path: snapshots the ladder and arena state
+    // under the lock, decides and compacts outside it, then applies the arena
+    // trim in one short critical section. Off: nothing is done.
+    ResidencyShedDecision PollResidencyShed(uint64_t now_ms);
 
     struct DetileBatchPlan {
         bool active = false;

@@ -420,7 +420,8 @@ struct PsoResidencyStats {
 class PsoResidencyTracker {
 public:
     explicit PsoResidencyTracker(uint64_t max_resident_graphics = kDefaultPsoResidentGraphics,
-                                 uint32_t cold_after_sweeps = kDefaultPsoColdSweeps);
+                                 uint32_t cold_after_sweeps = kDefaultPsoColdSweeps,
+                                 uint32_t max_idle_graphics = 0);
 
     void Track(uint64_t key, PsoKind kind);
     // Records that the state was bound or drawn with. A state that was never
@@ -459,6 +460,11 @@ public:
     bool WasDroppedOnce(uint64_t key) const;
 
     uint64_t resident_graphics() const;
+    // Idle (undrawn since the window opened) graphics states, and whether an
+    // optional per-object idle ceiling is exceeded. Zero ceiling keeps the
+    // previous uncapped behaviour.
+    uint64_t idle_graphics() const;
+    bool IdleOverCap() const;
     // The number of graphics states the tracker lets stay resident, which is what a
     // caller compares its own count against to decide that a sweep is due.
     uint64_t ceiling_graphics() const { return max_resident_graphics_; }
@@ -484,6 +490,7 @@ private:
     std::unordered_set<uint64_t> dropped_once_;
     uint64_t max_resident_graphics_ = kDefaultPsoResidentGraphics;
     uint32_t cold_after_sweeps_ = kDefaultPsoColdSweeps;
+    uint32_t max_idle_graphics_ = 0;
     uint64_t sweep_ = 0;
     uint64_t resident_graphics_ = 0;
     uint64_t resident_compute_ = 0;
