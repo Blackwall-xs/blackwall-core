@@ -432,16 +432,37 @@ memory telemetry sample taken, so the peak is monotone and never below a sampled
 point; the sustained window is a sliding window over the last 60 s of presented
 frames fed from the present pacer's own clock (a refused present is counted and
 stays out of the window); and the first presented frame is timed from the run
-start. Its timestamp buffer is bounded at `kRunEvidenceMaxWindowSamples`
-(16,384, which covers 60 s at 273 presented frames per second), so a long run
-keeps no more memory than a short one. The process-wide `RunEvidenceSession`
-arms from `BLACKWALL_EVIDENCE_OUT` (published by `blackwall boot --evidence-out
-PATH`, with `--evidence-tier 30fps|60fps` and `--evidence-memory-budget-bytes N`
-beside it), samples memory on a 100 ms timer along the frame path, and writes
-the record and logs one `[Blackwall][run-evidence] wrote record` summary line
-when it finishes. With the switch unset no session exists and the run is
-unchanged (PR
-class B).
+start, the first present slot the pacer opens. Memory stays bounded at any
+frame rate: the retained timestamp buffer holds at most
+`kRunEvidenceMaxWindowSamples` timestamps (16,384, which covers 60 s at 273
+presented frames per second; 128 KiB), and the frames the cap evicts while they
+are still inside the window are counted in a fixed ring of 10 ms time buckets
+(6,000 counters at 60 s, 48 KiB). The window start and presented-frame count
+are tracked independently of the retained timestamps, so a run faster than 273
+presented frames per second still reports the full 60 s window and its real
+presented rate, and the accumulator keeps about 176 KiB at any rate and run
+length. The process-wide `RunEvidenceSession` arms from
+`BLACKWALL_EVIDENCE_OUT` (published by `blackwall boot --evidence-out PATH`,
+with `--evidence-tier 30fps|60fps` and `--evidence-memory-budget-bytes N` beside
+it; either of those without `--evidence-out` is refused at exit 1), samples
+memory on a 100 ms timer along the frame path, and writes the record and logs
+one `[Blackwall][run-evidence] wrote record` summary line when it finishes.
+With the switch unset no session exists and the run is unchanged (PR class B).
+
+**The exit class.** The record's `boot_report.exit_class` is the class the
+runner states for the run, from the vocabulary in
+`include/blackwall/runtime/run_evidence.h`: `clean` only when the guest exited
+with code 0, `guest_exit_nonzero` for a non-zero in-process or child-process
+guest exit, `guest_timeout` for the child-process timeout, `boot_error` for any
+other boot failure, and `unknown` when a session ends without a class from the
+runner. The verifier accepts any non-empty class for `boot` and passes
+`no_fatal_fault` only for `clean`, so a failed run passes `boot` and fails
+`no_fatal_fault` instead of claiming a clean exit. In an in-process run the
+present pacer runs in the shim module, which links its own copy of the writer;
+the runner publishes the class in the process environment
+(`BLACKWALL_EVIDENCE_EXIT_CLASS`) before the shim module unloads, and the
+session that holds the measurements reads it at finalization. A session that
+observed no frame writes no record.
 
 **The offline builder.** `BuildRunEvidenceRecordFromDirectory` reads one run
 evidence directory. Every artifact is required; a missing or malformed artifact
@@ -476,13 +497,21 @@ names the artifact and the criterion), `3` the output file could not be written.
 **Honest gaps.** The evidence is produced, not yet a playable run: no
 commercial title has written an evidence record, so the passing fixtures and
 the synthetic 60 s accumulator run are the only records judged so far. The live
-session fills `boot_report` from the run's own fields (exit class `clean` when
-the writer finishes at normal shutdown, no device-lost flag and no fault line
-are observed by it yet) until the boot report of issue #569 lands; it is not
-armed by a run that crashes, which writes no record rather than a claimed one.
-It records no input or audio evidence yet, because the input and audio/video
-sync producers are not wired into the shim path: a live record fails
-`input_present` and `audio_present` and says so instead of inventing them. The
-offline builder's `blackwall.input-evidence/1` tag is a placeholder until the
-input evidence producer lands. The memory budget is the value the run or the
-builder states; the VRAM-band budget policy of issue #582 is still open.
+session fills `boot_report` with the fields the runner states: the exit class
+comes from the runner as above, so a non-zero guest exit is recorded
+`guest_exit_nonzero` and fails `no_fatal_fault`, until the boot report of issue
+#569 lands. It cannot yet observe device loss, a non-fatal fault, input or
+audio presence: a live record states `device_lost: false`, `fault: null`,
+`input.present: false` and `audio.present: false`, so it fails `input_present`
+and `audio_present` rather than inventing them. In child-process mode the record
+is written inside the guest process when the shim unloads, where the runner's
+exit class is not available, so it states `exit_class` `unknown` and fails
+`no_fatal_fault` even after a clean guest exit. A run that crashes writes no
+record; a destructive kill during the write can leave a partial file, which
+the verifier refuses (exit 2). `first_frame_ms` is the accumulator's own
+first-frame measurement (first present slot to first presented frame); it is
+not a record member, because the record's `first_frame` criterion reads
+`boot_report.frames_presented`. The offline builder's
+`blackwall.input-evidence/1` tag is a placeholder until the input evidence
+producer lands. The memory budget is the value the run or the builder states;
+the VRAM-band budget policy of issue #582 is still open.

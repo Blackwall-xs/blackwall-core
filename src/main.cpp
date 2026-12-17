@@ -90,9 +90,12 @@ void PrintUsage() {
     << "    --report writes the route and stub report of an --import-routing in-process run.\n"
               << "    --evidence-out PATH arms the playability run evidence writer (off by default):\n"
               << "      the run writes one blackwall.playability.evidence/1 record to PATH when it\n"
-              << "      ends cleanly, --evidence-tier selects 30fps or 60fps (default 60fps), and\n"
+              << "      ends, stating the runner's exit class (clean only on a clean guest exit;\n"
+              << "      a non-zero guest exit, a timeout or a boot failure is recorded non-clean),\n"
+              << "      --evidence-tier selects 30fps or 60fps (default 60fps), and\n"
               << "      --evidence-memory-budget-bytes N states the memory budget the record is\n"
-              << "      judged against; with --evidence-out unset no record is written.\n"
+              << "      judged against. Both of those need --evidence-out; with --evidence-out\n"
+              << "      unset no record is written.\n"
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
@@ -816,6 +819,15 @@ int main(int argc, char** argv) {
         if (cli_in_process.has_value()) cfg.in_process = *cli_in_process;
         if (cli_import_routing.has_value()) cfg.import_routing = *cli_import_routing;
         if (cli_tls_slot0_redirect.has_value()) cfg.tls_slot0_redirect = *cli_tls_slot0_redirect;
+        // Issue #618: the evidence tier and budget only tune the record the
+        // evidence writer would write, so without --evidence-out they are
+        // refused instead of validated and silently ignored.
+        if (cfg.evidence_out_path.empty() &&
+            (!cfg.evidence_tier.empty() || !cfg.evidence_memory_budget_bytes.empty())) {
+            std::cerr << "[boot] --evidence-tier and --evidence-memory-budget-bytes need "
+                         "--evidence-out\n";
+            return 1;
+        }
         // N7: the shim is a DLL with its own copy of the core library, so the
         // switch and the limit are published in the process environment before the
         // package is opened: the shim is armed for the run's whole life, at the
@@ -828,6 +840,18 @@ int main(int argc, char** argv) {
         // Issue #646: a range still held after the run is given back here; an
         // unarmed or child-process run has nothing to release.
         blackwall::runtime::ReleaseAllConsoleRanges();
+        // Issue #618: finish the run evidence session explicitly with the real
+        // exit class when this module holds an observed session. An in-process
+        // run's record is written by the shim module's own session, which reads
+        // the class the runner published before the shim unloaded, and a
+        // session that observed nothing writes nothing, so this does not
+        // overwrite it.
+        if (blackwall::RunEvidenceSession* session =
+                blackwall::RunEvidenceSession::FromEnvironment()) {
+            if (session->observed()) {
+                session->Finish(blackwall::RunEvidenceExitClassForBootStatus(st));
+            }
+        }
         if (!st.ok()) {
             std::cerr << "[boot] Error: " << st.message << "\n";
             return 1;

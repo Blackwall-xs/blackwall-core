@@ -11,8 +11,10 @@
 // it feeds; a wrong schema tag refused; a path-like title id refused; the
 // record carrying no path; byte-identical output on two runs; the accumulator's
 // injected-clock 60 s boot, short window, sliding window, monotone peak commit,
-// bounded sample buffer, first-frame timing and unstated budget; the
-// `blackwall run-evidence` CLI exit codes driven in-process; and the built
+// bounded sample buffer and full-length window above 273 presented fps, first
+// present slot run start, unstated budget; a non-zero exit never recorded as
+// `clean` (explicit finish, destructor fallback and runner-published class);
+// the `blackwall run-evidence` CLI exit codes driven in-process; and the built
 // `blackwall_playability_verify` tool run over the writer's own output.
 
 #include <algorithm>
@@ -105,6 +107,18 @@ public:
 private:
     std::filesystem::path dir_;
 };
+
+void SetEnvText(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    if (value[0] == '\0') {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
 
 void WriteFile(const std::filesystem::path& path, const std::string& text) {
     std::ofstream file(path, std::ios::binary | std::ios::trunc);
@@ -625,15 +639,26 @@ void TestAccumulatorWindowSlidesOverLastMinute() {
 
 void TestAccumulatorMemoryIsBounded() {
     RunEvidenceAccumulator acc(PassConfig());
-    // 100,000 frames at 1 ms over 100 s: far more than the buffer holds.
+    ArmPassingRun(&acc);
+    // 100,000 frames at 1 ms over 100 s: far more than the timestamp buffer
+    // holds (16,384 covers the last 16.383 s at this rate). The window still
+    // spans the last 60 s because the frames the buffer evicts while they are
+    // inside the window are counted in the bucket ring.
     for (int i = 0; i < 100000; ++i) {
         acc.RecordPacerFrame(static_cast<int64_t>(i) * 1000, true);
     }
     SX_REQUIRE(acc.frames_presented() == 100000u);
     SX_REQUIRE(acc.window_sample_count() == kRunEvidenceMaxWindowSamples);
     const RunEvidenceWindow window = acc.SustainedWindow();
-    SX_REQUIRE(window.frames == kRunEvidenceMaxWindowSamples);
+    SX_REQUIRE(window.seconds >= 60.0 && window.seconds <= 60.0001);
     SX_REQUIRE(window.presented_fps >= 999.0 && window.presented_fps <= 1001.0);
+    SX_REQUIRE(window.frames > kRunEvidenceMaxWindowSamples);
+    SX_REQUIRE(window.frames >= 59900u && window.frames <= 60100u);
+    // The real verifier passes the sustained criterion, and the whole record,
+    // over that run at the 60 fps tier.
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(acc.RecordJson());
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::SustainedFrameRate));
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
 
     RunEvidenceConfig small = PassConfig();
     small.max_window_samples = 8;
@@ -642,6 +667,12 @@ void TestAccumulatorMemoryIsBounded() {
         bounded.RecordPacerFrame(static_cast<int64_t>(i) * 16667, true);
     }
     SX_REQUIRE(bounded.window_sample_count() == 8u);
+    // The whole 1.65 s short window is still counted, though the timestamp
+    // buffer held only the last 8 samples.
+    const RunEvidenceWindow small_window = bounded.SustainedWindow();
+    SX_REQUIRE(small_window.seconds >= 1.64 && small_window.seconds <= 1.66);
+    SX_REQUIRE(small_window.frames == 100u);
+    SX_REQUIRE(small_window.presented_fps >= 59.0 && small_window.presented_fps <= 61.0);
 }
 
 void TestAccumulatorFirstFrameTimingAndRefusals() {
@@ -708,13 +739,19 @@ void TestSessionWritesRecordOnFinish() {
     const std::string out_path = (std::filesystem::path(temp.path()) / "record.json").string();
     {
         RunEvidenceSession session(config, out_path);
+        // The run starts when the pacer opens its first slot; the first frame
+        // closes 16.5 ms later.
+        session.MarkRunStart(1000000);
         for (int i = 0; i <= 3600; ++i) {
-            session.OnPresent(static_cast<int64_t>(i) * 1000000 / 60, true);
+            session.OnPresent(1016500 + static_cast<int64_t>(i) * 1000000 / 60, true);
         }
-        SX_REQUIRE(session.Finish());
-        SX_REQUIRE(session.Finish());  // idempotent
+        SX_REQUIRE(session.observed());
+        SX_REQUIRE(session.accumulator().first_frame_ms() == 16.5);
+        SX_REQUIRE(session.Finish(blackwall::kRunEvidenceExitClean));
+        SX_REQUIRE(session.Finish(blackwall::kRunEvidenceExitClean));  // idempotent
     }
     const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"exit_class\":\"clean\""));
     const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
     SX_REQUIRE(verdict.title_id == "synthetic-playable-run");
     SX_REQUIRE(verdict.tier == "60fps");
@@ -728,6 +765,113 @@ void TestSessionWritesRecordOnFinish() {
     SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::InputPresent));
     SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::AudioPresent));
     SX_REQUIRE(!Contains(written, out_path));
+}
+
+void TestSessionNonZeroExitDoesNotClaimClean() {
+    TempDirectory temp("bw-run-evidence-session-nonzero");
+    const std::string out_path = (std::filesystem::path(temp.path()) / "record.json").string();
+    {
+        RunEvidenceSession session(PassConfig(), out_path);
+        session.MarkRunStart(0);
+        for (int i = 0; i <= 3600; ++i) {
+            session.OnPresent(static_cast<int64_t>(i) * 1000000 / 60, true);
+        }
+        SX_REQUIRE(session.Finish(blackwall::kRunEvidenceExitGuestNonZero));
+    }
+    const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"exit_class\":\"guest_exit_nonzero\""));
+    SX_REQUIRE(!Contains(written, "\"exit_class\":\"clean\""));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::Boot));
+    SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    const auto* row = verdict.Find(PlayabilityCriterion::NoFatalFault);
+    SX_REQUIRE(row != nullptr);
+    SX_REQUIRE(Contains(row->detail, "guest_exit_nonzero"));
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kCriteriaFailed);
+}
+
+void TestSessionDestructorFallbackNeverClaimsClean() {
+    TempDirectory temp("bw-run-evidence-session-fallback");
+    // A session destroyed without an explicit Finish and without a class the
+    // runner published writes `unknown`, never `clean`.
+    SetEnvText(blackwall::kRunEvidenceExitClassSwitchName, "");
+    const std::string unknown_path =
+        (std::filesystem::path(temp.path()) / "unknown.json").string();
+    {
+        RunEvidenceSession session(PassConfig(), unknown_path);
+        for (int i = 0; i <= 60; ++i) {
+            session.OnPresent(static_cast<int64_t>(i) * 16667, true);
+        }
+    }
+    const std::string unknown_written = ReadFile(unknown_path);
+    SX_REQUIRE(Contains(unknown_written, "\"exit_class\":\"unknown\""));
+    SX_REQUIRE(!Contains(unknown_written, "\"exit_class\":\"clean\""));
+    const PlayabilityVerdict unknown_verdict = VerifyPlayabilityEvidence(unknown_written);
+    SX_REQUIRE(CriterionPassed(unknown_verdict, PlayabilityCriterion::Boot));
+    SX_REQUIRE(!CriterionPassed(unknown_verdict, PlayabilityCriterion::NoFatalFault));
+
+    // The non-clean class the runner published for the process reaches the
+    // fallback and is stated in the record.
+    const std::string published_path =
+        (std::filesystem::path(temp.path()) / "published.json").string();
+    SetEnvText(blackwall::kRunEvidenceExitClassSwitchName,
+               blackwall::kRunEvidenceExitGuestNonZero);
+    {
+        RunEvidenceSession session(PassConfig(), published_path);
+        for (int i = 0; i <= 60; ++i) {
+            session.OnPresent(static_cast<int64_t>(i) * 16667, true);
+        }
+    }
+    SetEnvText(blackwall::kRunEvidenceExitClassSwitchName, "");
+    const std::string published_written = ReadFile(published_path);
+    SX_REQUIRE(Contains(published_written, "\"exit_class\":\"guest_exit_nonzero\""));
+    SX_REQUIRE(!Contains(published_written, "\"exit_class\":\"clean\""));
+
+    // A session that observed no frame writes no record at all, so a module
+    // that only created the session cannot overwrite another module's record.
+    const std::string empty_path = (std::filesystem::path(temp.path()) / "empty.json").string();
+    {
+        RunEvidenceSession session(PassConfig(), empty_path);
+        SX_REQUIRE(!session.observed());
+    }
+    SX_REQUIRE(!std::filesystem::exists(empty_path));
+}
+
+void TestSessionFirstFrameTimingUsesFirstSlot() {
+    TempDirectory temp("bw-run-evidence-session-first-frame");
+    const std::string out_path = (std::filesystem::path(temp.path()) / "record.json").string();
+    RunEvidenceSession session(PassConfig(), out_path);
+    session.MarkRunStart(1000000);
+    session.MarkRunStart(5000000);  // a later slot does not move the run start
+    session.OnPresent(1016500, true);
+    session.OnPresent(1066500, false);
+    SX_REQUIRE(session.observed());
+    SX_REQUIRE(session.accumulator().first_frame_seen());
+    SX_REQUIRE(session.accumulator().first_frame_ms() == 16.5);
+    SX_REQUIRE(session.accumulator().frames_refused() == 1u);
+    SX_REQUIRE(session.Finish(blackwall::kRunEvidenceExitClean));
+}
+
+void TestExitClassForBootStatus() {
+    using blackwall::Status;
+    using blackwall::StatusCode;
+    SX_REQUIRE(std::string(blackwall::RunEvidenceExitClassForBootStatus(Status::Ok())) ==
+               blackwall::kRunEvidenceExitClean);
+    SX_REQUIRE(std::string(blackwall::RunEvidenceExitClassForBootStatus(Status::Error(
+                   StatusCode::DeviceError,
+                   "In-process guest exited with non-zero code: 3 (0x00000003)"))) ==
+               blackwall::kRunEvidenceExitGuestNonZero);
+    SX_REQUIRE(std::string(blackwall::RunEvidenceExitClassForBootStatus(Status::Error(
+                   StatusCode::DeviceError,
+                   "Guest process exited with non-zero code: 3 (0x00000003)"))) ==
+               blackwall::kRunEvidenceExitGuestNonZero);
+    SX_REQUIRE(std::string(blackwall::RunEvidenceExitClassForBootStatus(Status::Error(
+                   StatusCode::DeviceError,
+                   "Guest process did not exit within 60 seconds and was stopped"))) ==
+               blackwall::kRunEvidenceExitGuestTimeout);
+    SX_REQUIRE(std::string(blackwall::RunEvidenceExitClassForBootStatus(
+                   Status::Error(StatusCode::NotFound, "Package executable missing"))) ==
+               blackwall::kRunEvidenceExitBootError);
 }
 
 // ---------------------------------------------------------------------------
@@ -891,6 +1035,10 @@ int main() {
     TestAccumulatorFirstFrameTimingAndRefusals();
     TestAccumulatorInventsNoZeroFilledFields();
     TestSessionWritesRecordOnFinish();
+    TestSessionNonZeroExitDoesNotClaimClean();
+    TestSessionDestructorFallbackNeverClaimsClean();
+    TestSessionFirstFrameTimingUsesFirstSlot();
+    TestExitClassForBootStatus();
     TestCliExitCodes();
     TestBuiltVerifierAcceptsWriterOutput();
     std::printf("test_run_evidence: all checks passed\n");

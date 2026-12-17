@@ -13,9 +13,14 @@
 //   * `RunEvidenceAccumulator`: the live measurements a run takes as it goes.
 //     The present pacer feeds it one record per closed frame on its own clock
 //     (a sliding presented-fps window over the last 60 s by default, first-frame
-//     timing), and the runner's memory telemetry is sampled on a timer for the
-//     peak private commit and working set. Its sample buffer is bounded, so a
-//     long run keeps no more than `kRunEvidenceMaxWindowSamples` timestamps.
+//     timing from the first present slot the pacer opens), and the runner's
+//     memory telemetry is sampled on a timer for the peak private commit and
+//     working set. Memory stays bounded at any frame rate: the retained
+//     timestamp buffer holds at most `kRunEvidenceMaxWindowSamples` samples and
+//     the in-window frame count is carried by a fixed ring of
+//     `kRunEvidenceWindowBucketUs` time buckets that counts the frames the
+//     timestamp buffer evicted, so the window still spans the last 60 s above
+//     the rate the timestamp buffer alone could cover.
 //   * `BuildRunEvidenceRecordFromDirectory`: the offline builder over a run
 //     evidence directory holding the artifacts a run wrote (the boot report
 //     under `blackwall.boot-report/1`, the frame log, the audio and video sync
@@ -43,6 +48,7 @@
 #include <vector>
 
 #include "blackwall/bench/playability.h"
+#include "blackwall/core/status.h"
 #include "blackwall/runtime/memory_telemetry.h"
 
 namespace blackwall {
@@ -71,12 +77,47 @@ inline constexpr char kRunEvidenceAvSyncFile[] = "av-sync.json";
 inline constexpr char kRunEvidenceInputFile[] = "input.json";
 inline constexpr char kRunEvidenceMemoryFile[] = "memory.json";
 
-// The sustained window the accumulator holds, and the cap that bounds its
-// sample buffer: 16,384 timestamps covers 60 s at 273 presented frames per
-// second, and a faster run keeps the newest samples inside the window.
+// The exit classes the record's `boot_report.exit_class` states. The verifier
+// (`src/bench/playability.cpp`) accepts any non-empty class for `boot` and
+// passes `no_fatal_fault` only when the class is exactly `clean` with
+// `device_lost` false and no fault recorded, so every other class fails
+// `no_fatal_fault` while `boot` still passes. The live writer states one of:
+//   clean               the guest exited with code 0
+//   guest_exit_nonzero  the guest process or in-process guest exited non-zero
+//   guest_timeout       the guest did not exit inside the runner's limit
+//   boot_error          the boot failed before a guest exit status
+//   unknown             the session ended without a class from the runner
+inline constexpr char kRunEvidenceExitClean[] = "clean";
+inline constexpr char kRunEvidenceExitGuestNonZero[] = "guest_exit_nonzero";
+inline constexpr char kRunEvidenceExitGuestTimeout[] = "guest_timeout";
+inline constexpr char kRunEvidenceExitBootError[] = "boot_error";
+inline constexpr char kRunEvidenceExitUnknown[] = "unknown";
+
+// The process variable the runner (`src/runtime/emulator.cpp`) publishes the
+// real exit class into when a record is armed. The present pacer runs in the
+// shim module, which links its own copy of this writer, so this is how the
+// runner's exit class reaches the session that holds the measurements.
+inline constexpr char kRunEvidenceExitClassSwitchName[] = "BLACKWALL_EVIDENCE_EXIT_CLASS";
+
+// Maps a boot status to the exit class above: `clean` only when the status is
+// ok, `guest_exit_nonzero` and `guest_timeout` for the runner's non-zero guest
+// exit and child-process timeout statuses, and `boot_error` for any other
+// failure.
+const char* RunEvidenceExitClassForBootStatus(const Status& status);
+
+// The sustained window the accumulator holds. Memory is bounded at any rate:
+// the retained timestamp buffer holds at most kRunEvidenceMaxWindowSamples
+// timestamps (16,384 x 8 bytes = 128 KiB, covering 60 s at 273 presented frames
+// per second), and the frames the cap evicts while still inside the window are
+// counted in a fixed ring of time buckets, one per kRunEvidenceWindowBucketUs
+// (6,000 counters at 60 s = 48 KiB), so the total stays about 176 KiB. The
+// window start and presented-frame count are tracked independently of the
+// retained timestamps, so a run faster than 273 presented frames per second
+// still reports the full window instead of a shortened one.
 inline constexpr double kRunEvidenceWindowSeconds =
     bench::kPlayabilitySustainedWindowSeconds;
 inline constexpr size_t kRunEvidenceMaxWindowSamples = 16384;
+inline constexpr int64_t kRunEvidenceWindowBucketUs = 10000;
 
 // The shortest gap between two host memory samples taken on the frame path.
 inline constexpr int64_t kRunEvidenceMemorySampleIntervalUs = 100000;
@@ -94,7 +135,9 @@ struct RunEvidenceConfig {
 struct RunEvidenceWindow {
     double presented_fps = 0.0;
     double seconds = 0.0;
-    // The number of presented-frame timestamps held in the window.
+    // The number of presented frames counted in the window: the retained
+    // timestamps, plus any older in-window frames counted in the bucket ring
+    // once the timestamp buffer overflowed.
     uint64_t frames = 0;
 };
 
@@ -176,7 +219,10 @@ public:
     // either has not happened.
     double first_frame_ms() const noexcept;
 
-    // The presented-frame rate over the last `window_seconds` of the run.
+    // The presented-frame rate over the last `window_seconds` of the run. The
+    // window start and frame count are tracked independently of the retained
+    // timestamps, so the window keeps its full length above the rate the
+    // timestamp buffer covers.
     RunEvidenceWindow SustainedWindow() const;
 
     // The record the observations taken so far fill.
@@ -188,6 +234,13 @@ private:
     std::deque<int64_t> window_;
     uint64_t frames_presented_ = 0;
     uint64_t frames_refused_ = 0;
+    // Once the timestamp buffer overflows, the in-window frames are counted in
+    // a fixed ring of kRunEvidenceWindowBucketUs buckets and the window is read
+    // from the ring instead of the retained timestamps alone.
+    bool window_overflowed_ = false;
+    bool bucket_seen_ = false;
+    int64_t newest_bucket_ = 0;
+    std::vector<uint64_t> window_buckets_;
     bool run_started_ = false;
     int64_t run_start_us_ = 0;
     bool first_frame_seen_ = false;
@@ -209,8 +262,12 @@ private:
 // answers nullptr while `BLACKWALL_EVIDENCE_OUT` is unset, so a run that did
 // not ask for a record pays one cached pointer check per frame and writes
 // nothing. With the switch armed, `OnPresent` records each closed frame and
-// samples host memory telemetry on the 100 ms timer, and `Finish` (also the
-// destructor) writes the record and logs one summary line.
+// samples host memory telemetry on the 100 ms timer, and `Finish` writes the
+// record with the real exit class and logs one summary line. The destructor is
+// only a fallback: it writes a record for a session that observed frames but
+// was never finished, stating the exit class the runner published
+// (`BLACKWALL_EVIDENCE_EXIT_CLASS`) or `unknown`, never `clean` on its own. A
+// session that observed nothing writes no record.
 class RunEvidenceSession {
 public:
     RunEvidenceSession(RunEvidenceConfig config, std::string output_path);
@@ -222,16 +279,25 @@ public:
     // id is unset or the tier id is unknown. The answer is cached.
     static RunEvidenceSession* FromEnvironment();
 
-    // One frame the pacer closed on its clock. The first call starts the run's
-    // clock for the first-frame timing.
+    // The first present slot the pacer opens on its clock: the run start the
+    // first-frame timing is measured from. Later calls are ignored.
+    void MarkRunStart(int64_t timestamp_us);
+    // One frame the pacer closed on its clock.
     void OnPresent(int64_t timestamp_us, bool presented);
     // Samples host memory telemetry when at least
     // `kRunEvidenceMemorySampleIntervalUs` passed since the previous sample.
     void SampleMemoryIfDue(int64_t timestamp_us);
 
-    // Takes a final memory sample, writes the record and logs one summary
-    // line. Idempotent; answers whether the record reached the file.
-    bool Finish();
+    // Ends the run with the exit class the runner observed (one of the
+    // kRunEvidenceExit* classes, and device-lost and fault state where the
+    // runner knows it), takes a final memory sample, writes the record and
+    // logs one summary line. An empty class is recorded as `unknown`.
+    // Idempotent; answers whether the record reached the file.
+    bool Finish(const std::string& exit_class, bool device_lost = false,
+                const std::string& fault = {});
+
+    // True once the session observed any closed frame (presented or refused).
+    bool observed() const noexcept;
 
     const RunEvidenceAccumulator& accumulator() const noexcept { return accumulator_; }
     const std::string& output_path() const noexcept { return output_path_; }
@@ -241,6 +307,7 @@ private:
     std::string output_path_;
     bool finished_ = false;
     bool wrote_ = false;
+    bool run_started_ = false;
     bool sampled_once_ = false;
     int64_t last_memory_sample_us_ = 0;
 };

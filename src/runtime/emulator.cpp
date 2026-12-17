@@ -26,6 +26,7 @@
 #include "blackwall/runtime/xmem_alloc_hooks.h"
 #include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/ecoqos.h"
+#include "blackwall/runtime/run_evidence.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -214,6 +215,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         SetEnvironmentVariableA(key, value);
         _putenv_s(key, value);
     };
+    // Issue #618: the exit class the run evidence writer states. The present
+    // pacer runs in the shim module, which links its own copy of the writer and
+    // finalizes when that module unloads, so the runner states the real class
+    // in the process environment before the shim unloads. An empty value means
+    // the runner has not stated one (the writer then records `unknown`, never
+    // `clean` on its own). With --evidence-out unset nothing is published.
+    auto publish_evidence_exit_class = [&](const char* exit_class) {
+        if (!config_.evidence_out_path.empty()) {
+            set_env(kRunEvidenceExitClassSwitchName, exit_class);
+        }
+    };
 
     if (!shim_dir.empty()) {
         std::string new_path = shim_dir;
@@ -245,6 +257,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             set_env("BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES",
                     config_.evidence_memory_budget_bytes.c_str());
         }
+        // No exit class yet: a stale value inherited from the caller's
+        // environment must not leak into this run's record, and a child guest
+        // process inherits the empty value.
+        set_env(kRunEvidenceExitClassSwitchName, "");
     }
 
     // M141: load the optional per-title profile (CLI --profile path, else the
@@ -560,9 +576,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
         if (!call_st.ok()) {
+            publish_evidence_exit_class(kRunEvidenceExitBootError);
             return call_st;
         }
         if (exit_code != 0) {
+            // The runner states the guest's real exit class before the shim
+            // module unloads, so the evidence record cannot claim a clean exit.
+            publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
             // The same two forms the child path reports: the decimal code and
             // the hex spelling a host exception leaves behind, so a STATUS_*
             // code is readable at a glance.
@@ -573,6 +593,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                  "In-process guest exited with non-zero code: " +
                                      std::to_string(exit_code) + " (" + hex_buf + ")");
         }
+        publish_evidence_exit_class(kRunEvidenceExitClean);
         return Status::Ok();
     }
 
@@ -596,6 +617,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
     SetErrorMode(previous_error_mode);
     if (!created) {
+        publish_evidence_exit_class(kRunEvidenceExitBootError);
         return Status::Error(StatusCode::DeviceError,
                              "CreateProcessA failed for guest executable: " + report.executable_path);
     }
@@ -611,16 +633,19 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     CloseHandle(pi.hProcess);
 
     if (timed_out) {
+        publish_evidence_exit_class(kRunEvidenceExitGuestTimeout);
         return Status::Error(StatusCode::DeviceError, "Guest process did not exit within 60 seconds and was stopped");
     }
 
     if (exit_code != 0) {
+        publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
         char hex_buf[32] = {};
         std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(exit_code));
         return Status::Error(StatusCode::DeviceError,
                              "Guest process exited with non-zero code: " +
                                  std::to_string(exit_code) + " (" + hex_buf + ")");
     }
+    publish_evidence_exit_class(kRunEvidenceExitClean);
     return Status::Ok();
 #else
     return Status::Error(StatusCode::NotImplemented, "Guest PE boot currently requires Windows");

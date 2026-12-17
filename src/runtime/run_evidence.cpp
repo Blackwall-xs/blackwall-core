@@ -201,6 +201,18 @@ bool ParseDecimalUint64(const char* text, uint64_t* out) {
     return true;
 }
 
+// The time bucket a timestamp falls in, floored so a negative injected clock
+// stays monotone.
+int64_t WindowBucketIndex(int64_t timestamp_us) {
+    const int64_t quotient = timestamp_us / kRunEvidenceWindowBucketUs;
+    return (timestamp_us % kRunEvidenceWindowBucketUs < 0) ? quotient - 1 : quotient;
+}
+
+size_t WindowBucketSlot(int64_t bucket, int64_t ring_size) {
+    const int64_t slot = bucket % ring_size;
+    return static_cast<size_t>(slot < 0 ? slot + ring_size : slot);
+}
+
 const char* RunEvidenceCliUsage() {
     return "usage: blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]\n"
            "  Reads one run evidence directory (boot-report.json, frame-log.txt,\n"
@@ -295,6 +307,9 @@ RunEvidenceAccumulator::RunEvidenceAccumulator(RunEvidenceConfig config)
     if (!(config_.window_seconds > 0.0)) {
         config_.window_seconds = kRunEvidenceWindowSeconds;
     }
+    const double bucket_count = std::ceil(config_.window_seconds * 1000000.0 /
+                                          static_cast<double>(kRunEvidenceWindowBucketUs));
+    window_buckets_.assign(static_cast<size_t>(bucket_count) + 2u, 0u);
 }
 
 void RunEvidenceAccumulator::SampleMemoryBytes(uint64_t working_set_bytes,
@@ -322,6 +337,28 @@ void RunEvidenceAccumulator::RecordPacerFrame(int64_t timestamp_us, bool present
     // The pacer's clock is monotonic; a timestamp that arrives out of order is
     // pinned to the newest sample so the window stays ascending.
     const int64_t stamp = window_.empty() ? timestamp_us : std::max(timestamp_us, window_.back());
+    // The bucket ring counts every presented frame of the last window_seconds
+    // independently of the timestamp buffer, so the window does not shorten
+    // when the buffer cap evicts samples that are still inside the window.
+    if (!window_buckets_.empty()) {
+        const int64_t bucket = WindowBucketIndex(stamp);
+        const int64_t ring_size = static_cast<int64_t>(window_buckets_.size());
+        if (!bucket_seen_) {
+            bucket_seen_ = true;
+            newest_bucket_ = bucket;
+            std::fill(window_buckets_.begin(), window_buckets_.end(), 0u);
+        } else if (bucket > newest_bucket_) {
+            if (bucket - newest_bucket_ >= ring_size) {
+                std::fill(window_buckets_.begin(), window_buckets_.end(), 0u);
+            } else {
+                for (int64_t b = newest_bucket_ + 1; b <= bucket; ++b) {
+                    window_buckets_[WindowBucketSlot(b, ring_size)] = 0u;
+                }
+            }
+            newest_bucket_ = bucket;
+        }
+        ++window_buckets_[WindowBucketSlot(bucket, ring_size)];
+    }
     window_.push_back(stamp);
     const int64_t window_us = static_cast<int64_t>(config_.window_seconds * 1000000.0);
     const int64_t cutoff = stamp - window_us;
@@ -330,6 +367,7 @@ void RunEvidenceAccumulator::RecordPacerFrame(int64_t timestamp_us, bool present
     }
     while (window_.size() > config_.max_window_samples) {
         window_.pop_front();
+        window_overflowed_ = true;
     }
 }
 
@@ -371,16 +409,48 @@ double RunEvidenceAccumulator::first_frame_ms() const noexcept {
 
 RunEvidenceWindow RunEvidenceAccumulator::SustainedWindow() const {
     RunEvidenceWindow window;
-    window.frames = static_cast<uint64_t>(window_.size());
-    if (window_.size() < 2u) {
+    if (window_.empty()) {
         return window;
     }
-    const int64_t span_us = window_.back() - window_.front();
+    const int64_t newest_us = window_.back();
+    if (!window_overflowed_) {
+        window.frames = static_cast<uint64_t>(window_.size());
+        if (window_.size() < 2u) {
+            return window;
+        }
+        const int64_t span_us = newest_us - window_.front();
+        if (span_us <= 0) {
+            return window;
+        }
+        window.seconds = static_cast<double>(span_us) / 1000000.0;
+        window.presented_fps = static_cast<double>(window_.size() - 1u) / window.seconds;
+        return window;
+    }
+    // The timestamp buffer overflowed: the window is the last window_seconds
+    // ending at the newest presented frame, and the presented-frame count is
+    // the bucket ring's sum over that window, so frames the buffer evicted are
+    // still counted.
+    const int64_t window_us = static_cast<int64_t>(config_.window_seconds * 1000000.0);
+    const int64_t earliest_us = std::min(first_frame_us_, newest_us);
+    const int64_t start_us = std::max(earliest_us, newest_us - window_us);
+    const int64_t span_us = newest_us - start_us;
     if (span_us <= 0) {
         return window;
     }
+    uint64_t frames = 0;
+    if (bucket_seen_ && !window_buckets_.empty()) {
+        const int64_t ring_size = static_cast<int64_t>(window_buckets_.size());
+        const int64_t oldest_bucket = WindowBucketIndex(start_us);
+        const int64_t first_bucket = std::max(oldest_bucket, newest_bucket_ - ring_size + 1);
+        for (int64_t b = first_bucket; b <= newest_bucket_; ++b) {
+            frames += window_buckets_[WindowBucketSlot(b, ring_size)];
+        }
+    }
+    window.frames = frames;
     window.seconds = static_cast<double>(span_us) / 1000000.0;
-    window.presented_fps = static_cast<double>(window_.size() - 1u) / window.seconds;
+    if (frames >= 2u) {
+        window.presented_fps = static_cast<double>(frames - 1u) / window.seconds;
+    }
     return window;
 }
 
@@ -418,10 +488,54 @@ std::string RunEvidenceAccumulator::RecordJson() const {
 // The live session armed by BLACKWALL_EVIDENCE_OUT
 // ---------------------------------------------------------------------------
 
+const char* RunEvidenceExitClassForBootStatus(const Status& status) {
+    if (status.ok()) {
+        return kRunEvidenceExitClean;
+    }
+    if (status.code == StatusCode::DeviceError) {
+        if (status.message.find("did not exit within") != std::string::npos) {
+            return kRunEvidenceExitGuestTimeout;
+        }
+        if (status.message.find("non-zero code") != std::string::npos) {
+            return kRunEvidenceExitGuestNonZero;
+        }
+    }
+    return kRunEvidenceExitBootError;
+}
+
 RunEvidenceSession::RunEvidenceSession(RunEvidenceConfig config, std::string output_path)
     : accumulator_(std::move(config)), output_path_(std::move(output_path)) {}
 
-RunEvidenceSession::~RunEvidenceSession() { Finish(); }
+RunEvidenceSession::~RunEvidenceSession() {
+    if (finished_ || !observed()) {
+        // A run that never closed a frame writes no record, so a module that
+        // merely created the session cannot overwrite another module's record.
+        return;
+    }
+    // Fallback only: the runner did not call Finish for this session. The
+    // record still states the class the runner published for this process, or
+    // `unknown` when it published none; the destructor never claims `clean` on
+    // its own.
+    std::string exit_class = kRunEvidenceExitUnknown;
+    if (const char* published = std::getenv(kRunEvidenceExitClassSwitchName)) {
+        if (published[0] != '\0') {
+            exit_class = published;
+        }
+    }
+    (void)Finish(exit_class);
+}
+
+bool RunEvidenceSession::observed() const noexcept {
+    return accumulator_.frames_presented() + accumulator_.frames_refused() > 0u;
+}
+
+void RunEvidenceSession::MarkRunStart(int64_t timestamp_us) {
+    if (finished_ || run_started_) {
+        return;
+    }
+    run_started_ = true;
+    accumulator_.MarkRunStart(timestamp_us);
+}
 
 RunEvidenceSession* RunEvidenceSession::FromEnvironment() {
     // The switches are read once: a run either writes one record or none. With
@@ -469,11 +583,6 @@ void RunEvidenceSession::OnPresent(int64_t timestamp_us, bool presented) {
     if (finished_) {
         return;
     }
-    if (accumulator_.frames_presented() == 0 && accumulator_.frames_refused() == 0) {
-        // The first present the pacer closes is where this run's frame clock
-        // starts for the first-frame timing.
-        accumulator_.MarkRunStart(timestamp_us);
-    }
     accumulator_.RecordPacerFrame(timestamp_us, presented);
     SampleMemoryIfDue(timestamp_us);
 }
@@ -491,15 +600,22 @@ void RunEvidenceSession::SampleMemoryIfDue(int64_t timestamp_us) {
     sampled_once_ = true;
 }
 
-bool RunEvidenceSession::Finish() {
+bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
+                                const std::string& fault) {
     if (finished_) {
         return wrote_;
     }
     finished_ = true;
-    // The session is finished at normal process shutdown, so the boot report
-    // this path can honestly state is a clean exit with no fault recorded. A
-    // run that dies writes no record rather than a claimed one.
-    accumulator_.SetExitClass("clean");
+    // The exit class comes from the runner that observed the run: `clean` only
+    // for a clean guest exit, the guest's own failure class otherwise, and
+    // `unknown` when no class reached the session. The record never claims a
+    // clean exit the runner did not state.
+    accumulator_.SetExitClass(exit_class.empty() ? std::string(kRunEvidenceExitUnknown)
+                                                 : exit_class);
+    accumulator_.SetDeviceLost(device_lost);
+    if (!fault.empty()) {
+        accumulator_.SetFault(fault);
+    }
     accumulator_.SampleMemory(SampleMemoryTelemetry());
     const std::string json = accumulator_.RecordJson();
     std::ofstream file(output_path_, std::ios::binary | std::ios::trunc);
@@ -516,10 +632,11 @@ bool RunEvidenceSession::Finish() {
     }
     wrote_ = true;
     std::fprintf(stderr,
-                 "[Blackwall][run-evidence] wrote record title_id=%s tier=%s frames_presented=%llu "
-                 "peak_commit_bytes=%llu\n",
+                 "[Blackwall][run-evidence] wrote record title_id=%s tier=%s exit_class=%s "
+                 "frames_presented=%llu peak_commit_bytes=%llu\n",
                  accumulator_.config().title_id.c_str(),
                  bench::PlayabilityTierName(accumulator_.config().tier),
+                 exit_class.empty() ? kRunEvidenceExitUnknown : exit_class.c_str(),
                  static_cast<unsigned long long>(accumulator_.frames_presented()),
                  static_cast<unsigned long long>(accumulator_.peak_private_commit_bytes()));
     std::fflush(stderr);

@@ -194,10 +194,14 @@ int64_t PresentPacer::ChooseIntervalUs(int64_t asked_us) {
 PacingPath PresentPacer::BeginFrame() {
     // Issue #618: with BLACKWALL_EVIDENCE_OUT armed the run evidence session
     // exists from the first slot a run takes, so a run that presents no frame
-    // still records the frames it reached. With the switch unset this is a
-    // cached null pointer and the schedule below is unchanged.
-    (void)RunEvidenceSession::FromEnvironment();
+    // still records the frames it reached, and the slot's start is the run
+    // start the first-frame timing is measured from. With the switch unset
+    // this is a cached null pointer and the schedule below is unchanged.
+    RunEvidenceSession* evidence = RunEvidenceSession::FromEnvironment();
     const int64_t before = NowUs();
+    if (evidence != nullptr) {
+        evidence->MarkRunStart(before);
+    }
     const int64_t asked = EffectiveAskedIntervalUs();
     if (asked <= 0) {
         started_ = true;
