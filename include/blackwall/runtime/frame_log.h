@@ -33,6 +33,11 @@ namespace blackwall {
 // written before issue #568 still reads; any other version is refused.
 inline constexpr uint32_t kFrameLogVersion = 2;
 inline constexpr uint32_t kFrameLogMinReadVersion = 1;
+// Schema version of the optional session metadata comment line (#589), carried
+// in its `schema=` token. It is independent of the log file schema above: a v2
+// log still writes and accepts session metadata schema 1, and any other value
+// is refused as a future or malformed schema.
+inline constexpr uint32_t kFrameLogSessionMetadataVersion = 1;
 inline constexpr char kFrameLogHeaderPrefix[] = "blackwall-frame-log";
 inline constexpr char kFrameLogSwitchName[] = "BLACKWALL_FRAME_LOG";
 inline constexpr char kFrameLogPathName[] = "BLACKWALL_FRAME_LOG_PATH";
@@ -50,7 +55,7 @@ inline constexpr uint64_t kFrameLogHitchThresholdUs = 50000;
 // schema_version and target_fps, and none of them name a title, a package, a
 // capture or a user path.
 struct FrameLogSessionMetadata {
-    uint32_t schema_version = 1;
+    uint32_t schema_version = kFrameLogSessionMetadataVersion;
     std::string build_id;          // e.g. the build changelist / content hash
     std::string adapter;           // e.g. the adapter the run used
     std::string resolution;        // e.g. "1920x1080"
@@ -124,18 +129,23 @@ std::string FrameLogHeaderLine();
 // it. It is not the schema v2 `session` summary record written on close.
 std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata);
 // Parses one session metadata comment line. Returns false (leaving *out
-// unchanged) when the line is not a session metadata line or is malformed.
+// unchanged) when the line is not a session metadata line, carries an unknown
+// key, a future schema, or a value that breaks the value encoding (any white
+// space or control character). Values are a no-space charset: keys and values
+// are `key=value` tokens split on single spaces, so a value may not contain a
+// space.
 bool ParseFrameLogSessionMetadata(const std::string& line,
-                                  FrameLogSessionMetadata* out) noexcept;
+                                  FrameLogSessionMetadata* out);
 // One record line, without its newline.
 std::string FormatFrameLogSample(const FrameLogSample& sample);
 // Reads a whole log written in any schema version from kFrameLogMinReadVersion
 // to kFrameLogVersion. Blank lines and lines starting with '#' are skipped, and
 // the optional session metadata comment line (#589) is captured when a caller
-// asks for it; a malformed record, a repeated key in one record, a frame id
-// that does not strictly ascend, or a malformed session summary is an error and
-// leaves `samples` empty. One reader fills both the metadata (#589) and the v2
-// session summary (#568); the overloads below expose it one output at a time.
+// asks for it; a malformed session metadata line (#609), a malformed record, a
+// repeated key in one record, a frame id that does not strictly ascend, or a
+// malformed session summary is an error and leaves `samples` empty. One reader
+// fills both the metadata (#589) and the v2 session summary (#568); the
+// overloads below expose it one output at a time.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        std::string* error);
 // The same read, also answering the v2 `session` summary record. `summary->present`
@@ -300,6 +310,6 @@ struct FrameLogSessionMismatch {
 
 std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(
     const FrameLogSessionMetadata& baseline,
-    const FrameLogSessionMetadata& candidate) noexcept;
+    const FrameLogSessionMetadata& candidate);
 
 }  // namespace blackwall

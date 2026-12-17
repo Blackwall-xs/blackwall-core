@@ -1,0 +1,625 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Issue #562 - the Stage 4 playability criteria and the run evidence verifier.
+//
+// The record this reads is the `blackwall.playability.evidence/1` document of
+// docs/TITLE_BRINGUP.md: a run's own measurements (the boot report under the
+// `blackwall.boot-report/1` schema, a sustained frame-rate window, input and
+// audio evidence, and peak commit against a memory budget) filed under a title
+// id and one of the generic Stage 4 performance budget tiers. The verifier
+// names every field it needed and did not find, refuses an unknown schema tag
+// or tier id, and never reads game data or a user path.
+
+#include "blackwall/bench/playability.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <utility>
+
+#include "blackwall/runtime/diag_mcp.h"
+
+namespace blackwall::bench {
+
+namespace {
+
+using diag::Json;
+
+bool IsType(const Json* value, Json::Type type) noexcept {
+    return value != nullptr && value->type == type;
+}
+
+// A member of `object`, or null when the object is absent or the key is not
+// there. Never throws, never guesses a type.
+const Json* Member(const Json* object, const char* key) noexcept {
+    if (!IsType(object, Json::Type::kObject)) {
+        return nullptr;
+    }
+    return object->Find(key);
+}
+
+std::string FormatNumber(double value) {
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%.3f", value);
+    return buffer;
+}
+
+std::string FormatBytes(double value) {
+    char buffer[48];
+    std::snprintf(buffer, sizeof(buffer), "%.0f", value);
+    return buffer;
+}
+
+std::string Join(const std::vector<std::string>& items, const char* separator) {
+    std::string text;
+    for (size_t index = 0; index < items.size(); ++index) {
+        if (index != 0) {
+            text += separator;
+        }
+        text += items[index];
+    }
+    return text;
+}
+
+// Records a field path the evidence did not carry, in the criterion's own list
+// and in the verdict's union, once each.
+class MissingSink {
+public:
+    MissingSink(std::vector<std::string>* local, std::vector<std::string>* all)
+        : local_(local), all_(all) {}
+
+    void Add(const std::string& path) {
+        local_->push_back(path);
+        if (std::find(all_->begin(), all_->end(), path) == all_->end()) {
+            all_->push_back(path);
+        }
+    }
+
+    bool String(const Json* object, const char* key, const char* path, std::string* out) {
+        const Json* value = Member(object, key);
+        if (!IsType(value, Json::Type::kString)) {
+            Add(path);
+            return false;
+        }
+        *out = value->text;
+        return true;
+    }
+
+    bool Bool(const Json* object, const char* key, const char* path, bool* out) {
+        const Json* value = Member(object, key);
+        if (!IsType(value, Json::Type::kBool)) {
+            Add(path);
+            return false;
+        }
+        *out = value->boolean;
+        return true;
+    }
+
+    bool Number(const Json* object, const char* key, const char* path, double* out) {
+        const Json* value = Member(object, key);
+        if (!IsType(value, Json::Type::kNumber) || !std::isfinite(value->number)) {
+            Add(path);
+            return false;
+        }
+        *out = value->number;
+        return true;
+    }
+
+    // A count: a finite, non-negative whole number. A fractional or negative
+    // value is named as invalid rather than read as a count.
+    bool Count(const Json* object, const char* key, const char* path, double* out) {
+        const Json* value = Member(object, key);
+        if (!IsType(value, Json::Type::kNumber) || !std::isfinite(value->number) ||
+            value->number < 0.0 || std::floor(value->number) != value->number) {
+            Add(path);
+            return false;
+        }
+        *out = value->number;
+        return true;
+    }
+
+private:
+    std::vector<std::string>* local_;
+    std::vector<std::string>* all_;
+};
+
+PlayabilityCriterionResult NewResult(PlayabilityCriterion criterion) {
+    PlayabilityCriterionResult result;
+    result.criterion = criterion;
+    result.name = PlayabilityCriterionName(criterion);
+    return result;
+}
+
+PlayabilityVerdict Refused(const std::string& error) {
+    PlayabilityVerdict verdict;
+    verdict.status = PlayabilityStatus::kRefused;
+    verdict.error = error;
+    verdict.summary = "record refused: " + error;
+    return verdict;
+}
+
+const char* StatusName(PlayabilityStatus status) noexcept {
+    switch (status) {
+        case PlayabilityStatus::kPass: return "pass";
+        case PlayabilityStatus::kCriteriaFailed: return "fail";
+        case PlayabilityStatus::kRefused: return "refused";
+    }
+    return "refused";
+}
+
+const char* UsageText() noexcept {
+    return "usage: blackwall_playability_verify <evidence.json> [--json PATH]\n"
+           "\n"
+           "Verifies one Stage 4 playability run evidence record\n"
+           "(blackwall.playability.evidence/1, docs/TITLE_BRINGUP.md) and prints PASS or\n"
+           "FAIL for each criterion, with the evidence fields it needed and did not find.\n"
+           "\n"
+           "  --json PATH   also write the verdict as blackwall.playability.verdict/1 JSON\n"
+           "                (\"-\" for stdout)\n"
+           "\n"
+           "exit status: 0 every criterion passed, 1 a criterion failed, 2 the record was\n"
+           "refused (malformed JSON, unknown schema tag, unknown tier id), 3 usage, read\n"
+           "or output write error.\n";
+}
+
+}  // namespace
+
+const char* PlayabilityTierName(PlayabilityTier tier) noexcept {
+    switch (tier) {
+        case PlayabilityTier::k30Fps: return "30fps";
+        case PlayabilityTier::k60Fps: return "60fps";
+    }
+    return "60fps";
+}
+
+bool ParsePlayabilityTier(const std::string& text, PlayabilityTier* out) noexcept {
+    if (out == nullptr) {
+        return false;
+    }
+    if (text == "30fps") {
+        *out = PlayabilityTier::k30Fps;
+        return true;
+    }
+    if (text == "60fps") {
+        *out = PlayabilityTier::k60Fps;
+        return true;
+    }
+    return false;
+}
+
+double PlayabilityTierFloorFps(PlayabilityTier tier) noexcept {
+    switch (tier) {
+        case PlayabilityTier::k30Fps: return 30.0;
+        case PlayabilityTier::k60Fps: return 60.0;
+    }
+    return 60.0;
+}
+
+const char* PlayabilityCriterionName(PlayabilityCriterion criterion) noexcept {
+    switch (criterion) {
+        case PlayabilityCriterion::Boot: return "boot";
+        case PlayabilityCriterion::FirstFrame: return "first_frame";
+        case PlayabilityCriterion::SustainedFrameRate: return "sustained_frame_rate";
+        case PlayabilityCriterion::NoFatalFault: return "no_fatal_fault";
+        case PlayabilityCriterion::InputPresent: return "input_present";
+        case PlayabilityCriterion::AudioPresent: return "audio_present";
+        case PlayabilityCriterion::MemoryHeadroom: return "memory_headroom";
+        case PlayabilityCriterion::EvidenceCompleteness: return "evidence_completeness";
+    }
+    return "evidence_completeness";
+}
+
+int PlayabilityVerdict::ExitCode() const noexcept {
+    switch (status) {
+        case PlayabilityStatus::kPass: return 0;
+        case PlayabilityStatus::kCriteriaFailed: return 1;
+        case PlayabilityStatus::kRefused: return 2;
+    }
+    return 2;
+}
+
+const PlayabilityCriterionResult* PlayabilityVerdict::Find(
+    PlayabilityCriterion criterion) const noexcept {
+    for (const PlayabilityCriterionResult& row : criteria) {
+        if (row.criterion == criterion) {
+            return &row;
+        }
+    }
+    return nullptr;
+}
+
+PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
+    Json doc;
+    std::string parse_error;
+    if (!Json::Parse(json_text, &doc, &parse_error) || !IsType(&doc, Json::Type::kObject)) {
+        return Refused("malformed record: " +
+                       (parse_error.empty() ? std::string("the root is not a JSON object")
+                                            : parse_error));
+    }
+
+    const Json* schema = doc.Find("schema");
+    if (!IsType(schema, Json::Type::kString)) {
+        return Refused(std::string("unknown schema tag: no string \"schema\" (expected \"") +
+                       kPlayabilityEvidenceSchema + "\")");
+    }
+    if (schema->text != kPlayabilityEvidenceSchema) {
+        return Refused("unknown schema tag \"" + schema->text + "\" (expected \"" +
+                       kPlayabilityEvidenceSchema + "\")");
+    }
+
+    const Json* tier_value = doc.Find("tier");
+    PlayabilityTier tier = PlayabilityTier::k60Fps;
+    if (!IsType(tier_value, Json::Type::kString)) {
+        return Refused("unknown tier id: no string \"tier\" (expected 30fps or 60fps)");
+    }
+    if (!ParsePlayabilityTier(tier_value->text, &tier)) {
+        return Refused("unknown tier id \"" + tier_value->text +
+                       "\" (expected 30fps or 60fps)");
+    }
+
+    const Json* boot = Member(&doc, "boot_report");
+    const Json* input = Member(&doc, "input");
+    const Json* audio = Member(&doc, "audio");
+    const Json* sustained = Member(&doc, "sustained");
+    const Json* memory = Member(&doc, "memory");
+
+    // The embedded boot report must carry the one schema tag this build reads.
+    // A report under any other tag is refused, not read field by field.
+    if (IsType(boot, Json::Type::kObject)) {
+        const Json* boot_schema = boot->Find("schema");
+        if (!IsType(boot_schema, Json::Type::kString)) {
+            return Refused(std::string("unknown boot report schema tag: no string "
+                                       "\"boot_report.schema\" (expected \"") +
+                           kPlayabilityBootReportSchema + "\")");
+        }
+        if (boot_schema->text != kPlayabilityBootReportSchema) {
+            return Refused("unknown boot report schema tag \"" + boot_schema->text +
+                           "\" (expected \"" + kPlayabilityBootReportSchema + "\")");
+        }
+    }
+
+    PlayabilityVerdict verdict;
+    verdict.status = PlayabilityStatus::kCriteriaFailed;
+    verdict.schema = schema->text;
+    verdict.tier = PlayabilityTierName(tier);
+    verdict.tier_floor_fps = PlayabilityTierFloorFps(tier);
+
+    const Json* title = doc.Find("title_id");
+    bool title_ok = false;
+    if (IsType(title, Json::Type::kString) && !title->text.empty()) {
+        verdict.title_id = title->text;
+        title_ok = true;
+    }
+
+    // 1. boot: a boot report exists and states how the run exited.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::Boot);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        std::string exit_class;
+        const bool has_exit = sink.String(boot, "exit_class", "boot_report.exit_class", &exit_class);
+        if (has_exit && !exit_class.empty()) {
+            row.passed = true;
+            row.detail = "boot report present, exit_class=" + exit_class;
+        } else {
+            if (has_exit) {
+                sink.Add("boot_report.exit_class");
+            }
+            row.detail = "the boot report is missing or carries no exit class";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 2. first_frame: at least one frame was presented.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::FirstFrame);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        double presented = 0.0;
+        if (sink.Count(boot, "frames_presented", "boot_report.frames_presented", &presented)) {
+            row.passed = presented >= 1.0;
+            row.detail = row.passed ? "frames presented: " + FormatBytes(presented)
+                                    : "no frame was presented";
+        } else {
+            row.detail = "the boot report states no valid presented frame count";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 3. sustained_frame_rate: the selected tier's floor held over the minimum
+    // window. The floor comes from the tier id (the nominal rate; the tier's
+    // full thresholds are Stage4TierBudgetFor in targets.h, issue #567).
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::SustainedFrameRate);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        double fps = 0.0;
+        double seconds = 0.0;
+        const bool has_fps = sink.Number(sustained, "presented_fps", "sustained.presented_fps", &fps);
+        const bool has_seconds = sink.Number(sustained, "seconds", "sustained.seconds", &seconds);
+        if (!has_fps || !has_seconds) {
+            row.detail = "the sustained frame-rate window is missing";
+        } else {
+            std::string why;
+            if (seconds < kPlayabilitySustainedWindowSeconds) {
+                why = "window " + FormatNumber(seconds) + " s is shorter than the " +
+                      FormatNumber(kPlayabilitySustainedWindowSeconds) + " s minimum";
+            }
+            if (fps < verdict.tier_floor_fps) {
+                if (!why.empty()) {
+                    why += "; ";
+                }
+                why += "presented " + FormatNumber(fps) + " fps is below the " + verdict.tier +
+                       " tier floor of " + FormatNumber(verdict.tier_floor_fps) + " fps";
+            }
+            row.passed = why.empty();
+            row.detail = row.passed
+                             ? "presented " + FormatNumber(fps) + " fps over " +
+                                   FormatNumber(seconds) + " s, at or above the " + verdict.tier +
+                                   " tier floor of " + FormatNumber(verdict.tier_floor_fps) +
+                                   " fps"
+                             : why;
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 4. no_fatal_fault: clean exit, no device loss, no fault recorded.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::NoFatalFault);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        std::string exit_class;
+        bool device_lost = false;
+        const bool has_exit = sink.String(boot, "exit_class", "boot_report.exit_class", &exit_class);
+        const bool has_lost = sink.Bool(boot, "device_lost", "boot_report.device_lost", &device_lost);
+        const Json* fault = Member(boot, "fault");
+        const bool fault_recorded =
+            fault != nullptr && fault->type != Json::Type::kNull &&
+            !(fault->type == Json::Type::kString && fault->text.empty());
+        if (!has_exit || !has_lost) {
+            row.detail = "the boot report is missing its exit class or device-lost flag";
+        } else if (exit_class != "clean") {
+            row.detail = "the run exited as " + exit_class;
+        } else if (device_lost) {
+            row.detail = "the device was lost during the run";
+        } else if (fault_recorded) {
+            row.detail = "a fault was recorded during the run";
+        } else {
+            row.passed = true;
+            row.detail = "exit_class=clean, device_lost=false, no fault recorded";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 5. input_present.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::InputPresent);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        bool present = false;
+        if (sink.Bool(input, "present", "input.present", &present)) {
+            row.passed = present;
+            row.detail = present ? "input evidence is present" : "the run recorded no input";
+        } else {
+            row.detail = "the record states no input evidence";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 6. audio_present.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::AudioPresent);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        bool present = false;
+        if (sink.Bool(audio, "present", "audio.present", &present)) {
+            row.passed = present;
+            row.detail = present ? "audio evidence is present" : "the run recorded no audio";
+        } else {
+            row.detail = "the record states no audio evidence";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 7. memory_headroom: measured peak commit inside the run's memory budget.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::MemoryHeadroom);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        bool measured = false;
+        double peak = 0.0;
+        double budget = 0.0;
+        const bool has_measured =
+            sink.Bool(memory, "measured", "memory.measured", &measured);
+        bool has_peak =
+            sink.Number(memory, "peak_commit_bytes", "memory.peak_commit_bytes", &peak);
+        if (has_peak && peak < 0.0) {
+            sink.Add("memory.peak_commit_bytes");
+            has_peak = false;
+        }
+        bool has_budget =
+            sink.Number(memory, "budget_bytes", "memory.budget_bytes", &budget);
+        if (has_budget && budget <= 0.0) {
+            sink.Add("memory.budget_bytes");
+            has_budget = false;
+        }
+        if (!has_measured || !has_peak || !has_budget) {
+            row.detail = "the memory section is missing a measured peak or budget";
+        } else if (!measured) {
+            row.detail = "memory was not measured on this run";
+        } else if (peak > budget) {
+            row.detail = "peak commit " + FormatBytes(peak) + " bytes exceeds the memory budget " +
+                         FormatBytes(budget) + " bytes by " + FormatBytes(peak - budget) + " bytes";
+        } else {
+            row.passed = true;
+            row.detail = "peak commit " + FormatBytes(peak) + " bytes within budget " +
+                         FormatBytes(budget) + " bytes (headroom " + FormatBytes(budget - peak) +
+                         " bytes)";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 8. evidence_completeness: every required field was present and valid.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::EvidenceCompleteness);
+        if (!title_ok) {
+            if (std::find(verdict.missing_fields.begin(), verdict.missing_fields.end(),
+                          "title_id") == verdict.missing_fields.end()) {
+                verdict.missing_fields.push_back("title_id");
+            }
+        }
+        row.missing_fields = verdict.missing_fields;
+        row.passed = row.missing_fields.empty();
+        row.detail = row.passed
+                         ? "every required evidence field is present"
+                         : std::to_string(row.missing_fields.size()) +
+                               " required evidence field(s) missing or invalid: " +
+                               Join(row.missing_fields, ", ");
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    std::vector<std::string> failed;
+    for (const PlayabilityCriterionResult& row : verdict.criteria) {
+        if (!row.passed) {
+            failed.push_back(row.name);
+        }
+    }
+    if (failed.empty()) {
+        verdict.status = PlayabilityStatus::kPass;
+        verdict.summary = "playable: all " + std::to_string(verdict.criteria.size()) +
+                          " criteria passed at the " + verdict.tier + " tier";
+    } else {
+        verdict.status = PlayabilityStatus::kCriteriaFailed;
+        verdict.summary = "not playable: " + std::to_string(failed.size()) +
+                          " criterion(s) failed (" + Join(failed, ", ") + ")";
+    }
+    return verdict;
+}
+
+std::string PlayabilityVerdictJson(const PlayabilityVerdict& verdict) {
+    Json root = Json::MakeObject();
+    root.Set("schema", Json::MakeString(kPlayabilityVerdictSchema));
+    root.Set("passed", Json::MakeBool(verdict.passed()));
+    root.Set("status", Json::MakeString(StatusName(verdict.status)));
+    if (!verdict.error.empty()) {
+        root.Set("error", Json::MakeString(verdict.error));
+    }
+    root.Set("title_id", Json::MakeString(verdict.title_id));
+    root.Set("tier", Json::MakeString(verdict.tier));
+    root.Set("tier_floor_fps", Json::MakeNumber(verdict.tier_floor_fps));
+    Json criteria = Json::MakeArray();
+    for (const PlayabilityCriterionResult& row : verdict.criteria) {
+        Json item = Json::MakeObject();
+        item.Set("name", Json::MakeString(row.name));
+        item.Set("passed", Json::MakeBool(row.passed));
+        item.Set("detail", Json::MakeString(row.detail));
+        Json missing = Json::MakeArray();
+        for (const std::string& field : row.missing_fields) {
+            missing.Push(Json::MakeString(field));
+        }
+        item.Set("missing_fields", std::move(missing));
+        criteria.Push(std::move(item));
+    }
+    root.Set("criteria", std::move(criteria));
+    Json missing = Json::MakeArray();
+    for (const std::string& field : verdict.missing_fields) {
+        missing.Push(Json::MakeString(field));
+    }
+    root.Set("missing_fields", std::move(missing));
+    root.Set("summary", Json::MakeString(verdict.summary));
+    return root.Dump();
+}
+
+std::string PlayabilityVerdictText(const PlayabilityVerdict& verdict) {
+    std::string text = "playability verdict: ";
+    if (verdict.status == PlayabilityStatus::kRefused) {
+        text += "REFUSED\n";
+        text += "error: " + verdict.error + "\n";
+        text += "summary: " + verdict.summary + "\n";
+        return text;
+    }
+    text += verdict.status == PlayabilityStatus::kPass ? "PASS\n" : "FAIL\n";
+    text += "schema: " + verdict.schema + "\n";
+    text += "title_id: " + (verdict.title_id.empty() ? std::string("(missing)") : verdict.title_id) +
+            "\n";
+    text += "tier: " + verdict.tier + " (sustained floor " +
+            FormatNumber(verdict.tier_floor_fps) + " fps)\n";
+    for (const PlayabilityCriterionResult& row : verdict.criteria) {
+        text += row.name + ": " + (row.passed ? "PASS - " : "FAIL - ") + row.detail + "\n";
+        if (row.criterion == PlayabilityCriterion::EvidenceCompleteness) {
+            continue;
+        }
+        for (const std::string& field : row.missing_fields) {
+            text += "  missing: " + field + "\n";
+        }
+    }
+    if (!verdict.missing_fields.empty()) {
+        text += "missing fields: " + Join(verdict.missing_fields, ", ") + "\n";
+    }
+    text += "summary: " + verdict.summary + "\n";
+    return text;
+}
+
+int RunPlayabilityVerifyCli(int argc, char** argv, std::string* out, std::string* err) {
+    std::string evidence_path;
+    std::string json_path;
+    for (int index = 1; index < argc; ++index) {
+        const std::string arg = argv[index];
+        if (arg == "--help" || arg == "-h") {
+            *out += UsageText();
+            return 0;
+        }
+        if (arg == "--json") {
+            if (index + 1 >= argc) {
+                *err += "blackwall_playability_verify: --json needs a path\n";
+                *err += UsageText();
+                return 3;
+            }
+            json_path = argv[++index];
+            continue;
+        }
+        if (!arg.empty() && arg[0] == '-') {
+            *err += "blackwall_playability_verify: unknown option '" + arg + "'\n";
+            *err += UsageText();
+            return 3;
+        }
+        if (!evidence_path.empty()) {
+            *err += "blackwall_playability_verify: unexpected argument '" + arg + "'\n";
+            *err += UsageText();
+            return 3;
+        }
+        evidence_path = arg;
+    }
+    if (evidence_path.empty()) {
+        *err += "blackwall_playability_verify: no evidence file given\n";
+        *err += UsageText();
+        return 3;
+    }
+
+    std::ifstream file(evidence_path, std::ios::binary);
+    if (!file) {
+        *err += "blackwall_playability_verify: cannot read '" + evidence_path + "'\n";
+        return 3;
+    }
+    std::ostringstream buffer;
+    buffer << file.rdbuf();
+    if (file.bad() || buffer.bad()) {
+        *err += "blackwall_playability_verify: error reading '" + evidence_path + "'\n";
+        return 3;
+    }
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(buffer.str());
+    *out += PlayabilityVerdictText(verdict);
+    if (!json_path.empty()) {
+        const std::string json = PlayabilityVerdictJson(verdict) + "\n";
+        if (json_path == "-") {
+            *out += json;
+        } else {
+            std::ofstream json_file(json_path, std::ios::binary);
+            json_file << json;
+            json_file.flush();
+            if (!json_file) {
+                *err += "blackwall_playability_verify: cannot write '" + json_path + "'\n";
+                return 3;
+            }
+        }
+    }
+    return verdict.ExitCode();
+}
+
+}  // namespace blackwall::bench

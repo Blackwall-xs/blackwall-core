@@ -708,8 +708,11 @@ times against the baseline targets using the documented tolerances.
 
 The baseline keeps one ceiling per metric and a tolerance percentage, in the
 units docs/BENCHMARKS.md section 6.1 uses, keyed to the runner class named in
-`host_class`:
+`host_class`. The baseline file (`tools/stage4_baseline.json`) carries the
+measured host beside the ceilings so a ceiling is never read without the host
+it was measured on:
 
+- host fields: `host.cpu_count`, `host.ram_class`, `host.adapter`
 - `frame_time_mean_ms`: target `27.0` ms (ceiling), tolerance `50%`
 - `frame_time_p99_ms`: target `45.0` ms (ceiling), tolerance `75%`
 
@@ -720,14 +723,37 @@ deltas (`value target tolerance status delta`) and exits non-zero on a
 regression or a malformed report, so a broken or silently-empty report fails
 the job instead of passing as "no numbers to compare".
 
+The tolerance is a **hidden-regression margin**, stated plainly: it covers the
+measured spread on the host named in `host_class` (2 vCPU / 8 GiB RAM,
+Microsoft Basic Render Driver WARP: `frame_time_mean_ms` 18.923-35.4 ms,
+`frame_time_p99_ms` 24.912-68.8 ms) plus normal CI VM jitter. It is not a
+claim that every real regression still fails — a real regression smaller than
+the measured spread can hide inside the tolerance on this shared runner. The
+gate enforces the ceiling on the runner-class host; a real regression only
+fails once it rises above `target * (1 + tolerance / 100)`.
+
 **Updating the baseline.** The baseline is checked in with the tree. To raise
 a ceiling because the host the profile was written for genuinely changed, edit
-`tools/stage4_baseline.json` (target and tolerance together), re-run
+`tools/stage4_baseline.json` (target and tolerance together, keeping
+`host.cpu_count`, `host.ram_class` and `host.adapter` matching the host the
+new number was measured on), re-run
 `python tools/stage4_perf_gate.py --report stage4-bench.json --baseline
 tools/stage4_baseline.json` against a fresh report to confirm it passes, and
 commit both files in the same PR as the change that justifies the new number.
 Never lower a target to make an existing report pass: that hides a
-regression behind a moved goalpost.
+regression behind a moved goalpost. Record the measured spread (min-max of
+each metric across repeated runs) and the host in the baseline's `source`
+field so the next reviewer can see the evidence the ceiling stands on.
+
+### 6.7 The playability acceptance bar
+
+Stage 4's playability acceptance criteria ([TITLE_BRINGUP.md](TITLE_BRINGUP.md)
+section 9, issue #562) judge a title run at one of the two generic performance
+budget tiers, `30fps` or `60fps`, defined in section 6.3.1 (issue #567, merged as
+PR #596). The criteria reference the tier ids and their nominal rates and do not
+restate the tier thresholds. The run evidence verifier `blackwall_playability_verify`
+and the `blackwall.playability.evidence/1` record it reads are documented in
+[TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.
 
 ## 7. What this does not prove
 
@@ -778,6 +804,14 @@ regression behind a moved goalpost.
 - **One number per percentile.** Nearest-rank is not interpolated, so p99 of
   twenty frames is the largest of twenty and says less than it looks like it
   says. A run worth quoting uses hundreds of frames.
+
+- **The baseline is host-keyed, not title-truth.** `tools/stage4_baseline.json`
+  carries `host.cpu_count`, `host.ram_class` and `host.adapter` beside the
+  ceilings, and the gate rejects a report or baseline whose `schema` or
+  `title_id` is wrong, missing or null. It also rejects `null`, string and
+  boolean readings, `-Infinity` readings, and huge finite readings, so a
+  malformed report fails the job instead of being compared against a ceiling it
+  was never measured on.
 
 ## 8. The frame capture tool
 

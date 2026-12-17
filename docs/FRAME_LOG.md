@@ -108,9 +108,7 @@ immediately after the version header and before the first record:
 
 ```
 blackwall-frame-log v1
-# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9
-resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1
-session_start_utc=2026-12-17T12:00:00Z
+# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 session_start_utc=2026-12-17T12:00:00Z
 frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
 ```
 
@@ -130,8 +128,19 @@ frame logs that lack metadata. `ReadFrameLogFile(path, &samples, &metadata, &err
 the line when present and leaves `metadata` unchanged otherwise. None of the
 fields name a title, a package, a capture or a user path.
 
-`FrameLogWriter` takes an optional `FrameLogSessionMetadata` and writes the line
-right after the header; without it the file is exactly as before.
+The session line is one comment line whose tokens are `key=value` pairs split
+on single spaces. Values use a no-space charset: a value may not contain a
+space, a tab, or any control character. `FrameLogSessionHeaderLine` refuses to
+format a line whose values break that encoding, or whose `schema` is not `1`,
+so the writer never emits an ambiguous session line; `FrameLogWriter` fails
+when it is asked to write metadata it cannot encode. A malformed session line,
+an unknown key, or a future schema is a read error (the line is not treated as
+an old log without metadata), and `ParseFrameLogSessionMetadata` leaves its
+output unchanged on failure.
+
+`FrameLogWriter` takes an optional `FrameLogSessionMetadata` and writes the
+line, newline-terminated, right after the header; without it the file is
+exactly as before.
 
 ### Session summary record
 

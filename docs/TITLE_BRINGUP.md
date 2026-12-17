@@ -1,6 +1,6 @@
 # Title Bring-Up — the first Stage 4 title run
 
-Last Updated: 2026-12-08
+Last Updated: 2026-12-17
 
 > **Status note (2026-12-17): still open.** This page records the 2026-12-08 run and
 > is kept as it was measured. Title bring-up (N11) is still open, tracked by
@@ -298,3 +298,108 @@ the HTTP exports are the pre-fix state, and a re-run should find 16.
    (`blackwall.bench` targets) has a per-title row to fill: frame time,
    rendered vs presented fps, bytes copied per frame and the resolution ladder,
    against thresholds rather than against nothing.
+4. **Then judge the run.** A Stage 4 run is playable only when its evidence
+   record meets the acceptance criteria of section 9; the verifier of section
+   10 checks a record against them and names every field that is missing.
+
+## 9. Playability acceptance criteria (Stage 4 pass bar)
+
+Added 2026-12-17 (issue [#562](https://github.com/Blackwall-xs/blackwall-core/issues/562)).
+This is the shared pass bar for "a playable AAA title run". Booting to a frame
+is one criterion, not the whole bar. A run is **playable** when its run evidence
+record satisfies all eight criteria at one of the generic performance budget
+tiers:
+
+| Criterion | What must hold | Evidence fields |
+| :--- | :--- | :--- |
+| `boot` | The run wrote a boot report with an exit class. | `boot_report.schema`, `boot_report.exit_class` |
+| `first_frame` | At least one frame was presented. | `boot_report.frames_presented` |
+| `sustained_frame_rate` | The presented frame rate held the selected tier's floor over a window of at least 60 s. | `sustained.presented_fps`, `sustained.seconds`, `tier` |
+| `no_fatal_fault` | Clean exit class, no device loss, no fault recorded. | `boot_report.exit_class`, `boot_report.device_lost`, `boot_report.fault` |
+| `input_present` | Input evidence is present. | `input.present` |
+| `audio_present` | Audio evidence is present. | `audio.present` |
+| `memory_headroom` | Measured peak commit stayed inside the run's memory budget. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes` |
+| `evidence_completeness` | Every required field is present and has the right type. | the whole record |
+
+**The performance budget tiers.** `tier` names one of the two generic
+performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
+rung thresholds are defined by issue
+[#567](https://github.com/Blackwall-xs/blackwall-core/issues/567) in the Stage 4
+budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section 6.3.1 (`Stage4TierBudgetFor`
+in `include/blackwall/bench/targets.h`, merged on `main` as PR #596) and are not
+repeated here. The verifier reads the tier ids `30fps` and `60fps` and uses the
+nominal rate each one names as its contract. The sustained criterion uses the
+tier's nominal rate as its floor and requires the measurement window to be at
+least 60 seconds.
+
+**The boot report.** The `boot_report` object is the boot-wide report under the
+`blackwall.boot-report/1` schema of
+[LAUNCHER_REQUIREMENTS.md](LAUNCHER_REQUIREMENTS.md) section 4 (issue
+[#569](https://github.com/Blackwall-xs/blackwall-core/issues/569)). Its schema
+tag is checked as its own tag; a record under any tag other than
+`blackwall.boot-report/1` is refused.
+
+**No title meets this bar yet.** No commercial title boots to a frame on this
+runner today (section 1 and issue
+[#274](https://github.com/Blackwall-xs/blackwall-core/issues/274)), so the
+criteria are the bar a future run is judged against, not a result this
+repository has recorded.
+
+## 10. The run evidence verifier (`blackwall_playability_verify`)
+
+Added 2026-12-17 (issue #562). `blackwall_playability_verify` reads one run
+evidence record and returns PASS or FAIL per criterion, naming every evidence
+field it needed and did not find.
+
+- Header: [`../include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h)
+- Sources: `src/bench/playability.cpp`, `src/bench/playability_verify_main.cpp`
+- Tool: `blackwall_playability_verify` (built with the tree)
+- Passing fixture: [`../tests/fixtures/playability-evidence-pass.json`](../tests/fixtures/playability-evidence-pass.json)
+
+### 10.1 The run evidence record: `blackwall.playability.evidence/1`
+
+One JSON object per title run, on one host:
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `schema` | string | `blackwall.playability.evidence/1`; a reader refuses any other value |
+| `title_id` | string | The title or synthetic package the run belongs to (required, non-empty) |
+| `tier` | string | The selected generic budget tier: `30fps` or `60fps`; an unknown tier id is refused |
+| `boot_report` | object | The boot report under `blackwall.boot-report/1`, carrying `schema`, `exit_class`, `frames_presented`, `device_lost` and `fault` (`null`, an empty string or absent when no fault was recorded) |
+| `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
+| `input` | object | `present`: whether input evidence was recorded |
+| `audio` | object | `present`: whether audio evidence was recorded |
+| `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run |
+
+The passing fixture is an example record; it holds generic values only. Unknown
+members are ignored, so a newer writer still opens on an older tool. A field of
+the wrong type is reported as a missing or invalid field and fails its
+criterion.
+
+### 10.2 Running it and exit codes
+
+```
+build/blackwall_playability_verify evidence.json
+build/blackwall_playability_verify evidence.json --json verdict.json
+```
+
+The tool prints one `criterion: PASS - detail` or `criterion: FAIL - detail`
+line per criterion, a `missing: <field path>` line under each criterion before
+`evidence_completeness` that lacked one, a union `missing fields:` line when
+any field is missing, and a `summary:` line. The `evidence_completeness` row
+names its missing fields in its own detail line rather than a `missing:` line
+under it. `--json PATH` also writes the verdict under the
+`blackwall.playability.verdict/1` schema (`-` for stdout); a verdict file that
+cannot be written is exit status `3`.
+
+| Exit status | Meaning |
+| :--- | :--- |
+| `0` | Every criterion passed: the run is playable at the named tier |
+| `1` | At least one criterion failed; the verdict names each one and the missing fields |
+| `2` | The record was refused: malformed JSON, an unknown evidence schema tag, an unknown boot report schema tag or an unknown tier id |
+| `3` | Usage error, the evidence file could not be read, or the `--json` verdict file could not be written |
+
+The verifier is offline and device-free: it reads no title, no package and no
+host API. It judges evidence produced elsewhere (a boot report from issue #569
+and a Stage 4 measurement); it does not produce the evidence itself, and no
+recorded title run has been judged by it yet.
