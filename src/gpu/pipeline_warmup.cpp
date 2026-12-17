@@ -105,6 +105,12 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     };
 
     summary.report = WarmPipelineShard(shard, pool, options.dry_run ? nullptr : compile, &ceiling);
+    // The final ceiling line: what the ceiling actually admitted, deferred and
+    // stopped on, so a caller that embeds the warm-up sees the outcome and not
+    // only the plan printed before any admission.
+    std::fprintf(stderr, "[Blackwall][warmup] warm-start preload ceiling: %s\n",
+                 ceiling.Describe().c_str());
+    std::fflush(stderr);
     summary.skipped_no_blob = skipped_no_blob.load(std::memory_order_relaxed);
     summary.shaders_translated = shaders.load(std::memory_order_relaxed);
     summary.translated_bytes = bytes.load(std::memory_order_relaxed);

@@ -524,6 +524,15 @@ void TheBookWarmupRunsFromDisk() {
     SX_REQUIRE(plan.report.unique == 4u);
     SX_REQUIRE(plan.report.warmed == 4u);
 
+    // The default worker request (0) takes the machine plan inside the book
+    // warm-up and still warms the shard.
+    options.workers = 0;
+    const WarmupSummary machine_plan = WarmPipelineBook(options);
+    SX_REQUIRE(machine_plan.report.unique == 4u);
+    SX_REQUIRE(machine_plan.report.warmed == 4u);
+    SX_REQUIRE(machine_plan.report.failed == 0u);
+    options.workers = 2;
+
     // A shard of the book holds only the keys that hash to it.
     uint64_t sharded = 0;
     for (uint32_t shard = 0; shard < 3; ++shard) {
@@ -566,10 +575,14 @@ void TheCompileJobCapBoundsTheGate() {
     SX_REQUIRE(CompileJobCapFromValue("9") == kMaxCompileJobCap);
     SX_REQUIRE(CompileJobCapFromValue("999") == kMaxCompileJobCap);
     SX_REQUIRE(CompileJobCapFromValue("abc") == kDefaultCompileJobCap);
+    SX_REQUIRE(CompileJobCapFromValue("3x") == kDefaultCompileJobCap);
     uint32_t single_digit_ceiling = kMaxCompileJobCap;
     SX_REQUIRE(single_digit_ceiling == 8u);
 
-    // A gate built past the single-digit ceiling is still capped at eight.
+    // A gate built past the single-digit ceiling is still capped at eight, and
+    // the default gate carries the default cap.
+    PipelineCompileJobGate default_gate;
+    SX_REQUIRE(default_gate.cap() == kDefaultCompileJobCap);
     PipelineCompileJobGate wide(64);
     SX_REQUIRE(wide.cap() == kMaxCompileJobCap);
 
@@ -577,15 +590,31 @@ void TheCompileJobCapBoundsTheGate() {
     SX_REQUIRE(gate.cap() == 3u);
     std::atomic<int> current{0};
     std::atomic<int> peak{0};
+    // A start barrier and a rendezvous: all nine threads are released together,
+    // and the threads that got a slot hold it until three are inside (or two
+    // seconds pass, so a broken cap fails the assertion instead of hanging).
+    // That keeps `peak == 3` and `contended >= 1` independent of CI thread
+    // scheduling instead of racing a short sleep.
+    std::atomic<int> ready{0};
+    std::atomic<bool> three_inside{false};
     std::vector<std::thread> threads;
     for (int i = 0; i < 9; ++i) {
-        threads.emplace_back([&gate, &current, &peak]() {
+        threads.emplace_back([&gate, &current, &peak, &ready, &three_inside]() {
+            ready.fetch_add(1);
+            while (ready.load(std::memory_order_acquire) < 9) {
+                std::this_thread::yield();
+            }
             gate.Acquire();
             const int now = current.fetch_add(1) + 1;
             int seen = peak.load();
             while (now > seen && !peak.compare_exchange_weak(seen, now)) {
             }
-            SleepMicros(2000);
+            if (now >= 3) three_inside.store(true, std::memory_order_release);
+            const auto deadline = Clock::now() + std::chrono::seconds(2);
+            while (!three_inside.load(std::memory_order_acquire) && Clock::now() < deadline) {
+                std::this_thread::yield();
+            }
+            SleepMicros(1000);
             current.fetch_sub(1);
             gate.Release();
         });
@@ -633,6 +662,7 @@ void ThePreloadCeilingStopsAtSixTenthsWithFloors() {
     SX_REQUIRE(PreloadCardTenthsFromValue("0") == 6u);
     SX_REQUIRE(PreloadCardTenthsFromValue("7") == 7u);
     SX_REQUIRE(PreloadCardTenthsFromValue("11") == 10u);
+    SX_REQUIRE(PreloadCardTenthsFromValue("7x") == 6u);
     SX_REQUIRE(PreloadCardTenthsFromValue("abc") == 6u);
     SX_REQUIRE(PreloadRamFloorBytesFromValue(nullptr) == 2048ull * 1024ull * 1024ull);
     SX_REQUIRE(PreloadRamFloorBytesFromValue("0") == 2048ull * 1024ull * 1024ull);
@@ -679,6 +709,25 @@ void ThePreloadCeilingStopsAtSixTenthsWithFloors() {
     WarmStartPreloadCeiling commit_ceiling(limits, low_commit);
     SX_REQUIRE(!commit_ceiling.Admit(0));
     SX_REQUIRE(commit_ceiling.stop_reason() == PreloadStopReason::kCommitHeadroom);
+
+    // The headroom floors are charged with what the run admitted: 1 GiB above
+    // the 2 GiB floor leaves room for 1 GiB of preloads, and the next state that
+    // would dip under the floor latches the named reason.
+    PreloadMemoryFacts room_ram;
+    room_ram.free_physical_ram_bytes = 3 * gib;
+    room_ram.commit_headroom_bytes = 8 * gib;
+    WarmStartPreloadCeiling charged_ram(limits, room_ram);
+    SX_REQUIRE(charged_ram.Admit(gib));
+    SX_REQUIRE(charged_ram.stop_reason() == PreloadStopReason::kNone);
+    SX_REQUIRE(!charged_ram.Admit(1));
+    SX_REQUIRE(charged_ram.stop_reason() == PreloadStopReason::kRamHeadroom);
+    PreloadMemoryFacts room_commit;
+    room_commit.free_physical_ram_bytes = 8 * gib;
+    room_commit.commit_headroom_bytes = 3 * gib;
+    WarmStartPreloadCeiling charged_commit(limits, room_commit);
+    SX_REQUIRE(charged_commit.Admit(gib));
+    SX_REQUIRE(!charged_commit.Admit(1));
+    SX_REQUIRE(charged_commit.stop_reason() == PreloadStopReason::kCommitHeadroom);
 
     // Unknown figures never stop a preload.
     WarmStartPreloadCeiling unknown(limits, PreloadMemoryFacts{});

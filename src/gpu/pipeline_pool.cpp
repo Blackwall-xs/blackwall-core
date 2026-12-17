@@ -191,14 +191,35 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 // Issue #525: the in-flight compile job cap and the warm-up worker plan
 // ---------------------------------------------------------------------------
 
-uint32_t CompileJobCapFromValue(const char* value) {
-    if (value == nullptr || value[0] == '\0') return kDefaultCompileJobCap;
+namespace {
+
+// The plain-decimal scan the numeric switches share: digits only, saturating at
+// `limit` so a long string cannot overflow, and false for an empty string or any
+// non-digit. Saturation keeps consuming the digits that follow, so "12x" stays a
+// non-number rather than a large one.
+bool ParseSaturatedDecimal(const char* value, uint64_t limit, uint64_t* out) {
+    if (value == nullptr || value[0] == '\0') return false;
     uint64_t parsed = 0;
     for (const char* p = value; *p != '\0'; ++p) {
-        if (*p < '0' || *p > '9') return kDefaultCompileJobCap;
-        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
-        if (parsed > 1000ull) break;
+        if (*p < '0' || *p > '9') return false;
+        if (parsed >= limit) continue;
+        const uint64_t digit = static_cast<uint64_t>(*p - '0');
+        if (digit > limit || parsed > (limit - digit) / 10u) {
+            parsed = limit;
+            continue;
+        }
+        parsed = parsed * 10u + digit;
+        if (parsed > limit) parsed = limit;
     }
+    if (out != nullptr) *out = parsed;
+    return true;
+}
+
+}  // namespace
+
+uint32_t CompileJobCapFromValue(const char* value) {
+    uint64_t parsed = 0;
+    if (!ParseSaturatedDecimal(value, 1000ull, &parsed)) return kDefaultCompileJobCap;
     // Zero is not a cap; any value past the single-digit ceiling is capped.
     if (parsed == 0) return kDefaultCompileJobCap;
     if (parsed > kMaxCompileJobCap) return kMaxCompileJobCap;
@@ -283,13 +304,8 @@ const char* PreloadStopReasonName(PreloadStopReason reason) noexcept {
 }
 
 uint32_t PreloadCardTenthsFromValue(const char* value) {
-    if (value == nullptr || value[0] == '\0') return kDefaultPreloadCardTenths;
     uint64_t parsed = 0;
-    for (const char* p = value; *p != '\0'; ++p) {
-        if (*p < '0' || *p > '9') return kDefaultPreloadCardTenths;
-        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
-        if (parsed > 1000ull) break;
-    }
+    if (!ParseSaturatedDecimal(value, 1000ull, &parsed)) return kDefaultPreloadCardTenths;
     if (parsed == 0) return kDefaultPreloadCardTenths;
     if (parsed > kMaxPreloadCardTenths) return kMaxPreloadCardTenths;
     return static_cast<uint32_t>(parsed);
@@ -297,21 +313,8 @@ uint32_t PreloadCardTenthsFromValue(const char* value) {
 
 uint64_t PreloadRamFloorBytesFromValue(const char* value) {
     const uint64_t fallback = kDefaultPreloadRamFloorMb * kPreloadBytesPerMiB;
-    if (value == nullptr || value[0] == '\0') return fallback;
     uint64_t parsed = 0;
-    for (const char* p = value; *p != '\0'; ++p) {
-        if (*p < '0' || *p > '9') return fallback;
-        const uint64_t digit = static_cast<uint64_t>(*p - '0');
-        if (parsed > (kMaxPreloadRamFloorMb - digit) / 10u) {
-            parsed = kMaxPreloadRamFloorMb;
-            break;
-        }
-        parsed = parsed * 10u + digit;
-        if (parsed > kMaxPreloadRamFloorMb) {
-            parsed = kMaxPreloadRamFloorMb;
-            break;
-        }
-    }
+    if (!ParseSaturatedDecimal(value, kMaxPreloadRamFloorMb, &parsed)) return fallback;
     if (parsed == 0) return fallback;
     return parsed * kPreloadBytesPerMiB;
 }
@@ -386,12 +389,21 @@ bool WarmStartPreloadCeiling::Admit(uint64_t bytes) {
             reason = PreloadStopReason::kCardBudget;
         }
     }
+    // The headroom floors are charged with what this run has already admitted
+    // and with the state being admitted, the same way the card ceiling is: the
+    // facts are the snapshot at the start, and each admitted state takes its
+    // bytes out of the free headroom too.
+    const auto below_floor = [this, bytes](uint64_t headroom) {
+        const uint64_t remaining = headroom > admitted_bytes_ ? headroom - admitted_bytes_ : 0ull;
+        return remaining < limits_.ram_floor_bytes ||
+               bytes > remaining - limits_.ram_floor_bytes;
+    };
     if (reason == PreloadStopReason::kNone && facts_.free_physical_ram_bytes != 0 &&
-        facts_.free_physical_ram_bytes < limits_.ram_floor_bytes) {
+        below_floor(facts_.free_physical_ram_bytes)) {
         reason = PreloadStopReason::kRamHeadroom;
     }
     if (reason == PreloadStopReason::kNone && facts_.commit_headroom_bytes != 0 &&
-        facts_.commit_headroom_bytes < limits_.ram_floor_bytes) {
+        below_floor(facts_.commit_headroom_bytes)) {
         reason = PreloadStopReason::kCommitHeadroom;
     }
     if (reason != PreloadStopReason::kNone) {
@@ -415,8 +427,8 @@ std::string WarmStartPreloadCeiling::Describe() const {
         static_cast<unsigned long long>(deferred_bytes_ / kPreloadBytesPerMiB);
     if (card_limit_ != 0) {
         std::snprintf(text, sizeof(text),
-                      "card-budget=%u tenths (limit %llu MiB, used %llu MiB), "
-                      "ram-floor=%llu MiB, admitted=%llu states/%llu MiB, "
+                      "card-budget=%u tenths of the shader-bytes proxy (limit %llu MiB, "
+                      "used %llu MiB), ram-floor=%llu MiB, admitted=%llu states/%llu MiB, "
                       "deferred=%llu states/%llu MiB, stop=%s; deferred states load on demand",
                       limits_.card_tenths,
                       static_cast<unsigned long long>(card_limit_ / kPreloadBytesPerMiB),

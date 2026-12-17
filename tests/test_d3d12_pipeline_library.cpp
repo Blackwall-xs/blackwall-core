@@ -50,6 +50,7 @@
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
@@ -1205,27 +1206,104 @@ int ProbeNonAccessFaultPassThrough(int32_t* out_called, uint64_t* out_guard_faul
 #endif
 
 int TestPsoCompilerGuard() {
-    // ---- Issue #525: the switch resolves auto to on for an AMD adapter only ----
+    // ---- Issue #525: auto is on for every adapter vendor; off is the override ----
     {
-        const BwPsoGuardPolicy amd_auto = BwPsoGuardPolicyFromValue(1, nullptr);
-        SX_CHECK(amd_auto.enabled == 1);
-        SX_CHECK(amd_auto.from_environment == 0);
-        SX_CHECK(amd_auto.unparseable == 0);
-        const BwPsoGuardPolicy other_auto = BwPsoGuardPolicyFromValue(0, nullptr);
-        SX_CHECK(other_auto.enabled == 0);
-        SX_CHECK(other_auto.from_environment == 0);
-        SX_CHECK(BwPsoGuardPolicyFromValue(0, "on").enabled == 1);
-        SX_CHECK(BwPsoGuardPolicyFromValue(1, "off").enabled == 0);
-        SX_CHECK(BwPsoGuardPolicyFromValue(1, "OFF").from_environment == 1);
-        SX_CHECK(BwPsoGuardPolicyFromValue(0, "true").enabled == 1);
-        SX_CHECK(BwPsoGuardPolicyFromValue(1, "false").enabled == 0);
-        SX_CHECK(BwPsoGuardPolicyFromValue(0, "auto").enabled == 0);
-        SX_CHECK(BwPsoGuardPolicyFromValue(1, "auto").enabled == 1);
-        const BwPsoGuardPolicy typo = BwPsoGuardPolicyFromValue(1, "sometimes");
+        const BwPsoGuardPolicy unset = BwPsoGuardPolicyFromValue(nullptr);
+        SX_CHECK(unset.enabled == 1);
+        SX_CHECK(unset.from_environment == 0);
+        SX_CHECK(unset.unparseable == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue("").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("auto").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("on").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("on").from_environment == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("off").enabled == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue("OFF").enabled == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue("OFF").from_environment == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("1").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("true").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("yes").enabled == 1);
+        SX_CHECK(BwPsoGuardPolicyFromValue("0").enabled == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue("false").enabled == 0);
+        SX_CHECK(BwPsoGuardPolicyFromValue("no").enabled == 0);
+        const BwPsoGuardPolicy typo = BwPsoGuardPolicyFromValue("sometimes");
         SX_CHECK(typo.enabled == 1);
         SX_CHECK(typo.unparseable == 1);
         SX_CHECK(typo.from_environment == 0);
     }
+    // ---- Issue #525: auto is on for AMD and non-AMD adapters alike ----
+    {
+        using blackwall::gpu::AdapterVendorClass;
+        const AdapterVendorClass classes[] = {AdapterVendorClass::kAmd, AdapterVendorClass::kNvidia,
+                                              AdapterVendorClass::kIntel, AdapterVendorClass::kOther,
+                                              AdapterVendorClass::kUnknown};
+        for (AdapterVendorClass vendor : classes) {
+            const blackwall::gpu::PsoCompilerGuardPolicy auto_policy =
+                blackwall::gpu::ResolvePsoCompilerGuardPolicy(vendor, nullptr);
+            SX_CHECK(auto_policy.vendor == vendor);
+            SX_CHECK(auto_policy.enabled == 1);
+            SX_CHECK(auto_policy.from_environment == 0);
+            SX_CHECK(blackwall::gpu::ResolvePsoCompilerGuardPolicy(vendor, "auto").enabled == 1);
+            const blackwall::gpu::PsoCompilerGuardPolicy off_policy =
+                blackwall::gpu::ResolvePsoCompilerGuardPolicy(vendor, "off");
+            SX_CHECK(off_policy.enabled == 0);
+            SX_CHECK(off_policy.from_environment == 1);
+            SX_CHECK(blackwall::gpu::ResolvePsoCompilerGuardPolicy(vendor, "on").enabled == 1);
+        }
+        // The three cases named by the review: (AMD, hardware), (AMD, WARP as
+        // kOther) and non-AMD.
+        SX_CHECK(blackwall::gpu::ResolvePsoCompilerGuardPolicy(AdapterVendorClass::kAmd, nullptr)
+                     .enabled == 1);
+        SX_CHECK(blackwall::gpu::ResolvePsoCompilerGuardPolicy(AdapterVendorClass::kOther, "auto")
+                     .enabled == 1);
+        SX_CHECK(blackwall::gpu::ResolvePsoCompilerGuardPolicy(AdapterVendorClass::kNvidia, "auto")
+                     .enabled == 1);
+    }
+#if defined(_WIN32)
+    // ---- Issue #525: the live per-run resolution and the per-adapter cache ----
+    {
+        // Warm the WARP slot first, the way device creation resolves it, then ask
+        // the hardware question: the WARP answer must not be handed to it. WARP
+        // is the Microsoft Basic Render Driver (vendor 0x1414, class kOther).
+        const blackwall::gpu::PsoCompilerGuardPolicy warp =
+            blackwall::gpu::ResolvePsoCompilerGuardForRun(/*prefer_warp=*/true, nullptr);
+        const blackwall::gpu::PsoCompilerGuardPolicy hardware =
+            blackwall::gpu::ResolvePsoCompilerGuardForRun(/*prefer_warp=*/false, nullptr);
+        SX_CHECK(warp.vendor == blackwall::gpu::AdapterVendorClass::kOther);
+        using blackwall::gpu::AdapterVendorClass;
+        using blackwall::gpu::VendorClassFromId;
+        SX_CHECK(warp.enabled == 1);
+        SX_CHECK(hardware.enabled == 1);
+        SX_CHECK(blackwall::gpu::ActiveAdapterVendorClass(true) == warp.vendor);
+        SX_CHECK(blackwall::gpu::ActiveAdapterVendorClass(false) == hardware.vendor);
+        SX_CHECK(blackwall::gpu::ResolvePsoCompilerGuardForRun(true, "off").enabled == 0);
+        SX_CHECK(blackwall::gpu::ResolvePsoCompilerGuardForRun(false, "off").enabled == 0);
+        // An independent probe of the high-performance adapter names the class
+        // the hardware slot must answer, so a single shared cache warmed by the
+        // WARP call above would fail here on any host with a named GPU.
+        IDXGIFactory4* factory = nullptr;
+        AdapterVendorClass expected_hardware = AdapterVendorClass::kUnknown;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory != nullptr) {
+            IDXGIAdapter1* adapter = nullptr;
+            IDXGIFactory6* factory6 = nullptr;
+            if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory6))) && factory6 != nullptr) {
+                factory6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                     IID_PPV_ARGS(&adapter));
+                factory6->Release();
+            }
+            if (adapter == nullptr) factory->EnumAdapters1(0, &adapter);
+            if (adapter != nullptr) {
+                DXGI_ADAPTER_DESC1 desc{};
+                if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+                    (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0) {
+                    expected_hardware = VendorClassFromId(desc.VendorId);
+                }
+                adapter->Release();
+            }
+            factory->Release();
+        }
+        SX_CHECK(hardware.vendor == expected_hardware);
+    }
+#endif
     // ---- Issue #525: only the access-violation class is caught ----
     SX_CHECK(BwPsoGuardHandlesCode(0xC0000005u) == 1);
     SX_CHECK(BwPsoGuardHandlesCode(0xC0000006u) == 1);

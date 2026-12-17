@@ -209,10 +209,12 @@ extern "C" int32_t BW_PSO_SEH_CALL BwPsoGuardHandlesCode(uint32_t exception_code
     return exception_code == 0xC0000005u || exception_code == 0xC0000006u ? 1 : 0;
 }
 
-extern "C" BwPsoGuardPolicy BW_PSO_SEH_CALL BwPsoGuardPolicyFromValue(int32_t is_amd,
-                                                                     const char* value) {
+extern "C" BwPsoGuardPolicy BW_PSO_SEH_CALL BwPsoGuardPolicyFromValue(const char* value) {
+    // Auto is on for every adapter vendor. The guard caught driver compiler
+    // faults on every vendor before issue #525, and the issue asked for an
+    // override switch on top of the default, not for a vendor cut.
     BwPsoGuardPolicy policy{};
-    policy.enabled = is_amd != 0 ? 1 : 0;
+    policy.enabled = 1;
     if (value == nullptr || value[0] == '\0') return policy;
     if (MatchesWord(value, "on") || MatchesWord(value, "1") || MatchesWord(value, "true") ||
         MatchesWord(value, "yes")) {

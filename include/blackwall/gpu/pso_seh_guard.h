@@ -87,19 +87,20 @@ typedef long(BW_PSO_SEH_CALL* BwPsoCompileBody)(void* context);
 // EXCEPTION_IN_PAGE_ERROR). Any other code is left to outer handlers.
 int32_t BW_PSO_SEH_CALL BwPsoGuardHandlesCode(uint32_t exception_code);
 
-// The guard policy for one adapter and one raw value of the guard switch. A
-// non-zero `is_amd` says the active adapter is AMD. Unset, empty, `auto` and an
-// unparseable value resolve to auto: on for AMD, off otherwise. `on`/`1`/
-// `true`/`yes` and `off`/`0`/`false`/`no` override the adapter, in any case.
-// `unparseable` reports a value that was none of those words and behaved as
-// auto. Pure: no environment read, no logging.
+// The guard policy for one raw value of the guard switch. Unset, empty, `auto`
+// and an unparseable value resolve to auto: on for every adapter vendor, AMD
+// and non-AMD alike, because the access-violation class the guard contains is a
+// driver compiler hazard on every vendor and the guard was on for every vendor
+// before issue #525. `on`/`1`/`true`/`yes` and `off`/`0`/`false`/`no` override
+// it, in any case. `unparseable` reports a value that was none of those words
+// and behaved as auto. Pure: no environment read, no logging.
 typedef struct BwPsoGuardPolicy {
     int32_t enabled;
     int32_t from_environment;
     int32_t unparseable;
 } BwPsoGuardPolicy;
 
-BwPsoGuardPolicy BW_PSO_SEH_CALL BwPsoGuardPolicyFromValue(int32_t is_amd, const char* value);
+BwPsoGuardPolicy BW_PSO_SEH_CALL BwPsoGuardPolicyFromValue(const char* value);
 
 // Runs `body(context)` under the guard. A fault is logged to stderr once per
 // distinct faulting address, recorded for `BwPsoGuardFaultAt`, and answered with

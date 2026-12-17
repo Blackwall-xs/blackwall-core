@@ -151,7 +151,11 @@ public:
     PipelineCompileJobGate(const PipelineCompileJobGate&) = delete;
     PipelineCompileJobGate& operator=(const PipelineCompileJobGate&) = delete;
 
-    // Blocks until one of the `cap()` slots is free, then takes it.
+    // Blocks until one of the `cap()` slots is free, then takes it. A caller
+    // that must release even when a structured exception unwinds through it
+    // (the shim's guarded compile passes non-access-violation exceptions on)
+    // calls Acquire/Release directly inside a `__finally`, because a C++
+    // destructor-held slot does not run during SEH unwinding under /EHsc.
     void Acquire();
     void Release();
 
@@ -169,18 +173,6 @@ private:
     uint32_t peak_ = 0;
     uint64_t acquisitions_ = 0;
     uint64_t contended_ = 0;
-};
-
-// Holds one slot of a gate for the duration of a driver compile.
-class PipelineCompileJobSlot {
-public:
-    explicit PipelineCompileJobSlot(PipelineCompileJobGate& gate) : gate_(gate) { gate_.Acquire(); }
-    ~PipelineCompileJobSlot() { gate_.Release(); }
-    PipelineCompileJobSlot(const PipelineCompileJobSlot&) = delete;
-    PipelineCompileJobSlot& operator=(const PipelineCompileJobSlot&) = delete;
-
-private:
-    PipelineCompileJobGate& gate_;
 };
 
 // The worker plan of one warm-up burst. The request (0 means the machine's own
@@ -328,10 +320,13 @@ std::vector<PipelineBookEntry> WarmupShard(const std::vector<PipelineBookEntry>&
 // A warm start preloads what a previous run recorded, and the list grows with
 // every session. Keeping all of it would take the card room the world's own
 // copies are placed in, so preloading stops at six tenths of the card memory
-// budget and leaves the rest for on-demand loading. Two RAM headroom floors
-// guard the same decision: below the free physical or commit headroom floor no
-// more is preloaded whatever the card says. An unknown figure (zero) never stops
-// a preload.
+// budget and leaves the rest for on-demand loading. The card figure charged is
+// the book's `shader_bytes` proxy (console shader byte length), not a measured
+// driver PSO footprint. Two RAM headroom floors guard the same decision, with
+// the bytes already admitted by the run charged against both: below the free
+// physical or commit headroom floor no more is preloaded whatever the card says.
+// An unknown figure (zero) never stops a preload. The ceiling is one per process:
+// in a sharded warm-up each process applies its own six tenths.
 
 enum class PreloadStopReason : uint8_t {
     kNone = 0,
