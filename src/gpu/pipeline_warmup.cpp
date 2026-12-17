@@ -1,12 +1,19 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// std::getenv is the switch reader the rest of the tree uses; MSVC marks it
+// deprecated without this, which this file's warning policy turns into an error.
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/gpu/pipeline_warmup.h"
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <string>
 #include <vector>
 
 #include "blackwall/gpu/shader_ir.h"
@@ -33,7 +40,32 @@ bool ReadBlob(const std::filesystem::path& path, std::vector<uint8_t>& out) {
 WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     WarmupSummary summary;
     const std::filesystem::path directory(options.book_directory);
-    PipelineWorkerPool pool(options.workers, options.wait_ms);
+    // Issue #525: the startup warm-up burst gets a RAM-bounded worker plan,
+    // capped by the in-flight compile job cap. A machine whose numbers cannot be
+    // read falls to the smallest safe band, as the pool's own sizing does.
+    const std::string job_cap_name(kCompileJobCapEnvVar);
+    const uint32_t job_cap = CompileJobCapFromValue(std::getenv(job_cap_name.c_str()));
+    const PipelinePoolMachine machine = QueryPipelinePoolMachine();
+    const WarmupWorkerPlan plan = PlanWarmupWorkers(options.workers, machine.logical_processors,
+                                                    machine.physical_ram_bytes, job_cap);
+    std::fprintf(stderr,
+                 "[Blackwall][warmup] compile-job plan: workers=%u requested=%u machine=%u "
+                 "ram_cap=%u job_cap=%u\n",
+                 plan.workers, plan.requested, plan.machine_workers, plan.ram_cap_workers,
+                 plan.job_cap);
+    // Issue #525: the warm-start preload ceiling. Six tenths of the card memory
+    // budget, with the RAM and commit headroom floors kept; the rest of the
+    // book loads on demand.
+    const std::string tenths_name(kPreloadCardTenthsEnvVar);
+    const std::string floor_name(kPreloadRamFloorEnvVar);
+    PreloadCeilingLimits limits;
+    limits.card_tenths = PreloadCardTenthsFromValue(std::getenv(tenths_name.c_str()));
+    limits.ram_floor_bytes = PreloadRamFloorBytesFromValue(std::getenv(floor_name.c_str()));
+    WarmStartPreloadCeiling ceiling(limits, options.preload_memory);
+    std::fprintf(stderr, "[Blackwall][warmup] warm-start preload ceiling: %s\n",
+                 ceiling.Describe().c_str());
+    std::fflush(stderr);
+    PipelineWorkerPool pool(plan.workers, options.wait_ms);
     // The journal a previous run wrote is loaded first, so a state it already
     // found bad is skipped before this process pays to find out again.
     pool.LoadJournal(
@@ -72,7 +104,13 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
         return Status::Ok();
     };
 
-    summary.report = WarmPipelineShard(shard, pool, options.dry_run ? nullptr : compile);
+    summary.report = WarmPipelineShard(shard, pool, options.dry_run ? nullptr : compile, &ceiling);
+    // The final ceiling line: what the ceiling actually admitted, deferred and
+    // stopped on, so a caller that embeds the warm-up sees the outcome and not
+    // only the plan printed before any admission.
+    std::fprintf(stderr, "[Blackwall][warmup] warm-start preload ceiling: %s\n",
+                 ceiling.Describe().c_str());
+    std::fflush(stderr);
     summary.skipped_no_blob = skipped_no_blob.load(std::memory_order_relaxed);
     summary.shaders_translated = shaders.load(std::memory_order_relaxed);
     summary.translated_bytes = bytes.load(std::memory_order_relaxed);

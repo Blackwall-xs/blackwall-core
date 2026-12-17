@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <vector>
 
 #include "blackwall/core/status.h"
@@ -90,5 +91,48 @@ struct ControlFlow {
 /// place the lowering gives up on control flow, so a caller sees a stated
 /// reason rather than a module the DXIL validator later rejects.
 Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flow);
+
+/// The most passes the literal-counted exemption follows a count for (issue
+/// #527): a loop that would reach its bound only after more passes than this
+/// keeps the stage-scaled guard, so a huge literal bound is never accepted.
+inline constexpr uint32_t kMaxLiteralCountedPasses = 1u << 20;
+
+/// The literal-counted loop test (issue #527), prepared once per lifted
+/// program: the value-to-definition map it reads is built in the constructor
+/// and reused for every loop of that program.
+class LiteralCountedLookup {
+public:
+    explicit LiteralCountedLookup(const IrProgram& program);
+    ~LiteralCountedLookup();
+    LiteralCountedLookup(const LiteralCountedLookup&) = delete;
+    LiteralCountedLookup& operator=(const LiteralCountedLookup&) = delete;
+
+    /// Whether `loop` is literal-counted and can be left off the stage-scaled
+    /// cap.  The shape must prove its own termination: one back edge; a scalar
+    /// header phi whose entry value on every entry edge is a literal constant;
+    /// a latch that advances that counter by a nonzero constant add
+    /// (`s_add_u32` or `s_add_i32`; `s_sub_*` is not accepted); and an ordering
+    /// scalar compare (`s_cmp_{gt,ge,lt,le}_{i,u}32`) of the counter against a
+    /// literal or loop-invariant scalar constant, in the loop header or the
+    /// latch, whose SCC drives that block's branch with one arm inside the loop
+    /// and one arm outside.  The entry value, the step and the compare
+    /// direction must agree so the bound is reached in at most
+    /// `kMaxLiteralCountedPasses` passes.  A runtime-initialised counter, a
+    /// non-constant bound, a literal start on the far side of the bound that
+    /// only exits on wrap, and a huge literal bound all stay capped.
+    bool Qualifies(const LoopRegion& loop) const;
+
+    struct Definition {
+        size_t block = 0;
+        const IrInst* inst = nullptr;
+    };
+
+private:
+    const IrProgram* program_ = nullptr;
+    std::unordered_map<Value, Definition> definitions_;
+};
+
+/// Convenience wrapper for a single query: builds the map and asks once.
+bool LoopIsLiteralCounted(const IrProgram& program, const LoopRegion& loop);
 
 }  // namespace blackwall::rdna2

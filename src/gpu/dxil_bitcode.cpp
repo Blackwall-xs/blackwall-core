@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace blackwall::dxil {
 
@@ -853,158 +855,179 @@ size_t BitcodeModule::Optimize() {
     };
 
     size_t changes = 0;
+    // The outer round repeats the pass sequence at most 32 times and each
+    // pass's own fixed-point loop at most 64; a module that has not settled
+    // within both bounds keeps what those passes left rather than looping.
     for (int round = 0; round < 32; ++round) {
         bool progress = false;
 
         // ---- 1. CFG cleanup: the blocks no path from the entry reaches ----
-        const std::vector<uint8_t> reachable = reachable_blocks();
-        for (size_t b = 0; b < blocks_.size(); ++b) {
-            if (reachable[b] != 0u || dropped_[b] != 0u) continue;
-            // A dropped block keeps no instructions and no edges: nothing it
-            // held can be reached, so its contents are dead by definition.
-            BlockDef& blk = blocks_[b];
-            if (!blk.phis.empty() || !blk.body.empty() || blk.term.has_value()) {
-                blk.phis.clear();
-                blk.body.clear();
-                blk.term = Term::Ret();
-                dropped_[b] = 1u;
-                ++changes;
-                progress = true;
-            }
-        }
-        // The predecessor list of every reachable block, from the edges that
-        // are really there.
-        std::vector<std::vector<size_t>> preds(blocks_.size());
-        for (size_t b = 0; b < blocks_.size(); ++b) {
-            if (dropped_[b] != 0u) continue;
-            for (size_t s : succs_of(b)) preds[s].push_back(b);
-        }
-        // Phi edges that name a block that is no longer there go with it.
-        for (size_t b = 0; b < blocks_.size(); ++b) {
-            if (dropped_[b] != 0u) continue;
-            for (uint32_t pi : blocks_[b].phis) {
-                auto& inc = insts_[pi].phi_in;
-                const size_t before = inc.size();
-                inc.erase(std::remove_if(inc.begin(), inc.end(), [&](const auto& pair) {
-                              return pair.second >= blocks_.size() ||
-                                     dropped_[pair.second] != 0u ||
-                                     reachable[pair.second] == 0u;
-                          }),
-                          inc.end());
-                if (inc.size() != before) {
+        // Each pass runs in its own fixed-point loop; the outer round repeats
+        // the sequence until a full round changes nothing.
+        for (int inner = 0; inner < 64; ++inner) {
+            const size_t pass_before = changes;
+            const std::vector<uint8_t> reachable = reachable_blocks();
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (reachable[b] != 0u || dropped_[b] != 0u) continue;
+                // A dropped block keeps no instructions and no edges: nothing it
+                // held can be reached, so its contents are dead by definition.
+                BlockDef& blk = blocks_[b];
+                if (!blk.phis.empty() || !blk.body.empty() || blk.term.has_value()) {
+                    blk.phis.clear();
+                    blk.body.clear();
+                    blk.term = Term::Ret();
+                    dropped_[b] = 1u;
                     ++changes;
                     progress = true;
                 }
             }
-        }
+            // The predecessor list of every reachable block, from the edges that
+            // are really there.
+            std::vector<std::vector<size_t>> preds(blocks_.size());
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                for (size_t s : succs_of(b)) preds[s].push_back(b);
+            }
+            // Phi edges that name a block that is no longer there go with it.
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                for (uint32_t pi : blocks_[b].phis) {
+                    auto& inc = insts_[pi].phi_in;
+                    const size_t before = inc.size();
+                    inc.erase(std::remove_if(inc.begin(), inc.end(), [&](const auto& pair) {
+                                  return pair.second >= blocks_.size() ||
+                                         dropped_[pair.second] != 0u ||
+                                         reachable[pair.second] == 0u;
+                              }),
+                              inc.end());
+                    if (inc.size() != before) {
+                        ++changes;
+                        progress = true;
+                    }
+                }
+            }
 
+            if (changes == pass_before) break;
+        }
         // ---- 2. Folding over the instructions that are left ----
-        for (size_t b = 0; b < blocks_.size(); ++b) {
-            if (dropped_[b] != 0u) continue;
-            auto& blk = blocks_[b];
-            for (uint32_t id : blk.body) {
-                if (folded_[id] != 0u) continue;
-                V replacement{};
-                if (fold(insts_[id], replacement)) {
-                    subst[id] = resolve(replacement);
-                    folded_[id] = 1u;
-                    ++changes;
-                    progress = true;
+        for (int inner = 0; inner < 64; ++inner) {
+            const size_t pass_before = changes;
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                auto& blk = blocks_[b];
+                for (uint32_t id : blk.body) {
+                    if (folded_[id] != 0u) continue;
+                    V replacement{};
+                    if (fold(insts_[id], replacement)) {
+                        subst[id] = resolve(replacement);
+                        folded_[id] = 1u;
+                        ++changes;
+                        progress = true;
+                    }
                 }
             }
-        }
 
+            if (changes == pass_before) break;
+        }
         // ---- 3. Phis that reduce to one value ----
-        for (size_t b = 0; b < blocks_.size(); ++b) {
-            if (dropped_[b] != 0u) continue;
-            for (uint32_t pi : blocks_[b].phis) {
-                if (folded_[pi] != 0u) continue;
-                const auto& inc = insts_[pi].phi_in;
-                V candidate{};
-                bool ok = false;
-                if (inc.size() == 1u) {
-                    candidate = resolve(inc[0].first);
-                    ok = true;
-                } else if (!inc.empty()) {
-                    // The loop-carried self reference (and any other repeated
-                    // value) leaves one distinct incoming value.
-                    V distinct{};
-                    bool two = false;
-                    for (const auto& [v, _] : inc) {
-                        const V r = resolve(v);
-                        if (r == V::Inst(pi)) continue;
-                        if (!ok) {
-                            distinct = r;
-                            ok = true;
-                        } else if (distinct != r) {
-                            two = true;
-                            break;
+        for (int inner = 0; inner < 64; ++inner) {
+            const size_t pass_before = changes;
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                for (uint32_t pi : blocks_[b].phis) {
+                    if (folded_[pi] != 0u) continue;
+                    const auto& inc = insts_[pi].phi_in;
+                    V candidate{};
+                    bool ok = false;
+                    if (inc.size() == 1u) {
+                        candidate = resolve(inc[0].first);
+                        ok = true;
+                    } else if (!inc.empty()) {
+                        // The loop-carried self reference (and any other repeated
+                        // value) leaves one distinct incoming value.
+                        V distinct{};
+                        bool two = false;
+                        for (const auto& [v, _] : inc) {
+                            const V r = resolve(v);
+                            if (r == V::Inst(pi)) continue;
+                            if (!ok) {
+                                distinct = r;
+                                ok = true;
+                            } else if (distinct != r) {
+                                two = true;
+                                break;
+                            }
                         }
+                        if (two) ok = false;
+                        candidate = distinct;
                     }
-                    if (two) ok = false;
-                    candidate = distinct;
-                }
-                if (ok) {
-                    subst[pi] = candidate;
-                    folded_[pi] = 1u;
-                    ++changes;
-                    progress = true;
+                    if (ok) {
+                        subst[pi] = candidate;
+                        folded_[pi] = 1u;
+                        ++changes;
+                        progress = true;
+                    }
                 }
             }
-        }
 
+            if (changes == pass_before) break;
+        }
         // ---- 4. Branches whose condition is known ----
-        // Folding a branch away takes an edge into one of its targets with it,
-        // and the phis in that target kept an entry per incoming edge: left
-        // behind, they would outnumber the block's predecessors, which is an
-        // invalid module ("PHINode should have one entry for each predecessor of
-        // its parent basic block").  `keep` is how many of the edges from `from`
-        // into `to` are still there.
-        auto drop_edges = [&](size_t from, size_t to, size_t keep) {
-            if (to >= blocks_.size() || dropped_[to] != 0u) return;
-            for (uint32_t pi : blocks_[to].phis) {
-                auto& inc = insts_[pi].phi_in;
-                std::vector<std::pair<V, size_t>> kept;
-                kept.reserve(inc.size());
-                size_t seen = 0;
-                for (const auto& pair : inc) {
-                    if (pair.second == from) {
-                        ++seen;
-                        if (seen > keep) continue;
+        for (int inner = 0; inner < 64; ++inner) {
+            const size_t pass_before = changes;
+            // Folding a branch away takes an edge into one of its targets with it,
+            // and the phis in that target kept an entry per incoming edge: left
+            // behind, they would outnumber the block's predecessors, which is an
+            // invalid module ("PHINode should have one entry for each predecessor of
+            // its parent basic block").  `keep` is how many of the edges from `from`
+            // into `to` are still there.
+            auto drop_edges = [&](size_t from, size_t to, size_t keep) {
+                if (to >= blocks_.size() || dropped_[to] != 0u) return;
+                for (uint32_t pi : blocks_[to].phis) {
+                    auto& inc = insts_[pi].phi_in;
+                    std::vector<std::pair<V, size_t>> kept;
+                    kept.reserve(inc.size());
+                    size_t seen = 0;
+                    for (const auto& pair : inc) {
+                        if (pair.second == from) {
+                            ++seen;
+                            if (seen > keep) continue;
+                        }
+                        kept.push_back(pair);
                     }
-                    kept.push_back(pair);
+                    if (kept.size() != inc.size()) {
+                        inc = std::move(kept);
+                        ++changes;
+                        progress = true;
+                    }
                 }
-                if (kept.size() != inc.size()) {
-                    inc = std::move(kept);
+            };
+            for (size_t b = 0; b < blocks_.size(); ++b) {
+                if (dropped_[b] != 0u) continue;
+                auto& blk = blocks_[b];
+                if (!blk.term.has_value() || blk.term->kind != Term::Kind::CondBr) continue;
+                const V cond = resolve(blk.term->cond);
+                uint64_t c = 0;
+                if (blk.term->target == blk.term->false_target) {
+                    // Both arms name the same block, so one edge of the pair goes.
+                    drop_edges(b, blk.term->target, 1u);
+                    blk.term = Term::Br(blk.term->target);
                     ++changes;
                     progress = true;
+                } else if (int_const(cond, c)) {
+                    const size_t taken = (c != 0u) ? blk.term->target : blk.term->false_target;
+                    const size_t untaken = (c != 0u) ? blk.term->false_target : blk.term->target;
+                    drop_edges(b, untaken, 0u);
+                    blk.term = Term::Br(taken);
+                    ++changes;
+                    progress = true;
+                } else {
+                    blk.term->cond = cond;
                 }
             }
-        };
-        for (size_t b = 0; b < blocks_.size(); ++b) {
-            if (dropped_[b] != 0u) continue;
-            auto& blk = blocks_[b];
-            if (!blk.term.has_value() || blk.term->kind != Term::Kind::CondBr) continue;
-            const V cond = resolve(blk.term->cond);
-            uint64_t c = 0;
-            if (blk.term->target == blk.term->false_target) {
-                // Both arms name the same block, so one edge of the pair goes.
-                drop_edges(b, blk.term->target, 1u);
-                blk.term = Term::Br(blk.term->target);
-                ++changes;
-                progress = true;
-            } else if (int_const(cond, c)) {
-                const size_t taken = (c != 0u) ? blk.term->target : blk.term->false_target;
-                const size_t untaken = (c != 0u) ? blk.term->false_target : blk.term->target;
-                drop_edges(b, untaken, 0u);
-                blk.term = Term::Br(taken);
-                ++changes;
-                progress = true;
-            } else {
-                blk.term->cond = cond;
-            }
-        }
 
+            if (changes == pass_before) break;
+        }
         // ---- Rewrite every use of a folded value ----
         if (progress) {
             for (size_t b = 0; b < blocks_.size(); ++b) {
@@ -1027,73 +1050,77 @@ size_t BitcodeModule::Optimize() {
         }
 
         // ---- 4. Dead code elimination ----
-        // The roots are the instructions whose result can be observed: a store,
-        // an atomic, a compare-exchange, a load and every call (which is where
-        // the barriers, the wave operations, the resource reads and the stage's
-        // outputs live), plus the condition a terminator reads.  Everything
-        // that only feeds other pure instructions is removed.
-        {
-            std::vector<uint8_t> live(insts_.size(), 0u);
-            std::vector<uint32_t> work;
-            auto mark = [&](V v) {
-                if (v.kind != V::Kind::Inst) return;
-                if (live[v.id] != 0u) return;
-                live[v.id] = 1u;
-                work.push_back(v.id);
-            };
-            for (size_t b = 0; b < blocks_.size(); ++b) {
-                if (dropped_[b] != 0u) continue;
-                const auto& blk = blocks_[b];
-                for (uint32_t id : blk.body) {
-                    const auto kind = insts_[id].kind;
-                    if (kind == InstDef::Kind::Store || kind == InstDef::Kind::AtomicRmw ||
-                        kind == InstDef::Kind::CmpXchg || kind == InstDef::Kind::Load ||
-                        kind == InstDef::Kind::Call) {
-                        mark(V::Inst(id));
+        for (int inner = 0; inner < 64; ++inner) {
+            const size_t pass_before = changes;
+            // The roots are the instructions whose result can be observed: a store,
+            // an atomic, a compare-exchange, a load and every call (which is where
+            // the barriers, the wave operations, the resource reads and the stage's
+            // outputs live), plus the condition a terminator reads.  Everything
+            // that only feeds other pure instructions is removed.
+            {
+                std::vector<uint8_t> live(insts_.size(), 0u);
+                std::vector<uint32_t> work;
+                auto mark = [&](V v) {
+                    if (v.kind != V::Kind::Inst) return;
+                    if (live[v.id] != 0u) return;
+                    live[v.id] = 1u;
+                    work.push_back(v.id);
+                };
+                for (size_t b = 0; b < blocks_.size(); ++b) {
+                    if (dropped_[b] != 0u) continue;
+                    const auto& blk = blocks_[b];
+                    for (uint32_t id : blk.body) {
+                        const auto kind = insts_[id].kind;
+                        if (kind == InstDef::Kind::Store || kind == InstDef::Kind::AtomicRmw ||
+                            kind == InstDef::Kind::CmpXchg || kind == InstDef::Kind::Load ||
+                            kind == InstDef::Kind::Call) {
+                            mark(V::Inst(id));
+                        }
+                    }
+                    if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
+                        mark(blk.term->cond);
                     }
                 }
-                if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
-                    mark(blk.term->cond);
+                while (!work.empty()) {
+                    const uint32_t i = work.back();
+                    work.pop_back();
+                    for (const V& a : insts_[i].args) mark(a);
+                    for (const auto& [v, _] : insts_[i].phi_in) mark(v);
+                }
+                for (size_t b = 0; b < blocks_.size(); ++b) {
+                    if (dropped_[b] != 0u) continue;
+                    auto& blk = blocks_[b];
+                    const size_t phis_before = blk.phis.size();
+                    blk.phis.erase(std::remove_if(blk.phis.begin(), blk.phis.end(),
+                                                  [&](uint32_t pi) { return live[pi] == 0u; }),
+                                   blk.phis.end());
+                    if (blk.phis.size() != phis_before) {
+                        changes += phis_before - blk.phis.size();
+                        progress = true;
+                    }
+                    const size_t body_before = blk.body.size();
+                    blk.body.erase(std::remove_if(blk.body.begin(), blk.body.end(),
+                                                  [&](uint32_t id) {
+                                                      const auto kind = insts_[id].kind;
+                                                      const bool pure =
+                                                          kind == InstDef::Kind::Bin ||
+                                                          kind == InstDef::Kind::Cast ||
+                                                          kind == InstDef::Kind::Cmp ||
+                                                          kind == InstDef::Kind::Select ||
+                                                          kind == InstDef::Kind::Extract ||
+                                                          kind == InstDef::Kind::Gep;
+                                                      return pure && live[id] == 0u;
+                                                  }),
+                                   blk.body.end());
+                    if (blk.body.size() != body_before) {
+                        changes += body_before - blk.body.size();
+                        progress = true;
+                    }
                 }
             }
-            while (!work.empty()) {
-                const uint32_t i = work.back();
-                work.pop_back();
-                for (const V& a : insts_[i].args) mark(a);
-                for (const auto& [v, _] : insts_[i].phi_in) mark(v);
-            }
-            for (size_t b = 0; b < blocks_.size(); ++b) {
-                if (dropped_[b] != 0u) continue;
-                auto& blk = blocks_[b];
-                const size_t phis_before = blk.phis.size();
-                blk.phis.erase(std::remove_if(blk.phis.begin(), blk.phis.end(),
-                                              [&](uint32_t pi) { return live[pi] == 0u; }),
-                               blk.phis.end());
-                if (blk.phis.size() != phis_before) {
-                    changes += phis_before - blk.phis.size();
-                    progress = true;
-                }
-                const size_t body_before = blk.body.size();
-                blk.body.erase(std::remove_if(blk.body.begin(), blk.body.end(),
-                                              [&](uint32_t id) {
-                                                  const auto kind = insts_[id].kind;
-                                                  const bool pure =
-                                                      kind == InstDef::Kind::Bin ||
-                                                      kind == InstDef::Kind::Cast ||
-                                                      kind == InstDef::Kind::Cmp ||
-                                                      kind == InstDef::Kind::Select ||
-                                                      kind == InstDef::Kind::Extract ||
-                                                      kind == InstDef::Kind::Gep;
-                                                  return pure && live[id] == 0u;
-                                              }),
-                               blk.body.end());
-                if (blk.body.size() != body_before) {
-                    changes += body_before - blk.body.size();
-                    progress = true;
-                }
-            }
-        }
 
+            if (changes == pass_before) break;
+        }
         if (!progress) break;
     }
     // The fixpoint folds uses away; a `dx.op` declaration whose last use a
@@ -1101,6 +1128,562 @@ size_t BitcodeModule::Optimize() {
     // function ... is unused"), so the finalisation sweeps those declarations
     // before the module is written.
     changes += SweepUnusedDeclarations();
+    return changes;
+}
+
+size_t BitcodeModule::NormalizeLoopShape(LoopShapeReport* report) {
+    auto live = [&](size_t b) {
+        return b < blocks_.size() && (b >= dropped_.size() || dropped_[b] == 0u);
+    };
+    // Materialise the function bodies so every block this pass creates joins
+    // the same body as the blocks it comes from; the writer's fallback layout
+    // is the same mapping, written down.
+    func_bodies_ = FunctionBodies();
+    auto body_of = [&](size_t b) -> uint32_t {
+        for (const auto& [func, members] : func_bodies_) {
+            if (std::find(members.begin(), members.end(), b) != members.end()) return func;
+        }
+        return UINT32_MAX;
+    };
+    auto new_block_for = [&](size_t ref) -> size_t {
+        const size_t nb = NewBlock();
+        const uint32_t func = body_of(ref);
+        if (func != UINT32_MAX) {
+            for (auto& [f, members] : func_bodies_) {
+                if (f == func) {
+                    members.push_back(nb);
+                    break;
+                }
+            }
+        }
+        return nb;
+    };
+    auto succs_of = [&](size_t b) -> std::vector<size_t> {
+        std::vector<size_t> s;
+        if (!live(b) || !blocks_[b].term.has_value()) return s;
+        const auto& t = *blocks_[b].term;
+        if (t.kind == Term::Kind::Br) {
+            if (t.target < blocks_.size()) s.push_back(t.target);
+        } else if (t.kind == Term::Kind::CondBr) {
+            if (t.target < blocks_.size()) s.push_back(t.target);
+            if (t.false_target < blocks_.size()) s.push_back(t.false_target);
+        }
+        return s;
+    };
+    struct LoopInfo {
+        size_t header = 0;
+        std::vector<size_t> latches;
+        std::vector<size_t> body;
+    };
+    const auto compute_loops = [&](const std::vector<size_t>& members) {
+        std::vector<LoopInfo> loops;
+        if (members.empty()) return loops;
+        const size_t n = members.size();
+        std::vector<size_t> local_of(blocks_.size(), SIZE_MAX);
+        for (size_t i = 0; i < n; ++i) local_of[members[i]] = i;
+        std::vector<std::vector<size_t>> succ(n), pred(n);
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t s : succs_of(members[i])) {
+                if (s < local_of.size() && local_of[s] != SIZE_MAX) {
+                    succ[i].push_back(local_of[s]);
+                    pred[local_of[s]].push_back(i);
+                }
+            }
+        }
+        // Reverse postorder from the body's entry block.
+        std::vector<uint8_t> seen(n, 0u);
+        std::vector<size_t> post;
+        std::vector<std::pair<size_t, size_t>> stack{{0, 0}};
+        seen[0] = 1u;
+        while (!stack.empty()) {
+            auto& top = stack.back();
+            if (top.second < succ[top.first].size()) {
+                const size_t nxt = succ[top.first][top.second++];
+                if (!seen[nxt]) {
+                    seen[nxt] = 1u;
+                    stack.emplace_back(nxt, 0);
+                }
+            } else {
+                post.push_back(top.first);
+                stack.pop_back();
+            }
+        }
+        std::vector<size_t> rpo(post.rbegin(), post.rend());
+        std::vector<int> rpo_pos(n, -1);
+        for (size_t i = 0; i < rpo.size(); ++i) rpo_pos[rpo[i]] = static_cast<int>(i);
+        std::vector<int> idom(n, -1);
+        idom[0] = 0;
+        auto intersect = [&](int a, int b) {
+            while (a != b) {
+                while (rpo_pos[a] > rpo_pos[b]) a = idom[a];
+                while (rpo_pos[b] > rpo_pos[a]) b = idom[b];
+            }
+            return a;
+        };
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (size_t u : rpo) {
+                if (u == 0) continue;
+                int new_idom = -1;
+                for (size_t p : pred[u]) {
+                    if (idom[p] == -1) continue;
+                    new_idom = (new_idom == -1) ? static_cast<int>(p)
+                                                : intersect(static_cast<int>(p), new_idom);
+                }
+                if (new_idom != -1 && idom[u] != new_idom) {
+                    idom[u] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+        auto dominates = [&](size_t a, size_t b) {
+            if (a >= n || b >= n || idom[a] == -1 || idom[b] == -1) return false;
+            int cur = static_cast<int>(b);
+            for (size_t guard = 0; guard <= n; ++guard) {
+                if (cur == static_cast<int>(a)) return true;
+                if (cur == 0 || idom[cur] == -1 || idom[cur] == cur) break;
+                cur = idom[cur];
+            }
+            return false;
+        };
+        std::map<size_t, std::vector<size_t>> latches_of;
+        for (size_t u = 0; u < n; ++u) {
+            for (size_t v : succ[u]) {
+                if (dominates(v, u)) latches_of[v].push_back(u);
+            }
+        }
+        for (const auto& [header, latches] : latches_of) {
+            LoopInfo loop;
+            loop.header = members[header];
+            std::vector<uint8_t> in_body(n, 0u);
+            in_body[header] = 1u;
+            std::vector<size_t> work;
+            for (size_t l : latches) {
+                loop.latches.push_back(members[l]);
+                if (!in_body[l]) {
+                    in_body[l] = 1u;
+                    work.push_back(l);
+                }
+            }
+            while (!work.empty()) {
+                const size_t x = work.back();
+                work.pop_back();
+                for (size_t p : pred[x]) {
+                    if (p == header || in_body[p] != 0u || !dominates(header, p)) continue;
+                    in_body[p] = 1u;
+                    work.push_back(p);
+                }
+            }
+            for (size_t i = 0; i < n; ++i) {
+                if (in_body[i] != 0u) loop.body.push_back(members[i]);
+            }
+            std::sort(loop.body.begin(), loop.body.end());
+            std::sort(loop.latches.begin(), loop.latches.end());
+            loops.push_back(std::move(loop));
+        }
+        std::sort(loops.begin(), loops.end(), [](const LoopInfo& a, const LoopInfo& b) {
+            return a.body.size() < b.body.size();
+        });
+        return loops;
+    };
+    auto in_vec = [](const std::vector<size_t>& v, size_t b) {
+        return std::find(v.begin(), v.end(), b) != v.end();
+    };
+    size_t changes = 0;
+    for (int round = 0; round < 256; ++round) {
+        // 1. One return block per function body: within a body, every Ret
+        // terminator becomes a branch to one fresh block that returns.  A hull
+        // program's entry and patch constant function are separate bodies, so
+        // each gets its own return block and no Ret is retargeted into another
+        // body (the writer forbids cross-body branches).
+        bool merged_return = false;
+        for (const auto& [func, members] : func_bodies_) {
+            (void)func;
+            std::vector<size_t> rets;
+            for (size_t b : members) {
+                if (!live(b) || !blocks_[b].term.has_value()) continue;
+                if (blocks_[b].term->kind == Term::Kind::Ret) rets.push_back(b);
+            }
+            if (rets.size() <= 1u) continue;
+            const size_t ret_block = new_block_for(rets.front());
+            Terminate(ret_block, Term::Ret());
+            for (size_t r : rets) Terminate(r, Term::Br(ret_block));
+            ++changes;
+            merged_return = true;
+            break;
+        }
+        if (merged_return) continue;
+        bool acted = false;
+        for (const auto& [func, members] : func_bodies_) {
+            // Copied out of the range binding so the lambdas below capture a
+            // plain value (structured bindings are awkward to capture).
+            const uint32_t body_func = func;
+            const std::vector<LoopInfo> loops = compute_loops(members);
+            for (const LoopInfo& loop : loops) {
+                if (loop.latches.size() <= 1u) continue;
+                // 2. One latch: a fresh block joins the values every old latch
+                // handed the header and becomes the header's only back edge.
+                const size_t header = loop.header;
+                const size_t latch = new_block_for(header);
+                const std::vector<uint32_t> header_phis = blocks_[header].phis;
+                for (uint32_t pi : header_phis) {
+                    if (pi >= insts_.size()) continue;
+                    const Ty hty = insts_[pi].ty;
+                    const V np = EmitPhi(latch, hty);
+                    std::vector<std::pair<V, size_t>> np_in;
+                    std::vector<std::pair<V, size_t>> kept;
+                    for (const auto& [v, pred] : insts_[pi].phi_in) {
+                        if (in_vec(loop.latches, pred)) {
+                            np_in.emplace_back(v, pred);
+                        } else {
+                            kept.emplace_back(v, pred);
+                        }
+                    }
+                    for (size_t l : loop.latches) {
+                        bool found = false;
+                        for (const auto& [v, pred] : np_in) {
+                            (void)v;
+                            if (pred == l) found = true;
+                        }
+                        if (!found) np_in.emplace_back(Undef(hty), l);
+                    }
+                    kept.emplace_back(np, latch);
+                    insts_[pi].phi_in = std::move(kept);
+                    SetPhi(np, std::move(np_in));
+                }
+                Terminate(latch, Term::Br(header));
+                for (size_t l : loop.latches) {
+                    if (!live(l) || !blocks_[l].term.has_value()) continue;
+                    const Term t = *blocks_[l].term;
+                    if (t.kind == Term::Kind::Br) {
+                        if (t.target == header) Terminate(l, Term::Br(latch));
+                    } else if (t.kind == Term::Kind::CondBr) {
+                        const bool a = t.target == header;
+                        const bool b = t.false_target == header;
+                        if (a && b) {
+                            Terminate(l, Term::Br(latch));
+                        } else if (a) {
+                            Terminate(l, Term::CondBr(t.cond, latch, t.false_target));
+                        } else if (b) {
+                            Terminate(l, Term::CondBr(t.cond, t.target, latch));
+                        }
+                    }
+                }
+                ++changes;
+                acted = true;
+                break;
+            }
+            if (acted) break;
+            for (const LoopInfo& loop : loops) {
+                struct Edge {
+                    size_t from = 0;
+                    size_t to = 0;
+                    bool false_arm = false;
+                };
+                std::vector<Edge> edges;
+                for (size_t b : loop.body) {
+                    if (!live(b) || !blocks_[b].term.has_value()) continue;
+                    const Term& t = *blocks_[b].term;
+                    if (t.kind == Term::Kind::Br) {
+                        if (!in_vec(loop.body, t.target)) edges.push_back({b, t.target, false});
+                    } else if (t.kind == Term::Kind::CondBr) {
+                        if (!in_vec(loop.body, t.target)) edges.push_back({b, t.target, false});
+                        if (!in_vec(loop.body, t.false_target)) {
+                            edges.push_back({b, t.false_target, true});
+                        }
+                    }
+                }
+                {
+                    std::vector<size_t> distinct;
+                    for (const Edge& e : edges) {
+                        if (std::find(distinct.begin(), distinct.end(), e.to) == distinct.end()) {
+                            distinct.push_back(e.to);
+                        }
+                    }
+                    if (distinct.size() <= 1u) continue;
+                }
+                // 3. One exit block.  First collect the values defined inside
+                // the loop and read outside it, and the values the target phis
+                // take along each exit edge, from the graph as it stands.
+                std::unordered_map<uint32_t, size_t> def_block;
+                for (size_t b : loop.body) {
+                    for (uint32_t pi : blocks_[b].phis) def_block.emplace(pi, b);
+                    for (uint32_t id : blocks_[b].body) def_block.emplace(id, b);
+                }
+                const std::vector<Edge> original_edges = edges;
+                std::unordered_set<uint32_t> live_out;
+                std::vector<uint8_t> is_loop_block(blocks_.size(), 0u);
+                for (size_t b : loop.body) {
+                    if (b < is_loop_block.size()) is_loop_block[b] = 1u;
+                }
+                for (size_t b = 0; b < blocks_.size(); ++b) {
+                    if (!live(b) || b >= is_loop_block.size() || is_loop_block[b] != 0u) continue;
+                    auto note = [&](V v) {
+                        if (v.kind == V::Kind::Inst && def_block.find(v.id) != def_block.end()) {
+                            live_out.insert(v.id);
+                        }
+                    };
+                    const BlockDef& blk = blocks_[b];
+                    for (uint32_t id : blk.body) {
+                        if (id >= insts_.size()) continue;
+                        for (const V& a : insts_[id].args) note(a);
+                    }
+                    for (uint32_t pi : blk.phis) {
+                        if (pi >= insts_.size()) continue;
+                        for (const auto& [v, pred] : insts_[pi].phi_in) {
+                            if (pred < is_loop_block.size() && is_loop_block[pred] != 0u) {
+                                continue;  // handled by the target phis below
+                            }
+                            note(v);
+                        }
+                    }
+                    if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
+                        note(blk.term->cond);
+                    }
+                }
+                // Reachability stays inside this function body: rooted at the
+                // body's own entry block and walking only that body's live
+                // blocks, so a sibling body is never reached or counted as
+                // dominated from this one.
+                const size_t body_entry = members.empty() ? SIZE_MAX : members.front();
+                auto in_body = [&](size_t b) {
+                    for (const auto& [f, list] : func_bodies_) {
+                        if (f != body_func) continue;
+                        return std::find(list.begin(), list.end(), b) != list.end();
+                    }
+                    return false;
+                };
+                auto dominates_block = [&](size_t defb, size_t at) {
+                    if (defb == at) return true;
+                    if (body_entry == SIZE_MAX || !live(body_entry) ||
+                        !in_body(body_entry) || !in_body(at) || !live(at) ||
+                        !in_body(defb)) {
+                        return false;
+                    }
+                    std::vector<uint8_t> seen(blocks_.size(), 0u);
+                    std::vector<size_t> work{body_entry};
+                    seen[body_entry] = 1u;
+                    while (!work.empty()) {
+                        const size_t x = work.back();
+                        work.pop_back();
+                        if (x == defb) continue;
+                        for (size_t s : succs_of(x)) {
+                            if (s >= seen.size() || seen[s] || !in_body(s) ||
+                                !live(s)) {
+                                continue;
+                            }
+                            seen[s] = 1u;
+                            work.push_back(s);
+                        }
+                    }
+                    return at < seen.size() && seen[at] == 0u;
+                };
+                // Distinct targets and which exit edges go there.
+                std::vector<size_t> targets;
+                std::vector<size_t> target_of_edge;
+                for (const Edge& e : edges) {
+                    size_t ti = 0;
+                    for (; ti < targets.size(); ++ti) {
+                        if (targets[ti] == e.to) break;
+                    }
+                    if (ti == targets.size()) targets.push_back(e.to);
+                    target_of_edge.push_back(ti);
+                }
+                const size_t exit_block = new_block_for(loop.header);
+                // Redirect each exit edge, splitting a conditional branch whose
+                // two arms both leave the loop into two trampoline blocks so no
+                // block is the predecessor of the exit block twice.
+                std::vector<size_t> pred_of_edge(edges.size(), 0);
+                std::map<size_t, std::vector<size_t>> by_source;
+                for (size_t i = 0; i < edges.size(); ++i) by_source[edges[i].from].push_back(i);
+                for (const auto& [from, list] : by_source) {
+                    if (list.size() >= 2u) {
+                        std::vector<size_t> tramp;
+                        for (size_t k = 0; k < list.size(); ++k) {
+                            const size_t t = new_block_for(from);
+                            Terminate(t, Term::Br(exit_block));
+                            tramp.push_back(t);
+                            pred_of_edge[list[k]] = t;
+                        }
+                        const Term t = *blocks_[from].term;
+                        if (t.kind == Term::Kind::CondBr && tramp.size() >= 2u) {
+                            Terminate(from, Term::CondBr(t.cond, tramp[0], tramp[1]));
+                        }
+                    } else {
+                        const size_t i = list.front();
+                        const Edge& e = edges[i];
+                        pred_of_edge[i] = from;
+                        const Term t = *blocks_[from].term;
+                        if (t.kind == Term::Kind::Br) {
+                            Terminate(from, Term::Br(exit_block));
+                        } else if (t.kind == Term::Kind::CondBr) {
+                            if (e.false_arm) {
+                                Terminate(from, Term::CondBr(t.cond, t.target, exit_block));
+                            } else {
+                                Terminate(from, Term::CondBr(t.cond, exit_block, t.false_target));
+                            }
+                        }
+                    }
+                }
+                // Selector phi and dispatch chain back to the old targets.
+                std::vector<size_t> target_pred(targets.size(), exit_block);
+                V sel{};
+                if (targets.size() > 1u) {
+                    sel = EmitPhi(exit_block, Int(32));
+                    std::vector<std::pair<V, size_t>> sel_in;
+                    for (size_t i = 0; i < edges.size(); ++i) {
+                        sel_in.emplace_back(I32(static_cast<uint32_t>(target_of_edge[i])),
+                                            pred_of_edge[i]);
+                    }
+                    SetPhi(sel, std::move(sel_in));
+                    size_t cur = exit_block;
+                    for (size_t ti = 0; ti + 1u < targets.size(); ++ti) {
+                        const size_t next = new_block_for(loop.header);
+                        const V c = EmitCmp(cur, pred::kEq, sel, I32(static_cast<uint32_t>(ti)));
+                        Terminate(cur, Term::CondBr(c, targets[ti], next));
+                        target_pred[ti] = cur;
+                        cur = next;
+                    }
+                    Terminate(cur, Term::Br(targets.back()));
+                    target_pred[targets.size() - 1u] = cur;
+                } else {
+                    Terminate(exit_block, Term::Br(targets.front()));
+                }
+                // Values live out of the loop get a phi in the exit block; the
+                // value is passed from an edge when the definition dominates
+                // that edge's source block, undef otherwise.
+                std::unordered_map<uint32_t, V> out_phi;
+                for (uint32_t id : live_out) {
+                    if (id >= insts_.size()) continue;
+                    const Ty ty = insts_[id].ty;
+                    const V phi = EmitPhi(exit_block, ty);
+                    std::vector<std::pair<V, size_t>> in;
+                    const size_t defb = def_block[id];
+                    for (size_t i = 0; i < edges.size(); ++i) {
+                        const V val =
+                            dominates_block(defb, edges[i].from) ? V::Inst(id) : Undef(ty);
+                        in.emplace_back(val, pred_of_edge[i]);
+                    }
+                    SetPhi(phi, std::move(in));
+                    out_phi.emplace(id, phi);
+                }
+                // Target phis: all incoming edges that left the loop are joined
+                // by a phi in the exit block, and the target names the exit
+                // block's dispatch once.
+                for (size_t ti = 0; ti < targets.size(); ++ti) {
+                    const size_t target = targets[ti];
+                    if (!live(target)) continue;
+                    const std::vector<uint32_t> target_phis = blocks_[target].phis;
+                    for (uint32_t pi : target_phis) {
+                        if (pi >= insts_.size()) continue;
+                        std::vector<std::pair<V, size_t>> exits;
+                        std::vector<std::pair<V, size_t>> other;
+                        for (const auto& [v, pred] : insts_[pi].phi_in) {
+                            bool from_loop = false;
+                            for (size_t i = 0; i < original_edges.size(); ++i) {
+                                if (target_of_edge[i] == ti && original_edges[i].from == pred) {
+                                    from_loop = true;
+                                    break;
+                                }
+                            }
+                            if (from_loop) {
+                                exits.emplace_back(v, pred);
+                            } else {
+                                other.emplace_back(v, pred);
+                            }
+                        }
+                        if (exits.empty()) continue;
+                        const Ty ty = insts_[pi].ty;
+                        const V merge = EmitPhi(exit_block, ty);
+                        std::vector<std::pair<V, size_t>> merge_in;
+                        for (size_t i = 0; i < edges.size(); ++i) {
+                            V val = Undef(ty);
+                            if (target_of_edge[i] == ti) {
+                                for (const auto& [v, pred] : exits) {
+                                    if (pred == edges[i].from) {
+                                        val = v;
+                                        break;
+                                    }
+                                }
+                            }
+                            merge_in.emplace_back(val, pred_of_edge[i]);
+                        }
+                        SetPhi(merge, std::move(merge_in));
+                        other.emplace_back(merge, target_pred[ti]);
+                        insts_[pi].phi_in = std::move(other);
+                    }
+                }
+                // Rewrite the remaining outside uses of loop-defined values to
+                // the exit block's phi.
+                if (!out_phi.empty()) {
+                    for (size_t b = 0; b < blocks_.size(); ++b) {
+                        if (!live(b) || b == exit_block) continue;
+                        if (b < is_loop_block.size() && is_loop_block[b] != 0u) continue;
+                        auto fix = [&](V& v) {
+                            if (v.kind != V::Kind::Inst) return;
+                            const auto it = out_phi.find(v.id);
+                            if (it != out_phi.end()) v = it->second;
+                        };
+                        for (uint32_t pi : blocks_[b].phis) {
+                            if (pi >= insts_.size()) continue;
+                            for (auto& [v, pred] : insts_[pi].phi_in) {
+                                (void)pred;
+                                fix(v);
+                            }
+                        }
+                        for (uint32_t id : blocks_[b].body) {
+                            if (id >= insts_.size()) continue;
+                            for (V& a : insts_[id].args) fix(a);
+                        }
+                        if (blocks_[b].term.has_value() &&
+                            blocks_[b].term->kind == Term::Kind::CondBr) {
+                            fix(blocks_[b].term->cond);
+                        }
+                    }
+                }
+                ++changes;
+                acted = true;
+                break;
+            }
+            if (acted) break;
+        }
+        if (!acted) break;
+    }
+    if (report != nullptr) {
+        *report = LoopShapeReport{};
+        for (size_t b = 0; b < blocks_.size(); ++b) {
+            if (!live(b) || !blocks_[b].term.has_value()) continue;
+            if (blocks_[b].term->kind == Term::Kind::Ret) ++report->return_blocks;
+        }
+        for (const auto& [func, members] : func_bodies_) {
+            (void)func;
+            const std::vector<LoopInfo> loops = compute_loops(members);
+            report->loops += static_cast<uint32_t>(loops.size());
+            for (const LoopInfo& loop : loops) {
+                if (loop.latches.size() > 1u) ++report->loops_with_multiple_latches;
+                std::vector<size_t> exit_targets;
+                for (size_t b : loop.body) {
+                    if (!live(b) || !blocks_[b].term.has_value()) continue;
+                    const Term& t = *blocks_[b].term;
+                    auto note = [&](size_t to) {
+                        if (in_vec(loop.body, to)) return;
+                        if (std::find(exit_targets.begin(), exit_targets.end(), to) ==
+                            exit_targets.end()) {
+                            exit_targets.push_back(to);
+                        }
+                    };
+                    if (t.kind == Term::Kind::Br) {
+                        note(t.target);
+                    } else if (t.kind == Term::Kind::CondBr) {
+                        note(t.target);
+                        note(t.false_target);
+                    }
+                }
+                if (exit_targets.size() > 1u) ++report->loops_with_multiple_exits;
+            }
+        }
+    }
     return changes;
 }
 
@@ -1122,13 +1705,15 @@ size_t BitcodeModule::SweepUnusedDeclarations() {
         if (b < dropped_.size() && dropped_[b] != 0u) continue;
         const BlockDef& blk = blocks_[b];
         for (uint32_t pi : blk.phis) {
-            if (folded(pi)) continue;
+            if (pi >= insts_.size() || folded(pi)) continue;
             for (const auto& [v, _] : insts_[pi].phi_in) mark(v);
         }
         for (uint32_t id : blk.body) {
-            if (folded(id)) continue;
+            if (id >= insts_.size() || folded(id)) continue;
             const InstDef& inst = insts_[id];
-            if (inst.kind == InstDef::Kind::Call) mark(V::Func(inst.u32));
+            if (inst.kind == InstDef::Kind::Call && inst.u32 < funcs_.size()) {
+                mark(V::Func(inst.u32));
+            }
             for (const V& a : inst.args) mark(a);
         }
         if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
@@ -1158,15 +1743,25 @@ size_t BitcodeModule::SweepUnusedDeclarations() {
             v.id = remap[v.id];
         }
     };
-    for (auto& inst : insts_) {
+    // Only the instructions that are still live in a block carry a function
+    // reference the writer will emit: a dropped block or a folded instruction
+    // keeps a stale index, and rewriting it would either walk past the shortened
+    // function table or touch a value nothing reads again.
+    auto remap_inst = [&](uint32_t id) {
+        if (id >= insts_.size()) return;
+        InstDef& inst = insts_[id];
         if (inst.kind == InstDef::Kind::Call && inst.u32 < remap.size() &&
             remap[inst.u32] != UINT32_MAX) {
             inst.u32 = remap[inst.u32];
         }
         for (V& a : inst.args) remap_v(a);
         for (auto& [v, _] : inst.phi_in) remap_v(v);
-    }
-    for (auto& blk : blocks_) {
+    };
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (b < dropped_.size() && dropped_[b] != 0u) continue;
+        BlockDef& blk = blocks_[b];
+        for (uint32_t pi : blk.phis) remap_inst(pi);
+        for (uint32_t id : blk.body) remap_inst(id);
         if (blk.term.has_value() && blk.term->kind == Term::Kind::CondBr) {
             remap_v(blk.term->cond);
         }

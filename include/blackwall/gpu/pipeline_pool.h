@@ -28,6 +28,7 @@
 //
 // Nothing here reads a title, and no value in this header comes from one.
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -40,6 +41,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/pipeline_startup_limits.h"
 
 namespace blackwall::gpu {
 
@@ -127,6 +129,66 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 uint32_t PipelineWaitMsFromValue(const char* value);
 // The worker count a published value names, clamped to [1, kMaxPipelineWorkers].
 uint32_t PipelineWorkersFromValue(const char* value);
+
+// ---------------------------------------------------------------------------
+// Issue #525: the in-flight driver compile job cap and the warm-up worker plan
+// ---------------------------------------------------------------------------
+//
+// A driver compiler fault is more likely when several compiles run at once, so
+// in-flight driver compile jobs are bounded to a single-digit cap (eight by
+// default, `BLACKWALL_PIPELINE_COMPILE_JOBS` overrides it between 1 and 8).
+// The gate below is the one process-wide bound: the shim holds a slot around
+// the driver's CreateGraphicsPipelineState and CreateComputePipelineState calls,
+// whether they run on a worker or on the caller's thread.
+
+// The cap a published value names: a plain decimal between 1 and 8; anything
+// else, zero included, keeps kDefaultCompileJobCap; a larger number is capped.
+uint32_t CompileJobCapFromValue(const char* value);
+
+class PipelineCompileJobGate {
+public:
+    explicit PipelineCompileJobGate(uint32_t cap = kDefaultCompileJobCap);
+    PipelineCompileJobGate(const PipelineCompileJobGate&) = delete;
+    PipelineCompileJobGate& operator=(const PipelineCompileJobGate&) = delete;
+
+    // Blocks until one of the `cap()` slots is free, then takes it. A caller
+    // that must release even when a structured exception unwinds through it
+    // (the shim's guarded compile passes non-access-violation exceptions on)
+    // calls Acquire/Release directly inside a `__finally`, because a C++
+    // destructor-held slot does not run during SEH unwinding under /EHsc.
+    void Acquire();
+    void Release();
+
+    uint32_t cap() const noexcept { return cap_; }
+    uint32_t in_flight();
+    uint32_t peak();
+    uint64_t acquisitions();
+    uint64_t contended();
+
+private:
+    std::mutex mutex_;
+    std::condition_variable slots_cv_;
+    uint32_t cap_ = kDefaultCompileJobCap;
+    uint32_t in_flight_ = 0;
+    uint32_t peak_ = 0;
+    uint64_t acquisitions_ = 0;
+    uint64_t contended_ = 0;
+};
+
+// The worker plan of one warm-up burst. The request (0 means the machine's own
+// sizing) is bounded by the machine's RAM band and by the compile job cap, so a
+// wide host or an explicit count cannot ask for more workers than the memory
+// bands and the driver compiler cap allow.
+struct WarmupWorkerPlan {
+    uint32_t requested = 0;
+    uint32_t machine_workers = 0;
+    uint32_t ram_cap_workers = 0;
+    uint32_t job_cap = kDefaultCompileJobCap;
+    uint32_t workers = 0;
+};
+
+WarmupWorkerPlan PlanWarmupWorkers(uint32_t requested_workers, uint32_t logical_processors,
+                                   uint64_t physical_ram_bytes, uint32_t job_cap);
 // The directory a book switch names, or an empty string. The switch's value is
 // the directory itself, not a flag: a run that wants a book says where.
 std::string PipelineBookFromValue(const char* value);
@@ -251,6 +313,86 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path);
 std::vector<PipelineBookEntry> WarmupShard(const std::vector<PipelineBookEntry>& entries,
                                            uint32_t index, uint32_t process_count);
 
+// ---------------------------------------------------------------------------
+// Issue #525: the warm-start preload ceiling
+// ---------------------------------------------------------------------------
+//
+// A warm start preloads what a previous run recorded, and the list grows with
+// every session. Keeping all of it would take the card room the world's own
+// copies are placed in, so preloading stops at six tenths of the card memory
+// budget and leaves the rest for on-demand loading. The card figure charged is
+// the book's `shader_bytes` proxy (console shader byte length), not a measured
+// driver PSO footprint. Two RAM headroom floors guard the same decision, with
+// the bytes already admitted by the run charged against both: below the free
+// physical or commit headroom floor no more is preloaded whatever the card says.
+// An unknown figure (zero) never stops a preload. The ceiling is one per process:
+// in a sharded warm-up each process applies its own six tenths.
+
+enum class PreloadStopReason : uint8_t {
+    kNone = 0,
+    kCardBudget = 1,
+    kRamHeadroom = 2,
+    kCommitHeadroom = 3,
+};
+
+// "none", "card-budget", "ram-headroom" or "commit-headroom".
+const char* PreloadStopReasonName(PreloadStopReason reason) noexcept;
+
+struct PreloadCeilingLimits {
+    uint32_t card_tenths = kDefaultPreloadCardTenths;
+    uint64_t ram_floor_bytes = kDefaultPreloadRamFloorMb * kPreloadBytesPerMiB;
+};
+
+// The raw values of the two ceiling switches, parsed.
+uint32_t PreloadCardTenthsFromValue(const char* value);
+uint64_t PreloadRamFloorBytesFromValue(const char* value);
+
+// What the card and the host answer when a preload is about to start. Zero
+// means unknown and never stops a preload.
+struct PreloadMemoryFacts {
+    uint64_t card_budget_bytes = 0;
+    uint64_t card_used_bytes = 0;
+    uint64_t free_physical_ram_bytes = 0;
+    uint64_t commit_headroom_bytes = 0;
+};
+
+// The host's free physical memory and commit headroom, for a caller that has
+// no device handle. The card fields stay zero, so only the RAM floors apply.
+PreloadMemoryFacts QueryHostPreloadMemoryFacts();
+
+// One warm-start preload ceiling. `Admit` is called once per preloaded state,
+// with its byte cost; the first refusal latches the reason and every later
+// state counts as deferred to on-demand loading.
+class WarmStartPreloadCeiling {
+public:
+    WarmStartPreloadCeiling(PreloadCeilingLimits limits, PreloadMemoryFacts facts);
+
+    bool Admit(uint64_t bytes);
+
+    PreloadStopReason stop_reason() const noexcept { return stop_; }
+    uint64_t card_limit_bytes() const noexcept { return card_limit_; }
+    uint64_t card_used_bytes() const noexcept { return card_used_base_ + admitted_bytes_; }
+    uint64_t admitted_bytes() const noexcept { return admitted_bytes_; }
+    uint64_t admitted_count() const noexcept { return admitted_count_; }
+    uint64_t deferred_bytes() const noexcept { return deferred_bytes_; }
+    uint64_t deferred_count() const noexcept { return deferred_count_; }
+
+    // One line naming the ceiling, what was kept and what was left to load on
+    // demand.
+    std::string Describe() const;
+
+private:
+    PreloadCeilingLimits limits_;
+    PreloadMemoryFacts facts_;
+    uint64_t card_limit_ = 0;
+    uint64_t card_used_base_ = 0;
+    uint64_t admitted_bytes_ = 0;
+    uint64_t admitted_count_ = 0;
+    uint64_t deferred_bytes_ = 0;
+    uint64_t deferred_count_ = 0;
+    PreloadStopReason stop_ = PreloadStopReason::kNone;
+};
+
 struct WarmupReport {
     uint64_t entries = 0;      // entries in the shard, duplicates included
     uint64_t unique = 0;
@@ -259,15 +401,22 @@ struct WarmupReport {
     uint64_t skipped_bad = 0;
     uint64_t slow = 0;
     uint64_t elapsed_us = 0;
+    // Issue #525: entries the preload ceiling left for on-demand loading.
+    uint64_t deferred_by_ceiling = 0;
+    uint64_t deferred_bytes = 0;
+    PreloadStopReason preload_stop = PreloadStopReason::kNone;
 };
 
 // Runs one shard through `pool`: every entry is submitted, bad entries are
 // skipped before the compile is called, a failure is recorded against its key,
 // and the report says what happened. `compile` is nil in a dry run, where the
-// report is the plan alone.
+// report is the plan alone. With a non-null `ceiling`, each entry is admitted
+// against it first; the first refusal stops the preload and the remaining
+// entries count as deferred to on-demand loading.
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
-                               const std::function<Status(const PipelineBookEntry&)>& compile);
+                               const std::function<Status(const PipelineBookEntry&)>& compile,
+                               WarmStartPreloadCeiling* ceiling = nullptr);
 
 // ---------------------------------------------------------------------------
 // F29: the per-PSO driver blob cache

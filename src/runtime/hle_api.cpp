@@ -6,6 +6,7 @@
 #include "../loader/guest_modules.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/console_alloc.h"
+#include "blackwall/runtime/low4g_cushion.h"
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/runtime/unbuffered_file.h"
 
@@ -800,6 +801,16 @@ extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allo
     if (void* placed = VirtualAllocBelow4GiB(size, request.host_alloc_type, request.host_protect)) {
         blackwall::console_insn::InvalidatePermissionCache();
         return placed;
+    }
+    // No free run exists below 4 GiB. The cushion reserved before the host
+    // D3D12 device was created may be holding the range the request needs, so
+    // release it once and retry the same placement.
+    if (blackwall::runtime::ReleaseLow4gCushionOnNoRoom(static_cast<uint64_t>(size))) {
+        if (void* placed =
+                VirtualAllocBelow4GiB(size, request.host_alloc_type, request.host_protect)) {
+            blackwall::console_insn::InvalidatePermissionCache();
+            return placed;
+        }
     }
     return nullptr;
 }

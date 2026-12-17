@@ -28,6 +28,7 @@
 #endif
 
 #include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/rdna2_bdd.h"
 #include "blackwall/gpu/rdna2_cfg.h"
@@ -1506,10 +1507,23 @@ uint32_t LoopCounterCapOverrideFromValue(const char* value) {
 }
 
 uint32_t LoopCounterCap(HwStage stage) {
-    static const uint32_t override_cap =
+    // Read fresh on every call: a diagnostics run can change the cap in
+    // process, and the lift key must see the cap the lift actually uses.
+    const uint32_t override_cap =
         LoopCounterCapOverrideFromValue(std::getenv("BLACKWALL_LOOP_COUNTER_CAP"));
     return override_cap != 0u ? override_cap : DefaultLoopCounterCap(stage);
 }
+
+namespace {
+bool ExactOneEnv(const char* name) noexcept {
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+}  // namespace
+
+bool LoopReportEnabled() noexcept { return ExactOneEnv(kLoopReportEnvVar); }
+
+bool LoopShapeEnabled() noexcept { return ExactOneEnv(kLoopShapeEnvVar); }
 
 LiftReport ReportFromLiftedModule(const std::vector<uint8_t>& dxbc) {
     LiftReport report{};
@@ -11455,6 +11469,8 @@ Status LiftRdna2ToDxil(
     // module that carries the guard is never a silent truncation.
     const uint32_t loop_counter_cap = LoopCounterCap(program.stage);
     uint32_t loop_guards = 0;
+    uint32_t loop_literal_exempt = 0;
+    std::vector<uint32_t> guarded_loop_indices;
     std::vector<size_t> guarded_headers;
     std::map<size_t, dxil::V> loop_counter;
     std::map<size_t, std::vector<size_t>> loop_latches;
@@ -11472,10 +11488,19 @@ Status LiftRdna2ToDxil(
     };
     // First the guards, so a header that is also a latch of another loop has
     // already moved its edge when the counters below are wired.
-    for (const LoopRegion& loop : control_flow.loops) {
+    LiteralCountedLookup literal_counted(ir);
+    for (size_t loop_index = 0; loop_index < control_flow.loops.size(); ++loop_index) {
+        const LoopRegion& loop = control_flow.loops[loop_index];
         const size_t header = loop.header;
         if (header >= ir.blocks.size()) continue;
         if (ir.blocks[header].preds.empty()) continue;
+        // Issue #527: a loop that counts itself to a literal constant has a
+        // finite iteration count the program states, so it keeps its own exit
+        // and no stage-scaled guard is put on it.
+        if (literal_counted.Qualifies(loop)) {
+            ++loop_literal_exempt;
+            continue;
+        }
         const size_t base = carried_edge_block(block_end[header]);
         const std::optional<dxil::Term> original = mod.Terminator(base);
         // A block no terminator was written for is a block nothing leaves, so it
@@ -11493,7 +11518,27 @@ Status LiftRdna2ToDxil(
                                           mod.I32(loop_counter_cap));
         mod.Terminate(base, dxil::Term::CondBr(within, continuation, abort_block));
         moved_terminator[base] = continuation;
+        guarded_loop_indices.push_back(static_cast<uint32_t>(loop_index));
         ++loop_guards;
+    }
+    // Issue #527: opt-in host loop report.  With BLACKWALL_LOOP_REPORT=1 the
+    // lift records the guarded loops of the program under its code digest and
+    // the host prints the program once, naming the program hash and each loop
+    // index whose guard can leave at the cap.  Off by default; the report
+    // never changes the emitted module.
+    if (LoopReportEnabled()) {
+        static LoopCapReportSink report_sink;
+        static std::mutex report_print_mutex;
+        const uint64_t program_hash =
+            program.code.empty()
+                ? kLiftCacheFnvOffsetBasis
+                : LiftCacheChecksum(program.code.data(), program.code.size());
+        if (report_sink.Record(program_hash, guarded_loop_indices)) {
+            const std::string line =
+                FormatLoopCapReportLine(program_hash, guarded_loop_indices);
+            std::lock_guard<std::mutex> lock(report_print_mutex);
+            std::fprintf(stderr, "[Blackwall][d3d12_xs] %s\n", line.c_str());
+        }
     }
     // Then the counters: zero on every edge into the loop from outside, and the
     // latch's own count plus one on every back edge.
@@ -12157,6 +12202,10 @@ Status LiftRdna2ToDxil(
     // it, and dxil.dll refuses a module that declares INT64_OPS or DOUBLES for
     // a module that no longer computes on them, so the two feature bits are
     // read back off the module instead of off the translator's own bookkeeping.
+    // Issue #527: the loop-shape normalizer runs before the optimizer and the
+    // writer, behind its own default-off switch, so the module it rewrites is
+    // the one the optimizer and the validator see.
+    if (LoopShapeEnabled()) (void)mod.NormalizeLoopShape();
     if (options.optimize) (void)mod.Optimize();
     const bool module_int64 = use_int64 && mod.UsesInt64();
     const bool module_doubles = use_doubles && mod.UsesDouble();
@@ -12725,6 +12774,7 @@ Status LiftRdna2ToDxil(
         // forever - and at what iteration it leaves instead.
         report->loop_guards = loop_guards;
         report->loop_counter_cap = loop_counter_cap;
+        report->loop_literal_exempt = loop_literal_exempt;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
@@ -12848,7 +12898,7 @@ void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
 // entry written by the older build is refused rather than served as if it were
 // this build's answer; stage F5's paired mapping and its LDS bound are such a
 // change.
-constexpr uint64_t kLifterAbiVersion = 5;
+constexpr uint64_t kLifterAbiVersion = 6;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
 // eight bytes alone.
@@ -12907,6 +12957,12 @@ uint64_t LiftOptionsDigest(
     // Issue #211: the fences change what a lift emits, so they are part of
     // what the option digest signs.
     h = Fold(h, options.lds_wave_fences ? 1u : 0u);
+    // Issue #527: the effective loop counter cap and the two loop switches
+    // change the module a lift emits, so a run under another cap or with a
+    // switch flipped never reuses an entry made under this one.
+    h = Fold(h, LoopCounterCap(program.stage));
+    h = Fold(h, LoopReportEnabled() ? 1u : 0u);
+    h = Fold(h, LoopShapeEnabled() ? 1u : 0u);
     // i322: the extra output rows a consumer's pairing asks the lift to
     // declare change the module's signature metadata, so they are part of
     // what the option digest signs too. A lift under one row set is never

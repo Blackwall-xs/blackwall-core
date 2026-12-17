@@ -12,12 +12,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <vector>
 
 namespace {
 
 namespace fs = std::filesystem;
 using blackwall::DxilLiftedDumpSink;
+using blackwall::FormatLoopCapReportLine;
+using blackwall::LoopCapReportSink;
 
 constexpr char kDumpDir[] = "C:\\blackwall_dxil_dump_test";
 
@@ -114,6 +117,50 @@ int main() {
         SX_REQUIRE(sink.duplicates() == 0u);
         SX_REQUIRE(sink.refused() == 0u);
         SX_REQUIRE(!sink.bound_hit());
+    }
+
+    // 5. Issue #527: the host loop-cap report records each program once and
+    // names its sorted loop indices.
+    {
+        LoopCapReportSink report;
+        SX_REQUIRE(report.Record(0x1122334455667788ull, {3u, 1u, 3u}));
+        SX_REQUIRE(report.programs() == 1u);
+        SX_REQUIRE(report.entries() == 2u);
+        SX_REQUIRE(report.Reported(0x1122334455667788ull));
+        const std::vector<uint32_t> loops = report.LoopsOf(0x1122334455667788ull);
+        SX_REQUIRE(loops.size() == 2u && loops[0] == 1u && loops[1] == 3u);
+        SX_REQUIRE(!report.Record(0x1122334455667788ull, {1u, 3u}));
+        SX_REQUIRE(report.programs() == 1u);
+        SX_REQUIRE(report.entries() == 2u);
+        SX_REQUIRE(report.Record(0xAABBCCDDEEFF0011ull, {0u}));
+        SX_REQUIRE(report.programs() == 2u);
+        SX_REQUIRE(report.entries() == 3u);
+        const std::string line =
+            FormatLoopCapReportLine(0x1122334455667788ull, loops);
+        SX_REQUIRE(line.find("1122334455667788") != std::string::npos);
+        SX_REQUIRE(line.find("loops 1,3") != std::string::npos);
+    }
+
+    // 6. Issue #527 review note 8: a long report-on run cannot grow the sink
+    // map without bound; distinct programs past the cap are refused and
+    // counted instead of stored.
+    {
+        LoopCapReportSink report;
+        for (uint32_t i = 0; i < LoopCapReportSink::kMaxPrograms; ++i) {
+            SX_REQUIRE(report.Record(static_cast<uint64_t>(i) + 1u, {0u}));
+        }
+        SX_REQUIRE(report.programs() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(report.entries() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(report.refused() == 0u);
+        SX_REQUIRE(!report.Record(0xFFFFFFFFFFFFFFFFull, {2u}));
+        SX_REQUIRE(report.refused() == 1u);
+        SX_REQUIRE(report.programs() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(report.entries() == LoopCapReportSink::kMaxPrograms);
+        SX_REQUIRE(!report.Reported(0xFFFFFFFFFFFFFFFFull));
+        // An already recorded program still answers false without being
+        // counted as refused.
+        SX_REQUIRE(!report.Record(1u, {0u}));
+        SX_REQUIRE(report.refused() == 1u);
     }
 
     fs::remove_all(kDumpDir);

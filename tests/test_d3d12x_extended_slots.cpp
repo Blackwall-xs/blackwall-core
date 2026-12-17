@@ -556,11 +556,15 @@ void TestDerivedStateAndSampleMask(Renderer& r) {
     SX_REQUIRE(!IsProgramColour(cleared));
 
     // 4. The list's own override does the same through OMSetSampleMaskX, which
-    //    binds a masked variant of the state the title selected.
+    //    binds a masked variant of the state the title selected. The variant is
+    //    built through the guarded wrapper but is not a title state compile of
+    //    its own (issue #525), so the i378 compile count does not move.
+    const uint64_t compiles_before_mask = BlackwallGraphicsCompileCount();
     const uint32_t masked_by_list = DrawRectListAndReadCentre(r, r.base_pso, 0u, true);
     SX_REQUIRE(!IsProgramColour(masked_by_list));
     const uint32_t full_mask = DrawRectListAndReadCentre(r, r.base_pso, 0xFFFFFFFFu, true);
     SX_REQUIRE(IsProgramColour(full_mask));
+    SX_REQUIRE(BlackwallGraphicsCompileCount() == compiles_before_mask);
     ReleaseGuest(masked);
 }
 

@@ -8,8 +8,10 @@
 #include <cstdlib>
 #include <optional>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
+
 
 namespace blackwall::rdna2 {
 
@@ -1164,6 +1166,12 @@ void RemoveTrivialPhis(std::vector<IrBlock>& blocks, uint32_t num_values) {
 }
 
 }  // namespace
+
+// Issue #527: the literal-counted test in rdna2_cfg.cpp reads constants the same
+// way the SSA builder does, so the one decoder-side helper is shared.
+std::optional<uint32_t> ConstantOperandValue(const Instruction& inst, const Operand& op) {
+    return ConstantOperand(inst, op);
+}
 
 Status BuildSsaIr(
     const uint8_t* code,

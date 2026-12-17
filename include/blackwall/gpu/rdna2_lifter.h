@@ -160,8 +160,19 @@ uint32_t DefaultLoopCounterCap(HwStage stage);
 uint32_t LoopCounterCapOverrideFromValue(const char* value);
 
 /// The cap as the process environment holds it (`BLACKWALL_LOOP_COUNTER_CAP`),
-/// read once per process, or the stage's default when it holds no number.
+/// read fresh on every call, or the stage's default when it holds no number.
 uint32_t LoopCounterCap(HwStage stage);
+
+/// Issue #527 switches.  Both are opt-in, exact "1" only, and read fresh on
+/// every call so a test can flip them in-process.  `BLACKWALL_LOOP_REPORT`
+/// records the guarded loops of each lifted program in the host loop report;
+/// `BLACKWALL_LOOP_SHAPE` runs the loop-shape normalizer before the module is
+/// written.  Both are read by the lift key, and the shape switch changes the
+/// emitted module.
+inline constexpr const char* kLoopReportEnvVar = "BLACKWALL_LOOP_REPORT";
+inline constexpr const char* kLoopShapeEnvVar = "BLACKWALL_LOOP_SHAPE";
+bool LoopReportEnabled() noexcept;
+bool LoopShapeEnabled() noexcept;
 
 // What a lift found out about the module it emitted, for a caller that has to
 // wire the module up at run time (Tier 3, issue #96).
@@ -256,6 +267,13 @@ struct LiftReport {
     // cold lift no longer; that is a cache format change, not this stage's.
     uint32_t loop_guards = 0;
     uint32_t loop_counter_cap = 0;
+    // Issue #527: how many natural loops the exemption above took off the cap
+    // because the loop is literal-counted (the program states a finite count
+    // through its own scalar counter, compare and add).  A loop named here has
+    // no guard edge and no counter phi in the module; every loop not counted
+    // here and not bounded by `loop_guards` was never a natural loop the
+    // structuring named.
+    uint32_t loop_literal_exempt = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative

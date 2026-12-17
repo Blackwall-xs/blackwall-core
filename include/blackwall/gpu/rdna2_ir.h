@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -121,6 +122,11 @@ struct IrProgram {
     // refusing.
     uint32_t irreducible_splits = 0;
 };
+
+/// A source operand's value when the instruction states it as a literal or an
+/// inline integer constant; nothing otherwise.  Shared with the literal-counted
+/// loop test (issue #527).
+std::optional<uint32_t> ConstantOperandValue(const Instruction& inst, const Operand& op);
 
 // Decodes GFX10/RDNA2 machine code and builds one-to-one SSA IR.  `sgprs` is
 // the scalar allocation the program declares, which bounds the registers a

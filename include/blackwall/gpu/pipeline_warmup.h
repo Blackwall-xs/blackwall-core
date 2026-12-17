@@ -35,10 +35,18 @@ struct WarmupOptions {
     // directory is left alone.
     std::string pso_blob_directory;
     PsoBlobScope pso_blob_scope{};
-    uint32_t workers = kDefaultPipelineWorkers;
+    // Issue #525: zero asks the machine for a RAM-bounded worker plan capped by
+    // the compile job cap; an explicit count is bounded by the same RAM band
+    // and job cap.
+    uint32_t workers = 0;
     // The bounded wait a compile gets before it is built on the caller's thread.
     // Zero is allowed here: the warm-up has no frame to protect.
     uint32_t wait_ms = kDefaultPipelineWaitMs;
+    // Issue #525: the card and host figures the warm-start preload ceiling
+    // reads. All zero (the default) leaves the ceiling unknown and stops
+    // nothing; a caller with a device fills the card fields from DXGI and the
+    // RAM floors from the host's memory status.
+    PreloadMemoryFacts preload_memory{};
     // The shard this process covers, of how many.
     uint32_t shard_index = 0;
     uint32_t shard_count = 1;

@@ -42,10 +42,15 @@ AdapterVendorClass VendorClassFromId(uint32_t vendor_id) noexcept {
 }
 
 AdapterVendorClass ActiveAdapterVendorClass(bool prefer_warp) {
-    // The answer is a fact about the host's adapter, which does not change
-    // under the process, so the first resolution is the one every later
-    // caller reads.
-    static std::atomic<int> cached{-1};  // AdapterVendorClass as int; -1 unresolved
+    // One cache per preferred adapter. The hardware probe and the WARP probe
+    // answer two different adapters (an AMD host running WARP sees the Microsoft
+    // Basic Render Driver on one and its Radeon on the other), and the DXIL
+    // pass-through policy and the compiler guard reach this function from
+    // different call orders, so a single shared slot would hand one probe's
+    // answer to the other's question.
+    static std::atomic<int> cached_hardware{-1};  // AdapterVendorClass as int; -1 unresolved
+    static std::atomic<int> cached_warp{-1};
+    std::atomic<int>& cached = prefer_warp ? cached_warp : cached_hardware;
     const int seen = cached.load(std::memory_order_acquire);
     if (seen >= 0) {
         return static_cast<AdapterVendorClass>(seen);

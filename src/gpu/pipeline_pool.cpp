@@ -27,6 +27,7 @@
 
 #if defined(_WIN32)
 #include <windows.h>
+#include <dxgi1_6.h>
 #endif
 
 namespace blackwall::gpu {
@@ -184,6 +185,266 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
         return PipelineWorkersFromValue(override_value);
     }
     return SizePipelinePoolForMachine(logical_processors, physical_ram_bytes).workers;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #525: the in-flight compile job cap and the warm-up worker plan
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The plain-decimal scan the numeric switches share: digits only, saturating at
+// `limit` so a long string cannot overflow, and false for an empty string or any
+// non-digit. Saturation keeps consuming the digits that follow, so "12x" stays a
+// non-number rather than a large one.
+bool ParseSaturatedDecimal(const char* value, uint64_t limit, uint64_t* out) {
+    if (value == nullptr || value[0] == '\0') return false;
+    uint64_t parsed = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        if (parsed >= limit) continue;
+        const uint64_t digit = static_cast<uint64_t>(*p - '0');
+        if (digit > limit || parsed > (limit - digit) / 10u) {
+            parsed = limit;
+            continue;
+        }
+        parsed = parsed * 10u + digit;
+        if (parsed > limit) parsed = limit;
+    }
+    if (out != nullptr) *out = parsed;
+    return true;
+}
+
+}  // namespace
+
+uint32_t CompileJobCapFromValue(const char* value) {
+    uint64_t parsed = 0;
+    if (!ParseSaturatedDecimal(value, 1000ull, &parsed)) return kDefaultCompileJobCap;
+    // Zero is not a cap; any value past the single-digit ceiling is capped.
+    if (parsed == 0) return kDefaultCompileJobCap;
+    if (parsed > kMaxCompileJobCap) return kMaxCompileJobCap;
+    if (parsed < kMinCompileJobCap) return kMinCompileJobCap;
+    return static_cast<uint32_t>(parsed);
+}
+
+PipelineCompileJobGate::PipelineCompileJobGate(uint32_t cap) {
+    if (cap < kMinCompileJobCap) cap = kMinCompileJobCap;
+    if (cap > kMaxCompileJobCap) cap = kMaxCompileJobCap;
+    cap_ = cap;
+}
+
+void PipelineCompileJobGate::Acquire() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (in_flight_ >= cap_) {
+        ++contended_;
+        slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
+    }
+    ++in_flight_;
+    ++acquisitions_;
+    if (in_flight_ > peak_) peak_ = in_flight_;
+}
+
+void PipelineCompileJobGate::Release() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (in_flight_ != 0) --in_flight_;
+    slots_cv_.notify_one();
+}
+
+uint32_t PipelineCompileJobGate::in_flight() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return in_flight_;
+}
+
+uint32_t PipelineCompileJobGate::peak() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return peak_;
+}
+
+uint64_t PipelineCompileJobGate::acquisitions() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return acquisitions_;
+}
+
+uint64_t PipelineCompileJobGate::contended() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return contended_;
+}
+
+WarmupWorkerPlan PlanWarmupWorkers(uint32_t requested_workers, uint32_t logical_processors,
+                                   uint64_t physical_ram_bytes, uint32_t job_cap) {
+    WarmupWorkerPlan plan;
+    plan.requested = requested_workers;
+    const PipelinePoolSizing machine = SizePipelinePoolForMachine(logical_processors, physical_ram_bytes);
+    plan.machine_workers = machine.workers;
+    plan.ram_cap_workers = machine.ram_cap_workers;
+    plan.job_cap = job_cap < kMinCompileJobCap
+                       ? kMinCompileJobCap
+                       : (job_cap > kMaxCompileJobCap ? kMaxCompileJobCap : job_cap);
+    uint64_t wanted = requested_workers != 0 ? requested_workers : machine.workers;
+    uint64_t limit = std::min<uint64_t>(plan.ram_cap_workers, plan.job_cap);
+    if (limit < 1) limit = 1;
+    if (wanted < 1) wanted = 1;
+    if (wanted > limit) wanted = limit;
+    plan.workers = static_cast<uint32_t>(wanted);
+    return plan;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #525: the warm-start preload ceiling
+// ---------------------------------------------------------------------------
+
+const char* PreloadStopReasonName(PreloadStopReason reason) noexcept {
+    switch (reason) {
+        case PreloadStopReason::kCardBudget: return "card-budget";
+        case PreloadStopReason::kRamHeadroom: return "ram-headroom";
+        case PreloadStopReason::kCommitHeadroom: return "commit-headroom";
+        case PreloadStopReason::kNone: break;
+    }
+    return "none";
+}
+
+uint32_t PreloadCardTenthsFromValue(const char* value) {
+    uint64_t parsed = 0;
+    if (!ParseSaturatedDecimal(value, 1000ull, &parsed)) return kDefaultPreloadCardTenths;
+    if (parsed == 0) return kDefaultPreloadCardTenths;
+    if (parsed > kMaxPreloadCardTenths) return kMaxPreloadCardTenths;
+    return static_cast<uint32_t>(parsed);
+}
+
+uint64_t PreloadRamFloorBytesFromValue(const char* value) {
+    const uint64_t fallback = kDefaultPreloadRamFloorMb * kPreloadBytesPerMiB;
+    uint64_t parsed = 0;
+    if (!ParseSaturatedDecimal(value, kMaxPreloadRamFloorMb, &parsed)) return fallback;
+    if (parsed == 0) return fallback;
+    return parsed * kPreloadBytesPerMiB;
+}
+
+PreloadMemoryFacts QueryHostPreloadMemoryFacts() {
+    PreloadMemoryFacts facts;
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) {
+        facts.free_physical_ram_bytes = static_cast<uint64_t>(status.ullAvailPhys);
+        facts.commit_headroom_bytes = static_cast<uint64_t>(status.ullAvailPageFile);
+    }
+    // The card memory budget the same DXGI query the runtime uses answers: the
+    // high-performance adapter's local budget and this process's current use.
+    IDXGIFactory1* factory = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) && factory != nullptr) {
+        IDXGIAdapter1* adapter = nullptr;
+        IDXGIFactory6* factory6 = nullptr;
+        if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(&factory6))) && factory6 != nullptr) {
+            factory6->EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                 IID_PPV_ARGS(&adapter));
+            factory6->Release();
+        }
+        if (adapter == nullptr) factory->EnumAdapters1(0, &adapter);
+        if (adapter != nullptr) {
+            IDXGIAdapter3* adapter3 = nullptr;
+            if (SUCCEEDED(adapter->QueryInterface(IID_PPV_ARGS(&adapter3))) && adapter3 != nullptr) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                                            &info))) {
+                    facts.card_budget_bytes = static_cast<uint64_t>(info.Budget);
+                    facts.card_used_bytes = static_cast<uint64_t>(info.CurrentUsage);
+                }
+                adapter3->Release();
+            }
+            adapter->Release();
+        }
+        factory->Release();
+    }
+#endif
+    return facts;
+}
+
+WarmStartPreloadCeiling::WarmStartPreloadCeiling(PreloadCeilingLimits limits,
+                                                 PreloadMemoryFacts facts)
+    : limits_(limits), facts_(facts) {
+    if (limits_.card_tenths == 0 || limits_.card_tenths > kMaxPreloadCardTenths) {
+        limits_.card_tenths = kDefaultPreloadCardTenths;
+    }
+    if (limits_.ram_floor_bytes == 0) {
+        limits_.ram_floor_bytes = kDefaultPreloadRamFloorMb * kPreloadBytesPerMiB;
+    }
+    card_used_base_ = facts_.card_used_bytes;
+    if (facts_.card_budget_bytes != 0) {
+        const uint64_t tenths = limits_.card_tenths;
+        card_limit_ = (facts_.card_budget_bytes / 10ull) * tenths +
+                      ((facts_.card_budget_bytes % 10ull) * tenths) / 10ull;
+    }
+}
+
+bool WarmStartPreloadCeiling::Admit(uint64_t bytes) {
+    if (stop_ != PreloadStopReason::kNone) {
+        ++deferred_count_;
+        deferred_bytes_ += bytes;
+        return false;
+    }
+    PreloadStopReason reason = PreloadStopReason::kNone;
+    if (card_limit_ != 0) {
+        const uint64_t used = card_used_base_ + admitted_bytes_;
+        if (used > card_limit_ || bytes > card_limit_ - used) {
+            reason = PreloadStopReason::kCardBudget;
+        }
+    }
+    // The headroom floors are charged with what this run has already admitted
+    // and with the state being admitted, the same way the card ceiling is: the
+    // facts are the snapshot at the start, and each admitted state takes its
+    // bytes out of the free headroom too.
+    const auto below_floor = [this, bytes](uint64_t headroom) {
+        const uint64_t remaining = headroom > admitted_bytes_ ? headroom - admitted_bytes_ : 0ull;
+        return remaining < limits_.ram_floor_bytes ||
+               bytes > remaining - limits_.ram_floor_bytes;
+    };
+    if (reason == PreloadStopReason::kNone && facts_.free_physical_ram_bytes != 0 &&
+        below_floor(facts_.free_physical_ram_bytes)) {
+        reason = PreloadStopReason::kRamHeadroom;
+    }
+    if (reason == PreloadStopReason::kNone && facts_.commit_headroom_bytes != 0 &&
+        below_floor(facts_.commit_headroom_bytes)) {
+        reason = PreloadStopReason::kCommitHeadroom;
+    }
+    if (reason != PreloadStopReason::kNone) {
+        stop_ = reason;
+        ++deferred_count_;
+        deferred_bytes_ += bytes;
+        return false;
+    }
+    admitted_bytes_ += bytes;
+    ++admitted_count_;
+    return true;
+}
+
+std::string WarmStartPreloadCeiling::Describe() const {
+    char text[384] = {};
+    const unsigned long long floor_mb =
+        static_cast<unsigned long long>(limits_.ram_floor_bytes / kPreloadBytesPerMiB);
+    const unsigned long long admitted_mb =
+        static_cast<unsigned long long>(admitted_bytes_ / kPreloadBytesPerMiB);
+    const unsigned long long deferred_mb =
+        static_cast<unsigned long long>(deferred_bytes_ / kPreloadBytesPerMiB);
+    if (card_limit_ != 0) {
+        std::snprintf(text, sizeof(text),
+                      "card-budget=%u tenths of the shader-bytes proxy (limit %llu MiB, "
+                      "used %llu MiB), ram-floor=%llu MiB, admitted=%llu states/%llu MiB, "
+                      "deferred=%llu states/%llu MiB, stop=%s; deferred states load on demand",
+                      limits_.card_tenths,
+                      static_cast<unsigned long long>(card_limit_ / kPreloadBytesPerMiB),
+                      static_cast<unsigned long long>(card_used_bytes() / kPreloadBytesPerMiB),
+                      floor_mb, static_cast<unsigned long long>(admitted_count_), admitted_mb,
+                      static_cast<unsigned long long>(deferred_count_), deferred_mb,
+                      PreloadStopReasonName(stop_));
+    } else {
+        std::snprintf(text, sizeof(text),
+                      "card-budget=unknown, ram-floor=%llu MiB, admitted=%llu states/%llu MiB, "
+                      "deferred=%llu states/%llu MiB, stop=%s; deferred states load on demand",
+                      floor_mb, static_cast<unsigned long long>(admitted_count_), admitted_mb,
+                      static_cast<unsigned long long>(deferred_count_), deferred_mb,
+                      PreloadStopReasonName(stop_));
+    }
+    return std::string(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -609,7 +870,8 @@ std::vector<PipelineBookEntry> WarmupShard(const std::vector<PipelineBookEntry>&
 
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
-                               const std::function<Status(const PipelineBookEntry&)>& compile) {
+                               const std::function<Status(const PipelineBookEntry&)>& compile,
+                               WarmStartPreloadCeiling* ceiling) {
     WarmupReport report;
     report.entries = shard.size();
     const Clock::time_point start = Clock::now();
@@ -629,6 +891,13 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
             warmed.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
+        // Issue #525: the preload ceiling. The first state the ceiling refuses
+        // stops the preload; the rest stays for on-demand loading.
+        if (ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
+            ++report.deferred_by_ceiling;
+            report.deferred_bytes += entry.shader_bytes;
+            continue;
+        }
         if (!compile) {
             // A dry run plans the shard and compiles nothing.
             warmed.fetch_add(1, std::memory_order_relaxed);
@@ -643,7 +912,8 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
     }
     pool.Drain();
     report.warmed = warmed.load(std::memory_order_relaxed);
-    report.failed = report.unique - report.warmed - report.skipped_bad;
+    report.failed = report.unique - report.warmed - report.skipped_bad - report.deferred_by_ceiling;
+    if (ceiling != nullptr) report.preload_stop = ceiling->stop_reason();
     for (const PipelineBookEntry& entry : shard) {
         if (pool.IsSlow(entry.key)) ++report.slow;
     }
