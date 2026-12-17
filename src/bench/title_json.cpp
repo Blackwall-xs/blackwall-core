@@ -344,6 +344,10 @@ void WriteStage4(JsonWriter& writer, const Stage4Verdict& verdict) {
     writer.Name("stage4");
     writer.OpenObject();
     writer.Field("profile", verdict.profile);
+    // The generic budget tier the thresholds came from, empty when the profile
+    // was selected by title id alone. Written either way so the schema is the
+    // same for every report.
+    writer.Field("budget_tier", verdict.budget_tier);
     writer.Field("source", verdict.source);
     writer.Field("measured_per_title", verdict.measured_per_title);
     writer.Field("targets_met", verdict.targets_met);

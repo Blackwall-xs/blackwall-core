@@ -278,19 +278,50 @@ target commands need CMake and a compiler.
 
 ### Static gates and Python unit tests (no build)
 
-These are the two commands of the `gates` job in `.github/workflows/ci.yml`, and
+These are the commands of the `gates` job in `.github/workflows/ci.yml`, and
 they are plain Python, so they run the same way on Windows, Linux and macOS:
 
 ```sh
 python tools/check_gates.py
 python -m unittest tests/test_tools_gates.py
+python -m unittest tests/test_gates_asset_policy.py
 ```
 
 `tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
-script syntax and G4 status artifacts, and exits 0 only when all four pass. The
-unit tests cover the gate scripts themselves, use only the standard library and
-mutate no tracked file. On a Linux host where the interpreter is named `python3`,
-use `python3` in both commands, as CI does.
+script syntax, G4 status artifacts and G5 asset policy, and exits 0 only when
+all of them pass. It also accepts gate IDs as arguments to run a selection, for
+example `python tools/check_gates.py G1 G2 G3 G4`. The unit tests cover the gate
+scripts themselves, use only the standard library and mutate no tracked file.
+On a Linux host where the interpreter is named `python3`, use `python3` in the
+commands, as CI does.
+
+### Asset policy (G5) and allowlisted assets
+
+`G5 (asset policy)` checks every tracked file against three rules:
+
+- **Size cap:** no tracked file may exceed 2,097,152 bytes (2 MiB).
+- **Binary magic:** a file may not start with a known binary signature (PE/COFF,
+  ELF, ZIP, gzip, PNG, JPEG, GIF, PDF, 7z, RAR, XZ, zstd, WebAssembly, DXBC or
+  LLVM bitcode), and its first 8192 bytes may not contain a NUL byte.
+- **Encoded runs:** no text line may carry a contiguous hex run of 128 or more
+  characters or a base64-alphabet run of 200 or more characters. A finding
+  names the file, the line, and the kind and length of the run; the matched
+  text is never printed.
+
+A legitimate test fixture or generated asset that the rules would reject goes
+into `ASSET_ALLOWLIST` in `tools/check_gates.py`, as an exact
+repository-relative path mapped to a short reason:
+
+```python
+ASSET_ALLOWLIST = {
+    "tests/fixtures/synthetic_texture.png": "small synthetic PNG built by the tests",
+}
+```
+
+Add the entry in the same pull request as the asset and state the reason in the
+PR body. The allowlist covers fixtures this repository builds and generated
+assets only: never game data, retail keys, executables, captures or shader
+blobs. Remove the entry when the asset leaves the tree.
 
 ### CPU-labelled CTest targets
 

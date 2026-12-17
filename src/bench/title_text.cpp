@@ -362,6 +362,9 @@ std::string RenderStage4(const Stage4Verdict& verdict) {
         return {};
     }
     std::string body = "profile: " + verdict.profile + "\n";
+    if (!verdict.budget_tier.empty()) {
+        body += "budget_tier: " + verdict.budget_tier + "\n";
+    }
     if (!verdict.source.empty()) {
         body += "source: " + verdict.source + "\n";
     }
