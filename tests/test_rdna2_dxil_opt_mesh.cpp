@@ -454,6 +454,93 @@ int main() {
         SX_CHECK(mod.Optimize() == 0u);
     }
 
+    // Issue #527: the loop-shape normalizer gives a module one return block,
+    // one latch per loop and one exit block per loop.  The module below has a
+    // loop with two latches (bodyA and bodyB both branch back to the header)
+    // and two exit targets (bodyA to exit2, bodyB to exit1), and two return
+    // blocks (exit1 and exit2).
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i32_ptr = mod.Ptr(i32_t);
+        const Ty main_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(main_ty);
+        (void)mod.Function("main", main_ty, Attr::NoUnwind, true);
+        const V arena = mod.Global("arena", i32_ptr, 1);
+        const size_t entry = mod.NewBlock();
+        const size_t header2 = mod.NewBlock();
+        const size_t body_a = mod.NewBlock();
+        const size_t body_b = mod.NewBlock();
+        const size_t exit1 = mod.NewBlock();
+        const size_t exit2 = mod.NewBlock();
+        const V x = mod.EmitLoad(entry, arena);
+        mod.Terminate(entry, Term::Br(header2));
+        const V p = mod.EmitPhi(header2, i32_t);
+        const V c = mod.EmitCmp(header2, pred::kEq, p, mod.I32(0));
+        mod.Terminate(header2, Term::CondBr(c, body_a, body_b));
+        const V ca = mod.EmitCmp(body_a, pred::kNe, x, mod.I32(1));
+        mod.Terminate(body_a, Term::CondBr(ca, header2, exit2));
+        const V cb = mod.EmitCmp(body_b, pred::kNe, x, mod.I32(2));
+        mod.Terminate(body_b, Term::CondBr(cb, header2, exit1));
+        mod.SetPhi(p, {{mod.I32(0), entry}, {x, body_a}, {x, body_b}});
+        mod.Terminate(exit1, Term::Ret());
+        mod.Terminate(exit2, Term::Ret());
+        BitcodeModule::LoopShapeReport report{};
+        const size_t normalized = mod.NormalizeLoopShape(&report);
+        SX_CHECK(normalized > 0u);
+        SX_CHECK(report.return_blocks == 1u);
+        SX_CHECK(report.loops >= 1u);
+        SX_CHECK(report.loops_with_multiple_latches == 0u);
+        SX_CHECK(report.loops_with_multiple_exits == 0u);
+        SX_CHECK(mod.NormalizeLoopShape(nullptr) == 0u);
+        const std::vector<uint8_t> shaped = mod.Write();
+        SX_CHECK(shaped.size() >= 16u);
+        SX_CHECK(shaped[0] == 'B' && shaped[1] == 'C' && shaped[2] == 0xC0 &&
+                 shaped[3] == 0xDE);
+    }
+
+    // Issue #527 finding 2: a module with two function bodies (the shape a
+    // hull lift writes) must be normalized per body.  Each body keeps its own
+    // single return block; the entry body's two Rets merge inside the entry
+    // body and the patch constant body's Ret stays in its own body.
+    {
+        using namespace blackwall::dxil;
+        BitcodeModule mod;
+        const Ty void_t = mod.Void();
+        const Ty i32_t = mod.Int(32);
+        const Ty i32_ptr = mod.Ptr(i32_t);
+        const Ty void_ty = mod.FuncTy(void_t, {});
+        (void)mod.Ptr(void_ty);
+        (void)mod.Function("main", void_ty, Attr::NoUnwind, true);
+        const V patch_fn = mod.Function("PatchConstants", void_ty, Attr::NoUnwind, true);
+        const V arena = mod.Global("arena", i32_ptr, 1);
+        const size_t entry = mod.NewBlock();
+        const size_t exit1 = mod.NewBlock();
+        const size_t exit2 = mod.NewBlock();
+        const size_t pc_block = mod.NewBlock();
+        const V x = mod.EmitLoad(entry, arena);
+        const V c = mod.EmitCmp(entry, pred::kEq, x, mod.I32(0));
+        mod.Terminate(entry, Term::CondBr(c, exit1, exit2));
+        mod.Terminate(exit1, Term::Ret());
+        mod.Terminate(exit2, Term::Ret());
+        mod.EmitStore(pc_block, arena, mod.I32(1));
+        mod.Terminate(pc_block, Term::Ret());
+        mod.FunctionBody(patch_fn, {pc_block});
+        BitcodeModule::LoopShapeReport report{};
+        const size_t normalized = mod.NormalizeLoopShape(&report);
+        SX_CHECK(normalized > 0u);
+        // One return block per function body, never a single one shared across
+        // both bodies.
+        SX_CHECK(report.return_blocks == 2u);
+        SX_CHECK(mod.NormalizeLoopShape(nullptr) == 0u);
+        const std::vector<uint8_t> shaped = mod.Write();
+        SX_CHECK(shaped.size() >= 16u);
+        SX_CHECK(shaped[0] == 'B' && shaped[1] == 'C' && shaped[2] == 0xC0 &&
+                 shaped[3] == 0xDE);
+    }
+
     // ------------------------------------------------------------------
     // 2. Real programs: the optimized container is smaller and still valid.
     // ------------------------------------------------------------------

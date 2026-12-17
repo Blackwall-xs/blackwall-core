@@ -6,6 +6,7 @@
 
 #include "blackwall/gpu/dxil_lifted_dump.h"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace blackwall {
@@ -89,6 +90,67 @@ bool DxilLiftedDumpSink::Write(uint32_t record_index, uint32_t block_index,
 
     ++written_;
     return true;
+}
+
+bool LoopCapReportSink::Record(uint64_t program_hash,
+                               const std::vector<uint32_t>& loop_indices) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (programs_.find(program_hash) != programs_.end()) return false;
+    if (programs_.size() >= kMaxPrograms) {
+        ++refused_;
+        return false;
+    }
+    std::vector<uint32_t> sorted = loop_indices;
+    std::sort(sorted.begin(), sorted.end());
+    sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+    entries_ += static_cast<uint32_t>(sorted.size());
+    programs_.emplace(program_hash, std::move(sorted));
+    return true;
+}
+
+uint32_t LoopCapReportSink::programs() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<uint32_t>(programs_.size());
+}
+
+uint32_t LoopCapReportSink::entries() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return entries_;
+}
+
+uint32_t LoopCapReportSink::refused() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return refused_;
+}
+
+bool LoopCapReportSink::Reported(uint64_t program_hash) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return programs_.find(program_hash) != programs_.end();
+}
+
+std::vector<uint32_t> LoopCapReportSink::LoopsOf(uint64_t program_hash) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = programs_.find(program_hash);
+    if (it == programs_.end()) return {};
+    return it->second;
+}
+
+std::string FormatLoopCapReportLine(uint64_t program_hash,
+                                    const std::vector<uint32_t>& loop_indices) {
+    char head[64] = {};
+    std::snprintf(head, sizeof(head), "loop cap report: program %016llx loops",
+                  static_cast<unsigned long long>(program_hash));
+    std::string line = head;
+    if (loop_indices.empty()) {
+        line += " none";
+        return line;
+    }
+    for (size_t i = 0; i < loop_indices.size(); ++i) {
+        char part[24] = {};
+        std::snprintf(part, sizeof(part), "%s%u", i == 0 ? " " : ",", loop_indices[i]);
+        line += part;
+    }
+    return line;
 }
 
 }  // namespace blackwall
