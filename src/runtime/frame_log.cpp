@@ -374,8 +374,6 @@ void WritePeriodJson(std::string& out, const char* name, const FramePeriodStatis
            ", \"hitch_threshold_us\": " + Unsigned(stats.hitch_threshold_us) + "}";
 }
 
-}  // namespace
-
 const char* FramePresentModeName(FramePresentMode mode) noexcept {
     switch (mode) {
         case FramePresentMode::Unpaced: return "unpaced";
