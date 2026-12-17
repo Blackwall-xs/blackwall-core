@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // `blackwall_frame_log_compare` - the offline comparison of two versioned frame
-// logs (docs/FRAME_LOG.md, issue #529).
+// logs (docs/FRAME_LOG.md, issues #529 and #568).
 //
 // It reads a baseline log and a candidate log, prints the frame-time median,
-// p95 and p99 of each, the timed-out frame count, the pacing-miss count and the
-// synthetic timing windows where the candidate's frame time differs from the
-// baseline by more than the threshold, and exits non-zero when a requested
-// threshold is exceeded. Deterministic and offline: no title, no device, no
-// clock and no host API, so two runs over the same files agree.
+// p95 and p99 of each, the frame-period statistics (mean, p95, p99, 1 percent
+// low, max and hitch count), the timed-out frame count, the pacing-miss count
+// and the synthetic timing windows where the candidate's frame time differs
+// from the baseline by more than the threshold, and exits non-zero when a
+// requested threshold is exceeded. Deterministic and offline: no title, no
+// device, no clock and no host API, so two runs over the same files agree.
 
 #define _CRT_SECURE_NO_WARNINGS
 
@@ -31,6 +32,10 @@ void PrintUsage() {
         "  --max-median-delta-us N   fail when the candidate median exceeds the baseline by more\n"
         "  --max-p95-delta-us N      fail when the candidate p95 exceeds the baseline by more\n"
         "  --max-windows N           fail when more than N timing windows are found\n"
+        "  --hitch-threshold-us N    frame period above which a frame counts as a hitch (default 50000)\n"
+        "  --max-period-p95-delta-us N  fail when the candidate frame-period p95 exceeds the baseline by more\n"
+        "  --max-period-low1-delta-us N  fail when the candidate frame-period 1 percent low exceeds the baseline by more\n"
+        "  --max-hitch-delta N       fail when the candidate hitch count exceeds the baseline by more than N\n"
         "  --json PATH               also write the report as JSON (\"-\" for stdout)\n"
         "  --quiet                   print only the threshold verdict\n"
         "\n"
@@ -84,6 +89,19 @@ bool ParseOptions(int argc, char** argv, Options* options) {
         } else if (arg == "--max-windows" && next(&value) && ParseInt(value, &number) && number >= 0) {
             options->comparison.check_windows = true;
             options->comparison.max_windows = static_cast<size_t>(number);
+        } else if (arg == "--hitch-threshold-us" && next(&value) && ParseInt(value, &number) &&
+                   number >= 0) {
+            options->comparison.hitch_threshold_us = static_cast<uint64_t>(number);
+        } else if (arg == "--max-period-p95-delta-us" && next(&value) && ParseInt(value, &number)) {
+            options->comparison.check_period_p95 = true;
+            options->comparison.max_period_p95_delta_us = number;
+        } else if (arg == "--max-period-low1-delta-us" && next(&value) && ParseInt(value, &number)) {
+            options->comparison.check_period_low1 = true;
+            options->comparison.max_period_low1_delta_us = number;
+        } else if (arg == "--max-hitch-delta" && next(&value) && ParseInt(value, &number) &&
+                   number >= 0) {
+            options->comparison.check_hitch_delta = true;
+            options->comparison.max_hitch_delta = number;
         } else if (arg == "--help" || arg == "-h") {
             options->help = true;
             return true;

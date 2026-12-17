@@ -2,13 +2,20 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Issue #529: the versioned frame log and the offline comparison tool.
+// Issue #568: frame-period statistics, hitch counts and period thresholds.
 //
 // What has to hold, all device-free and deterministic:
-//   * the header carries the version and a reader refuses any other version;
+//   * the header carries the version; a reader accepts v1 and v2 and refuses
+//     any other version;
 //   * a formatted record parses back to the same sample, and a malformed
 //     record is an error rather than a silently dropped line;
 //   * the summary reports the nearest-rank median, p95 and p99, the timed-out
 //     frame count, the pacing-miss count and the dropped count;
+//   * the frame-period statistics report mean, p95, p99, 1 percent low, max
+//     and hitch count over `cpu_us + gpu_wait_us`, against hand-computed
+//     values for steady, hitched and variable series;
+//   * a closed v2 log ends with one session summary line, and a malformed,
+//     duplicated or misplaced summary is refused;
 //   * timing windows are maximal runs of consecutive matched frames over the
 //     threshold, with the first and last frame index and their sample values;
 //   * a requested threshold turns into a violation, in text and in JSON, and
@@ -52,15 +59,19 @@ using blackwall::CompareFrameLogs;
 using blackwall::FormatFrameLogComparison;
 using blackwall::FormatFrameLogComparisonJson;
 using blackwall::FormatFrameLogSample;
+using blackwall::FormatFrameLogSessionSummary;
 using blackwall::FrameLogComparisonOptions;
 using blackwall::FrameLogHeaderLine;
 using blackwall::FrameLogSample;
+using blackwall::FrameLogSessionSummary;
 using blackwall::FrameLogSwitchOn;
+using blackwall::FramePeriodStatistics;
 using blackwall::FramePresentMode;
 using blackwall::FrameTimingWindow;
 using blackwall::ParseFrameLogText;
 using blackwall::ReadFrameLogFile;
 using blackwall::SummarizeFrameLog;
+using blackwall::SummarizeFramePeriods;
 
 FrameLogSample MakeSample(uint64_t frame, uint64_t cpu_us) {
     FrameLogSample sample{};
@@ -151,14 +162,19 @@ int RunToolCapture(const std::string& exe, const std::vector<std::string>& args,
 #endif
 }
 
-// The version is in the header and any other version is refused.
+// The writer emits v2; a reader accepts v1 and v2 and refuses any other
+// version.
 void TestHeaderAndVersion() {
-    CHECK(FrameLogHeaderLine() == "blackwall-frame-log v1");
+    CHECK(FrameLogHeaderLine() == "blackwall-frame-log v2");
     std::vector<FrameLogSample> samples;
     std::string error;
     CHECK(ParseFrameLogText("blackwall-frame-log v1\n", &samples, &error));
     CHECK(samples.empty() && error.empty());
-    CHECK(!ParseFrameLogText("blackwall-frame-log v2\n", &samples, &error));
+    CHECK(ParseFrameLogText("blackwall-frame-log v2\n", &samples, &error));
+    CHECK(samples.empty() && error.empty());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v3\n", &samples, &error));
+    CHECK(!error.empty());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v0\n", &samples, &error));
     CHECK(!error.empty());
     CHECK(!ParseFrameLogText("", &samples, &error));
     CHECK(!ParseFrameLogText("frame=0 cpu_us=1\n", &samples, &error));
@@ -238,6 +254,251 @@ void TestSummary() {
     FrameLogSample unpaced = MakeSample(0, 999999);
     unpaced.pacing_target_us = 0;
     CHECK(SummarizeFrameLog({unpaced}).pacing_misses == 0);
+}
+
+// Frame-period statistics over `cpu_us + gpu_wait_us`: steady, hitched and
+// variable series against hand-computed values; the hitch threshold is strict
+// and configurable.
+void TestFramePeriodStatistics() {
+    // Steady: 100 frames of 16667 us, split between cpu_us and gpu_wait_us.
+    std::vector<FrameLogSample> steady;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample sample = MakeSample(i, 12000);
+        sample.gpu_wait_us = 4667;
+        steady.push_back(sample);
+    }
+    const FramePeriodStatistics steady_stats = SummarizeFramePeriods(steady);
+    CHECK(steady_stats.frames == 100);
+    CHECK(steady_stats.mean_us == 16667);
+    CHECK(steady_stats.p95_us == 16667);
+    CHECK(steady_stats.p99_us == 16667);
+    CHECK(steady_stats.low1_us == 16667);
+    CHECK(steady_stats.max_us == 16667);
+    CHECK(steady_stats.hitches == 0);
+    CHECK(steady_stats.hitch_threshold_us == 50000);
+
+    // Hitched: three 60000 us hitches among the 100 steady frames.
+    std::vector<FrameLogSample> hitched = steady;
+    hitched[4].cpu_us = 30000;
+    hitched[4].gpu_wait_us = 30000;
+    hitched[50].cpu_us = 60000;
+    hitched[50].gpu_wait_us = 0;
+    hitched[99].cpu_us = 20000;
+    hitched[99].gpu_wait_us = 40000;
+    const FramePeriodStatistics hitched_stats = SummarizeFramePeriods(hitched);
+    CHECK(hitched_stats.frames == 100);
+    // 97 * 16667 + 3 * 60000 = 1796699; / 100 = 17966 (floored).
+    CHECK(hitched_stats.mean_us == 17966);
+    // Ranks 1..97 are 16667, ranks 98..100 are 60000.
+    CHECK(hitched_stats.p95_us == 16667);  // rank ceil(0.95 * 100) = 95
+    CHECK(hitched_stats.p99_us == 60000);  // rank ceil(0.99 * 100) = 99
+    CHECK(hitched_stats.low1_us == 60000);  // slowest ceil(100 / 100) = 1
+    CHECK(hitched_stats.max_us == 60000);
+    CHECK(hitched_stats.hitches == 3);
+    // The threshold is strict: a period equal to it is not a hitch.
+    CHECK(SummarizeFramePeriods(hitched, 60000).hitches == 0);
+    CHECK(SummarizeFramePeriods(hitched, 59999).hitches == 3);
+    CHECK(SummarizeFramePeriods(hitched, 60000).p99_us == 60000);
+
+    // Variable: 200 frames whose periods are 1..200 us, split between the two
+    // halves of the period.
+    std::vector<FrameLogSample> variable;
+    for (uint64_t i = 1; i <= 200; ++i) {
+        FrameLogSample sample = MakeSample(i - 1, i / 2);
+        sample.gpu_wait_us = i - i / 2;
+        variable.push_back(sample);
+    }
+    const FramePeriodStatistics var = SummarizeFramePeriods(variable);
+    CHECK(var.frames == 200);
+    CHECK(var.mean_us == 100);  // 20100 / 200 = 100 (floored)
+    CHECK(var.p95_us == 190);   // rank ceil(0.95 * 200) = 190
+    CHECK(var.p99_us == 198);   // rank ceil(0.99 * 200) = 198
+    CHECK(var.low1_us == 199);  // slowest 2: (199 + 200) / 2 = 199.5 floored
+    CHECK(var.max_us == 200);
+    CHECK(var.hitches == 0);
+
+    // Empty series answers zeros.
+    const FramePeriodStatistics none = SummarizeFramePeriods({});
+    CHECK(none.frames == 0 && none.mean_us == 0 && none.p95_us == 0 && none.p99_us == 0 &&
+          none.low1_us == 0 && none.max_us == 0 && none.hitches == 0);
+}
+
+// A closed writer appends one session summary line; a reader accepts v1 and
+// v2 and refuses a malformed, duplicated or misplaced summary.
+void TestSessionSummaryRecord() {
+    const std::string path = TempPath("test_frame_log_summary.txt");
+    std::remove(path.c_str());
+    std::vector<FrameLogSample> series;
+    for (uint64_t i = 0; i < 10; ++i) {
+        FrameLogSample sample = MakeSample(i, 10000);
+        sample.gpu_wait_us = 6667;  // 16667 us period
+        if (i == 3) {
+            sample.cpu_us = 30000;
+            sample.gpu_wait_us = 30000;  // one 60000 us hitch
+        }
+        series.push_back(sample);
+    }
+    {
+        blackwall::FrameLogWriter writer(path);
+        CHECK(writer.ok());
+        for (const FrameLogSample& sample : series) writer.Record(sample);
+        writer.Flush();
+        writer.Finish();
+        CHECK(writer.ok());  // a clean finish is not a write failure
+        writer.Finish();     // idempotent: no second summary line
+    }
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.rfind("blackwall-frame-log v2\n", 0) == 0);
+    std::vector<FrameLogSample> samples;
+    std::string error;
+    FrameLogSessionSummary summary;
+    CHECK(ParseFrameLogText(text, &samples, &summary, &error));
+    CHECK(error.empty());
+    CHECK(samples.size() == 10);
+    CHECK(summary.present);
+    CHECK(summary.period.frames == 10);
+    // 9 periods of 16667 us and one of 60000 us: 210003 / 10 = 21000.
+    CHECK(summary.period.mean_us == 21000);
+    CHECK(summary.period.p95_us == 60000);
+    CHECK(summary.period.p99_us == 60000);
+    CHECK(summary.period.low1_us == 60000);
+    CHECK(summary.period.max_us == 60000);
+    CHECK(summary.period.hitches == 1);
+    CHECK(summary.period.hitch_threshold_us == 50000);
+    CHECK(FormatFrameLogSessionSummary(summary.period) ==
+          "session frames=10 period_mean_us=21000 period_p95_us=60000 period_p99_us=60000 "
+          "period_low1_us=60000 period_max_us=60000 hitches=1 hitch_threshold_us=50000");
+    const FramePeriodStatistics recomputed = SummarizeFramePeriods(samples);
+    CHECK(recomputed.mean_us == summary.period.mean_us &&
+          recomputed.p95_us == summary.period.p95_us &&
+          recomputed.p99_us == summary.period.p99_us &&
+          recomputed.low1_us == summary.period.low1_us &&
+          recomputed.max_us == summary.period.max_us &&
+          recomputed.hitches == summary.period.hitches);
+    // The summary is the log's last line, exactly once.
+    const size_t position = text.find("session ");
+    CHECK(position != std::string::npos && position > text.rfind("frame=", position));
+    CHECK(text.find("session ", position + 1) == std::string::npos);
+
+    // A v1 log parses with no summary, and so does a v2 log cut off before the
+    // writer closed; a zero-frame v2 log is the header then the summary.
+    const std::string one = FormatFrameLogSample(series[0]);
+    CHECK(ParseFrameLogText("blackwall-frame-log v1\n" + one + "\n", &samples, &summary, &error));
+    CHECK(samples.size() == 1 && !summary.present);
+    CHECK(ParseFrameLogText("blackwall-frame-log v2\n" + one + "\n", &samples, &summary, &error));
+    CHECK(samples.size() == 1 && !summary.present);
+    const std::string zero_line = FormatFrameLogSessionSummary(FramePeriodStatistics{});
+    CHECK(ParseFrameLogText("blackwall-frame-log v2\n" + zero_line + "\n", &samples, &summary,
+                            &error));
+    CHECK(samples.empty() && summary.present && summary.period.frames == 0);
+
+    // Refusals: the summary is a v2 record and the log's last line.
+    const std::string session_line = FormatFrameLogSessionSummary(SummarizeFramePeriods(series));
+    const std::vector<std::string> bad_texts = {
+        "blackwall-frame-log v1\n" + session_line + "\n",                          // v1: no summary
+        "blackwall-frame-log v2\n" + session_line + "\n" + session_line + "\n",  // duplicated
+        "blackwall-frame-log v2\n" + one + "\n" + session_line + "\n" + one + "\n",
+        "blackwall-frame-log v2\n" + one + "\n" + session_line + "\n",  // 1 record, 10 frames
+        "blackwall-frame-log v2\nsession frames=0 period_mean_us=0\n",
+        "blackwall-frame-log v2\n" + zero_line + " extra=1\n",
+        "blackwall-frame-log v2\n" + zero_line + " frames=0\n",
+        "blackwall-frame-log v2\nsession frames=0 period_mean_us=0 period_p95_us=0 "
+        "period_p99_us=0 period_low1_us=0 period_max_us=0 hitches=x hitch_threshold_us=0\n",
+    };
+    for (const std::string& bad : bad_texts) {
+        std::string record_error;
+        samples.assign(1, series[0]);
+        CHECK(!ParseFrameLogText(bad, &samples, &summary, &record_error));
+        CHECK(!record_error.empty());
+        CHECK(samples.empty());
+        CHECK(!summary.present);
+    }
+    std::remove(path.c_str());
+}
+
+// Frame-period statistics and period thresholds in the comparison, including a
+// pacing-bound change that leaves cpu_us (and so the v1 percentiles) untouched.
+void TestPeriodComparison() {
+    std::vector<FrameLogSample> baseline;
+    std::vector<FrameLogSample> candidate;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample sample = MakeSample(i, 8000);
+        sample.gpu_wait_us = 8667;  // 16667 us period
+        baseline.push_back(sample);
+        if (i == 20 || i == 40 || i == 60 || i == 70 || i == 80 || i == 90) {
+            sample.gpu_wait_us += 43333;  // 60000 us period, cpu_us unchanged
+        }
+        candidate.push_back(sample);
+    }
+    FrameLogComparisonOptions options;
+    options.window_threshold_us = 2000;
+    const blackwall::FrameLogComparison quiet = CompareFrameLogs(baseline, candidate, options);
+    CHECK(quiet.baseline_period.frames == 100 && quiet.candidate_period.frames == 100);
+    CHECK(quiet.baseline_period.mean_us == 16667 && quiet.baseline_period.max_us == 16667);
+    CHECK(quiet.baseline_period.hitches == 0);
+    // 94 * 16667 + 6 * 60000 = 1926698; / 100 = 19266.
+    CHECK(quiet.candidate_period.mean_us == 19266);
+    CHECK(quiet.candidate_period.p95_us == 60000);  // rank 95 lands on the first hitch
+    CHECK(quiet.candidate_period.p99_us == 60000);
+    CHECK(quiet.candidate_period.low1_us == 60000);
+    CHECK(quiet.candidate_period.max_us == 60000);
+    CHECK(quiet.candidate_period.hitches == 6);
+    // The frame-time summary and the timing windows miss it: cpu_us never moved.
+    CHECK(quiet.candidate.p95_us == 8000 && quiet.baseline.p95_us == 8000);
+    CHECK(quiet.windows.empty());
+    CHECK(!quiet.ThresholdsExceeded());
+
+    FrameLogComparisonOptions strict = options;
+    strict.check_period_p95 = true;
+    strict.max_period_p95_delta_us = 1000;
+    strict.check_period_low1 = true;
+    strict.max_period_low1_delta_us = 1000;
+    strict.check_hitch_delta = true;
+    strict.max_hitch_delta = 0;
+    const blackwall::FrameLogComparison failed = CompareFrameLogs(baseline, candidate, strict);
+    CHECK(failed.ThresholdsExceeded());
+    CHECK(failed.violations.size() == 3);
+    if (failed.violations.size() == 3) {
+        CHECK(failed.violations[0] == "period p95 delta 43333 us exceeds 1000 us");
+        CHECK(failed.violations[1] == "period 1% low delta 43333 us exceeds 1000 us");
+        CHECK(failed.violations[2] == "hitch delta 6 exceeds 0");
+    }
+    const std::string text = FormatFrameLogComparison(failed, strict);
+    CHECK(text.find("baseline period: 100 frames, mean 16667 us, p95 16667 us, p99 16667 us, "
+                    "1% low 16667 us, max 16667 us, hitches 0 (threshold 50000 us)") !=
+          std::string::npos);
+    CHECK(text.find("candidate period: 100 frames, mean 19266 us, p95 60000 us, p99 60000 us, "
+                    "1% low 60000 us, max 60000 us, hitches 6 (threshold 50000 us)") !=
+          std::string::npos);
+    CHECK(text.find("period delta: p95 43333 us, 1% low 43333 us, hitches 6") !=
+          std::string::npos);
+    CHECK(text.find("threshold exceeded: period p95 delta 43333 us exceeds 1000 us") !=
+          std::string::npos);
+
+    const std::string json = FormatFrameLogComparisonJson(failed, strict);
+    CHECK(json.find("\"version\": 2") != std::string::npos);
+    CHECK(json.find("\"hitch_threshold_us\": 50000") != std::string::npos);
+    CHECK(json.find("\"baseline_period\": {\"frames\": 100, \"mean_us\": 16667, \"p95_us\": "
+                    "16667, \"p99_us\": 16667, \"low1_us\": 16667, \"max_us\": 16667, "
+                    "\"hitches\": 0, \"hitch_threshold_us\": 50000}") != std::string::npos);
+    CHECK(json.find("\"candidate_period\": {\"frames\": 100, \"mean_us\": 19266, \"p95_us\": "
+                    "60000, \"p99_us\": 60000, \"low1_us\": 60000, \"max_us\": 60000, "
+                    "\"hitches\": 6, \"hitch_threshold_us\": 50000}") != std::string::npos);
+    CHECK(json.find("\"period_delta_us\": {\"p95\": 43333, \"low1\": 43333}") !=
+          std::string::npos);
+    CHECK(json.find("\"hitch_delta\": 6") != std::string::npos);
+
+    // The hitch threshold is configurable and strict; a faster candidate is not
+    // a period regression.
+    FrameLogComparisonOptions at_threshold = options;
+    at_threshold.hitch_threshold_us = 60000;
+    CHECK(CompareFrameLogs(baseline, candidate, at_threshold).candidate_period.hitches == 0);
+    FrameLogComparisonOptions below_threshold = options;
+    below_threshold.hitch_threshold_us = 59999;
+    CHECK(CompareFrameLogs(baseline, candidate, below_threshold).candidate_period.hitches == 6);
+    CHECK(!CompareFrameLogs(candidate, baseline, strict).ThresholdsExceeded());
 }
 
 // Windows: runs of consecutive matched frames over the threshold, both ways.
@@ -482,6 +743,32 @@ void TestToolCli() {
                                  std::istreambuf_iterator<char>());
     CHECK(quiet_json.find("\"thresholds_exceeded\": false") != std::string::npos);
     CHECK(quiet_json.find("\"first_frame\": 10, \"last_frame\": 14") != std::string::npos);
+    CHECK(quiet_json.find("\"version\": 2") != std::string::npos);
+    CHECK(quiet_json.find("\"baseline_period\": {\"frames\": 30, \"mean_us\": 10000, \"p95_us\": "
+                          "10000, \"p99_us\": 10000, \"low1_us\": 10000, \"max_us\": 10000, "
+                          "\"hitches\": 0, \"hitch_threshold_us\": 50000}") !=
+          std::string::npos);
+    CHECK(quiet_json.find("\"candidate_period\": {\"frames\": 30, \"mean_us\": 11041, \"p95_us\": "
+                          "16250, \"p99_us\": 16250, \"low1_us\": 16250, \"max_us\": 16250, "
+                          "\"hitches\": 0, \"hitch_threshold_us\": 50000}") !=
+          std::string::npos);
+
+    // Frame-period thresholds: the candidate's period p95 and 1% low are
+    // 16250 us against 10000 us (a 6250 us delta).
+    CHECK(RunTool(tool, with({"--max-period-p95-delta-us", "1000"})) == 1);
+    CHECK(RunTool(tool, with({"--max-period-p95-delta-us", "6250"})) == 0);
+    CHECK(RunTool(tool, with({"--max-period-low1-delta-us", "1000"})) == 1);
+    CHECK(RunTool(tool, with({"--max-period-low1-delta-us", "6250"})) == 0);
+    // At the default 50 ms threshold neither log has a hitch; at 12000 us the
+    // candidate's five 16250 us frames are hitches and the baseline's 10000 us
+    // frames are not, a hitch delta of five.
+    CHECK(RunTool(tool, with({"--max-hitch-delta", "0"})) == 0);
+    CHECK(RunTool(tool, with({"--hitch-threshold-us", "12000", "--max-hitch-delta", "5"})) == 0);
+    CHECK(RunTool(tool, with({"--hitch-threshold-us", "12000", "--max-hitch-delta", "4"})) == 1);
+    // A malformed period threshold is a usage error.
+    CHECK(RunTool(tool, with({"--hitch-threshold-us", "-1"})) == 2);
+    CHECK(RunTool(tool, with({"--max-hitch-delta", "-1"})) == 2);
+    CHECK(RunTool(tool, with({"--max-period-p95-delta-us"})) == 2);
 
     // A p95 threshold the run exceeds: exit 1 and the JSON says so.
     CHECK(RunTool(tool, with({"--max-p95-delta-us", "1000", "--json", json_path})) == 1);
@@ -518,6 +805,22 @@ void TestToolCli() {
     CHECK(captured_full.rfind("{", 0) == 0);
     CHECK(captured_full.find("frame log comparison") == std::string::npos);
     CHECK(captured_full.find("\"thresholds_exceeded\": true") != std::string::npos);
+
+    // The tool reads both schema versions: a v1 baseline and a v2 candidate
+    // that ends with its session summary line.
+    const std::string v1_path = TempPath("test_frame_log_baseline_v1.txt");
+    const std::string v2_path = TempPath("test_frame_log_candidate_v2.txt");
+    std::string v1_text = "blackwall-frame-log v1\n";
+    for (const FrameLogSample& sample : baseline) {
+        v1_text += FormatFrameLogSample(sample) + "\n";
+    }
+    WriteFile(v1_path, v1_text);
+    WriteFile(v2_path, LogText(candidate) +
+                           FormatFrameLogSessionSummary(SummarizeFramePeriods(candidate)) + "\n");
+    CHECK(RunTool(tool, {"--baseline", v1_path, "--candidate", v2_path, "--quiet",
+                         "--max-period-p95-delta-us", "6250", "--max-hitch-delta", "0"}) == 0);
+    std::remove(v1_path.c_str());
+    std::remove(v2_path.c_str());
 
     std::remove(baseline_path.c_str());
     std::remove(candidate_path.c_str());
@@ -568,6 +871,9 @@ int main(int argc, char** argv) {
     TestHeaderAndVersion();
     TestRecordRoundTrip();
     TestSummary();
+    TestFramePeriodStatistics();
+    TestSessionSummaryRecord();
+    TestPeriodComparison();
     TestTimingWindows();
     TestThresholdsAndReports();
     TestPacerEmission();

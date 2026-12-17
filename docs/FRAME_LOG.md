@@ -2,8 +2,10 @@
 
 Issue #529. The runner can write a small versioned text log with one line per
 presented frame, and `blackwall_frame_log_compare` compares two logs offline:
-frame-time percentiles, timeout and pacing-miss counts, and the synthetic timing
-windows where one run differs from the other by more than a threshold.
+frame-time percentiles, frame-period statistics with hitch counts, timeout and
+pacing-miss counts, and the synthetic timing windows where one run differs from
+the other by more than a threshold. Issue #568 adds the frame-period statistics,
+the hitch counts and the period thresholds.
 
 Nothing here names a title, a package or a capture. A record is the runner's own
 frame schedule, and the comparison runs on any host with no device, no clock and
@@ -40,28 +42,84 @@ chosen interval) and `EndFrame` flags give every value:
 | `pacing_target_us` | The effective pacing interval in microseconds for that frame: the fixed interval when `fixed_interval_us` is set, otherwise the interval the limiter mode chose (the pacer's `LastIntervalUs()`), 0 when the frame was unpaced. |
 | `flags` | `none`, or `dropped`, `timeout` or `dropped+timeout` joined with `+`. `dropped` is a present the host refused. `timeout` is the `timed_out` flag the caller passed to `EndFrame`: a present or fence wait that hit its bound. The shim passes `timed_out || !presented`, so a refused present carries `dropped+timeout`, matching the pacer's `timed_out_frames` telemetry. |
 
-## Schema, version 1
+## Frame-period statistics and hitches
 
-One header line, then one line per frame. Fields are `key=value` tokens separated
-by single spaces and always written in this order, though a reader accepts any
-order:
+The frame period of a record is `cpu_us + gpu_wait_us`, the number that decides
+whether a run is playable. The per-session statistics over the periods are
+`FramePeriodStatistics` (`include/blackwall/runtime/frame_log.h`,
+`SummarizeFramePeriods`):
+
+| Field | Meaning |
+| :--- | :--- |
+| `frames` | Number of frames in the session. |
+| `mean_us` | Integer mean of every period, rounded down to the microsecond. |
+| `p95_us` | Nearest-rank 95th percentile over the ascending periods (the sample at `ceil(0.95 * n)`). |
+| `p99_us` | Nearest-rank 99th percentile over the ascending periods (the sample at `ceil(0.99 * n)`). |
+| `low1_us` | The 1 percent low: the mean of the slowest `ceil(frames / 100)` periods (at least one), rounded down. |
+| `max_us` | Largest period. |
+| `hitches` | Frames whose period is strictly greater than `hitch_threshold_us`. |
+| `hitch_threshold_us` | The period threshold in force when the statistics were taken. |
+
+An empty series answers zeros. `p95_us` and `p99_us` use the same nearest-rank
+rule as the frame-time report (`blackwall::bench::NearestRank` in
+`include/blackwall/bench/statistics.h`), so the two reports cannot disagree
+about what a percentile is. The 1 percent low is a mean of the slowest tail, not
+a rank, so it names the tail a plain percentile hides.
+
+The default hitch threshold is `kFrameLogHitchThresholdUs`, **50000 us** (50 ms,
+the 20 frames-per-second line). The writer records the session summary with that
+default; the comparison tool takes the threshold as an option
+(`--hitch-threshold-us`). A period equal to the threshold is not a hitch.
+
+## Schema, version 2
+
+One header line, then one line per frame, then one session summary line. Fields
+are `key=value` tokens separated by single spaces and always written in this
+order, though a reader accepts any order:
 
 ```
-blackwall-frame-log v1
+blackwall-frame-log v2
 frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
 frame=1 cpu_us=0 gpu_wait_us=60000 present_mode=software pacing_target_us=16667 flags=timeout
 frame=2 cpu_us=0 gpu_wait_us=16667 present_mode=software pacing_target_us=16667 flags=dropped+timeout
+session frames=3 period_mean_us=25722 period_p95_us=60000 period_p99_us=60000 period_low1_us=60000 period_max_us=60000 hitches=1 hitch_threshold_us=50000
 ```
 
 Values are unsigned decimal microseconds; `present_mode` is one of the three
-words above. A reader refuses any header other than `blackwall-frame-log v1`, and
-refuses a record with a missing key, a repeated key, an unknown key, a
-non-decimal number or an unknown mode or flag. It also refuses a frame id that
-does not strictly ascend, because the window merge walks both logs by id. Blank
-lines and lines starting with `#` are skipped, so a tool may prepend a comment
-without breaking the reader.
+words above. A reader refuses a record with a missing key, a repeated key, an
+unknown key, a non-decimal number or an unknown mode or flag. It also refuses a
+frame id that does not strictly ascend, because the window merge walks both logs
+by id. Blank lines and lines starting with `#` are skipped, so a tool may
+prepend a comment without breaking the reader.
 
 The values above are made up to show the shape; they are not a measurement.
+
+### Session summary line
+
+`FrameLogWriter` appends one `session` line when it closes (`Finish()`, which the
+destructor calls), so a process that exits normally ends its log with the
+session totals. The keys are `frames`, `period_mean_us`, `period_p95_us`,
+`period_p99_us`, `period_low1_us`, `period_max_us`, `hitches` and
+`hitch_threshold_us`, all required, each once. The statistics are the ones
+defined above over the periods of the records in that log.
+
+The reader refuses a session line when:
+
+- the header is v1 (the summary record is a v2 addition);
+- a key is missing, repeated, unknown or not a decimal number;
+- there is more than one session line;
+- a frame record follows the session line (the summary is the log's last line);
+- the summary's `frames` does not equal the number of frame records.
+
+### Reading an older log
+
+Schema v1 (`blackwall-frame-log v1`) is the same record format without the
+session summary. A reader accepts both `blackwall-frame-log v1` and
+`blackwall-frame-log v2` and refuses any other header. A v1 log, and a v2 log
+that was cut off before the writer closed (no session line), both parse with the
+frame records intact and `FrameLogSessionSummary::present == false`; the
+comparison tool recomputes every statistic from the records, so a v1 log and a
+v2 log with a summary compare the same way.
 
 ## Comparison tool
 
@@ -75,27 +133,30 @@ blackwall_frame_log_compare --baseline base.log --candidate cand.log [options]
 | Option | Effect |
 | :--- | :--- |
 | `--window-threshold-us N` | Frame-time delta, in either direction, above which a frame joins a timing window. Default 2000. |
-| `--max-median-delta-us N` | Exit 1 when the candidate median exceeds the baseline median by more than N microseconds. |
-| `--max-p95-delta-us N` | Exit 1 when the candidate p95 exceeds the baseline p95 by more than N microseconds. |
+| `--max-median-delta-us N` | Exit 1 when the candidate median `cpu_us` exceeds the baseline median by more than N microseconds. |
+| `--max-p95-delta-us N` | Exit 1 when the candidate p95 `cpu_us` exceeds the baseline p95 by more than N microseconds. |
 | `--max-windows N` | Exit 1 when more than N timing windows are found. |
+| `--hitch-threshold-us N` | Frame period above which a frame counts as a hitch. Default 50000 (50 ms). Plain decimal, 0 or more. |
+| `--max-period-p95-delta-us N` | Exit 1 when the candidate frame-period p95 exceeds the baseline frame-period p95 by more than N microseconds. |
+| `--max-period-low1-delta-us N` | Exit 1 when the candidate frame-period 1 percent low exceeds the baseline by more than N microseconds. |
+| `--max-hitch-delta N` | Exit 1 when the candidate hitch count exceeds the baseline hitch count by more than N. Plain decimal, 0 or more. |
 | `--json PATH` | Also write the report as JSON. `-` writes only the JSON report to stdout; the text report (and the `--quiet` verdict lines) is suppressed so stdout stays valid JSON. The exit status still reports the threshold verdict. |
 | `--quiet` | Print only the threshold verdict lines. |
 
 Exit status: `0` no requested threshold was exceeded, `1` a requested threshold
-was exceeded, `2` usage or read error. A request with no threshold option exits 0.
+was exceeded, `2` usage or read error (including a missing file and a malformed
+or negative threshold value). A request with no threshold option exits 0.
 
 ### What it prints
 
-- For each log: frame count, median, p95 and p99 frame time, the timed-out
-  frame count (frames flagged `timeout`), the pacing-miss count (frames whose
-  `cpu_us` is over a non-zero `pacing_target_us`) and the dropped count.
-- The delta of median, p95 and p99 between the two logs.
-
-Frame time in the summary is `cpu_us` only, the post-slot work; it is not the
-frame period. The schema's period is `cpu_us + gpu_wait_us`, so a pacing-bound
-difference that lands in `gpu_wait_us` does not appear in these percentiles or
-in the median and p95 thresholds. Compare the period with a separate tool when
-that is the question.
+- For each log: frame count, median, p95 and p99 `cpu_us`, the timed-out frame
+  count (frames flagged `timeout`), the pacing-miss count (frames whose `cpu_us`
+  is over a non-zero `pacing_target_us`) and the dropped count.
+- For each log, its frame-period statistics: frame count, period mean, p95, p99,
+  1 percent low, max, and the hitch count with the threshold it was taken at.
+- The delta of median, p95 and p99 `cpu_us` between the two logs.
+- The delta of the frame-period p95, the frame-period 1 percent low and the
+  hitch count between the two logs.
 - The synthetic timing windows: maximal runs of consecutive frames present in
   both logs whose frame-time delta (candidate minus baseline) is over the
   threshold in either direction, with the first and last frame index, the frame
@@ -104,19 +165,28 @@ that is the question.
   window.
 - One `threshold exceeded:` line per violated threshold, or `thresholds: ok`.
 
+Frame time in the v1 summary and in the timing windows is `cpu_us` only, the
+post-slot work. A difference that lands in `gpu_wait_us` (a pacing-bound change)
+does not move those numbers, so the frame-period block is the place to see it:
+the period of a record is `cpu_us + gpu_wait_us`, and the period thresholds are
+one-sided regression budgets on that period.
+
 Percentiles use nearest rank, the rule the harness's frame-time report uses:
 the sample at `ceil(p * n)` in the ascending set. Both reports call the one
 shared helper in `include/blackwall/bench/statistics.h` (`blackwall::bench::NearestRank`).
 
 `--window-threshold-us` is two-sided because a timing window reports both a
-regression and an improvement between the two logs. `--max-median-delta-us` and
-`--max-p95-delta-us` are one-sided on purpose: they are regression budgets, so
-only a candidate that is slower than the baseline fails them. The asymmetry is
-intended.
+regression and an improvement between the two logs. `--max-median-delta-us`,
+`--max-p95-delta-us`, `--max-period-p95-delta-us`, `--max-period-low1-delta-us`
+and `--max-hitch-delta` are one-sided on purpose: they are regression budgets,
+so only a candidate that is slower than the baseline fails them. The asymmetry
+is intended.
 
 The JSON form carries the same numbers under `baseline`, `candidate`,
-`delta_us`, `windows`, `thresholds_exceeded` and `violations`, with
-`"schema": "blackwall-frame-log-compare"` and `"version": 1`.
+`baseline_period`, `candidate_period`, `delta_us`, `period_delta_us`,
+`hitch_delta`, `hitch_threshold_us`, `windows`, `thresholds_exceeded` and
+`violations`, with `"schema": "blackwall-frame-log-compare"` and
+`"version": 2` (version 1 was the report before the frame-period block).
 
 Both forms are deterministic: identical inputs give identical output, since the
 tool reads no clock, no environment and no host state.
@@ -124,11 +194,18 @@ tool reads no clock, no environment and no host state.
 ## Tests
 
 `tests/test_frame_log.cpp` (CTest target `test_frame_log`) covers the header and
-version refusal, the record round trip, malformed records, duplicate keys and
-non-ascending frame ids, the nearest-rank percentiles and the three counters,
-timing windows on both sides of the threshold and their split at a gap, the text
-and JSON reports, the threshold violations, the pacer's emission on its even
-schedule with rebase, timeout and dropped flags, the effective interval under a
-fixed interval and the smooth limiter, frame ids across a reconfigure, the
-switch-off path through a child process, and the built tool's exit codes, help
-exit and JSON-only stdout over synthetic log files.
+version rules (v1 and v2 accepted, any other refused), the record round trip,
+malformed records, duplicate keys and non-ascending frame ids, the nearest-rank
+percentiles and the three counters, the frame-period statistics against
+hand-computed values for a steady, a hitched and a variable series (mean, p95,
+p99, 1 percent low, max, hitch count, the strict threshold and its
+configurability), the v2 session summary written on close with its refusals (v1
+log, duplicate, misplaced, mismatched and malformed summaries), the v1 and v2
+reads, timing windows on both sides of the threshold and their split at a gap,
+the text and JSON reports (including the frame-period block and JSON version
+2), the frame-time and frame-period threshold violations, the pacer's emission
+on its even schedule with rebase, timeout and dropped flags, the effective
+interval under a fixed interval and the smooth limiter, frame ids across a
+reconfigure, the switch-off path through a child process, and the built tool's
+exit codes, help exit, JSON-only stdout and mixed v1/v2 inputs over synthetic
+log files.
