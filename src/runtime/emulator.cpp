@@ -233,6 +233,19 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (!report.config.title_id.empty()) {
         set_env("BLACKWALL_TITLE_ID", report.config.title_id.c_str());
     }
+    // Issue #618: the run evidence writer switches, published only when the
+    // run asked for a record. With no path set none of them is touched and the
+    // run writes no record.
+    if (!config_.evidence_out_path.empty()) {
+        set_env("BLACKWALL_EVIDENCE_OUT", config_.evidence_out_path.c_str());
+        if (!config_.evidence_tier.empty()) {
+            set_env("BLACKWALL_EVIDENCE_TIER", config_.evidence_tier.c_str());
+        }
+        if (!config_.evidence_memory_budget_bytes.empty()) {
+            set_env("BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES",
+                    config_.evidence_memory_budget_bytes.c_str());
+        }
+    }
 
     // M141: load the optional per-title profile (CLI --profile path, else the
     // default profiles/<title_id>.json) and publish any field the process

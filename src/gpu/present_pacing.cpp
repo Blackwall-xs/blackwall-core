@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/run_evidence.h"
 
 namespace blackwall::gpu {
 namespace {
@@ -191,6 +192,11 @@ int64_t PresentPacer::ChooseIntervalUs(int64_t asked_us) {
 }
 
 PacingPath PresentPacer::BeginFrame() {
+    // Issue #618: with BLACKWALL_EVIDENCE_OUT armed the run evidence session
+    // exists from the first slot a run takes, so a run that presents no frame
+    // still records the frames it reached. With the switch unset this is a
+    // cached null pointer and the schedule below is unchanged.
+    (void)RunEvidenceSession::FromEnvironment();
     const int64_t before = NowUs();
     const int64_t asked = EffectiveAskedIntervalUs();
     if (asked <= 0) {
@@ -336,6 +342,12 @@ void PresentPacer::EndFrame(bool presented, bool timed_out) {
         ++telemetry_.frames_presented;
     } else {
         ++telemetry_.frames_refused;
+    }
+    // Issue #618: the closed frame feeds the run evidence accumulator's sliding
+    // presented-fps window on the clock this schedule already reads. With the
+    // evidence switch unset no session exists and nothing is recorded.
+    if (RunEvidenceSession* session = RunEvidenceSession::FromEnvironment()) {
+        session->OnPresent(now, presented);
     }
 }
 

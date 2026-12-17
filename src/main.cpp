@@ -22,6 +22,7 @@
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/preflight_doctor.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/settings_catalog.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/diag_mcp.h"
@@ -53,7 +54,7 @@ void PrintUsage() {
               << "    BLACKWALL_XAUDIO2_SILENT=1, BLACKWALL_GPU_SKIP_DISPATCH=1) and writes a\n"
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
               << "    rendered, naming which toggle changes the failure mode.\n"
-              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
               << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
               << "      slot-0 redirection and a visible window. Explicit flags override the\n"
               << "      profile; --mode child (or --child-process) selects the child-process path.\n"
@@ -87,6 +88,11 @@ void PrintUsage() {
               << "      host's own topology answers, smt-off = 7 logical processors, or\n"
               << "      <cores>c<threads>t for an explicit shape.\n"
     << "    --report writes the route and stub report of an --import-routing in-process run.\n"
+              << "    --evidence-out PATH arms the playability run evidence writer (off by default):\n"
+              << "      the run writes one blackwall.playability.evidence/1 record to PATH when it\n"
+              << "      ends cleanly, --evidence-tier selects 30fps or 60fps (default 60fps), and\n"
+              << "      --evidence-memory-budget-bytes N states the memory budget the record is\n"
+              << "      judged against; with --evidence-out unset no record is written.\n"
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
@@ -113,6 +119,12 @@ void PrintUsage() {
               << "    Exit codes: 0 ok, 1 usage, 2 warm-up or manifest write failed,\n"
               << "    3 manifest absent or damaged, 4 an entry mismatched, 5 an entry is\n"
               << "    missing.\n"
+              << "  blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]\n"
+              << "    Builds one blackwall.playability.evidence/1 record from a run evidence\n"
+              << "    directory (boot-report.json, frame-log.txt, av-sync.json, input.json,\n"
+              << "    memory.json, run.json) and writes it to PATH; --json also prints the record.\n"
+              << "    Exit codes: 0 written, 1 usage, 2 missing or invalid input, 3 the output\n"
+              << "    file could not be written.\n"
               << "  blackwall xmem-selftest [--gpu] [--existing-heaps] [--large]\n"
               << "    --gpu uses the hardware adapter instead of WARP.\n"
               << "    --existing-heaps runs the D3D12 existing-heap probe over synthetic memory.\n"
@@ -665,6 +677,16 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "run-evidence") {
+        // Issue #618: the offline builder over one run evidence directory.
+        std::string out;
+        std::string err;
+        const int code = blackwall::RunRunEvidenceCli(argc - 1, argv + 1, &out, &err);
+        std::cout << out << std::flush;
+        std::cerr << err << std::flush;
+        return code;
+    }
+
     if (cmd == "boot" && argc >= 3) {
         blackwall::EmulatorConfig cfg;
         std::optional<blackwall::BootMode> selected_mode;
@@ -753,6 +775,28 @@ int main(int argc, char** argv) {
                 cfg.rt_dump_path = argv[++i];
             } else if (arg == "--raster-dump" && i + 1 < argc) {
                 cfg.raster_dump_path = argv[++i];
+            } else if (arg == "--evidence-out" && i + 1 < argc) {
+                cfg.evidence_out_path = argv[++i];
+            } else if (arg == "--evidence-tier" && i + 1 < argc) {
+                cfg.evidence_tier = argv[++i];
+                blackwall::bench::PlayabilityTier parsed = blackwall::bench::PlayabilityTier::k60Fps;
+                if (!blackwall::bench::ParsePlayabilityTier(cfg.evidence_tier, &parsed)) {
+                    std::cerr << "[boot] --evidence-tier needs 30fps or 60fps, got '"
+                              << cfg.evidence_tier << "'\n";
+                    return 1;
+                }
+            } else if (arg == "--evidence-memory-budget-bytes" && i + 1 < argc) {
+                cfg.evidence_memory_budget_bytes = argv[++i];
+                const std::string& budget = cfg.evidence_memory_budget_bytes;
+                bool digits = !budget.empty() && budget.size() <= 15;
+                for (const char ch : budget) {
+                    if (ch < '0' || ch > '9') digits = false;
+                }
+                if (!digits) {
+                    std::cerr << "[boot] --evidence-memory-budget-bytes needs a decimal byte count, got '"
+                              << budget << "'\n";
+                    return 1;
+                }
             } else {
                 std::cerr << "[boot] Unknown or incomplete option: " << arg << "\n";
                 PrintUsage();

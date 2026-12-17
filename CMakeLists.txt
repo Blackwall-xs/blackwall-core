@@ -238,6 +238,7 @@ add_library(blackwall_core STATIC
     src/bench/gpu_workload.cpp
     src/bench/targets.cpp
     src/bench/playability.cpp
+    src/runtime/run_evidence.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -549,6 +550,7 @@ blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
+blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
 blackwall_enable_warnings_for_source(src/gpu/frame_capture.cpp)
@@ -935,6 +937,14 @@ blackwall_enable_warnings(test_frame_log)
 blackwall_add_test(test_playability_verifier tests/test_playability_verifier.cpp)
 add_dependencies(test_playability_verifier blackwall_playability_verify)
 blackwall_enable_warnings(test_playability_verifier)
+
+# Issue #618: the playability run evidence writer (the live accumulator, the
+# offline directory builder and `blackwall run-evidence`). Device-free, and the
+# test spawns the built verifier over the writer's output.
+blackwall_add_test(test_run_evidence tests/test_run_evidence.cpp)
+add_dependencies(test_run_evidence blackwall_playability_verify)
+blackwall_enable_warnings(test_run_evidence)
+set_tests_properties(test_run_evidence PROPERTIES LABELS "cpu")
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)

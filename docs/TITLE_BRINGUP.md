@@ -412,6 +412,77 @@ cannot be written is exit status `3`.
 | `3` | Usage error, the evidence file could not be read, or the `--json` verdict file could not be written |
 
 The verifier is offline and device-free: it reads no title, no package and no
-host API. It judges evidence produced elsewhere (a boot report from issue #569
-and a Stage 4 measurement); it does not produce the evidence itself, and no
-recorded title run has been judged by it yet.
+host API. It judges one record; producing that record is section 10.3, and no
+recorded commercial title run has been judged by it yet.
+
+### 10.3 Producing the record (`blackwall run-evidence` and the accumulator)
+
+Added 2026-12-17 (issue [#618](https://github.com/Blackwall-xs/blackwall-core/issues/618)).
+The record of section 10.1 is written from run artifacts, in two shapes that
+share one emitter (`RunEvidenceRecordJson`):
+
+- Header: [`../include/blackwall/runtime/run_evidence.h`](../include/blackwall/runtime/run_evidence.h)
+- Sources: `src/runtime/run_evidence.cpp` (the accumulator, the directory builder and the CLI), `src/gpu/present_pacing.cpp` (the frame feed)
+- CLI: `blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]`, wired in `src/main.cpp`
+- Tests: `tests/test_run_evidence.cpp` (`test_run_evidence`, `cpu` label)
+
+**The live accumulator.** `RunEvidenceAccumulator` holds what a run measures as
+it goes: the peak private commit and working set are the maxima over every host
+memory telemetry sample taken, so the peak is monotone and never below a sampled
+point; the sustained window is a sliding window over the last 60 s of presented
+frames fed from the present pacer's own clock (a refused present is counted and
+stays out of the window); and the first presented frame is timed from the run
+start. Its timestamp buffer is bounded at `kRunEvidenceMaxWindowSamples`
+(16,384, which covers 60 s at 273 presented frames per second), so a long run
+keeps no more memory than a short one. The process-wide `RunEvidenceSession`
+arms from `BLACKWALL_EVIDENCE_OUT` (published by `blackwall boot --evidence-out
+PATH`, with `--evidence-tier 30fps|60fps` and `--evidence-memory-budget-bytes N`
+beside it), samples memory on a 100 ms timer along the frame path, and writes
+the record and logs one `[Blackwall][run-evidence] wrote record` summary line
+when it finishes. With the switch unset no session exists and the run is
+unchanged (PR
+class B).
+
+**The offline builder.** `BuildRunEvidenceRecordFromDirectory` reads one run
+evidence directory. Every artifact is required; a missing or malformed artifact
+is refused with its file name and the criterion it feeds, and no field is
+zero-filled or invented:
+
+| Artifact | Schema tag | Feeds |
+| :--- | :--- | :--- |
+| `run.json` | `blackwall.run-evidence-dir/1` (`title_id`) | `evidence_completeness` |
+| `boot-report.json` | `blackwall.boot-report/1` | `boot`, `first_frame`, `no_fatal_fault` |
+| `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) |
+| `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`) |
+| `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
+| `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`) | `memory_headroom` |
+
+A `memory.json` with `measured: false` carries neither a peak nor a budget, and
+the verifier then names both missing fields. The produced document carries the
+title id and the runner's own measurements only: no path, no directory separator
+and no address, and a path-like title id is refused before anything is written.
+
+**Running the builder and exit codes.**
+
+```
+build/blackwall run-evidence <dir> --tier 60fps --out evidence.json [--json]
+```
+
+It prints one `[run-evidence] wrote <out> title_id=<id> tier=<tier>` line, and
+`--json` also prints the record. Exit status `0` written, `1` usage error, `2`
+the input directory is missing or an artifact is missing or malformed (the error
+names the artifact and the criterion), `3` the output file could not be written.
+
+**Honest gaps.** The evidence is produced, not yet a playable run: no
+commercial title has written an evidence record, so the passing fixtures and
+the synthetic 60 s accumulator run are the only records judged so far. The live
+session fills `boot_report` from the run's own fields (exit class `clean` when
+the writer finishes at normal shutdown, no device-lost flag and no fault line
+are observed by it yet) until the boot report of issue #569 lands; it is not
+armed by a run that crashes, which writes no record rather than a claimed one.
+It records no input or audio evidence yet, because the input and audio/video
+sync producers are not wired into the shim path: a live record fails
+`input_present` and `audio_present` and says so instead of inventing them. The
+offline builder's `blackwall.input-evidence/1` tag is a placeholder until the
+input evidence producer lands. The memory budget is the value the run or the
+builder states; the VRAM-band budget policy of issue #582 is still open.
