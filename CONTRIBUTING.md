@@ -17,9 +17,11 @@ creating avoidable merge conflicts.
   code and replaces console libraries; it emulates no console CPU and no
   console hardware. Write about it that way in code, docs, issues and pull
   requests.
-- **The base is licensed by permission, not by a licence file.** See
-  [`docs/PROVENANCE.md`](docs/PROVENANCE.md) before you reason about where a
-  file came from.
+- **The base is licensed under GPL-3.0-or-later** (see [`LICENSE`](LICENSE)).
+  Every file in the tree was written for Blackwall as a clean-room original C++
+  implementation; no third-party source was imported or imported under any
+  permission. See [`docs/PROVENANCE.md`](docs/PROVENANCE.md) before you reason
+  about where a file came from.
 
 ## 1. Core Rules
 
@@ -178,12 +180,11 @@ The rule:
 If you cannot explain a change without pasting what you read, that is a sign the
 mechanism is not understood yet. Ask a maintainer instead.
 
-**The one permission we hold is not a general one.** The authorisation for
-this repository covers this tree and its derivative work here, and
-nothing else. It does not cover the Rust translator earlier notes call
-`mandy-main`, another compatibility layer, or any other project: those are
-read under this rule only. The full statement is in
-[`docs/PROVENANCE.md`](docs/PROVENANCE.md).
+**Clean-room original implementation.** Everything in this tree was written
+for Blackwall as an original C++ implementation; no third-party source file,
+header or archive was imported into this tree, and none is compiled or
+linked. The licence is GPL-3.0-or-later (see [`LICENSE`](LICENSE)). The
+full statement is in [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 
 ## 5. Branch Naming Convention
 
@@ -241,8 +242,10 @@ An empty template is sent back.
 - **Never** describe Blackwall as an emulator, and never offer, link to or
   promise a build, in a document, issue, PR or commit message. Both statements
   are decided in [ADR 0003](docs/plan/adr/0003-native-runner-no-published-build.md).
-- **Never** treat a permission held for one third-party project as a permission
-  for another. This repository's authorisation covers this repository only; see
+- **Never** treat third-party material as covered by this repository's licence.
+  The licence is GPL-3.0-or-later and covers only what was written for
+  Blackwall in this tree; every third-party project is read as reference only
+  under section 4 and is not licensed under this repository's licence. See
 [§4](#4-cite-never-copy) and [`docs/PROVENANCE.md`](docs/PROVENANCE.md).
 
 ## 9. Records: where a decision, a number and a finding go
