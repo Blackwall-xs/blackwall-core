@@ -168,6 +168,7 @@ std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata) {
 
 bool ParseFrameLogSessionMetadata(const std::string& line,
                                   FrameLogSessionMetadata* out) noexcept {
+    if (out) *out = FrameLogSessionMetadata{};
     const char prefix[] = "# blackwall-frame-log session";
     if (line.rfind(prefix, 0) != 0) return false;
     if (!out) return false;

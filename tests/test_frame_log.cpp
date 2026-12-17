@@ -601,8 +601,10 @@ void TestToolCli() {
     same.switches = "BLACKWALL_FRAME_LOG=1";
     same.session_start_utc = "2026-12-17T12:00:00Z";
     const std::string session_line = blackwall::FrameLogSessionHeaderLine(same) + "\n";
-    WriteFile(session_baseline_path, header + session_line + LogText(single));
-    WriteFile(session_candidate_path, header + session_line + LogText(single));
+    WriteFile(session_baseline_path,
+              header + session_line + blackwall::FormatFrameLogSample(single[0]) + "\n");
+    WriteFile(session_candidate_path,
+              header + session_line + blackwall::FormatFrameLogSample(single[0]) + "\n");
     const auto session_common = std::vector<std::string>{"--baseline", session_baseline_path,
                                                          "--candidate", session_candidate_path};
     const auto session_with = [&session_common](std::vector<std::string> extra) {
@@ -617,16 +619,21 @@ void TestToolCli() {
     blackwall::FrameLogSessionMetadata different = same;
     different.build_id = "cl-9999";
     const std::string different_session = blackwall::FrameLogSessionHeaderLine(different) + "\n";
-    WriteFile(session_candidate_path, header + different_session + LogText(single));
+    WriteFile(session_candidate_path,
+              header + different_session + blackwall::FormatFrameLogSample(single[0]) + "\n");
     CHECK(RunTool(tool, session_with({})) == 3);
     CHECK(RunTool(tool, session_with({"--allow-mismatch"})) == 0);
 
     // Older logs without metadata match anything and never exit 3.
-    WriteFile(session_baseline_path, header + LogText(single));
-    WriteFile(session_candidate_path, header + different_session + LogText(single));
+    WriteFile(session_baseline_path,
+              header + blackwall::FormatFrameLogSample(single[0]) + "\n");
+    WriteFile(session_candidate_path,
+              header + different_session + blackwall::FormatFrameLogSample(single[0]) + "\n");
     CHECK(RunTool(tool, session_with({})) == 0);
-    WriteFile(session_baseline_path, header + session_line + LogText(single));
-    WriteFile(session_candidate_path, header + LogText(single));
+    WriteFile(session_baseline_path,
+              header + session_line + blackwall::FormatFrameLogSample(single[0]) + "\n");
+    WriteFile(session_candidate_path,
+              header + blackwall::FormatFrameLogSample(single[0]) + "\n");
     CHECK(RunTool(tool, session_with({})) == 0);
 
     std::remove(session_baseline_path.c_str());
