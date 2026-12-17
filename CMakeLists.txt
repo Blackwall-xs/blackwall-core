@@ -1295,6 +1295,12 @@ blackwall_enable_warnings(test_i532_warm_manifest)
 # validation half skips when the validator is absent, as the cpu rule allows.
 blackwall_add_test(test_i564_unsupported_opcode_policy tests/test_i564_unsupported_opcode_policy.cpp)
 blackwall_enable_warnings(test_i564_unsupported_opcode_policy)
+# i584: the warm cache coverage report (schema blackwall.warm-cache-coverage/1),
+# computed from a verified warm manifest: recorded/hit/miss/corrupt states, blob
+# bytes and coverage pct, tolerating missing or corrupt blobs without aborting.
+blackwall_add_test(test_warm_cache_coverage tests/test_warm_cache_coverage.cpp)
+blackwall_enable_warnings(test_warm_cache_coverage)
+set_tests_properties(test_warm_cache_coverage PROPERTIES LABELS "cpu")
 # i401: what a barrier is allowed to drain. The stage scope of a full drain, the
 # scoping of a drain to the resources a list holds, the coalescing of adjacent
 # transitions, and the tracking of a depth texture apart from its colour copy are

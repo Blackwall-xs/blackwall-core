@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `46bc29e` merged into `n/unsupported-opcode-runtime-policy` (the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `8d1265a` merged into `n/unsupported-opcode-runtime-policy` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -12,8 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **191/191** on
-> this tree's branch `n/unsupported-opcode-runtime-policy` merged with `main` at `46bc29e` (`main` at `46bc29e` carries 190 registered CTest targets, with the `n/view-heap-limit-clamp`, `n/warm-pipeline-manifest` and pure-CPU-label stages among them; the bench 30/60 fps tier stage (#596), the G5 asset-policy gate (#600), the Stage 4 perf gate (#594), the frame-log session metadata (#589) and the lifted scalar forms (#571) add no CTest target, and the crash-safe XGameSave stage (#566) adds `test_xgamesave_persistence` as target 190; this branch adds `test_i564_unsupported_opcode_policy`, for 191 targets registered; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 190/191).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **192/192** on
+> this tree's branch `n/unsupported-opcode-runtime-policy` merged with `main` at `8d1265a` (`main` at `8d1265a` carries 191 registered CTest targets, with the `n/view-heap-limit-clamp`, `n/warm-pipeline-manifest` and pure-CPU-label stages among them; the bench 30/60 fps tier stage (#596), the G5 asset-policy gate (#600), the Stage 4 perf gate (#594), the frame-log session metadata (#589) and the lifted scalar forms (#571) add no CTest target, and the crash-safe XGameSave stage (#566) adds `test_xgamesave_persistence` as target 190 and the warm cache coverage report (#584) adds `test_warm_cache_coverage` as target 191; this branch adds `test_i564_unsupported_opcode_policy`, for 192 targets registered; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 191/192).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81

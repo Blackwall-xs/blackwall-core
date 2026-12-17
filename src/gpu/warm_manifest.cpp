@@ -11,6 +11,7 @@
 #include <fstream>
 #include <limits>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -650,6 +651,314 @@ bool IsCacheAffectingEnvSwitch(std::string_view name) {
         }
     }
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #584 - warm cache coverage report
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A blob that passes its recorded check: present, readable, and matching the
+// manifest's own kind, identity, size and digest. A corrupt or missing blob is
+// counted by the caller and never fatal.
+bool ArtifactBlobValid(const std::filesystem::path& dir, const std::string& name,
+                       uint64_t* size_out,
+                       const std::map<std::string, ArtifactRecord>& artifacts) {
+    if (!IsBlackwallWarmArtifactName(name)) return false;
+    const auto it = artifacts.find(name);
+    if (it == artifacts.end()) return false;
+    const ArtifactRecord& recorded = it->second;
+    std::error_code ec;
+    const std::filesystem::path file = dir / name;
+    if (!std::filesystem::exists(file, ec)) return false;
+    std::vector<uint8_t> content;
+    if (!ReadWholeFile(file, content)) return false;
+    const uint64_t size = static_cast<uint64_t>(content.size());
+    const uint64_t digest = WarmManifestDigest64(content.data(), content.size());
+    const bool matches = recorded.kind == ArtifactKind(name) &&
+                         recorded.identity == ArtifactIdentity(name) &&
+                         size == recorded.size && digest == recorded.digest;
+    if (!matches) return false;
+    if (size_out != nullptr) *size_out = size;
+    return true;
+}
+
+}  // namespace
+
+WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
+    WarmCacheCoverageReport report;
+    const std::filesystem::path dir(directory);
+    const std::filesystem::path path = dir / std::string(kWarmManifestFileName);
+    std::vector<uint8_t> bytes;
+    if (!ReadWholeFile(path, bytes)) return report;
+    const std::string text(bytes.begin(), bytes.end());
+
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t newline = text.find('\n', start);
+        std::string line = newline == std::string::npos ? text.substr(start)
+                                                        : text.substr(start, newline - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    if (lines.size() < 2 || lines.front() != kWarmManifestHeader) return report;
+    const std::string& trailer = lines.back();
+    constexpr std::string_view kTrailerPrefix = "# end ";
+    uint64_t recorded_body = 0;
+    if (trailer.size() != kTrailerPrefix.size() + 16 ||
+        trailer.compare(0, kTrailerPrefix.size(), kTrailerPrefix) != 0 ||
+        !ParseHex16(trailer.substr(kTrailerPrefix.size()), &recorded_body)) {
+        return report;
+    }
+    std::string body;
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        body += lines[i];
+        body.push_back('\n');
+    }
+    if (WarmManifestBodyDigest(body) != recorded_body) return report;
+
+    // Collect the artifact records the manifest lists, keyed by name so a
+    // duplicate name is counted once.
+    std::map<std::string, ArtifactRecord> artifacts;
+    std::vector<PipelineRecord> pipelines;
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        const std::vector<std::string> fields = SplitSpaces(lines[i]);
+        if (fields.empty()) continue;
+        if (fields[0] == "b") {
+            ArtifactRecord record;
+            if (ParseArtifactLine(fields, &record)) {
+                artifacts.emplace(record.name, record);
+            }
+        } else if (fields[0] == "p") {
+            PipelineRecord record;
+            if (ParsePipelineLine(fields, &record)) {
+                pipelines.push_back(std::move(record));
+            }
+        }
+    }
+
+    report.recorded_states = static_cast<uint64_t>(pipelines.size());
+
+    // Blobs that pass their recorded check count their bytes toward blob_bytes.
+    std::map<std::string, bool> blob_valid_cache;
+    auto blob_valid = [&](const std::string& name) -> bool {
+        const auto it = blob_valid_cache.find(name);
+        if (it != blob_valid_cache.end()) return it->second;
+        uint64_t size = 0;
+        const bool ok = ArtifactBlobValid(dir, name, &size, artifacts);
+        blob_valid_cache.emplace(name, ok);
+        return ok;
+    };
+
+    report.blob_bytes = 0;
+    for (const auto& [name, record] : artifacts) {
+        uint64_t size = 0;
+        if (ArtifactBlobValid(dir, name, &size, artifacts)) {
+            report.blob_bytes += size;
+        }
+    }
+
+    std::set<std::string> missing_or_corrupt;
+    for (const PipelineRecord& record : pipelines) {
+        bool missing = false;
+        bool corrupt = false;
+        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        for (const std::string* blob : blobs) {
+            if (blob->empty()) continue;
+            if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
+                // A record naming a file Blackwall does not own is corrupt.
+                corrupt = true;
+                missing_or_corrupt.insert(*blob);
+                continue;
+            }
+            std::error_code ec;
+            if (!std::filesystem::exists(dir / *blob, ec)) {
+                missing = true;
+                missing_or_corrupt.insert(*blob);
+                continue;
+            }
+            if (!blob_valid(*blob)) {
+                corrupt = true;
+                missing_or_corrupt.insert(*blob);
+            }
+        }
+        // The pipeline's own digest over its entry and artifacts must match:
+        // a mismatched pipeline record is corrupt even when its blobs hold.
+        if (PipelineDigest(record.entry, artifacts) != record.digest) {
+            corrupt = true;
+        }
+        if (missing) {
+            ++report.miss_count;
+        } else if (corrupt) {
+            ++report.corrupt_count;
+        } else {
+            ++report.hit_count;
+        }
+    }
+
+    report.missing_or_corrupt.assign(missing_or_corrupt.begin(),
+                                     missing_or_corrupt.end());
+    if (report.recorded_states > 0) {
+        report.coverage_pct = (static_cast<double>(report.hit_count) * 100.0) /
+                              static_cast<double>(report.recorded_states);
+    }
+    return report;
+}
+
+namespace {
+
+// A tiny JSON writer used only by FormatWarmCacheCoverageJson: one member or
+// item per line, two-space indentation, commas kept in BeginItem alone.
+class CoverageJsonWriter {
+public:
+    void OpenObject() { OpenContainer('{'); }
+    void OpenArray() { OpenContainer('['); }
+    void CloseObject() { CloseContainer('}'); }
+    void CloseArray() { CloseContainer(']'); }
+
+    void Name(const char* name) {
+        BeginItem();
+        out_ += '"';
+        out_ += JsonEscape(name != nullptr ? name : "");
+        out_ += "\": ";
+        pending_name_ = true;
+    }
+
+    void String(const std::string& text) { WriteValue('"' + JsonEscape(text) + '"'); }
+    void Count(uint64_t value) { WriteValue(std::to_string(value)); }
+    void Number(double value) { WriteValue(FormatFixed(value)); }
+    void Bool(bool value) { WriteValue(value ? "true" : "false"); }
+
+    void Field(const char* name, const std::string& text) { Name(name); String(text); }
+    void Field(const char* name, uint64_t value) { Name(name); Count(value); }
+    void Field(const char* name, double value) { Name(name); Number(value); }
+
+    std::string Take() { return std::move(out_); }
+
+private:
+    static std::string JsonEscape(const std::string& text) {
+        std::string out;
+        out.reserve(text.size() + 2);
+        for (const char ch : text) {
+            switch (ch) {
+                case '"': out += "\\\""; break;
+                case '\\': out += "\\\\"; break;
+                case '\n': out += "\\n"; break;
+                case '\r': out += "\\r"; break;
+                case '\t': out += "\\t"; break;
+                default: {
+                    const auto byte = static_cast<unsigned char>(ch);
+                    if (byte < 0x20) {
+                        char escape[8] = {};
+                        std::snprintf(escape, sizeof(escape), "\\u%04x", static_cast<unsigned>(byte));
+                        out += escape;
+                    } else {
+                        out += ch;
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    static std::string FormatFixed(double value) {
+        char text[64] = {};
+        std::snprintf(text, sizeof(text), "%.6f", value);
+        std::string s(text);
+        if (s.find('.') != std::string::npos) {
+            size_t last = s.find_last_not_of('0');
+            // When the last non-zero digit is the decimal point, step past it
+            // so we keep one trailing zero: 0.0 stays "0.0", 100.0 stays
+            // "100.0" (never "0." / "100.").
+            if (s[last] == '.') ++last;
+            s.erase(last + 1);
+        }
+        return s;
+    }
+
+    void BeginItem() {
+        if (need_comma_) {
+            out_ += ',';
+        }
+        if (depth_ > 0) {
+            out_ += '\n';
+            out_.append(static_cast<size_t>(depth_) * 2, ' ');
+        }
+        need_comma_ = false;
+    }
+
+    void WriteValue(const std::string& json) {
+        if (!pending_name_) {
+            BeginItem();
+        }
+        pending_name_ = false;
+        out_ += json;
+        need_comma_ = true;
+        if (!had_items_.empty()) {
+            had_items_.back() = true;
+        }
+    }
+
+    void OpenContainer(char open) {
+        if (pending_name_) {
+            pending_name_ = false;
+        } else {
+            BeginItem();
+        }
+        out_ += open;
+        ++depth_;
+        had_items_.push_back(false);
+        need_comma_ = false;
+    }
+
+    void CloseContainer(char close) {
+        const bool had_items = !had_items_.empty() && had_items_.back();
+        if (!had_items_.empty()) {
+            had_items_.pop_back();
+        }
+        --depth_;
+        if (had_items) {
+            out_ += '\n';
+            out_.append(static_cast<size_t>(depth_) * 2, ' ');
+        }
+        out_ += close;
+        need_comma_ = true;
+        if (!had_items_.empty()) {
+            had_items_.back() = true;
+        }
+    }
+
+    std::string out_;
+    std::vector<bool> had_items_;
+    int depth_ = 0;
+    bool need_comma_ = false;
+    bool pending_name_ = false;
+};
+
+}  // namespace
+
+std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report) {
+    CoverageJsonWriter writer;
+    writer.OpenObject();
+    writer.Field("schema", report.schema);
+    writer.Field("recorded_states", report.recorded_states);
+    writer.Field("hit_count", report.hit_count);
+    writer.Field("miss_count", report.miss_count);
+    writer.Field("corrupt_count", report.corrupt_count);
+    writer.Field("blob_bytes", report.blob_bytes);
+    writer.Field("coverage_pct", report.coverage_pct);
+    writer.Name("missing_or_corrupt");
+    writer.OpenArray();
+    for (const std::string& name : report.missing_or_corrupt) {
+        writer.String(name);
+    }
+    writer.CloseArray();
+    writer.CloseObject();
+    return writer.Take();
 }
 
 }  // namespace blackwall::gpu
