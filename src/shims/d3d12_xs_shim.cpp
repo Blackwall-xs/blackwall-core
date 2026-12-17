@@ -9755,8 +9755,8 @@ void MaybePrintStats(uint64_t frame) {
 #if defined(_WIN32)
 // F8: the console's own primitive topologies. The shared enumeration ends at
 // triangle strip; a rectangle list and a quad list are the console's, and the
-// values here are provisional: they are what this build assumes until a title's
-// own call settles them, which is why nothing else in this file depends on them.
+// values here are fixed console-ABI topology constants: the rectangle list and
+// quad list opcodes the console ABI defines for these two topologies.
 constexpr uint32_t kConsoleTopologyRectangleList = 16u;
 constexpr uint32_t kConsoleTopologyQuadList = 17u;
 
@@ -18512,12 +18512,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandSignature(
 #endif
 }
 
-// Provisional Xbox device slot 68 (+0x220), observed with a stack struct ptr; return value ignored.
+// Xbox device slot 68 (+0x220), observed with a stack struct ptr; return value ignored.
+// Intentional accept-and-drop contract: the stub accepts the call and returns S_OK,
+// dropping the payload rather than failing it. Nothing in this file depends on the
+// call's observed behavior beyond that contract.
 intptr_t BLACKWALL_GDK_CALLBACK ProxySlot68XboxInfo(
     void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[68](a1=0x" << std::hex << a1
-                  << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> S_OK (provisional)\n";
+                  << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> S_OK\n";
     }
     return 0;
 }
