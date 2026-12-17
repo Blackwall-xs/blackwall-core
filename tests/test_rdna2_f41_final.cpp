@@ -21,8 +21,12 @@
 //     all four;
 //   - `v_trig_preop_f64` answers a different segment for a different segment
 //     select;
-//   - and the forms this stage could not lower are still named by the report,
-//     and refused by the strict policy.
+//   - a form this stage could not lower is still named by the report and
+//     refused by the strict policy (the multi-element `image_load_by2` is the
+//     example now that issue #571 has lifted the wave-mask writes, the
+//     swap-call and the exception return);
+//   - each of the four wave-mask writes issue #571 lifted differs from the zero
+//     destination the old fallback left behind.
 
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_validator.h"
@@ -107,6 +111,16 @@ void PushVop3(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint32_
     PushWord(code, ((src2 & 0x1FFu) << 18) | ((src1 & 0x1FFu) << 9) | (src0 & 0x1FFu));
 }
 
+// MIMG `image_<op> vaddr, vdata, srsrc`: the two-word shape the multi-element
+// image forms are encoded in.
+void PushMimg(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vaddr, uint8_t vdata,
+              uint8_t srsrc) {
+    PushWord(code, (0x3Cu << 26) | ((opcode >> 7) & 1u) | ((opcode & 0x7Fu) << 18) |
+                       (1u << 3) | (1u << 8));
+    PushWord(code, static_cast<uint32_t>(vaddr) | (static_cast<uint32_t>(vdata) << 8) |
+                       ((static_cast<uint32_t>(srsrc >> 2) & 0x1Fu) << 16));
+}
+
 // DS `ds_<op> vdst, vaddr, data[, data2], offset`.
 void PushDs(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint8_t addr,
             uint8_t data0, uint8_t data1, uint32_t offset) {
@@ -121,6 +135,12 @@ void PushDs(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint8_t a
 void PushScratchSink(std::vector<uint8_t>& code, uint8_t vreg, uint32_t offset) {
     PushWord(code, (0x37u << 26) | (1u << 14) | (0x01Cu << 18) | (offset & 0xFFFu));
     PushWord(code, (0u << 24) | (4u << 16) | (static_cast<uint32_t>(vreg) << 8) | 0u);
+}
+
+// Carries a scalar result out through one vector register and the spill arena.
+void PushScalarSink(std::vector<uint8_t>& code, uint32_t sreg, uint8_t vreg) {
+    PushVop1(code, 0x001u, vreg, 0x80u + sreg);  // v_mov_b32 v<vreg>, s<sreg>
+    PushScratchSink(code, vreg, static_cast<uint32_t>(4u * vreg));
 }
 
 // VINTRP `v_interp_* vdst, vsrc, attr.chan`.
@@ -639,10 +659,12 @@ int main() {
     }
 
     // 10. The forms this stage could not lower are still named by the report,
-    //     and the strict policy refuses a program that uses one.
+    //     and the strict policy refuses a program that uses one.  The six forms
+    //     issue #571 lifted are no longer gaps, so the multi-element image form
+    //     `image_load_by2` is the honest example.
     {
         std::vector<uint8_t> c;
-        PushSop1(c, 0x046u, 1u, 2u);  // s_andn1_wrexec_b32
+        PushMimg(c, 0x042u, 0u, 4u, 8u);  // image_load_by2
         const NativeProgram prog = MakeCompute(c);
         std::vector<uint8_t> dxbc;
         LiftReport report{};
@@ -650,7 +672,7 @@ int main() {
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc, options, &report).ok());
         bool named = false;
         for (const auto& op : report.unsupported_opcodes) {
-            if (op == "s_andn1_wrexec_b32") named = true;
+            if (op == "image_load_by2") named = true;
         }
         SX_CHECK(named);
 
@@ -660,7 +682,7 @@ int main() {
         const blackwall::Status st =
             blackwall::rdna2::LiftRdna2ToDxil(prog, refused, strict);
         SX_CHECK(!st.ok());
-        SX_CHECK(st.message.find("s_andn1_wrexec_b32") != std::string::npos);
+        SX_CHECK(st.message.find("image_load_by2") != std::string::npos);
     }
 
     // 11. A pixel shader carrying a 16-bit interpolation still lifts and
@@ -678,6 +700,88 @@ int main() {
         options.optimize = false;
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc, options).ok());
         SX_CHECK(Validates(dxbc, "a pixel program with an interpolated attribute"));
+    }
+
+    // 12. Issue #571: the four wave-mask writes (`s_andn1_wrexec_b32`,
+    //     `s_andn2_wrexec_b32`, `s_andn1_wrexec_b64`, `s_andn2_wrexec_b64`).
+    //     Each combines the active EXEC mask with its source, writes the
+    //     result into EXEC and the destination, and sets SCC from the result.
+    //     All four lift with nothing left in the report and validate, differ
+    //     from the zero destination the old fallback left, and the two
+    //     predicates and the two widths do not collapse to one module.
+    {
+        struct MaskForm {
+            const char* name;
+            uint32_t opcode;
+            bool wide;
+            bool wave64;
+        };
+        const MaskForm mask_forms[] = {
+            {"s_andn1_wrexec_b32", 0x046u, false, false},
+            {"s_andn2_wrexec_b32", 0x047u, false, false},
+            {"s_andn1_wrexec_b64", 0x039u, true, true},
+            {"s_andn2_wrexec_b64", 0x03Au, true, true},
+        };
+        std::vector<std::vector<uint8_t>> modules;
+        for (const MaskForm& form : mask_forms) {
+            // Both dwords of the destination pair are sunk, so a wrong upper
+            // half in the 64-bit forms is visible in the module.
+            std::vector<uint8_t> code;
+            PushSop1(code, form.opcode, 1u, 3u);  // s_<form> s[1:2], s[3:4]
+            PushScalarSink(code, 1u, 4u);
+            if (form.wide) PushScalarSink(code, 2u, 5u);
+
+            NativeProgram program = MakeCompute(code);
+            program.wave64 = form.wave64;
+            LiftOptions options{};
+            options.optimize = false;
+            std::vector<uint8_t> dxbc;
+            LiftReport report{};
+            const blackwall::Status st =
+                blackwall::rdna2::LiftRdna2ToDxil(program, dxbc, options, &report);
+            if (!st.ok()) {
+                std::cerr << "[test_rdna2_f41_final] " << form.name
+                          << " did not lift: " << st.message << "\n";
+                return 1;
+            }
+            for (const std::string& op : report.unsupported_opcodes) {
+                if (op == form.name) {
+                    std::cerr << "[test_rdna2_f41_final] " << form.name
+                              << " was still named as an unsupported gap\n";
+                    return 1;
+                }
+            }
+            SX_CHECK(report.unsupported_opcodes.empty());
+            if (!Validates(dxbc, form.name)) return 1;
+
+            // The control is the same program with the form's destination
+            // written zero, which is the module the old fallback produced.
+            std::vector<uint8_t> zero;
+            PushSop1(zero, 0x003u, 1u, 0x80u);  // s_mov_b32 s1, 0
+            if (form.wide) PushSop1(zero, 0x003u, 2u, 0x80u);
+            PushScalarSink(zero, 1u, 4u);
+            if (form.wide) PushScalarSink(zero, 2u, 5u);
+            NativeProgram zero_program = MakeCompute(zero);
+            zero_program.wave64 = form.wave64;
+            std::vector<uint8_t> zero_dxbc;
+            LiftReport zero_report{};
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(zero_program, zero_dxbc, options,
+                                                       &zero_report)
+                         .ok());
+            SX_CHECK(zero_report.unsupported_opcodes.empty());
+            SX_CHECK(zero_dxbc != dxbc);
+            modules.push_back(dxbc);
+
+            // The strict policy no longer refuses a program made of them.
+            LiftOptions strict{};
+            strict.unsupported_opcode = LiftOptions::UnsupportedOpcode::kReject;
+            std::vector<uint8_t> strict_dxbc;
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(program, strict_dxbc, strict).ok());
+        }
+        SX_CHECK(modules.size() == 4u);
+        SX_CHECK(modules[0] != modules[1]);
+        SX_CHECK(modules[2] != modules[3]);
+        SX_CHECK(modules[0] != modules[2]);
     }
 
     std::cout << "[test_rdna2_f41_final] the final GFX10 families lift and validate\n";

@@ -161,6 +161,16 @@ void PushDs(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint8_t a
                        (static_cast<uint32_t>(data0) << 8) | addr);
 }
 
+// MIMG `image_<op> vaddr, vdata, srsrc`: the two-word shape the multi-element
+// image forms are encoded in.
+void PushMimg(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vaddr, uint8_t vdata,
+              uint8_t srsrc) {
+    PushWord(code, (0x3Cu << 26) | ((opcode >> 7) & 1u) | ((opcode & 0x7Fu) << 18) |
+                       (1u << 3) | (1u << 8));
+    PushWord(code, static_cast<uint32_t>(vaddr) | (static_cast<uint32_t>(vdata) << 8) |
+                       ((static_cast<uint32_t>(srsrc >> 2) & 0x1Fu) << 16));
+}
+
 // The spill arena's store: the observable sink every lifted program ends with.
 void PushScratchSink(std::vector<uint8_t>& code, uint8_t vreg, uint32_t offset) {
     PushWord(code, (0x37u << 26) | (1u << 14) | (0x01Cu << 18) | (offset & 0xFFFu));
@@ -790,15 +800,15 @@ int main() {
 
     // 11. The unsupported-opcode report: a form no branch lowers is named, and
     //     the strict policy refuses the program with its name in the message.
-    //     `s_andn1_wrexec_b32` is one of the forms this lifter still has no DXIL
-    //     lowering for, so it is the honest example.
+    //     `image_load_by2` is one of the multi-element image forms this lifter
+    //     still has no DXIL lowering for, so it is the honest example (the six
+    //     scalar forms issue #571 lifted are no longer gaps).
     {
-        std::vector<uint8_t> quadmask;
-        PushSop1(quadmask, 0x046u, 9u, 0u);
-        SX_CHECK(DecodedName(quadmask) == "s_andn1_wrexec_b32");
-        PushScalarSink(quadmask, 9u, 20u);
+        std::vector<uint8_t> gap;
+        PushMimg(gap, 0x042u, 0u, 4u, 8u);
+        SX_CHECK(DecodedName(gap) == "image_load_by2");
 
-        const NativeProgram prog = MakeCompute(quadmask);
+        const NativeProgram prog = MakeCompute(gap);
         std::vector<uint8_t> dxbc;
         LiftReport report{};
         const blackwall::Status st =
@@ -807,7 +817,7 @@ int main() {
         SX_CHECK(!report.unsupported_opcodes.empty());
         bool named = false;
         for (const auto& op : report.unsupported_opcodes) {
-            if (op == "s_andn1_wrexec_b32") named = true;
+            if (op == "image_load_by2") named = true;
         }
         SX_CHECK(named);
         // A program that lowers whole reports nothing.
@@ -830,7 +840,7 @@ int main() {
             blackwall::rdna2::LiftRdna2ToDxil(prog, rejected_dxbc, strict);
         SX_CHECK(!refused.ok());
         SX_CHECK(refused.code == StatusCode::UnsupportedFormat);
-        SX_CHECK(refused.message.find("s_andn1_wrexec_b32") != std::string::npos);
+        SX_CHECK(refused.message.find("image_load_by2") != std::string::npos);
         // The strict policy leaves a properly lowered program alone.
         std::vector<uint8_t> strict_ok_dxbc;
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(clean_prog, strict_ok_dxbc, strict).ok());
