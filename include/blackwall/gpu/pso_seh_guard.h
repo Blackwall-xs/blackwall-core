@@ -25,6 +25,12 @@
 // module-relative RVA the fault happened at, the console state digest and the
 // shader hash that was being compiled, and the call answers `E_FAIL`, which is
 // the same answer a driver that refuses a state gives.
+//
+// Issue #525: the guard catches the access-violation class only. An access
+// violation or an in-page error inside the driver compiler is the fault class a
+// driver compiler is known to raise on one state; every other exception code
+// (a breakpoint, an integer divide by zero, a C++ throw) is passed through to
+// the process's own handlers instead of being rewritten into a refused state.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -76,10 +82,32 @@ typedef struct BwPsoCompileFault {
 // what this guard exists for.
 typedef long(BW_PSO_SEH_CALL* BwPsoCompileBody)(void* context);
 
+// True when the exception code is one the guard catches: the access-violation
+// class only (0xC0000005 EXCEPTION_ACCESS_VIOLATION and 0xC0000006
+// EXCEPTION_IN_PAGE_ERROR). Any other code is left to outer handlers.
+int32_t BW_PSO_SEH_CALL BwPsoGuardHandlesCode(uint32_t exception_code);
+
+// The guard policy for one raw value of the guard switch. Unset, empty, `auto`
+// and an unparseable value resolve to auto: on for every adapter vendor, AMD
+// and non-AMD alike, because the access-violation class the guard contains is a
+// driver compiler hazard on every vendor and the guard was on for every vendor
+// before issue #525. `on`/`1`/`true`/`yes` and `off`/`0`/`false`/`no` override
+// it, in any case. `unparseable` reports a value that was none of those words
+// and behaved as auto. Pure: no environment read, no logging.
+typedef struct BwPsoGuardPolicy {
+    int32_t enabled;
+    int32_t from_environment;
+    int32_t unparseable;
+} BwPsoGuardPolicy;
+
+BwPsoGuardPolicy BW_PSO_SEH_CALL BwPsoGuardPolicyFromValue(const char* value);
+
 // Runs `body(context)` under the guard. A fault is logged to stderr once per
 // distinct faulting address, recorded for `BwPsoGuardFaultAt`, and answered with
-// `E_FAIL`; a clean call answers whatever the body answered. `out_fault` may be
-// null, and is zeroed before the call when it is not.
+// `E_FAIL`; a clean call answers whatever the body answered. Only an
+// access-violation class code is caught; another exception continues to the
+// caller's own handlers. `out_fault` may be null, and is zeroed before the call
+// when it is not.
 long BW_PSO_SEH_CALL BwPsoGuardedCompile(BwPsoCompileBody body, void* context, const char* what,
                                          uint64_t state_digest, uint64_t shader_hash,
                                          BwPsoCompileFault* out_fault);

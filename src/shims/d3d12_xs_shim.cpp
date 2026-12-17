@@ -29,6 +29,7 @@
 #include <queue>
 #include <thread>
 
+#include "blackwall/gpu/adapter_vendor.h"
 #include "blackwall/gpu/async_submit.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/gpu/d3d12_backend.h"
@@ -54,6 +55,7 @@
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/gpu/pso_seh_guard.h"
+#include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_signature_coverage.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rt_bvh.h"
@@ -3413,25 +3415,132 @@ std::atomic<uint64_t> g_pso_compiler_faults{0};
 // i378: every guarded graphics compile this process asked for, pool workers
 // included. A diagnostic the tests read through the exports below: with the
 // pool armed and the ceiling off, one unique state is one compile, so a count
-// of two says the caller compiled a state the pool had already built.
+// of two says the caller compiled a state the pool had already built. A masked
+// variant of a title state is not counted: it is the same state with another
+// output-merger mask, built on the draw path, not a title state compile.
 std::atomic<uint64_t> g_guarded_graphics_compiles{0};
 
-// One graphics compile, under the guard. A fault is counted and answered with
-// E_FAIL, and nothing is handed back: the driver built no state.
+// Issue #525: the adapter the run's device was created on. The compiler guard
+// and the i378 DXIL pass-through policy must probe the same adapter, so the
+// device creation stores the `prefer_warp` it resolved here and the guard reads
+// it back. -1 means no device was created yet, and the switch's own default is
+// read instead.
+std::atomic<int> g_run_prefer_warp{-1};
+
+bool RunPreferWarp() {
+    const int stored = g_run_prefer_warp.load(std::memory_order_acquire);
+    if (stored >= 0) return stored != 0;
+    return PreferWarpFromEnv(true);
+}
+
+// Issue #525: the guard switch, resolved once against the adapter the run is
+// actually on (the run's own prefer_warp, the same value the DXIL pass-through
+// policy used at device creation) and the published value, and logged so a
+// trace states which side a run took and why. Auto is on for every vendor;
+// `off` is the override.
+bool PsoCompilerGuardEnabled() {
+    static const bool enabled = []() {
+        const std::string name(blackwall::gpu::kPsoCompilerGuardEnvVar);
+        const char* raw = std::getenv(name.c_str());
+        const blackwall::gpu::PsoCompilerGuardPolicy policy =
+            blackwall::gpu::ResolvePsoCompilerGuardForRun(RunPreferWarp(), raw);
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] PSO compiler guard: %s=%s vendor=%s -> %s\n",
+                     name.c_str(), raw != nullptr ? raw : "(unset)",
+                     blackwall::gpu::AdapterVendorClassName(policy.vendor),
+                     policy.enabled != 0 ? "on" : "off");
+        if (policy.unparseable != 0) {
+            std::fprintf(stderr,
+                         "[Blackwall][d3d12_xs] PSO compiler guard: '%s' is not one of "
+                         "auto/on/off, behaving as auto\n",
+                         raw != nullptr ? raw : "");
+        }
+        std::fflush(stderr);
+        return policy.enabled != 0;
+    }();
+    return enabled;
+}
+
+// Issue #525: the one process-wide in-flight driver compile job gate. Every
+// title pipeline-creation path in this shim takes a slot before the driver call
+// (the runner's own present-compose state is built once and direct), so a pool
+// wider than the cap (or a caller-thread compile beside the workers) cannot put
+// more than eight jobs in flight. A caller-thread fallback compile that runs
+// after BLACKWALL_PIPELINE_WAIT_MS expires still waits for one of these slots,
+// so its total wait can exceed the pool's bounded wait while the cap is
+// saturated.
+blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
+    static blackwall::gpu::PipelineCompileJobGate gate([]() {
+        const std::string name(blackwall::gpu::kCompileJobCapEnvVar);
+        return blackwall::gpu::CompileJobCapFromValue(std::getenv(name.c_str()));
+    }());
+    static const bool logged = []() {
+        const std::string name(blackwall::gpu::kCompileJobCapEnvVar);
+        const char* raw = std::getenv(name.c_str());
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] compile-job cap: %s=%s -> %u in flight\n",
+                     name.c_str(), raw != nullptr ? raw : "(unset)", gate.cap());
+        std::fflush(stderr);
+        return true;
+    }();
+    (void)logged;
+    return gate;
+}
+
+// Runs one driver compile while holding one compile-job slot. The slot is
+// released in a `__finally` block and not by a `PipelineCompileJobSlot`
+// destructor: when the policy is on, the guard passes a non-access-violation
+// exception through with EXCEPTION_CONTINUE_SEARCH, and a frame unwound by SEH
+// under /EHsc does not run its destructors, which would leak one of the cap's
+// slots for the rest of the run. Scalars only, so MSVC allows the __try block.
+long RunCompileUnderJobSlot(BwPsoCompileBody body, void* context, const char* what,
+                            uint64_t state_digest, uint64_t shader_hash,
+                            BwPsoCompileFault* fault, bool guard_enabled) {
+    long result = BW_PSO_SEH_E_FAIL;
+    blackwall::gpu::PipelineCompileJobGate& gate = DriverCompileGate();
+    gate.Acquire();
+#if defined(_WIN32)
+    __try {
+        if (guard_enabled) {
+            result = BwPsoGuardedCompile(body, context, what, state_digest, shader_hash, fault);
+        } else {
+            result = body(context);
+        }
+    } __finally {
+        gate.Release();
+    }
+#else
+    if (guard_enabled) {
+        result = BwPsoGuardedCompile(body, context, what, state_digest, shader_hash, fault);
+    } else {
+        result = body(context);
+    }
+    gate.Release();
+#endif
+    return result;
+}
+
+// One graphics compile, under the guard when the policy is on. The driver call
+// holds one compile-job slot either way. A fault is counted and answered with
+// E_FAIL, and nothing is handed back: the driver built no state. `count_compile`
+// is false for a masked variant of a title state, which is the same state in
+// every respect but its sample mask and is not a title state compile of its own.
 HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
                                       const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
                                       ID3D12PipelineState** out, uint64_t state_digest,
-                                      uint64_t shader_hash) {
+                                      uint64_t shader_hash, bool count_compile = true) {
     if (out == nullptr) return E_INVALIDARG;
-    g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
+    if (count_compile) {
+        g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
+    }
     GraphicsCompileCall call;
     call.device = device;
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded = BwPsoGuardedCompile(&GraphicsCompileBody, &call,
-                                             "CreateGraphicsPipelineState", state_digest,
-                                             shader_hash, &fault);
+    const long guarded =
+        RunCompileUnderJobSlot(&GraphicsCompileBody, &call, "CreateGraphicsPipelineState",
+                               state_digest, shader_hash, &fault, PsoCompilerGuardEnabled());
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
@@ -3445,7 +3554,7 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     return hr;
 }
 
-// One compute compile, under the same guard.
+// One compute compile, under the same guard and the same compile-job slot.
 HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
@@ -3456,9 +3565,9 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded = BwPsoGuardedCompile(&ComputeCompileBody, &call,
-                                             "CreateComputePipelineState", state_digest,
-                                             shader_hash, &fault);
+    const long guarded =
+        RunCompileUnderJobSlot(&ComputeCompileBody, &call, "CreateComputePipelineState",
+                               state_digest, shader_hash, &fault, PsoCompilerGuardEnabled());
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
@@ -9698,7 +9807,11 @@ ID3D12PipelineState* MaskedVariantOf(XboxD3D12SimpleObjectProxy* pso, uint32_t m
     desc.pRootSignature = UnwrapRootSignature(desc.pRootSignature);
     desc.SampleMask = mask;
     ID3D12PipelineState* variant = nullptr;
-    const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&variant));
+    // The parent state's digest names the state the variant belongs to on a
+    // fault record, and the variant is not counted as a title state compile.
+    const HRESULT hr = GuardedCreateGraphicsPipeline(device, desc, &variant,
+                                                     pso->pso_cache_digest, 0,
+                                                     /*count_compile=*/false);
     device->Release();
     if (FAILED(hr) || !variant) return nullptr;
     // The description points into `graphics_state`, which the state keeps alive;
@@ -21157,6 +21270,10 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     // startup, from the variable's raw value and the vendor class of the
     // adapter this run is on, so a trace states the side a boot took and why
     // before the first module reaches the validator.
+    // Issue #525: both the DXIL pass-through policy and the compiler guard probe
+    // the adapter this device is created on, so the run's prefer_warp is stored
+    // before either resolves.
+    g_run_prefer_warp.store(prefer_warp ? 1 : 0, std::memory_order_release);
     ResolveDxilPassthroughOnce(prefer_warp);
 
     if (RealTitleMode()) {
@@ -21342,7 +21459,8 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsEnableExperimentalFeatures(
 // workers included, and a reset for a test that wants to start from zero. The
 // pool path must leave the count at one per unique state: a second compile of
 // a state the pool already built means the caller's path ran the compile twice
-// and left the first state behind unreleased.
+// and left the first state behind unreleased. A masked variant built on the
+// draw path does not move the count (issue #525).
 extern "C" BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount() {
     return g_guarded_graphics_compiles.load(std::memory_order_relaxed);
 }
@@ -21432,6 +21550,7 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
         return -1;
     }
     const bool prefer_warp = PreferWarpFromEnv(params ? (params->PreferWarp != 0) : true);
+    g_run_prefer_warp.store(prefer_warp ? 1 : 0, std::memory_order_release);
     const bool debug_layer = params ? (params->ProcessDebugFlags != 0) : false;
 
     const char* gpu_env = std::getenv("BLACKWALL_GPU_BACKEND");

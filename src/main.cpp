@@ -324,6 +324,9 @@ int main(int argc, char** argv) {
     if (cmd == "warm-pipeline-cache" && argc >= 3) {
         blackwall::gpu::WarmupOptions options;
         options.book_directory = argv[2];
+        // Issue #525: the startup warm-up burst keeps the host RAM and commit
+        // floors and the high-performance adapter's DXGI local budget.
+        options.preload_memory = blackwall::gpu::QueryHostPreloadMemoryFacts();
         uint32_t processes = 1;
         bool shard_given = false;
         const auto parse_number = [&](int& i, uint32_t& out) -> bool {
@@ -393,6 +396,10 @@ int main(int argc, char** argv) {
                       << " warmed=" << summary.report.warmed
                       << " failed=" << summary.report.failed
                       << " skipped_bad=" << summary.report.skipped_bad
+                      << " deferred=" << summary.report.deferred_by_ceiling
+                      << " deferred_bytes=" << summary.report.deferred_bytes
+                      << " preload_stop="
+                      << blackwall::gpu::PreloadStopReasonName(summary.report.preload_stop)
                       << " no_blob=" << summary.skipped_no_blob
                       << " shaders=" << summary.shaders_translated
                       << " bytes=" << summary.translated_bytes
@@ -415,8 +422,10 @@ int main(int argc, char** argv) {
             args.reserve(10);
             args.push_back("warm-pipeline-cache");
             args.push_back(options.book_directory);
-            args.push_back("--workers");
-            args.push_back(std::to_string(options.workers));
+            if (options.workers != 0) {
+                args.push_back("--workers");
+                args.push_back(std::to_string(options.workers));
+            }
             args.push_back("--wait-ms");
             args.push_back(std::to_string(options.wait_ms));
             if (options.dry_run) args.push_back("--dry-run");

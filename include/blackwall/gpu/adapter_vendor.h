@@ -40,12 +40,15 @@ const char* AdapterVendorClassName(AdapterVendorClass cls) noexcept;
 // the strict side.
 AdapterVendorClass VendorClassFromId(uint32_t vendor_id) noexcept;
 
-// The vendor class of the active DXGI adapter, resolved once per process and
-// cached. `prefer_warp` asks for the WARP adapter, because a run that
-// prefers the software rasterizer is actually on it; a hardware run asks for
-// the high-performance adapter DXGI ranks first. No adapter, a descriptor
-// that fails, or a non-Windows build answers `kUnknown`, which the policy
-// resolves to the strict side.
+// The vendor class of the active DXGI adapter. `prefer_warp` asks for the WARP
+// adapter, because a run that prefers the software rasterizer is actually on
+// it; a hardware run asks for the high-performance adapter DXGI ranks first.
+// The answer is cached once per preferred adapter - one slot for the hardware
+// probe and one for the WARP probe - so the two subsystems that ask (the i378
+// DXIL pass-through policy at device creation and the i525 compiler guard at
+// the first guarded compile) cannot leak one adapter's answer into the other.
+// No adapter, a descriptor that fails, or a non-Windows build answers
+// `kUnknown`.
 AdapterVendorClass ActiveAdapterVendorClass(bool prefer_warp);
 
 }  // namespace blackwall::gpu

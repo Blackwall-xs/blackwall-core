@@ -171,6 +171,7 @@ add_library(blackwall_core STATIC
     src/gpu/texture_pressure_wiring.cpp
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
+    src/gpu/pso_guard_policy.cpp
     src/gpu/pso_signature_coverage.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
@@ -1319,6 +1320,7 @@ blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
 blackwall_enable_warnings_for_source(src/gpu/commit_headroom.cpp)
 blackwall_enable_warnings_for_source(src/gpu/drawn_pso_hotset.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pso_guard_policy.cpp)
 # i345: the state shadow and resolve table are warning-clean on their own, so
 # they opt into the strict flags even though blackwall_core as a whole does not.
 blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)
