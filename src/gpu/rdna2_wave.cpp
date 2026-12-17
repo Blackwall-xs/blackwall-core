@@ -489,7 +489,8 @@ Status RecoverWaveReductions(const IrProgram& program, const ControlFlow& contro
         std::vector<Carried> carried_regs;
         for (const auto& phi : program.blocks[region.header].phis) {
             if (phi.reg.kind != Reg::Kind::V) continue;
-            carried_regs.push_back(Carried{static_cast<int32_t>(phi.reg.index), phi.value});
+            carried_regs.push_back(
+                Carried{static_cast<int32_t>(phi.reg.index), phi.value, 0u, {}, false});
         }
         if (carried_regs.empty()) continue;
 

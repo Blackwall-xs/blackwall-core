@@ -382,10 +382,6 @@ uint32_t SopkWord(uint32_t opcode, uint32_t sdst, uint32_t simm) {
     return (0xBu << 28) | ((opcode & 0x1Fu) << 23) | ((sdst & 0x7Fu) << 16) | (simm & 0xFFFFu);
 }
 
-uint32_t SoppWord(uint32_t opcode, uint32_t simm) {
-    return (0x2u << 30) | (0x17Fu << 23) | ((opcode & 0x7Fu) << 16) | (simm & 0xFFFFu);
-}
-
 // VOP3: word 0 carries the encoding tag and the destination, word 1 the three
 // sources.  The forms have no modifier word of their own.
 std::vector<uint32_t> Vop3Words(uint32_t opcode, uint32_t vdst, uint32_t src0, uint32_t src1,
@@ -623,7 +619,6 @@ constexpr uint32_t kVop3VopcBase = 0x000;   // VOPC folded into the low block
 constexpr uint32_t kVop3Vop2Base = 0x100;   // VOP2 ops sit here at +0x100
 constexpr uint32_t kVop3Vop1Base = 0x180;   // VOP1 ops sit here at +0x180
 constexpr uint32_t kVop3VintrpBase = 0x200; // VINTRP ops sit here at +0x200
-constexpr uint32_t kVop3Vop3Base = 0x140;   // the lowest VOP3-only form
 
 std::string NameOf(Encoding encoding, uint32_t opcode) {
     const char* name = LookupOpcodeName(encoding, static_cast<uint16_t>(opcode));

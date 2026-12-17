@@ -125,11 +125,11 @@ jobs:
       - name: Configure CMake
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
-      - name: Build the RDNA2 CPU smoke host test
-        run: cmake --build build --target test_rdna2_cpu_host
+      - name: Build the RDNA2 CPU host tests
+        run: cmake --build build --target test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host
 
-      - name: Run the RDNA2 CPU smoke host test
-        run: ctest --test-dir build -R test_rdna2_cpu_host --output-on-failure
+      - name: Run the RDNA2 CPU host tests
+        run: ctest --test-dir build -R '^test_rdna2_(cpu|cfg|isa_coverage)_host$' --output-on-failure
 
   xmem-mapping-linux:
     runs-on: ubuntu-latest
