@@ -59,6 +59,8 @@ using blackwall::rdna2::Encoding;
 using blackwall::rdna2::ImageFields;
 using blackwall::rdna2::Instruction;
 using blackwall::rdna2::LookupOpcodeName;
+using blackwall::rdna2::MimgElementCount;
+using blackwall::rdna2::MimgElementSlot;
 using blackwall::rdna2::Operand;
 using blackwall::rdna2::SmemFields;
 using blackwall::rdna2::ValuFields;
@@ -1340,16 +1342,66 @@ void CheckVop3pDot8() {
     }
 }
 
-// The lift side of the same change.  Naming the multi-element image forms in
-// the decoder is not enough: the lowering models one texel per image
+// Issue #630: the eight un-packed multi-element image forms lift.  Issue #417
+// had named them as gaps because the lowering modelled one texel per image
 // instruction, so a `_by2` load lowered as its single-element sibling would
-// answer a different question silently.  They are named as gaps instead, and a
-// program that uses one is refused by name under `kReject`.  Issue #459 lifts
-// the packed-channel `_pck2`/`_pck4` load and store forms and the three
-// half-precision gathers, so those no longer appear as gaps; the un-packed
-// `_by2`/`_by4` forms stay refused.
-void CheckMultiElementFormsAreRefused() {
-    auto program = [](uint32_t opcode) {
+// have answered a different question silently.  The element count and the
+// element-to-register rule now live in `src/gpu/rdna2_isa.cpp`
+// (`MimgElementCount`, `MimgElementSlot`); the checks below pin both against
+// hand-computed answers, require each of the eight forms to lift with nothing
+// in `LiftReport::unsupported_opcodes`, require `kReject` to accept them, and
+// require the pairs a wrong lowering would collapse to differ.  `test_rdna2_stages`
+// puts one program per form through `dxil.dll`.
+void CheckMimgUnpackedMultiElementLift() {
+    // The element count per form: two for `_by2`, four for `_by4`, one for the
+    // single-element siblings.
+    struct CountCase {
+        const char* name;
+        uint8_t elements;
+    };
+    const CountCase counts[] = {
+        {"image_load_by2", 2},      {"image_load_by4", 4},
+        {"image_load_mip_by2", 2},  {"image_load_mip_by4", 4},
+        {"image_store_by2", 2},     {"image_store_by4", 4},
+        {"image_store_mip_by2", 2}, {"image_store_mip_by4", 4},
+        {"image_load", 1},          {"image_store_mip", 1},
+    };
+    for (const CountCase& one : counts) {
+        Report(MimgElementCount(one.name) == one.elements,
+               std::string(one.name) + " reports " +
+                   std::to_string(MimgElementCount(one.name)) + " element(s) instead of " +
+                   std::to_string(one.elements));
+    }
+    // The element-to-register mapping, element-major and one dword per
+    // DMASK-selected component: hand-computed answers.  Two components (DMASK
+    // 0x3) put element 0 in slots 0 and 1 and element 1 in 2 and 3; one
+    // component puts element 3 in slot 3; the selected components are counted,
+    // not the channel numbers, so DMASK 0xC (channels 2 and 3) puts element 1's
+    // second selected component in slot 3; a full DMASK 0xF puts element 1's
+    // fourth component in slot 7; an empty DMASK still spans one dword per
+    // element.
+    struct SlotCase {
+        uint8_t dmask;
+        uint32_t element;
+        uint32_t selected;
+        uint32_t slot;
+    };
+    const SlotCase slots[] = {
+        {0x3, 0, 0, 0}, {0x3, 0, 1, 1}, {0x3, 1, 0, 2}, {0x3, 1, 1, 3},
+        {0x1, 3, 0, 3}, {0xC, 1, 1, 3}, {0xF, 1, 3, 7}, {0x0, 2, 0, 2},
+    };
+    for (const SlotCase& one : slots) {
+        const uint32_t got = MimgElementSlot(one.dmask, one.element, one.selected);
+        Report(got == one.slot,
+               "MimgElementSlot(dmask 0x" + Hex(one.dmask) + ", element " +
+                   std::to_string(one.element) + ", selected " +
+                   std::to_string(one.selected) + ") answers " + std::to_string(got) +
+                   " instead of " + std::to_string(one.slot));
+    }
+
+    // One program per form, with v0..v7 initialised to distinct inline
+    // constants so every read is visible in the module.
+    auto program = [](uint32_t opcode, uint32_t dmask) {
         NativeProgram prog{};
         prog.stage = HwStage::Cs;
         prog.threads = {64u, 1u, 1u};
@@ -1357,8 +1409,14 @@ void CheckMultiElementFormsAreRefused() {
         prog.vgprs = 32;
         prog.sgprs = 32;
         prog.lds_bytes = 1024u;
-        const uint32_t words[3] = {MimgWord0(opcode, 0, 1, 0x1), MimgWord1(0, 4, 8, false),
-                                   (0x17Fu << 23) | (1u << 16)};  // s_endpgm
+        const uint32_t kConsts[8] = {240u, 242u, 244u, 246u, 248u, 241u, 243u, 245u};
+        std::vector<uint32_t> words;
+        for (uint32_t v = 0; v < 8u; ++v) {
+            words.push_back(Vop1Word(0x001u, v, kConsts[v]));  // v_mov_b32 v, const
+        }
+        words.push_back(MimgWord0(opcode, 0, 1, dmask));
+        words.push_back(MimgWord1(0, 4, 8, false));
+        words.push_back((0x17Fu << 23) | (1u << 16));  // s_endpgm
         for (uint32_t w : words) {
             for (int i = 0; i < 4; ++i) {
                 prog.code.push_back(static_cast<uint8_t>((w >> (8 * i)) & 0xFFu));
@@ -1366,40 +1424,83 @@ void CheckMultiElementFormsAreRefused() {
         }
         return prog;
     };
-    auto named_gap = [](const NativeProgram& prog, const char* form, bool* lifted) {
+
+    struct FormCase {
+        uint32_t opcode;
+        const char* name;
+        uint32_t dmask;
+        uint8_t data_dwords;
+    };
+    // The data span each case decodes to: `N x popcount(DMASK)`, so a `_by4`
+    // form with one component selected writes four destination dwords and a
+    // `_by2` form with two selected reads four.
+    const FormCase forms[] = {
+        {0x042, "image_load_by2", 0x3, 4},      {0x043, "image_load_by4", 0x1, 4},
+        {0x04a, "image_load_mip_by2", 0x1, 2},  {0x04b, "image_load_mip_by4", 0x1, 4},
+        {0x052, "image_store_by2", 0x3, 4},     {0x053, "image_store_by4", 0x1, 4},
+        {0x05a, "image_store_mip_by2", 0x1, 2}, {0x05b, "image_store_mip_by4", 0x1, 4},
+    };
+    std::vector<std::vector<uint8_t>> modules;
+    for (const FormCase& one : forms) {
+        const DecodedImage decoded = DecodeImageForm(one.opcode, 1, one.dmask, 0, 4, 8);
+        if (!decoded.ok) {
+            Fail(std::string(one.name) + " did not decode to MIMG fields");
+            continue;
+        }
+        Report(decoded.img.data.dwords == one.data_dwords,
+               std::string(one.name) + " decoded a data operand of " +
+                   std::to_string(decoded.img.data.dwords) + " dwords instead of " +
+                   std::to_string(one.data_dwords));
+        const NativeProgram prog = program(one.opcode, one.dmask);
+        LiftOptions unoptimized{};
+        unoptimized.optimize = false;
         std::vector<uint8_t> dxbc;
         LiftReport report{};
-        const Status st = LiftRdna2ToDxil(prog, dxbc, LiftOptions{}, &report);
-        if (lifted != nullptr) *lifted = st.ok();
-        for (const std::string& op : report.unsupported_opcodes) {
-            if (op == form) return true;
+        const Status st = LiftRdna2ToDxil(prog, dxbc, unoptimized, &report);
+        Report(st.ok(), std::string(one.name) + " did not lift: " +
+                            (st.ok() ? "" : st.message));
+        Report(report.unsupported_opcodes.empty(),
+               std::string(one.name) + " was still named as an unsupported gap");
+        Report(!dxbc.empty(), std::string(one.name) + " produced no DXBC container");
+        modules.push_back(std::move(dxbc));
+
+        // The strict policy accepts the form: nothing in the program is a gap.
+        LiftOptions strict{};
+        strict.optimize = false;
+        strict.unsupported_opcode = LiftOptions::UnsupportedOpcode::kReject;
+        std::vector<uint8_t> strict_dxbc;
+        LiftReport strict_report{};
+        const Status strict_st = LiftRdna2ToDxil(prog, strict_dxbc, strict, &strict_report);
+        Report(strict_st.ok(), std::string(one.name) + " was refused under kReject: " +
+                                   (strict_st.ok() ? "" : strict_st.message));
+        Report(strict_report.unsupported_opcodes.empty(),
+               std::string(one.name) + " named a gap under kReject");
+    }
+    // The eight forms are eight distinct modules: a lowering that ignored the
+    // element count, the mip level or the store direction would collapse one
+    // form onto another.
+    for (size_t i = 0; i < modules.size(); ++i) {
+        for (size_t j = i + 1u; j < modules.size(); ++j) {
+            if (!modules[i].empty() && modules[i] == modules[j]) {
+                Fail(std::string(forms[i].name) + " and " + forms[j].name +
+                     " produced the same module");
+            }
         }
-        return false;
-    };
-
-    for (const auto& [opcode, form] :
-         {std::pair<uint32_t, const char*>{0x042u, "image_load_by2"},
-          std::pair<uint32_t, const char*>{0x043u, "image_load_by4"},
-          std::pair<uint32_t, const char*>{0x052u, "image_store_by2"},
-          std::pair<uint32_t, const char*>{0x053u, "image_store_by4"}}) {
-        bool lifted = false;
-        const bool named = named_gap(program(opcode), form, &lifted);
-        Report(lifted, std::string("a program with an ") + form + " did not lift at all");
-        Report(named, std::string("an ") + form +
-                          " program lifted without naming the form as a gap");
     }
-
-    // The single-element form it is spelled after lowers, so the refusal is the
-    // multi-element one and not the whole image path.
-    std::vector<uint8_t> dxbc;
-    LiftReport report{};
-    const Status st = LiftRdna2ToDxil(program(0x000), dxbc, LiftOptions{}, &report);
-    Report(st.ok(), "a program with an image_load did not lift");
-    bool plain_named = false;
-    for (const std::string& op : report.unsupported_opcodes) {
-        if (op == "image_load") plain_named = true;
+    // A `_by2` program differs from its one-texel sibling `image_load` under
+    // the same operand registers and DMASK, so the element count reaches the
+    // module instead of the form falling back to a single texel.
+    std::vector<uint8_t> sibling_dxbc;
+    {
+        LiftOptions unoptimized{};
+        unoptimized.optimize = false;
+        LiftReport sibling_report{};
+        const Status st = LiftRdna2ToDxil(program(0x000u, 0x3u), sibling_dxbc, unoptimized,
+                                          &sibling_report);
+        Report(st.ok(), "a program with the image_load sibling did not lift");
     }
-    Report(!plain_named, "an image_load program named image_load as a gap");
+    Report(!modules.empty() && modules[0] != sibling_dxbc,
+           "an image_load_by2 program lifted to the same module as its image_load sibling");
 }
 
 // Issue #459: the 11 MIMG packed-channel and half-precision forms that the lift
@@ -1656,7 +1757,7 @@ int Run(int argc, char** argv) {
     CheckMimgSampleG16();
     CheckVop3pDot8();
     CheckDsBvhStack();
-    CheckMultiElementFormsAreRefused();
+    CheckMimgUnpackedMultiElementLift();
     CheckMimgPackedAndHalfLift();
     CheckTailDwords();
 

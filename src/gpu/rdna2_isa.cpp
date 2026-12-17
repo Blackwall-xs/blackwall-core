@@ -624,13 +624,7 @@ uint8_t MimgDataDwords(std::string_view name, uint8_t dmask, bool d16) {
     if (texels != 0) {
         data = Contains(name, "_pck") ? static_cast<uint8_t>(texels * comps) : texels;
     } else {
-        uint8_t elements = 1;
-        if (Contains(name, "_by2") || Contains(name, "_pck2")) {
-            elements = 2;
-        } else if (Contains(name, "_by4") || Contains(name, "_pck4")) {
-            elements = 4;
-        }
-        data = static_cast<uint8_t>(elements * comps);
+        data = static_cast<uint8_t>(MimgElementCount(name) * comps);
     }
 
     const bool half_gather = Contains(name, "gather4h") || Contains(name, "gather8h");
@@ -838,6 +832,27 @@ ValuFields DecodeValuFields(const Instruction& inst, std::string_view name, uint
 }
 
 }  // namespace
+
+// Issue #630: the element count and the element-to-register mapping the
+// un-packed multi-element image forms share with their packed siblings.  Both
+// are stated in `include/blackwall/gpu/rdna2_isa.h`; `MimgDataDwords` above
+// sums the span with `MimgElementCount` and the lowering in
+// `src/gpu/rdna2_lifter.cpp` places every element of a load or store through
+// `MimgElementSlot`.  They live outside the anonymous namespace because the
+// lifter and the tests call them.
+uint8_t MimgElementCount(std::string_view name) {
+    if (Contains(name, "_by2") || Contains(name, "_pck2")) return 2;
+    if (Contains(name, "_by4") || Contains(name, "_pck4")) return 4;
+    return 1;
+}
+
+uint32_t MimgElementSlot(uint8_t dmask, uint32_t element, uint32_t selected) {
+    // Element-major: one whole element's selected components first, then the
+    // next element's.  The floor of one component keeps an empty DMASK on the
+    // single dword `MimgDataDwords` declares for it.
+    const uint32_t comps = std::max<uint8_t>(Popcount4(dmask), 1);
+    return element * comps + selected;
+}
 
 // --- Cross-lane lane model ------------------------------------------------
 //
