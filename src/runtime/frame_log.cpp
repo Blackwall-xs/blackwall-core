@@ -304,12 +304,12 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
             if (line.rfind(kSessionPrefix, 0) == 0) {
                 // A session line that fails to parse is an error: it is not
                 // treated as an old log without metadata.
-                FrameLogSessionMetadata parsed{};
-                if (!ParseFrameLogSessionMetadata(line, &parsed)) {
+                FrameLogSessionMetadata parsed_meta{};
+                if (!ParseFrameLogSessionMetadata(line, &parsed_meta)) {
                     if (error) *error = "malformed session metadata line '" + line + "'";
                     return false;
                 }
-                if (metadata) *metadata = parsed;
+                if (metadata) *metadata = parsed_meta;
                 continue;
             }
             continue;
