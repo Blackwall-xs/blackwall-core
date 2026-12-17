@@ -70,9 +70,13 @@ through real hardware.
 
 **Findings (reported, not fixed):**
 
-1. `trig_preop_f64` - the executed result is the unscaled 53-bit window where
-   the scaled result was expected. The window computation is integer-only, so
-   the anomaly sits in the final scale or its lowering.
+1. `trig_preop_f64` - fixed (issue #574). The final scale in the
+   `v_trig_preop_f64` lowering double-counted the 1023 exponent bias
+   (`1023 - 53 - shift` instead of `-53 - shift`), so the executed result was
+   the unscaled 53-bit window where the scaled result was expected. The
+   lowering now matches the CPU reference rule `TrigPreopF64Bits` exactly, and
+   `test_rdna2_f64_softops` pins its bit pattern across the angle range
+   boundaries.
 2. `lds_atomics` - wrong values and `1.0f` bit patterns from the
    compare-exchange paths.
 3. `global_atomic` - the counter stays 1 after sixteen lanes add to it.
