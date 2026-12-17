@@ -71,11 +71,18 @@ void PrintUsage() {
               << "    --cores spec applies BLACKWALL_CORES: empty/auto = every processor, off = no\n"
               << "      placement, a number = that many processors (P-core primaries first), a list\n"
               << "      such as 0-7,16-23 = exactly those processor indices.\n"
+              << "    --reserved-cores N applies BLACKWALL_RESERVED_CORES: N host physical cores\n"
+              << "      are kept for the runner's render and system threads and excluded from\n"
+              << "      every guest-visible affinity mask (empty = none reserved).\n"
+              << "    --cpu-topology spec applies BLACKWALL_GUEST_CPU_TOPOLOGY: empty/console =\n"
+              << "      the console shape (7 cores, 14 logical processors with SMT), off = the\n"
+              << "      host's own topology answers, smt-off = 7 logical processors, or\n"
+              << "      <cores>c<threads>t for an explicit shape.\n"
     << "    --report writes the route and stub report of an --import-routing in-process run.\n"
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
-    << "      frame_rate, hdr10 and present_vsync. CLI flags and environment\n"
+    << "      frame_rate, hdr10, present_vsync and guest_cpu_topology. CLI flags and environment\n"
     << "      variables take precedence over profile values.\n"
     << "  blackwall --diag-mcp\n"
               << "    serves the built-in diagnostic tool on stdin/stdout: JSON-RPC 2.0, one\n"
@@ -670,6 +677,10 @@ int main(int argc, char** argv) {
                 cfg.enable_thread_placement = true;
             } else if (arg == "--cores" && i + 1 < argc) {
                 cfg.core_selection = argv[++i];
+            } else if (arg == "--reserved-cores" && i + 1 < argc) {
+                cfg.reserved_cores = argv[++i];
+            } else if (arg == "--cpu-topology" && i + 1 < argc) {
+                cfg.guest_cpu_topology = argv[++i];
             } else if (arg == "--profile" && i + 1 < argc) {
                 cfg.profile_path = argv[++i];
             } else if (arg == "--report" && i + 1 < argc) {
