@@ -3,6 +3,8 @@
 
 #include "blackwall/gpu/descriptor_mirror.h"
 
+#include "blackwall/gpu/rdna2_native.h"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -136,9 +138,12 @@ ConsoleDescriptorHeapPlan PlanConsoleDescriptorHeap(uint32_t console_descriptors
     if (plan.mirrored) {
         plan.host_descriptors = limit;
         plan.null_slot = DescriptorNullSlotOf(limit);
-        // The null slot is kept out of the pool: the mirror may hand out only
-        // the slots before it, never the slot the clamp redirects to.
-        plan.pool_slots = plan.null_slot;
+        // Issue #583: the top of the heap is the typed null bank, kept out of
+        // the pool: the mirror may hand out only the slots before it, never a
+        // slot the clamp redirects to.
+        plan.null_bank_slots = kDescriptorNullBankSlots;
+        plan.null_first_slot = DescriptorFirstNullSlot(limit);
+        plan.pool_slots = plan.null_first_slot;
     } else {
         plan.host_descriptors = console_descriptors;
     }
@@ -184,9 +189,106 @@ DescriptorViewHeapLimit ReprobeDescriptorViewHeapLimit() {
     return resolved;
 }
 
+DescriptorUavKind DescriptorUavKindOfSlotKind(DescriptorSlotKind kind) noexcept {
+    switch (kind) {
+        case DescriptorSlotKind::UnorderedAccessFloat:
+            return DescriptorUavKind::Float;
+        case DescriptorSlotKind::UnorderedAccessUint:
+            return DescriptorUavKind::Uint;
+        case DescriptorSlotKind::UnorderedAccessRaw:
+            return DescriptorUavKind::RawBuffer;
+        default:
+            return DescriptorUavKind::None;
+    }
+}
+
+DescriptorSlotKind DescriptorSlotKindOfUavKind(DescriptorUavKind kind) noexcept {
+    switch (kind) {
+        case DescriptorUavKind::Float:
+            return DescriptorSlotKind::UnorderedAccessFloat;
+        case DescriptorUavKind::Uint:
+            return DescriptorSlotKind::UnorderedAccessUint;
+        case DescriptorUavKind::RawBuffer:
+            return DescriptorSlotKind::UnorderedAccessRaw;
+        default:
+            return DescriptorSlotKind::Unknown;
+    }
+}
+
+uint32_t DescriptorNullSlotOrdinal(DescriptorSlotKind kind) noexcept {
+    switch (kind) {
+        case DescriptorSlotKind::ShaderResource:
+            return 1u;
+        case DescriptorSlotKind::UnorderedAccessFloat:
+            return 2u;
+        case DescriptorSlotKind::UnorderedAccessUint:
+            return 3u;
+        case DescriptorSlotKind::UnorderedAccessRaw:
+            return 4u;
+        default:
+            // The generic/CBV slot and the sampler slot share the top of the
+            // heap, and an unknown kind falls back to it.
+            return 0u;
+    }
+}
+
+uint32_t DescriptorFirstNullSlot(uint32_t limit) noexcept {
+    return limit > kDescriptorNullBankSlots ? limit - kDescriptorNullBankSlots : 0u;
+}
+
+uint32_t DescriptorNullSlotForKind(uint32_t limit, DescriptorSlotKind kind) noexcept {
+    if (limit == 0u) return 0u;
+    const uint32_t ordinal = DescriptorNullSlotOrdinal(kind);
+    const uint32_t top = DescriptorNullSlotOf(limit);
+    return top > ordinal ? top - ordinal : 0u;
+}
+
 uint32_t ClampViewIndexToNullSlot(uint32_t index, uint32_t limit) noexcept {
-    const uint32_t null_slot = DescriptorNullSlotOf(limit);
-    return index < null_slot ? index : null_slot;
+    // Issue #583: the slots inside the null bank are reserved, so an index
+    // there is out of range for the pool and selects the generic null slot.
+    return index < DescriptorFirstNullSlot(limit) ? index : DescriptorNullSlotOf(limit);
+}
+
+uint32_t ClampViewIndexToTypedNullSlot(uint32_t index, uint32_t limit,
+                                       DescriptorSlotKind kind) noexcept {
+    return index < DescriptorFirstNullSlot(limit)
+               ? index
+               : DescriptorNullSlotForKind(limit, kind);
+}
+
+DescriptorSlotKind DescriptorSlotKindForAccess(const DescriptorAccessShape& shape) noexcept {
+    switch (shape.resource_class) {
+        case 0u:  // SRV
+            return DescriptorSlotKind::ShaderResource;
+        case 2u:  // CBV
+            return DescriptorSlotKind::ConstantBuffer;
+        case 3u:  // sampler
+            return DescriptorSlotKind::Sampler;
+        case 1u: {  // UAV: the class alone does not say float, uint or raw
+            if (!shape.has_metadata) return DescriptorSlotKind::Unknown;
+            const uint32_t dxil_kind = shape.dxil_kind;
+            if (dxil_kind == static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kRawBuffer) ||
+                dxil_kind ==
+                    static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kStructuredBuffer) ||
+                shape.stride != 0u) {
+                return DescriptorSlotKind::UnorderedAccessRaw;
+            }
+            const uint32_t element = shape.element_type;
+            if (element == static_cast<uint32_t>(blackwall::rdna2::ComponentType::kF32) ||
+                element == static_cast<uint32_t>(blackwall::rdna2::ComponentType::kF16)) {
+                return DescriptorSlotKind::UnorderedAccessFloat;
+            }
+            if (element == static_cast<uint32_t>(blackwall::rdna2::ComponentType::kU32) ||
+                element == static_cast<uint32_t>(blackwall::rdna2::ComponentType::kI32) ||
+                element == static_cast<uint32_t>(blackwall::rdna2::ComponentType::kU16) ||
+                element == static_cast<uint32_t>(blackwall::rdna2::ComponentType::kI16)) {
+                return DescriptorSlotKind::UnorderedAccessUint;
+            }
+            return DescriptorSlotKind::Unknown;
+        }
+        default:
+            return DescriptorSlotKind::Unknown;
+    }
 }
 // ---------------------------------------------------------------------------
 // DescriptorStagingRing
@@ -291,7 +393,7 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
     pins_ = std::make_unique<std::atomic<uint32_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     slot_resource_ =
         std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
-    slot_null_kind_ =
+    slot_kind_ =
         std::make_unique<std::atomic<uint8_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     slot_fence_ =
         std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
@@ -299,8 +401,8 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
         owner_[i].store(0, std::memory_order_relaxed);
         pins_[i].store(0, std::memory_order_relaxed);
         slot_resource_[i].store(kNoKeptDescriptorResource, std::memory_order_relaxed);
-        slot_null_kind_[i].store(static_cast<uint8_t>(DescriptorUavKind::None),
-                                 std::memory_order_relaxed);
+        slot_kind_[i].store(static_cast<uint8_t>(DescriptorSlotKind::Unknown),
+                            std::memory_order_relaxed);
         slot_fence_[i].store(0, std::memory_order_relaxed);
     }
 
@@ -409,10 +511,18 @@ void DescriptorMirror::ReleaseLocked(Shard& shard, uint32_t host_slot, bool clea
     const uint32_t index = host_slot - shard.first;
     if (!IsUsed(shard, index)) return;
     // The resource this slot named is handed back to the caller to release, and
-    // the slot starts a new life with no token, no typed null and no fence.
+    // the slot starts a new life with no token, no kind and no fence. Issue
+    // #583: the kind the slot held travels with the clear the caller owes, and
+    // the side table entry itself is cleared so a stale kind is never read
+    // back from a recycled slot.
     NoteResourceReleased(host_slot);
-    slot_null_kind_[host_slot].store(static_cast<uint8_t>(DescriptorUavKind::None),
-                                     std::memory_order_relaxed);
+    const DescriptorSlotKind previous_kind = static_cast<DescriptorSlotKind>(
+        slot_kind_[host_slot].load(std::memory_order_acquire));
+    if (previous_kind != DescriptorSlotKind::Unknown) {
+        slot_kind_[host_slot].store(static_cast<uint8_t>(DescriptorSlotKind::Unknown),
+                                    std::memory_order_release);
+        kind_clears_.fetch_add(1, std::memory_order_relaxed);
+    }
     if (slot_fence_[host_slot].exchange(0, std::memory_order_acq_rel) != 0) {
         slots_retired_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -431,7 +541,10 @@ void DescriptorMirror::ReleaseLocked(Shard& shard, uint32_t host_slot, bool clea
     in_use_.fetch_sub(1, std::memory_order_relaxed);
     if (clear) {
         std::lock_guard<std::mutex> lock(clear_mutex_);
-        clears_.push_back(host_slot);
+        DescriptorSlotClear owed;
+        owed.host_slot = host_slot;
+        owed.kind = previous_kind;
+        clears_.push_back(owed);
     }
 }
 
@@ -560,6 +673,16 @@ bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& hos
             SetUsed(shard, host_slot - shard.first, true);
             if (!was_used) --shard.free_slots;
             owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
+            // Issue #583: the slot's kind travels with it when the window moves
+            // the console slot to another host slot; a slot that was free holds
+            // no descriptor and records Unknown.
+            if (previous != host_slot + 1u) {
+                const DescriptorSlotKind carried =
+                    previous != 0 ? SlotKindForHostSlot(previous - 1u)
+                                  : DescriptorSlotKind::Unknown;
+                slot_kind_[host_slot].store(static_cast<uint8_t>(carried),
+                                            std::memory_order_release);
+            }
             pins_[host_slot].fetch_add(1, std::memory_order_acq_rel);
             if (previous != host_slot + 1u) NoteSlotTaken(shard, host_slot);
         }
@@ -594,13 +717,21 @@ uint32_t DescriptorMirror::HostSlot(uint32_t console_slot) const noexcept {
     return mapped == 0 ? kInvalidDescriptorSlot : mapped - 1u;
 }
 
-std::vector<uint32_t> DescriptorMirror::TakeClears() {
-    std::vector<uint32_t> out;
+std::vector<DescriptorSlotClear> DescriptorMirror::TakeSlotClears() {
+    std::vector<DescriptorSlotClear> out;
     {
         std::lock_guard<std::mutex> lock(clear_mutex_);
         out.swap(clears_);
     }
     clears_reported_.fetch_add(out.size(), std::memory_order_relaxed);
+    return out;
+}
+
+std::vector<uint32_t> DescriptorMirror::TakeClears() {
+    std::vector<DescriptorSlotClear> owed = TakeSlotClears();
+    std::vector<uint32_t> out;
+    out.reserve(owed.size());
+    for (const DescriptorSlotClear& clear : owed) out.push_back(clear.host_slot);
     return out;
 }
 
@@ -618,11 +749,61 @@ void DescriptorMirror::NoteBinding(uint32_t console_slot, uint64_t resource_toke
         released_resources_.push_back(previous);
         resources_released_.fetch_add(1, std::memory_order_relaxed);
     }
-    slot_null_kind_[host_slot].store(static_cast<uint8_t>(null_kind),
-                                     std::memory_order_release);
+    if (null_kind != DescriptorUavKind::None) {
+        // Issue #583: a NoteSlotKind call for the same write already recorded
+        // the kind, so the UAV form is written and counted only when it
+        // changes; one write records one kind update.
+        const DescriptorSlotKind kind = DescriptorSlotKindOfUavKind(null_kind);
+        const DescriptorSlotKind current = static_cast<DescriptorSlotKind>(
+            slot_kind_[host_slot].load(std::memory_order_acquire));
+        if (current != kind) {
+            slot_kind_[host_slot].store(static_cast<uint8_t>(kind),
+                                        std::memory_order_release);
+            kind_updates_.fetch_add(1, std::memory_order_relaxed);
+        }
+    } else {
+        // A None clears a stale UAV type; a CBV, SRV or sampler kind recorded
+        // by NoteSlotKind is wider than the F56 form and stays.
+        const DescriptorSlotKind current = static_cast<DescriptorSlotKind>(
+            slot_kind_[host_slot].load(std::memory_order_acquire));
+        if (DescriptorUavKindOfSlotKind(current) != DescriptorUavKind::None) {
+            slot_kind_[host_slot].store(static_cast<uint8_t>(DescriptorSlotKind::Unknown),
+                                        std::memory_order_release);
+            kind_updates_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     if (resource_token != kNoKeptDescriptorResource && previous != resource_token) {
         resources_retained_.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+void DescriptorMirror::NoteSlotKind(uint32_t console_slot, DescriptorSlotKind kind) {
+    if (console_slot >= console_slots_) return;
+    const uint32_t mapped = mapping_[console_slot].load(std::memory_order_acquire);
+    if (mapped == 0) return;
+    const uint32_t host_slot = mapped - 1u;
+    if (host_slot >= host_slots_) return;
+    slot_kind_[host_slot].store(static_cast<uint8_t>(kind), std::memory_order_release);
+    kind_updates_.fetch_add(1, std::memory_order_relaxed);
+}
+
+DescriptorSlotKind DescriptorMirror::SlotKindForHostSlot(uint32_t host_slot) const noexcept {
+    if (host_slot >= host_slots_) return DescriptorSlotKind::Unknown;
+    return static_cast<DescriptorSlotKind>(
+        slot_kind_[host_slot].load(std::memory_order_acquire));
+}
+
+DescriptorSlotKind DescriptorMirror::SlotKind(uint32_t console_slot) const noexcept {
+    if (console_slot >= console_slots_) return DescriptorSlotKind::Unknown;
+    const uint32_t mapped = mapping_[console_slot].load(std::memory_order_acquire);
+    if (mapped == 0) return DescriptorSlotKind::Unknown;
+    return SlotKindForHostSlot(mapped - 1u);
+}
+
+void DescriptorMirror::NoteSlotKindCopied(uint32_t source_console_slot,
+                                          uint32_t dest_console_slot) {
+    const DescriptorSlotKind kind = SlotKind(source_console_slot);
+    NoteSlotKind(dest_console_slot, kind);
 }
 
 uint64_t DescriptorMirror::ResourceToken(uint32_t console_slot) const noexcept {
@@ -635,9 +816,7 @@ uint64_t DescriptorMirror::ResourceToken(uint32_t console_slot) const noexcept {
 }
 
 DescriptorUavKind DescriptorMirror::NullKindForHostSlot(uint32_t host_slot) const noexcept {
-    if (host_slot >= host_slots_) return DescriptorUavKind::None;
-    return static_cast<DescriptorUavKind>(slot_null_kind_[host_slot].load(
-        std::memory_order_acquire));
+    return DescriptorUavKindOfSlotKind(SlotKindForHostSlot(host_slot));
 }
 
 DescriptorUavKind DescriptorMirror::NullKind(uint32_t console_slot) const noexcept {
@@ -736,6 +915,8 @@ DescriptorMirrorStats DescriptorMirror::Stats() const {
     stats.resources_released = resources_released_.load(std::memory_order_relaxed);
     stats.slots_retired = slots_retired_.load(std::memory_order_relaxed);
     stats.delayed_recycles = delayed_recycles_.load(std::memory_order_relaxed);
+    stats.kind_updates = kind_updates_.load(std::memory_order_relaxed);
+    stats.kind_clears = kind_clears_.load(std::memory_order_relaxed);
     return stats;
 }
 
