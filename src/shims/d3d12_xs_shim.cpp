@@ -4302,13 +4302,13 @@ void FlushDrawnPsoHotset(D3D12XsDeviceState& dev) {
 // tie is harmless, it spends one extra query. Called with the device lock held.
 void ShedForCommitHeadroom(D3D12XsDeviceState& dev) {
     if (!CommitHeadroomGuardArmed()) return;
-    static std::atomic<int64_t> last_check_us{std::numeric_limits<int64_t>::min()};
+    static std::atomic<int64_t> last_check_us{blackwall::gpu::kCommitThrottleNeverRunUs};
     const int64_t now_us = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
     const int64_t last = last_check_us.load(std::memory_order_relaxed);
-    if (now_us - last < 250000) return;
+    if (!blackwall::gpu::CommitThrottleDue(last, now_us)) return;
     last_check_us.store(now_us, std::memory_order_relaxed);
     if (!ShimCommitHeadroomGuard().BelowFloor()) return;
     const std::vector<uint64_t> shed = dev.pso_residency.GraphicsToShed(64);
@@ -13450,13 +13450,13 @@ void ServiceCommitValve() {
     // The commit query and the candidate walk do not change between two frames
     // a few milliseconds apart; this is the same quarter-second throttle the
     // commit-headroom shed keeps.
-    static std::atomic<int64_t> last_consult_us{std::numeric_limits<int64_t>::min()};
+    static std::atomic<int64_t> last_consult_us{blackwall::gpu::kCommitThrottleNeverRunUs};
     const int64_t now_us = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
     const int64_t last = last_consult_us.load(std::memory_order_relaxed);
-    if (now_us - last < 250000) {
+    if (!blackwall::gpu::CommitThrottleDue(last, now_us)) {
         return;
     }
     last_consult_us.store(now_us, std::memory_order_relaxed);

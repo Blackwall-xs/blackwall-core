@@ -3263,6 +3263,21 @@ const char* CommitValveCategoryName(CommitValveCategory category) noexcept {
     return "unknown";
 }
 
+bool CommitThrottleDue(int64_t last_run_us, int64_t now_us, int64_t interval_us) noexcept {
+    if (interval_us <= 0) {
+        return true;
+    }
+    if (last_run_us == kCommitThrottleNeverRunUs) {
+        return true;
+    }
+    if (now_us < last_run_us) {
+        return true;
+    }
+    // Unsigned subtraction cannot overflow; both timestamps order now >= last.
+    const uint64_t elapsed = static_cast<uint64_t>(now_us) - static_cast<uint64_t>(last_run_us);
+    return elapsed >= static_cast<uint64_t>(interval_us);
+}
+
 bool CommitValveSwitchIsOn(const char* value) noexcept {
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }

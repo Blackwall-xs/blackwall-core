@@ -21,6 +21,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -2041,6 +2042,16 @@ inline constexpr uint32_t kCommitValveApproachPermille = 850;
 inline constexpr uint32_t kCommitValveLowWaterPermille = 750;
 // The most one non-emergency pass trims, so a trim is a bounded slice of work.
 inline constexpr uint64_t kCommitValveTrimStepBytes = 256ull * 1024ull * 1024ull;
+// The quarter-second throttle shared by the commit checks (the commit valve
+// consult and the commit-headroom shed). A caller keeps `last_run_us` in an
+// atomic initialised to `kCommitThrottleNeverRunUs`; the first call is always
+// due, and a later call is due once `interval_us` has elapsed. A clock that
+// reads earlier than `last_run_us` is treated as due rather than stalling the
+// check.
+inline constexpr int64_t kCommitThrottleNeverRunUs = std::numeric_limits<int64_t>::min();
+inline constexpr int64_t kCommitThrottleIntervalUs = 250000;
+bool CommitThrottleDue(int64_t last_run_us, int64_t now_us,
+                       int64_t interval_us = kCommitThrottleIntervalUs) noexcept;
 
 enum class CommitValveState : uint32_t {
     kBelowThreshold = 0,

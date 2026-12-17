@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -102,6 +103,45 @@ void TestSwitchAndParsing() {
                "staging");
     SX_REQUIRE(std::string(gpu::CommitValveCategoryName(
                    gpu::CommitValveCategory::kSpillableShadow)) == "spillable-shadow");
+}
+
+// ---------------------------------------------------------------------------
+// The quarter-second throttle shared by the commit valve and the shed
+// ---------------------------------------------------------------------------
+
+void TestCommitThrottle() {
+    int64_t sentinel = std::numeric_limits<int64_t>::min();
+    int64_t interval = gpu::kCommitThrottleIntervalUs;
+    SX_REQUIRE(gpu::kCommitThrottleNeverRunUs == sentinel);
+    SX_REQUIRE(interval == 250000);
+    // First call with a positive clock is always due; a signed sentinel delta
+    // overflowed here and left the check inert forever.
+    SX_REQUIRE(gpu::CommitThrottleDue(sentinel, 1000000));
+    // Within the interval is throttled; at and after the interval is due.
+    SX_REQUIRE(!gpu::CommitThrottleDue(1000000, 1000000));
+    SX_REQUIRE(!gpu::CommitThrottleDue(1000000, 1249999));
+    SX_REQUIRE(gpu::CommitThrottleDue(1000000, 1250000));
+    SX_REQUIRE(gpu::CommitThrottleDue(1000000, 2000000));
+    // A backwards clock is due rather than stalling the check.
+    SX_REQUIRE(gpu::CommitThrottleDue(2000000, 1000000));
+    // Huge positive timestamps do not overflow.
+    SX_REQUIRE(gpu::CommitThrottleDue(0, std::numeric_limits<int64_t>::max()));
+    SX_REQUIRE(!gpu::CommitThrottleDue(std::numeric_limits<int64_t>::max(),
+                                       std::numeric_limits<int64_t>::max()));
+    // A non-positive interval disables the throttle.
+    SX_REQUIRE(gpu::CommitThrottleDue(1000000, 1000001, 0));
+
+    // The shim pattern: sentinel, then the first positive call stores the
+    // timestamp, the next call inside the window returns early, and the call
+    // at the boundary runs again.
+    int64_t last = sentinel;
+    const int64_t first = 5000000;
+    SX_REQUIRE(gpu::CommitThrottleDue(last, first));
+    last = first;
+    SX_REQUIRE(!gpu::CommitThrottleDue(last, first + 249999));
+    SX_REQUIRE(gpu::CommitThrottleDue(last, first + 250000));
+    last = first + 250000;
+    SX_REQUIRE(!gpu::CommitThrottleDue(last, first + 499999));
 }
 
 // ---------------------------------------------------------------------------
@@ -483,30 +523,113 @@ void TestStagingTrimWiring() {
     SX_REQUIRE(wiring.ObserveSwitch());
 
     std::vector<pressure::TexturePressureWiring::ArenaLease> leases;
-    wiring.LeaseWaveArenas(2, 4, 1000, leases);
-    SX_REQUIRE(leases.size() == 2);
+    wiring.LeaseWaveArenas(3, 4, 1000, leases);
+    SX_REQUIRE(leases.size() == 3);
     SX_REQUIRE(wiring.IdleArenaBytes() == 0);
-    SX_REQUIRE(wiring.ArenaPoolBytes() == 2 * gpu::kDetileArenaBytes);
+    SX_REQUIRE(wiring.ArenaPoolBytes() == 3 * gpu::kDetileArenaBytes);
 
-    for (const auto& lease : leases) {
-        wiring.ReleaseArena(lease.id, 1000);
-    }
+    // Idle stamps: leases[0] at 1002, leases[1] at 1000, leases[2] at 1002.
+    wiring.ReleaseArena(leases[0].id, 1002);
+    wiring.ReleaseArena(leases[1].id, 1000);
+    wiring.ReleaseArena(leases[2].id, 1002);
+    SX_REQUIRE(wiring.IdleArenaBytes() == 3 * gpu::kDetileArenaBytes);
+
+    // A one-byte request frees only the least recently idle arena, not the
+    // whole idle pool; the answer is the whole arena that actually left.
+    uint64_t freed = wiring.TrimArenasForCommitValve(1, 1003);
+    SX_REQUIRE(freed == gpu::kDetileArenaBytes);
     SX_REQUIRE(wiring.IdleArenaBytes() == 2 * gpu::kDetileArenaBytes);
-
-    // The valve trims idle arenas immediately, ahead of the pool's own idle
-    // delay, and reports every one it dropped so the caller can free the host
-    // buffer that stood for it.
-    const uint64_t freed = wiring.TrimArenasForCommitValve(gpu::kDetileArenaBytes, 1000);
-    SX_REQUIRE(freed == 2 * gpu::kDetileArenaBytes);
-    SX_REQUIRE(wiring.IdleArenaBytes() == 0);
-    SX_REQUIRE(wiring.ArenaPoolBytes() == 0);
+    SX_REQUIRE(wiring.ArenaPoolBytes() == 2 * gpu::kDetileArenaBytes);
     std::vector<uint64_t> dropped;
     wiring.TakeDroppedArenas(dropped);
-    SX_REQUIRE(dropped.size() == 2);
+    SX_REQUIRE(dropped.size() == 1);
+    SX_REQUIRE(dropped[0] == leases[1].id);
+    SX_REQUIRE(wiring.GetCounts().arenas_trimmed_idle == 1);
+
+    // A repeat one-byte request frees one more; the tie on idle time goes by
+    // the arena id.
+    freed = wiring.TrimArenasForCommitValve(1, 1004);
+    SX_REQUIRE(freed == gpu::kDetileArenaBytes);
+    SX_REQUIRE(wiring.IdleArenaBytes() == gpu::kDetileArenaBytes);
+    dropped.clear();
+    wiring.TakeDroppedArenas(dropped);
+    SX_REQUIRE(dropped.size() == 1);
+    SX_REQUIRE(dropped[0] == leases[0].id);
     SX_REQUIRE(wiring.GetCounts().arenas_trimmed_idle == 2);
 
-    // A zero-byte request and a wiring with the switch off do nothing.
-    SX_REQUIRE(wiring.TrimArenasForCommitValve(0, 2000) == 0);
+    // Exact boundary: one arena left, a request of one arena frees it.
+    freed = wiring.TrimArenasForCommitValve(gpu::kDetileArenaBytes, 1005);
+    SX_REQUIRE(freed == gpu::kDetileArenaBytes);
+    SX_REQUIRE(wiring.IdleArenaBytes() == 0);
+    SX_REQUIRE(wiring.ArenaPoolBytes() == 0);
+    dropped.clear();
+    wiring.TakeDroppedArenas(dropped);
+    SX_REQUIRE(dropped.size() == 1 && dropped[0] == leases[2].id);
+    SX_REQUIRE(wiring.GetCounts().arenas_trimmed_idle == 3);
+
+    // Zero idle: a repeat request frees nothing and reports nothing.
+    SX_REQUIRE(wiring.TrimArenasForCommitValve(gpu::kDetileArenaBytes, 1006) == 0);
+    dropped.clear();
+    wiring.TakeDroppedArenas(dropped);
+    SX_REQUIRE(dropped.empty());
+    SX_REQUIRE(wiring.TrimArenasForCommitValve(0, 1007) == 0);
+
+    // A partial multi-arena request frees only the needed arenas (two for a
+    // request one byte past one arena), and an over-budget request frees only
+    // what is idle.
+    std::vector<pressure::TexturePressureWiring::ArenaLease> more;
+    wiring.LeaseWaveArenas(3, 4, 2000, more);
+    SX_REQUIRE(more.size() == 3);
+    wiring.ReleaseArena(more[0].id, 2000);
+    wiring.ReleaseArena(more[1].id, 2001);
+    wiring.ReleaseArena(more[2].id, 2002);
+    freed = wiring.TrimArenasForCommitValve(gpu::kDetileArenaBytes + 1, 2003);
+    SX_REQUIRE(freed == 2 * gpu::kDetileArenaBytes);
+    SX_REQUIRE(wiring.IdleArenaBytes() == gpu::kDetileArenaBytes);
+    dropped.clear();
+    wiring.TakeDroppedArenas(dropped);
+    SX_REQUIRE(dropped.size() == 2);
+    SX_REQUIRE(dropped[0] == more[0].id && dropped[1] == more[1].id);
+    SX_REQUIRE(wiring.GetCounts().arenas_trimmed_idle == 5);
+    freed = wiring.TrimArenasForCommitValve(100 * kMiB, 2004);
+    SX_REQUIRE(freed == gpu::kDetileArenaBytes);
+    SX_REQUIRE(wiring.IdleArenaBytes() == 0);
+    SX_REQUIRE(wiring.ArenaPoolBytes() == 0);
+    dropped.clear();
+    wiring.TakeDroppedArenas(dropped);
+    SX_REQUIRE(dropped.size() == 1 && dropped[0] == more[2].id);
+    SX_REQUIRE(wiring.GetCounts().arenas_trimmed_idle == 6);
+
+    // An in-use arena is never a victim, even when the request is far past the
+    // idle bytes.
+    std::vector<pressure::TexturePressureWiring::ArenaLease> pair;
+    wiring.LeaseWaveArenas(2, 4, 3000, pair);
+    SX_REQUIRE(pair.size() == 2);
+    wiring.ReleaseArena(pair[0].id, 3000);
+    freed = wiring.TrimArenasForCommitValve(100 * kMiB, 3001);
+    SX_REQUIRE(freed == gpu::kDetileArenaBytes);
+    SX_REQUIRE(wiring.IdleArenaBytes() == 0);
+    SX_REQUIRE(wiring.ArenaPoolBytes() == gpu::kDetileArenaBytes);
+    dropped.clear();
+    wiring.TakeDroppedArenas(dropped);
+    SX_REQUIRE(dropped.size() == 1 && dropped[0] == pair[0].id);
+    SX_REQUIRE(wiring.GetCounts().arenas_trimmed_idle == 7);
+
+    // A single large arena: a request below one arena frees the whole arena and
+    // the answer is the actual bytes freed, not the requested bytes.
+    gpu::DetileArenaConfig large;
+    large.arena_bytes = 64 * kMiB;
+    pressure::TexturePressureWiring large_wiring(large);
+    SX_REQUIRE(large_wiring.ObserveSwitch());
+    std::vector<pressure::TexturePressureWiring::ArenaLease> large_leases;
+    large_wiring.LeaseWaveArenas(1, 4, 4000, large_leases);
+    SX_REQUIRE(large_leases.size() == 1);
+    large_wiring.ReleaseArena(large_leases[0].id, 4000);
+    SX_REQUIRE(large_wiring.IdleArenaBytes() == 64 * kMiB);
+    SX_REQUIRE(large_wiring.TrimArenasForCommitValve(1, 4001) == 64 * kMiB);
+    SX_REQUIRE(large_wiring.IdleArenaBytes() == 0);
+
+    // A wiring with the switch off exposes no idle bytes and trims nothing.
     SetEnv(pressure::kWiringSwitchEnvVar, nullptr);
     pressure::TexturePressureWiring off;
     SX_REQUIRE(!off.ObserveSwitch());
@@ -518,6 +641,7 @@ void TestStagingTrimWiring() {
 
 int main() {
     TestSwitchAndParsing();
+    TestCommitThrottle();
     TestBelowThreshold();
     TestApproaching();
     TestAtLimit();
