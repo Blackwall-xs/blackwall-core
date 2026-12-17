@@ -54,7 +54,8 @@ int main() {
   "skip_bink": false,
   "frame_rate": 60,
   "hdr10": true,
-  "present_vsync": false
+  "present_vsync": false,
+  "guest_cpu_topology": "8c16t"
 })");
 
         blackwall::TitleProfile profile;
@@ -68,6 +69,7 @@ int main() {
         SX_REQUIRE(profile.frame_rate.has_value() && *profile.frame_rate == 60);
         SX_REQUIRE(profile.hdr10.has_value() && *profile.hdr10 == true);
         SX_REQUIRE(profile.present_vsync.has_value() && *profile.present_vsync == false);
+        SX_REQUIRE(profile.guest_cpu_topology.has_value() && *profile.guest_cpu_topology == "8c16t");
         RemoveProfile(path);
     }
 
@@ -153,13 +155,15 @@ int main() {
     // --- Precedence: profile field published when env absent ---
     {
         const std::string path = TempProfilePath("PUBLISH");
-        WriteProfile(path, "{\"hdr10\": true, \"present_vsync\": false}");
+        WriteProfile(path, "{\"hdr10\": true, \"present_vsync\": false, \"guest_cpu_topology\": \"smt-off\"}");
 #if defined(_WIN32)
         SetEnvironmentVariableA("BLACKWALL_HDR10", nullptr);
         SetEnvironmentVariableA("BLACKWALL_PRESENT_VSYNC", nullptr);
+        SetEnvironmentVariableA("BLACKWALL_GUEST_CPU_TOPOLOGY", nullptr);
 #else
         unsetenv("BLACKWALL_HDR10");
         unsetenv("BLACKWALL_PRESENT_VSYNC");
+        unsetenv("BLACKWALL_GUEST_CPU_TOPOLOGY");
 #endif
 
         blackwall::TitleProfile profile;
@@ -174,11 +178,17 @@ int main() {
         const unsigned long read3 =
             GetEnvironmentVariableA("BLACKWALL_PRESENT_VSYNC", buffer, sizeof(buffer));
         SX_REQUIRE(read3 != 0 && std::string(buffer) == "0");
+        char topology[16] = {};
+        const unsigned long read4 = GetEnvironmentVariableA("BLACKWALL_GUEST_CPU_TOPOLOGY", topology,
+                                                            sizeof(topology));
+        SX_REQUIRE(read4 != 0 && std::string(topology) == "smt-off");
 #else
         const char* v = std::getenv("BLACKWALL_HDR10");
         SX_REQUIRE(v != nullptr && std::string(v) == "1");
         v = std::getenv("BLACKWALL_PRESENT_VSYNC");
         SX_REQUIRE(v != nullptr && std::string(v) == "0");
+        v = std::getenv("BLACKWALL_GUEST_CPU_TOPOLOGY");
+        SX_REQUIRE(v != nullptr && std::string(v) == "smt-off");
 #endif
         RemoveProfile(path);
     }

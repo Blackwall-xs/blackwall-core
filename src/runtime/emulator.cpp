@@ -275,6 +275,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (!config_.core_selection.empty()) {
         set_env("BLACKWALL_CORES", config_.core_selection.c_str());
     }
+    if (!config_.reserved_cores.empty()) {
+        set_env("BLACKWALL_RESERVED_CORES", config_.reserved_cores.c_str());
+    }
+    if (!config_.guest_cpu_topology.empty()) {
+        set_env("BLACKWALL_GUEST_CPU_TOPOLOGY", config_.guest_cpu_topology.c_str());
+    }
 
     // F73: the two bring-up forensics hooks are opt-in by environment and
     // stay passive unless the run asks for them, so a run without the env

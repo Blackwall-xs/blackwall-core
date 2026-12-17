@@ -67,6 +67,10 @@ bool g_series_x = true;
 // overwrite that choice.
 std::atomic<bool> g_placement_configured{false};
 
+// Set once the guest CPU topology was configured explicitly (or from the
+// environment), so the environment read does not overwrite a test setting.
+std::atomic<bool> g_guest_topology_configured{false};
+
 bool IsSeparator(wchar_t c) { return c == L'\\' || c == L'/'; }
 
 // The `\\?\` prefix, which turns off the host's own clean-up and lifts its
@@ -2161,15 +2165,23 @@ void ConfigurePlacementFromEnvironment() {
                         (std::strcmp(enabled, "1") == 0 || std::strcmp(enabled, "on") == 0 ||
                          std::strcmp(enabled, "true") == 0);
         const char* cores = std::getenv("BLACKWALL_CORES");
-        ThreadPlacementService::Instance().Configure(on, cores != nullptr ? cores : "");
+        const char* reserved = std::getenv("BLACKWALL_RESERVED_CORES");
+        ThreadPlacementService::Instance().Configure(on, cores != nullptr ? cores : "",
+                                                     reserved != nullptr ? reserved : "");
     });
 }
 
+// The console mask of the configured guest topology, for the "previous
+// affinity" a title that never called the affinity API reads back. Defined in
+// the CPU topology section below.
+uint64_t GuestDefaultConsoleMask();
+
 // The console mask the calling thread last asked for. A title that sets a mask,
 // reads it back through its own bookkeeping and sets it again sees the mask it
-// set, not a host mask that would mean nothing to it. Series X exposes sixteen
-// hardware threads, which is the mask a title that never calls this sees.
-thread_local uint64_t t_console_mask = 0xFFFFull;
+// set, not a host mask that would mean nothing to it. Until the first set, the
+// mask is every logical processor of the configured guest topology.
+thread_local uint64_t t_console_mask = 0;
+thread_local bool t_console_mask_set = false;
 
 extern "C" DWORD_PTR WINAPI HleSetThreadAffinityMask(HANDLE thread, DWORD_PTR console_mask) {
     ConfigurePlacementFromEnvironment();
@@ -2179,8 +2191,9 @@ extern "C" DWORD_PTR WINAPI HleSetThreadAffinityMask(HANDLE thread, DWORD_PTR co
     if (!service.enabled()) {
         return real != nullptr ? real(thread, console_mask) : 0;
     }
-    const uint64_t previous = t_console_mask;
+    const uint64_t previous = t_console_mask_set ? t_console_mask : GuestDefaultConsoleMask();
     t_console_mask = static_cast<uint64_t>(console_mask);
+    t_console_mask_set = true;
     const AffinityRemap remap = service.Remap(t_console_mask);
     if (!remap.applied()) {
         // A mask that names nothing, or a topology that cannot take it: the
@@ -2209,8 +2222,9 @@ extern "C" BOOL WINAPI HleSetThreadGroupAffinity(
     }
     // The group a console title names is the console's single group; only the
     // mask carries meaning, and it is counted like SetThreadAffinityMask's.
-    const uint64_t previous = t_console_mask;
+    const uint64_t previous = t_console_mask_set ? t_console_mask : GuestDefaultConsoleMask();
     t_console_mask = static_cast<uint64_t>(group_affinity->Mask);
+    t_console_mask_set = true;
     const AffinityRemap remap = service.Remap(t_console_mask);
     if (!remap.applied()) {
         service.RecordRemap(false);
@@ -2224,6 +2238,374 @@ extern "C" BOOL WINAPI HleSetThreadGroupAffinity(
     }
     return applied ? TRUE : FALSE;
 }
+
+// ---------------------------------------------------------------------------
+// The console's CPU topology queries
+// ---------------------------------------------------------------------------
+
+#if defined(_WIN32)
+namespace {
+
+std::mutex& GuestTopologyMutex() {
+    static std::mutex m;
+    return m;
+}
+
+GuestTopologySetting& GuestTopologyState() {
+    static GuestTopologySetting state;
+    return state;
+}
+
+void ConfigureGuestTopologyFromEnvironment() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        if (g_guest_topology_configured.load(std::memory_order_relaxed)) return;
+        const char* spec = std::getenv("BLACKWALL_GUEST_CPU_TOPOLOGY");
+        const GuestTopologySetting setting =
+            ParseGuestCpuTopologySetting(spec != nullptr ? spec : "");
+        std::lock_guard<std::mutex> lock(GuestTopologyMutex());
+        GuestTopologyState() = setting;
+    });
+}
+
+GuestTopologySetting CurrentGuestTopology() {
+    ConfigureGuestTopologyFromEnvironment();
+    std::lock_guard<std::mutex> lock(GuestTopologyMutex());
+    return GuestTopologyState();
+}
+
+}  // namespace
+
+uint64_t GuestDefaultConsoleMask() {
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    return setting.enabled ? setting.topology.active_mask() : 0xFFFFull;
+}
+
+namespace {
+
+// The public console reference lists 32 KiB L1 data and 512 KiB L2 per Zen 2
+// core and an 8 MiB L3 shared across the single cache complex.
+constexpr DWORD kGuestL1DataBytes = 32u * 1024u;
+constexpr DWORD kGuestL2Bytes = 512u * 1024u;
+constexpr DWORD kGuestL3Bytes = 8u * 1024u * 1024u;
+
+void AppendExRecord(std::vector<uint8_t>& out, const void* record, DWORD size) {
+    const size_t offset = out.size();
+    out.resize(offset + size);
+    std::memcpy(out.data() + offset, record, size);
+}
+
+void AppendExCache(std::vector<uint8_t>& out, BYTE level, BYTE associativity, WORD line_size,
+                   DWORD cache_size, PROCESSOR_CACHE_TYPE type, uint64_t mask) {
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record{};
+    record.Relationship = RelationCache;
+    record.Size = static_cast<DWORD>(offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) +
+                                     sizeof(CACHE_RELATIONSHIP));
+    record.Cache.Level = level;
+    record.Cache.Associativity = associativity;
+    record.Cache.LineSize = line_size;
+    record.Cache.CacheSize = cache_size;
+    record.Cache.Type = type;
+    record.Cache.GroupCount = 1;
+    record.Cache.GroupMask.Mask = static_cast<KAFFINITY>(mask);
+    record.Cache.GroupMask.Group = 0;
+    AppendExRecord(out, &record, record.Size);
+}
+
+std::vector<uint8_t> BuildGuestRelationRecords(const GuestCpuTopology& topology,
+                                               LOGICAL_PROCESSOR_RELATIONSHIP requested) {
+    std::vector<uint8_t> out;
+    const uint64_t all = topology.active_mask();
+    const bool smt = topology.threads_per_core > 1;
+    const auto wants = [&](LOGICAL_PROCESSOR_RELATIONSHIP relation) {
+        return requested == RelationAll || requested == relation;
+    };
+    const DWORD processor_size = static_cast<DWORD>(
+        offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor) + sizeof(PROCESSOR_RELATIONSHIP));
+    const auto append_package = [&](LOGICAL_PROCESSOR_RELATIONSHIP relation) {
+        if (!wants(relation)) return;
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record{};
+        record.Relationship = relation;
+        record.Size = processor_size;
+        record.Processor.Flags = smt ? LTP_PC_SMT : 0;
+        record.Processor.GroupCount = 1;
+        record.Processor.GroupMask[0].Mask = static_cast<KAFFINITY>(all);
+        record.Processor.GroupMask[0].Group = 0;
+        AppendExRecord(out, &record, record.Size);
+    };
+
+    if (wants(RelationProcessorCore)) {
+        for (uint32_t core = 0; core < topology.physical_cores; ++core) {
+            SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record{};
+            record.Relationship = RelationProcessorCore;
+            record.Size = processor_size;
+            record.Processor.Flags = smt ? LTP_PC_SMT : 0;
+            record.Processor.GroupCount = 1;
+            record.Processor.GroupMask[0].Mask = static_cast<KAFFINITY>(topology.core_mask(core));
+            record.Processor.GroupMask[0].Group = 0;
+            AppendExRecord(out, &record, record.Size);
+        }
+    }
+    if (requested == RelationNumaNode || requested == RelationNumaNodeEx ||
+        requested == RelationAll) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record{};
+        record.Relationship =
+            requested == RelationNumaNodeEx ? RelationNumaNodeEx : RelationNumaNode;
+        record.Size = static_cast<DWORD>(offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, NumaNode) +
+                                         sizeof(NUMA_NODE_RELATIONSHIP));
+        record.NumaNode.NodeNumber = 0;
+        record.NumaNode.GroupCount = 1;
+        record.NumaNode.GroupMask.Mask = static_cast<KAFFINITY>(all);
+        record.NumaNode.GroupMask.Group = 0;
+        AppendExRecord(out, &record, record.Size);
+    }
+    if (wants(RelationCache)) {
+        for (uint32_t core = 0; core < topology.physical_cores; ++core) {
+            AppendExCache(out, 1, 8, 64, kGuestL1DataBytes, CacheData, topology.core_mask(core));
+        }
+        for (uint32_t core = 0; core < topology.physical_cores; ++core) {
+            AppendExCache(out, 2, 8, 64, kGuestL2Bytes, CacheUnified, topology.core_mask(core));
+        }
+        AppendExCache(out, 3, 16, 64, kGuestL3Bytes, CacheUnified, all);
+    }
+    append_package(RelationProcessorPackage);
+    append_package(RelationProcessorDie);
+    append_package(RelationProcessorModule);
+    if (wants(RelationGroup)) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record{};
+        record.Relationship = RelationGroup;
+        record.Size = static_cast<DWORD>(offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Group) +
+                                         sizeof(GROUP_RELATIONSHIP));
+        record.Group.MaximumGroupCount = 1;
+        record.Group.ActiveGroupCount = 1;
+        const BYTE logical = static_cast<BYTE>(std::min<uint32_t>(topology.logical_processor_count(), 255));
+        record.Group.GroupInfo[0].MaximumProcessorCount = logical;
+        record.Group.GroupInfo[0].ActiveProcessorCount = logical;
+        record.Group.GroupInfo[0].ActiveProcessorMask = static_cast<KAFFINITY>(all);
+        AppendExRecord(out, &record, record.Size);
+    }
+    return out;
+}
+
+std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> BuildGuestLegacyRecords(
+    const GuestCpuTopology& topology) {
+    std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> records;
+    const uint64_t all = topology.active_mask();
+    const bool smt = topology.threads_per_core > 1;
+    for (uint32_t core = 0; core < topology.physical_cores; ++core) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION record{};
+        record.ProcessorMask = static_cast<ULONG_PTR>(topology.core_mask(core));
+        record.Relationship = RelationProcessorCore;
+        record.ProcessorCore.Flags = smt ? 1 : 0;
+        records.push_back(record);
+    }
+    {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION record{};
+        record.ProcessorMask = static_cast<ULONG_PTR>(all);
+        record.Relationship = RelationNumaNode;
+        record.NumaNode.NodeNumber = 0;
+        records.push_back(record);
+    }
+    const auto append_cache = [&](BYTE level, BYTE associativity, WORD line_size, DWORD cache_size,
+                                  PROCESSOR_CACHE_TYPE type, uint64_t mask) {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION record{};
+        record.ProcessorMask = static_cast<ULONG_PTR>(mask);
+        record.Relationship = RelationCache;
+        record.Cache.Level = level;
+        record.Cache.Associativity = associativity;
+        record.Cache.LineSize = line_size;
+        record.Cache.Size = cache_size;
+        record.Cache.Type = type;
+        records.push_back(record);
+    };
+    for (uint32_t core = 0; core < topology.physical_cores; ++core) {
+        append_cache(1, 8, 64, kGuestL1DataBytes, CacheData, topology.core_mask(core));
+    }
+    for (uint32_t core = 0; core < topology.physical_cores; ++core) {
+        append_cache(2, 8, 64, kGuestL2Bytes, CacheUnified, topology.core_mask(core));
+    }
+    append_cache(3, 16, 64, kGuestL3Bytes, CacheUnified, all);
+    {
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION record{};
+        record.ProcessorMask = static_cast<ULONG_PTR>(all);
+        record.Relationship = RelationProcessorPackage;
+        record.ProcessorCore.Flags = 0;
+        records.push_back(record);
+    }
+    return records;
+}
+
+BOOL ServeGuestExRecords(const std::vector<uint8_t>& records,
+                         PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX buffer, PDWORD returned_length) {
+    if (returned_length == nullptr) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const DWORD required = static_cast<DWORD>(records.size());
+    if (buffer == nullptr || *returned_length < required) {
+        *returned_length = required;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if (required != 0) std::memcpy(buffer, records.data(), required);
+    *returned_length = required;
+    return TRUE;
+}
+
+}  // namespace
+
+extern "C" void WINAPI HleGetSystemInfo(LPSYSTEM_INFO info) {
+    using Fn = void(WINAPI*)(LPSYSTEM_INFO);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetSystemInfo");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (real != nullptr) real(info);
+    if (!setting.enabled || info == nullptr) return;
+    info->dwNumberOfProcessors = setting.topology.logical_processor_count();
+    info->dwActiveProcessorMask =
+        static_cast<DWORD_PTR>(setting.topology.active_mask());
+}
+
+extern "C" void WINAPI HleGetNativeSystemInfo(LPSYSTEM_INFO info) {
+    using Fn = void(WINAPI*)(LPSYSTEM_INFO);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetNativeSystemInfo");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (real != nullptr) real(info);
+    if (!setting.enabled || info == nullptr) return;
+    info->dwNumberOfProcessors = setting.topology.logical_processor_count();
+    info->dwActiveProcessorMask =
+        static_cast<DWORD_PTR>(setting.topology.active_mask());
+}
+
+extern "C" BOOL WINAPI HleGetLogicalProcessorInformation(
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION buffer, PDWORD returned_length) {
+    using Fn = BOOL(WINAPI*)(PSYSTEM_LOGICAL_PROCESSOR_INFORMATION, PDWORD);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetLogicalProcessorInformation");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (!setting.enabled) {
+        return real != nullptr ? real(buffer, returned_length) : FALSE;
+    }
+    if (returned_length == nullptr) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const std::vector<SYSTEM_LOGICAL_PROCESSOR_INFORMATION> records =
+        BuildGuestLegacyRecords(setting.topology);
+    const DWORD required = static_cast<DWORD>(records.size() * sizeof(records.front()));
+    if (buffer == nullptr || *returned_length < required) {
+        *returned_length = required;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    std::memcpy(buffer, records.data(), required);
+    *returned_length = required;
+    return TRUE;
+}
+
+extern "C" BOOL WINAPI HleGetLogicalProcessorInformationEx(
+    LOGICAL_PROCESSOR_RELATIONSHIP relationship,
+    PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX buffer, PDWORD returned_length) {
+    using Fn = BOOL(WINAPI*)(LOGICAL_PROCESSOR_RELATIONSHIP,
+                             PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, PDWORD);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetLogicalProcessorInformationEx");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (!setting.enabled) {
+        return real != nullptr ? real(relationship, buffer, returned_length) : FALSE;
+    }
+    const bool supported =
+        relationship == RelationProcessorCore || relationship == RelationNumaNode ||
+        relationship == RelationCache || relationship == RelationProcessorPackage ||
+        relationship == RelationGroup || relationship == RelationProcessorDie ||
+        relationship == RelationNumaNodeEx || relationship == RelationProcessorModule ||
+        relationship == RelationAll;
+    if (!supported) {
+        // Never answer an unsupported relationship from the host: the host's
+        // own topology is exactly what this hook exists to keep out of a title.
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const std::vector<uint8_t> records =
+        BuildGuestRelationRecords(setting.topology, relationship);
+    return ServeGuestExRecords(records, buffer, returned_length);
+}
+
+extern "C" DWORD WINAPI HleGetActiveProcessorCount(WORD group) {
+    using Fn = DWORD(WINAPI*)(WORD);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetActiveProcessorCount");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (!setting.enabled) return real != nullptr ? real(group) : 0;
+    if (group == 0 || group == ALL_PROCESSOR_GROUPS) {
+        return static_cast<DWORD>(setting.topology.logical_processor_count());
+    }
+    return 0;
+}
+
+extern "C" DWORD WINAPI HleGetMaximumProcessorCount(WORD group) {
+    using Fn = DWORD(WINAPI*)(WORD);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetMaximumProcessorCount");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (!setting.enabled) return real != nullptr ? real(group) : 0;
+    if (group == 0 || group == ALL_PROCESSOR_GROUPS) {
+        return static_cast<DWORD>(setting.topology.logical_processor_count());
+    }
+    return 0;
+}
+
+extern "C" WORD WINAPI HleGetActiveProcessorGroupCount() {
+    using Fn = WORD(WINAPI*)();
+    static Fn real = Proc<Fn>("kernel32.dll", "GetActiveProcessorGroupCount");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (!setting.enabled) return real != nullptr ? real() : 0;
+    return 1;
+}
+
+extern "C" WORD WINAPI HleGetMaximumProcessorGroupCount() {
+    using Fn = WORD(WINAPI*)();
+    static Fn real = Proc<Fn>("kernel32.dll", "GetMaximumProcessorGroupCount");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (!setting.enabled) return real != nullptr ? real() : 0;
+    return 1;
+}
+
+extern "C" BOOL WINAPI HleGetProcessAffinityMask(HANDLE process, PDWORD_PTR process_mask,
+                                                  PDWORD_PTR system_mask) {
+    using Fn = BOOL(WINAPI*)(HANDLE, PDWORD_PTR, PDWORD_PTR);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetProcessAffinityMask");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (!setting.enabled) {
+        return real != nullptr ? real(process, process_mask, system_mask) : FALSE;
+    }
+    if (process_mask == nullptr || system_mask == nullptr) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const DWORD_PTR mask = static_cast<DWORD_PTR>(setting.topology.active_mask());
+    *process_mask = mask;
+    *system_mask = mask;
+    return TRUE;
+}
+
+extern "C" DWORD WINAPI HleGetCurrentProcessorNumber() {
+    using Fn = DWORD(WINAPI*)();
+    static Fn real = Proc<Fn>("kernel32.dll", "GetCurrentProcessorNumber");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    const DWORD host = real != nullptr ? real() : 0;
+    if (!setting.enabled) return host;
+    const uint32_t logical = setting.topology.logical_processor_count();
+    return logical == 0 ? 0 : host % logical;
+}
+
+extern "C" void WINAPI HleGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER processor_number) {
+    using Fn = void(WINAPI*)(PPROCESSOR_NUMBER);
+    static Fn real = Proc<Fn>("kernel32.dll", "GetCurrentProcessorNumberEx");
+    const GuestTopologySetting setting = CurrentGuestTopology();
+    if (real != nullptr) real(processor_number);
+    if (!setting.enabled || processor_number == nullptr) return;
+    const uint32_t logical = setting.topology.logical_processor_count();
+    processor_number->Group = 0;
+    if (logical != 0) processor_number->Number = static_cast<BYTE>(processor_number->Number % logical);
+    processor_number->Reserved = 0;
+}
+#endif  // _WIN32
 
 // ---------------------------------------------------------------------------
 // The sync-object trace hooks
@@ -2416,6 +2798,29 @@ const Entry* Entries(size_t* count) {
          reinterpret_cast<void*>(&HleSetThreadAffinityMask)},
         {"kernel32.dll", "SetThreadGroupAffinity",
          reinterpret_cast<void*>(&HleSetThreadGroupAffinity)},
+        // The console's CPU topology: the count and logical-processor tables a
+        // title sizes its worker pools and masks from.
+        {"kernel32.dll", "GetSystemInfo", reinterpret_cast<void*>(&HleGetSystemInfo)},
+        {"kernel32.dll", "GetNativeSystemInfo",
+         reinterpret_cast<void*>(&HleGetNativeSystemInfo)},
+        {"kernel32.dll", "GetLogicalProcessorInformation",
+         reinterpret_cast<void*>(&HleGetLogicalProcessorInformation)},
+        {"kernel32.dll", "GetLogicalProcessorInformationEx",
+         reinterpret_cast<void*>(&HleGetLogicalProcessorInformationEx)},
+        {"kernel32.dll", "GetActiveProcessorCount",
+         reinterpret_cast<void*>(&HleGetActiveProcessorCount)},
+        {"kernel32.dll", "GetMaximumProcessorCount",
+         reinterpret_cast<void*>(&HleGetMaximumProcessorCount)},
+        {"kernel32.dll", "GetActiveProcessorGroupCount",
+         reinterpret_cast<void*>(&HleGetActiveProcessorGroupCount)},
+        {"kernel32.dll", "GetMaximumProcessorGroupCount",
+         reinterpret_cast<void*>(&HleGetMaximumProcessorGroupCount)},
+        {"kernel32.dll", "GetProcessAffinityMask",
+         reinterpret_cast<void*>(&HleGetProcessAffinityMask)},
+        {"kernel32.dll", "GetCurrentProcessorNumber",
+         reinterpret_cast<void*>(&HleGetCurrentProcessorNumber)},
+        {"kernel32.dll", "GetCurrentProcessorNumberEx",
+         reinterpret_cast<void*>(&HleGetCurrentProcessorNumberEx)},
         // The sync-object trace hooks (BLACKWALL_SYNC_TRACE): pass-through
         // observation of the thread, semaphore and event calls the i328 boot
         // investigation needs, each logging its guest caller.
@@ -2556,7 +2961,84 @@ int32_t TestReleaseSemaphore(void* semaphore, int32_t count, int32_t* previous) 
     if (previous) *previous = before;
     return static_cast<int32_t>(ok);
 }
+
+void SetGuestCpuTopologyForTest(uint32_t physical_cores, uint32_t threads_per_core, bool enabled) {
+    g_guest_topology_configured.store(true, std::memory_order_relaxed);
+    GuestTopologySetting setting;
+    setting.topology.physical_cores = std::max<uint32_t>(1, physical_cores);
+    setting.topology.threads_per_core = std::max<uint32_t>(1, threads_per_core);
+    setting.topology.cache_complexes = kConsoleCacheComplexes;
+    setting.enabled = enabled;
+    setting.valid = true;
+    std::lock_guard<std::mutex> lock(GuestTopologyMutex());
+    GuestTopologyState() = setting;
+}
+
+void TestGetSystemInfo(void* system_info) {
+    HleGetSystemInfo(static_cast<LPSYSTEM_INFO>(system_info));
+}
+
+void TestGetNativeSystemInfo(void* system_info) {
+    HleGetNativeSystemInfo(static_cast<LPSYSTEM_INFO>(system_info));
+}
+
+uint8_t TestGetLogicalProcessorInformation(void* buffer, uint32_t* returned_length) {
+    DWORD length = returned_length != nullptr ? static_cast<DWORD>(*returned_length) : 0;
+    const BOOL ok = HleGetLogicalProcessorInformation(
+        static_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION>(buffer), &length);
+    if (returned_length != nullptr) *returned_length = length;
+    return ok != FALSE ? 1 : 0;
+}
+
+uint8_t TestGetLogicalProcessorInformationEx(int32_t relationship, void* buffer,
+                                             uint32_t* returned_length) {
+    DWORD length = returned_length != nullptr ? static_cast<DWORD>(*returned_length) : 0;
+    const BOOL ok = HleGetLogicalProcessorInformationEx(
+        static_cast<LOGICAL_PROCESSOR_RELATIONSHIP>(relationship),
+        static_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buffer), &length);
+    if (returned_length != nullptr) *returned_length = length;
+    return ok != FALSE ? 1 : 0;
+}
+
+uint32_t TestGetActiveProcessorCount(uint32_t group) {
+    return static_cast<uint32_t>(HleGetActiveProcessorCount(static_cast<WORD>(group)));
+}
+
+uint32_t TestGetMaximumProcessorCount(uint32_t group) {
+    return static_cast<uint32_t>(HleGetMaximumProcessorCount(static_cast<WORD>(group)));
+}
+
+uint32_t TestGetActiveProcessorGroupCount() {
+    return static_cast<uint32_t>(HleGetActiveProcessorGroupCount());
+}
+
+uint32_t TestGetMaximumProcessorGroupCount() {
+    return static_cast<uint32_t>(HleGetMaximumProcessorGroupCount());
+}
+
+uint8_t TestGetProcessAffinityMask(uint64_t* process_mask, uint64_t* system_mask) {
+    DWORD_PTR process_value = 0;
+    DWORD_PTR system_value = 0;
+    const BOOL ok = HleGetProcessAffinityMask(GetCurrentProcess(), &process_value, &system_value);
+    if (process_mask != nullptr) *process_mask = static_cast<uint64_t>(process_value);
+    if (system_mask != nullptr) *system_mask = static_cast<uint64_t>(system_value);
+    return ok != FALSE ? 1 : 0;
+}
+
+uint32_t TestGetCurrentProcessorNumber() {
+    return static_cast<uint32_t>(HleGetCurrentProcessorNumber());
+}
+
+uint8_t TestGetCurrentProcessorNumberEx(void* processor_number) {
+    if (processor_number == nullptr) return 0;
+    HleGetCurrentProcessorNumberEx(static_cast<PPROCESSOR_NUMBER>(processor_number));
+    return 1;
+}
 #endif  // _WIN32
+
+#if !defined(_WIN32)
+void SetGuestCpuTopologyForTest(uint32_t, uint32_t, bool) {}
+#endif
 
 void* LookupOverride(
     const std::string& dll_lower,
@@ -2586,9 +3068,10 @@ void SetSeriesX(bool series_x) { g_series_x = series_x; }
 
 bool IsSeriesX() { return g_series_x; }
 
-void SetThreadPlacementEnabled(bool enabled, const std::string& core_selection) {
+void SetThreadPlacementEnabled(bool enabled, const std::string& core_selection,
+                               const std::string& reserved_cores) {
     g_placement_configured.store(true, std::memory_order_relaxed);
-    ThreadPlacementService::Instance().Configure(enabled, core_selection);
+    ThreadPlacementService::Instance().Configure(enabled, core_selection, reserved_cores);
 }
 
 bool ThreadPlacementEnabled() { return ThreadPlacementService::Instance().enabled(); }
