@@ -3,12 +3,22 @@
 
 #include "blackwall/gpu/texture_pressure_wiring.h"
 
+#include "blackwall/gpu/fence_wait.h"
+
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 
 namespace blackwall::gpu::pressure {
+
+namespace {
+
+constexpr uint32_t kShedLogLineCap = 32;
+
+}  // namespace
 
 bool TexturePressureSwitchIsOn(const char* value) noexcept {
     // Opt-in: the one exact value "1" arms the wiring. Everything else,
@@ -186,29 +196,141 @@ void TexturePressureWiring::CompactKeptMipsLocked() {
 VramPressureLevel TexturePressureWiring::SampleVramBudget(uint64_t used_bytes,
                                                           uint64_t budget_bytes,
                                                           uint64_t now_ms) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!SyncLocked()) {
-        return VramPressureLevel::kNone;
+    VramPressureLevel sampled = VramPressureLevel::kNone;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!SyncLocked()) {
+            return VramPressureLevel::kNone;
+        }
+        counts_.budget_samples += 1;
+        level_ = ladder_.Update(used_bytes, budget_bytes, now_ms);
+        if (budget_bytes == 0) {
+            available_vram_bytes_ = kNoBudgetAvailableBytes;
+        } else {
+            available_vram_bytes_ = budget_bytes > used_bytes ? budget_bytes - used_bytes : 0;
+        }
+        sampled = level_;
+        if (!ResidencyHeartbeatEnabled()) {
+            if (ladder_.UnderPressure()) {
+                // Under pressure the pool's own idle trim is held back: the
+                // arenas are the ladder's spare heaps and leave together once
+                // pressure has lasted the ladder's ~1 s rule.
+                ReleasePressureSpareLocked(now_ms);
+            } else {
+                TrimIdleArenasLocked(now_ms);
+            }
+            if (static_cast<uint8_t>(level_) >=
+                static_cast<uint8_t>(VramPressureLevel::kElevated)) {
+                CompactKeptMipsLocked();
+            }
+            return sampled;
+        }
     }
-    counts_.budget_samples += 1;
-    level_ = ladder_.Update(used_bytes, budget_bytes, now_ms);
-    if (budget_bytes == 0) {
-        available_vram_bytes_ = kNoBudgetAvailableBytes;
-    } else {
-        available_vram_bytes_ = budget_bytes > used_bytes ? budget_bytes - used_bytes : 0;
+    // Heartbeat path: the lock is dropped before the shed decision and the
+    // compaction run, so a release callback can reenter the wiring.
+    (void)PollResidencyShed(now_ms);
+    return sampled;
+}
+
+TexturePressureWiring::ResidencyShedDecision TexturePressureWiring::PollResidencyShed(
+    uint64_t now_ms) {
+    ResidencyShedDecision decision;
+    struct Snapshot {
+        bool due = false;
+        bool under_pressure = false;
+        VramPressureLevel level = VramPressureLevel::kNone;
+        uint64_t idle_trim_ms = 0;
+        uint64_t arena_bytes = 0;
+        std::vector<ArenaRecord> arenas;
+        MipDedupStore* store = nullptr;
+    };
+    Snapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!SyncLocked() || !ResidencyHeartbeatEnabled()) {
+            return decision;
+        }
+        snap.due = ladder_.TimeToShed(now_ms);
+        snap.under_pressure = ladder_.UnderPressure();
+        snap.level = level_;
+        snap.idle_trim_ms = arena_config_.idle_trim_ms;
+        snap.arena_bytes = arena_config_.arena_bytes;
+        snap.arenas = arenas_;
+        snap.store = mip_store_;
     }
-    if (ladder_.UnderPressure()) {
-        // Under pressure the pool's own idle trim is held back: the arenas are
-        // the ladder's spare heaps and leave together once pressure has lasted
-        // the ladder's ~1 s rule.
-        ReleasePressureSpareLocked(now_ms);
-    } else {
-        TrimIdleArenasLocked(now_ms);
+    decision.due = snap.due;
+    decision.level = snap.level;
+    std::vector<uint64_t> planned;
+    if (snap.due) {
+        for (const ArenaRecord& record : snap.arenas) {
+            if (!record.in_use) planned.push_back(record.id);
+        }
+    } else if (!snap.under_pressure) {
+        for (const ArenaRecord& record : snap.arenas) {
+            if (!record.in_use && now_ms >= record.idle_since_ms &&
+                now_ms - record.idle_since_ms >= snap.idle_trim_ms) {
+                planned.push_back(record.id);
+            }
+        }
     }
-    if (static_cast<uint8_t>(level_) >= static_cast<uint8_t>(VramPressureLevel::kElevated)) {
-        CompactKeptMipsLocked();
+    decision.idle_arenas = static_cast<uint32_t>(planned.size());
+    decision.released_arena_bytes =
+        static_cast<uint64_t>(planned.size()) * snap.arena_bytes;
+
+    MipDedupStore::CompactionSliceResult compaction{};
+    bool compacted = false;
+    if (snap.store != nullptr &&
+        static_cast<uint8_t>(snap.level) >= static_cast<uint8_t>(VramPressureLevel::kElevated)) {
+        // Decided and run outside the residency lock: CompactSlice invokes
+        // the store's release callback and must never hold this lock.
+        MipDedupStore::CompactionSlice slice;
+        slice.max_entries = kMipCompactionMaxEntries;
+        slice.target_bytes =
+            snap.level == VramPressureLevel::kElevated ? snap.store->CapBytes() / 2 : 0;
+        compaction = snap.store->CompactSlice(slice);
+        compacted = compaction.ran;
+        decision.compacted_entries = static_cast<uint32_t>(compaction.entries_removed);
+        decision.compacted_bytes = compaction.bytes_removed;
     }
-    return level_;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!SyncLocked()) {
+            return decision;
+        }
+        if (snap.due) {
+            ReleasePressureSpareLocked(now_ms);
+        } else if (!snap.under_pressure) {
+            TrimIdleArenasLocked(now_ms);
+        }
+        if (compacted) {
+            last_compaction_ = compaction;
+            counts_.compaction_slices += 1;
+            counts_.compaction_entries += compaction.entries_removed;
+            counts_.compaction_bytes += compaction.bytes_removed;
+        }
+        decision.shed = decision.idle_arenas != 0 || compacted;
+        if (decision.due || decision.shed) {
+            counts_.heartbeat_sheds += 1;
+        } else {
+            counts_.heartbeat_sheds_skipped += 1;
+        }
+    }
+    if (decision.due || decision.shed) {
+        static std::atomic<uint32_t> emitted{0};
+        if (emitted.fetch_add(1, std::memory_order_relaxed) < kShedLogLineCap) {
+            char line[192] = {};
+            std::snprintf(line, sizeof(line),
+                          "shed due=%d level=%s arenas=%u bytes=%llu mip_entries=%u mip_bytes=%llu",
+                          decision.due ? 1 : 0, VramPressureLevelName(decision.level),
+                          decision.idle_arenas,
+                          static_cast<unsigned long long>(decision.released_arena_bytes),
+                          decision.compacted_entries,
+                          static_cast<unsigned long long>(decision.compacted_bytes));
+            std::fprintf(stderr, "[Blackwall][residency] %s\n", line);
+        }
+    }
+    return decision;
 }
 
 TexturePressureWiring::DetileBatchPlan TexturePressureWiring::PlanDetileBatch(
@@ -493,7 +615,9 @@ void TexturePressureWiring::ReleaseStreamPage(uint64_t id, uint64_t bytes) {
         return;
     }
     (void)pager_.Release(id);
+    const uint64_t refusals_before = pager_.GetStats().warm_cap_refusals;
     (void)pager_.ReturnToWarmPool(id, bytes);
+    counts_.stream_idle_cap_refusals += pager_.GetStats().warm_cap_refusals - refusals_before;
 }
 
 // ---------------------------------------------------------------------------

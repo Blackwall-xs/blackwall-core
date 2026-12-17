@@ -3,8 +3,11 @@
 
 #include "blackwall/gpu/fence_wait.h"
 
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -25,8 +28,55 @@ namespace {
 // is that a hang is named by the runner before anything external answers;
 // a bound of hours would give that up.
 constexpr uint32_t kFenceWaitTimeoutCeilingMs = 300000;
+constexpr uint32_t kResidencyLogLineCap = 16;
+
+uint32_t HeartbeatSliceFor(uint32_t remaining_ms, uint32_t slice_ms) {
+    if (remaining_ms == 0) return 0;
+    return remaining_ms < slice_ms ? remaining_ms : slice_ms;
+}
 
 }  // namespace
+
+const char* FenceWaitOutcomeName(FenceWaitOutcome outcome) noexcept {
+    switch (outcome) {
+        case FenceWaitOutcome::Signalled: return "signalled";
+        case FenceWaitOutcome::Timeout: return "timeout";
+        case FenceWaitOutcome::HeartbeatTimeout: return "heartbeat_timeout";
+        case FenceWaitOutcome::DeviceRemoved: return "device_removed";
+        case FenceWaitOutcome::WaitFailed: return "wait_failed";
+    }
+    return "timeout";
+}
+
+bool FenceWaitTimedOut(FenceWaitOutcome outcome) noexcept {
+    return outcome == FenceWaitOutcome::Timeout || outcome == FenceWaitOutcome::HeartbeatTimeout;
+}
+
+bool ResidencyHeartbeatSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+uint32_t ResidencyHeartbeatFromValue(const char* value) noexcept {
+    if (!value || value[0] == '\0') return kDefaultResidencyHeartbeatMs;
+    if (value[0] < '0' || value[0] > '9') return kDefaultResidencyHeartbeatMs;
+    char* end = nullptr;
+    errno = 0;
+    const long long parsed = std::strtoll(value, &end, 10);
+    if (errno == ERANGE) return kDefaultResidencyHeartbeatMs;
+    if (end == value || *end != '\0' || parsed <= 0) return kDefaultResidencyHeartbeatMs;
+    if (parsed > static_cast<long long>(kResidencyHeartbeatCeilingMs)) {
+        return kResidencyHeartbeatCeilingMs;
+    }
+    return static_cast<uint32_t>(parsed);
+}
+
+bool ResidencyHeartbeatEnabled() noexcept {
+    return ResidencyHeartbeatSwitchIsOn(std::getenv(kResidencyHeartbeatEnvVar));
+}
+
+uint32_t ResidencyHeartbeatMs() noexcept {
+    return ResidencyHeartbeatFromValue(std::getenv(kResidencyHeartbeatMsEnvVar));
+}
 
 uint32_t FenceWaitTimeoutFromValue(const char* value) {
     if (!value || value[0] == '\0') return kDefaultFenceWaitTimeoutMs;
@@ -57,10 +107,15 @@ uint32_t NextFenceSliceMs(uint32_t remaining_ms) {
     return remaining_ms < kFenceWaitSliceMs ? remaining_ms : kFenceWaitSliceMs;
 }
 
-FenceWaitReport WaitFenceSliced(void* context, FenceWaitSliceFn wait_slice,
-                                FenceRemovedReasonFn removed_reason, uint32_t timeout_ms) {
+FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait_slice,
+                                            FenceRemovedReasonFn removed_reason,
+                                            uint32_t timeout_ms, uint32_t slice_ms) {
+    const uint32_t interval = slice_ms == 0 ? kFenceWaitSliceMs : slice_ms;
+    const FenceWaitOutcome timeout_outcome =
+        interval == kFenceWaitSliceMs ? FenceWaitOutcome::Timeout
+                                      : FenceWaitOutcome::HeartbeatTimeout;
     FenceWaitReport report;
-    report.outcome = FenceWaitOutcome::Timeout;
+    report.outcome = timeout_outcome;
     if (!wait_slice || !removed_reason || timeout_ms == 0) {
         // No way to wait, or no budget to wait within: the caller asked for
         // a bounded wait and cannot have one, which is reported as a timeout
@@ -79,7 +134,7 @@ FenceWaitReport WaitFenceSliced(void* context, FenceWaitSliceFn wait_slice,
     }
     uint32_t remaining = timeout_ms;
     while (remaining > 0) {
-        const uint32_t slice = NextFenceSliceMs(remaining);
+        const uint32_t slice = HeartbeatSliceFor(remaining, interval);
         if (wait_slice(context, slice)) {
             report.outcome = FenceWaitOutcome::Signalled;
             report.waited_ms += slice;
@@ -97,6 +152,48 @@ FenceWaitReport WaitFenceSliced(void* context, FenceWaitSliceFn wait_slice,
     }
     return report;
 }
+
+FenceWaitReport WaitFenceSliced(void* context, FenceWaitSliceFn wait_slice,
+                                FenceRemovedReasonFn removed_reason, uint32_t timeout_ms) {
+    return WaitFenceSlicedWithInterval(context, wait_slice, removed_reason, timeout_ms,
+                                       kFenceWaitSliceMs);
+}
+
+FenceWaitReport WaitResidencyHeartbeat(void* context, FenceWaitSliceFn wait_slice,
+                                       FenceRemovedReasonFn removed_reason,
+                                       uint32_t timeout_ms) {
+    if (!ResidencyHeartbeatEnabled()) {
+        return WaitFenceSliced(context, wait_slice, removed_reason, timeout_ms);
+    }
+    FenceWaitReport report = WaitFenceSlicedWithInterval(
+        context, wait_slice, removed_reason, timeout_ms, ResidencyHeartbeatMs());
+    if (report.outcome == FenceWaitOutcome::Timeout) {
+        report.outcome = FenceWaitOutcome::HeartbeatTimeout;
+    }
+    return report;
+}
+
+std::string FenceWaitSummaryLine(const FenceWaitReport& report, uint32_t timeout_ms) {
+    char line[192] = {};
+    std::snprintf(line, sizeof(line),
+                  "wait outcome=%s slices=%u waited_ms=%u budget_ms=%u removed=0x%08x",
+                  FenceWaitOutcomeName(report.outcome), report.slices, report.waited_ms,
+                  timeout_ms, static_cast<unsigned>(report.removed_reason));
+    return std::string(line);
+}
+
+namespace {
+
+void LogResidencyWaitSummary(const FenceWaitReport& report, uint32_t timeout_ms) {
+    static std::atomic<uint32_t> emitted{0};
+    if (emitted.fetch_add(1, std::memory_order_relaxed) >= kResidencyLogLineCap) {
+        return;
+    }
+    const std::string line = FenceWaitSummaryLine(report, timeout_ms);
+    std::fprintf(stderr, "[Blackwall][residency] %s\n", line.c_str());
+}
+
+}  // namespace
 
 #if defined(_WIN32)
 
@@ -141,8 +238,17 @@ FenceWaitReport WaitGpuFenceSliced(void* device_ptr, void* fence_ptr, uint64_t v
         return report;
     }
     GpuFenceContext context{device, fence, static_cast<HANDLE>(event)};
-    return WaitFenceSliced(&context, &WaitSliceOnEvent, &FenceDeviceRemovedReason,
-                           FenceWaitTimeoutMs());
+    const uint32_t timeout_ms = FenceWaitTimeoutMs();
+    const bool heartbeat = ResidencyHeartbeatEnabled();
+    const FenceWaitReport wait_report =
+        WaitResidencyHeartbeat(&context, &WaitSliceOnEvent, &FenceDeviceRemovedReason,
+                               timeout_ms);
+    if (heartbeat &&
+        (FenceWaitTimedOut(wait_report.outcome) ||
+         wait_report.outcome == FenceWaitOutcome::DeviceRemoved)) {
+        LogResidencyWaitSummary(wait_report, timeout_ms);
+    }
+    return wait_report;
 }
 
 #endif  // defined(_WIN32)

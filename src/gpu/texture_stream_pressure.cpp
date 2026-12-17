@@ -275,6 +275,13 @@ VramPressureLevel VramPressureLadder::Update(uint64_t used_bytes, uint64_t budge
     return level_;
 }
 
+bool VramPressureLadder::TimeToShed(uint64_t now_ms) const noexcept {
+    if (!pressure_active_ || now_ms < pressure_since_ms_) {
+        return false;
+    }
+    return now_ms - pressure_since_ms_ >= config_.idle_release_ms;
+}
+
 bool VramPressureLadder::RegisterSpareHeap(uint64_t id, uint64_t bytes) {
     if (id == 0 || bytes == 0) {
         return false;
@@ -556,6 +563,11 @@ StreamPageOutcome TextureStreamPager::Request(uint64_t id, uint64_t bytes, uint6
 bool TextureStreamPager::ReturnToWarmPool(uint64_t id, uint64_t bytes) {
     if (id == 0 || bytes == 0 || config_.warm_pool_max_entries == 0 ||
         config_.warm_pool_max_bytes == 0) {
+        return false;
+    }
+    if (config_.warm_page_max_bytes != 0 && bytes > config_.warm_page_max_bytes) {
+        // Per-object idle cap: one page larger than the cap is not pooled.
+        stats_.warm_cap_refusals += 1;
         return false;
     }
     // A live page is not released yet. Pooling it as well would put the same id
