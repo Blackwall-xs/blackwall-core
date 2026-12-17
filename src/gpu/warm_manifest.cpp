@@ -633,6 +633,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // into the lift key, so changing this switch invalidates cached
         // translations of a program that uses an unlowered form.
         {"BLACKWALL_UNSUPPORTED_OPCODE_POLICY", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_USER_XUID", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_VRAM_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},
