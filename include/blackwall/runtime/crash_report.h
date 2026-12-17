@@ -49,6 +49,21 @@ void RemoveCrashReporter();
 // True when the reporter catches an exception right now.
 bool CrashReporterInstalled();
 
+// Issue #569: the fault facts a last-chance observer receives, carried in plain
+// values so the observer needs no host exception structures. `fault_address`
+// is the faulting instruction's address; the observer compares it and never
+// stores it.
+struct CrashFaultInfo {
+    uint32_t code = 0;
+    uint64_t fault_address = 0;
+};
+
+// Called by the unhandled filter once per fatal fault, while the process is
+// still alive. A caller that must record the fault in its own document (the
+// boot report) installs one; null, the default, calls nothing.
+using CrashFaultObserver = void (*)(const CrashFaultInfo& info);
+void SetCrashFaultObserver(CrashFaultObserver observer);
+
 // The one report, formatted from an `EXCEPTION_POINTERS*` the way the filter
 // prints it: the context line, then the symbolized exception text indented by
 // two spaces per line. Exposed so a test can hold the format against a real

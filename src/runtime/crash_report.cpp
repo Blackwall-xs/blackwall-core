@@ -43,6 +43,10 @@ bool g_installed = false;
 // the filter that was already there, rather than recursing.
 bool g_reporting = false;
 
+// Issue #569: the last-chance observer a caller installs to record the fault
+// in its own document (the boot report) while the process is still alive.
+CrashFaultObserver g_fault_observer = nullptr;
+
 // First-chance tracer. `SetUnhandledExceptionFilter` only runs for exceptions
 // the OS leaves unhandled, and a fast fail (0xC0000409) never reaches it: the
 // CRT calls __fastfail and the process is gone before a top-level filter is
@@ -397,6 +401,17 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
         return g_previous ? g_previous(info) : EXCEPTION_CONTINUE_SEARCH;
     }
     g_reporting = true;
+    // Issue #569: the observer records the fault first, so the caller's own
+    // document carries the exception even when the report below cannot run.
+    if (g_fault_observer != nullptr) {
+        CrashFaultInfo fault;
+        if (info != nullptr && info->ExceptionRecord != nullptr) {
+            fault.code = static_cast<uint32_t>(info->ExceptionRecord->ExceptionCode);
+            fault.fault_address = static_cast<uint64_t>(
+                reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress));
+        }
+        g_fault_observer(fault);
+    }
     // The backstop dump: a fatal shape the first-chance gate did not name
     // still leaves a dump behind, whatever killed the process after this.
     WriteSelfMinidump(info, "unhandled");
@@ -466,6 +481,14 @@ std::string FormatCrashReport(const std::string& context, const void* exception_
     // a Record, and the filter must still write its report.
     text += FormatGlobalImpactSummaryNonBlocking(8);
     return text;
+}
+
+void SetCrashFaultObserver(CrashFaultObserver observer) {
+#if defined(_WIN32)
+    g_fault_observer = observer;
+#else
+    (void)observer;
+#endif
 }
 
 void InstallCrashReporter(const std::string& context) {

@@ -118,7 +118,7 @@ documentation.
 | :--- | :--- | :--- |
 | Host capability report | `blackwall --doctor --json` prints one JSON object with `gpu`, `agility_sdk`, `os_memory`, `tdr` and `summary` sections | the same object plus a `"schema": "blackwall.doctor/1"` member (follow-up 13.1). The launcher refuses an unknown schema tag and tolerates unknown members. The launcher reads `gpu.vendor_id`, `gpu.dedicated_vram_bytes`, `gpu.is_uma`, `gpu.gpu_upload_heap_supported`, `gpu.recommended_profile`, `agility_sdk.feature_tier`, `os_memory.commit_headroom_bytes`, `os_memory.pagefile_warning`, `tdr.tdr_warning` and `summary.overall_pass` for its first-run page, VRAM band and warnings. |
 | Runtime version | `blackwall --version` prints the runner version banner | the launcher caches the answer keyed by the runner file's hash and rejects a runner whose version banner does not start with the expected product identity. A replaced runner file invalidates the cache. |
-| Boot report | not implemented as a boot-wide report; `blackwall boot --report path` today writes an import-routing run report only when `--import-routing` is on | `blackwall.boot-report/1` (follow-up 13.2): one JSON object per boot with `schema`, runner version, exit class, frames presented, device-lost flag, first fault line, warm book statistics, stage timings and the switches in effect. A reader refuses another schema tag and tolerates new members. |
+| Boot report | implemented (issue #569): `blackwall boot --report <path>` writes the boot-wide report on every boot exit path (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`); the old import-routing run report is `--run-report` | `blackwall.boot-report/1` (follow-up 13.2, implemented): one JSON object per boot with `schema`, `runner_version`, `exit_class` (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error`), frame counts (`frames_presented`, `frames_refused`, `frames_missed`, `frames_late`), `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, the `warm_cache` counters, the `stages` timings and the `switches` in effect. A reader (`ParseBootReportJson`) refuses another schema tag and tolerates new members. |
 | Option catalog | `docs/ENV_SWITCHES.md` is the single table today | `blackwall settings-catalog` prints `blackwall.settings-catalog/1` (follow-up 13.3): one row per switch with name, type, default, accepted spellings or range, clamp, stage applicability and reader site. The launcher validates every setting edit against this catalog and refuses a catalog whose format tag is not the expected one. |
 
 Rules the launcher applies to these facts:
@@ -298,7 +298,7 @@ documentation change.
 | ID | Deliverable | Owner | Why |
 | :--- | :--- | :--- | :--- |
 | 13.1 | Add `"schema": "blackwall.doctor/1"` as the first member of `blackwall --doctor --json` output and document the schema in one place | `[runner]` | the launcher refuses an unknown format tag; the object already has fixed sections |
-| 13.2 | A boot report JSON with schema `blackwall.boot-report/1`, written by a `--report` on a normal boot (the current `--report` writes only an import-routing report) | `[runner]` | the launcher reads exit class, frames, device-lost flag, fault line and warm statistics instead of scraping stdout |
+| 13.2 | A boot report JSON with schema `blackwall.boot-report/1`, written by `--report` on every boot exit path (implemented by issue #569; the import-routing report is `--run-report`) | `[runner]` | the launcher reads exit class, frames, device-lost flag, fault line and warm statistics instead of scraping stdout |
 | 13.3 | A settings catalog source of truth: the switch table stays `docs/ENV_SWITCHES.md`, plus a `blackwall settings-catalog` subcommand that prints the same rows as `blackwall.settings-catalog/1` | `[runner]` | one source for validation, so the launcher cannot drift from the runner's switch list |
 | 13.4 | The safe-mode switch `[runner]` needs, plus its row in `docs/ENV_SWITCHES.md` and the launch mapping table | `[runner]` | safe-mode retry has no runner switch on this commit |
 | 13.5 | A test that runs `blackwall settings-catalog` and checks every row against `docs/ENV_SWITCHES.md` | `[runner]` | keeps the single source honest |
@@ -315,8 +315,11 @@ The safe-mode switch of 13.4 gets its row when it is implemented.
   design statements for future work.
 - `blackwall --doctor --json` exists and prints the sections named in section
   4, but has no schema tag yet (13.1).
-- A boot-wide report JSON does not exist (13.2). The existing `--report` path
-  writes an import-routing report only.
+- A boot-wide report JSON exists since issue #569 (13.2): `blackwall boot
+  --report <path>` writes `blackwall.boot-report/1` on every exit path, and
+  the import-routing journal is now `--run-report`. The child-process path
+  carries no frame counts because the runner cannot query the child's shim,
+  and an in-process fast-fail never reaches the last-chance crash filter.
 - The settings catalog (13.3) and the safe-mode switch (13.4) do not exist.
 - The warm-up stage exists as `blackwall warm-pipeline-cache` and its `[warmup]`
   summary line is the contract; the strict parser and the named failures are

@@ -201,11 +201,14 @@ void TestDefaultInteractiveBoot() {
     SX_REQUIRE(std::filesystem::exists(package_dir / "MicrosoftGame.Config"));
     const std::string report_path = TempProfilePath("DEFAULT_BOOT_REPORT");
     std::remove(report_path.c_str());
+    const std::string run_report_path = TempProfilePath("DEFAULT_BOOT_RUN_REPORT");
+    std::remove(run_report_path.c_str());
 
     // Defaults alone: no mode override, no profile, no mode environment. The
     // report path is a diagnostic, not one of the four boot-mode switches.
     blackwall::EmulatorConfig config;
     config.report_path = report_path;
+    config.run_report_path = run_report_path;
     blackwall::Emulator emulator(config);
     const blackwall::Status status = emulator.BootPackage(package_dir.string());
     if (!status.ok()) {
@@ -231,14 +234,19 @@ void TestDefaultInteractiveBoot() {
     SX_REQUIRE(routing.windows_dll > 0);
     SX_REQUIRE(routing.logged_stub == 0);
 
-    // --report on its own, with the interactive defaults, writes the journal
-    // with the same bucket counts.
+    // Issue #569: --report, with the interactive defaults, writes the boot
+    // report under the blackwall.boot-report/1 schema; the import-routing
+    // journal the old --report wrote is asked for separately (--run-report).
     const std::string report = ReadFileText(report_path);
-    SX_REQUIRE(report.find("blackwall.run-report.v1") != std::string::npos);
-    SX_REQUIRE(ReportNumber(report, "replacement") >= 1);
-    SX_REQUIRE(ReportNumber(report, "windows_dll") >= 1);
-    SX_REQUIRE(ReportNumber(report, "logged_stub") == 0);
+    SX_REQUIRE(report.find("blackwall.boot-report/1") != std::string::npos);
+    SX_REQUIRE(report.find("\"exit_class\": \"clean\"") != std::string::npos);
     std::remove(report_path.c_str());
+    const std::string run_report = ReadFileText(run_report_path);
+    SX_REQUIRE(run_report.find("blackwall.run-report.v1") != std::string::npos);
+    SX_REQUIRE(ReportNumber(run_report, "replacement") >= 1);
+    SX_REQUIRE(ReportNumber(run_report, "windows_dll") >= 1);
+    SX_REQUIRE(ReportNumber(run_report, "logged_stub") == 0);
+    std::remove(run_report_path.c_str());
 
     // Issue #563 (review N1): the four mode variables are the caller's again
     // once the boot returns, back to unset here.
