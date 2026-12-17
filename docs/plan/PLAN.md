@@ -52,7 +52,32 @@ repository: [`AGENT.md`](../../AGENT.md),
 | 1 - Studies | Reverse engineering and reading: XCL behaviour, D3D12.X surface, RDNA2 shader containers | Each study card closed with an evidence level |
 | 2 - Proofs of concept | Small pieces behind switches, each with its own metric | PoC proves its claim or is parked in `exp/` |
 | 3 - Core | The runner itself, in its own repo, only after stage 2 evidence | First title boots to a frame |
-| 4 - Fidelity and reach | More titles, performance, caches, warm-up | Measured per title |
+| 4 - Fidelity and reach | More titles, performance, caches, warm-up | Measured per title and playable per the criteria in section 4.1 |
+
+### 4.1 Playability acceptance criteria (Stage 4)
+
+A run is **playable** when its run evidence record satisfies every criterion
+below, judged at one of the two generic performance budget tiers (`30fps` or
+`60fps`):
+
+| Criterion | What must hold |
+|---|---|
+| `boot` | The run wrote a boot report under the `blackwall.boot-report/1` schema with an exit class |
+| `first_frame` | At least one frame was presented |
+| `sustained_frame_rate` | The presented frame rate held the selected tier's floor over a window of at least 60 s |
+| `no_fatal_fault` | Clean exit class, no device loss, no fault recorded |
+| `input_present` | Input evidence is present |
+| `audio_present` | Audio evidence is present |
+| `memory_headroom` | Measured peak commit stayed inside the run's memory budget |
+| `evidence_completeness` | Every required evidence field is present and valid |
+
+The tier thresholds and the boot report schema are defined once, in
+[BENCHMARKS.md](../BENCHMARKS.md) section 6 (the Stage 4 budget tiers, issue
+#567) and [LAUNCHER_REQUIREMENTS.md](../LAUNCHER_REQUIREMENTS.md) section 4
+(`blackwall.boot-report/1`, issue #569); the sustained criterion uses the
+tier's nominal rate and does not restate the tier numbers. The full statement
+and the `blackwall_playability_verify` tool that checks a record against the
+criteria are in [TITLE_BRINGUP.md](../TITLE_BRINGUP.md) sections 9 and 10.
 
 ## 5. Gates
 
