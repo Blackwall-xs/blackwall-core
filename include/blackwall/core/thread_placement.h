@@ -109,6 +109,48 @@ private:
     bool heterogeneous_ = false;
 };
 
+// The console CPU shape a title is told it runs on.
+//
+// The public hardware specification lists eight Zen 2 cores in one cache
+// complex; one core is reserved for the system partition, so a title's game
+// partition is given seven cores. With SMT on each core carries two hardware
+// threads (fourteen logical processors, the default); with SMT off one (seven).
+// Titles size their worker pools and affinity masks from these numbers, so the
+// kernel32 topology hooks answer with this shape rather than the host's core
+// count. The layout is single-group: logical processor 0..n-1, each core's
+// threads next to each other.
+inline constexpr uint32_t kConsoleHardwareCores = 8;
+inline constexpr uint32_t kConsoleSystemReservedCores = 1;
+inline constexpr uint32_t kConsoleCacheComplexes = 1;
+
+struct GuestCpuTopology {
+    uint32_t physical_cores = kConsoleHardwareCores - kConsoleSystemReservedCores;
+    uint32_t threads_per_core = 2;
+    uint32_t cache_complexes = kConsoleCacheComplexes;
+
+    uint32_t logical_processor_count() const noexcept { return physical_cores * threads_per_core; }
+    // The single-group affinity mask covering every guest logical processor.
+    uint64_t active_mask() const noexcept;
+    // The affinity mask of one guest core's logical processors.
+    uint64_t core_mask(uint32_t core) const noexcept;
+    std::string Describe() const;
+};
+
+// The BLACKWALL_GUEST_CPU_TOPOLOGY setting:
+//   ""/"auto"/"console"/"default" -> the console shape, hooks on
+//   "off"/"host"/"none"/"disable"  -> hooks off, the host's own calls answer
+//   "smt-off"/"nosmt"               -> the console cores, one thread each
+//   "<cores>c<threads>t"           -> explicit shape (for example "7c14t")
+// Unreadable text answers the console shape with `valid` false rather than
+// guessing.
+struct GuestTopologySetting {
+    GuestCpuTopology topology{};
+    bool enabled = true;
+    bool valid = true;
+};
+
+GuestTopologySetting ParseGuestCpuTopologySetting(std::string_view spec);
+
 // What a placed thread is for. The order is the priority the planner assigns
 // processors in: the render thread first, background last.
 enum class ThreadRole : uint8_t {
@@ -122,6 +164,18 @@ enum class ThreadRole : uint8_t {
 };
 
 const char* ThreadRoleName(ThreadRole role);
+
+// The placement set a role belongs to. Render and system threads are kept on
+// the reserved host cores first; workers stay on the guest-visible processors
+// while those are free.
+enum class ThreadRoleClass : uint8_t {
+    Render = 0,
+    Worker = 1,
+    System = 2,
+};
+
+const char* ThreadRoleClassName(ThreadRoleClass role_class);
+ThreadRoleClass ClassifyThreadRole(ThreadRole role);
 
 struct ThreadRequest {
     ThreadRole role = ThreadRole::Background;
@@ -141,6 +195,11 @@ struct PlacementPolicy {
     bool pack_onto_one_ccd = true;
     // Limit how many CCDs the plan may use (0 = no limit).
     uint32_t max_ccds = 0;
+    // Host logical processors reserved for the runner's own render and system
+    // threads (see ReserveHostCores). The planner places the render and system
+    // role classes here first and keeps workers off them while unreserved
+    // processors are free. Empty = nothing reserved.
+    std::vector<uint32_t> reserved_processors;
 };
 
 // Which host processors the runner may use, from the BLACKWALL_CORES setting.
@@ -177,6 +236,24 @@ CoreSelection ParseCoreSelection(std::string_view spec);
 // The topology restricted to the selection. Automatic returns the topology as
 // it is; None returns an empty topology, which no plan places onto.
 CpuTopology ApplyCoreSelection(const CpuTopology& topology, const CoreSelection& selection);
+
+// The host physical cores a guest may use and the host physical cores reserved
+// for the runner's render and system threads. The reserved cores are the ones
+// the planner ranks first (performance class, home cache complex, primary
+// threads), whole physical cores only, clamped to the cores the topology has.
+// With a reserve count of zero the guest gets the whole topology.
+struct ReservedCoreSplit {
+    CpuTopology guest;
+    CpuTopology reserved;
+};
+
+ReservedCoreSplit ReserveHostCores(const CpuTopology& topology, uint32_t reserved_cores);
+
+// Reads a BLACKWALL_RESERVED_CORES setting: how many host physical cores are
+// reserved for the runner's render and system threads and excluded from every
+// guest-visible mask. ""/"auto"/"off"/"none"/"0" -> 0; a decimal count -> that
+// many. Unreadable text answers 0 with `valid` false.
+uint32_t ParseReservedCoreCount(std::string_view spec, bool* valid = nullptr);
 
 struct ThreadPlacement {
     ThreadRole role = ThreadRole::Background;
@@ -268,10 +345,11 @@ class ThreadPlacementService {
 public:
     static ThreadPlacementService& Instance();
 
-    // Arms or disarms placement and applies a core selection. Parsing an
-    // unreadable setting leaves placement on with the automatic selection and
-    // is reported in Summary().
-    void Configure(bool enabled, std::string_view core_selection);
+    // Arms or disarms placement and applies a core selection and reserved host
+    // core count. Parsing an unreadable setting leaves placement on with the
+    // automatic selection and is reported in Summary().
+    void Configure(bool enabled, std::string_view core_selection,
+                   std::string_view reserved_cores = {});
 
     bool enabled() const;
     CoreSelection selection() const;
@@ -279,6 +357,10 @@ public:
     // The host topology restricted to the selection. Queried on first use and
     // kept: the host's cores do not change under a run.
     CpuTopology Topology() const;
+
+    // The part of that topology a guest may be given: the reserved host cores
+    // are excluded, so a remapped guest mask never names one.
+    CpuTopology GuestTopology() const;
 
     // Plans the runner's own threads against the restricted topology. A
     // disabled service puts every requested thread on processor 0 as unplaced
@@ -300,13 +382,19 @@ public:
 
 private:
     ThreadPlacementService() = default;
-    // The selection-restricted topology. The caller holds `mu_`.
+    // The selection-restricted topology and its guest/reserved split. The
+    // caller holds `mu_`.
     CpuTopology LoadTopologyLocked() const;
+    void RefreshSplitLocked() const;
 
     mutable std::mutex mu_;
     bool enabled_ = false;
     CoreSelection selection_{};
+    uint32_t reserved_cores_ = 0;
+    bool reserved_valid_ = true;
     mutable CpuTopology topology_{};
+    mutable CpuTopology guest_topology_{};
+    mutable CpuTopology reserved_topology_{};
     mutable bool topology_loaded_ = false;
     mutable uint32_t remaps_ = 0;
     mutable uint32_t remap_failures_ = 0;

@@ -3,21 +3,30 @@
   "title_id": "blackwall-synthetic",
   "profile": "blackwall-synthetic",
   "host_class": "windows-latest / Microsoft Basic Render Driver",
-  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter while real regressions fail",
+  "host": {
+    "cpu_count": 2,
+    "ram_class": "8 GiB",
+    "adapter": "Microsoft Basic Render Driver (WARP)"
+  },
+  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver, 2 vCPU, 8 GiB): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter",
+  "hidden_regression_margin_pct": {
+    "frame_time_mean_ms": 50.0,
+    "frame_time_p99_ms": 75.0
+  },
   "metrics": {
     "frame_time_mean_ms": {
       "target": 27.0,
       "unit": "ms",
       "direction": "at_most",
       "tolerance_pct": 50.0,
-      "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 18.923-35.4 ms mean); 50% tolerance covers CI VM jitter, real regressions still fail"
+      "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 18.923-35.4 ms mean on 2 vCPU / 8 GiB); 50% tolerance covers CI VM jitter, not a claim that every real regression fails"
     },
     "frame_time_p99_ms": {
       "target": 45.0,
       "unit": "ms",
       "direction": "at_most",
       "tolerance_pct": 75.0,
-      "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 24.912-68.8 ms p99); 75% tolerance covers CI VM jitter, real regressions still fail"
+      "note": "runner-class regression baseline for windows-latest / Microsoft Basic Render Driver (measured 24.912-68.8 ms p99 on 2 vCPU / 8 GiB); 75% tolerance covers CI VM jitter, not a claim that every real regression fails"
     }
   }
 }
