@@ -365,6 +365,172 @@ class TestStage4PerfGate(unittest.TestCase):
         with self.assertRaises(stage4_perf_gate.GateError):
             stage4_perf_gate.load_baseline(base_path)
 
+    def test_report_title_id_missing_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", {
+            "schema": "blackwall.bench.title/1",
+            "adapters": [adapter("WARP", 10.0, 10.0)],
+        })
+        self.assertGateError(read_json(rep), base)
+
+    def test_report_title_id_null_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["title_id"] = None
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
+
+    def test_report_title_id_bool_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["title_id"] = True
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
+
+    def test_report_title_id_number_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["title_id"] = 123
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
+
+    def test_report_schema_null_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["schema"] = None
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
+
+    def test_report_schema_number_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["schema"] = 1.5
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
+
+    def test_report_p99_negative_infinity_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(10.0, float("-inf"))), base)
+
+    def test_baseline_target_negative_infinity_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": float("-inf")},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_target_huge_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 1.0e13},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_tolerance_negative_infinity_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 16.667, "tolerance_pct": float("-inf")},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_title_id_missing_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 16.667},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_schema_wrong_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "other.schema/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 16.667},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_report_mean_huge_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(1.0e13, 10.0)), base)
+
+    def test_report_p99_huge_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(10.0, 1.0e13)), base)
+
+    def test_report_frame_time_mean_null_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["adapters"][0]["frame_time"]["mean_ms"] = None
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
+
+    def test_report_frame_time_mean_string_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["adapters"][0]["frame_time"]["mean_ms"] = "fast"
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
+
+    def test_report_frame_time_mean_bool_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep_path = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        content = read_json(rep_path)
+        content["adapters"][0]["frame_time"]["mean_ms"] = True
+        with open(rep_path, "w", encoding="utf-8") as handle:
+            json.dump(content, handle)
+        self.assertGateError(read_json(rep_path), base)
 
 if __name__ == "__main__":
     unittest.main()
