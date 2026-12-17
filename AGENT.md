@@ -10,7 +10,7 @@
 
 ## 1. Where Things Stand Right Now
 
-- **Tier 1 & Tier 2:** Complete and verified on `main` (`164/164` CTest targets and `560` tracked exports, as recorded in `docs/TIER3_PROGRESS.md`).
+- **Tier 1 & Tier 2:** Complete and verified on `main` (`184/184` CTest targets and `560` tracked exports, as recorded in `docs/TIER3_PROGRESS.md`).
   - **18 DLL Shims:** `xgameruntime`, `xmem`, `d3d12_xs`, `xg_xs`, `XboxBvhBuilder` (8 C + 16 MSVC-mangled C++ ABI exports, 24 items), `dstorage`, `dstorage_xs`, `xcrdapi`, `AcpHal`, `xapu`, `chad`, `xaudio2_9`, `GameInput`, `Bink2Scarlett`, `amd_fidelityfx_loader_xbox`, `amd_fidelityfx_upscaler_xbox`, `libHttpClient.GDK`, `XCurl`.
   - **GDK Runtime:** `InitializeApiImpl`/`Ex`/`Ex2`, app lifecycle notifications, **14** `QueryApiImpl` COM tables, persistent `XGameSave`, offline `XUser`/`Xbl*` XSAPI (profile, presence, achievements, statistics, multiplayer session state) and `XWinRT*` HSTRING plus offline activation factories (20 built-in classes, each projecting onto a typed offline interface), and the XPackage mount/chunk/install-monitor/write-stats and XNetworking slots (#151).
   - **Console Memory & CPU:** `XMemAllocatePhysicalPages`/`Free`/`Map`/`Scatter` (`CreateFileMappingW` + `MEM_RESERVE_PLACEHOLDER`/`MapViewOfFile3`), `XMemVirtualQuery`, `XMemGetWorkingSetStatistics`, `XMemTransferMemory`, `UnifiedMemoryManager` (64 KB/4 MB aliasing), and Zen 2 CPU VEH + `cmpxchg16b` self-patching (`src/loader/console_insn.cpp`).

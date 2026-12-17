@@ -10,7 +10,7 @@
 #include <chrono>
 #include <cmath>
 
-#include "statistics.h"
+#include "blackwall/bench/statistics.h"
 
 namespace blackwall::bench {
 namespace {
@@ -119,9 +119,9 @@ FrameTimeReport ComputeFrameTimeReport(std::vector<double> frame_ms) {
     std::sort(frame_ms.begin(), frame_ms.end());
     report.min_ms = frame_ms.front();
     report.max_ms = frame_ms.back();
-    report.p50_ms = detail::NearestRank(frame_ms, 0.50);
-    report.p95_ms = detail::NearestRank(frame_ms, 0.95);
-    report.p99_ms = detail::NearestRank(frame_ms, 0.99);
+    report.p50_ms = NearestRank(frame_ms, 0.50);
+    report.p95_ms = NearestRank(frame_ms, 0.95);
+    report.p99_ms = NearestRank(frame_ms, 0.99);
     return report;
 }
 
@@ -159,7 +159,7 @@ FramerateReport ComputeFramerateReport(std::vector<double> frame_ms) {
     report.fps = report.frame_ms_mean > 0.0 ? 1000.0 / report.frame_ms_mean : 0.0;
 
     std::sort(frame_ms.begin(), frame_ms.end());
-    report.frame_ms_p99 = detail::NearestRank(frame_ms, 0.99);
+    report.frame_ms_p99 = NearestRank(frame_ms, 0.99);
     // The 1% low is the rate the slowest 1% of intervals implies. A p99 of
     // zero would divide by zero, so it reports zero rather than infinity.
     report.one_percent_low_fps =
