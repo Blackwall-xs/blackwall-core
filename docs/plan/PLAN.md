@@ -68,8 +68,8 @@ Run all gates locally with `python tools/check_gates.py` from the repository roo
 
 | Repo | What lives there | Visibility |
 |---|---|---|
-| `Blackwall-xs/blackwall-plan-tasks` | plan, tasks, specs, ADRs, tooling. **Archived:** folded into the core repo under issue `#357`, and this folder is the record it left | private, by invitation |
-| `Blackwall-xs/blackwall-core` | the runner code, C++ by default, Blackwall's own core; now also the plan, the ADRs, the studies and the issues | private, by invitation |
+| `Blackwall-xs/blackwall-plan-tasks` | plan, tasks, specs, ADRs, tooling. **Archived:** folded into the core repo under issue `#357`, and this folder is the record it left | public, archived read-only |
+| `Blackwall-xs/blackwall-core` | the runner code, C++ by default, Blackwall's own core; now also the plan, the ADRs, the studies and the issues | public |
 | `Blackwall-xs/Blackwall-xs.github.io` (site repo) | the public site and its status snapshot | public |
 
 ## 7. Team
@@ -115,7 +115,7 @@ scope links only.
 | M1 | Benchmark harness (frame time, page-op cost, bytes copied per frame) #34 | bench | done | docs/plan/tasks/bench/M01-benchmark-harness.md |
 | M2 | Extended benchmark harness (rendered vs presented fps, RAM and commit, resolution ladder) #42 | bench | done | docs/plan/tasks/bench/M02-extended-benchmark-harness.md |
 | M3 | Stage 4 performance measurement framework #90 | bench | done | docs/plan/tasks/bench/M03-stage4-performance-measurement.md |
-| N11 | GTA VI title bring-up and testing #91 | core | done | docs/plan/tasks/core/N11-gta-vi-title-testing.md |
+| N11 | GTA VI title bring-up and testing (#274, #275, #354, #421) | core | open | docs/plan/tasks/core/N11-gta-vi-title-testing.md |
 
 Task ID prefixes: `E` study, `V` proof of concept, `N` core, `M` bench.
 Numbers pad to two digits in file names (`E01-...`), not in prose (`E1`).

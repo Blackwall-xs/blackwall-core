@@ -2,6 +2,26 @@
 
 Last Updated: 2026-12-08
 
+> **Status note (2026-12-17): still open.** This page records the 2026-12-08 run and
+> is kept as it was measured. Title bring-up (N11) is still open, tracked by
+> [#274](https://github.com/Blackwall-xs/blackwall-core/issues/274) (reach a first
+> frame), [#275](https://github.com/Blackwall-xs/blackwall-core/issues/275) (30 fps on
+> a discrete AMD GPU), [#354](https://github.com/Blackwall-xs/blackwall-core/issues/354)
+> (bounded loop counters in the RDNA2 DXIL emitter) and
+> [#421](https://github.com/Blackwall-xs/blackwall-core/issues/421) (guest-internal
+> workstream on the first-frame path). No title boots to a frame today. The
+> blocker recorded below ([#130](https://github.com/Blackwall-xs/blackwall-core/issues/130))
+> is closed (COMPLETED, 2026-12-09). Bring-up attempt #2, with the boot trace on, is
+> [#272](https://github.com/Blackwall-xs/blackwall-core/issues/272), diagnosed in
+> [#273](https://github.com/Blackwall-xs/blackwall-core/issues/273) and handed off to
+> PR [#280](https://github.com/Blackwall-xs/blackwall-core/pull/280) (merged), with follow-ups
+> [#277](https://github.com/Blackwall-xs/blackwall-core/issues/277) and
+> [#279](https://github.com/Blackwall-xs/blackwall-core/issues/279), both closed. A 2026-12-13
+> hardware run recorded in [#274](https://github.com/Blackwall-xs/blackwall-core/issues/274)
+> reaches device creation, the display-mode query, command allocators and command-list
+> closes before faulting, Present not reached; live work stays under #274, #275, #354
+> and #421.
+
 This is the record of the first run of a commercial title through the runner, the
 Stage 4 gate's evidence file ("measured per title"). It states what the runner did,
 what it measured, and what stopped it. **The title does not boot to a frame**: it
