@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -36,6 +37,7 @@
 namespace {
 
 int g_failures = 0;
+std::string g_self_exe;
 
 #define CHECK(cond)                                                                  \
     do {                                                                             \
@@ -80,6 +82,22 @@ std::string TempPath(const char* name) {
     return (std::filesystem::path(BLACKWALL_BINARY_DIR) / name).string();
 }
 
+std::string ToolPath() {
+#if defined(_WIN32)
+    return TempPath("blackwall_frame_log_compare.exe");
+#else
+    return TempPath("blackwall_frame_log_compare");
+#endif
+}
+
+bool SetEnv(const char* name, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value) == 0;
+#else
+    return value && value[0] ? setenv(name, value, 1) == 0 : unsetenv(name) == 0;
+#endif
+}
+
 void WriteFile(const std::string& path, const std::string& text) {
     std::ofstream out(path, std::ios::binary);
     out << text;
@@ -99,6 +117,37 @@ int RunTool(const std::string& exe, const std::vector<std::string>& args) {
     for (const std::string& arg : args) command += " \"" + arg + "\"";
     const int result = std::system(command.c_str());
     return WIFEXITED(result) ? WEXITSTATUS(result) : -1;
+#endif
+}
+
+// Runs the tool through a pipe and captures its stdout, so the JSON-only
+// stdout contract of `--json -` can be checked.
+int RunToolCapture(const std::string& exe, const std::vector<std::string>& args,
+                   std::string* output) {
+    // `call` keeps cmd from stripping the outer quotes of a quoted executable
+    // path when _popen hands the string to `cmd /c`.
+#if defined(_WIN32)
+    std::string command = "call \"" + exe + "\"";
+#else
+    std::string command = "\"" + exe + "\"";
+#endif
+    for (const std::string& arg : args) command += " \"" + arg + "\"";
+#if defined(_WIN32)
+    std::FILE* pipe = _popen(command.c_str(), "rb");
+#else
+    std::FILE* pipe = popen(command.c_str(), "r");
+#endif
+    if (!pipe) return -1;
+    char buffer[4096];
+    size_t read = 0;
+    while ((read = std::fread(buffer, 1, sizeof(buffer), pipe)) > 0) {
+        output->append(buffer, read);
+    }
+#if defined(_WIN32)
+    return _pclose(pipe);
+#else
+    const int status = pclose(pipe);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
 }
 
@@ -141,6 +190,9 @@ void TestRecordRoundTrip() {
         "frame=0 cpu_us=1 gpu_wait_us=0 present_mode=vrr pacing_target_us=1 flags=none",
         "frame=0 cpu_us=1 gpu_wait_us=0 present_mode=software pacing_target_us=1 flags=late",
         "frame=0 cpu_us=1 gpu_wait_us=0 present_mode=software pacing_target_us=1 flags=none extra=1",
+        // A repeated key in one record is refused, not last-value-wins.
+        "frame=0 frame=1 cpu_us=1 gpu_wait_us=0 present_mode=software pacing_target_us=1 flags=none",
+        "frame=0 cpu_us=1 cpu_us=2 gpu_wait_us=0 present_mode=software pacing_target_us=1 flags=none",
     };
     for (const std::string& record : bad) {
         std::string record_error;
@@ -148,6 +200,17 @@ void TestRecordRoundTrip() {
         CHECK(!record_error.empty());
         CHECK(samples.empty());
     }
+
+    // Frame ids must strictly ascend: the window merge walks both logs by id,
+    // so a repeated or out-of-order frame is refused at parse time.
+    const std::string first = "frame=0 cpu_us=1 gpu_wait_us=0 present_mode=software pacing_target_us=1 flags=none";
+    const std::string fifth = "frame=5 cpu_us=1 gpu_wait_us=0 present_mode=software pacing_target_us=1 flags=none";
+    CHECK(!ParseFrameLogText("blackwall-frame-log v1\n" + first + "\n" + first + "\n", &samples, &error));
+    CHECK(!error.empty() && samples.empty());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v1\n" + fifth + "\n" + first + "\n", &samples, &error));
+    CHECK(!error.empty() && samples.empty());
+    CHECK(ParseFrameLogText("blackwall-frame-log v1\n" + first + "\n" + fifth + "\n", &samples, &error));
+    CHECK(samples.size() == 2 && samples[0].frame == 0 && samples[1].frame == 5);
 }
 
 // Nearest-rank percentiles and the three counters, at the harness's own rule.
@@ -263,6 +326,7 @@ void TestThresholdsAndReports() {
 // The pacer appends a record per closed frame when the switch is armed.
 void TestPacerEmission() {
     using blackwall::gpu::PacingConfig;
+    using blackwall::gpu::PacingMode;
     using blackwall::gpu::PresentPacer;
     const std::string path = TempPath("test_frame_log_emitted.txt");
     std::remove(path.c_str());
@@ -276,35 +340,86 @@ void TestPacerEmission() {
     pacer.SetSpinWait([&now_us](int64_t deadline_us) {
         if (deadline_us > now_us) now_us = deadline_us;
     });
-    PacingConfig config{};
-    config.interval_us = 16667;
-    pacer.Configure(config);
 
-    // Frame 0 on time; frame 1 two slots late (a timeout); frame 2 refused.
+    // The pacer's even schedule holds each target one interval after the last.
+    // A frame that starts past the stall threshold rebases the schedule at the
+    // current tick instead of catching up.
+    PacingConfig even{};
+    even.interval_us = 16667;
+    even.mode = PacingMode::Even;
+    pacer.Configure(even);
+
+    // Frame 0 anchors the schedule at 0; its present ends at 500.
     pacer.BeginFrame();
     now_us += 500;
     pacer.EndFrame(true);
-    now_us = 500 + 60000;
+    // Frame 1 begins at 60500, past the target 16667 by more than stall_rebase,
+    // so the schedule rebases at 60500: its slot is now, cpu_us is 0 and the
+    // wait is the 60000 us since the previous present ended. The caller flags
+    // it timed out (a bounded present wait that hit its bound).
+    now_us = 60500;
+    pacer.BeginFrame();
+    pacer.EndFrame(true, true);
+    // Frame 2 waits for the next slot (60500 + 16667 = 77167) and is refused.
+    // The shim passes timed_out || !presented for a refused present, so the
+    // record carries dropped+timeout.
+    pacer.BeginFrame();
+    pacer.EndFrame(false, true);
+
+    // A reconfiguration keeps the record index ascending and the pacing target
+    // follows the effective interval: fixed_interval_us selects 8333 here.
+    PacingConfig fixed{};
+    fixed.interval_us = 16667;
+    fixed.fixed_interval_us = 8333;
+    fixed.mode = PacingMode::Even;
+    pacer.Configure(fixed);
+    pacer.BeginFrame();
+    now_us += 200;
+    pacer.EndFrame(true);
+
+    // Smooth mode chooses its own effective interval: with one 20000 us sample
+    // in the window, the target becomes 92 percent of it, 18400 us.
+    PacingConfig smooth{};
+    smooth.interval_us = 16667;
+    smooth.mode = PacingMode::Smooth;
+    pacer.Configure(smooth);
     pacer.BeginFrame();
     pacer.EndFrame(true);
+    now_us += 20000;
     pacer.BeginFrame();
-    pacer.EndFrame(false);
+    pacer.EndFrame(true);
 
     std::vector<FrameLogSample> samples;
     std::string error;
     CHECK(ReadFrameLogFile(path, &samples, &error));
-    CHECK(samples.size() == 3);
-    if (samples.size() == 3) {
+    CHECK(samples.size() == 6);
+    if (samples.size() == 6) {
         CHECK(samples[0].frame == 0 && samples[0].cpu_us == 500 && samples[0].gpu_wait_us == 0);
         CHECK(!samples[0].timeout && !samples[0].dropped);
+        CHECK(samples[0].pacing_target_us == 16667);
         CHECK(samples[1].frame == 1);
         CHECK(samples[1].timeout && !samples[1].dropped);
-        CHECK(samples[1].cpu_us == 10499);       // 60500 - slot 50001
-        CHECK(samples[1].gpu_wait_us == 49501);  // slot 50001 - previous end 500
+        CHECK(samples[1].cpu_us == 0);           // rebased slot at 60500
+        CHECK(samples[1].gpu_wait_us == 60000);  // 60500 - previous end 500
+        CHECK(samples[1].pacing_target_us == 16667);
         CHECK(samples[2].frame == 2);
-        CHECK(!samples[2].timeout && samples[2].dropped);
+        CHECK(samples[2].timeout && samples[2].dropped);
+        CHECK(samples[2].cpu_us == 0);
+        CHECK(samples[2].gpu_wait_us == 16667);  // slot 77167 - previous end 60500
+        CHECK(samples[2].pacing_target_us == 16667);
+        CHECK(samples[3].frame == 3);
+        CHECK(!samples[3].timeout && !samples[3].dropped);
+        CHECK(samples[3].cpu_us == 200);
+        CHECK(samples[3].gpu_wait_us == 0);
+        CHECK(samples[3].pacing_target_us == 8333);   // effective fixed interval
+        CHECK(samples[4].frame == 4);
+        CHECK(samples[4].cpu_us == 0 && samples[4].gpu_wait_us == 0);
+        CHECK(samples[4].pacing_target_us == 16667);
+        CHECK(samples[5].frame == 5);
+        CHECK(samples[5].cpu_us == 0);
+        CHECK(samples[5].gpu_wait_us == 20000);
+        CHECK(samples[5].pacing_target_us == 18400);  // smooth limiter interval
         for (const FrameLogSample& sample : samples) {
-            CHECK(sample.pacing_target_us == 16667);
             CHECK(sample.present_mode == FramePresentMode::SoftwareTimer);
         }
     }
@@ -313,6 +428,28 @@ void TestPacerEmission() {
           !FrameLogSwitchOn("true"));
     // The writer stays open for the life of the process, so the emitted file is
     // left in the build tree rather than deleted under an open handle.
+}
+
+// With the switch off, the pacer closes frames without opening the log. The
+// writer caches its answer per process, so this runs in a child process whose
+// environment has the switch off.
+void TestSwitchOff() {
+    const std::string path = TempPath("test_frame_log_unarmed.txt");
+    std::remove(path.c_str());
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG", "0"));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_PATH", path.c_str()));
+    const int rc = RunTool(g_self_exe, {"--unarmed-child", path});
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG", "1"));
+    CHECK(rc == 0);
+    CHECK(!std::filesystem::exists(path));
+}
+
+// A writer that cannot open its file reports not ok instead of writing silently.
+void TestWriterOpenFailure() {
+    blackwall::FrameLogWriter empty("");
+    CHECK(!empty.ok());
+    blackwall::FrameLogWriter missing(TempPath("no_such_dir_529/test_frame_log.txt"));
+    CHECK(!missing.ok());
 }
 
 // End to end: the built tool over two synthetic files, its exit codes and JSON.
@@ -329,7 +466,7 @@ void TestToolCli() {
     WriteFile(baseline_path, LogText(baseline));
     WriteFile(candidate_path, LogText(candidate));
 
-    const std::string tool = TempPath("blackwall_frame_log_compare.exe");
+    const std::string tool = ToolPath();
     const std::vector<std::string> common = {"--baseline", baseline_path, "--candidate",
                                              candidate_path, "--quiet"};
     const auto with = [&common](std::vector<std::string> extra) {
@@ -360,6 +497,27 @@ void TestToolCli() {
     // A missing file is a usage/read error, not a quiet pass.
     CHECK(RunTool(tool, {"--baseline", baseline_path, "--candidate",
                          TempPath("test_frame_log_absent.txt"), "--quiet"}) == 2);
+    // Help is a normal exit, not a usage error.
+    CHECK(RunTool(tool, {"--help"}) == 0);
+    CHECK(RunTool(tool, {"-h"}) == 0);
+
+    // `--json -` is a JSON-only stdout stream: no text report and no quiet
+    // verdict line is mixed into it, even when a threshold fires.
+    std::string captured;
+    CHECK(RunToolCapture(tool,
+                         with({"--max-p95-delta-us", "1000", "--json", "-"}), &captured) == 1);
+    CHECK(captured.rfind("{", 0) == 0);
+    CHECK(captured.find("frame log comparison") == std::string::npos);
+    CHECK(captured.find("threshold exceeded") == std::string::npos);
+    CHECK(captured.find("\"thresholds_exceeded\": true") != std::string::npos);
+    std::string captured_full;
+    CHECK(RunToolCapture(tool,
+                         {"--baseline", baseline_path, "--candidate", candidate_path,
+                          "--max-p95-delta-us", "1000", "--json", "-"},
+                         &captured_full) == 1);
+    CHECK(captured_full.rfind("{", 0) == 0);
+    CHECK(captured_full.find("frame log comparison") == std::string::npos);
+    CHECK(captured_full.find("\"thresholds_exceeded\": true") != std::string::npos);
 
     std::remove(baseline_path.c_str());
     std::remove(candidate_path.c_str());
@@ -368,17 +526,44 @@ void TestToolCli() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Child mode for the switch-off check: the parent cleared the switch in
+    // the environment it handed over, so closing frames here must not open the
+    // log or create the file.
+    if (argc >= 3 && std::strcmp(argv[1], "--unarmed-child") == 0) {
+        using blackwall::gpu::PacingConfig;
+        using blackwall::gpu::PacingMode;
+        using blackwall::gpu::PresentPacer;
+        int64_t now_us = 0;
+        PresentPacer pacer;
+        pacer.SetClock([&now_us] { return now_us; });
+        pacer.SetTimerWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetSpinWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        PacingConfig config{};
+        config.interval_us = 16667;
+        config.mode = PacingMode::Even;
+        pacer.Configure(config);
+        pacer.BeginFrame();
+        now_us += 500;
+        pacer.EndFrame(true);
+        pacer.BeginFrame();
+        pacer.EndFrame(true);
+        if (blackwall::FrameLogWriter::FromEnvironment() != nullptr) return 1;
+        if (std::filesystem::exists(argv[2])) return 2;
+        return 0;
+    }
+
+    g_self_exe = argv[0];
+
     // Arm the log before anything in this process asks for the writer: its
     // answer is cached on first use.
     const std::string emitted = TempPath("test_frame_log_emitted.txt");
-#if defined(_WIN32)
-    _putenv_s("BLACKWALL_FRAME_LOG", "1");
-    _putenv_s("BLACKWALL_FRAME_LOG_PATH", emitted.c_str());
-#else
-    setenv("BLACKWALL_FRAME_LOG", "1", 1);
-    setenv("BLACKWALL_FRAME_LOG_PATH", emitted.c_str(), 1);
-#endif
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG", "1"));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_PATH", emitted.c_str()));
 
     TestHeaderAndVersion();
     TestRecordRoundTrip();
@@ -386,6 +571,8 @@ int main() {
     TestTimingWindows();
     TestThresholdsAndReports();
     TestPacerEmission();
+    TestSwitchOff();
+    TestWriterOpenFailure();
     TestToolCli();
 
     if (g_failures == 0) {

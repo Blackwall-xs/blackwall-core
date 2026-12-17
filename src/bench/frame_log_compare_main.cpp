@@ -51,6 +51,7 @@ struct Options {
     std::string candidate_path;
     std::string json_path;
     bool quiet = false;
+    bool help = false;
     blackwall::FrameLogComparisonOptions comparison{};
 };
 
@@ -84,7 +85,8 @@ bool ParseOptions(int argc, char** argv, Options* options) {
             options->comparison.check_windows = true;
             options->comparison.max_windows = static_cast<size_t>(number);
         } else if (arg == "--help" || arg == "-h") {
-            return false;
+            options->help = true;
+            return true;
         } else {
             std::fprintf(stderr, "blackwall_frame_log_compare: bad argument '%s'\n", arg.c_str());
             return false;
@@ -105,6 +107,10 @@ int main(int argc, char** argv) {
         PrintUsage();
         return 2;
     }
+    if (options.help) {
+        PrintUsage();
+        return 0;
+    }
     std::vector<blackwall::FrameLogSample> baseline;
     std::vector<blackwall::FrameLogSample> candidate;
     std::string error;
@@ -119,19 +125,29 @@ int main(int argc, char** argv) {
 
     const blackwall::FrameLogComparison comparison =
         blackwall::CompareFrameLogs(baseline, candidate, options.comparison);
-    const std::string report = blackwall::FormatFrameLogComparison(comparison, options.comparison);
-    if (options.quiet) {
-        for (const std::string& violation : comparison.violations) {
-            std::printf("threshold exceeded: %s\n", violation.c_str());
+    const bool json_to_stdout = options.json_path == "-";
+    // `--json -` is a JSON-only stdout stream: the text report, or the quiet
+    // verdict lines, is not mixed into it. The exit status still states the
+    // threshold verdict.
+    if (!json_to_stdout) {
+        const std::string report =
+            blackwall::FormatFrameLogComparison(comparison, options.comparison);
+        if (options.quiet) {
+            for (const std::string& violation : comparison.violations) {
+                std::printf("threshold exceeded: %s\n", violation.c_str());
+            }
+        } else {
+            std::fwrite(report.data(), 1, report.size(), stdout);
         }
-    } else {
-        std::fwrite(report.data(), 1, report.size(), stdout);
     }
     if (!options.json_path.empty()) {
         const std::string json =
             blackwall::FormatFrameLogComparisonJson(comparison, options.comparison);
-        if (options.json_path == "-") {
-            std::fwrite(json.data(), 1, json.size(), stdout);
+        if (json_to_stdout) {
+            if (std::fwrite(json.data(), 1, json.size(), stdout) != json.size()) {
+                std::fprintf(stderr, "blackwall_frame_log_compare: cannot write JSON to stdout\n");
+                return 2;
+            }
         } else {
             std::FILE* file = std::fopen(options.json_path.c_str(), "wb");
             if (!file) {
@@ -139,8 +155,13 @@ int main(int argc, char** argv) {
                              options.json_path.c_str());
                 return 2;
             }
-            std::fwrite(json.data(), 1, json.size(), file);
-            std::fclose(file);
+            const bool wrote = std::fwrite(json.data(), 1, json.size(), file) == json.size();
+            const bool closed = std::fclose(file) == 0;
+            if (!wrote || !closed) {
+                std::fprintf(stderr, "blackwall_frame_log_compare: cannot write '%s'\n",
+                             options.json_path.c_str());
+                return 2;
+            }
         }
     }
     return comparison.ThresholdsExceeded() ? 1 : 0;

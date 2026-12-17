@@ -9,7 +9,7 @@
 #include <cmath>
 
 #include "blackwall/bench/benchmark.h"
-#include "statistics.h"
+#include "blackwall/bench/statistics.h"
 
 namespace blackwall::bench {
 namespace {
@@ -87,7 +87,7 @@ CopyTrafficReport ComputeCopyTrafficReport(std::vector<uint64_t> per_frame_bytes
 
     std::sort(per_frame_bytes.begin(), per_frame_bytes.end());
     report.bytes_per_frame_peak = per_frame_bytes.back();
-    report.bytes_per_frame_p95 = detail::NearestRank(per_frame_bytes, 0.95);
+    report.bytes_per_frame_p95 = NearestRank(per_frame_bytes, 0.95);
     return report;
 }
 

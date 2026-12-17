@@ -13,9 +13,10 @@ namespace blackwall::gpu {
 namespace {
 
 // A clock jump larger than this many slots (a suspended process waking hours
-// later) stops being counted per slot, so the counter cannot run away; the grid
-// itself is unaffected, because the frame index advances by the real count.
+// later) stops being counted per slot, so the counter cannot run away.
 constexpr uint64_t kMaxCountedSlotSkips = 1000000;
+// Frame durations kept in the rolling window are capped at one second.
+constexpr uint32_t kMaxSampleUs = 1000000;
 
 int64_t SteadyClockUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -35,25 +36,35 @@ PresentPacer::PresentPacer() {
     clock_ = &SteadyClockUs;
 }
 
+int64_t PresentPacer::EffectiveAskedIntervalUs() const {
+    if (config_.fixed_interval_us > 0) return static_cast<int64_t>(config_.fixed_interval_us);
+    return static_cast<int64_t>(config_.interval_us);
+}
+
 void PresentPacer::Configure(const PacingConfig& config) {
     config_ = config;
+    if (config_.spin_margin_us > 1500) config_.spin_margin_us = 1500;
     // A wait the caller installed is the target; whether the frame is handed to it
     // is this config's decision. A target that refused a wait is asked again after
     // a reconfiguration, because a reconfiguration is the caller stating the
     // output it holds now.
     vblank_available_ = vblank_wait_ != nullptr;
     telemetry_ = PacingTelemetry{};
-    telemetry_.pacing_budget_us = config_.interval_us;
+    telemetry_.pacing_budget_us = static_cast<uint32_t>(EffectiveAskedIntervalUs());
     telemetry_.refresh_hz = config_.refresh_hz;
     telemetry_.hardware_vblank = config_.hardware_vblank && vblank_available_;
     started_ = false;
     origin_us_ = 0;
-    frame_index_ = 0;
     slot_us_ = 0;
-    next_slot_us_ = 0;
+    next_target_us_ = 0;
+    last_start_us_ = 0;
+    last_interval_us_ = 0;
+    target_interval_us_ = 0.0;
+    previous_timed_out_ = false;
+    window_count_ = 0;
+    window_next_ = 0;
     previous_end_us_ = 0;
     has_previous_end_ = false;
-    skipped_slots_ = 0;
 }
 
 void PresentPacer::SetClock(ClockFn clock) {
@@ -66,8 +77,6 @@ void PresentPacer::SetSpinWait(WaitFn wait) { spin_wait_ = std::move(wait); }
 
 void PresentPacer::SetVblankWait(VblankFn wait) {
     vblank_wait_ = std::move(wait);
-    // A target to wait on is the whole condition: whether it is used is decided
-    // by the config the caller set.
     vblank_available_ = vblank_wait_ != nullptr;
     telemetry_.hardware_vblank = config_.hardware_vblank && vblank_available_;
 }
@@ -103,61 +112,152 @@ void PresentPacer::SleepTo(int64_t deadline_us) {
     while (NowUs() < deadline_us) std::this_thread::yield();
 }
 
+void PresentPacer::PushSample(uint32_t sample_us) {
+    const size_t capacity = static_cast<size_t>(
+        std::clamp(config_.window_frames, 1u, static_cast<uint32_t>(kMaxWindowFrames)));
+    if (sample_us < 1) sample_us = 1;
+    if (sample_us > kMaxSampleUs) sample_us = kMaxSampleUs;
+    window_[window_next_] = sample_us;
+    window_next_ = (window_next_ + 1) % capacity;
+    if (window_count_ < capacity) ++window_count_;
+}
+
+uint32_t PresentPacer::MedianSampleUs() const {
+    if (window_count_ == 0) return 0;
+    std::array<uint32_t, kMaxWindowFrames> sorted{};
+    for (size_t i = 0; i < window_count_; ++i) sorted[i] = window_[i];
+    std::sort(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(window_count_));
+    return sorted[window_count_ / 2];
+}
+
+uint32_t PresentPacer::PercentileSampleUs(uint32_t pct) const {
+    if (window_count_ == 0) return 0;
+    std::array<uint32_t, kMaxWindowFrames> sorted{};
+    for (size_t i = 0; i < window_count_; ++i) sorted[i] = window_[i];
+    std::sort(sorted.begin(), sorted.begin() + static_cast<ptrdiff_t>(window_count_));
+    const uint32_t p = std::clamp(pct, 1u, 99u);
+    size_t index = window_count_ * static_cast<size_t>(p) / 100;
+    if (index >= window_count_) index = window_count_ - 1;
+    return sorted[index];
+}
+
+double PresentPacer::ClampWanted(double want, double asked_us) const {
+    if (want < asked_us) want = asked_us;
+    if (config_.max_fps > 0) {
+        const double ceiling_us = 1000000.0 / static_cast<double>(config_.max_fps);
+        if (want < ceiling_us) want = ceiling_us;
+    }
+    if (config_.min_fps > 0) {
+        const double floor_us = 1000000.0 / static_cast<double>(config_.min_fps);
+        const double upper = std::max(floor_us, asked_us);
+        if (want > upper) want = upper;
+    }
+    return want;
+}
+
+int64_t PresentPacer::ChooseIntervalUs(int64_t asked_us) {
+    const double asked = static_cast<double>(asked_us);
+    if (config_.mode == PacingMode::Even) {
+        target_interval_us_ = asked;
+        return asked_us;
+    }
+    if (window_count_ == 0) {
+        if (config_.mode == PacingMode::Percentile && target_interval_us_ <= 0.0) {
+            target_interval_us_ = asked;
+        }
+        return asked_us;
+    }
+    if (config_.mode == PacingMode::Smooth) {
+        const double want = ClampWanted(
+            static_cast<double>(MedianSampleUs()) *
+                static_cast<double>(config_.smooth_floor_pct) / 100.0,
+            asked);
+        target_interval_us_ = want;
+        return std::max<int64_t>(1, static_cast<int64_t>(want + 0.5));
+    }
+    const double sample = static_cast<double>(PercentileSampleUs(config_.percentile));
+    const double want = ClampWanted(
+        sample * static_cast<double>(config_.percentile_headroom_pct) / 100.0, asked);
+    if (target_interval_us_ <= 0.0) {
+        target_interval_us_ = want;
+    } else if (want > target_interval_us_) {
+        target_interval_us_ += (want - target_interval_us_) * 0.5;
+    } else if (want <
+               target_interval_us_ * (100.0 - static_cast<double>(config_.hysteresis_pct)) / 100.0) {
+        target_interval_us_ += (want - target_interval_us_) * 0.015;
+    }
+    target_interval_us_ = ClampWanted(target_interval_us_, asked);
+    return std::max<int64_t>(1, static_cast<int64_t>(target_interval_us_ + 0.5));
+}
+
 PacingPath PresentPacer::BeginFrame() {
-    const int64_t interval = static_cast<int64_t>(config_.interval_us);
     const int64_t before = NowUs();
-    skipped_slots_ = 0;
-    if (interval <= 0) {
+    const int64_t asked = EffectiveAskedIntervalUs();
+    if (asked <= 0) {
         started_ = true;
         slot_us_ = before;
-        next_slot_us_ = before;
+        next_target_us_ = before;
+        last_start_us_ = before;
+        last_interval_us_ = 0;
+        previous_timed_out_ = false;
         telemetry_.pacing_budget_us = 0;
         telemetry_.last_path = PacingPath::Unpaced;
         return PacingPath::Unpaced;
     }
-    telemetry_.pacing_budget_us = config_.interval_us;
+    telemetry_.pacing_budget_us = static_cast<uint32_t>(asked);
+    int64_t interval = asked;
 
     if (!started_) {
-        // The first frame is the origin: it takes the schedule's slot 0 without
-        // waiting for one, which is what keeps the first frame of a run from
-        // being a miss, and every later slot is a whole interval from this tick
-        // for the rest of the schedule.
+        // The first frame anchors the schedule without waiting, so it is never
+        // a miss and every later target is a whole interval from this tick.
         started_ = true;
         origin_us_ = before;
-        frame_index_ = 1;
         slot_us_ = before;
-        next_slot_us_ = before + interval;
+        next_target_us_ = before + asked;
+        last_start_us_ = before;
+        last_interval_us_ = asked;
+        previous_timed_out_ = false;
     } else {
-        // The frame's slot on the absolute grid. A frame that arrives late
-        // counts the slots that went by before it and takes the newest one:
-        // the grid itself never moves, so the frames after it land on the same
-        // slots they would have landed on had nothing run long, and the run's
-        // average rate stays the interval the title asked for.
-        int64_t slot = origin_us_ + static_cast<int64_t>(frame_index_) * interval;
-        if (before > slot) {
-            const int64_t skipped = (before - slot) / interval;
-            if (skipped <= 0) {
-                // The title was already past the slot when it asked to present,
-                // but still inside its own interval: a frame past the first half
-                // of it is a late frame, not a miss.
-                if (before > slot + interval / 2) ++telemetry_.late_frames;
-            } else {
-                // Whole slots went by with no frame in them.
-                const uint64_t counted = static_cast<uint64_t>(skipped) > kMaxCountedSlotSkips
-                                             ? kMaxCountedSlotSkips
-                                             : static_cast<uint64_t>(skipped);
-                telemetry_.missed_frames += counted;
-                skipped_slots_ = counted;
-                frame_index_ += static_cast<uint64_t>(skipped);
-                slot = origin_us_ + static_cast<int64_t>(frame_index_) * interval;
-            }
-            slot_us_ = slot;
-            next_slot_us_ = slot + interval;
-        } else {
-            slot_us_ = slot;
-            next_slot_us_ = slot + interval;
+        // The sample is the completed frame's duration: the time from the last
+        // frame start to this call. A frame that timed out is left out so the
+        // window does not jump and release the next frames early.
+        const int64_t elapsed = before - last_start_us_;
+        if (!previous_timed_out_ && elapsed > 0) {
+            PushSample(static_cast<uint32_t>(std::min<int64_t>(elapsed, kMaxSampleUs)));
         }
-        ++frame_index_;
+        previous_timed_out_ = false;
+        interval = ChooseIntervalUs(asked);
+        last_interval_us_ = interval;
+
+        const int64_t target = next_target_us_;
+        if (before > target) {
+            const int64_t late_by = before - target;
+            const int64_t skipped = late_by / interval;
+            if (skipped > 0) {
+                telemetry_.missed_frames +=
+                    static_cast<uint64_t>(skipped) > kMaxCountedSlotSkips
+                        ? kMaxCountedSlotSkips
+                        : static_cast<uint64_t>(skipped);
+            } else if (late_by > interval / 2) {
+                ++telemetry_.late_frames;
+            }
+            if (late_by > static_cast<int64_t>(config_.stall_rebase_us)) {
+                // A real stall: rebase at the current tick, so the next frame
+                // waits a whole interval instead of catching up.
+                ++telemetry_.rebase_count;
+                origin_us_ = before;
+                slot_us_ = before;
+                next_target_us_ = before + interval;
+            } else {
+                // Small wake-up error is absorbed: the target stays on the
+                // previous target plus one interval, so it cannot accumulate.
+                slot_us_ = target;
+                next_target_us_ = target + interval;
+            }
+        } else {
+            slot_us_ = target;
+            next_target_us_ = target + interval;
+        }
     }
 
     if (config_.hardware_vblank && vblank_available_ && vblank_wait_) {
@@ -170,9 +270,10 @@ PacingPath PresentPacer::BeginFrame() {
             // a timer that answers a different clock.
             const int64_t now = NowUs();
             origin_us_ = now;
-            frame_index_ = 1;
             slot_us_ = now;
-            next_slot_us_ = now + interval;
+            next_target_us_ = now + interval;
+            last_start_us_ = now;
+            last_interval_us_ = interval;
             telemetry_.last_path = PacingPath::HardwareVblank;
             return PacingPath::HardwareVblank;
         }
@@ -187,34 +288,47 @@ PacingPath PresentPacer::BeginFrame() {
         SleepTo(slot_us_);
         ++telemetry_.software_waits;
     }
+    last_start_us_ = NowUs();
     telemetry_.last_path = PacingPath::SoftwareTimer;
     return PacingPath::SoftwareTimer;
 }
 
-void PresentPacer::EndFrame(bool presented) {
+void PresentPacer::EndFrame(bool presented, bool timed_out) {
+    if (timed_out) {
+        ++telemetry_.timed_out_frames;
+        previous_timed_out_ = true;
+    }
     const int64_t now = NowUs();
     const uint64_t latency = now > slot_us_ ? static_cast<uint64_t>(now - slot_us_) : 0;
     if (FrameLogWriter* log = FrameLogWriter::FromEnvironment()) {
         // `latency` is the frame after its slot opened; the wait between the
-        // previous present's end and this slot is the rest of the period.
+        // previous present's end and this slot is the rest of the period. The
+        // timeout flag is the pacer's own per-frame `timed_out`: the caller
+        // passes it for a present or fence wait that hit its bound, and the
+        // shim passes it for a refused present too. The pacing target is the
+        // effective interval the frame was held to (the fixed interval, or the
+        // limiter's chosen one), which is 0 while the frame was unpaced.
+        const int64_t interval_us = std::max<int64_t>(0, LastIntervalUs());
         FrameLogSample sample{};
-        sample.frame = telemetry_.frames_presented + telemetry_.frames_refused;
+        sample.frame = closed_frames_;
         sample.cpu_us = latency;
         sample.gpu_wait_us = has_previous_end_ && slot_us_ > previous_end_us_
                                  ? static_cast<uint64_t>(slot_us_ - previous_end_us_)
                                  : 0;
-        sample.pacing_target_us = config_.interval_us;
+        sample.pacing_target_us =
+            static_cast<uint32_t>(std::min<int64_t>(interval_us, UINT32_MAX));
         sample.present_mode = telemetry_.last_path == PacingPath::HardwareVblank
                                   ? FramePresentMode::HardwareVblank
                                   : telemetry_.last_path == PacingPath::SoftwareTimer
                                         ? FramePresentMode::SoftwareTimer
                                         : FramePresentMode::Unpaced;
         sample.dropped = !presented;
-        sample.timeout = skipped_slots_ > 0;
+        sample.timeout = timed_out;
         log->Record(sample);
     }
     previous_end_us_ = now;
     has_previous_end_ = true;
+    ++closed_frames_;
     telemetry_.present_latency_us_last = latency;
     telemetry_.present_latency_us_total += latency;
     telemetry_.present_latency_us_max = std::max(telemetry_.present_latency_us_max, latency);

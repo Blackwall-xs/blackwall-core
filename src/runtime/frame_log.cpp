@@ -6,10 +6,11 @@
 #include "blackwall/runtime/frame_log.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+
+#include "blackwall/bench/statistics.h"
 
 namespace blackwall {
 namespace {
@@ -17,16 +18,6 @@ namespace {
 constexpr char kFlagsNone[] = "none";
 
 std::string Unsigned(uint64_t value) { return std::to_string(value); }
-
-// A nearest-rank percentile over an ascending list, the rule the harness's
-// frame-time report uses: the sample at ceil(p * n), 1-based.
-uint64_t NearestRank(const std::vector<uint64_t>& ascending, double p) {
-    if (ascending.empty()) return 0;
-    const double rank = std::ceil(p * static_cast<double>(ascending.size()));
-    size_t index = rank < 1.0 ? 0 : static_cast<size_t>(rank) - 1;
-    if (index >= ascending.size()) index = ascending.size() - 1;
-    return ascending[index];
-}
 
 std::string FlagsText(bool dropped, bool timeout) {
     if (!dropped && !timeout) return kFlagsNone;
@@ -83,20 +74,28 @@ bool ParseRecordLine(const std::string& line, FrameLogSample* sample, std::strin
         }
         const std::string key = token.substr(0, equals);
         const std::string value = token.substr(equals + 1);
+        const auto repeated = [&key, error](bool seen) {
+            if (seen && error) *error = "duplicate key '" + key + "'";
+            return seen;
+        };
         uint64_t number = 0;
         if (key == "frame") {
+            if (repeated(seen_frame)) return false;
             if (!ParseU64(value, &number)) { if (error) *error = "bad frame"; return false; }
             parsed.frame = number;
             seen_frame = true;
         } else if (key == "cpu_us") {
+            if (repeated(seen_cpu)) return false;
             if (!ParseU64(value, &number)) { if (error) *error = "bad cpu_us"; return false; }
             parsed.cpu_us = number;
             seen_cpu = true;
         } else if (key == "gpu_wait_us") {
+            if (repeated(seen_wait)) return false;
             if (!ParseU64(value, &number)) { if (error) *error = "bad gpu_wait_us"; return false; }
             parsed.gpu_wait_us = number;
             seen_wait = true;
         } else if (key == "pacing_target_us") {
+            if (repeated(seen_target)) return false;
             if (!ParseU64(value, &number) || number > UINT32_MAX) {
                 if (error) *error = "bad pacing_target_us";
                 return false;
@@ -104,12 +103,14 @@ bool ParseRecordLine(const std::string& line, FrameLogSample* sample, std::strin
             parsed.pacing_target_us = static_cast<uint32_t>(number);
             seen_target = true;
         } else if (key == "present_mode") {
+            if (repeated(seen_mode)) return false;
             if (!FramePresentModeFromName(value, &parsed.present_mode)) {
                 if (error) *error = "bad present_mode '" + value + "'";
                 return false;
             }
             seen_mode = true;
         } else if (key == "flags") {
+            if (repeated(seen_flags)) return false;
             if (value == kFlagsNone) {
                 parsed.dropped = false;
                 parsed.timeout = false;
@@ -218,6 +219,16 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
         }
         FrameLogSample sample{};
         if (!ParseRecordLine(line, &sample, error)) return false;
+        // The window merge walks both logs by frame id and assumes they
+        // strictly ascend, so a repeated or out-of-order frame is refused here
+        // rather than silently misaligning a window later.
+        if (!parsed.empty() && sample.frame <= parsed.back().frame) {
+            if (error) {
+                *error = "frame id " + std::to_string(sample.frame) +
+                         " does not follow " + std::to_string(parsed.back().frame);
+            }
+            return false;
+        }
         parsed.push_back(sample);
     }
     if (!seen_header) {
@@ -251,26 +262,43 @@ FrameLogWriter::FrameLogWriter(const std::string& path) {
     if (path.empty()) return;
     file_ = std::fopen(path.c_str(), "wb");
     if (!file_) return;
-    const std::string header = FrameLogHeaderLine();
-    std::fwrite(header.data(), 1, header.size(), file_);
-    std::fputc('\n', file_);
+    const std::string header = FrameLogHeaderLine() + "\n";
+    if (std::fwrite(header.data(), 1, header.size(), file_) != header.size() ||
+        std::fflush(file_) != 0) {
+        Fail();
+    }
 }
 
 FrameLogWriter::~FrameLogWriter() {
     if (file_) std::fclose(file_);
 }
 
+void FrameLogWriter::Fail() {
+    if (file_) {
+        std::fclose(file_);
+        file_ = nullptr;
+    }
+    if (!failed_) {
+        failed_ = true;
+        std::fprintf(stderr, "[blackwall][frame_log] write failed; frame log stopped\n");
+    }
+}
+
 void FrameLogWriter::Record(const FrameLogSample& sample) {
-    if (!file_) return;
-    const std::string line = FormatFrameLogSample(sample);
-    std::fwrite(line.data(), 1, line.size(), file_);
-    std::fputc('\n', file_);
-    // One flush per frame, so a run that dies keeps every frame it closed.
-    std::fflush(file_);
+    if (!file_ || failed_) return;
+    const std::string line = FormatFrameLogSample(sample) + "\n";
+    // One flush per frame, so a run that dies keeps every frame it closed. A
+    // short write or a failed flush closes the log and reports once instead of
+    // losing records silently.
+    if (std::fwrite(line.data(), 1, line.size(), file_) != line.size() ||
+        std::fflush(file_) != 0) {
+        Fail();
+    }
 }
 
 void FrameLogWriter::Flush() {
-    if (file_) std::fflush(file_);
+    if (!file_ || failed_) return;
+    if (std::fflush(file_) != 0) Fail();
 }
 
 FrameLogWriter* FrameLogWriter::FromEnvironment() {
@@ -301,9 +329,9 @@ FrameLogStatistics SummarizeFrameLog(const std::vector<FrameLogSample>& samples)
         }
     }
     std::sort(times.begin(), times.end());
-    stats.median_us = NearestRank(times, 0.50);
-    stats.p95_us = NearestRank(times, 0.95);
-    stats.p99_us = NearestRank(times, 0.99);
+    stats.median_us = bench::NearestRank(times, 0.50);
+    stats.p95_us = bench::NearestRank(times, 0.95);
+    stats.p99_us = bench::NearestRank(times, 0.99);
     return stats;
 }
 

@@ -41,9 +41,11 @@ bool FramePresentModeFromName(const std::string& name, FramePresentMode* out) no
 // One frame. `cpu_us` is the part of the frame after its slot opened (the
 // title's work for the frame and its present); `gpu_wait_us` is the part
 // before it (the time the frame waited behind the schedule), so the two sum to
-// the frame period. `pacing_target_us` is the pacing interval, 0 when unpaced.
-// `dropped` is a present the host refused; `timeout` is a frame whose slot had
-// already elapsed before it began.
+// the frame period. `pacing_target_us` is the effective interval the frame was
+// held to (the fixed interval, or the limiter's chosen one), 0 when unpaced.
+// `dropped` is a present the host refused; `timeout` is the pacer's own
+// per-frame timed-out flag: a present or fence wait that hit its bound, passed
+// to `EndFrame`, and the shim passes it for a refused present too.
 struct FrameLogSample {
     uint64_t frame = 0;
     uint64_t cpu_us = 0;
@@ -59,7 +61,8 @@ std::string FrameLogHeaderLine();
 // One record line, without its newline.
 std::string FormatFrameLogSample(const FrameLogSample& sample);
 // Reads a whole log. The header must carry this reader's version. Blank lines
-// and lines starting with '#' are skipped; a malformed record is an error and
+// and lines starting with '#' are skipped; a malformed record, a repeated key
+// in one record, or a frame id that does not strictly ascend is an error and
 // leaves `samples` empty.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        std::string* error);
@@ -71,6 +74,8 @@ bool FrameLogSwitchOn(const char* value) noexcept;
 
 // The writer opens the file, writes the header line and appends one line per
 // record. It is a plain std::FILE so the same code writes the log on every host.
+// A failed header write leaves the writer closed; a failed record write closes
+// it and reports the failure once on stderr instead of losing records silently.
 class FrameLogWriter {
 public:
     explicit FrameLogWriter(const std::string& path);
@@ -78,7 +83,7 @@ public:
     FrameLogWriter(const FrameLogWriter&) = delete;
     FrameLogWriter& operator=(const FrameLogWriter&) = delete;
 
-    bool ok() const noexcept { return file_ != nullptr; }
+    bool ok() const noexcept { return file_ != nullptr && !failed_; }
     void Record(const FrameLogSample& sample);
     void Flush();
 
@@ -87,13 +92,18 @@ public:
     static FrameLogWriter* FromEnvironment();
 
 private:
+    void Fail();
+
     std::FILE* file_ = nullptr;
+    bool failed_ = false;
 };
 
-// Nearest-rank percentiles, the same rule as the harness's frame-time report:
-// the sample at ceil(p * n) in an ascending set. `pacing_misses` counts frames
-// whose cpu_us is over a non-zero pacing target; `timed_out` counts flagged
-// frames; `dropped` counts refused presents.
+// Nearest-rank percentiles over `cpu_us` (the post-slot work), using the same
+// helper as the harness's frame-time report (`blackwall/bench/statistics.h`):
+// the sample at ceil(p * n) in an ascending set. The percentiles are over
+// `cpu_us` only, not over the frame period `cpu_us + gpu_wait_us`.
+// `pacing_misses` counts frames whose cpu_us is over a non-zero pacing target;
+// `timed_out` counts flagged frames; `dropped` counts refused presents.
 struct FrameLogStatistics {
     size_t frames = 0;
     uint64_t median_us = 0;
