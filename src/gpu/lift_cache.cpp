@@ -16,14 +16,6 @@ namespace {
 constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ull;
 constexpr uint64_t kFnvPrime = 1099511628211ull;
 
-uint64_t FoldU64(uint64_t h, uint64_t value) {
-    for (int i = 0; i < 8; ++i) {
-        h ^= (value >> (i * 8)) & 0xFFull;
-        h *= kFnvPrime;
-    }
-    return h;
-}
-
 uint64_t FoldU32(uint64_t h, uint32_t value) {
     for (int i = 0; i < 4; ++i) {
         h ^= (value >> (i * 8)) & 0xFFull;
