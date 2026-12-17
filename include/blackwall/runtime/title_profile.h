@@ -23,6 +23,7 @@ struct TitleProfile {
     std::optional<int32_t> frame_rate;         // BLACKWALL_FCAP (frames/sec, 0 = uncapped)
     std::optional<bool> hdr10;                 // BLACKWALL_HDR10
     std::optional<bool> present_vsync;         // BLACKWALL_PRESENT_VSYNC
+    std::optional<std::string> guest_cpu_topology;  // BLACKWALL_GUEST_CPU_TOPOLOGY
 };
 
 // Parses a profile file at `path`. Missing file is not an error (the profile

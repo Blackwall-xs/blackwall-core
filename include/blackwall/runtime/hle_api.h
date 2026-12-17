@@ -52,9 +52,33 @@ std::wstring TranslatePath(const wchar_t* path);
 // that many processors, a list such as "0-7,16-23" = exactly those). The runner
 // arms it before the title boots; a title running out of process gets it
 // through BLACKWALL_THREAD_PLACEMENT and BLACKWALL_CORES, because the shim is a
-// separate DLL with its own copy of the library.
-void SetThreadPlacementEnabled(bool enabled, const std::string& core_selection);
+// separate DLL with its own copy of the library. `reserved_cores` is the
+// BLACKWALL_RESERVED_CORES setting: host physical cores kept for the runner's
+// render and system threads and excluded from every guest-visible mask.
+void SetThreadPlacementEnabled(bool enabled, const std::string& core_selection,
+                               const std::string& reserved_cores = {});
 bool ThreadPlacementEnabled();
+
+// Test entry points for the guest-visible CPU topology hooks: the same bodies
+// a guest kernel32 IAT slot binds to. `SetGuestCpuTopologyForTest` replaces the
+// process-wide setting the hooks read (enabled false leaves them passing through
+// to the host's own calls). Pointers stay void here: this header is read by
+// translation units that never see windows.h, and the callers pass the real
+// Win32 structs. The relationship argument is a LOGICAL_PROCESSOR_RELATIONSHIP
+// value (int32_t so the header stays windows-free).
+void SetGuestCpuTopologyForTest(uint32_t physical_cores, uint32_t threads_per_core, bool enabled);
+void TestGetSystemInfo(void* system_info);
+void TestGetNativeSystemInfo(void* system_info);
+uint8_t TestGetLogicalProcessorInformation(void* buffer, uint32_t* returned_length);
+uint8_t TestGetLogicalProcessorInformationEx(int32_t relationship, void* buffer,
+                                             uint32_t* returned_length);
+uint32_t TestGetActiveProcessorCount(uint32_t group);
+uint32_t TestGetMaximumProcessorCount(uint32_t group);
+uint32_t TestGetActiveProcessorGroupCount();
+uint32_t TestGetMaximumProcessorGroupCount();
+uint8_t TestGetProcessAffinityMask(uint64_t* process_mask, uint64_t* system_mask);
+uint32_t TestGetCurrentProcessorNumber();
+uint8_t TestGetCurrentProcessorNumberEx(void* processor_number);
 
 // The sync-object trace hooks' pass-through, for the tests: each calls the
 // same body the guest IAT slot binds to, with the trace's own gate left as the

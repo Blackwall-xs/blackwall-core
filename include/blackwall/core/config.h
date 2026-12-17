@@ -71,6 +71,14 @@ struct EmulatorConfig {
     // number = that many processors, a list (for example "0-7,16-23") = exactly
     // those. Only names which processors placement may use.
     std::string core_selection;
+    // The BLACKWALL_RESERVED_CORES setting: host physical cores kept for the
+    // runner's render and system threads and excluded from every guest-visible
+    // mask. Empty = none reserved.
+    std::string reserved_cores;
+    // The BLACKWALL_GUEST_CPU_TOPOLOGY setting: empty = the console shape
+    // (seven cores, fourteen logical processors with SMT); "off" = the host's
+    // own calls answer; "smt-off" or "<cores>c<threads>t" overrides the shape.
+    std::string guest_cpu_topology;
     // M141: explicit per-title profile path (--profile). When set it replaces
     // the default profiles/<title_id>.json lookup. Optional: absent means no
     // profile is applied.
