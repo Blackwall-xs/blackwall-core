@@ -145,9 +145,11 @@ public:
     // Returns an arena to the idle set, stamped with `now_ms`.
     bool Release(uint64_t id, uint64_t now_ms);
 
-    // Drops every arena that has been idle at least `idle_trim_ms` by `now_ms`
-    // and answers how many left.
-    uint32_t TrimIdle(uint64_t now_ms);
+    // Drops arenas that have been idle at least `idle_trim_ms` by `now_ms` and
+    // answers how many left. At most `max_arenas` leave, least recently idle
+    // first with the id as the tie-break; a zero `max_arenas` drops every
+    // eligible arena.
+    uint32_t TrimIdle(uint64_t now_ms, uint32_t max_arenas = 0);
 
     const DetileArenaConfig& Config() const noexcept { return config_; }
     uint32_t ArenaCount() const noexcept { return static_cast<uint32_t>(arenas_.size()); }

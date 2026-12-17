@@ -199,6 +199,7 @@ add_library(blackwall_core STATIC
     src/runtime/unbuffered_file.cpp
     src/runtime/console_alloc.cpp
     src/runtime/low4g_cushion.cpp
+    src/runtime/console_reservation.cpp
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
@@ -1408,6 +1409,12 @@ blackwall_enable_warnings(test_i451_texture_pressure_wiring)
 # object and out-of-lock shedding, all behind BLACKWALL_RESIDENCY_HEARTBEAT.
 blackwall_add_test(test_i524_residency_heartbeat tests/test_i524_residency_heartbeat.cpp)
 blackwall_enable_warnings(test_i524_residency_heartbeat)
+# Issue #580: the commit-headroom valve and long-session memory smoother - the
+# pure trim policy, victim ordering, repeat trim stability, the counters and
+# one-line trim log, and the texture wiring's staging-pool trim. Device-free.
+blackwall_add_test(test_i580_commit_valve tests/test_i580_commit_valve.cpp)
+blackwall_enable_warnings(test_i580_commit_valve)
+set_tests_properties(test_i580_commit_valve PROPERTIES LABELS "cpu")
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.
@@ -1452,6 +1459,12 @@ blackwall_add_test(test_low4g_cushion tests/test_low4g_cushion.cpp)
 blackwall_enable_warnings(test_low4g_cushion)
 blackwall_enable_warnings_for_source(src/runtime/low4g_cushion.cpp)
 set_tests_properties(test_low4g_cushion PROPERTIES LABELS "cpu")
+# Issue #646: the console address space reservation table reserved at process
+# entry on an in-process boot, proven over an injectable allocator.
+blackwall_add_test(test_console_reservation_order tests/test_console_reservation_order.cpp)
+blackwall_enable_warnings(test_console_reservation_order)
+blackwall_enable_warnings_for_source(src/runtime/console_reservation.cpp)
+set_tests_properties(test_console_reservation_order PROPERTIES LABELS "cpu")
 if(WIN32)
     # The same static core linked into a separate DLL and into the test
     # executable: reserve through the module, release through the runner copy,

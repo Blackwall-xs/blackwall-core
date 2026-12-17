@@ -4679,13 +4679,13 @@ void FlushDrawnPsoHotset(D3D12XsDeviceState& dev) {
 // tie is harmless, it spends one extra query. Called with the device lock held.
 void ShedForCommitHeadroom(D3D12XsDeviceState& dev) {
     if (!CommitHeadroomGuardArmed()) return;
-    static std::atomic<int64_t> last_check_us{std::numeric_limits<int64_t>::min()};
+    static std::atomic<int64_t> last_check_us{blackwall::gpu::kCommitThrottleNeverRunUs};
     const int64_t now_us = static_cast<int64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count());
     const int64_t last = last_check_us.load(std::memory_order_relaxed);
-    if (now_us - last < 250000) return;
+    if (!blackwall::gpu::CommitThrottleDue(last, now_us)) return;
     last_check_us.store(now_us, std::memory_order_relaxed);
     if (!ShimCommitHeadroomGuard().BelowFloor()) return;
     const std::vector<uint64_t> shed = dev.pso_residency.GraphicsToShed(64);
@@ -13737,6 +13737,139 @@ void EnsurePresentSwapChain(XboxD3D12CommandQueueProxy* obj, UINT w, UINT h, DXG
 }
 #endif
 
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// Issue #580: the commit-headroom valve and long-session memory smoother
+// ---------------------------------------------------------------------------
+// The valve decision is `PlanCommitValve` / `CommitValve` in
+// include/blackwall/gpu/coherence.h. This is the shim side that feeds it what
+// the runner really holds and applies the victims it names: the kept-mip cache
+// as a partially trimmable cache pool, the texture pressure wiring's idle
+// detile arenas as a partially trimmable staging pool, and every buffer shadow
+// as a whole spillable victim ordered by the clock it was last used. The switch
+// is read fresh at each frame boundary and only the exact value "1" arms it;
+// with it off nothing is queried, nothing is trimmed and no counter moves.
+blackwall::gpu::CommitValve& ShimCommitValve() {
+    // Never destroyed, like the other process-wide arenas: its sink writes to
+    // stderr and its counters live as long as the module does.
+    static blackwall::gpu::CommitValve* valve = new blackwall::gpu::CommitValve();
+    return *valve;
+}
+
+void GatherCommitValveCandidates(std::vector<blackwall::gpu::CommitValveCandidate>& out) {
+    out.clear();
+    const uint64_t cache_bytes = TextureMipDedupStore().HeldBytes();
+    if (cache_bytes != 0) {
+        blackwall::gpu::CommitValveCandidate cache;
+        cache.id = 1;
+        cache.category = blackwall::gpu::CommitValveCategory::kCache;
+        cache.bytes = cache_bytes;
+        cache.partial_allowed = true;
+        out.push_back(cache);
+    }
+    const uint64_t staging_bytes = SharedTexturePressureWiring().IdleArenaBytes();
+    if (staging_bytes != 0) {
+        blackwall::gpu::CommitValveCandidate staging;
+        staging.id = 2;
+        staging.category = blackwall::gpu::CommitValveCategory::kStaging;
+        staging.bytes = staging_bytes;
+        staging.partial_allowed = true;
+        out.push_back(staging);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+        out.reserve(out.size() + g_buffer_shadows.size());
+        for (const auto& entry : g_buffer_shadows) {
+            XboxD3D12ResourceProxy* owner = entry.second;
+            const GuestBufferShadow* shadow = owner ? owner->buffer_shadow : nullptr;
+            if (!shadow || shadow->size == 0) {
+                continue;
+            }
+            blackwall::gpu::CommitValveCandidate victim;
+            victim.id = shadow->guest_va;
+            victim.category = blackwall::gpu::CommitValveCategory::kSpillableShadow;
+            victim.bytes = shadow->size;
+            victim.last_used_ms = shadow->last_used;
+            out.push_back(victim);
+        }
+    }
+}
+
+void ApplyCommitValvePlan(const blackwall::gpu::CommitValvePlan& plan) {
+    if (plan.victims.empty()) {
+        return;
+    }
+    const uint64_t now_ms = TexturePressureNowMs();
+    for (const blackwall::gpu::CommitValveCandidate& victim : plan.victims) {
+        switch (victim.category) {
+            case blackwall::gpu::CommitValveCategory::kCache: {
+                blackwall::gpu::MipDedupStore& store = TextureMipDedupStore();
+                const uint64_t held = store.HeldBytes();
+                store.Trim(held > victim.bytes ? held - victim.bytes : 0);
+                break;
+            }
+            case blackwall::gpu::CommitValveCategory::kStaging: {
+                (void)SharedTexturePressureWiring().TrimArenasForCommitValve(victim.bytes,
+                                                                             now_ms);
+                ServiceTexturePressureArenas();
+                break;
+            }
+            case blackwall::gpu::CommitValveCategory::kSpillableShadow: {
+                std::lock_guard<std::mutex> lock(g_buffer_shadows_mutex);
+                const auto it = g_buffer_shadows.find(victim.id);
+                if (it != g_buffer_shadows.end()) {
+                    ReleaseBufferShadowLocked(it->second);
+                }
+                break;
+            }
+        }
+    }
+}
+
+void ServiceCommitValve() {
+    const char* switch_value = std::getenv(blackwall::gpu::kCommitValveEnvVar);
+    if (!blackwall::gpu::CommitValveSwitchIsOn(switch_value)) {
+        return;
+    }
+    // The commit query and the candidate walk do not change between two frames
+    // a few milliseconds apart; this is the same quarter-second throttle the
+    // commit-headroom shed keeps.
+    static std::atomic<int64_t> last_consult_us{blackwall::gpu::kCommitThrottleNeverRunUs};
+    const int64_t now_us = static_cast<int64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    const int64_t last = last_consult_us.load(std::memory_order_relaxed);
+    if (!blackwall::gpu::CommitThrottleDue(last, now_us)) {
+        return;
+    }
+    last_consult_us.store(now_us, std::memory_order_relaxed);
+
+    const char* ceiling_value = std::getenv(blackwall::gpu::kCommitValveCeilingEnvVar);
+    uint64_t ceiling = blackwall::gpu::CommitValveCeilingFromValue(ceiling_value);
+    if (ceiling == 0) {
+        ceiling = blackwall::gpu::HostCommitLimitBytes();
+    }
+    blackwall::gpu::CommitValveConfig config;
+    config.ceiling_bytes = ceiling;
+    auto& valve = ShimCommitValve();
+    valve.Configure(config);
+
+    std::vector<blackwall::gpu::CommitValveCandidate> candidates;
+    GatherCommitValveCandidates(candidates);
+    uint64_t usage = blackwall::gpu::ProcessCommittedBytes();
+    if (usage == 0) {
+        // No process query on this host: the tracked trimmable bytes are the
+        // usage the valve sees, which still arms the over-limit path.
+        for (const blackwall::gpu::CommitValveCandidate& candidate : candidates) {
+            usage += candidate.bytes;
+        }
+    }
+    const blackwall::gpu::CommitValvePlan plan = valve.Consult(usage, candidates);
+    ApplyCommitValvePlan(plan);
+}
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     void* self, uintptr_t planeCount, uintptr_t pPlaneParams, uintptr_t pPresentParams) {
     static std::atomic<uint64_t> present_count{0};
@@ -13746,6 +13879,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     // shaders has had its whole run by present, so the pages it faulted on are
     // known and the next frame's dispatches resolve them.
     DrainGpuVaFaultsForFrame();
+#if defined(_WIN32)
+    // Issue #580: the commit-headroom valve is consulted at the frame boundary.
+    ServiceCommitValve();
+#endif
     // F21: the frame's slot. A title that waited for the frame origin through
     // WaitFrameEventX already took it there; a title that presents straight from
     // its own loop takes it here, before the copy is recorded, so the latency the
@@ -23395,6 +23532,9 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
     // F76: a headless run's frame boundary is a present the swap chain never
     // saw, so the fault readback runs here too.
     DrainGpuVaFaultsForFrame();
+    // Issue #580: a headless frame boundary consults the commit-headroom valve
+    // the same way a present does.
+    ServiceCommitValve();
 #endif
     return 0;
 }
