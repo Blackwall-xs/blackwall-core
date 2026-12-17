@@ -88,9 +88,11 @@ enum class MigrationOutcome {
 MigrationOutcome MigrateLegacyRootOnce(const std::filesystem::path& legacy,
                                        const std::filesystem::path& destination);
 
-// Sums the regular file bytes under `dir`, skipping metadata names. Returns
-// false when the walk fails, encounters a symlink or reparse point, or visits
-// more than `max_entries` entries; never returns a partial total.
+// Sums the regular file bytes under `dir`, skipping metadata names. A symlink
+// is not followed: its contents are skipped and the walk continues. Reparse
+// points are not checked beyond the symlink status. Returns false when the
+// walk fails or visits more than `max_entries` entries; never returns a
+// partial total.
 bool MeasureDirectoryBytesBounded(const std::filesystem::path& dir, uint64_t* out_bytes,
                                   size_t max_entries = kSaveWalkEntryCap);
 
