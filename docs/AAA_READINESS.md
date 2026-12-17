@@ -1,9 +1,9 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
-**Updated:** 2026-12-16  
+**Updated:** 2026-12-17  
 **Base Branch:** `main` at `0baf0b2` (merge of PR `#107` on top of PR `#106` (F4), PR `#105`, PR `#79` (F1), PR `#81` (F3), PR `#82` (F4), PR `#73` (CORE-E3), PR `#70` (D2), PR `#69` (B6), PR `#68` (D1), PR `#67` (B5), PR `#66` (CORE-E1), PR `#64` (D4), PR `#63` (B4), PR `#65` (C2), PR `#61` (CORE-E2) and the earlier merges)  
 **Current Overall Progress:** **100.0%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **164/164** CTest tests passing (`100%`, synthetic CTest targets registered on `main` `0baf0b2`, MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`); no commercial title runs are scored
+**Test Baseline:** **185/185** CTest tests passing (`100%`, synthetic CTest targets registered on `main` `a22ba1d`; MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault leaves 184/185); no commercial title runs are scored
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores

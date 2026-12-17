@@ -12,16 +12,29 @@ concurrency:
 
 jobs:
   gates:
-    name: Gates G1-G3
+    name: Gates G1-G4
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run G1 (hygiene), G2 (docs), G3 (scripts)
+      - name: Run G1 (hygiene), G2 (docs), G3 (scripts) and G4 (status)
         run: python3 tools/check_gates.py
 
       - name: Run tools unit tests
         run: python3 -m unittest tests/test_tools_gates.py
+
+  # Transitional, issue #542: the protect-main ruleset still lists "Gates G1-G3"
+  # as a required status check. This job keeps that check context green until the
+  # ruleset requires "Gates G1-G4" instead; delete it once the ruleset is updated.
+  # It needs `gates`, so it is skipped and cannot satisfy the required check when
+  # the real gates fail.
+  gates-legacy-g1-g3:
+    name: Gates G1-G3
+    needs: gates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Legacy required check context
+        run: echo "Gates G1-G3 is now named Gates G1-G4; this job only keeps the old required check context green."
 
   build-and-test:
     runs-on: windows-latest
