@@ -54,7 +54,17 @@
 namespace {
 
 using blackwall::gpu::ClampViewIndexToNullSlot;
+using blackwall::gpu::ClampViewIndexToTypedNullSlot;
 using blackwall::gpu::ConsoleDescriptorHeapPlan;
+using blackwall::gpu::DescriptorAccessShape;
+using blackwall::gpu::DescriptorFirstNullSlot;
+using blackwall::gpu::DescriptorNullSlotForKind;
+using blackwall::gpu::DescriptorNullSlotOrdinal;
+using blackwall::gpu::DescriptorSlotKind;
+using blackwall::gpu::DescriptorSlotKindForAccess;
+using blackwall::gpu::DescriptorUavKind;
+using blackwall::gpu::DescriptorUavKindOfSlotKind;
+using blackwall::gpu::kDescriptorNullBankSlots;
 using blackwall::gpu::DescriptorMirror;
 using blackwall::gpu::DescriptorViewHeapLimit;
 using blackwall::gpu::DescriptorViewHeapLimitLine;
@@ -452,15 +462,43 @@ int main() {
                    blackwall::gpu::kDefaultHostDescriptorLimit);
     }
 
-    // 3. The clamp arithmetic: an index inside the heap is unchanged, one at or
-    //    past the null slot becomes the null slot.
+    // 3. The clamp arithmetic: an index before the null bank is unchanged, one
+    //    inside the bank or past the heap becomes the generic null slot. Issue
+    //    #583: the four slots below the generic null are reserved typed nulls,
+    //    so an index that lands in them is out of range for the pool too.
     {
         I531_CHECK(ClampViewIndexToNullSlot(10u, 1000000u) == 10u);
-        I531_CHECK(ClampViewIndexToNullSlot(999998u, 1000000u) == 999998u);
+        I531_CHECK(ClampViewIndexToNullSlot(999994u, 1000000u) == 999994u);
+        I531_CHECK(ClampViewIndexToNullSlot(999995u, 1000000u) == 999999u);
+        I531_CHECK(ClampViewIndexToNullSlot(999998u, 1000000u) == 999999u);
         I531_CHECK(ClampViewIndexToNullSlot(999999u, 1000000u) == 999999u);
         I531_CHECK(ClampViewIndexToNullSlot(1000000u, 1000000u) == 999999u);
         I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFFu, 1000000u) == 999999u);
         I531_CHECK(ClampViewIndexToNullSlot(64u, 64u) == 63u);
+
+        // The typed clamp selects the bank slot of the kind the access names.
+        I531_CHECK(ClampViewIndexToTypedNullSlot(999994u, 1000000u,
+                                                 DescriptorSlotKind::ShaderResource) ==
+                   999994u);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(999995u, 1000000u,
+                                                 DescriptorSlotKind::ConstantBuffer) ==
+                   999999u);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(999995u, 1000000u,
+                                                 DescriptorSlotKind::ShaderResource) ==
+                   999998u);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(999999u, 1000000u,
+                                                 DescriptorSlotKind::UnorderedAccessFloat) ==
+                   999997u);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(1000000u, 1000000u,
+                                                 DescriptorSlotKind::UnorderedAccessUint) ==
+                   999996u);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(0xFFFFFFFFu, 1000000u,
+                                                 DescriptorSlotKind::UnorderedAccessRaw) ==
+                   999995u);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(1000000u, 1000000u,
+                                                 DescriptorSlotKind::Unknown) == 999999u);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(1000000u, 1000000u,
+                                                 DescriptorSlotKind::Sampler) == 999999u);
     }
 
     LiftOptions options{};
@@ -545,9 +583,15 @@ int main() {
         I531_CHECK(huge.limit == 0xFFFFFFFFu);
         I531_CHECK(huge.null_slot == 0xFFFFFFFEu);
         I531_CHECK(ClampViewIndexToNullSlot(4096u, 0xFFFFFFFFu) == 4096u);
-        I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFDu, 0xFFFFFFFFu) == 0xFFFFFFFDu);
+        I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFDu, 0xFFFFFFFFu) == 0xFFFFFFFEu);
         I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFEu, 0xFFFFFFFFu) == 0xFFFFFFFEu);
         I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFFu, 0xFFFFFFFFu) == 0xFFFFFFFEu);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(0xFFFFFFFFu, 0xFFFFFFFFu,
+                                                 DescriptorSlotKind::ShaderResource) ==
+                   0xFFFFFFFDu);
+        I531_CHECK(ClampViewIndexToTypedNullSlot(0xFFFFFFFFu, 0xFFFFFFFFu,
+                                                 DescriptorSlotKind::UnorderedAccessRaw) ==
+                   0xFFFFFFFAu);
         const NativeProgram prog = WaterfallProgram();
         std::vector<uint8_t> dxbc;
         LiftReport report{};
@@ -630,7 +674,9 @@ int main() {
         I531_CHECK(!big.adapter_ceiling);
         I531_CHECK(big.host_descriptors == default_limit);
         I531_CHECK(big.null_slot == default_limit - 1u);
-        I531_CHECK(big.pool_slots == default_limit - 1u);
+        I531_CHECK(big.null_bank_slots == kDescriptorNullBankSlots);
+        I531_CHECK(big.null_first_slot == default_limit - kDescriptorNullBankSlots);
+        I531_CHECK(big.pool_slots == default_limit - kDescriptorNullBankSlots);
 
         // The same with the switch armed: the switch and the ceiling agree.
         const ConsoleDescriptorHeapPlan armed =
@@ -648,7 +694,8 @@ int main() {
         I531_CHECK(lowered.limit_ceiling);
         I531_CHECK(lowered.host_descriptors == 4096u);
         I531_CHECK(lowered.null_slot == 4095u);
-        I531_CHECK(lowered.pool_slots == 4095u);
+        I531_CHECK(lowered.null_first_slot == 4096u - kDescriptorNullBankSlots);
+        I531_CHECK(lowered.pool_slots == 4096u - kDescriptorNullBankSlots);
 
         // Below the limit: the host makes the heap whole and there is no null
         // slot; at exactly the limit it is not above it either.
@@ -657,6 +704,7 @@ int main() {
         I531_CHECK(!small.mirrored);
         I531_CHECK(small.host_descriptors == 1024u);
         I531_CHECK(small.null_slot == 0u);
+        I531_CHECK(small.null_bank_slots == 0u);
         I531_CHECK(small.pool_slots == 0u);
         const ConsoleDescriptorHeapPlan edge =
             PlanConsoleDescriptorHeap(default_limit, true, true, false, default_limit, 0u);
@@ -697,7 +745,8 @@ int main() {
         I531_CHECK(floored.mirrored);
         I531_CHECK(floored.host_descriptors == floor_limit);
         I531_CHECK(floored.null_slot == floor_limit - 1u);
-        I531_CHECK(floored.pool_slots == floor_limit - 1u);
+        I531_CHECK(floored.null_first_slot == floor_limit - kDescriptorNullBankSlots);
+        I531_CHECK(floored.pool_slots == floor_limit - kDescriptorNullBankSlots);
 
         // The mirror built over the plan's pool never hands out the null slot
         // or anything past it: with 256 console slots over the 63 pool slots of
@@ -708,12 +757,12 @@ int main() {
             I531_CHECK(plan.mirrored);
             DescriptorMirror mirror(256u, plan.pool_slots);
             I531_CHECK(mirror.host_slots() == plan.pool_slots);
-            I531_CHECK(mirror.host_slots() == plan.null_slot);
+            I531_CHECK(mirror.host_slots() == plan.null_first_slot);
             I531_CHECK(mirror.pooled());
             for (uint32_t slot = 0; slot < 256u; ++slot) {
                 const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
                 I531_CHECK(target.host_slot != blackwall::gpu::kInvalidDescriptorSlot);
-                I531_CHECK(target.host_slot < plan.null_slot);
+                I531_CHECK(target.host_slot < plan.null_first_slot);
                 mirror.CommitWrite(slot);
                 I531_CHECK(mirror.HostSlot(slot) == target.host_slot);
                 I531_CHECK(mirror.HostSlot(slot) < plan.null_slot);
@@ -726,11 +775,128 @@ int main() {
         {
             DescriptorMirror mirror(2000000u, big.pool_slots);
             I531_CHECK(mirror.host_slots() == big.pool_slots);
-            I531_CHECK(mirror.host_slots() == big.null_slot);
+            I531_CHECK(mirror.host_slots() == big.null_first_slot);
             const DescriptorMirror::WriteTarget first = mirror.BeginWrite(0u);
             I531_CHECK(first.host_slot != blackwall::gpu::kInvalidDescriptorSlot);
-            I531_CHECK(first.host_slot < big.null_slot);
+            I531_CHECK(first.host_slot < big.null_first_slot);
         }
+    }
+
+    // 9. Issue #583: the typed null bank and the per-slot kind side table.
+    {
+        // The bank is five slots, and each kind's slot sits inside the bank with
+        // the generic/CBV slot at the top of the heap.
+        const uint32_t limit = 1000000u;
+        const volatile uint32_t bank_slots = kDescriptorNullBankSlots;
+        I531_CHECK(bank_slots == 5u);
+        const uint32_t tiny_limits[2] = {4u, 0u};
+        I531_CHECK(DescriptorFirstNullSlot(limit) == limit - 5u);
+        I531_CHECK(DescriptorFirstNullSlot(64u) == 59u);
+        for (const uint32_t tiny : tiny_limits) {
+            I531_CHECK(DescriptorFirstNullSlot(tiny) == 0u);
+        }
+        I531_CHECK(DescriptorNullSlotOrdinal(DescriptorSlotKind::Unknown) == 0u);
+        I531_CHECK(DescriptorNullSlotOrdinal(DescriptorSlotKind::ConstantBuffer) == 0u);
+        I531_CHECK(DescriptorNullSlotOrdinal(DescriptorSlotKind::ShaderResource) == 1u);
+        I531_CHECK(DescriptorNullSlotOrdinal(DescriptorSlotKind::UnorderedAccessFloat) == 2u);
+        I531_CHECK(DescriptorNullSlotOrdinal(DescriptorSlotKind::UnorderedAccessUint) == 3u);
+        I531_CHECK(DescriptorNullSlotOrdinal(DescriptorSlotKind::UnorderedAccessRaw) == 4u);
+        I531_CHECK(DescriptorNullSlotOrdinal(DescriptorSlotKind::Sampler) == 0u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::Unknown) == 999999u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::ConstantBuffer) ==
+                   999999u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::ShaderResource) ==
+                   999998u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::UnorderedAccessFloat) ==
+                   999997u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::UnorderedAccessUint) ==
+                   999996u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::UnorderedAccessRaw) ==
+                   999995u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::Sampler) == 999999u);
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::Unknown) >=
+                   DescriptorFirstNullSlot(limit));
+        I531_CHECK(DescriptorNullSlotForKind(limit, DescriptorSlotKind::UnorderedAccessRaw) ==
+                   DescriptorFirstNullSlot(limit));
+        I531_CHECK(DescriptorNullSlotForKind(0u, DescriptorSlotKind::ShaderResource) == 0u);
+        I531_CHECK(DescriptorNullSlotForKind(4u, DescriptorSlotKind::UnorderedAccessRaw) == 0u);
+
+        // Every kind maps to its F56 typed-null clear form, and back.
+        I531_CHECK(DescriptorUavKindOfSlotKind(DescriptorSlotKind::Unknown) ==
+                   DescriptorUavKind::None);
+        I531_CHECK(DescriptorUavKindOfSlotKind(DescriptorSlotKind::ConstantBuffer) ==
+                   DescriptorUavKind::None);
+        I531_CHECK(DescriptorUavKindOfSlotKind(DescriptorSlotKind::ShaderResource) ==
+                   DescriptorUavKind::None);
+        I531_CHECK(DescriptorUavKindOfSlotKind(DescriptorSlotKind::UnorderedAccessFloat) ==
+                   DescriptorUavKind::Float);
+        I531_CHECK(DescriptorUavKindOfSlotKind(DescriptorSlotKind::UnorderedAccessUint) ==
+                   DescriptorUavKind::Uint);
+        I531_CHECK(DescriptorUavKindOfSlotKind(DescriptorSlotKind::UnorderedAccessRaw) ==
+                   DescriptorUavKind::RawBuffer);
+        I531_CHECK(DescriptorUavKindOfSlotKind(DescriptorSlotKind::Sampler) ==
+                   DescriptorUavKind::None);
+        I531_CHECK(blackwall::gpu::DescriptorSlotKindOfUavKind(DescriptorUavKind::Float) ==
+                   DescriptorSlotKind::UnorderedAccessFloat);
+        I531_CHECK(blackwall::gpu::DescriptorSlotKindOfUavKind(DescriptorUavKind::Uint) ==
+                   DescriptorSlotKind::UnorderedAccessUint);
+        I531_CHECK(blackwall::gpu::DescriptorSlotKindOfUavKind(DescriptorUavKind::RawBuffer) ==
+                   DescriptorSlotKind::UnorderedAccessRaw);
+        I531_CHECK(blackwall::gpu::DescriptorSlotKindOfUavKind(DescriptorUavKind::None) ==
+                   DescriptorSlotKind::Unknown);
+
+        // The access shape the lifter builds selects each typed null.
+        DescriptorAccessShape srv{};
+        srv.resource_class = 0u;
+        I531_CHECK(DescriptorSlotKindForAccess(srv) == DescriptorSlotKind::ShaderResource);
+        DescriptorAccessShape cbv{};
+        cbv.resource_class = 2u;
+        I531_CHECK(DescriptorSlotKindForAccess(cbv) == DescriptorSlotKind::ConstantBuffer);
+        DescriptorAccessShape sampler{};
+        sampler.resource_class = 3u;
+        I531_CHECK(DescriptorSlotKindForAccess(sampler) == DescriptorSlotKind::Sampler);
+
+        DescriptorAccessShape uav{};
+        uav.resource_class = 1u;
+        I531_CHECK(DescriptorSlotKindForAccess(uav) == DescriptorSlotKind::Unknown);
+        uav.has_metadata = true;
+        uav.element_type = static_cast<uint32_t>(blackwall::rdna2::ComponentType::kF32);
+        uav.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kTypedBuffer);
+        I531_CHECK(DescriptorSlotKindForAccess(uav) ==
+                   DescriptorSlotKind::UnorderedAccessFloat);
+        uav.element_type = static_cast<uint32_t>(blackwall::rdna2::ComponentType::kU32);
+        I531_CHECK(DescriptorSlotKindForAccess(uav) ==
+                   DescriptorSlotKind::UnorderedAccessUint);
+        uav.element_type = static_cast<uint32_t>(blackwall::rdna2::ComponentType::kI32);
+        I531_CHECK(DescriptorSlotKindForAccess(uav) ==
+                   DescriptorSlotKind::UnorderedAccessUint);
+        uav.element_type = static_cast<uint32_t>(blackwall::rdna2::ComponentType::kU32);
+        uav.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kRawBuffer);
+        I531_CHECK(DescriptorSlotKindForAccess(uav) ==
+                   DescriptorSlotKind::UnorderedAccessRaw);
+        uav.dxil_kind = static_cast<uint32_t>(blackwall::rdna2::ResourceKind::kStructuredBuffer);
+        I531_CHECK(DescriptorSlotKindForAccess(uav) ==
+                   DescriptorSlotKind::UnorderedAccessRaw);
+        // A UAV with no shape metadata cannot be typed: the generic fallback.
+        uav.element_type = 0u;
+        uav.dxil_kind = 0u;
+        uav.stride = 0u;
+        I531_CHECK(DescriptorSlotKindForAccess(uav) == DescriptorSlotKind::Unknown);
+        uav.has_metadata = false;
+        I531_CHECK(DescriptorSlotKindForAccess(uav) == DescriptorSlotKind::Unknown);
+
+        // A lift of the waterfall program under the bank still validates, and
+        // the bank moved the clamp targets by five slots from issue #531.
+        SetLimitEnv("64");
+        I531_CHECK(ReprobeDescriptorViewHeapLimit().limit == 64u);
+        const NativeProgram prog = WaterfallProgram();
+        std::vector<uint8_t> dxbc;
+        LiftReport report{};
+        I531_CHECK(LiftRdna2ToDxil(prog, dxbc, options, &report).ok());
+        I531_CHECK(report.view_index_clamps == 1u);
+        I531_CHECK(Validates(dxbc, "computed heap index under the typed null bank"));
+        SetLimitEnv("");
+        (void)ReprobeDescriptorViewHeapLimit();
     }
 
     std::cout << "[test_i531_view_heap_clamp] probe, heap ceiling, null-slot clamp and cache key passed\n";

@@ -37,10 +37,10 @@ host mapping is one atomic compare-and-swap, and a write of a resident slot is a
 single atomic load. A slot without a host slot takes its shard's mutex once, and
 that mutex is one of 64: two threads writing different shards never wait for
 each other. A shard with no free slot recycles its least recently used unpinned
-slot. Every recycled slot is reported through `TakeClears`, and the shim writes
-a null constant-buffer view (or a null sampler, for a sampler heap) over it
-before it is used again, so a recycled descriptor never keeps a view of a
-resource that may already be gone.
+slot. Every recycled slot is reported through `TakeSlotClears` with the kind it
+held, and the shim writes the typed null view of that kind over it before it is
+used again (section 1.3), so a recycled descriptor never keeps a view of a
+resource that may already be gone and never keeps a view of the wrong type.
 
 The dirty-slot bitset is one atomic word per 64 slots: a mark is one `fetch_or`
 and a drain is one `exchange` per word, so a consumer never blocks a writer. A
@@ -109,6 +109,47 @@ the title described itself. `blackwall::D3D12CoreCapabilities` gained
 `D3D12_FEATURE_DATA_D3D12_OPTIONS22` can declare and keeps the first answer, so a
 runtime whose `D3D12_FEATURE` stops before the value is reported as unsupported
 rather than guessed).
+
+### 1.3 The slot-kind side table and the typed null bank (issue #583)
+
+The mirror serves pooled host slots and the emitter clamps computed view
+indices, but without per-slot kind metadata a null or out-of-range read could
+use the wrong view type: a driver that validates a null view against the shader's
+declared type may reject or misread it. Two pieces close that:
+
+- **The side table.** `DescriptorMirror` keeps one `DescriptorSlotKind` per host
+  slot, beside the mapping and the F56 resource token. `NoteSlotKind` records
+the kind on every write, `NoteSlotKindCopied` carries the source slot's kind to
+the destination on a copy (and records `Unknown` when the source has no
+  resident slot, so a copy clears a stale kind), and the recycle path clears the
+  entry to `Unknown` and reports the kind it held in `DescriptorSlotClear`. The
+  kinds are `ConstantBuffer`, `ShaderResource`, `UnorderedAccessFloat`,
+  `UnorderedAccessUint`, `UnorderedAccessRaw`, `Sampler` and the `Unknown`
+  fallback; `DescriptorUavKindOfSlotKind` maps them to the F56 typed UAV clear
+  form (every non-UAV kind clears as `None`). The `DescriptorMirrorStats` counters
+  `kind_updates` and `kind_clears` measure the side table, and
+  `D3D12XBOX_DESCRIPTOR_MIRROR_STATS` exports them as `KindUpdates` and
+  `KindClears`. The cost is one relaxed byte store per write, one more relaxed
+  load and store on recycle, and one byte per host slot; the side table takes
+  no lock and adds no shared cache line to a resident write.
+- **The typed null bank.** The top `kDescriptorNullBankSlots` (five) slots of a
+  mirrored host heap are reserved and written once when the heap is made, and the
+  mirror pools only the slots before the bank (`limit - 5`). The generic null
+  slot, `limit - 1`, holds the null CBV (a point sampler on a sampler heap) and
+  is the `Unknown` fallback; `limit - 2` holds a null buffer SRV, `limit - 3` a
+  typed float UAV null, `limit - 4` a uint UAV null and `limit - 5` a raw UAV
+  null. `DescriptorNullSlotForKind` maps a kind to its slot and
+  `DescriptorFirstNullSlot` names the pool boundary. The lifter's computed heap
+  index clamp (`dx.op.createHandleFromHeap`) selects the slot of the kind the
+  access declares through `DescriptorSlotKindForAccess`: the class settles SRV,
+  CBV and sampler, and a UAV's float, uint or raw form comes from the program's
+  resource metadata. A UAV whose metadata is absent answers `Unknown`, which is
+  issue #531's generic null slot. The computed table-index clamp
+  (`dx.op.createHandleFromBinding`) is unchanged.
+
+The shim writes the bank through `WriteNullDescriptorBank` on both heap paths
+and records the kind on the console descriptor writes, the COM view and sampler
+slots, and the staged bulk copies.
 
 ## 2. The pipeline worker pool
 
@@ -181,6 +222,19 @@ that owns the device (stage C3).
   console slots** over a **4,096-slot** host pool written by **8 threads**,
   with every handed-out slot inside the pool, no exhaustion, and every window
   still resolvable.
+- `tests/test_d3d12_console_descriptor.cpp` (issue #583): the typed null bank
+  and the COM heap side table live on WARP: a 200-slot mirrored heap at the
+  64-slot limit reports 59 pool slots, 80 writes record 80 kinds and recycle
+  slots with their stale kinds cleared, and a null SRV of the declared type is
+  read by a compute shader through a one-entry root table with the debug layer
+  on and no error or corruption stored.
+- `tests/test_i531_view_heap_clamp.cpp` (issue #583): the pure bank and clamp
+  arithmetic, the access-shape mapping to every kind with its UAV fallback, and
+  the lifted waterfall module under the bank, validated by `dxil.dll`.
+- `tests/test_d3d12_descriptor_mirror.cpp` (issue #583): the mirror side table:
+  every kind recorded, a kind change overwriting the record, a copy carrying the
+  source kind and clearing a stale one, a recycle clearing the entry and
+  reporting the kind the clear owes.
 - `tests/test_d3d12_pipeline_worker_pool.cpp` — a worker compile answered
   without the caller compiling, the bounded wait-once (a 60 ms compile timed out
   after 5 ms, and the second wait did not wait), a bad state never submitted or
