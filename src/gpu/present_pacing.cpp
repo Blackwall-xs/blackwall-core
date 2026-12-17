@@ -7,6 +7,8 @@
 #include <chrono>
 #include <thread>
 
+#include "blackwall/runtime/frame_log.h"
+
 namespace blackwall::gpu {
 namespace {
 
@@ -61,6 +63,8 @@ void PresentPacer::Configure(const PacingConfig& config) {
     previous_timed_out_ = false;
     window_count_ = 0;
     window_next_ = 0;
+    previous_end_us_ = 0;
+    has_previous_end_ = false;
 }
 
 void PresentPacer::SetClock(ClockFn clock) {
@@ -296,6 +300,35 @@ void PresentPacer::EndFrame(bool presented, bool timed_out) {
     }
     const int64_t now = NowUs();
     const uint64_t latency = now > slot_us_ ? static_cast<uint64_t>(now - slot_us_) : 0;
+    if (FrameLogWriter* log = FrameLogWriter::FromEnvironment()) {
+        // `latency` is the frame after its slot opened; the wait between the
+        // previous present's end and this slot is the rest of the period. The
+        // timeout flag is the pacer's own per-frame `timed_out`: the caller
+        // passes it for a present or fence wait that hit its bound, and the
+        // shim passes it for a refused present too. The pacing target is the
+        // effective interval the frame was held to (the fixed interval, or the
+        // limiter's chosen one), which is 0 while the frame was unpaced.
+        const int64_t interval_us = std::max<int64_t>(0, LastIntervalUs());
+        FrameLogSample sample{};
+        sample.frame = closed_frames_;
+        sample.cpu_us = latency;
+        sample.gpu_wait_us = has_previous_end_ && slot_us_ > previous_end_us_
+                                 ? static_cast<uint64_t>(slot_us_ - previous_end_us_)
+                                 : 0;
+        sample.pacing_target_us =
+            static_cast<uint32_t>(std::min<int64_t>(interval_us, UINT32_MAX));
+        sample.present_mode = telemetry_.last_path == PacingPath::HardwareVblank
+                                  ? FramePresentMode::HardwareVblank
+                                  : telemetry_.last_path == PacingPath::SoftwareTimer
+                                        ? FramePresentMode::SoftwareTimer
+                                        : FramePresentMode::Unpaced;
+        sample.dropped = !presented;
+        sample.timeout = timed_out;
+        log->Record(sample);
+    }
+    previous_end_us_ = now;
+    has_previous_end_ = true;
+    ++closed_frames_;
     telemetry_.present_latency_us_last = latency;
     telemetry_.present_latency_us_total += latency;
     telemetry_.present_latency_us_max = std::max(telemetry_.present_latency_us_max, latency);

@@ -221,6 +221,7 @@ add_library(blackwall_core STATIC
     src/runtime/matrix_report.cpp
     src/runtime/matrix_command.cpp
     src/runtime/impact_counter.cpp
+    src/runtime/frame_log.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -525,6 +526,14 @@ blackwall_enable_warnings_for_source(src/gpu/dxil_batch.cpp)
 add_executable(blackwall_frame_capture src/bench/frame_replay_main.cpp)
 target_link_libraries(blackwall_frame_capture PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_frame_capture)
+
+# Issue #529: the offline comparison of two versioned frame logs. It reads two
+# text files, so it needs no title, no device and no clock, and it follows the
+# other offline tools here (`blackwall_frame_capture`, `blackwall_dxil_batch`).
+add_executable(blackwall_frame_log_compare src/bench/frame_log_compare_main.cpp)
+target_link_libraries(blackwall_frame_log_compare PRIVATE blackwall_core)
+blackwall_enable_warnings(blackwall_frame_log_compare)
+blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
 blackwall_enable_warnings_for_source(src/gpu/frame_capture.cpp)
@@ -870,6 +879,12 @@ blackwall_add_test(test_f78_pix3_decode tests/test_f78_pix3_decode.cpp)
 blackwall_enable_warnings(test_f78_pix3_decode)
 blackwall_add_test(test_f78_pass_profiler tests/test_f78_pass_profiler.cpp)
 blackwall_enable_warnings(test_f78_pass_profiler)
+
+# Issue #529: the versioned frame log, its writer and the offline comparison.
+# Device-free like F78, so the test runs on any host and needs the tool built.
+blackwall_add_test(test_frame_log tests/test_frame_log.cpp)
+add_dependencies(test_frame_log blackwall_frame_log_compare)
+blackwall_enable_warnings(test_frame_log)
 
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)

@@ -175,6 +175,15 @@ private:
     size_t window_count_ = 0;
     size_t window_next_ = 0;
     PacingTelemetry telemetry_{};
+    // The frame log (docs/FRAME_LOG.md) of issue #529: the end of the previous
+    // present is where this frame's wait begins, and `closed_frames_` is the
+    // record index, kept across `Configure` so one log stays ascending when the
+    // shim reconfigures the schedule mid-run. `EndFrame` appends one record
+    // when `BLACKWALL_FRAME_LOG=1`; with the switch off nothing is written and
+    // no extra clock is read.
+    int64_t previous_end_us_ = 0;
+    bool has_previous_end_ = false;
+    uint64_t closed_frames_ = 0;
 };
 
 }  // namespace blackwall::gpu
