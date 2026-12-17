@@ -21,6 +21,7 @@
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/preflight_doctor.h"
+#include "blackwall/runtime/settings_catalog.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/diagnose_report.h"
@@ -35,6 +36,7 @@ void PrintUsage() {
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall --doctor [--json]\n"
+              << "  blackwall settings-catalog\n"
               << "  blackwall inspect <package_dir>\n"
               << "  blackwall diagnose <package_dir> [--timeout S] [--out DIR] [--warp]\n"
               << "         [--sample-ms N] [--frames N]\n"
@@ -141,6 +143,15 @@ int main(int argc, char** argv) {
             }
         }
         return blackwall::RunPreflightDoctor(json_output);
+    }
+    if (cmd == "settings-catalog") {
+        if (argc != 2) {
+            std::cerr << "[settings-catalog] unexpected option: " << argv[2] << "\n";
+            return 2;
+        }
+        blackwall::SettingsCatalog catalog;
+        std::cout << blackwall::FormatSettingsCatalogJson(catalog);
+        return 0;
     }
     if (cmd == "--diag-mcp") {
         // F61: the built-in diagnostic stdio tool. Opt-in, read-only, and it

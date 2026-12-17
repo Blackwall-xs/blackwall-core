@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `a682ab8` as the base, merged into this branch (193 CTest targets there on Windows: 190 `blackwall_add_test` names plus 3 literal `add_test(NAME ...)` blocks, counting `test_xgamesave_persistence` from `#566`, `test_guest_cpu_topology` from `#579`, `test_warm_cache_coverage` from `#584` and `test_playability_verifier` from `#562`; this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive` for a head total of 195; the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `df1b69f` as the base, merged into this branch (194 CTest targets there on Windows: 191 `blackwall_add_test` names plus 3 literal `add_test(NAME ...)` blocks, counting `test_xgamesave_persistence` from `#566`, `test_guest_cpu_topology` from `#579`, `test_warm_cache_coverage` from `#584`, `test_playability_verifier` from `#562` and `test_settings_catalog` from `#587`; this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive` for a head total of 196; the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -12,8 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **195/195** on
-> this branch over `main` at `a682ab8` (`main` at `a682ab8` registers 193 CTest targets on Windows: 190 `blackwall_add_test` names plus 3 literal `add_test(NAME ...)` blocks, counting `test_xgamesave_persistence` from `#566`, `test_guest_cpu_topology` from `#579`, `test_warm_cache_coverage` from `#584` and `test_playability_verifier` from `#562`, with the remaining stage PRs adding no CTest target, and this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 194/195).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **196/196** on
+> this branch over `main` at `df1b69f` (`main` at `df1b69f` registers 194 CTest targets on Windows: 191 `blackwall_add_test` names plus 3 literal `add_test(NAME ...)` blocks, counting `test_xgamesave_persistence` from `#566`, `test_guest_cpu_topology` from `#579`, `test_warm_cache_coverage` from `#584`, `test_playability_verifier` from `#562` and `test_settings_catalog` from `#587`, with the remaining stage PRs adding no CTest target, and this branch adds `test_boot_mode_defaults` and `test_boot_default_interactive`; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 195/196).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81
