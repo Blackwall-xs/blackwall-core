@@ -65,6 +65,11 @@ struct WarmupSummary {
     // The shaders translated, and the bytes they produced.
     uint64_t shaders_translated = 0;
     uint64_t translated_bytes = 0;
+    // Issue #564: how many of the shaders translated named at least one
+    // unlowered RDNA2 form, so a warm-up reports them beside the counters it
+    // already carries instead of leaving a partial lowering silent. The forms
+    // themselves are logged by the translation, one line per program.
+    uint64_t shaders_with_unsupported_opcodes = 0;
     // F29: the per-PSO blob files the warm-up kept and pruned, so a run reports
     // what a driver update did to the cache rather than silently rewriting it.
     uint64_t pso_blobs_pruned = 0;

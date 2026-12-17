@@ -629,6 +629,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_TRACE_AV", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRIM_DRIVER_CACHE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_UAV_WRITEBACK", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #564 sets the lift's unsupported-opcode option, which is folded
+        // into the lift key, so changing this switch invalidates cached
+        // translations of a program that uses an unlowered form.
+        {"BLACKWALL_UNSUPPORTED_OPCODE_POLICY", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_VRAM_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},
