@@ -4,7 +4,7 @@ title: GTA VI title bring-up and testing
 track: core
 stage: 4
 status: open
-issue: 91
+issue: 274
 blocked_by: [N10]
 requires_gates: []
 feeds_gates: []
@@ -19,6 +19,18 @@ adrs: []
 ## What to build
 
 Run the first title (GTA VI) end-to-end through the Blackwall runner and measure fidelity and reach per title. This is the Stage 4 gate: "Measured per title." The title lives at `<game folder>` and must not be read, copied, or included in any repository.
+
+## Status
+
+Open as of 2026-12-17. The live state is tracked by
+[#274](https://github.com/Blackwall-xs/blackwall-core/issues/274) (reach a first frame),
+[#275](https://github.com/Blackwall-xs/blackwall-core/issues/275) (30 fps on a discrete AMD GPU),
+[#354](https://github.com/Blackwall-xs/blackwall-core/issues/354) (bounded loop counters in the RDNA2
+DXIL emitter) and [#421](https://github.com/Blackwall-xs/blackwall-core/issues/421) (guest-internal
+workstream on the first-frame path). The pre-fold `issue: 91` belonged to an unrelated change merged
+in the core repository and was not this task. The last recorded run is
+[`docs/TITLE_BRINGUP.md`](../../../TITLE_BRINGUP.md) (2026-12-08): no frame was reached. The
+acceptance criteria below stay unchecked.
 
 ## Scope
 

@@ -145,12 +145,13 @@ repository is public, so no invitation is needed.
    status (the committed status artifacts are exactly what `python
    tools/generate_status.py` produces, and every document quotes the opcode figure,
    CTest baseline and AAA readiness total the Tier 3 tracker carries). After you open
-   the pull request, `.github/workflows/ci.yml` runs `gates` (G1-G4 on
-   `ubuntu-latest`), `build-and-test` (the Release configure, build and full `ctest`
-   run above on `windows-latest`), `stage4-bench` (the Stage 4 bench report),
-   `cpu-shader-linux` (the RDNA2 CPU smoke host test) and `xmem-mapping-linux` (the
-   mapping engine target on `ubuntu-latest`). The `protect-main` ruleset requires
-   the `gates`, `build-and-test`, `stage4-bench` and `xmem-mapping-linux` checks.
+   the pull request, `.github/workflows/ci.yml` runs `gates` (display name `Gates
+   G1-G4`; G1-G4 on `ubuntu-latest`), `build-and-test` (the Release configure, build
+   and full `ctest` run above on `windows-latest`), `stage4-bench` (display name
+   `Stage 4 bench report`), `cpu-shader-linux` (the RDNA2 CPU host tests) and
+   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`). The
+   `protect-main` ruleset requires four checks, by their display names: `Gates
+   G1-G4`, `build-and-test`, `Stage 4 bench report` and `xmem-mapping-linux`.
 
 ## Architecture Overview
 

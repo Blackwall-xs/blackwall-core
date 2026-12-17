@@ -2,6 +2,17 @@
 
 Last Updated: 2026-12-08
 
+> **Status note (2026-12-17): still open.** This page records the 2026-12-08 run and
+> is kept as it was measured. Title bring-up (N11) is still open, tracked by
+> [#274](https://github.com/Blackwall-xs/blackwall-core/issues/274) (reach a first
+> frame), [#275](https://github.com/Blackwall-xs/blackwall-core/issues/275) (30 fps on
+> a discrete AMD GPU), [#354](https://github.com/Blackwall-xs/blackwall-core/issues/354)
+> (bounded loop counters in the RDNA2 DXIL emitter) and
+> [#421](https://github.com/Blackwall-xs/blackwall-core/issues/421) (guest-internal
+> workstream on the first-frame path). No title boots to a frame today, and the
+> blocker recorded below ([#130](https://github.com/Blackwall-xs/blackwall-core/issues/130))
+> stands until a run with the boot trace on is recorded here.
+
 This is the record of the first run of a commercial title through the runner, the
 Stage 4 gate's evidence file ("measured per title"). It states what the runner did,
 what it measured, and what stopped it. **The title does not boot to a frame**: it

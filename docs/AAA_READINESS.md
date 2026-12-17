@@ -1,9 +1,7 @@
 # Blackwall — AAA Title Readiness Tracker (0% → 100%)
 
 **Updated:** 2026-12-17  
-**Base Branch:** `main` at `b82fdd0` (the branch this refresh is measured on; earlier refreshes are recorded in the session log below)  
-**Current Overall Progress:** **100.0%** (weighted across non-GPU foundation + GPU/shader rendering stack)  
-**Test Baseline:** **189/189** CTest tests passing (`100%` with `BLACKWALL_PREFER_WARP=1`; `main` at `b82fdd0` registers 188 CTest targets, 187 at `66bb327` plus `test_i532_warm_manifest`, and this branch adds `test_i531_view_heap_clamp`, MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`; without WARP the known `test_d3d12_spill_arena` driver fault is the one failure on this host, 188/189); no commercial title runs are scored
+**Base Branch:** `main` at `b75ac9d` (the commit this refresh is measured on; earlier refreshes are recorded in the session log below) **Current Overall Progress:** **100.0%** (weighted across non-GPU foundation + GPU/shader rendering stack; this figure counts API and scaffolding coverage exercised by the synthetic tests, not titles that run) **Test Baseline:** **189/189** CTest tests passing (`100%` with `BLACKWALL_PREFER_WARP=1`; `main` at `b75ac9d`, with the `n/view-heap-limit-clamp`, `n/warm-pipeline-manifest` and pure-CPU-label stages merged; MSVC x64 + Ninja Release build with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`, then `ctest --test-dir build --output-on-failure`; without WARP the known `test_d3d12_spill_arena` driver fault is the one failure on this host, 188/189); no commercial title runs are scored
 **Reference Material:** none in this tree — behaviour is established from the ISA and API documentation, our own runs and retail-data test vectors (see `CONTRIBUTING.md` §4)
 
 > **What the percentages cover, and what they do not.** Every phase below scores
