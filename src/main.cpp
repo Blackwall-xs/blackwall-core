@@ -20,6 +20,7 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/preflight_doctor.h"
 #include "blackwall/runtime/settings_catalog.h"
 #include "blackwall/runtime/emulator.h"
@@ -127,6 +128,30 @@ int main(int argc, char** argv) {
     }
 
     const std::string cmd = argv[1];
+    if (cmd == "boot") {
+        // Issue #646: the console address space ranges are reserved here, at
+        // process entry, before the package is opened and before any window,
+        // device or pipe is created. The in-process answer reads the flags and
+        // the environment the boot resolver reads; a title profile that turns
+        // in-process off is seen when the boot resolves, and the reservation is
+        // released before the child process is created.
+        bool explicit_in_process = false;
+        bool explicit_child = false;
+        std::string mode;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--in-process") {
+                explicit_in_process = true;
+            } else if (arg == "--child-process" || arg == "--no-in-process") {
+                explicit_child = true;
+            } else if (arg == "--mode" && i + 1 < argc) {
+                mode = argv[++i];
+            }
+        }
+        const bool in_process = blackwall::runtime::EntrySelectsInProcessFromEnvironment(
+            explicit_in_process, explicit_child, mode);
+        blackwall::runtime::ReserveConsoleRangesAtEntry(in_process);
+    }
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
         std::cout << blackwall::kVersionBanner << "\n";
         return 0;
@@ -756,6 +781,9 @@ int main(int argc, char** argv) {
         }
         blackwall::Emulator emu(cfg);
         auto st = emu.BootPackage(argv[2]);
+        // Issue #646: a range still held after the run is given back here; an
+        // unarmed or child-process run has nothing to release.
+        blackwall::runtime::ReleaseAllConsoleRanges();
         if (!st.ok()) {
             std::cerr << "[boot] Error: " << st.message << "\n";
             return 1;
