@@ -1708,15 +1708,16 @@ uint32_t ShimHostDescriptorLimit() {
 }
 
 #if defined(_WIN32)
-// Issue #531: the null view one slot of a shader-visible host heap holds. A
-// heap made at the probed view-heap limit reserves its last slot as the null
-// slot and this writes it once, so a view index the emitter clamped to the
-// null slot reads a null view instead of a handle outside the heap. The null
-// CBV `{0, 0}` is what a clamped CBV read returns; a shader that reads the
-// null slot as an SRV or UAV is unproven on a device, because a driver may
-// validate the null type against the declared one (F56 records that check).
-void WriteNullHostDescriptorSlot(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
-                                 D3D12_CPU_DESCRIPTOR_HANDLE target) {
+// Issue #531 and #583: the typed null view one slot of a shader-visible host
+// heap holds for `kind`. F56 remembered the type a recycled UAV slot held; the
+// side table of issue #583 widens that to every descriptor kind, and both the
+// reserved null bank and a recycled slot are cleared with the typed null of
+// the kind they held, so a driver that validates a null view against the
+// shader's declared type accepts it. Unknown and ConstantBuffer share the null
+// CBV `{0, 0}` fallback.
+void WriteTypedNullHostDescriptorSlot(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
+                                      blackwall::gpu::DescriptorSlotKind kind,
+                                      D3D12_CPU_DESCRIPTOR_HANDLE target) {
     if (device == nullptr) return;
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
         D3D12_SAMPLER_DESC d{};
@@ -1727,11 +1728,108 @@ void WriteNullHostDescriptorSlot(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYP
         d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         d.MaxLOD = 0.0f;
         device->CreateSampler(&d, target);
-    } else {
-        D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
-        d.BufferLocation = 0;
-        d.SizeInBytes = 0;
-        device->CreateConstantBufferView(&d, target);
+        return;
+    }
+    using blackwall::gpu::DescriptorSlotKind;
+    switch (kind) {
+        case DescriptorSlotKind::ShaderResource: {
+            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+            d.Format = DXGI_FORMAT_R32_UINT;
+            d.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Buffer.NumElements = 0;
+            device->CreateShaderResourceView(nullptr, &d, target);
+            break;
+        }
+        case DescriptorSlotKind::UnorderedAccessFloat:
+        case DescriptorSlotKind::UnorderedAccessUint:
+        case DescriptorSlotKind::UnorderedAccessRaw: {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
+            d.Format = kind == DescriptorSlotKind::UnorderedAccessFloat
+                           ? DXGI_FORMAT_R32_FLOAT
+                           : kind == DescriptorSlotKind::UnorderedAccessUint
+                                 ? DXGI_FORMAT_R32_UINT
+                                 : DXGI_FORMAT_R32_TYPELESS;
+            d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            d.Buffer.NumElements = 0;
+            // A raw UAV (R32_TYPELESS) is only a legal descriptor with the raw
+            // flag set; the runtime removes the device for one without it.
+            if (kind == DescriptorSlotKind::UnorderedAccessRaw) {
+                d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            }
+            device->CreateUnorderedAccessView(nullptr, nullptr, &d, target);
+            break;
+        }
+        default: {  // ConstantBuffer and the Unknown fallback share the null CBV
+            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
+            d.BufferLocation = 0;
+            d.SizeInBytes = 0;
+            device->CreateConstantBufferView(&d, target);
+            break;
+        }
+    }
+}
+
+// Issue #583: writes the reserved typed null bank at the top of a mirrored host
+// heap once when the heap is made. The mirror pools the slots before the bank
+// (`DescriptorFirstNullSlot`), so no console descriptor is placed in one. A
+// sampler heap reserves the same bank and writes only its generic point
+// sampler, which is the slot a sampler access clamps to.
+void WriteNullDescriptorBank(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
+                             D3D12_CPU_DESCRIPTOR_HANDLE heap_start, uint32_t increment,
+                             uint32_t limit) {
+    if (device == nullptr || increment == 0) return;
+    using blackwall::gpu::DescriptorSlotKind;
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = heap_start;
+        h.ptr += static_cast<SIZE_T>(
+                     blackwall::gpu::DescriptorNullSlotForKind(limit,
+                                                                DescriptorSlotKind::Sampler)) *
+                 increment;
+        WriteTypedNullHostDescriptorSlot(device, type, DescriptorSlotKind::Sampler, h);
+        return;
+    }
+    static constexpr DescriptorSlotKind kBankKinds[blackwall::gpu::kDescriptorNullBankSlots] = {
+        DescriptorSlotKind::ConstantBuffer,
+        DescriptorSlotKind::ShaderResource,
+        DescriptorSlotKind::UnorderedAccessFloat,
+        DescriptorSlotKind::UnorderedAccessUint,
+        DescriptorSlotKind::UnorderedAccessRaw,
+    };
+    for (const DescriptorSlotKind kind : kBankKinds) {
+        D3D12_CPU_DESCRIPTOR_HANDLE h = heap_start;
+        h.ptr +=
+            static_cast<SIZE_T>(blackwall::gpu::DescriptorNullSlotForKind(limit, kind)) *
+            increment;
+        WriteTypedNullHostDescriptorSlot(device, type, kind, h);
+    }
+}
+
+// Issue #583: the format family a UAV null is typed with: the float formats the
+// shim already classified as float, the typeless formats and a structure
+// stride as raw, everything else as uint. A DXGI_FORMAT_UNKNOWN descriptor is
+// the raw form, as the raw console UAV path already wrote it under F56.
+blackwall::gpu::DescriptorSlotKind UavSlotKindOfFormat(uint32_t format,
+                                                       uint32_t structure_stride,
+                                                       uint32_t view_dimension) {
+    using blackwall::gpu::DescriptorSlotKind;
+    if (structure_stride != 0u ||
+        format == static_cast<uint32_t>(DXGI_FORMAT_UNKNOWN) ||
+        format == static_cast<uint32_t>(DXGI_FORMAT_R32_TYPELESS) ||
+        view_dimension == D3D12XBOX_CONSOLE_VIEW_RAW_BUFFER) {
+        return DescriptorSlotKind::UnorderedAccessRaw;
+    }
+    switch (static_cast<DXGI_FORMAT>(format)) {
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32G32_FLOAT:
+        case DXGI_FORMAT_R32G32B32_FLOAT:
+        case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        case DXGI_FORMAT_R16_FLOAT:
+        case DXGI_FORMAT_R16G16_FLOAT:
+        case DXGI_FORMAT_R16G16B16A16_FLOAT:
+            return DescriptorSlotKind::UnorderedAccessFloat;
+        default:
+            return DescriptorSlotKind::UnorderedAccessUint;
     }
 }
 #endif
@@ -2455,24 +2553,17 @@ bool FindMirroredHeapForHandle(D3D12_CPU_DESCRIPTOR_HANDLE handle,
 // write that follows replaces it whole.
 void ClearRecycledHeapSlots(XboxD3D12DescriptorHeapProxy& heap, uint32_t except_slot) {
     if (!heap.mirror || !heap.pc_heap || !heap.native_device) return;
-    const std::vector<uint32_t> clears = heap.mirror->TakeClears();
-    for (uint32_t host_slot : clears) {
-        if (host_slot == except_slot) continue;
+    const std::vector<blackwall::gpu::DescriptorSlotClear> clears =
+        heap.mirror->TakeSlotClears();
+    for (const blackwall::gpu::DescriptorSlotClear& clear : clears) {
+        if (clear.host_slot == except_slot) continue;
         D3D12_CPU_DESCRIPTOR_HANDLE target = heap.cpu_start;
-        target.ptr += static_cast<SIZE_T>(host_slot) * heap.increment;
-        if (heap.orig_desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-            D3D12_SAMPLER_DESC d{};
-            d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-            d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-            d.MaxLOD = 0.0f;
-            heap.native_device->CreateSampler(&d, target);
-        } else {
-            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
-            heap.native_device->CreateConstantBufferView(&d, target);
-        }
+        target.ptr += static_cast<SIZE_T>(clear.host_slot) * heap.increment;
+        // Issue #583: the clear is the typed null of the kind the slot held.
+        WriteTypedNullHostDescriptorSlot(heap.native_device,
+                                         static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(
+                                             heap.orig_desc.Type),
+                                         clear.kind, target);
     }
 }
 
@@ -2500,7 +2591,13 @@ std::vector<blackwall::gpu::d3d12x::DescriptorHeapSpan> MirroredDescriptorSpans(
 // F27: the host slot a console descriptor handle must be written at. False when
 // the pool had no unpinned slot to give, which is the only case the write is
 // refused in: a mirrored heap never writes over a window a binding still names.
-bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
+bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
+                                       XboxD3D12DescriptorHeapProxy** out_heap = nullptr,
+                                       uint32_t* out_console_slot = nullptr) {
+    if (out_heap != nullptr) *out_heap = nullptr;
+    if (out_console_slot != nullptr) {
+        *out_console_slot = blackwall::gpu::kInvalidDescriptorSlot;
+    }
     // A handle over a title-memory heap's record range names that record
     // memory, which no desktop descriptor write accepts; translate it into
     // the host heap slot the record maps to.
@@ -2516,7 +2613,21 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
     handle.ptr = heap->cpu_start.ptr +
                  static_cast<SIZE_T>(target.host_slot) * heap->increment;
     ClearRecycledHeapSlots(*heap, target.host_slot);
+    if (out_heap != nullptr) *out_heap = heap;
+    if (out_console_slot != nullptr) *out_console_slot = console_slot;
     return true;
+}
+
+// Issue #583: records a completed descriptor write into a mirrored heap: the
+// dirty mark and the slot's kind in the mirror's side table.
+void NoteMirroredSlotWrite(XboxD3D12DescriptorHeapProxy* heap, uint32_t console_slot,
+                           blackwall::gpu::DescriptorSlotKind kind) {
+    if (heap == nullptr || heap->mirror == nullptr ||
+        console_slot == blackwall::gpu::kInvalidDescriptorSlot) {
+        return;
+    }
+    heap->mirror->CommitWrite(console_slot);
+    heap->mirror->NoteSlotKind(console_slot, kind);
 }
 #endif  // _WIN32
 
@@ -15348,15 +15459,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     if (mirrored) {
         proxy->virtual_start =
             AllocateVirtualDescriptorBase(guest_desc->NumDescriptors, proxy->increment);
-        // Issue #531: the host heap's last slot is the null slot. The shim
-        // writes a null view there once and the mirror pools only the slots
-        // before it, so a view index the emitter clamped to the null slot
-        // reads a null view and no console descriptor is ever placed there.
-        const uint32_t null_slot = heap_plan.null_slot;
-        D3D12_CPU_DESCRIPTOR_HANDLE null_handle = proxy->cpu_start;
-        null_handle.ptr += static_cast<SIZE_T>(null_slot) * proxy->increment;
-        WriteNullHostDescriptorSlot(obj->pc_device, host_desc.Type, null_handle);
-        // The pool is the host slots before the null slot; the console keeps
+        // Issue #531 and #583: the top of the host heap is the reserved typed
+        // null bank. The shim writes every typed null view once and the mirror
+        // pools only the slots before the bank, so a view index the emitter
+        // clamped to a kind's null slot reads a null view of that type and no
+        // console descriptor is ever placed there.
+        WriteNullDescriptorBank(obj->pc_device, host_desc.Type, proxy->cpu_start,
+                                proxy->increment, heap_plan.host_descriptors);
+        // The pool is the host slots before the null bank; the console keeps
         // every slot it asked for and the mirror decides where each one lives.
         proxy->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
             guest_desc->NumDescriptors, heap_plan.pool_slots);
@@ -17293,9 +17403,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateConstantBufferView(
         D3D12_CONSTANT_BUFFER_VIEW_DESC resolved{};
         if (d) obj->ResolveConstantBufferView(*d, &resolved);
         // F27: a handle into a mirrored heap names a console slot, and the write
-        // goes to the host slot the mirror gave it.
-        if (TranslateMirroredDescriptorHandle(h)) {
+        // goes to the host slot the mirror gave it. Issue #583: the slot's kind
+        // is recorded in the mirror's side table.
+        XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+        uint32_t mirrored_slot = 0;
+        if (TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
             obj->pc_device->CreateConstantBufferView(d ? &resolved : nullptr, h);
+            NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                                  blackwall::gpu::DescriptorSlotKind::ConstantBuffer);
         }
     }
 #endif
@@ -17335,7 +17450,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         if (!IsKnownDescriptorHandle(h)) {
             return 0;
         }
-        if (!TranslateMirroredDescriptorHandle(h)) {
+        XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+        uint32_t mirrored_slot = 0;
+        if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
             return 0;  // the pool had no slot to give; the write is refused
         }
         // F27: a guest buffer view whose byte range runs past 4 GiB has no element
@@ -17352,6 +17469,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
             const uint64_t byte_size = static_cast<uint64_t>(d->Buffer.NumElements) * element_bytes;
             if (byte_offset + byte_size > blackwall::gpu::kMaxElementBufferViewBytes) {
                 WriteNullBufferSrv(obj->pc_device, static_cast<uint32_t>(d->Format), stride, h);
+                NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                                      blackwall::gpu::DescriptorSlotKind::ShaderResource);
                 return 0;
             }
         }
@@ -17489,6 +17608,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         } else {
             obj->pc_device->CreateShaderResourceView(pc_res, out, h);
         }
+        // Issue #583: the slot is recorded only after a view was written into
+        // it; the F71 refusal above returns before this and leaves the side
+        // table untouched for the slot the write did not replace.
+        NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                              blackwall::gpu::DescriptorSlotKind::ShaderResource);
     }
 #endif
     return 0;
@@ -17508,8 +17632,26 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
         if (!IsKnownDescriptorHandle(h)) {
             return 0;
         }
-        if (!TranslateMirroredDescriptorHandle(h)) {
+        XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+        uint32_t mirrored_slot = 0;
+        if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
             return 0;
+        }
+        // Issue #583: the UAV null kind the written description names travels
+        // into the side table, so its clear is the matching typed null UAV.
+        {
+            const auto* uav_desc =
+                reinterpret_cast<const D3D12_UNORDERED_ACCESS_VIEW_DESC*>(pDesc);
+            const bool uav_buffer =
+                uav_desc != nullptr && uav_desc->ViewDimension == D3D12_UAV_DIMENSION_BUFFER;
+            const uint32_t uav_format =
+                uav_desc != nullptr ? static_cast<uint32_t>(uav_desc->Format) : 0u;
+            const uint32_t uav_stride =
+                uav_buffer ? uav_desc->Buffer.StructureByteStride : 0u;
+            const uint32_t uav_dimension =
+                uav_buffer ? static_cast<uint32_t>(D3D12XBOX_CONSOLE_VIEW_BUFFER) : 0xFFFFFFFFu;
+            NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                                  UavSlotKindOfFormat(uav_format, uav_stride, uav_dimension));
         }
         // The same null-view rule the SRV path runs, through the one shared
         // classifier: a live, fully typed UAV description over a null
@@ -17633,10 +17775,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSampler(
         if (!IsKnownDescriptorHandle(h)) {
             return 0;
         }
-        if (!TranslateMirroredDescriptorHandle(h)) {
+        XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+        uint32_t mirrored_slot = 0;
+        if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
             return 0;
         }
         obj->pc_device->CreateSampler(reinterpret_cast<const D3D12_SAMPLER_DESC*>(pDesc), h);
+        NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                              blackwall::gpu::DescriptorSlotKind::Sampler);
     }
 #endif
     return 0;
@@ -17680,12 +17826,27 @@ bool ApplyBulkCopyPlan(ID3D12Device* device, const blackwall::gpu::d3d12x::BulkC
             one_dst.ptr += static_cast<SIZE_T>(k) * dst_increment;
             D3D12_CPU_DESCRIPTOR_HANDLE one_src = src;
             one_src.ptr += static_cast<SIZE_T>(k) * src_increment;
-            if (!TranslateMirroredDescriptorHandle(one_dst) ||
-                !TranslateMirroredDescriptorHandle(one_src)) {
+            XboxD3D12DescriptorHeapProxy* dst_heap = nullptr;
+            XboxD3D12DescriptorHeapProxy* src_heap = nullptr;
+            uint32_t dst_slot = 0;
+            uint32_t src_slot = 0;
+            if (!TranslateMirroredDescriptorHandle(one_dst, &dst_heap, &dst_slot) ||
+                !TranslateMirroredDescriptorHandle(one_src, &src_heap, &src_slot)) {
                 g_descriptor_copy_refusals.fetch_add(1, std::memory_order_relaxed);
                 return false;
             }
             device->CopyDescriptorsSimple(1, one_dst, one_src, pc_type);
+            // Issue #583: a copy carries the source slot's kind to the mirrored
+            // destination; a source that is not a mirrored slot clears a stale
+            // kind rather than keeping the previous occupant's type.
+            if (dst_heap != nullptr && dst_heap->mirror != nullptr) {
+                dst_heap->mirror->CommitWrite(dst_slot);
+                const blackwall::gpu::DescriptorSlotKind copied_kind =
+                    (src_heap != nullptr && src_heap->mirror != nullptr)
+                        ? src_heap->mirror->SlotKind(src_slot)
+                        : blackwall::gpu::DescriptorSlotKind::Unknown;
+                dst_heap->mirror->NoteSlotKind(dst_slot, copied_kind);
+            }
         }
         g_descriptor_copy_staged.fetch_add(segment.count, std::memory_order_relaxed);
     }
@@ -20693,7 +20854,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     // nothing is written and the host is not asked to write over memory it
     // does not own.
     if (!IsKnownDescriptorHandle(h)) return 0;
-    if (!TranslateMirroredDescriptorHandle(h)) return 0;
+    XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+    uint32_t mirrored_slot = 0;
+    if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) return 0;
     // The stand-in until the console sampler block is decoded: linear wrap,
     // the least surprising filter a title's fallback texture path expects.
     D3D12_SAMPLER_DESC desc{};
@@ -20706,6 +20869,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     desc.MinLOD = 0.0f;
     desc.MaxLOD = D3D12_FLOAT32_MAX;
     obj->pc_device->CreateSampler(&desc, h);
+    // Issue #583: a sampler written through the Xbox sampler entry is recorded
+    // like the console sampler write, so the side table does not read stale.
+    NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                          blackwall::gpu::DescriptorSlotKind::Sampler);
     return 0;
 #else
     (void)pDesc; (void)record;
@@ -23847,22 +24014,12 @@ static void ReleaseBindingWindow(D3D12XsDeviceState& dev, RootParameterBinding& 
     ID3D12Device* native_dev = NativeDeviceOf(dev);
     if (!heap.native || !native_dev) return;
     const D3D12_CPU_DESCRIPTOR_HANDLE start = heap.native->GetCPUDescriptorHandleForHeapStart();
-    for (uint32_t host_slot : heap.mirror->TakeClears()) {
+    const auto heap_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap.desc.Type);
+    for (const blackwall::gpu::DescriptorSlotClear& clear : heap.mirror->TakeSlotClears()) {
         D3D12_CPU_DESCRIPTOR_HANDLE target = start;
-        target.ptr += static_cast<SIZE_T>(host_slot) * heap.increment;
-        if (static_cast<uint32_t>(heap.desc.Type) == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-            D3D12_SAMPLER_DESC d{};
-            d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-            d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-            d.MaxLOD = 0.0f;
-            native_dev->CreateSampler(&d, target);
-        } else {
-            D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
-            native_dev->CreateConstantBufferView(&d, target);
-        }
+        target.ptr += static_cast<SIZE_T>(clear.host_slot) * heap.increment;
+        // Issue #583: the clear is the typed null of the kind the slot held.
+        WriteTypedNullHostDescriptorSlot(native_dev, heap_type, clear.kind, target);
     }
 #else
     (void)dev;
@@ -24321,8 +24478,9 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     auto* heap = const_cast<XboxD3D12DescriptorHeapProxy*>(
         static_cast<const XboxD3D12DescriptorHeapProxy*>(guest_heap));
     out_stats->ConsoleSlots = heap->orig_desc.NumDescriptors;
-    // Issue #531: a mirrored heap's host slots are the mirror's pool (limit - 1),
-    // not the host heap's count, which also carries the reserved null slot.
+    // Issue #531 and #583: a mirrored heap's host slots are the mirror's pool
+    // (limit - the reserved typed null bank), not the host heap's count, which
+    // also carries the bank.
     out_stats->HostSlots = heap->mirror ? heap->mirror->host_slots() : heap->host_descriptors;
     if (!heap->mirror) {
         return 0;
@@ -24338,6 +24496,12 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     out_stats->WindowsRefused = counters.windows_refused;
     out_stats->PeakHostSlots = counters.peak_host_slots;
     out_stats->HostSlotsInUse = counters.host_slots_in_use;
+    out_stats->ResourcesRetained = counters.resources_retained;
+    out_stats->ResourcesReleased = counters.resources_released;
+    out_stats->SlotsRetired = counters.slots_retired;
+    out_stats->DelayedRecycles = counters.delayed_recycles;
+    out_stats->KindUpdates = counters.kind_updates;
+    out_stats->KindClears = counters.kind_clears;
     return 0;
 #else
     return -3;
@@ -24448,14 +24612,12 @@ int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
                                   : D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         entry->increment = native_dev->GetDescriptorHandleIncrementSize(inc_type);
         if (mirrored) {
-            // Issue #531: the host heap's last slot is the null slot, written
-            // once with a null view and kept out of the mirror's pool, exactly
-            // as the COM heap path above reserves it.
-            const uint32_t null_slot = heap_plan.null_slot;
-            D3D12_CPU_DESCRIPTOR_HANDLE null_handle =
-                entry->native->GetCPUDescriptorHandleForHeapStart();
-            null_handle.ptr += static_cast<SIZE_T>(null_slot) * entry->increment;
-            WriteNullHostDescriptorSlot(native_dev, hdesc.Type, null_handle);
+            // Issue #531 and #583: the typed null bank at the top of the host
+            // heap, written once and kept out of the mirror's pool, exactly as
+            // the COM heap path above reserves it.
+            WriteNullDescriptorBank(native_dev, hdesc.Type,
+                                    entry->native->GetCPUDescriptorHandleForHeapStart(),
+                                    entry->increment, heap_plan.host_descriptors);
             entry->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
                 desc->NumDescriptors, heap_plan.pool_slots);
         }
@@ -24640,77 +24802,27 @@ static bool LookupResourceRange(D3D12XsDeviceState& dev,
 }
 
 #if defined(_WIN32)
-// F9: the host slots the mirror recycled, cleared before anything new is written
-// into them. A recycled descriptor must not keep a view of a resource that may
-// already be gone, so it is replaced with a null one: a constant-buffer view of
-// no bytes for a view heap, and a point sampler for a sampler heap. The slot the
-// caller is about to write is skipped, because the write that follows replaces
-// it whole.
+// F9 and #583: the host slots the mirror recycled, cleared before anything new
+// is written into them. A recycled descriptor must not keep a view of a
+// resource that may already be gone, so it is replaced with the typed null of
+// the kind the slot held, carried in the clear the mirror reported (the side
+// table entry itself was already cleared at the recycle). The slot the caller
+// is about to write is skipped, because the write that follows replaces it
+// whole.
 static void ClearRecycledDescriptorSlots(ID3D12Device* native_dev,
                                          DescriptorHeapEntry& heap,
                                          uint32_t except_slot) {
     if (!heap.mirror || !heap.native || !native_dev) return;
-    const std::vector<uint32_t> clears = heap.mirror->TakeClears();
+    const std::vector<blackwall::gpu::DescriptorSlotClear> clears =
+        heap.mirror->TakeSlotClears();
     if (clears.empty()) return;
     const D3D12_CPU_DESCRIPTOR_HANDLE start = heap.native->GetCPUDescriptorHandleForHeapStart();
-    for (uint32_t host_slot : clears) {
-        if (host_slot == except_slot) continue;
+    const auto heap_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap.desc.Type);
+    for (const blackwall::gpu::DescriptorSlotClear& clear : clears) {
+        if (clear.host_slot == except_slot) continue;
         D3D12_CPU_DESCRIPTOR_HANDLE handle = start;
-        handle.ptr += static_cast<SIZE_T>(host_slot) * heap.increment;
-        if (heap.desc.Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-            D3D12_SAMPLER_DESC d{};
-            d.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-            d.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            d.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-            d.MaxLOD = 0.0f;
-            native_dev->CreateSampler(&d, handle);
-        } else {
-            const auto null_kind = heap.mirror->NullKindForHostSlot(host_slot);
-            switch (null_kind) {
-                case blackwall::gpu::DescriptorUavKind::Float: {
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-                    d.Format = DXGI_FORMAT_R32_FLOAT;
-                    d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                    d.Buffer.FirstElement = 0;
-                    d.Buffer.NumElements = 0;
-                    d.Buffer.StructureByteStride = 0;
-                    d.Buffer.CounterOffsetInBytes = 0;
-                    native_dev->CreateUnorderedAccessView(nullptr, nullptr, &d, handle);
-                    break;
-                }
-                case blackwall::gpu::DescriptorUavKind::Uint: {
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-                    d.Format = DXGI_FORMAT_R32_UINT;
-                    d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                    d.Buffer.FirstElement = 0;
-                    d.Buffer.NumElements = 0;
-                    d.Buffer.StructureByteStride = 0;
-                    d.Buffer.CounterOffsetInBytes = 0;
-                    native_dev->CreateUnorderedAccessView(nullptr, nullptr, &d, handle);
-                    break;
-                }
-                case blackwall::gpu::DescriptorUavKind::RawBuffer: {
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC d{};
-                    d.Format = DXGI_FORMAT_R32_TYPELESS;
-                    d.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                    d.Buffer.FirstElement = 0;
-                    d.Buffer.NumElements = 0;
-                    d.Buffer.StructureByteStride = 0;
-                    d.Buffer.CounterOffsetInBytes = 0;
-                    native_dev->CreateUnorderedAccessView(nullptr, nullptr, &d, handle);
-                    break;
-                }
-                default: {
-                    D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
-                    d.BufferLocation = 0;
-                    d.SizeInBytes = 0;
-                    native_dev->CreateConstantBufferView(&d, handle);
-                    break;
-                }
-            }
-        }
+        handle.ptr += static_cast<SIZE_T>(clear.host_slot) * heap.increment;
+        WriteTypedNullHostDescriptorSlot(native_dev, heap_type, clear.kind, handle);
     }
 }
 #endif
@@ -24767,8 +24879,34 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
     switch (decoded.kind) {
         case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer: {
             D3D12_CONSTANT_BUFFER_VIEW_DESC d{};
-            d.BufferLocation = plan.cbv.buffer_location;
-            d.SizeInBytes = plan.cbv.size_in_bytes;
+            // A console constant buffer view names a console address, which is
+            // not a host GPU address. When the address falls inside a host
+            // resource registered through D3D12XboxRegisterResourceRange the
+            // view is placed on that resource's own GPU address, clamped to the
+            // bytes the resource has left there. An address no host resource
+            // backs becomes the canonical null CBV, the same view the COM
+            // CreateConstantBufferView path serves (I295); the debug layer
+            // fails the process on a CBV naming an unmapped GPU address.
+            void* cbv_resource = nullptr;
+            uint64_t cbv_offset = 0;
+            if (LookupResourceRange(dev, decoded.address, cbv_resource, cbv_offset) &&
+                cbv_resource != nullptr) {
+                auto* host_buffer = static_cast<ID3D12Resource*>(cbv_resource);
+                const D3D12_RESOURCE_DESC host_desc = host_buffer->GetDesc();
+                const uint64_t host_va = host_buffer->GetGPUVirtualAddress();
+                if (host_va != 0 && host_desc.Width > cbv_offset) {
+                    uint64_t size = plan.cbv.size_in_bytes;
+                    const uint64_t remaining = host_desc.Width - cbv_offset;
+                    if (size > remaining) size = remaining;
+                    size -= size % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+                    const uint64_t location = host_va + cbv_offset;
+                    if (size >= D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT &&
+                        location % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0u) {
+                        d.BufferLocation = location;
+                        d.SizeInBytes = static_cast<uint32_t>(size);
+                    }
+                }
+            }
             native_dev->CreateConstantBufferView(&d, handle);
             break;
         }
@@ -24828,6 +24966,11 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
             d.Buffer.NumElements = plan.buffer.num_elements;
             d.Buffer.StructureByteStride = plan.buffer.structure_stride;
             d.Buffer.CounterOffsetInBytes = 0;
+            // Issue #583: a raw UAV (R32_TYPELESS) is only legal with the raw
+            // flag set; the runtime removes the device for one without it.
+            if (IsRawBufferDimension(inputs.view_dimension)) {
+                d.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            }
             native_dev->CreateUnorderedAccessView(view_resource, nullptr, &d, handle);
             break;
         }
@@ -24837,31 +24980,29 @@ static int32_t WritePlannedConsoleView(D3D12XsDeviceState& dev,
     if (heap.mirror) {
         heap.mirror->CommitWrite(entry);
         // F56: record the resource and null kind for retention and typed clearing.
+        // Issue #583: record the slot's kind in the side table first, so a
+        // clear or a computed-index read selects the right typed null view.
         uint64_t resource_token = blackwall::gpu::kNoKeptDescriptorResource;
-        blackwall::gpu::DescriptorUavKind null_kind = blackwall::gpu::DescriptorUavKind::None;
-        if (decoded.kind == blackwall::gpu::ConsoleDescriptorKind::kUnorderedAccess) {
-            resource_token = resource ? reinterpret_cast<uint64_t>(resource) : blackwall::gpu::kNoKeptDescriptorResource;
-            if (IsRawBufferDimension(inputs.view_dimension)) {
-                null_kind = blackwall::gpu::DescriptorUavKind::RawBuffer;
-            } else {
-                DXGI_FORMAT fmt = static_cast<DXGI_FORMAT>(inputs.dxgi_format);
-                // Heuristic: float formats vs uint formats.
-                if (fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R32G32_FLOAT ||
-                    fmt == DXGI_FORMAT_R32G32B32_FLOAT || fmt == DXGI_FORMAT_R32G32B32A32_FLOAT ||
-                    fmt == DXGI_FORMAT_R16_FLOAT || fmt == DXGI_FORMAT_R16G16_FLOAT ||
-                    fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) {
-                    null_kind = blackwall::gpu::DescriptorUavKind::Float;
-                } else {
-                    null_kind = blackwall::gpu::DescriptorUavKind::Uint;
-                }
-            }
-        } else if (decoded.kind == blackwall::gpu::ConsoleDescriptorKind::kShaderResource) {
-            // SRV slots are cleared as CBV/SRV (None kind).
-            null_kind = blackwall::gpu::DescriptorUavKind::None;
-        } else {
-            null_kind = blackwall::gpu::DescriptorUavKind::None;
+        blackwall::gpu::DescriptorSlotKind slot_kind = blackwall::gpu::DescriptorSlotKind::Unknown;
+        switch (decoded.kind) {
+            case blackwall::gpu::ConsoleDescriptorKind::kConstantBuffer:
+                slot_kind = blackwall::gpu::DescriptorSlotKind::ConstantBuffer;
+                break;
+            case blackwall::gpu::ConsoleDescriptorKind::kShaderResource:
+                slot_kind = blackwall::gpu::DescriptorSlotKind::ShaderResource;
+                break;
+            case blackwall::gpu::ConsoleDescriptorKind::kUnorderedAccess:
+                resource_token = resource ? reinterpret_cast<uint64_t>(resource)
+                                          : blackwall::gpu::kNoKeptDescriptorResource;
+                slot_kind = UavSlotKindOfFormat(inputs.dxgi_format, inputs.element_stride,
+                                                inputs.view_dimension);
+                break;
+            default:
+                break;
         }
-        heap.mirror->NoteBinding(entry, resource_token, null_kind);
+        heap.mirror->NoteSlotKind(entry, slot_kind);
+        heap.mirror->NoteBinding(entry, resource_token,
+                                 blackwall::gpu::DescriptorUavKindOfSlotKind(slot_kind));
     }
     heap.write_generation += 1;
     return 0;
@@ -25152,7 +25293,13 @@ int32_t D3D12XboxWriteConsoleSampler(
     }
     if (heap.mirror) ClearRecycledDescriptorSlots(native_dev, heap, host_entry);
     native_dev->CreateSampler(&d, handle);
-    if (heap.mirror) heap.mirror->CommitWrite(descriptor_index);
+    if (heap.mirror) {
+        heap.mirror->CommitWrite(descriptor_index);
+        // Issue #583: a sampler slot records its kind, so a recycle clears it
+        // with the null sampler and the side table never reads stale.
+        heap.mirror->NoteSlotKind(descriptor_index,
+                                  blackwall::gpu::DescriptorSlotKind::Sampler);
+    }
     // A sampler table bound from this heap is re-resolved before the next draw.
     heap.write_generation += 1;
     return 0;

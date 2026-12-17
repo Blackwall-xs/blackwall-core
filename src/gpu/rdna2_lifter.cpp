@@ -3141,14 +3141,32 @@ Status LiftRdna2ToDxil(
                     ? mod.EmitCall(b, ensure_wave_read_first(), {mod.I32(118u), lane_index})
                     : lane_index;
             // Issue #531: the lane's heap index is computed at run time, so it
-            // is clamped to the heap's null slot: an index past the heap reads
-            // a null view instead of an out-of-bounds handle. The effective
-            // limit is a ceiling the shim holds every shader-visible heap to,
-            // and `view_heap.limit` floors at 64, so the clamp is unconditional
-            // here.
+            // is clamped to the heap's null bank: an index past the pool reads
+            // a null view instead of an out-of-bounds handle. Issue #583: the
+            // bank holds one null slot per descriptor kind, and the clamp
+            // selects the slot of the kind this access declares (a null SRV, a
+            // typed UAV null, a null CBV or a null sampler), so the read
+            // returns a null view of the right type. A UAV the program states
+            // no metadata for answers Unknown, which is issue #531's generic
+            // null slot. The effective limit is a ceiling the shim holds every
+            // shader-visible heap to, and `view_heap.limit` floors at 64, so
+            // the clamp is unconditional here.
+            blackwall::gpu::DescriptorAccessShape access{};
+            access.resource_class = kind;
+            if (meta != nullptr) {
+                access.has_metadata = true;
+                access.element_type = meta->element_type;
+                access.dxil_kind = meta->dxil_kind;
+                access.stride = meta->stride;
+            }
+            const blackwall::gpu::DescriptorSlotKind null_kind =
+                blackwall::gpu::DescriptorSlotKindForAccess(access);
             const dxil::V inside =
-                mod.EmitCmp(b, dxil::pred::kUltI, index, mod.I32(view_heap.null_slot));
-            index = mod.EmitSelect(b, inside, index, mod.I32(view_heap.null_slot));
+                mod.EmitCmp(b, dxil::pred::kUltI, index,
+                            mod.I32(blackwall::gpu::DescriptorFirstNullSlot(view_heap.limit)));
+            index = mod.EmitSelect(
+                b, inside, index,
+                mod.I32(blackwall::gpu::DescriptorNullSlotForKind(view_heap.limit, null_kind)));
             ++view_index_clamps;
             const dxil::V h = mod.EmitCall(b, ensure_create_handle_from_heap(),
                                            {mod.I32(218), index, mod.Bool(sampler),

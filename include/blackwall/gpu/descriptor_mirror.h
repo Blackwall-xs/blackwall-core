@@ -82,18 +82,21 @@ inline constexpr uint32_t kMinHostDescriptorPool = 64u;
 // The effective limit is a ceiling on every shader-visible host view heap: a
 // CBV/SRV/UAV or sampler heap whose count exceeds it is built at the limit and
 // served through a DescriptorMirror, whether or not BLACKWALL_DESCRIPTOR_MIRROR
-// is armed, and its last slot (limit - 1) is reserved as the null slot. The
-// shim writes a null view there once when the heap is made (a point sampler on
-// a sampler heap), no console descriptor is placed in it, and the mirror pools
-// only the limit - 1 slots before it, so every valid index below the limit maps
-// to its own console descriptor. A view index a shader computes past the heap
-// is clamped to the null slot by the lifter, so the read returns a null view
-// instead of a handle outside the heap. The limit is probed once before the
-// first pipeline is translated, because a translated module carries the clamp
-// it was built with, and the same limit is folded into the lift cache key so a
-// run under another limit never reuses an entry made under this one. An index
-// statically known to be inside the heap is left untouched: the clamp emits
-// nothing for it.
+// is armed, and the top `kDescriptorNullBankSlots` slots of the limit are
+// reserved as a bank of typed null views (issue #583): the last slot holds the
+// generic null (a null CBV, or a point sampler on a sampler heap) and the four
+// below it hold the SRV, float UAV, uint UAV and raw UAV nulls. The shim writes
+// the bank once when the heap is made, no console descriptor is placed in it,
+// and the mirror pools only the slots before the bank, so every valid index
+// below the limit maps to its own console descriptor. A view index a shader
+// computes past the pool is clamped to the null slot of the kind the access
+// declares, so the read returns a typed null view instead of a handle outside
+// the heap, and a kind with no metadata falls back to the generic null slot.
+// The limit is probed once before the first pipeline is translated, because a
+// translated module carries the clamp it was built with, and the same limit is
+// folded into the lift cache key so a run under another limit never reuses an
+// entry made under this one. An index statically known to be inside the heap is
+// left untouched: the clamp emits nothing for it.
 //
 // The ceiling is why `PlanConsoleDescriptorHeap` exists: a heap larger than the
 // limit is never built whole, so the clamp bound the emitter writes and the
@@ -149,8 +152,8 @@ DescriptorViewHeapLimit ProbedDescriptorViewHeapLimit();
 // key; the runner never needs it.
 DescriptorViewHeapLimit ReprobeDescriptorViewHeapLimit();
 
-// The clamp a shader-side view index gets: an index inside the heap is answered
-// unchanged, one at or past the null slot becomes the null slot.
+// Issue #531, untyped form: an index before the null bank is answered unchanged,
+// one inside the bank or past the heap becomes the generic null slot (limit - 1).
 uint32_t ClampViewIndexToNullSlot(uint32_t index, uint32_t limit) noexcept;
 
 // Issue #531: how one console descriptor heap is realized on the host. Both
@@ -171,10 +174,14 @@ struct ConsoleDescriptorHeapPlan {
     // Slots of the host heap: the effective limit when mirrored, else the
     // console heap's own count.
     uint32_t host_descriptors = 0;
-    // The reserved null slot, limit - 1. 0 when not mirrored.
+    // The reserved generic null slot, limit - 1. 0 when not mirrored.
     uint32_t null_slot = 0;
-    // Host slots the DescriptorMirror pools: limit - 1, the slots before the
-    // null slot. 0 when not mirrored.
+    // Issue #583: the first reserved typed-null slot (the mirror pool ends
+    // here) and the number of reserved null slots at the top of the heap.
+    uint32_t null_first_slot = 0;
+    uint32_t null_bank_slots = 0;
+    // Host slots the DescriptorMirror pools: limit - kDescriptorNullBankSlots,
+    // the slots before the null bank. 0 when not mirrored.
     uint32_t pool_slots = 0;
     // Which rule asked for the mirror: the effective limit as a ceiling, the
     // armed switch, the adapter ceiling (or any combination).
@@ -204,6 +211,95 @@ enum class DescriptorUavKind : uint8_t {
     Uint = 2,     // typed uint null UAV
     RawBuffer = 3  // raw or structured buffer null UAV
 };
+
+// Issue #583: the kind of descriptor a mirrored slot holds, kept in a side table
+// beside the host-slot mapping. F56 kept only the typed null a UAV clears with;
+// this is the wider kind of every mirrored slot, recorded on writes and copies
+// and cleared to Unknown when the slot is recycled, so a recycled slot or a
+// computed index selects the null view of the right type instead of one generic
+// null CBV.
+enum class DescriptorSlotKind : uint8_t {
+    Unknown = 0,                // no metadata: the generic null CBV fallback
+    ConstantBuffer = 1,         // CBV: null-written as an empty CBV
+    ShaderResource = 2,         // SRV: null-written as a null buffer SRV
+    UnorderedAccessFloat = 3,   // float UAV: null-written as R32_FLOAT
+    UnorderedAccessUint = 4,    // integer UAV: null-written as R32_UINT
+    UnorderedAccessRaw = 5,     // raw/structured UAV: R32_TYPELESS
+    Sampler = 6                 // sampler: null-written as a point sampler
+};
+
+// The F56 clear form a slot kind maps to, and back. Every non-UAV kind answers
+// DescriptorUavKind::None, which clears as the untyped null view.
+DescriptorUavKind DescriptorUavKindOfSlotKind(DescriptorSlotKind kind) noexcept;
+DescriptorSlotKind DescriptorSlotKindOfUavKind(DescriptorUavKind kind) noexcept;
+
+// What a slot that was recycled owed for its clear: the host slot the caller
+// must write a null view at, and the kind that null view must have.
+struct DescriptorSlotClear {
+    uint32_t host_slot = kInvalidDescriptorSlot;
+    DescriptorSlotKind kind = DescriptorSlotKind::Unknown;
+};
+
+// Issue #583: the null bank reserved at the top of a mirrored host heap, and
+// the typed clamp the lifter emits for a computed heap index.
+//
+// One generic null slot was not enough: a driver may validate a null view
+// against the type the shader declares, so an SRV or UAV access clamped to a
+// null CBV could be rejected or misread. The top of the heap is therefore a
+// bank of typed null slots, written once when the heap is made:
+//
+//   slot limit - 1   the generic null and the CBV null (null CBV, or a point
+//                    sampler on a sampler heap)
+//   slot limit - 2   the SRV null (null buffer SRV)
+//   slot limit - 3   the typed float UAV null (R32_FLOAT)
+//   slot limit - 4   the typed uint UAV null (R32_UINT)
+//   slot limit - 5   the raw UAV null (R32_TYPELESS)
+//
+// The mirror pools the slots before the bank (limit - kDescriptorNullBankSlots),
+// so no console descriptor is ever placed inside it. A sampler heap reserves the
+// same five slots and writes only the generic one, so one plan serves both heap
+// types.
+inline constexpr uint32_t kDescriptorNullBankSlots = 5u;
+
+// The ordinal of `kind` in the null bank, counted from the top of the heap: 0 is
+// the generic/CBV/sampler slot, then SRV, float UAV, uint UAV and raw UAV. An
+// unrecognised kind takes 0, the generic fallback.
+uint32_t DescriptorNullSlotOrdinal(DescriptorSlotKind kind) noexcept;
+
+// The first slot of the null bank, which is also the size of the mirror pool:
+// `limit` minus the bank, or 0 for a limit too small to hold one.
+uint32_t DescriptorFirstNullSlot(uint32_t limit) noexcept;
+
+// The reserved null slot of `kind` in a heap of `limit` slots: limit - 1 -
+// ordinal(kind). A limit shorter than the bank answers the heap's first slot.
+uint32_t DescriptorNullSlotForKind(uint32_t limit, DescriptorSlotKind kind) noexcept;
+
+// Issue #583, typed form: an index before the null bank is answered unchanged;
+// an index inside the bank or past the heap becomes the bank slot of `kind`, so
+// the read returns that kind's typed null view. Unknown answers the generic
+// null slot (limit - 1) of the untyped clamp.
+uint32_t ClampViewIndexToTypedNullSlot(uint32_t index, uint32_t limit,
+                                       DescriptorSlotKind kind) noexcept;
+
+// The shape of the access a computed heap index serves, as far as the program's
+// metadata states it. `resource_class` is the DXIL handle class the lowering
+// names (0 SRV, 1 UAV, 2 CBV, 3 sampler). `element_type` is a
+// `blackwall::rdna2::ComponentType`, `dxil_kind` a `blackwall::rdna2::ResourceKind`
+// and `stride` a structured buffer's byte stride; each is 0 when the program
+// states none.
+struct DescriptorAccessShape {
+    uint8_t resource_class = 0;
+    uint32_t element_type = 0;
+    uint32_t dxil_kind = 0;
+    uint32_t stride = 0;
+    bool has_metadata = false;
+};
+
+// Issue #583: the typed null kind a computed heap index selects for an access.
+// The class alone settles SRV, CBV and sampler; a UAV needs the program's
+// metadata to say float, uint or raw, and a UAV whose metadata is absent answers
+// Unknown, the generic null fallback.
+DescriptorSlotKind DescriptorSlotKindForAccess(const DescriptorAccessShape& shape) noexcept;
 
 // The opaque token a slot keeps for the resource it views. Zero is "nothing",
 // which is what a null view records and what the mirror starts every slot with.
@@ -319,6 +415,11 @@ struct DescriptorMirrorStats {
     // Evictions refused because the candidate slot was still in flight; the
     // next pass recycles it once `AdvanceFence` reaches its value.
     uint64_t delayed_recycles = 0;
+    // Issue #583: side-table kind records made on writes and copies, and stale
+    // kinds cleared when a host slot was recycled. One relaxed byte store each,
+    // so the side table adds no lock and no shared cache line to a write.
+    uint64_t kind_updates = 0;
+    uint64_t kind_clears = 0;
 };
 
 // The mirror of one console descriptor heap over a bounded host slot pool.
@@ -379,6 +480,11 @@ public:
     // The host slots recycled since the last call, in the order they were
     // recycled, each of which the caller must clear before it is written again.
     std::vector<uint32_t> TakeClears();
+
+    // Issue #583: the same list with the kind each recycled slot held, so the
+    // caller writes the typed null of that kind over it. Draining either list
+    // drains both.
+    std::vector<DescriptorSlotClear> TakeSlotClears();
     // F56: records what a completed write into `console_slot` names. The
     // `resource_token` is opaque to the mirror - the shim's handle for the
     // resource it keeps a reference to - and `null_kind` is the typed null the
@@ -386,9 +492,28 @@ public:
     // `kNoKeptDescriptorResource` records a null view. A different nonzero token
     // overwriting the slot reports the old one through `TakeReleasedResources`,
     // so the caller releases the reference at the moment the descriptor stops
-    // naming it.
+    // naming it. Issue #583: the UAV forms update the slot-kind side table when
+    // the recorded kind differs (one write records one kind update even when a
+    // NoteSlotKind call already recorded the same kind), and a `None` clears a
+    // stale UAV kind without disturbing a CBV, SRV or sampler kind a
+    // NoteSlotKind call recorded.
     void NoteBinding(uint32_t console_slot, uint64_t resource_token,
                      DescriptorUavKind null_kind);
+
+    // Issue #583: records the kind of descriptor `console_slot` now holds. A
+    // console slot with no host slot is ignored: the side table lives with the
+    // host slot and is cleared when the host slot is recycled.
+    void NoteSlotKind(uint32_t console_slot, DescriptorSlotKind kind);
+
+    // The kind the console slot (or a host slot) holds; Unknown when the slot
+    // has no host slot or its kind was cleared with the slot.
+    DescriptorSlotKind SlotKind(uint32_t console_slot) const noexcept;
+    DescriptorSlotKind SlotKindForHostSlot(uint32_t host_slot) const noexcept;
+
+    // Issue #583: a descriptor copied from one console slot to another carries
+    // its kind with it. A source with no resident slot records Unknown at the
+    // destination, so a stale kind is cleared by the copy.
+    void NoteSlotKindCopied(uint32_t source_console_slot, uint32_t dest_console_slot);
 
     // The resource token `console_slot` currently views, or
     // `kNoKeptDescriptorResource`.
@@ -485,7 +610,9 @@ private:
     // named it. The fence array is what delays a recycle until the GPU has
     // finished with the descriptor the slot held.
     std::unique_ptr<std::atomic<uint64_t>[]> slot_resource_;
-    std::unique_ptr<std::atomic<uint8_t>[]> slot_null_kind_;
+    // Issue #583: host slot -> the kind of descriptor it holds (Unknown when
+    // cleared). The F56 UAV clear form is derived from this one record.
+    std::unique_ptr<std::atomic<uint8_t>[]> slot_kind_;
     std::unique_ptr<std::atomic<uint64_t>[]> slot_fence_;
 
     // The shards are held by pointer because a mutex is neither copyable nor
@@ -495,7 +622,7 @@ private:
     DescriptorDirtyBitset dirty_;
 
     mutable std::mutex clear_mutex_;
-    std::vector<uint32_t> clears_;
+    std::vector<DescriptorSlotClear> clears_;
 
     mutable std::mutex released_mutex_;
     std::vector<uint64_t> released_resources_;
@@ -505,6 +632,8 @@ private:
     std::atomic<uint64_t> resources_released_{0};
     std::atomic<uint64_t> slots_retired_{0};
     std::atomic<uint64_t> delayed_recycles_{0};
+    std::atomic<uint64_t> kind_updates_{0};
+    std::atomic<uint64_t> kind_clears_{0};
 
     std::atomic<uint64_t> writes_{0};
     std::atomic<uint64_t> marks_{0};
