@@ -1124,6 +1124,8 @@ struct PresentPacingState {
     uint32_t applied_period = 0;
     uint32_t applied_refresh_hz = 0;
     bool applied_hardware_vblank = false;
+    uint32_t applied_pace_mode = 0;
+    uint32_t applied_fixed_interval_us = 0;
 #if defined(_WIN32)
     // The output the swap chain presents to. Every output ever attached is kept
     // alive for the life of the process: a vblank wait can be in flight on the
@@ -1165,6 +1167,60 @@ int64_t FcapIntervalUs() {
 bool PresentVsyncEnabled() {
     const char* v = std::getenv("BLACKWALL_PRESENT_VSYNC");
     return !(v && v[0] == '0');
+}
+
+// The pacing limiter selected by `BLACKWALL_PRESENT_PACE`. Unset or `smooth`
+// keeps the default smooth limiter when a cap is active; `even` uses the plain
+// even interval; `percentile` arms the rolling percentile limiter; a decimal
+// rate 10 to 120 selects a fixed-fps interval. Unrecognised values keep smooth.
+struct PresentPaceChoice {
+    blackwall::gpu::PacingMode mode = blackwall::gpu::PacingMode::Smooth;
+    uint32_t fixed_interval_us = 0;
+};
+
+bool PresentPaceEquals(const char* v, const char* word) {
+    for (; *v && *word; ++v, ++word) {
+        char a = *v;
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (a != *word) return false;
+    }
+    return *v == '\0' && *word == '\0';
+}
+
+PresentPaceChoice ReadPresentPace() {
+    const char* v = std::getenv("BLACKWALL_PRESENT_PACE");
+    PresentPaceChoice choice{};
+    if (!v || v[0] == '\0') return choice;
+    if (PresentPaceEquals(v, "smooth") || PresentPaceEquals(v, "auto") || PresentPaceEquals(v, "1")) {
+        return choice;
+    }
+    if (PresentPaceEquals(v, "even") || PresentPaceEquals(v, "off") || PresentPaceEquals(v, "0")) {
+        choice.mode = blackwall::gpu::PacingMode::Even;
+        return choice;
+    }
+    if (PresentPaceEquals(v, "percentile") || PresentPaceEquals(v, "firm")) {
+        choice.mode = blackwall::gpu::PacingMode::Percentile;
+        return choice;
+    }
+    char* end = nullptr;
+    const long fps = std::strtol(v, &end, 10);
+    if (end != v && *end == '\0' && fps >= 10 && fps <= 120) {
+        choice.mode = blackwall::gpu::PacingMode::Even;
+        choice.fixed_interval_us = static_cast<uint32_t>(1000000 / fps);
+    }
+    return choice;
+}
+
+const char* PacingModeName(blackwall::gpu::PacingMode mode) {
+    switch (mode) {
+        case blackwall::gpu::PacingMode::Even:
+            return "even";
+        case blackwall::gpu::PacingMode::Percentile:
+            return "percentile";
+        case blackwall::gpu::PacingMode::Smooth:
+        default:
+            return "smooth";
+    }
 }
 
 #if defined(_WIN32)
@@ -1233,9 +1289,12 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
 #else
         0u;
 #endif
+    const PresentPaceChoice pace = ReadPresentPace();
     if (state.applied && state.applied_interval_us == static_cast<uint32_t>(interval_us) &&
         state.applied_period == period && state.applied_refresh_hz == refresh_hz &&
-        state.applied_hardware_vblank == hardware_vblank) {
+        state.applied_hardware_vblank == hardware_vblank &&
+        state.applied_pace_mode == static_cast<uint32_t>(pace.mode) &&
+        state.applied_fixed_interval_us == pace.fixed_interval_us) {
         return;
     }
 
@@ -1254,12 +1313,21 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
     config.max_latency_intervals = period;
     config.refresh_hz = refresh_hz;
     config.hardware_vblank = hardware_vblank;
+    config.mode = pace.mode;
+    config.fixed_interval_us = pace.fixed_interval_us;
     state.pacer.Configure(config);
     state.applied = true;
     state.applied_interval_us = config.interval_us;
     state.applied_period = period;
     state.applied_refresh_hz = refresh_hz;
     state.applied_hardware_vblank = hardware_vblank;
+    state.applied_pace_mode = static_cast<uint32_t>(config.mode);
+    state.applied_fixed_interval_us = config.fixed_interval_us;
+    const uint32_t effective_interval =
+        config.fixed_interval_us > 0 ? config.fixed_interval_us : config.interval_us;
+    std::cerr << "[Blackwall][d3d12_xs] present pacing mode=" << PacingModeName(config.mode)
+              << " interval_us=" << effective_interval
+              << (effective_interval == 0 ? " (uncapped)" : "") << "\n";
 }
 
 void PresentPacingSetInterval(uint32_t interval_us, uint32_t period) {
@@ -1367,11 +1435,11 @@ void PresentPacingPresentBegin() {
 }
 
 // Closes the frame's slot and records the frame against it.
-void PresentPacingEndFrame(bool presented) {
+void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.slot_open) return;
-    state.pacer.EndFrame(presented);
+    state.pacer.EndFrame(presented, timed_out);
     state.slot_open = false;
 }
 
@@ -13229,6 +13297,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     // A present that had no swap chain to present to (a headless run) is still a
     // frame the runner took; one the host refused is not.
     bool presented = true;
+    bool pacing_timed_out = false;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
     // The console plane block begins with the frame token, then the resource
@@ -13359,7 +13428,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
             if (SUCCEEDED(obj->swapchain->GetBuffer(bb_idx, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&bb))) && bb) {
                 if (obj->present_fence->GetCompletedValue() < obj->present_fence_val) {
                     obj->present_fence->SetEventOnCompletion(obj->present_fence_val, obj->present_event);
-                    WaitForSingleObject(obj->present_event, 2000);
+                    if (WaitForSingleObject(obj->present_event, 2000) == WAIT_TIMEOUT) {
+                        pacing_timed_out = true;
+                    }
                 }
                 obj->present_alloc->Reset();
                 obj->present_list->Reset(obj->present_alloc, nullptr);
@@ -13547,7 +13618,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                   << ", setRT=" << g_om_set_rt_count.load(std::memory_order_relaxed)
                   << ") -> S_OK\n";
     }
-    PresentPacingEndFrame(presented);
+    PresentPacingEndFrame(presented, pacing_timed_out || !presented);
     MaybePrintStats(n);
     blackwall::MemoryHotspotProfiler::Instance().RollFrame();
     return 0;
@@ -21789,6 +21860,7 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     if (!params) {
         return -1;
     }
+    bool pacing_timed_out = false;
     // F21: the slot is taken before the device table's lock, because holding that
     // lock across a vblank wait would stop every other call on every device. A
     // title that waited for the frame origin already took it.
@@ -21822,7 +21894,9 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
                     if (SUCCEEDED(queue->Signal(fence, 1))) {
                         if (fence->GetCompletedValue() < 1) {
                             fence->SetEventOnCompletion(1, ev);
-                            WaitForSingleObject(ev, 5000);
+                            if (WaitForSingleObject(ev, 5000) == WAIT_TIMEOUT) {
+                                pacing_timed_out = true;
+                            }
                         }
                     }
                     CloseHandle(ev);
@@ -21843,7 +21917,7 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
-    PresentPacingEndFrame(true);
+    PresentPacingEndFrame(true, pacing_timed_out);
     return 0;
 }
 

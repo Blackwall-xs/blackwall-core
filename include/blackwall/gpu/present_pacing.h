@@ -3,32 +3,29 @@
 //
 // F21: the frame schedule behind PresentX.
 //
-// A present is paced to a slot. The slots are an absolute grid: the schedule
-// anchors one origin to the high-resolution monotonic clock at the first frame
-// and holds frame k to `origin + k * interval`, where the interval is what the
-// title asked for with SetFrameIntervalX, or the display's own refresh period
-// when hardware VSync is what holds the frame. Because the slots come from the
-// origin and the interval alone, a frame that runs long never moves the grid:
-// the slots it displaces are counted as misses and the next present waits for
-// the next slot on the same grid, so a run's average rate stays the rate the
-// title asked for over minutes instead of sliding below it the way a schedule
-// that re-bases on every long frame does. What the pacer also adds over a plain
-// sleep is the bookkeeping a run is judged by - the frames presented, the waits
-// that were handed to the output, the frames that missed their slot, and how
-// long a present took past its slot - and a schedule that never bursts to catch
-// up.
+// A present is paced to a slot. Frame 0 anchors the schedule and each frame
+// k is held to the previous target plus the effective interval, so a wake-up
+// that lands a little past its target does not accumulate into a slow drift.
+// A late frame that is past the stall threshold rebases the schedule at the
+// current tick: the next frame is a whole interval later and there is no
+// catch-up burst. The last stretch of a timer wait is busy-spun on the clock
+// itself: a wait lands within a scheduler tick of its deadline, and a spin
+// over the final `spin_margin_us` (1.5 ms by default) removes that overshoot.
 //
-// The last stretch of a timer wait is busy-spun on the clock itself: a wait
-// lands within a scheduler tick of its deadline, and a spin over the final
-// `spin_margin_us` (1.5 ms by default) removes that overshoot. The clock, the
-// timer wait, the spin wait and the vblank wait are injected, so the whole
-// schedule is exercised by a test with no device, no window and no sleep. The
-// shim installs the console's present target and its high-resolution timer when
-// it makes a swap chain for a title (src/shims/d3d12_xs_shim.cpp).
+// The limiter mode shapes the interval. Smooth mode (the default when a cap is
+// enabled) holds a frame only when it is faster than a fraction of the recent
+// median frame time, so a slow or jittery frame is not held longer. Percentile
+// mode adapts a rolling-window percentile with fast rise and slow, hysteretic
+// fall. Even mode is the plain fixed-interval schedule. A frame whose Present
+// or wait timed out is excluded from the pacing window. The clock, timer wait,
+// spin wait and vblank wait are injected, so the schedule is tested with no
+// device and no sleep.
 
 #ifndef BLACKWALL_GPU_PRESENT_PACING_H
 #define BLACKWALL_GPU_PRESENT_PACING_H
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 
@@ -41,8 +38,16 @@ enum class PacingPath : uint8_t {
     HardwareVblank = 2,  // the display's vblank (IDXGIOutput::WaitForVBlank) held it
 };
 
+// How the effective interval is chosen when a cap is enabled.
+enum class PacingMode : uint8_t {
+    Smooth = 0,      // even pacing, holding only fast frames relative to the recent median
+    Even = 1,        // plain even frame-start pacing on the asked interval
+    Percentile = 2,  // rolling-window percentile limiter with hysteresis
+};
+
 // What the pacer holds. `interval_us` of zero leaves the frames unpaced, which is
-// what a title that never asked for an interval gets.
+// what a title that never asked for an interval gets, unless a fixed interval is
+// selected by the switch.
 struct PacingConfig {
     uint32_t interval_us = 0;
     uint32_t refresh_hz = 0;            // the output's own rate, 0 when unknown
@@ -52,6 +57,22 @@ struct PacingConfig {
     // a waitable timer lands within a scheduler tick of its deadline, and the
     // spin removes that overshoot. Zero waits whole deadlines on the timer.
     uint32_t spin_margin_us = 1500;
+    PacingMode mode = PacingMode::Smooth;
+    // Non-zero selects a fixed-fps interval independent of the title's own.
+    uint32_t fixed_interval_us = 0;
+    // Percent of the recent median below which smooth mode holds a frame.
+    uint32_t smooth_floor_pct = 92;
+    // Rolling window size, percentile and headroom for percentile mode.
+    uint32_t window_frames = 90;
+    uint32_t percentile = 85;
+    uint32_t percentile_headroom_pct = 103;
+    // Percent faster that a candidate must be before the target falls.
+    uint32_t hysteresis_pct = 5;
+    // Frame-rate bounds applied to the chosen interval. Zero disables a bound.
+    uint32_t min_fps = 15;
+    uint32_t max_fps = 0;
+    // Lateness past the target that counts as a real stall and rebases the grid.
+    uint32_t stall_rebase_us = 2000;
 };
 
 // The numbers a run reports. `missed_frames` counts slots that went by before the
@@ -72,6 +93,8 @@ struct PacingTelemetry {
     uint32_t refresh_hz = 0;
     bool hardware_vblank = false;
     PacingPath last_path = PacingPath::Unpaced;
+    uint64_t timed_out_frames = 0;  // excluded from the pacing window
+    uint64_t rebase_count = 0;
 };
 
 // The average present latency, or 0 when nothing was presented.
@@ -104,23 +127,32 @@ public:
     PacingPath BeginFrame();
 
     // Records the frame against the slot BeginFrame held: its latency past the
-    // slot, and whether the host took the present.
-    void EndFrame(bool presented);
+    // slot, and whether the host took the present. A timed-out frame is counted
+    // and its duration stays out of the pacing window.
+    void EndFrame(bool presented, bool timed_out = false);
 
     PacingTelemetry Snapshot() const;
     void Reset();
 
-    // The tick the schedule's slots are measured from, in clock microseconds:
-    // frame k is held to `OriginUs() + k * interval`, so the distance between
-    // any two slots is a whole number of intervals no matter how many frames
-    // ran late.
+    // The tick the schedule was anchored to, in clock microseconds. It moves
+    // only when a real stall rebases the schedule or a vblank re-anchors it.
     int64_t OriginUs() const { return origin_us_; }
     // The slot the last BeginFrame held, in clock microseconds.
     int64_t LastSlotUs() const { return slot_us_; }
+    // The interval chosen for the last paced frame, 0 while unpaced.
+    int64_t LastIntervalUs() const { return last_interval_us_; }
 
 private:
+    static constexpr size_t kMaxWindowFrames = 256;
+
     int64_t NowUs() const;
     void SleepTo(int64_t deadline_us);
+    int64_t EffectiveAskedIntervalUs() const;
+    void PushSample(uint32_t sample_us);
+    uint32_t MedianSampleUs() const;
+    uint32_t PercentileSampleUs(uint32_t pct) const;
+    int64_t ChooseIntervalUs(int64_t asked_us);
+    double ClampWanted(double want, double asked_us) const;
 
     PacingConfig config_{};
     ClockFn clock_;
@@ -132,14 +164,16 @@ private:
     bool vblank_available_ = false;
     // False until the first slot is taken, so the first frame is not a miss.
     bool started_ = false;
-    // The absolute grid: every slot is `origin_us_ + k * interval` for the
-    // frame index k, and a late frame advances k past the slots it missed
-    // without ever moving the origin. `frame_index_` is the index of the next
-    // slot a frame will be held to.
     int64_t origin_us_ = 0;
-    uint64_t frame_index_ = 0;
     int64_t slot_us_ = 0;
-    int64_t next_slot_us_ = 0;
+    int64_t next_target_us_ = 0;
+    int64_t last_start_us_ = 0;
+    int64_t last_interval_us_ = 0;
+    double target_interval_us_ = 0.0;
+    bool previous_timed_out_ = false;
+    std::array<uint32_t, kMaxWindowFrames> window_{};
+    size_t window_count_ = 0;
+    size_t window_next_ = 0;
     PacingTelemetry telemetry_{};
 };
 

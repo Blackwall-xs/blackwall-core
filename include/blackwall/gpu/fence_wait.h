@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 // F81: sliced GPU fence waits with early device-removed detection.
 //
@@ -35,12 +36,36 @@ enum class FenceWaitOutcome {
     Signalled,
     /// The upper bound was spent without the fence reaching the value.
     Timeout,
+    /// A heartbeat-bounded residency wait spent its upper bound: the named
+    /// outcome that keeps a paging stall from blocking without bound.
+    HeartbeatTimeout,
     /// The device was removed while waiting; `removed_reason` names the
     /// `HRESULT` the device reports.
     DeviceRemoved,
     /// The wait could not be armed at all (the completion event was refused).
     WaitFailed,
 };
+
+/// Human-readable name of one wait outcome, used by the bounded timeout log.
+const char* FenceWaitOutcomeName(FenceWaitOutcome outcome) noexcept;
+
+/// True for either bounded timeout outcome.
+bool FenceWaitTimedOut(FenceWaitOutcome outcome) noexcept;
+
+/// The switch and slice interval for heartbeat-bounded residency waits.
+/// Off unless `BLACKWALL_RESIDENCY_HEARTBEAT` is exactly "1"; the previous
+/// one-second fence slicing stays the default until it is armed and measured.
+inline constexpr const char* kResidencyHeartbeatEnvVar = "BLACKWALL_RESIDENCY_HEARTBEAT";
+inline constexpr const char* kResidencyHeartbeatMsEnvVar = "BLACKWALL_RESIDENCY_HEARTBEAT_MS";
+inline constexpr uint32_t kDefaultResidencyHeartbeatMs = 50;
+inline constexpr uint32_t kResidencyHeartbeatCeilingMs = 1000;
+
+bool ResidencyHeartbeatSwitchIsOn(const char* value) noexcept;
+uint32_t ResidencyHeartbeatFromValue(const char* value) noexcept;
+/// The switch and interval read fresh from the environment, so a test can
+/// flip them in its own process.
+bool ResidencyHeartbeatEnabled() noexcept;
+uint32_t ResidencyHeartbeatMs() noexcept;
 
 struct FenceWaitReport {
     FenceWaitOutcome outcome = FenceWaitOutcome::Timeout;
@@ -84,6 +109,22 @@ using FenceRemovedReasonFn = int32_t (*)(void* context);
 FenceWaitReport WaitFenceSliced(void* context, FenceWaitSliceFn wait_slice,
                                 FenceRemovedReasonFn removed_reason,
                                 uint32_t timeout_ms = kDefaultFenceWaitTimeoutMs);
+
+/// The same sliced wait with an explicit slice interval, and the heartbeat
+/// form that uses the switch and interval above. With the heartbeat switch
+/// off the heartbeat form is exactly `WaitFenceSliced`; with it on every slice
+/// is one heartbeat, device removal is still polled between slices, and a
+/// spent bound answers `HeartbeatTimeout` instead of an unbounded block.
+FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait_slice,
+                                            FenceRemovedReasonFn removed_reason,
+                                            uint32_t timeout_ms, uint32_t slice_ms);
+FenceWaitReport WaitResidencyHeartbeat(void* context, FenceWaitSliceFn wait_slice,
+                                       FenceRemovedReasonFn removed_reason,
+                                       uint32_t timeout_ms = kDefaultFenceWaitTimeoutMs);
+
+/// One bounded summary line for a timeout or device removal, and the helper
+/// that prints it no more than a fixed number of times per process.
+std::string FenceWaitSummaryLine(const FenceWaitReport& report, uint32_t timeout_ms);
 
 #if defined(_WIN32)
 

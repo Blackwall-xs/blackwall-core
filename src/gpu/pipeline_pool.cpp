@@ -1202,10 +1202,12 @@ PsoBlobCacheStats PsoBlobCache::Stats() const {
 // ---------------------------------------------------------------------------
 
 PsoResidencyTracker::PsoResidencyTracker(uint64_t max_resident_graphics,
-                                        uint32_t cold_after_sweeps)
+                                        uint32_t cold_after_sweeps,
+                                        uint32_t max_idle_graphics)
     : max_resident_graphics_(max_resident_graphics == 0 ? kDefaultPsoResidentGraphics
                                                        : max_resident_graphics),
-      cold_after_sweeps_(cold_after_sweeps) {}
+      cold_after_sweeps_(cold_after_sweeps),
+      max_idle_graphics_(max_idle_graphics) {}
 
 void PsoResidencyTracker::Track(uint64_t key, PsoKind kind) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1352,44 +1354,53 @@ std::vector<uint64_t> PsoResidencyTracker::TakeUndrawnGraphics() {
 }
 
 std::vector<uint64_t> PsoResidencyTracker::GraphicsToShed(size_t max_keys) {
-    std::lock_guard<std::mutex> lock(mutex_);
     if (max_keys == 0) return {};
     // Three buckets, in the order the shed takes them: the states the last
     // window did not draw with, the dropped-once ones the routine release
     // spares, and finally the drawn ones - the last resort, taken only when
-    // nothing colder is left.
-    std::vector<uint64_t> undrawn;
-    std::vector<uint64_t> undrawn_dropped;
-    std::vector<uint64_t> drawn;
-    for (const auto& kv : entries_) {
-        if (!kv.second.resident) continue;
-        if (kv.second.kind == PsoKind::kCompute) continue;
-        if (!kv.second.drawn_since_flush) {
-            if (dropped_once_.count(kv.first) != 0) {
-                undrawn_dropped.push_back(kv.first);
+    // nothing colder is left. The snapshot is copied under the lock and the
+    // ordering decision is made outside it.
+    struct Candidate {
+        uint64_t key = 0;
+        uint64_t last_drawn_sweep = 0;
+        uint64_t use_count = 0;
+        int bucket = 2;
+    };
+    std::vector<Candidate> candidates;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        candidates.reserve(entries_.size());
+        for (const auto& kv : entries_) {
+            if (!kv.second.resident) continue;
+            if (kv.second.kind == PsoKind::kCompute) continue;
+            Candidate c;
+            c.key = kv.first;
+            c.last_drawn_sweep = kv.second.last_drawn_sweep;
+            c.use_count = kv.second.use_count;
+            if (!kv.second.drawn_since_flush) {
+                c.bucket = dropped_once_.count(kv.first) != 0 ? 1 : 0;
             } else {
-                undrawn.push_back(kv.first);
+                c.bucket = 2;
             }
-        } else {
-            drawn.push_back(kv.first);
+            candidates.push_back(c);
         }
     }
-    OldestDrawFirst(entries_, undrawn);
-    OldestDrawFirst(entries_, undrawn_dropped);
-    OldestDrawFirst(entries_, drawn);
+    std::sort(candidates.begin(), candidates.end(),
+              [](const Candidate& left, const Candidate& right) {
+                  if (left.bucket != right.bucket) return left.bucket < right.bucket;
+                  if (left.last_drawn_sweep != right.last_drawn_sweep) {
+                      return left.last_drawn_sweep < right.last_drawn_sweep;
+                  }
+                  if (left.use_count != right.use_count) {
+                      return left.use_count < right.use_count;
+                  }
+                  return left.key < right.key;
+              });
     std::vector<uint64_t> shed;
-    shed.reserve(std::min(max_keys, undrawn.size() + undrawn_dropped.size() + drawn.size()));
-    for (const uint64_t key : undrawn) {
-        if (shed.size() == max_keys) return shed;
-        shed.push_back(key);
-    }
-    for (const uint64_t key : undrawn_dropped) {
-        if (shed.size() == max_keys) return shed;
-        shed.push_back(key);
-    }
-    for (const uint64_t key : drawn) {
-        if (shed.size() == max_keys) return shed;
-        shed.push_back(key);
+    shed.reserve(std::min(max_keys, candidates.size()));
+    for (const Candidate& candidate : candidates) {
+        if (shed.size() == max_keys) break;
+        shed.push_back(candidate.key);
     }
     return shed;
 }
@@ -1402,6 +1413,21 @@ bool PsoResidencyTracker::WasDroppedOnce(uint64_t key) const {
 uint64_t PsoResidencyTracker::resident_graphics() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return resident_graphics_;
+}
+
+uint64_t PsoResidencyTracker::idle_graphics() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    uint64_t idle = 0;
+    for (const auto& kv : entries_) {
+        if (!kv.second.resident || kv.second.kind == PsoKind::kCompute) continue;
+        if (!kv.second.drawn_since_flush) ++idle;
+    }
+    return idle;
+}
+
+bool PsoResidencyTracker::IdleOverCap() const {
+    if (max_idle_graphics_ == 0) return false;
+    return idle_graphics() > max_idle_graphics_;
 }
 
 PsoResidencyStats PsoResidencyTracker::Stats() const {
