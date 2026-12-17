@@ -12,16 +12,20 @@ concurrency:
 
 jobs:
   gates:
+    # The display name is the required "Gates G1-G4" status context in the
+    # protect-main ruleset, so it stays unchanged while this job also runs G5.
     name: Gates G1-G4
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Run G1 (hygiene), G2 (docs), G3 (scripts) and G4 (status)
+      - name: Run G1 (hygiene), G2 (docs), G3 (scripts), G4 (status) and G5 (asset policy)
         run: python3 tools/check_gates.py
 
       - name: Run tools unit tests
-        run: python3 -m unittest tests/test_tools_gates.py
+        run: |
+          python3 -m unittest tests/test_tools_gates.py
+          python3 -m unittest tests/test_gates_asset_policy.py
 
   build-and-test:
     runs-on: windows-latest
