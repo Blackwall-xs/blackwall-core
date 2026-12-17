@@ -49,6 +49,10 @@ struct CliOptions {
     // thresholds are the caller's decision.
     bool evaluate_stage4 = true;
     bool require_targets = false;
+    // A generic 30 fps or 60 fps budget tier selected with --budget-tier; it
+    // wins over any title-id profile, including the synthetic one.
+    bool has_budget_tier = false;
+    blackwall::bench::Stage4BudgetTier budget_tier = blackwall::bench::Stage4BudgetTier::Fps30;
 };
 
 void PrintUsage() {
@@ -78,6 +82,9 @@ void PrintUsage() {
         "                             when a measured metric is outside its target (default:\n"
         "                             the thresholds are reported and only the measured-per-\n"
         "                             title gate fails the run)\n"
+        "  --budget-tier ID           judge the run against a generic performance budget\n"
+        "                             tier, 30fps or 60fps, instead of the title-id profile;\n"
+        "                             an unknown or malformed id is refused (default: none)\n"
         "\n"
         "exit status: 0 the run and its gates passed, 1 the run failed, 2 the Stage 4 gate\n"
         "failed\n");
@@ -232,6 +239,14 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
             options.evaluate_stage4 = false;
         } else if (flag == "--require-targets") {
             options.require_targets = true;
+        } else if (flag == "--budget-tier" && has_value) {
+            const blackwall::Status parsed =
+                blackwall::bench::ParseStage4BudgetTier(argv[++index], options.budget_tier);
+            if (!parsed.ok()) {
+                std::fprintf(stderr, "blackwall_bench: %s\n", parsed.message.c_str());
+                return false;
+            }
+            options.has_budget_tier = true;
         } else {
             std::fprintf(stderr, "blackwall_bench: unknown or incomplete argument: %s\n",
                          flag.c_str());
@@ -428,8 +443,13 @@ int main(int argc, char** argv) {
     // writer runs and travels in the report itself. The profile is the title's
     // own; the thresholds count only when the caller asked for them.
     if (options.evaluate_stage4) {
+        // An explicit budget tier is the acceptance bar even for the synthetic
+        // title id: selecting a tier never needs the synthetic ladder profile.
         const blackwall::bench::Stage4Targets targets =
-            blackwall::bench::DefaultStage4Targets(options.title_id);
+            options.has_budget_tier
+                ? blackwall::bench::Stage4BudgetTierTargets(options.title_id,
+                                                            options.budget_tier)
+                : blackwall::bench::DefaultStage4Targets(options.title_id);
         measurement.stage4 =
             blackwall::bench::EvaluateStage4(measurement, targets, options.require_targets);
     }
