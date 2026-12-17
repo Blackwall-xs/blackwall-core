@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <string>
 #include <string_view>
 
@@ -177,15 +178,34 @@ void TestProfileKeysAndPrecedence() {
     std::remove(path.c_str());
 }
 
+std::string ReadFileText(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    SX_REQUIRE(file.is_open());
+    std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    SX_REQUIRE(!text.empty());
+    return text;
+}
+
+long long ReportNumber(const std::string& text, const char* key) {
+    const std::string needle = std::string("\"") + key + "\": ";
+    const size_t pos = text.find(needle);
+    if (pos == std::string::npos) return -1;
+    return std::strtoll(text.c_str() + pos + needle.size(), nullptr, 10);
+}
+
 #if defined(_WIN32)
 void TestDefaultInteractiveBoot() {
     ClearModeEnvironment();
     const std::filesystem::path package_dir =
         std::filesystem::path(BLACKWALL_BINARY_DIR) / "packages" / "default_boot_probe";
     SX_REQUIRE(std::filesystem::exists(package_dir / "MicrosoftGame.Config"));
+    const std::string report_path = TempProfilePath("DEFAULT_BOOT_REPORT");
+    std::remove(report_path.c_str());
 
-    // Defaults alone: no CLI override, no profile, no mode environment.
+    // Defaults alone: no mode override, no profile, no mode environment. The
+    // report path is a diagnostic, not one of the four boot-mode switches.
     blackwall::EmulatorConfig config;
+    config.report_path = report_path;
     blackwall::Emulator emulator(config);
     const blackwall::Status status = emulator.BootPackage(package_dir.string());
     if (!status.ok()) {
@@ -194,10 +214,80 @@ void TestDefaultInteractiveBoot() {
     }
     SX_REQUIRE(status.ok());
 
-    SX_REQUIRE(GetEnvironment("BLACKWALL_HEADLESS") == "0");
-    SX_REQUIRE(GetEnvironment("BLACKWALL_IN_PROCESS") == "1");
-    SX_REQUIRE(GetEnvironment("BLACKWALL_IMPORT_ROUTING") == "1");
-    SX_REQUIRE(GetEnvironment("BLACKWALL_TLS_SLOT0_REDIRECT") == "1");
+    // The resolved mode is the interactive default.
+    SX_REQUIRE(!emulator.LastBootMode().headless);
+    SX_REQUIRE(emulator.LastBootMode().in_process);
+    SX_REQUIRE(emulator.LastBootMode().import_routing);
+    SX_REQUIRE(emulator.LastBootMode().tls_slot0_redirect);
+
+    // Issue #563 (review N2): the switches actually took effect in the loader,
+    // not only resolved. At least one gs:[0x58] site was redirected, and the
+    // console-only import was routed into the replacement bucket with the
+    // probe's ordinary imports in the Windows bucket, none left as a logged
+    // stub because routing was off.
+    SX_REQUIRE(emulator.LastBootTlsSlot0SitesPatched() > 0);
+    const blackwall::ImportRoutingSummary routing = emulator.LastBootRoutingSummary();
+    SX_REQUIRE(routing.replacement > 0);
+    SX_REQUIRE(routing.windows_dll > 0);
+    SX_REQUIRE(routing.logged_stub == 0);
+
+    // --report on its own, with the interactive defaults, writes the journal
+    // with the same bucket counts.
+    const std::string report = ReadFileText(report_path);
+    SX_REQUIRE(report.find("blackwall.run-report.v1") != std::string::npos);
+    SX_REQUIRE(ReportNumber(report, "replacement") >= 1);
+    SX_REQUIRE(ReportNumber(report, "windows_dll") >= 1);
+    SX_REQUIRE(ReportNumber(report, "logged_stub") == 0);
+    std::remove(report_path.c_str());
+
+    // Issue #563 (review N1): the four mode variables are the caller's again
+    // once the boot returns, back to unset here.
+    SX_REQUIRE(GetEnvironment("BLACKWALL_HEADLESS").empty());
+    SX_REQUIRE(GetEnvironment("BLACKWALL_IN_PROCESS").empty());
+    SX_REQUIRE(GetEnvironment("BLACKWALL_IMPORT_ROUTING").empty());
+    SX_REQUIRE(GetEnvironment("BLACKWALL_TLS_SLOT0_REDIRECT").empty());
+}
+
+// Issue #563 (review N1): a second boot in the same process must resolve from
+// its own explicit overrides and the interactive default, not from what the
+// first boot published to the process environment.
+void TestSecondBootResolvesFresh() {
+    ClearModeEnvironment();
+    const std::filesystem::path package_dir =
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "packages" / "default_boot_probe";
+
+    blackwall::EmulatorConfig first_config;
+    first_config.import_routing = false;
+    first_config.tls_slot0_redirect = false;
+    first_config.headless = true;
+    blackwall::Emulator first(first_config);
+    SX_REQUIRE(first.BootPackage(package_dir.string()).ok());
+    SX_REQUIRE(first.LastBootMode().headless);
+    SX_REQUIRE(first.LastBootMode().in_process);
+    SX_REQUIRE(!first.LastBootMode().import_routing);
+    SX_REQUIRE(!first.LastBootMode().tls_slot0_redirect);
+    SX_REQUIRE(first.LastBootTlsSlot0SitesPatched() == 0);
+
+    blackwall::EmulatorConfig second_config;
+    blackwall::Emulator second(second_config);
+    const blackwall::Status second_status = second.BootPackage(package_dir.string());
+    if (!second_status.ok()) {
+        std::fprintf(stderr, "[test_boot_mode_defaults] second boot failed: %s\n",
+                     second_status.message.c_str());
+    }
+    SX_REQUIRE(second_status.ok());
+    SX_REQUIRE(!second.LastBootMode().headless);
+    SX_REQUIRE(second.LastBootMode().in_process);
+    SX_REQUIRE(second.LastBootMode().import_routing);
+    SX_REQUIRE(second.LastBootMode().tls_slot0_redirect);
+    SX_REQUIRE(second.LastBootTlsSlot0SitesPatched() > 0);
+    SX_REQUIRE(second.LastBootRoutingSummary().replacement > 0);
+    SX_REQUIRE(second.LastBootRoutingSummary().logged_stub == 0);
+
+    SX_REQUIRE(GetEnvironment("BLACKWALL_HEADLESS").empty());
+    SX_REQUIRE(GetEnvironment("BLACKWALL_IN_PROCESS").empty());
+    SX_REQUIRE(GetEnvironment("BLACKWALL_IMPORT_ROUTING").empty());
+    SX_REQUIRE(GetEnvironment("BLACKWALL_TLS_SLOT0_REDIRECT").empty());
 }
 #endif
 
@@ -208,6 +298,7 @@ int main() {
     TestProfileKeysAndPrecedence();
 #if defined(_WIN32)
     TestDefaultInteractiveBoot();
+    TestSecondBootResolvesFresh();
 #endif
     std::printf("[test_boot_mode_defaults] PASSED\n");
     return 0;

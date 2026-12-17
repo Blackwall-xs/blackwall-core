@@ -147,8 +147,11 @@ The child-process row is not a second opinion on the same failure. In that mode
 Windows loads the title's imported DLLs from the package directory first, and the
 package ships the console builds of `Bink2Scarlett.dll` and
 `libHttpClient.GDK.dll`, which cannot run on a Windows host. The row is recorded
-because it is what `blackwall boot` without `--in-process` does today, and its
-crash is not attributable to the loader.
+because it is what `blackwall boot` without `--in-process` did at the time of
+this run, and its crash is not attributable to the loader. Dated note
+(2026-12-17, issue #563): a no-flag `blackwall boot` now maps in-process, and
+the child process is selected by `--mode child`, `--child-process` or
+`--no-in-process`.
 
 ## 5. What was added to the runner for this
 
@@ -247,9 +250,13 @@ a named blind spot of the boot trace.
 **Gap 2: delay-loaded import resolved by the Windows delay-load helper
 (`src/loader/pe_mapper.cpp` §4.4).** Delay imports are resolved eagerly through
 the routing table only when `import_routing` is on.
-`EmulatorConfig::import_routing` defaults to `false`
+`EmulatorConfig::import_routing` defaulted to `false`
 (`include/blackwall/core/config.h`), so with the default config delay imports
-are left to the Windows delay-load helper on first call.
+were left to the Windows delay-load helper on first call. Dated note
+(2026-12-17, issue #563): the field is now `std::optional<bool>` and resolves to
+true in the interactive default boot mode, so a no-flag `blackwall boot`
+resolves delay imports eagerly; the paragraph above describes the run this
+section records, before that change.
 
 Excluded as the `STATUS_BREAKPOINT` class: delay-load resolution happens on an
 import *call*, and no import call was logged before the trap, so the delay-load

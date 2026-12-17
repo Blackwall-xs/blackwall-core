@@ -135,6 +135,9 @@ Status Emulator::InspectPackage(const std::string& package_dir,
 }
 
 Status Emulator::BootPackage(const std::string& package_dir) {
+    last_boot_mode_ = BootModeSettings{};
+    last_boot_tls_slot0_sites_ = 0;
+    last_boot_routing_ = ImportRoutingSummary{};
     PackageInspectionReport report;
     Status st = InspectPackage(package_dir, report);
     if (!st.ok()) {
@@ -239,11 +242,48 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     } else {
         (void)blackwall::LoadTitleProfile(*config_.profile_path, profile);
     }
+    // Issue #563 (review N1): the profile publication and the mode publication
+    // below write the four mode variables for the shims and the child path.
+    // Snapshot the caller's values first and put them back when the boot
+    // returns, so a second BootPackage in the same process resolves from its
+    // own config, environment and profile instead of the previous boot's.
+    struct BootModeEnvironmentGuard {
+        struct Saved {
+            const char* name;
+            bool present;
+            std::string value;
+        };
+        Saved saved[4] = {{"BLACKWALL_HEADLESS", false, {}},
+                          {"BLACKWALL_IN_PROCESS", false, {}},
+                          {"BLACKWALL_IMPORT_ROUTING", false, {}},
+                          {"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}}};
+        BootModeEnvironmentGuard() {
+            for (Saved& entry : saved) {
+                const char* value = std::getenv(entry.name);
+                entry.present = value != nullptr;
+                entry.value = value != nullptr ? value : "";
+            }
+        }
+        ~BootModeEnvironmentGuard() {
+            for (const Saved& entry : saved) {
+                if (entry.present) {
+                    SetEnvironmentVariableA(entry.name, entry.value.c_str());
+                    _putenv_s(entry.name, entry.value.c_str());
+                } else {
+                    SetEnvironmentVariableA(entry.name, nullptr);
+                    _putenv_s(entry.name, "");
+                }
+            }
+        }
+    } boot_mode_environment_guard;
+    (void)boot_mode_environment_guard;
+
     blackwall::PublishProfileEnvironment(profile);
 
     // Issue #563: resolve the named interactive boot mode. Explicit overrides
     // win over environment, environment over profile, profile over the default.
     const BootModeSettings boot_mode = ResolveBootModeSettings(config_, profile);
+    last_boot_mode_ = boot_mode;
     const bool in_process = boot_mode.in_process;
     const bool import_routing = boot_mode.import_routing;
     const bool tls_slot0_redirect = boot_mode.tls_slot0_redirect;
@@ -361,6 +401,8 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                   << ", relocs=" << image.RelocationsApplied()
                   << ", imports=" << image.Resolutions().size()
                   << ", stubs=" << image.Stubs().StubCount() << ")" << std::endl;
+        last_boot_tls_slot0_sites_ = image.TlsSlot0SitesPatched();
+        last_boot_routing_ = image.RoutingSummary();
         if (tls_slot0_redirect) {
             std::cout << "[Blackwall][loader] TLS slot-0 redirect: " << image.TlsSlot0SitesPatched()
                       << " site(s) patched" << std::endl;
