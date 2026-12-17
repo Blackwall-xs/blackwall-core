@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/lift_cache.h"
 #include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rdna2_native.h"
 
@@ -678,42 +679,66 @@ struct LiftCacheEntryHeader {
     uint64_t code_digest;
     uint64_t options_digest;
     uint64_t contract_digest;
+    // Issue #585: the digest of the translator identity that lifted the
+    // module. An entry carrying another identity is stale and retired, never
+    // served for a lift of the current translator.
+    uint64_t translator_digest;
     uint64_t payload_bytes;
     uint64_t payload_checksum;
     uint64_t header_checksum;
 };
-static_assert(sizeof(LiftCacheEntryHeader) == 72, "the on-disk header is a fixed 72 bytes");
+static_assert(sizeof(LiftCacheEntryHeader) == 80, "the on-disk header is a fixed 80 bytes");
 
 // What one lift is identified by.  `combined` is the digest the entry file is
-// named and indexed by; the three parts are repeated in the entry so a collision
-// or a hand-edited file is refused rather than served.
+// named and indexed by; the parts are repeated in the entry so a collision or a
+// hand-edited file is refused rather than served.  Issue #585 adds the
+// translator identity digest to the parts, so a module lifted by another
+// translator identity is a different key and never an answer for this one.
 struct LiftKey {
     uint64_t code_digest = 0;
     uint64_t options_digest = 0;
     uint64_t contract_digest = 0;
+    uint64_t translator_digest = 0;
     uint64_t combined = 0;
 
     bool operator==(const LiftKey& other) const noexcept {
         return combined == other.combined && code_digest == other.code_digest &&
-               options_digest == other.options_digest && contract_digest == other.contract_digest;
+               options_digest == other.options_digest && contract_digest == other.contract_digest &&
+               translator_digest == other.translator_digest;
     }
 };
 
+// The translator identity this build lifts under: its fixed name and the core
+// lowering ABI version (the per-pass versions stay scoped inside the options
+// digest, so a pass bump still retires only the programs that invoke it).
+gpu::TranslatorIdentity CurrentTranslatorIdentity();
+
 // The key a lift of `program` under `options` and `contract_digest` is stored
 // under.  `contract_digest` is whatever the caller's own contract signs (a root
-// layout, a binding model); passing 0 means the caller has none.
+// layout, a binding model); passing 0 means the caller has none.  The
+// translator identity is folded into the key; the two-argument overload uses
+// the current build's identity.
+LiftKey MakeLiftKeyForIdentity(const NativeProgram& program, const LiftOptions& options,
+                               uint64_t contract_digest, const gpu::TranslatorIdentity& identity);
 LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
                     uint64_t contract_digest = 0);
 
 // What the cache did.  `hits` counts every answer that came from a memory or a
 // disk entry, `misses` every lift the translator was asked for, `writes` every
 // entry that reached the disk, and `corrupt_rejections` every entry that failed
-// validation and was deleted.
+// validation and was deleted.  `retired_entries` counts in-memory entries
+// dropped by a retirement (device teardown, translator identity change or an
+// explicit clear), `retired_disk_entries` counts stale entry files deleted by
+// an identity sweep, and the two event counters say why the retirements ran.
 struct LiftCacheStats {
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t corrupt_rejections = 0;
     uint64_t writes = 0;
+    uint64_t retired_entries = 0;
+    uint64_t retired_disk_entries = 0;
+    uint64_t identity_retirements = 0;
+    uint64_t device_teardowns = 0;
 };
 
 // The lifted-DXIL cache of one directory: an in-memory table in front of a
@@ -726,18 +751,51 @@ public:
     // key (the options digest folds the invoked passes' own ABI versions instead
     // of one global one); format 3 is the issue #530 key, which folds the host
     // device class tag and the device-class-gated defaults, and issue #531 adds
-    // the probed view-heap limit to the same options digest. An entry of an
-    // earlier format is a key this build would never compute again and is
-    // refused and deleted rather than served.
-    static constexpr uint32_t kFormatVersion = 3;
+    // the probed view-heap limit to the same options digest.  Format 4 is the
+    // issue #585 entry, which carries the translator identity digest in the key
+    // and the header.  An entry of an earlier format is a key this build would
+    // never compute again and is refused and deleted rather than served.
+    static constexpr uint32_t kFormatVersion = 4;
     // The largest module one entry may hold.  A length word past this is refused
     // before anything is sized from it.
     static constexpr uint64_t kMaxEntryBytes = 64ull * 1024ull * 1024ull;
     // The file name suffix of an entry.
     static constexpr const char* kEntrySuffix = ".dxilcache";
 
-    LiftCache() = default;
+    LiftCache();
     explicit LiftCache(std::string directory);
+    // A cache that lifts under an explicit translator identity.  The owner or a
+    // test uses this to present another identity; the default constructors use
+    // `CurrentTranslatorIdentity()`.
+    LiftCache(std::string directory, gpu::TranslatorIdentity identity);
+
+    // The translator identity this cache keys its entries under.
+    gpu::TranslatorIdentity Identity() const;
+
+    // Issue #585: translator reload.  When `identity` differs from the one the
+    // cache holds, every in-memory entry is retired and counted, the identity
+    // is replaced, and the cache directory is swept of entries carrying another
+    // translator identity (each deleted and counted).  Reloading the same
+    // identity retires nothing and returns zero.
+    uint64_t ReloadTranslator(const gpu::TranslatorIdentity& identity);
+
+    // Issue #585: device ownership.  `BindDevice` binds the cache to an opaque
+    // device token (never a pointer).  `RetireForDeviceTeardown` is called by
+    // the device owner before the device is released: it retires every
+    // in-memory entry, counts them, drops the binding and detaches the cache,
+    // so it answers no lookup and accepts no lift until bound again.  A second
+    // teardown call is a no-op.
+    bool BindDevice(uint64_t device_token);
+    void RetireForDeviceTeardown();
+    bool IsDetached() const;
+    bool HasBoundDevice() const;
+    uint64_t BoundDeviceToken() const;
+
+    // Deletes entry files in the cache directory whose translator digest is not
+    // this cache's identity and returns how many were deleted.  Foreign files
+    // are never touched; only names carrying the cache's own entry suffix are
+    // inspected.
+    uint64_t RetireStaleDiskEntries();
 
     // Point the cache at a directory.  Entries already in memory are kept, so a
     // caller can set the directory after constructing the cache.  An empty
@@ -790,10 +848,17 @@ private:
     // never half an entry.
     bool WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc);
 
+    // Deletes entry files whose header parses as this format and whose
+    // translator digest differs from `identity_.digest`.  Caller holds mutex_.
+    uint64_t SweepStaleDiskEntriesLocked();
+
     mutable std::mutex mutex_;
     std::string directory_;
     std::unordered_map<uint64_t, std::vector<uint8_t>> memory_;
     LiftCacheStats stats_;
+    gpu::TranslatorIdentity identity_;
+    gpu::LiftDeviceBinding device_;
+    bool detached_ = false;
 };
 
 }  // namespace blackwall::rdna2

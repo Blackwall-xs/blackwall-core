@@ -7,6 +7,8 @@
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/fence_wait.h"
+#include "blackwall/gpu/lift_cache.h"
+#include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/low4g_cushion.h"
 
@@ -170,7 +172,20 @@ struct D3D12Backend::Impl {
 };
 
 D3D12Backend::D3D12Backend() : impl_(std::make_unique<Impl>()) {}
-D3D12Backend::~D3D12Backend() = default;
+D3D12Backend::~D3D12Backend() { Shutdown(); }
+
+rdna2::LiftCache& D3D12Backend::LiftCache() {
+    if (!lift_cache_) {
+        if (lift_device_token_ == 0) lift_device_token_ = gpu::NextLiftDeviceToken();
+        lift_cache_ = std::make_unique<rdna2::LiftCache>();
+        lift_cache_->BindDevice(lift_device_token_);
+    }
+    return *lift_cache_;
+}
+
+const rdna2::LiftCache* D3D12Backend::LiftCacheIfCreated() const noexcept {
+    return lift_cache_.get();
+}
 
 bool D3D12Backend::IsInitialized() const noexcept {
     return impl_ && impl_->device != nullptr;
@@ -449,6 +464,16 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
 }
 
 void D3D12Backend::Shutdown() {
+    // Issue #585: the device is going away, so its cache retires every entry
+    // and drops the binding before anything else is released. The count is
+    // kept on the backend so a caller can read what the teardown retired.
+    if (lift_cache_) {
+        const uint64_t before = lift_cache_->Stats().retired_entries;
+        lift_cache_->RetireForDeviceTeardown();
+        retired_lift_entries_ += lift_cache_->Stats().retired_entries - before;
+        lift_cache_.reset();
+    }
+    lift_device_token_ = 0;
     if (impl_) {
         impl_->Cleanup();
     }
@@ -804,12 +829,33 @@ Status XMemOpenedHeap::Open(void* device, void* address, uint64_t size) {
 
 struct D3D12Backend::Impl {};
 D3D12Backend::D3D12Backend() = default;
-D3D12Backend::~D3D12Backend() = default;
+D3D12Backend::~D3D12Backend() { Shutdown(); }
+
+rdna2::LiftCache& D3D12Backend::LiftCache() {
+    if (!lift_cache_) {
+        if (lift_device_token_ == 0) lift_device_token_ = gpu::NextLiftDeviceToken();
+        lift_cache_ = std::make_unique<rdna2::LiftCache>();
+        lift_cache_->BindDevice(lift_device_token_);
+    }
+    return *lift_cache_;
+}
+
+const rdna2::LiftCache* D3D12Backend::LiftCacheIfCreated() const noexcept {
+    return lift_cache_.get();
+}
 bool D3D12Backend::IsInitialized() const noexcept { return false; }
 Status D3D12Backend::Initialize(bool, bool) {
     return Status::Error(StatusCode::NotImplemented, "D3D12Backend requires Windows");
 }
-void D3D12Backend::Shutdown() {}
+void D3D12Backend::Shutdown() {
+    if (lift_cache_) {
+        const uint64_t before = lift_cache_->Stats().retired_entries;
+        lift_cache_->RetireForDeviceTeardown();
+        retired_lift_entries_ += lift_cache_->Stats().retired_entries - before;
+        lift_cache_.reset();
+    }
+    lift_device_token_ = 0;
+}
 Status D3D12Backend::RenderTestTriangle(uint32_t, uint32_t, FrameBufferRgba8&) {
     return Status::Error(StatusCode::NotImplemented, "D3D12Backend requires Windows");
 }
