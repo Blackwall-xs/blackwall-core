@@ -7,6 +7,8 @@
 #include <chrono>
 #include <thread>
 
+#include "blackwall/runtime/frame_log.h"
+
 namespace blackwall::gpu {
 namespace {
 
@@ -49,6 +51,9 @@ void PresentPacer::Configure(const PacingConfig& config) {
     frame_index_ = 0;
     slot_us_ = 0;
     next_slot_us_ = 0;
+    previous_end_us_ = 0;
+    has_previous_end_ = false;
+    skipped_slots_ = 0;
 }
 
 void PresentPacer::SetClock(ClockFn clock) {
@@ -101,6 +106,7 @@ void PresentPacer::SleepTo(int64_t deadline_us) {
 PacingPath PresentPacer::BeginFrame() {
     const int64_t interval = static_cast<int64_t>(config_.interval_us);
     const int64_t before = NowUs();
+    skipped_slots_ = 0;
     if (interval <= 0) {
         started_ = true;
         slot_us_ = before;
@@ -137,10 +143,11 @@ PacingPath PresentPacer::BeginFrame() {
                 if (before > slot + interval / 2) ++telemetry_.late_frames;
             } else {
                 // Whole slots went by with no frame in them.
-                telemetry_.missed_frames +=
-                    static_cast<uint64_t>(skipped) > kMaxCountedSlotSkips
-                        ? kMaxCountedSlotSkips
-                        : static_cast<uint64_t>(skipped);
+                const uint64_t counted = static_cast<uint64_t>(skipped) > kMaxCountedSlotSkips
+                                             ? kMaxCountedSlotSkips
+                                             : static_cast<uint64_t>(skipped);
+                telemetry_.missed_frames += counted;
+                skipped_slots_ = counted;
                 frame_index_ += static_cast<uint64_t>(skipped);
                 slot = origin_us_ + static_cast<int64_t>(frame_index_) * interval;
             }
@@ -187,6 +194,27 @@ PacingPath PresentPacer::BeginFrame() {
 void PresentPacer::EndFrame(bool presented) {
     const int64_t now = NowUs();
     const uint64_t latency = now > slot_us_ ? static_cast<uint64_t>(now - slot_us_) : 0;
+    if (FrameLogWriter* log = FrameLogWriter::FromEnvironment()) {
+        // `latency` is the frame after its slot opened; the wait between the
+        // previous present's end and this slot is the rest of the period.
+        FrameLogSample sample{};
+        sample.frame = telemetry_.frames_presented + telemetry_.frames_refused;
+        sample.cpu_us = latency;
+        sample.gpu_wait_us = has_previous_end_ && slot_us_ > previous_end_us_
+                                 ? static_cast<uint64_t>(slot_us_ - previous_end_us_)
+                                 : 0;
+        sample.pacing_target_us = config_.interval_us;
+        sample.present_mode = telemetry_.last_path == PacingPath::HardwareVblank
+                                  ? FramePresentMode::HardwareVblank
+                                  : telemetry_.last_path == PacingPath::SoftwareTimer
+                                        ? FramePresentMode::SoftwareTimer
+                                        : FramePresentMode::Unpaced;
+        sample.dropped = !presented;
+        sample.timeout = skipped_slots_ > 0;
+        log->Record(sample);
+    }
+    previous_end_us_ = now;
+    has_previous_end_ = true;
     telemetry_.present_latency_us_last = latency;
     telemetry_.present_latency_us_total += latency;
     telemetry_.present_latency_us_max = std::max(telemetry_.present_latency_us_max, latency);

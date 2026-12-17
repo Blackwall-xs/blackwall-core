@@ -1,0 +1,147 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// `blackwall_frame_log_compare` - the offline comparison of two versioned frame
+// logs (docs/FRAME_LOG.md, issue #529).
+//
+// It reads a baseline log and a candidate log, prints the frame-time median,
+// p95 and p99 of each, the timed-out frame count, the pacing-miss count and the
+// synthetic timing windows where the candidate's frame time differs from the
+// baseline by more than the threshold, and exits non-zero when a requested
+// threshold is exceeded. Deterministic and offline: no title, no device, no
+// clock and no host API, so two runs over the same files agree.
+
+#define _CRT_SECURE_NO_WARNINGS
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "blackwall/runtime/frame_log.h"
+
+namespace {
+
+void PrintUsage() {
+    std::printf(
+        "usage: blackwall_frame_log_compare --baseline PATH --candidate PATH [options]\n"
+        "\n"
+        "  --window-threshold-us N   frame-time delta that opens a timing window (default 2000)\n"
+        "  --max-median-delta-us N   fail when the candidate median exceeds the baseline by more\n"
+        "  --max-p95-delta-us N      fail when the candidate p95 exceeds the baseline by more\n"
+        "  --max-windows N           fail when more than N timing windows are found\n"
+        "  --json PATH               also write the report as JSON (\"-\" for stdout)\n"
+        "  --quiet                   print only the threshold verdict\n"
+        "\n"
+        "Exit status: 0 no threshold exceeded, 1 a threshold was exceeded, 2 usage or read error.\n");
+}
+
+bool ParseInt(const char* text, int64_t* out) {
+    if (!text || !text[0]) return false;
+    char* end = nullptr;
+    const long long value = std::strtoll(text, &end, 10);
+    if (end == text || *end != '\0') return false;
+    *out = static_cast<int64_t>(value);
+    return true;
+}
+
+struct Options {
+    std::string baseline_path;
+    std::string candidate_path;
+    std::string json_path;
+    bool quiet = false;
+    blackwall::FrameLogComparisonOptions comparison{};
+};
+
+bool ParseOptions(int argc, char** argv, Options* options) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const auto next = [&](const char** value) {
+            if (i + 1 >= argc) return false;
+            *value = argv[++i];
+            return true;
+        };
+        const char* value = nullptr;
+        int64_t number = 0;
+        if (arg == "--baseline" && next(&value)) {
+            options->baseline_path = value;
+        } else if (arg == "--candidate" && next(&value)) {
+            options->candidate_path = value;
+        } else if (arg == "--json" && next(&value)) {
+            options->json_path = value;
+        } else if (arg == "--quiet") {
+            options->quiet = true;
+        } else if (arg == "--window-threshold-us" && next(&value) && ParseInt(value, &number)) {
+            options->comparison.window_threshold_us = number;
+        } else if (arg == "--max-median-delta-us" && next(&value) && ParseInt(value, &number)) {
+            options->comparison.check_median = true;
+            options->comparison.max_median_delta_us = number;
+        } else if (arg == "--max-p95-delta-us" && next(&value) && ParseInt(value, &number)) {
+            options->comparison.check_p95 = true;
+            options->comparison.max_p95_delta_us = number;
+        } else if (arg == "--max-windows" && next(&value) && ParseInt(value, &number) && number >= 0) {
+            options->comparison.check_windows = true;
+            options->comparison.max_windows = static_cast<size_t>(number);
+        } else if (arg == "--help" || arg == "-h") {
+            return false;
+        } else {
+            std::fprintf(stderr, "blackwall_frame_log_compare: bad argument '%s'\n", arg.c_str());
+            return false;
+        }
+    }
+    if (options->baseline_path.empty() || options->candidate_path.empty()) {
+        std::fprintf(stderr, "blackwall_frame_log_compare: --baseline and --candidate are required\n");
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    Options options;
+    if (!ParseOptions(argc, argv, &options)) {
+        PrintUsage();
+        return 2;
+    }
+    std::vector<blackwall::FrameLogSample> baseline;
+    std::vector<blackwall::FrameLogSample> candidate;
+    std::string error;
+    if (!blackwall::ReadFrameLogFile(options.baseline_path, &baseline, &error)) {
+        std::fprintf(stderr, "blackwall_frame_log_compare: baseline: %s\n", error.c_str());
+        return 2;
+    }
+    if (!blackwall::ReadFrameLogFile(options.candidate_path, &candidate, &error)) {
+        std::fprintf(stderr, "blackwall_frame_log_compare: candidate: %s\n", error.c_str());
+        return 2;
+    }
+
+    const blackwall::FrameLogComparison comparison =
+        blackwall::CompareFrameLogs(baseline, candidate, options.comparison);
+    const std::string report = blackwall::FormatFrameLogComparison(comparison, options.comparison);
+    if (options.quiet) {
+        for (const std::string& violation : comparison.violations) {
+            std::printf("threshold exceeded: %s\n", violation.c_str());
+        }
+    } else {
+        std::fwrite(report.data(), 1, report.size(), stdout);
+    }
+    if (!options.json_path.empty()) {
+        const std::string json =
+            blackwall::FormatFrameLogComparisonJson(comparison, options.comparison);
+        if (options.json_path == "-") {
+            std::fwrite(json.data(), 1, json.size(), stdout);
+        } else {
+            std::FILE* file = std::fopen(options.json_path.c_str(), "wb");
+            if (!file) {
+                std::fprintf(stderr, "blackwall_frame_log_compare: cannot write '%s'\n",
+                             options.json_path.c_str());
+                return 2;
+            }
+            std::fwrite(json.data(), 1, json.size(), file);
+            std::fclose(file);
+        }
+    }
+    return comparison.ThresholdsExceeded() ? 1 : 0;
+}

@@ -141,6 +141,14 @@ private:
     int64_t slot_us_ = 0;
     int64_t next_slot_us_ = 0;
     PacingTelemetry telemetry_{};
+    // The frame log (docs/FRAME_LOG.md) of issue #529: the end of the previous
+    // present is where this frame's wait begins, and the slots that elapsed
+    // before this frame began are its timeout flag. `EndFrame` appends one
+    // record when `BLACKWALL_FRAME_LOG=1`; with the switch off nothing is
+    // written and none of these fields is read.
+    int64_t previous_end_us_ = 0;
+    bool has_previous_end_ = false;
+    uint64_t skipped_slots_ = 0;
 };
 
 }  // namespace blackwall::gpu
