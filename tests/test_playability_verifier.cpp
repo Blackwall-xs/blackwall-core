@@ -4,12 +4,16 @@
 // Issue #562: the Stage 4 playability acceptance criteria and the run evidence
 // verifier.
 //
-// Device-free and offline. The cases cover: the passing fixture, every failing
-// criterion on its own, both generic budget tiers and their floors, the
-// sustained window minimum, a malformed record, an unknown evidence schema tag,
-// an unknown boot report schema tag and an unknown tier id, the named missing
-// fields, and the CLI exit codes driven both in-process and through the built
-// `blackwall_playability_verify` executable.
+// Device-free and offline. The cases cover: the passing fixture, the failing
+// criteria (the boot report fields are shared by `boot`, `first_frame` and
+// `no_fatal_fault`, so a missing boot report fails those together), both
+// generic budget tiers and their floors, the sustained window minimum, a
+// malformed record, an unknown evidence schema tag, an unknown boot report
+// schema tag and an unknown tier id, unknown members ignored, a non-object
+// `boot_report` judged rather than refused, fractional and negative numbers
+// named as invalid fields, the named missing fields, and the CLI exit codes
+// driven both in-process and through the built `blackwall_playability_verify`
+// executable.
 
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +28,8 @@
 
 #if defined(_WIN32)
 #include <process.h>
+#else
+#include <sys/wait.h>
 #endif
 
 namespace {
@@ -89,6 +95,8 @@ struct Evidence {
     bool include_tier = true;
     std::string tier = "60fps";
     bool include_boot_report = true;
+    bool boot_report_raw = false;
+    std::string boot_report_literal = "null";
     std::string boot_schema = kPlayabilityBootReportSchema;
     bool include_exit_class = true;
     std::string exit_class = "clean";
@@ -119,7 +127,9 @@ struct Evidence {
         if (include_tier) {
             json += ",\"tier\":\"" + tier + "\"";
         }
-        if (include_boot_report) {
+        if (include_boot_report && boot_report_raw) {
+            json += ",\"boot_report\":" + boot_report_literal;
+        } else if (include_boot_report) {
             json += ",\"boot_report\":{\"schema\":\"" + boot_schema + "\"";
             if (include_exit_class) {
                 json += ",\"exit_class\":\"" + exit_class + "\"";
@@ -345,6 +355,24 @@ void TestFailingBoot() {
     const PlayabilityVerdict missing = VerifyPlayabilityEvidence(no_exit.Build());
     SX_REQUIRE(!RowPassed(missing, PlayabilityCriterion::Boot));
     SX_REQUIRE(HasMissing(missing, "boot_report.exit_class"));
+
+    // A boot report that is not an object is judged, not refused: its three
+    // criteria fail and name the fields they needed.
+    for (const char* literal : {"null", "\"absent\""}) {
+        Evidence non_object;
+        non_object.boot_report_raw = true;
+        non_object.boot_report_literal = literal;
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(non_object.Build());
+        SX_REQUIRE(verdict.status == PlayabilityStatus::kCriteriaFailed);
+        SX_REQUIRE(verdict.ExitCode() == 1);
+        SX_REQUIRE(!RowPassed(verdict, PlayabilityCriterion::Boot));
+        SX_REQUIRE(!RowPassed(verdict, PlayabilityCriterion::FirstFrame));
+        SX_REQUIRE(!RowPassed(verdict, PlayabilityCriterion::NoFatalFault));
+        SX_REQUIRE(HasMissing(verdict, "boot_report.exit_class"));
+        SX_REQUIRE(HasMissing(verdict, "boot_report.frames_presented"));
+        SX_REQUIRE(HasMissing(verdict, "boot_report.device_lost"));
+        SX_REQUIRE(!RowPassed(verdict, PlayabilityCriterion::EvidenceCompleteness));
+    }
 }
 
 void TestFailingFirstFrame() {
@@ -357,6 +385,25 @@ void TestFailingFirstFrame() {
                         "no frame was presented"));
     SX_REQUIRE(RowPassed(verdict, PlayabilityCriterion::Boot));
     SX_REQUIRE(RowPassed(verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // A fractional or negative frame count is not a count: named as invalid
+    // instead of read as "at least one frame".
+    Evidence fractional;
+    fractional.frames_presented = 1.5;
+    const PlayabilityVerdict fractional_verdict = VerifyPlayabilityEvidence(fractional.Build());
+    SX_REQUIRE(fractional_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(fractional_verdict, PlayabilityCriterion::FirstFrame));
+    SX_REQUIRE(HasMissing(fractional_verdict, "boot_report.frames_presented"));
+    SX_REQUIRE(!RowPassed(fractional_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    Evidence negative_frames;
+    negative_frames.frames_presented = -1.0;
+    const PlayabilityVerdict negative_verdict =
+        VerifyPlayabilityEvidence(negative_frames.Build());
+    SX_REQUIRE(!RowPassed(negative_verdict, PlayabilityCriterion::FirstFrame));
+    SX_REQUIRE(HasMissing(negative_verdict, "boot_report.frames_presented"));
+    SX_REQUIRE(Contains(Row(negative_verdict, PlayabilityCriterion::FirstFrame).detail,
+                        "no valid presented frame count"));
 }
 
 void TestFailingFaultCriteria() {
@@ -427,6 +474,19 @@ void TestFailingMemoryHeadroom() {
     const PlayabilityVerdict zero_verdict = VerifyPlayabilityEvidence(zero_budget.Build());
     SX_REQUIRE(!RowPassed(zero_verdict, PlayabilityCriterion::MemoryHeadroom));
     SX_REQUIRE(HasMissing(zero_verdict, "memory.budget_bytes"));
+
+    // A negative peak commit is not a measurement: named as invalid instead of
+    // passing as headroom below the budget.
+    Evidence negative_peak;
+    negative_peak.peak_commit_bytes = -1.0;
+    const PlayabilityVerdict negative_verdict =
+        VerifyPlayabilityEvidence(negative_peak.Build());
+    SX_REQUIRE(negative_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(negative_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(negative_verdict, "memory.peak_commit_bytes"));
+    SX_REQUIRE(Contains(Row(negative_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "missing a measured peak or budget"));
+    SX_REQUIRE(!RowPassed(negative_verdict, PlayabilityCriterion::EvidenceCompleteness));
 }
 
 void TestEvidenceCompleteness() {
@@ -461,6 +521,23 @@ void TestEvidenceCompleteness() {
     SX_REQUIRE(!RowPassed(type_verdict, PlayabilityCriterion::InputPresent));
     SX_REQUIRE(HasMissing(type_verdict, "input.present"));
     SX_REQUIRE(!RowPassed(type_verdict, PlayabilityCriterion::EvidenceCompleteness));
+}
+
+void TestUnknownMembersIgnored() {
+    std::string json = Evidence{}.Build();
+    const std::string title = "\"title_id\":\"synthetic-playable-run\"";
+    const size_t title_at = json.find(title);
+    SX_REQUIRE(title_at != std::string::npos);
+    json.insert(title_at + title.size(), ",\"future_member\":{\"nested\":[1,2,3]}");
+    const std::string boot = "{\"schema\":\"blackwall.boot-report/1\"";
+    const size_t boot_at = json.find(boot);
+    SX_REQUIRE(boot_at != std::string::npos);
+    json.insert(boot_at + boot.size(), ",\"future_boot_member\":true");
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(json);
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+    SX_REQUIRE(verdict.passed());
+    SX_REQUIRE(verdict.criteria.size() == 8);
+    SX_REQUIRE(verdict.missing_fields.empty());
 }
 
 void TestMalformedAndRefusals() {
@@ -547,6 +624,11 @@ void TestCli() {
     SX_REQUIRE(Contains(written, "\"passed\":true"));
     std::remove(json_path.c_str());
 
+    // A verdict file that cannot be written is exit 3.
+    const std::string unwritable = BuildPath("playability-no-such-dir") + "/verdict.json";
+    SX_REQUIRE(RunCli({FixturePath(), "--json", unwritable}, &out, &err) == 3);
+    SX_REQUIRE(Contains(err, "cannot write"));
+
     // The built executable answers the same exit codes as the shared entry point.
     const std::string exe = ToolPath();
     SX_REQUIRE(RunTool(exe, {FixturePath()}) == 0);
@@ -568,6 +650,7 @@ int main() {
     TestFailingInputAndAudio();
     TestFailingMemoryHeadroom();
     TestEvidenceCompleteness();
+    TestUnknownMembersIgnored();
     TestMalformedAndRefusals();
     TestCli();
     std::printf("test_playability_verifier: all checks passed\n");

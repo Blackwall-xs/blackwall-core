@@ -323,11 +323,14 @@ tiers:
 
 **The performance budget tiers.** `tier` names one of the two generic
 performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
-rung thresholds are defined once with the Stage 4 budget tiers in
-[BENCHMARKS.md](BENCHMARKS.md) section 6 (issue
-[#567](https://github.com/Blackwall-xs/blackwall-core/issues/567)) and are not
-repeated here. The sustained criterion uses the tier's nominal rate as its
-floor and requires the measurement window to be at least 60 seconds.
+rung thresholds are specified by issue
+[#567](https://github.com/Blackwall-xs/blackwall-core/issues/567), which adds
+them to the Stage 4 budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section 6,
+and they are not on this tree yet, so they are not repeated here. Until that
+work lands, the tier ids `30fps` and `60fps` and the nominal rate each one
+names are this stage's contract. The sustained criterion uses the tier's
+nominal rate as its floor and requires the measurement window to be at least 60
+seconds.
 
 **The boot report.** The `boot_report` object is the boot-wide report under the
 `blackwall.boot-report/1` schema of
@@ -381,16 +384,20 @@ build/blackwall_playability_verify evidence.json --json verdict.json
 ```
 
 The tool prints one `criterion: PASS - detail` or `criterion: FAIL - detail`
-line per criterion, a `missing: <field path>` line under each criterion that
-lacked one, and a `summary:` line. `--json PATH` also writes the verdict under
-the `blackwall.playability.verdict/1` schema (`-` for stdout).
+line per criterion, a `missing: <field path>` line under each criterion before
+`evidence_completeness` that lacked one, a union `missing fields:` line when
+any field is missing, and a `summary:` line. The `evidence_completeness` row
+names its missing fields in its own detail line rather than a `missing:` line
+under it. `--json PATH` also writes the verdict under the
+`blackwall.playability.verdict/1` schema (`-` for stdout); a verdict file that
+cannot be written is exit status `3`.
 
 | Exit status | Meaning |
 | :--- | :--- |
 | `0` | Every criterion passed: the run is playable at the named tier |
 | `1` | At least one criterion failed; the verdict names each one and the missing fields |
 | `2` | The record was refused: malformed JSON, an unknown evidence schema tag, an unknown boot report schema tag or an unknown tier id |
-| `3` | Usage error, or the evidence file could not be read |
+| `3` | Usage error, the evidence file could not be read, or the `--json` verdict file could not be written |
 
 The verifier is offline and device-free: it reads no title, no package and no
 host API. It judges evidence produced elsewhere (a boot report from issue #569

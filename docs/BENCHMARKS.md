@@ -653,9 +653,11 @@ publish — in the same document as the numbers.
 
 Stage 4's playability acceptance criteria ([TITLE_BRINGUP.md](TITLE_BRINGUP.md)
 section 9, issue #562) judge a title run at one of the two generic performance
-budget tiers, `30fps` or `60fps` (issue #567), whose frame-time, percentile and
-rung thresholds belong to this section and are not repeated in the bar. The
-run evidence verifier `blackwall_playability_verify` and the
+budget tiers, `30fps` or `60fps`. Their frame-time, percentile and rung
+thresholds are specified by issue #567, which adds them to the Stage 4 budget
+tiers of this section, and they are not on this tree yet; the criteria
+therefore reference the tier ids and their nominal rates only. The run evidence
+verifier `blackwall_playability_verify` and the
 `blackwall.playability.evidence/1` record it reads are documented in
 [TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.
 

@@ -22,12 +22,13 @@
 //   evidence_completeness every required field of the record is present
 //
 // The criteria are stated in docs/TITLE_BRINGUP.md and docs/plan/PLAN.md. The
-// tiers (`30fps`, `60fps`) are the generic Stage 4 budget tiers of
-// docs/BENCHMARKS.md section 6 and issue #567: this module reads the tier by id
-// and uses its nominal rate as the sustained floor, and does not restate the
-// tier's frame-time, percentile or rung thresholds. The boot report schema tag
-// and its fields are the `blackwall.boot-report/1` contract of
-// docs/LAUNCHER_REQUIREMENTS.md section 4 (issue #569).
+// tiers (`30fps`, `60fps`) are the generic Stage 4 budget tiers specified by
+// issue #567 (docs/BENCHMARKS.md section 6) and are not on this tree yet: this
+// module reads the tier by id and uses its nominal rate as the sustained
+// floor, and does not restate the tier's frame-time, percentile or rung
+// thresholds. The boot report schema tag and its fields are the
+// `blackwall.boot-report/1` contract of docs/LAUNCHER_REQUIREMENTS.md section
+// 4 (issue #569), not implemented on this tree yet.
 //
 // A record whose schema tag is unknown, or whose tier id is unknown, is
 // refused rather than judged: a verdict over a document this build does not
@@ -53,9 +54,9 @@ inline constexpr const char* kPlayabilityBootReportSchema = "blackwall.boot-repo
 // seconds. One fast frame is not a sustained rate.
 inline constexpr double kPlayabilitySustainedWindowSeconds = 60.0;
 
-// The two generic Stage 4 performance budget tiers. A tier has a nominal rate
-// in its id; its full thresholds live in the Stage 4 budget tiers of
-// docs/BENCHMARKS.md section 6, not here.
+// The two generic Stage 4 performance budget tiers specified by issue #567. A
+// tier has a nominal rate in its id; its full thresholds belong to the Stage 4
+// budget tiers of docs/BENCHMARKS.md section 6 and are not on this tree yet.
 enum class PlayabilityTier : uint32_t {
     k30Fps = 0,
     k60Fps,
@@ -143,8 +144,8 @@ std::string PlayabilityVerdictText(const PlayabilityVerdict& verdict);
 
 // The CLI behind `blackwall_playability_verify <evidence.json> [--json PATH]`.
 // Writes the readable verdict to `out`, an error to `err`, and answers the
-// process exit code: 0 pass, 1 a criterion failed, 2 record refused, 3 usage
-// or read error.
+// process exit code: 0 pass, 1 a criterion failed, 2 record refused, 3 usage,
+// read or output write error.
 int RunPlayabilityVerifyCli(int argc, char** argv, std::string* out, std::string* err);
 
 }  // namespace blackwall::bench

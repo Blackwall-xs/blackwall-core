@@ -108,6 +108,19 @@ public:
         return true;
     }
 
+    // A count: a finite, non-negative whole number. A fractional or negative
+    // value is named as invalid rather than read as a count.
+    bool Count(const Json* object, const char* key, const char* path, double* out) {
+        const Json* value = Member(object, key);
+        if (!IsType(value, Json::Type::kNumber) || !std::isfinite(value->number) ||
+            value->number < 0.0 || std::floor(value->number) != value->number) {
+            Add(path);
+            return false;
+        }
+        *out = value->number;
+        return true;
+    }
+
 private:
     std::vector<std::string>* local_;
     std::vector<std::string>* all_;
@@ -148,8 +161,8 @@ const char* UsageText() noexcept {
            "                (\"-\" for stdout)\n"
            "\n"
            "exit status: 0 every criterion passed, 1 a criterion failed, 2 the record was\n"
-           "refused (malformed JSON, unknown schema tag, unknown tier id), 3 usage or read\n"
-           "error.\n";
+           "refused (malformed JSON, unknown schema tag, unknown tier id), 3 usage, read\n"
+           "or output write error.\n";
 }
 
 }  // namespace
@@ -304,19 +317,20 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::FirstFrame);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
         double presented = 0.0;
-        if (sink.Number(boot, "frames_presented", "boot_report.frames_presented", &presented)) {
+        if (sink.Count(boot, "frames_presented", "boot_report.frames_presented", &presented)) {
             row.passed = presented >= 1.0;
             row.detail = row.passed ? "frames presented: " + FormatBytes(presented)
                                     : "no frame was presented";
         } else {
-            row.detail = "the boot report states no presented frame count";
+            row.detail = "the boot report states no valid presented frame count";
         }
         verdict.criteria.push_back(std::move(row));
     }
 
     // 3. sustained_frame_rate: the selected tier's floor held over the minimum
-    // window. The floor comes from the tier id; the tier's own thresholds live
-    // in the Stage 4 budget tiers.
+    // window. The floor comes from the tier id; the tier's own thresholds are
+    // specified by the Stage 4 budget tiers (issue #567) and are not on this
+    // tree yet.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::SustainedFrameRate);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
@@ -414,8 +428,12 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         double budget = 0.0;
         const bool has_measured =
             sink.Bool(memory, "measured", "memory.measured", &measured);
-        const bool has_peak =
+        bool has_peak =
             sink.Number(memory, "peak_commit_bytes", "memory.peak_commit_bytes", &peak);
+        if (has_peak && peak < 0.0) {
+            sink.Add("memory.peak_commit_bytes");
+            has_peak = false;
+        }
         bool has_budget =
             sink.Number(memory, "budget_bytes", "memory.budget_bytes", &budget);
         if (has_budget && budget <= 0.0) {
@@ -582,6 +600,10 @@ int RunPlayabilityVerifyCli(int argc, char** argv, std::string* out, std::string
     }
     std::ostringstream buffer;
     buffer << file.rdbuf();
+    if (file.bad() || buffer.bad()) {
+        *err += "blackwall_playability_verify: error reading '" + evidence_path + "'\n";
+        return 3;
+    }
     const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(buffer.str());
     *out += PlayabilityVerdictText(verdict);
     if (!json_path.empty()) {

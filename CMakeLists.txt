@@ -1661,6 +1661,7 @@ set_tests_properties(
     test_d3d12x_translate
     test_f57_scoped_cache_keys
     test_i531_view_heap_clamp
+    test_playability_verifier
     test_mesh_shader_emulate
     test_i356_offline_validation
     test_i347_structural_validators
