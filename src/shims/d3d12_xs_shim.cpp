@@ -38,6 +38,7 @@
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/d3d12x_pso_store.h"
+#include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/barrier_scope.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/state_shadow_wiring.h"
@@ -1685,7 +1686,9 @@ blackwall::gpu::ShaderHeap& ShimShaderHeap() {
 
 // F9: the console descriptor heap mirror. A class B change, so it is off unless
 // the run asks for it; with it off no heap is pooled, no slot is tracked and
-// every write is the host write it was before.
+// every write is the host write it was before, except for a shader-visible heap
+// above the effective view-heap limit, which issue #531 makes at the limit
+// through the mirror whether or not the switch is armed.
 bool DescriptorMirrorArmed() {
     static const bool armed = []() {
         const std::string name(blackwall::gpu::kDescriptorMirrorEnvVar);
@@ -1694,24 +1697,23 @@ bool DescriptorMirrorArmed() {
     return armed;
 }
 
-// The host's own ceiling on a shader-visible heap, read once. A run that knows
-// the adapter's limit publishes it; a run that does not gets the Tier 3 number
-// the mirror is built around. It is the same effective limit the view-heap
-// probe records (issue #531), so the heap the shim builds and the clamp the
-// emitter writes name the same null slot.
+// The host's own ceiling on a shader-visible heap. A run that knows the
+// adapter's limit publishes it; a run that does not gets the Tier 3 number the
+// mirror is built around. Issue #531: it is read from the process view-heap
+// probe, which is the one place the switch is resolved, so the heap the shim
+// builds and the clamp the emitter writes name the same limit and null slot.
 uint32_t ShimHostDescriptorLimit() {
-    static const uint32_t limit = []() {
-        const std::string name(blackwall::gpu::kDescriptorHostLimitEnvVar);
-        return blackwall::gpu::EffectiveHostDescriptorLimit(std::getenv(name.c_str()));
-    }();
-    return limit;
+    return blackwall::gpu::ProbedDescriptorViewHeapLimit().limit;
 }
 
 #if defined(_WIN32)
 // Issue #531: the null view one slot of a shader-visible host heap holds. A
 // heap made at the probed view-heap limit reserves its last slot as the null
 // slot and this writes it once, so a view index the emitter clamped to the
-// null slot reads a null view instead of a handle outside the heap.
+// null slot reads a null view instead of a handle outside the heap. The null
+// CBV `{0, 0}` is what a clamped CBV read returns; a shader that reads the
+// null slot as an SRV or UAV is unproven on a device, because a driver may
+// validate the null type against the declared one (F56 records that check).
 void WriteNullHostDescriptorSlot(ID3D12Device* device, D3D12_DESCRIPTOR_HEAP_TYPE type,
                                  D3D12_CPU_DESCRIPTOR_HANDLE target) {
     if (device == nullptr) return;
@@ -1747,29 +1749,6 @@ uint32_t ShimDescriptorHeapCeiling() {
     }();
     return ceiling;
 }
-
-// Whether a console heap is larger than the host heap it can be given. Only a
-// shader-visible CBV/SRV/UAV or sampler heap is ever named by a root table, so
-// only those two are pooled; a render-target or depth heap keeps its size.
-bool HeapNeedsMirror(const D3D12XBOX_DESCRIPTOR_HEAP_DESC& desc) {
-    if (!DescriptorMirrorArmed()) return false;
-    if (desc.NumDescriptors <= ShimHostDescriptorLimit()) return false;
-    return desc.Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-           desc.Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-}
-
-#if defined(_WIN32)
-// F27: whether a heap the COM device slot is asked for is one the mirror serves.
-// It is the handle path's rule - armed, shader-visible views or samplers, and
-// more slots than the host pool has - over the description the COM slot takes,
-// so the two paths pool exactly the same heaps.
-bool MirrorComDescriptorHeap(bool armed, const D3D12_DESCRIPTOR_HEAP_DESC& desc) {
-    if (!armed) return false;
-    if (desc.NumDescriptors <= ShimHostDescriptorLimit()) return false;
-    return desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-           desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-}
-#endif
 
 // The bytes a graphics pipeline state asks the driver for: the stages it names.
 // A stage that is not set carries no bytecode, so the sum is over the stages the
@@ -2183,7 +2162,8 @@ struct XboxD3D12DescriptorHeapProxy {
     // made: a console heap carries no descriptor size.
     uint32_t increment = 0;
     // How many descriptors the host heap has. It is `orig_desc.NumDescriptors`
-    // unless the heap is mirrored, in which case it is the pool's size.
+    // unless the heap is mirrored, in which case it is the effective limit: the
+    // mirror's pool slots (limit - 1) plus the reserved null slot.
     uint32_t host_descriptors = 0;
     // The host heap's own CPU start, which is where a descriptor is actually
     // written, and the base a title is handed. The two are the same for a heap
@@ -15245,21 +15225,24 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
     // striped locking: a write of a resident slot takes no lock, a first write
     // takes one of the mirror's 64 shard locks, and two threads writing different
     // shards never wait for each other.
-    const bool mirror_armed = MirrorComDescriptorHeap(DescriptorMirrorArmed(), *guest_desc);
-    // F65: an adapter whose driver fails a 2,000,000-slot heap is clamped to
-    // the ceiling and served through the mirror even when a run did not arm
-    // it, because a clamped heap with no mirror would take the title's writes
-    // past the host heap's end. Only the two shader-visible kinds are ever
-    // named by a root table, so only those two are clamped; a render-target
-    // or depth heap keeps the size the title asked for.
-    const uint32_t arc_ceiling = ShimDescriptorHeapCeiling();
-    const bool arc_clamped =
-        arc_ceiling != 0 && guest_desc->NumDescriptors > arc_ceiling &&
-        (guest_desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-         guest_desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    const bool mirrored = mirror_armed || arc_clamped;
-    const uint32_t host_descriptors =
-        mirrored ? ShimHostDescriptorLimit() : guest_desc->NumDescriptors;
+    //
+    // Issue #531: the effective limit is a ceiling, so a shader-visible
+    // CBV/SRV/UAV or sampler heap above it is made at the limit and mirrored
+    // whether or not the switch is armed. F65 adds the adapter ceiling on the
+    // same decision. The plan is the shared, device-free rule both heap paths
+    // call, so the host heap size, the null slot and the mirror pool cannot
+    // disagree with the bound the emitter clamps to.
+    const bool view_or_sampler =
+        guest_desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+        guest_desc->Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    const bool shader_visible =
+        (guest_desc->Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0;
+    const blackwall::gpu::ConsoleDescriptorHeapPlan heap_plan =
+        blackwall::gpu::PlanConsoleDescriptorHeap(
+            guest_desc->NumDescriptors, shader_visible, view_or_sampler,
+            DescriptorMirrorArmed(), ShimHostDescriptorLimit(), ShimDescriptorHeapCeiling());
+    const bool mirrored = heap_plan.mirrored;
+    const uint32_t host_descriptors = heap_plan.host_descriptors;
     D3D12_DESCRIPTOR_HEAP_DESC host_desc = pc_desc;
     host_desc.NumDescriptors = host_descriptors;
     ID3D12DescriptorHeap* pc_heap = nullptr;
@@ -15345,14 +15328,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
         // writes a null view there once and the mirror pools only the slots
         // before it, so a view index the emitter clamped to the null slot
         // reads a null view and no console descriptor is ever placed there.
-        const uint32_t null_slot = host_descriptors - 1u;
+        const uint32_t null_slot = heap_plan.null_slot;
         D3D12_CPU_DESCRIPTOR_HANDLE null_handle = proxy->cpu_start;
         null_handle.ptr += static_cast<SIZE_T>(null_slot) * proxy->increment;
         WriteNullHostDescriptorSlot(obj->pc_device, host_desc.Type, null_handle);
-        // The pool is the host heap the mirror was made over; the console keeps
+        // The pool is the host slots before the null slot; the console keeps
         // every slot it asked for and the mirror decides where each one lives.
         proxy->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
-            guest_desc->NumDescriptors, null_slot);
+            guest_desc->NumDescriptors, heap_plan.pool_slots);
     }
     // Every heap proxy is registered, mirrored or not: the handle checks below
     // need the direct-index heaps too, to tell a real host descriptor slot from
@@ -21331,6 +21314,10 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         }
         std::fprintf(stderr, "[Blackwall][d3d12_xs] D3D12XboxCreateDevice real-title proxy created\n");
         std::fflush(stderr);
+        // Issue #530: the host device class (vendor, conservative RDNA 2 class,
+        // maximum wave lanes) is resolved once here, at device creation, and
+        // published for the translator defaults and the lift key.
+        blackwall::gpu::ResolveHostDeviceFactsForDevice(pc_dev);
         auto* proxy = new XboxD3D12DeviceProxy();
         std::fprintf(stderr, "[Blackwall][d3d12_xs] device proxy -> %p\n", static_cast<void*>(proxy));
         std::fflush(stderr);
@@ -21359,6 +21346,12 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     if (FAILED(hr)) {
         hr = CallSystemD3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, target_iid, ppvDevice);
     }
+    // Issue #530: the device class of the adapter this device was created on,
+    // resolved once at device creation (the adapter's identifiers and the
+    // device's own wave-lane answer).
+    if (SUCCEEDED(hr) && ppvDevice != nullptr && *ppvDevice != nullptr) {
+        blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppvDevice);
+    }
 
     if (adapter) adapter->Release();
     factory->Release();
@@ -21385,11 +21378,17 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     // device this path creates.
     blackwall::runtime::EnsureLow4gCushionBeforeDevice();
     const IID target_iid = *reinterpret_cast<const IID*>(riid);
-    return static_cast<int32_t>(CallSystemD3D12CreateDevice(
+    const int32_t created = static_cast<int32_t>(CallSystemD3D12CreateDevice(
         static_cast<IUnknown*>(pAdapter),
         static_cast<D3D_FEATURE_LEVEL>(minimumFeatureLevel),
         target_iid,
         ppDevice));
+    // Issue #530: the device class of the adapter this device was created on,
+    // resolved once at device creation.
+    if (created >= 0 && ppDevice != nullptr && *ppDevice != nullptr) {
+        blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppDevice);
+    }
+    return created;
 #else
     (void)pAdapter; (void)minimumFeatureLevel; (void)riid; (void)ppDevice;
     return XGR_E_FAIL;
@@ -24295,7 +24294,9 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     auto* heap = const_cast<XboxD3D12DescriptorHeapProxy*>(
         static_cast<const XboxD3D12DescriptorHeapProxy*>(guest_heap));
     out_stats->ConsoleSlots = heap->orig_desc.NumDescriptors;
-    out_stats->HostSlots = heap->host_descriptors;
+    // Issue #531: a mirrored heap's host slots are the mirror's pool (limit - 1),
+    // not the host heap's count, which also carries the reserved null slot.
+    out_stats->HostSlots = heap->mirror ? heap->mirror->host_slots() : heap->host_descriptors;
     if (!heap->mirror) {
         return 0;
     }
@@ -24386,16 +24387,19 @@ int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
         // F9: a console heap above the host's own limit is made at the limit and
         // served through a mirror, so the host is never asked for a heap it
         // cannot make and the console's slot count stays what the title asked.
-        // F65: the same service for an Arc adapter whose driver fails the heap
-        // at the count the title asked for, mirror armed or not.
-        const uint32_t arc_ceiling = ShimDescriptorHeapCeiling();
-        const bool arc_clamped =
-            arc_ceiling != 0 && desc->NumDescriptors > arc_ceiling &&
-            (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
-             desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-        const bool mirrored = HeapNeedsMirror(*desc) || arc_clamped;
-        const uint32_t host_descriptors =
-            mirrored ? ShimHostDescriptorLimit() : desc->NumDescriptors;
+        // Issue #531: the limit is a ceiling on every shader-visible view or
+        // sampler heap, mirrored whether or not the switch is armed. F65 adds
+        // the adapter ceiling on the same decision, which is the plan both heap
+        // paths share.
+        const bool view_or_sampler =
+            desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+            desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+        const blackwall::gpu::ConsoleDescriptorHeapPlan heap_plan =
+            blackwall::gpu::PlanConsoleDescriptorHeap(
+                desc->NumDescriptors, desc->ShaderVisible != 0, view_or_sampler,
+                DescriptorMirrorArmed(), ShimHostDescriptorLimit(), ShimDescriptorHeapCeiling());
+        const bool mirrored = heap_plan.mirrored;
+        const uint32_t host_descriptors = heap_plan.host_descriptors;
         hdesc.NumDescriptors = host_descriptors;
         hdesc.Flags = (desc->ShaderVisible &&
                        (desc->Type == D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
@@ -24420,13 +24424,13 @@ int32_t D3D12XboxCreateDescriptorHeap(uint64_t device_handle,
             // Issue #531: the host heap's last slot is the null slot, written
             // once with a null view and kept out of the mirror's pool, exactly
             // as the COM heap path above reserves it.
-            const uint32_t null_slot = host_descriptors - 1u;
+            const uint32_t null_slot = heap_plan.null_slot;
             D3D12_CPU_DESCRIPTOR_HANDLE null_handle =
                 entry->native->GetCPUDescriptorHandleForHeapStart();
             null_handle.ptr += static_cast<SIZE_T>(null_slot) * entry->increment;
             WriteNullHostDescriptorSlot(native_dev, hdesc.Type, null_handle);
             entry->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
-                desc->NumDescriptors, null_slot);
+                desc->NumDescriptors, heap_plan.pool_slots);
         }
     }
 #endif

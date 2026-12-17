@@ -3142,13 +3142,14 @@ Status LiftRdna2ToDxil(
                     : lane_index;
             // Issue #531: the lane's heap index is computed at run time, so it
             // is clamped to the heap's null slot: an index past the heap reads
-            // a null view instead of an out-of-bounds handle.
-            if (view_heap.limit != 0u) {
-                const dxil::V inside =
-                    mod.EmitCmp(b, dxil::pred::kUltI, index, mod.I32(view_heap.null_slot));
-                index = mod.EmitSelect(b, inside, index, mod.I32(view_heap.null_slot));
-                ++view_index_clamps;
-            }
+            // a null view instead of an out-of-bounds handle. The effective
+            // limit is a ceiling the shim holds every shader-visible heap to,
+            // and `view_heap.limit` floors at 64, so the clamp is unconditional
+            // here.
+            const dxil::V inside =
+                mod.EmitCmp(b, dxil::pred::kUltI, index, mod.I32(view_heap.null_slot));
+            index = mod.EmitSelect(b, inside, index, mod.I32(view_heap.null_slot));
+            ++view_index_clamps;
             const dxil::V h = mod.EmitCall(b, ensure_create_handle_from_heap(),
                                            {mod.I32(218), index, mod.Bool(sampler),
                                             mod.Bool(!scalarize)});
@@ -3189,16 +3190,14 @@ Status LiftRdna2ToDxil(
             // Issue #531: the range index is computed at run time, so it is
             // clamped to the range's last descriptor. The index is a
             // range-relative offset, not a heap slot, so the range's own size
-            // is the bound that keeps the handle inside the table; a static
-            // index inside the range never reaches this branch and no clamp
-            // is emitted for it.
-            if (view_heap.limit != 0u) {
-                const uint32_t last = range_size > 0u ? range_size - 1u : 0u;
-                const dxil::V inside =
-                    mod.EmitCmp(b, dxil::pred::kUltI, index, mod.I32(last));
-                index = mod.EmitSelect(b, inside, index, mod.I32(last));
-                ++view_index_clamps;
-            }
+            // is the bound that keeps the handle inside the table (and is not
+            // a function of the heap limit); a static index inside the range
+            // never reaches this branch and no clamp is emitted for it.
+            const uint32_t last = range_size - 1u;
+            const dxil::V inside =
+                mod.EmitCmp(b, dxil::pred::kUltI, index, mod.I32(last));
+            index = mod.EmitSelect(b, inside, index, mod.I32(last));
+            ++view_index_clamps;
         }
         const dxil::V range = mod.Aggregate(
             res_bind_ty, {mod.I32(slot), mod.I32(range_size), mod.I32(space), mod.I8(kind)});
@@ -12931,8 +12930,9 @@ void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
 // input, not just a different shape of the same one - bumps this, so a cache
 // entry written by the older build is refused rather than served as if it were
 // this build's answer; stage F5's paired mapping and its LDS bound are such a
-// change.
-constexpr uint64_t kLifterAbiVersion = 6;
+// change, and issue #531's clamp of computed view indices (an `icmp ult` plus
+// `select` around a dynamic index) is another.
+constexpr uint64_t kLifterAbiVersion = 7;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
 // eight bytes alone.
@@ -12988,6 +12988,12 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, static_cast<uint64_t>(options.quad_helper_lanes));
     h = Fold(h, static_cast<uint64_t>(options.pixel_heap_index));
     h = Fold(h, options.pixel_binding_handles ? 1u : 0u);
+    // Issue #530: the device class the translation is for. The gated choices
+    // above are folded on their own; the class tag makes forcing the class
+    // move the key even where two classes currently resolve to the same
+    // choices, so a module lifted under one device class is never served for
+    // another.
+    h = Fold(h, options.host_device_class_tag);
     // Issue #211: the fences change what a lift emits, so they are part of
     // what the option digest signs.
     h = Fold(h, options.lds_wave_fences ? 1u : 0u);
@@ -13342,7 +13348,15 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         ++stats_.misses;
     }
     std::vector<uint8_t> lifted;
-    Status st = LiftRdna2ToDxil(program, lifted, options, report);
+    // Issue #530: a lift asked for the 32-lane host-wave emulation walks the
+    // pairing cascade (`LiftRdna2ToDxilWithWaveFallback`), so a program the
+    // emulation cannot place on 32-lane host waves still lifts on its own wave
+    // instead of turning the host's default into a new refusal. The answer is
+    // still a pure function of (program, options) and is stored under the key
+    // the requested options name.
+    Status st = options.host_wave_size == 32u
+                    ? LiftRdna2ToDxilWithWaveFallback(program, lifted, options, report)
+                    : LiftRdna2ToDxil(program, lifted, options, report);
     if (!st.ok()) {
         out_dxbc.clear();
         return st;

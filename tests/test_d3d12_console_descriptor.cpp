@@ -928,7 +928,9 @@ int TestMirroredComDescriptorHeap() {
     SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
     SX_CHECK_EQ(stats.Mirrored, 1u);
     SX_CHECK_EQ(stats.ConsoleSlots, 200u);
-    SX_CHECK_EQ(stats.HostSlots, 64u);
+    // Issue #531: the 64-slot host heap keeps its last slot as the null slot,
+    // so the mirror pools the 63 slots before it.
+    SX_CHECK_EQ(stats.HostSlots, 63u);
     SX_CHECK_EQ(stats.Writes, 0ull);
 
     // GetDesc answers the console's description and not the host heap's.

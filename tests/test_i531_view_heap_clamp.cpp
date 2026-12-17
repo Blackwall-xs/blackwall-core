@@ -16,6 +16,11 @@
 //    (`dx.op.createHandleFromBinding`) is clamped to its range's last
 //    descriptor and validates; a statically indexed program emits no clamp
 //    and its module is byte for byte the same under two limits;
+//  * the heap ceiling: `PlanConsoleDescriptorHeap` builds any shader-visible
+//    view or sampler heap above the effective limit at the limit with its null
+//    slot at limit - 1 and a mirror pool of limit - 1 slots, whether or not the
+//    mirror switch is armed, and a DescriptorMirror over that pool never hands
+//    out the null slot;
 //  * the cache key: the probed limit is folded into LiftOptionsDigest and the
 //    combined lift key, and an in-memory LiftCache entry written under one
 //    limit is a miss under another.
@@ -49,9 +54,12 @@
 namespace {
 
 using blackwall::gpu::ClampViewIndexToNullSlot;
+using blackwall::gpu::ConsoleDescriptorHeapPlan;
+using blackwall::gpu::DescriptorMirror;
 using blackwall::gpu::DescriptorViewHeapLimit;
 using blackwall::gpu::DescriptorViewHeapLimitLine;
 using blackwall::gpu::EffectiveHostDescriptorLimit;
+using blackwall::gpu::PlanConsoleDescriptorHeap;
 using blackwall::gpu::ProbedDescriptorViewHeapLimit;
 using blackwall::gpu::ReprobeDescriptorViewHeapLimit;
 using blackwall::gpu::ResolveDescriptorViewHeapLimit;
@@ -345,9 +353,12 @@ bool Validates(const std::vector<uint8_t>& dxbc, const char* what) {
     const blackwall::dxil::DxilValidationResult vr =
         blackwall::dxil::ValidateDxbcContainer(dxbc);
     if (!vr.available) {
+        // dxil.dll is absent (a non-Windows host, or Windows without the SDK):
+        // the validation half is skipped, as the other shader tests do, rather
+        // than failing the target.
         std::cerr << "[test_i531_view_heap_clamp] dxil.dll unavailable for " << what << ": "
-                  << vr.error << "\n";
-        return false;
+                  << vr.error << " (validation skipped)\n";
+        return true;
     }
     if (!vr.passed) {
         std::cerr << "[test_i531_view_heap_clamp] " << what << " DXIL validation error: "
@@ -512,6 +523,39 @@ int main() {
         I531_CHECK(small_report.view_index_clamps == 1u);
         I531_CHECK(waterfall_small != waterfall_default);
         I531_CHECK(Validates(waterfall_small, "computed heap index at the floor"));
+
+        // The emitted bound tracks the probe: two adjacent limits have two
+        // different null slots (63 and 64), so the modules must differ.
+        SetLimitEnv("65");
+        I531_CHECK(ReprobeDescriptorViewHeapLimit().null_slot == 64u);
+        std::vector<uint8_t> waterfall_next;
+        LiftReport next_report{};
+        I531_CHECK(LiftRdna2ToDxil(prog, waterfall_next, options, &next_report).ok());
+        I531_CHECK(next_report.view_index_clamps == 1u);
+        I531_CHECK(waterfall_next != waterfall_small);
+        I531_CHECK(Validates(waterfall_next, "computed heap index one slot higher"));
+    }
+
+    // 6b. A huge published limit: the clamp compares unsigned, so the i32
+    //     constant 0xFFFFFFFE is the top of the range rather than a negative
+    //     bound, and the module still lifts and validates.
+    {
+        SetLimitEnv("4294967295");
+        const DescriptorViewHeapLimit huge = ReprobeDescriptorViewHeapLimit();
+        I531_CHECK(huge.limit == 0xFFFFFFFFu);
+        I531_CHECK(huge.null_slot == 0xFFFFFFFEu);
+        I531_CHECK(ClampViewIndexToNullSlot(4096u, 0xFFFFFFFFu) == 4096u);
+        I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFDu, 0xFFFFFFFFu) == 0xFFFFFFFDu);
+        I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFEu, 0xFFFFFFFFu) == 0xFFFFFFFEu);
+        I531_CHECK(ClampViewIndexToNullSlot(0xFFFFFFFFu, 0xFFFFFFFFu) == 0xFFFFFFFEu);
+        const NativeProgram prog = WaterfallProgram();
+        std::vector<uint8_t> dxbc;
+        LiftReport report{};
+        I531_CHECK(LiftRdna2ToDxil(prog, dxbc, options, &report).ok());
+        I531_CHECK(report.view_index_clamps == 1u);
+        I531_CHECK(Validates(dxbc, "computed heap index at the top of the limit range"));
+        SetLimitEnv("");
+        (void)ReprobeDescriptorViewHeapLimit();
     }
 
     // 7. The cache key: the probed limit is folded into the options digest and
@@ -552,10 +596,143 @@ int main() {
         I531_CHECK(second_module != first_module);
         I531_CHECK(cache.Lookup(key_small, second_module));
 
+        // A cache hit reports 0 clamps: the counter is a lift-time count and is
+        // not stored in the module.
+        const uint64_t hits_before = cache.Stats().hits;
+        std::vector<uint8_t> hit_module;
+        LiftReport hit_report{};
+        I531_CHECK(cache.Lift(prog, options, hit_module, 0, &hit_report).ok());
+        I531_CHECK(hit_module == second_module);
+        I531_CHECK(hit_report.view_index_clamps == 0u);
+        I531_CHECK(cache.Stats().hits == hits_before + 1u);
+
         SetLimitEnv("");
         (void)ReprobeDescriptorViewHeapLimit();
     }
 
-    std::cout << "[test_i531_view_heap_clamp] probe, null-slot clamp and cache key passed\n";
+    // 8. Issue #531: the effective limit is a ceiling on every shader-visible
+    //    view or sampler heap. The plan is the device-free rule both shim heap
+    //    paths call: a heap above the limit is built at the limit with its null
+    //    slot at limit - 1 and a mirror pool of limit - 1 slots, whether or not
+    //    BLACKWALL_DESCRIPTOR_MIRROR is armed.
+    {
+        const uint32_t default_limit = blackwall::gpu::kDefaultHostDescriptorLimit;
+        const uint32_t floor_limit = blackwall::gpu::kMinHostDescriptorPool;
+
+        // A 2,000,000-slot shader-visible view heap on a non-Intel adapter
+        // (adapter ceiling 0) with the mirror switch off: still built at the
+        // limit, never whole, with the null slot and pool at limit - 1.
+        const ConsoleDescriptorHeapPlan big =
+            PlanConsoleDescriptorHeap(2000000u, true, true, false, default_limit, 0u);
+        I531_CHECK(big.mirrored);
+        I531_CHECK(big.limit_ceiling);
+        I531_CHECK(!big.switch_mirror);
+        I531_CHECK(!big.adapter_ceiling);
+        I531_CHECK(big.host_descriptors == default_limit);
+        I531_CHECK(big.null_slot == default_limit - 1u);
+        I531_CHECK(big.pool_slots == default_limit - 1u);
+
+        // The same with the switch armed: the switch and the ceiling agree.
+        const ConsoleDescriptorHeapPlan armed =
+            PlanConsoleDescriptorHeap(2000000u, true, true, true, default_limit, 0u);
+        I531_CHECK(armed.mirrored);
+        I531_CHECK(armed.limit_ceiling);
+        I531_CHECK(armed.switch_mirror);
+        I531_CHECK(armed.host_descriptors == default_limit);
+        I531_CHECK(armed.null_slot == default_limit - 1u);
+
+        // A published limit below the heap: built at the limit, not whole.
+        const ConsoleDescriptorHeapPlan lowered =
+            PlanConsoleDescriptorHeap(2000000u, true, true, false, 4096u, 0u);
+        I531_CHECK(lowered.mirrored);
+        I531_CHECK(lowered.limit_ceiling);
+        I531_CHECK(lowered.host_descriptors == 4096u);
+        I531_CHECK(lowered.null_slot == 4095u);
+        I531_CHECK(lowered.pool_slots == 4095u);
+
+        // Below the limit: the host makes the heap whole and there is no null
+        // slot; at exactly the limit it is not above it either.
+        const ConsoleDescriptorHeapPlan small =
+            PlanConsoleDescriptorHeap(1024u, true, true, false, default_limit, 0u);
+        I531_CHECK(!small.mirrored);
+        I531_CHECK(small.host_descriptors == 1024u);
+        I531_CHECK(small.null_slot == 0u);
+        I531_CHECK(small.pool_slots == 0u);
+        const ConsoleDescriptorHeapPlan edge =
+            PlanConsoleDescriptorHeap(default_limit, true, true, false, default_limit, 0u);
+        I531_CHECK(!edge.mirrored);
+        I531_CHECK(edge.host_descriptors == default_limit);
+
+        // A render-target or depth heap keeps its size whatever the count.
+        const ConsoleDescriptorHeapPlan rtv =
+            PlanConsoleDescriptorHeap(2000000u, false, false, true, default_limit, 0u);
+        I531_CHECK(!rtv.mirrored);
+        I531_CHECK(rtv.host_descriptors == 2000000u);
+
+        // A non-shader-visible view heap is never indexed by a shader, so the
+        // ceiling does not apply to it with the switch off; the armed switch
+        // still pools it above the limit as before.
+        const ConsoleDescriptorHeapPlan staging =
+            PlanConsoleDescriptorHeap(2000000u, false, true, false, default_limit, 0u);
+        I531_CHECK(!staging.mirrored);
+        I531_CHECK(staging.host_descriptors == 2000000u);
+        const ConsoleDescriptorHeapPlan staging_armed =
+            PlanConsoleDescriptorHeap(2000000u, false, true, true, default_limit, 0u);
+        I531_CHECK(staging_armed.mirrored);
+        I531_CHECK(staging_armed.switch_mirror);
+        I531_CHECK(!staging_armed.limit_ceiling);
+
+        // F65: an adapter ceiling below the console count pools the heap even
+        // when the limit does not, and both rules share one plan.
+        const ConsoleDescriptorHeapPlan arc =
+            PlanConsoleDescriptorHeap(500000u, true, true, false, default_limit, 262144u);
+        I531_CHECK(arc.mirrored);
+        I531_CHECK(arc.adapter_ceiling);
+        I531_CHECK(!arc.limit_ceiling);
+        I531_CHECK(arc.host_descriptors == default_limit);
+
+        // The effective limit floors at the pool floor inside the plan too.
+        const ConsoleDescriptorHeapPlan floored =
+            PlanConsoleDescriptorHeap(2048u, true, true, false, 8u, 0u);
+        I531_CHECK(floored.mirrored);
+        I531_CHECK(floored.host_descriptors == floor_limit);
+        I531_CHECK(floored.null_slot == floor_limit - 1u);
+        I531_CHECK(floored.pool_slots == floor_limit - 1u);
+
+        // The mirror built over the plan's pool never hands out the null slot
+        // or anything past it: with 256 console slots over the 63 pool slots of
+        // the floor limit every write and every mapping stays below null_slot.
+        {
+            const ConsoleDescriptorHeapPlan plan =
+                PlanConsoleDescriptorHeap(256u, true, true, false, floor_limit, 0u);
+            I531_CHECK(plan.mirrored);
+            DescriptorMirror mirror(256u, plan.pool_slots);
+            I531_CHECK(mirror.host_slots() == plan.pool_slots);
+            I531_CHECK(mirror.host_slots() == plan.null_slot);
+            I531_CHECK(mirror.pooled());
+            for (uint32_t slot = 0; slot < 256u; ++slot) {
+                const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+                I531_CHECK(target.host_slot != blackwall::gpu::kInvalidDescriptorSlot);
+                I531_CHECK(target.host_slot < plan.null_slot);
+                mirror.CommitWrite(slot);
+                I531_CHECK(mirror.HostSlot(slot) == target.host_slot);
+                I531_CHECK(mirror.HostSlot(slot) < plan.null_slot);
+            }
+        }
+
+        // The 2,000,000-slot plan's pool is 999,999 slots, and the mirror built
+        // with it answers the same pool size and places a first write below the
+        // reserved null slot.
+        {
+            DescriptorMirror mirror(2000000u, big.pool_slots);
+            I531_CHECK(mirror.host_slots() == big.pool_slots);
+            I531_CHECK(mirror.host_slots() == big.null_slot);
+            const DescriptorMirror::WriteTarget first = mirror.BeginWrite(0u);
+            I531_CHECK(first.host_slot != blackwall::gpu::kInvalidDescriptorSlot);
+            I531_CHECK(first.host_slot < big.null_slot);
+        }
+    }
+
+    std::cout << "[test_i531_view_heap_clamp] probe, heap ceiling, null-slot clamp and cache key passed\n";
     return 0;
 }

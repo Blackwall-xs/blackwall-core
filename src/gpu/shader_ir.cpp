@@ -4,6 +4,7 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/descriptor_mirror.h"
+#include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
@@ -899,6 +900,26 @@ Status TranslateXboxShaderToPc(
         // is the console container's own, so an entry that named this shader names
         // it again on the next boot.
         rdna2::LiftOptions options{};
+        // Issue #530: the translator defaults the host's device class gates,
+        // from the facts resolved once at device creation. Before a device
+        // exists (or on an unprobed host) they derive the choices the tree had
+        // before this stage: the program's own wave, the first-lane pixel form
+        // and class tag 0. All three are option fields the lift key folds, so
+        // a module lifted under one device class is never served for another.
+        static_assert(static_cast<uint8_t>(gpu::PixelLaneForm::kFirstLane) ==
+                          static_cast<uint8_t>(rdna2::LiftOptions::PixelHeapIndex::kFirstLane),
+                      "the pixel lane forms share their numbering with the lift options");
+        static_assert(static_cast<uint8_t>(gpu::PixelLaneForm::kPerLane) ==
+                          static_cast<uint8_t>(rdna2::LiftOptions::PixelHeapIndex::kPerLane),
+                      "the pixel lane forms share their numbering with the lift options");
+        {
+            const gpu::HostLiftDefaults host_defaults =
+                gpu::DeriveHostLiftDefaults(gpu::ActiveHostDeviceFacts());
+            options.host_wave_size = host_defaults.host_wave_size;
+            options.pixel_heap_index =
+                static_cast<rdna2::LiftOptions::PixelHeapIndex>(host_defaults.pixel_lane);
+            options.host_device_class_tag = host_defaults.device_class_tag;
+        }
         // Stage F65: an Intel Xe-HPG or Xe2 driver reads a group-shared store
         // another wave wrote only after the module orders the group-shared
         // memory itself, so the lifted modules of a run on an Arc board fence
@@ -936,8 +957,16 @@ Status TranslateXboxShaderToPc(
         if (lift_cache != nullptr) {
             // A cache hit answers the module an earlier lift emitted, so a title
             // that asks for the same state twice does not pay for the lift twice.
+            // The cache walks the wave cascade itself when the options ask for
+            // 32-lane host waves.
             st = lift_cache->Lift(*chosen, options, out_result.pc_bytecode, contract_digest,
                                    &report);
+        } else if (options.host_wave_size == 32u) {
+            // Issue #530: a 32-lane host default walks the wave cascade, so a
+            // program the emulation cannot place keeps its own wave instead of
+            // turning the host's default into a new refusal.
+            st = rdna2::LiftRdna2ToDxilWithWaveFallback(*chosen, out_result.pc_bytecode, options,
+                                                        &report);
         } else {
             st = rdna2::LiftRdna2ToDxil(*chosen, out_result.pc_bytecode, options, &report);
         }

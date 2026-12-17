@@ -142,6 +142,15 @@ struct LiftOptions {
     // lifts.  Off by default: an AMD or NVIDIA driver reads the store through
     // without it, and the console's own semantics do not ask for one.
     bool lds_wave_fences = false;
+
+    // Issue #530: the device class the translation is for, as
+    // `blackwall::gpu::HostDeviceClassTag` names it (bit 0 an AMD adapter, bit 1
+    // the RDNA 2 generation class). It changes no lowering by itself; it is
+    // folded into the lift key so a module lifted under one device class is
+    // never served for another, beside the gated choices that are option
+    // fields of their own (`host_wave_size`, `pixel_heap_index`,
+    // `lds_wave_fences`).
+    uint32_t host_device_class_tag = 0;
 };
 
 /// The iteration cap a guarded loop's counter reaches before the guard takes
@@ -280,7 +289,9 @@ struct LiftReport {
     // a run-time table index (`dx.op.createHandleFromBinding`) clamps to the
     // binding range's last descriptor.  Zero for a module whose descriptor
     // indices are all constants: the clamp is neutral there and the module is
-    // byte for byte the one the lift emitted before.
+    // byte for byte the one the lift emitted before.  This is a lift-time
+    // counter only: a lift cache hit reports 0, because the counter is not
+    // stored in the cached module.
     uint32_t view_index_clamps = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
@@ -703,11 +714,13 @@ struct LiftCacheStats {
 // put them gets.
 class LiftCache {
 public:
-    // The on-disk format this build reads and writes.  Format 2 is the F57 key:
-    // the options digest folds the invoked passes' own ABI versions instead of
-    // one global one, so an entry of format 1 is a key this build would never
-    // compute again and is refused and deleted rather than served.
-    static constexpr uint32_t kFormatVersion = 2;
+    // The on-disk format this build reads and writes.  Format 2 was the F57
+    // key (the options digest folds the invoked passes' own ABI versions instead
+    // of one global one); format 3 is the issue #530 key, which folds the host
+    // device class tag and the device-class-gated defaults. An entry of an
+    // earlier format is a key this build would never compute again and is
+    // refused and deleted rather than served.
+    static constexpr uint32_t kFormatVersion = 3;
     // The largest module one entry may hold.  A length word past this is refused
     // before anything is sized from it.
     static constexpr uint64_t kMaxEntryBytes = 64ull * 1024ull * 1024ull;
