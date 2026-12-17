@@ -183,6 +183,14 @@ inline constexpr const char* kLoopShapeEnvVar = "BLACKWALL_LOOP_SHAPE";
 bool LoopReportEnabled() noexcept;
 bool LoopShapeEnabled() noexcept;
 
+// Issue #564: the prefix the refusal message carries when a lift runs under
+// `LiftOptions::UnsupportedOpcode::kReject` and the program uses forms the
+// lifter has no DXIL lowering for. The sorted, deduplicated form names follow
+// the prefix, comma separated, so a caller that wants the names in its own
+// result can read them out of the message without lifting the program again.
+inline constexpr const char* kUnsupportedOpcodeRefusalPrefix =
+    "a program uses instructions this lifter has no DXIL lowering for: ";
+
 // What a lift found out about the module it emitted, for a caller that has to
 // wire the module up at run time (Tier 3, issue #96).
 struct LiftReport {
