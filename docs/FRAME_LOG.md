@@ -63,6 +63,39 @@ without breaking the reader.
 
 The values above are made up to show the shape; they are not a measurement.
 
+### Session metadata, optional header line
+
+Logs written by a runner that records session metadata carry one comment line
+immediately after the version header and before the first record:
+
+```
+blackwall-frame-log v1
+# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9
+resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1
+session_start_utc=2026-12-17T12:00:00Z
+frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
+```
+
+| Field | Meaning |
+| :--- | :--- |
+| `schema` | Session metadata schema version, currently `1`. |
+| `build_id` | The build the log came from (changelist, content hash, or the like). |
+| `adapter` | The adapter the run used. |
+| `resolution` | The render resolution, e.g. `1920x1080`. |
+| `target_fps` | The fixed frame rate the run was paced to, or `0` when unpaced. |
+| `switches` | The title/run switches that shaped the log. |
+| `session_start_utc` | ISO-8601 UTC when the session started, e.g. `2026-12-17T12:00:00Z`. |
+
+The line is a comment, so older readers that do not understand it skip it and
+keep reading the versioned records — backward compatible with older frame logs
+that lack metadata. `ReadFrameLogFile(path, &samples, &metadata, &error)` captures
+the line when present and leaves `metadata` unchanged otherwise. None of the
+fields name a title, a package, a capture or a user path.
+
+`FrameLogWriter` takes an optional `FrameLogSessionMetadata` and writes the line
+right after the header; without it the file is exactly as before.
+
+
 ## Comparison tool
 
 `blackwall_frame_log_compare` is built with the rest of the tree (it lives beside
@@ -82,7 +115,14 @@ blackwall_frame_log_compare --baseline base.log --candidate cand.log [options]
 | `--quiet` | Print only the threshold verdict lines. |
 
 Exit status: `0` no requested threshold was exceeded, `1` a requested threshold
-was exceeded, `2` usage or read error. A request with no threshold option exits 0.
+was exceeded, `2` usage or read error, `3` incompatible session metadata (mismatched
+build, adapter, resolution or switches) unless `--allow-mismatch` is passed.
+A request with no threshold option exits 0.
+
+| `--allow-mismatch` | Proceed with the comparison even when baseline and candidate session metadata differ. Without it, any mismatch on `build_id`, `adapter`, `resolution` or `switches` (when both logs record them) exits 3 before any threshold is checked. |
+
+Older logs that carry no session metadata never mismatch: absent fields on either
+side are not reported, so an old log compares against any other log.
 
 ### What it prints
 
@@ -121,14 +161,16 @@ The JSON form carries the same numbers under `baseline`, `candidate`,
 Both forms are deterministic: identical inputs give identical output, since the
 tool reads no clock, no environment and no host state.
 
+
 ## Tests
 
 `tests/test_frame_log.cpp` (CTest target `test_frame_log`) covers the header and
 version refusal, the record round trip, malformed records, duplicate keys and
 non-ascending frame ids, the nearest-rank percentiles and the three counters,
-timing windows on both sides of the threshold and their split at a gap, the text
-and JSON reports, the threshold violations, the pacer's emission on its even
+timing windows on both sides of the threshold and their split at a gap, the text and JSON reports, the threshold violations, the pacer's emission on its even
 schedule with rebase, timeout and dropped flags, the effective interval under a
 fixed interval and the smooth limiter, frame ids across a reconfigure, the
 switch-off path through a child process, and the built tool's exit codes, help
-exit and JSON-only stdout over synthetic log files.
+exit and JSON-only stdout over synthetic log files. It also covers session
+metadata: identical sessions pass, each mismatch class exits 3, `--allow-mismatch`
+proceeds, and older logs without metadata match anything.
