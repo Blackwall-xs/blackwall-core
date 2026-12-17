@@ -9069,18 +9069,23 @@ Status LiftRdna2ToDxil(
                         if (load_multi) {
                             // Issue #459: a multi-element load reads `N` horizontal
                             // elements (2 or 4) from the level, each element carrying
-                            // the DMASK-selected channels in ascending order at the
-                            // slot `MimgElementSlot` names, and writes them
-                            // element-major into VDATA.  The mip forms take their
-                            // level from the address register's first dword, exactly
-                            // like `image_load_mip`.
+                            // the DMASK-selected channels in ascending order, and
+                            // places every component at the slot `MimgElementSlot`
+                            // names, element-major, into VDATA.  The mip forms take
+                            // their level from the address register's first dword,
+                            // exactly like `image_load_mip`.
                             const uint32_t elements = MimgElementCount(name);
                             std::vector<uint32_t> channels;
                             for (uint32_t c = 0; c < 4u; ++c) {
                                 if (((img->dmask >> c) & 1u) != 0u) channels.push_back(c);
                             }
                             if (channels.empty()) channels.push_back(0u);
-                            std::vector<dxil::V> vals;
+                            // One slot per element and selected component, the
+                            // rule `MimgElementSlot` states, so VDATA receives the
+                            // elements element-major exactly as the store path
+                            // reads them.
+                            std::vector<dxil::V> vals(
+                                static_cast<size_t>(elements) * channels.size());
                             for (uint32_t e = 0; e < elements; ++e) {
                                 const dxil::V x =
                                     e == 0u ? cx
@@ -9089,10 +9094,11 @@ Status LiftRdna2ToDxil(
                                 const dxil::V res = mod.EmitCall(
                                     cur, ensure_tex_load(),
                                     {mod.I32(66), h, mip, x, cy, cz, off0, off1, off2});
-                                for (uint32_t ch : channels) {
-                                    vals.push_back(mod.EmitCast(
+                                for (uint32_t ci = 0; ci < channels.size(); ++ci) {
+                                    const uint32_t slot = MimgElementSlot(img->dmask, e, ci);
+                                    vals[slot] = mod.EmitCast(
                                         cur, dxil::Cast::Bitcast,
-                                        mod.EmitExtract(cur, res, ch), i32_t));
+                                        mod.EmitExtract(cur, res, channels[ci]), i32_t);
                                 }
                             }
                             write_results(inst, vals);

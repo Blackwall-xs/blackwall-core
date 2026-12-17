@@ -1342,6 +1342,376 @@ void CheckVop3pDot8() {
     }
 }
 
+// --- Reading a lifted module's texture calls back (issue #630) --------------
+//
+// The coordinate increment a multi-element form passes to every element after
+// the first only shows in the emitted module, and `image_load_by2` versus
+// `image_load` would differ by module bytes alone even if the increment were
+// left out.  The reader below mirrors `dxil::BitcodeModule::Write`'s
+// unabbreviated records, the same framing `test_rdna2_cfg` uses for issue
+// #512: it numbers the entry function's values, resolves each call's callee
+// through the symbol table, and records what produced each call argument and
+// the integer constants the module declares.
+
+struct C630Record {
+    uint64_t code = 0;
+    std::vector<uint64_t> ops;
+};
+
+struct C630Block {
+    uint64_t id = 0;
+    std::vector<C630Record> recs;
+    std::vector<C630Block> kids;
+};
+
+struct C630Cursor {
+    std::vector<uint32_t> words;
+    size_t at = 0;
+    uint32_t bit = 0;
+    bool ok = true;
+
+    uint64_t Bits(uint32_t n) {
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < n; ++i) {
+            if (!ok || at >= words.size()) {
+                ok = false;
+                return 0;
+            }
+            const uint64_t b = (static_cast<uint64_t>(words[at]) >> bit) & 1ULL;
+            v |= b << i;
+            if (++bit == 32u) {
+                bit = 0;
+                ++at;
+            }
+        }
+        return v;
+    }
+
+    uint64_t Vbr(uint32_t n) {
+        if (n < 2u || n > 32u) {
+            ok = false;
+            return 0;
+        }
+        uint64_t v = 0;
+        uint32_t shift = 0;
+        const uint64_t hi = 1ULL << (n - 1u);
+        for (;;) {
+            const uint64_t chunk = Bits(n);
+            if (!ok) return 0;
+            v |= (chunk & (hi - 1ULL)) << shift;
+            if ((chunk & hi) == 0ULL) return v;
+            shift += n - 1u;
+            if (shift > 63u) {
+                ok = false;
+                return 0;
+            }
+        }
+    }
+
+    void Align() {
+        if (bit != 0u) {
+            bit = 0;
+            ++at;
+        }
+    }
+};
+
+bool ReadC630Block(C630Cursor& cur, uint32_t width, C630Block& out) {
+    for (;;) {
+        if (!cur.ok) return false;
+        const uint64_t kind = cur.Bits(width);
+        if (!cur.ok) return false;
+        if (kind == 0) return true;
+        if (kind == 1) {
+            const uint64_t id = cur.Vbr(8);
+            const uint64_t w = cur.Vbr(4);
+            cur.Align();
+            (void)cur.Bits(32);
+            if (!cur.ok) return false;
+            C630Block child;
+            child.id = id;
+            if (!ReadC630Block(cur, static_cast<uint32_t>(w), child)) return false;
+            cur.Align();
+            out.kids.push_back(child);
+        } else if (kind == 3) {
+            C630Record rec;
+            rec.code = cur.Vbr(6);
+            const uint64_t n = cur.Vbr(6);
+            for (uint64_t i = 0; i < n && cur.ok; ++i) rec.ops.push_back(cur.Vbr(6));
+            if (!cur.ok) return false;
+            out.recs.push_back(rec);
+        } else {
+            return false;
+        }
+    }
+}
+
+struct C630Call {
+    std::string callee;
+    std::vector<uint64_t> args;  // absolute value ids
+};
+
+// What an instruction record defines: its bitcode code, and for a binary
+// operator the two operands and the operator code.
+struct C630Value {
+    uint64_t code = 0;
+    uint64_t sub = 0;
+    std::vector<uint64_t> args;
+};
+
+uint32_t LeU32C630(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint32_t LeU32C630(const std::vector<uint8_t>& v, size_t off) {
+    if (off + 4u > v.size()) return 0;
+    return LeU32C630(v.data() + off);
+}
+
+// Reads the entry function's calls, the defining instruction of every value,
+// and the module's integer constants out of a lifted container.
+bool ReadC630Calls(const std::vector<uint8_t>& dxbc, std::vector<C630Call>& calls,
+                   std::map<uint64_t, C630Value>& values,
+                   std::map<uint64_t, int64_t>& const_ints) {
+    calls.clear();
+    values.clear();
+    const_ints.clear();
+    if (dxbc.size() < 32u || std::memcmp(dxbc.data(), "DXBC", 4) != 0) return false;
+    const uint32_t chunk_count = LeU32C630(dxbc, 28u);
+    const uint8_t* bitcode = nullptr;
+    size_t bitcode_size = 0;
+    for (uint32_t i = 0; i < chunk_count; ++i) {
+        const size_t off = LeU32C630(dxbc, 32u + 4u * static_cast<size_t>(i));
+        if (off + 8u > dxbc.size()) continue;
+        if (std::memcmp(dxbc.data() + off, "DXIL", 4) != 0) continue;
+        const uint32_t chunk_size = LeU32C630(dxbc, off + 4u);
+        if (chunk_size < 24u || off + 8u + chunk_size > dxbc.size()) return false;
+        const size_t payload = off + 8u;
+        const uint32_t bc_size = LeU32C630(dxbc, payload + 20u);
+        if (24u + static_cast<size_t>(bc_size) > chunk_size) return false;
+        bitcode = dxbc.data() + payload + 24u;
+        bitcode_size = bc_size;
+        break;
+    }
+    if (bitcode == nullptr || bitcode_size < 8u) return false;
+    if (bitcode[0] != 'B' || bitcode[1] != 'C' || bitcode[2] != 0xC0 || bitcode[3] != 0xDE) {
+        return false;
+    }
+    C630Cursor cur;
+    cur.words.reserve(bitcode_size / 4u);
+    for (size_t i = 0; i + 4u <= bitcode_size; i += 4u) {
+        cur.words.push_back(LeU32C630(bitcode + i));
+    }
+    cur.at = 1;  // the four magic bytes are one whole word
+    if (cur.Bits(2) != 1) return false;
+    const uint64_t module_id = cur.Vbr(8);
+    const uint64_t module_width = cur.Vbr(4);
+    cur.Align();
+    (void)cur.Bits(32);
+    if (!cur.ok || module_id != 8u || module_width != 3u) return false;
+    C630Block module;
+    if (!ReadC630Block(cur, 3, module)) return false;
+
+    const C630Block* type_block = nullptr;
+    const C630Block* const_block = nullptr;
+    const C630Block* symtab = nullptr;
+    const C630Block* fn_block = nullptr;
+    for (const C630Block& kid : module.kids) {
+        if (kid.id == 17u) type_block = &kid;
+        if (kid.id == 11u) const_block = &kid;
+        if (kid.id == 14u) symtab = &kid;
+        if (kid.id == 12u && fn_block == nullptr) fn_block = &kid;
+    }
+    if (type_block == nullptr || const_block == nullptr || symtab == nullptr ||
+        fn_block == nullptr) {
+        return false;
+    }
+
+    std::vector<char> type_kind;
+    std::vector<uint32_t> type_ret;
+    for (const C630Record& rec : type_block->recs) {
+        if (rec.code == 2u) {
+            type_kind.push_back('V');
+            type_ret.push_back(0u);
+        } else if (rec.code == 3u || rec.code == 4u) {
+            type_kind.push_back(rec.code == 3u ? 'F' : 'D');
+            type_ret.push_back(0u);
+        } else if (rec.code == 7u) {
+            type_kind.push_back('I');
+            type_ret.push_back(0u);
+        } else if (rec.code == 8u) {
+            type_kind.push_back('P');
+            type_ret.push_back(0u);
+        } else if (rec.code == 11u) {
+            type_kind.push_back('A');
+            type_ret.push_back(0u);
+        } else if (rec.code == 18u || rec.code == 20u) {
+            type_kind.push_back('S');
+            type_ret.push_back(0u);
+        } else if (rec.code == 21u) {
+            type_kind.push_back('N');
+            type_ret.push_back(rec.ops.size() > 1u ? static_cast<uint32_t>(rec.ops[1]) : 0u);
+        }
+    }
+
+    struct C630Fn {
+        uint32_t ty = 0;
+        bool body = false;
+    };
+    std::vector<C630Fn> funcs;
+    for (const C630Record& rec : module.recs) {
+        if (rec.code == 8u && rec.ops.size() >= 3u) {
+            C630Fn d;
+            d.ty = static_cast<uint32_t>(rec.ops[0]);
+            d.body = rec.ops[2] == 0u;
+            funcs.push_back(d);
+        }
+    }
+    size_t num_globals = 0;
+    for (const C630Record& rec : module.recs) {
+        if (rec.code == 7u) ++num_globals;
+    }
+
+    // Constants: record 1 switches the type and defines nothing; 3, 4, 6 and 7
+    // each define one constant.  An integer constant is zig-zag encoded.
+    size_t const_index = 0;
+    for (const C630Record& rec : const_block->recs) {
+        if (rec.code == 1u) continue;
+        if (rec.code != 3u && rec.code != 4u && rec.code != 6u && rec.code != 7u) continue;
+        if (rec.code == 4u && !rec.ops.empty()) {
+            const uint64_t enc = rec.ops[0];
+            const int64_t value = (enc & 1ULL) != 0ULL
+                                      ? -static_cast<int64_t>(enc >> 1)
+                                      : static_cast<int64_t>(enc >> 1);
+            const_ints[num_globals + funcs.size() + const_index] = value;
+        }
+        ++const_index;
+    }
+
+    // The symbol table names the globals first and the declared functions after
+    // them, in the order the module declares them.
+    std::vector<std::string> symbols;
+    for (const C630Record& rec : symtab->recs) {
+        if (rec.code != 1u || rec.ops.empty()) continue;
+        const size_t idx = static_cast<size_t>(rec.ops[0]);
+        std::string name;
+        for (size_t i = 1u; i < rec.ops.size(); ++i) {
+            name.push_back(static_cast<char>(rec.ops[i] & 0xFFu));
+        }
+        if (symbols.size() <= idx) symbols.resize(idx + 1u);
+        symbols[idx] = name;
+    }
+    std::vector<std::string> func_names;
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        const size_t idx = num_globals + i;
+        func_names.push_back(idx < symbols.size() ? symbols[idx] : std::string());
+    }
+
+    size_t body_func = funcs.size();
+    for (size_t i = 0; i < funcs.size(); ++i) {
+        if (funcs[i].body) {
+            body_func = i;
+            break;
+        }
+    }
+    if (body_func == funcs.size()) return false;
+    const uint32_t body_ty = funcs[body_func].ty;
+    if (body_ty >= type_kind.size() || type_kind[body_ty] != 'N') return false;
+    size_t param_count = 0;
+    size_t type_index = 0;
+    for (const C630Record& rec : type_block->recs) {
+        const bool defines_type = rec.code == 2u || rec.code == 3u || rec.code == 4u ||
+                                  rec.code == 7u || rec.code == 8u || rec.code == 11u ||
+                                  rec.code == 18u || rec.code == 20u || rec.code == 21u;
+        if (!defines_type) continue;
+        if (type_index == body_ty && rec.code == 21u) {
+            param_count = rec.ops.size() > 2u ? rec.ops.size() - 2u : 0u;
+        }
+        ++type_index;
+    }
+
+    uint64_t next_id = num_globals + funcs.size() + const_index + param_count;
+    for (const C630Record& rec : fn_block->recs) {
+        if (rec.code == 1u) continue;  // the function block's own count header
+        if (rec.code == 10u || rec.code == 11u) continue;  // terminators
+        bool produces = rec.code != 44u;  // a store writes no value
+        C630Value def;
+        def.code = rec.code;
+        if (rec.code == 2u && rec.ops.size() >= 3u) {
+            // Binary operator: operand 0, operand 1, operator code.
+            def.args.push_back(next_id - rec.ops[0]);
+            def.args.push_back(next_id - rec.ops[1]);
+            def.sub = rec.ops[2];
+        }
+        if (rec.code == 34u && rec.ops.size() >= 4u) {
+            // Call: flags, function type, the callee relative, then the
+            // arguments.
+            const uint64_t callee_abs = next_id - rec.ops[3];
+            const uint64_t fi =
+                callee_abs >= num_globals ? callee_abs - num_globals : funcs.size();
+            C630Call call;
+            if (fi < funcs.size()) {
+                call.callee = func_names[fi];
+                const uint32_t fty = funcs[fi].ty;
+                if (fty < type_kind.size() && type_kind[fty] == 'N') {
+                    const uint32_t rt = type_ret[fty];
+                    produces = rt >= type_kind.size() || type_kind[rt] != 'V';
+                }
+            }
+            for (size_t i = 4u; i < rec.ops.size(); ++i) {
+                call.args.push_back(next_id - rec.ops[i]);
+            }
+            calls.push_back(std::move(call));
+        }
+        if (produces) {
+            values[next_id] = std::move(def);
+            ++next_id;
+        }
+    }
+    return true;
+}
+
+// Pins the coordinate a multi-element texture op passes to its second element:
+// the first element uses the program's own coordinate and the second calls the
+// same op at an i32 add of that coordinate and the literal 1.  `store_form`
+// selects which argument position of the call carries x.
+void CheckC630CoordinateIncrement(const std::vector<uint8_t>& dxbc, const char* callee,
+                                  bool store_form, const char* label) {
+    std::vector<C630Call> calls;
+    std::map<uint64_t, C630Value> values;
+    std::map<uint64_t, int64_t> const_ints;
+    const bool read = ReadC630Calls(dxbc, calls, values, const_ints);
+    Report(read, std::string(label) + ": could not read the lifted module back");
+    if (!read) return;
+    std::vector<uint64_t> x_ids;
+    for (const C630Call& call : calls) {
+        if (call.callee != callee) continue;
+        const size_t xi = store_form ? 2u : 3u;
+        if (call.args.size() <= xi) continue;
+        x_ids.push_back(call.args[xi]);
+    }
+    Report(x_ids.size() == 2u, std::string(label) + ": expected two " + callee +
+                                    " calls, found " + std::to_string(x_ids.size()));
+    if (x_ids.size() != 2u) return;
+    Report(x_ids[0] != x_ids[1],
+           std::string(label) +
+               ": both elements passed the same coordinate, the x + element increment is missing");
+    const auto def = values.find(x_ids[1]);
+    Report(def != values.end() && def->second.code == 2u && def->second.sub == 0u,
+           std::string(label) + ": the second element's coordinate is not an add instruction");
+    if (def == values.end() || def->second.code != 2u || def->second.sub != 0u) return;
+    Report(def->second.args.size() == 2u && def->second.args[0] == x_ids[0],
+           std::string(label) +
+               ": the add does not start from the first element's coordinate");
+    bool unit = false;
+    if (def->second.args.size() == 2u) {
+        const auto c = const_ints.find(def->second.args[1]);
+        unit = c != const_ints.end() && c->second == 1;
+    }
+    Report(unit, std::string(label) + ": the coordinate add does not add the element index 1");
+}
+
 // Issue #630: the eight un-packed multi-element image forms lift.  Issue #417
 // had named them as gaps because the lowering modelled one texel per image
 // instruction, so a `_by2` load lowered as its single-element sibling would
@@ -1501,6 +1871,26 @@ void CheckMimgUnpackedMultiElementLift() {
     }
     Report(!modules.empty() && modules[0] != sibling_dxbc,
            "an image_load_by2 program lifted to the same module as its image_load sibling");
+    // The coordinate increment the second element relies on: in the lifted
+    // module the second call's x is an i32 add of the first element's
+    // coordinate and the literal 1, for a load and for a store.
+    if (!modules.empty()) {
+        CheckC630CoordinateIncrement(modules[0], "dx.op.textureLoad.f32", false,
+                                     "image_load_by2");
+    }
+    std::vector<uint8_t> store_by2_dxbc;
+    {
+        LiftOptions unoptimized{};
+        unoptimized.optimize = false;
+        LiftReport store_report{};
+        const Status st = LiftRdna2ToDxil(program(0x052u, 0x3u), store_by2_dxbc, unoptimized,
+                                          &store_report);
+        Report(st.ok(), "an image_store_by2 program did not lift for the coordinate check");
+        Report(store_report.unsupported_opcodes.empty(),
+               "image_store_by2 named a gap while lifting for the coordinate check");
+    }
+    CheckC630CoordinateIncrement(store_by2_dxbc, "dx.op.textureStore.f32", true,
+                                 "image_store_by2");
 }
 
 // Issue #459: the 11 MIMG packed-channel and half-precision forms that the lift
