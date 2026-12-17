@@ -10,8 +10,8 @@
 // refused without a new sink call, a late answer discarded once with no slot
 // released twice and no slot handed out twice, an answer in time passed through,
 // a zero bound that runs inline on the calling thread, a throwing job answered
-// as a failed compile, and a dispatcher destroyed while a compile is still
-// parked.
+// as a failed compile, a dispatcher destroyed while a compile is still parked,
+// and the device reference a job retains outliving the caller's own release.
 
 #include "sx_check.h"
 
@@ -100,6 +100,15 @@ struct FakeSink {
         }
         cv.notify_all();
     }
+};
+
+// The host device a job's compile is issued on, as far as the dispatcher sees
+// it: an object that answers AddRef and Release and counts its references. The
+// test starts it at one reference, the caller's own.
+struct MockDevice {
+    std::atomic<uint32_t> refs{1};
+    void AddRef() { refs.fetch_add(1, std::memory_order_relaxed); }
+    void Release() { refs.fetch_sub(1, std::memory_order_acq_rel); }
 };
 
 PipelineCompileDispatcher::Job MakeJob(FakeSink& sink) {
@@ -400,6 +409,64 @@ void TheWorkerRoleReachesTheHook() {
     SX_REQUIRE(gate.in_flight() == 0u);
 }
 
+// The job record owns the device reference the way it owns its root signature:
+// the caller may release its own reference the moment it receives the refusal,
+// and the parked compile's device survives until the record dies with its
+// compile thread. The in-time path and the inline path drop the reference when
+// the record dies at the end of the call.
+void TheRetainedDeviceOutlivesTheCaller() {
+    PipelineCompileJobGate gate(1);
+    PipelineCompileDispatcher dispatcher(gate);
+
+    // Parked: the caller expires and drops its own reference at once.
+    MockDevice device;
+    SX_REQUIRE(device.refs.load() == 1u);
+    FakeSink sink;
+    sink.blocking = true;
+    PipelineCompileDispatcher::Job job = MakeJob(sink);
+    job.retained = RetainComObject(&device);
+    SX_REQUIRE(job.retained.get() == static_cast<void*>(&device));
+    SX_REQUIRE(device.refs.load() == 2u);
+
+    const PipelineCompileDispatcher::Result stalled =
+        dispatcher.Run(0x61600060ull, 30, std::move(job), PipelineCompileRole::kCaller);
+    SX_REQUIRE(stalled.stalled);
+    device.Release();
+    SX_REQUIRE(device.refs.load() == 1u);
+    // Let the parked compile answer: the late answer is discarded, and the
+    // record that dies with its compile thread drops the last reference.
+    sink.Release();
+    SX_REQUIRE(WaitUntil([&]() { return sink.discards.load() == 1u; }));
+    SX_REQUIRE(WaitUntil([&]() { return device.refs.load() == 0u; }));
+    SX_REQUIRE(device.refs.load() == 0u);
+    SX_REQUIRE(gate.in_flight() == 0u);
+
+    // In time: the reference is held for the length of the call and dropped
+    // when the record dies at the end of it.
+    MockDevice ready_device;
+    FakeSink immediate;
+    PipelineCompileDispatcher::Job ready_job = MakeJob(immediate);
+    ready_job.retained = RetainComObject(&ready_device);
+    SX_REQUIRE(ready_device.refs.load() == 2u);
+    const PipelineCompileDispatcher::Result ready =
+        dispatcher.Run(0x61600061ull, 5000, std::move(ready_job), PipelineCompileRole::kCaller);
+    SX_REQUIRE(ready.ok());
+    SX_REQUIRE(ready_device.refs.load() == 1u);
+    ready_device.Release();
+    SX_REQUIRE(ready_device.refs.load() == 0u);
+
+    // Inline: a zero bound drops the reference when the call returns too.
+    MockDevice inline_device;
+    PipelineCompileDispatcher::Job inline_job = MakeJob(immediate);
+    inline_job.retained = RetainComObject(&inline_device);
+    const PipelineCompileDispatcher::Result inlined =
+        dispatcher.Run(0x61600062ull, 0, std::move(inline_job), PipelineCompileRole::kCaller);
+    SX_REQUIRE(inlined.ok());
+    SX_REQUIRE(inline_device.refs.load() == 1u);
+    inline_device.Release();
+    SX_REQUIRE(inline_device.refs.load() == 0u);
+}
+
 // The parked thread holds the last reference to the job's shared state, so a
 // dispatcher destroyed before the sink is released is safe: the late answer is
 // still discarded once and no lock of the dispatcher is touched.
@@ -441,6 +508,7 @@ int main() {
     AZeroBoundRunsInlineOnTheCaller();
     AThrowingJobIsAFailedAnswer();
     TheWorkerRoleReachesTheHook();
+    TheRetainedDeviceOutlivesTheCaller();
     TheDispatcherMayGoBeforeTheParkedAnswer();
     std::cout << "[test_i616_pipeline_compile_stall] all checks passed\n";
     return 0;

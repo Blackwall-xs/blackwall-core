@@ -37,6 +37,17 @@
 // is safe, and a compile that never returns leaks its job state and its thread
 // by design.
 //
+// Device lifetime: the job record also owns every reference the job keeps to a
+// reference-counted driver object its work runs against, the host device the
+// compile is issued on, through `Job::retained`, which the shim builds with
+// `RetainComObject`. The object's AddRef is taken when the job is built and its
+// Release runs when the job record dies: after an answer in time, on every
+// abandoned path, and on the detached compile thread once a parked compile
+// finally returns. A caller that receives `kPipelineCompileStalledHr` may
+// release or destroy its device at once, because the parked compile's own
+// reference keeps the device alive underneath it. A compile that never returns
+// keeps its device reference, like its job state and its thread, by design.
+//
 // With `wait_ms` zero nothing here runs a thread: the job runs inline on the
 // calling thread, which is the unbounded call the runtime had before the switch
 // existed. The switch's default is zero.
@@ -74,6 +85,19 @@ inline constexpr int32_t kPipelineCompileStalledHr =
 enum class PipelineCompileRole : uint8_t { kCaller, kWorker };
 const char* PipelineCompileRoleName(PipelineCompileRole role) noexcept;
 
+// Issue #616: one reference to a COM-style driver object, taken now and dropped
+// by the object's own Release when the last holder of the returned pointer
+// goes. The reference travels with the job record that holds it, so it is
+// dropped on every path the record dies on and never earlier.
+template <typename T>
+std::shared_ptr<T> RetainComObject(T* object) {
+    if (object == nullptr) return nullptr;
+    object->AddRef();
+    return std::shared_ptr<T>(object, [](T* held) {
+        if (held != nullptr) held->Release();
+    });
+}
+
 // One answer a job hands back: the compile's own result and the value it
 // produced, by value, so the compile thread never writes through a pointer the
 // caller still holds.
@@ -97,6 +121,12 @@ public:
     // One compile job. Everything the work touches is its own: the shim built
     // it from copies, so a parked job never reads the caller's stack.
     struct Job {
+        // Issue #616: the device the compile is issued on, retained with
+        // `RetainComObject` so it outlives a caller that released it on the
+        // refusal. Declared first so it is the last member the job record
+        // drops: the work and everything it owns are destroyed while the
+        // device reference is still held.
+        std::shared_ptr<void> retained;
         // Runs on the job's own thread (or on the calling thread when the bound
         // is zero). An exception is caught and answered with E_FAIL.
         std::function<PipelineCompileAnswer()> work;

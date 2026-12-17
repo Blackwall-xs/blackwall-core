@@ -3707,11 +3707,14 @@ long RunCompileUnderJobSlot(BwPsoCompileBody body, void* context, const char* wh
 }
 
 // Issue #616: one bounded graphics compile. The job owns its own copy of the
-// description, of every module it names, of the cached blob and of a reference
-// to the root signature, so the compile thread reads nothing the caller still
-// holds after the caller returns, and the caller's out slot is written by the
-// caller alone: the built state answers by value.
+// description, of every module it names, of the cached blob and of retained
+// references to the root signature and to the device the compile is issued on,
+// so the compile thread reads nothing the caller still holds after the caller
+// returns, and the caller's out slot is written by the caller alone: the built
+// state answers by value.
 struct BoundedGraphicsJob {
+    // Retained for this record by the dispatcher job's
+    // `retained` reference (see include/blackwall/gpu/pipeline_stall.h).
     ID3D12Device* device = nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
@@ -3731,6 +3734,7 @@ struct BoundedGraphicsJob {
 // Issue #616: one bounded compute compile, with the same copies the graphics
 // job owns.
 struct BoundedComputeJob {
+    // The same device retention the graphics job takes.
     ID3D12Device* device = nullptr;
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     std::vector<uint8_t> cs;
@@ -3745,16 +3749,6 @@ std::vector<uint8_t> CopyStageBytes(const D3D12_SHADER_BYTECODE& stage) {
     if (stage.pShaderBytecode == nullptr || stage.BytecodeLength == 0) return {};
     const auto* first = static_cast<const uint8_t*>(stage.pShaderBytecode);
     return std::vector<uint8_t>(first, first + stage.BytecodeLength);
-}
-
-// The reference the job keeps to the state's root signature, so the signature
-// outlives a caller that already returned on the refusal.
-std::shared_ptr<ID3D12RootSignature> RetainRootSignature(ID3D12RootSignature* root) {
-    if (root == nullptr) return nullptr;
-    root->AddRef();
-    return std::shared_ptr<ID3D12RootSignature>(root, [](ID3D12RootSignature* held) {
-        if (held != nullptr) held->Release();
-    });
 }
 
 // The dispatcher's role for the submitting thread: a pool worker's own compile
@@ -3789,11 +3783,15 @@ HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
         owned->desc.CachedPSO.pCachedBlob = owned->cached_blob.data();
         owned->desc.CachedPSO.CachedBlobSizeInBytes = owned->cached_blob.size();
     }
-    owned->root_ref = RetainRootSignature(desc.pRootSignature);
+    owned->root_ref = blackwall::gpu::RetainComObject(desc.pRootSignature);
     owned->state_digest = state_digest;
     owned->shader_hash = shader_hash;
 
     blackwall::gpu::PipelineCompileDispatcher::Job job;
+    // The device the compile is issued on is retained by the job record, so a
+    // caller that receives the refusal may release or destroy it at once while
+    // the parked compile still runs against a live device.
+    job.retained = blackwall::gpu::RetainComObject(device);
     job.work = [owned]() -> blackwall::gpu::PipelineCompileAnswer {
         ID3D12PipelineState* built = nullptr;
         GraphicsCompileCall call;
@@ -3850,11 +3848,13 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
         owned->desc.CachedPSO.pCachedBlob = owned->cached_blob.data();
         owned->desc.CachedPSO.CachedBlobSizeInBytes = owned->cached_blob.size();
     }
-    owned->root_ref = RetainRootSignature(desc.pRootSignature);
+    owned->root_ref = blackwall::gpu::RetainComObject(desc.pRootSignature);
     owned->state_digest = state_digest;
     owned->shader_hash = shader_hash;
 
     blackwall::gpu::PipelineCompileDispatcher::Job job;
+    // The same device retention the graphics job takes.
+    job.retained = blackwall::gpu::RetainComObject(device);
     job.work = [owned]() -> blackwall::gpu::PipelineCompileAnswer {
         ID3D12PipelineState* built = nullptr;
         ComputeCompileCall call;
@@ -10089,15 +10089,23 @@ void MaybePrintStats(uint64_t frame) {
             blackwall::GetShaderUnsupportedOpcodeCounters();
         // Issue #616: the pipeline compiles the stall bound refused and the
         // compile threads it left parked, cumulative since process start. Both
-        // are zero while BLACKWALL_PIPELINE_STALL_MS is unset.
-        const blackwall::gpu::PipelineStallStats stall = ShimPipelineStallStats();
+        // fields are printed only when the bound was armed, so a run with
+        // BLACKWALL_PIPELINE_STALL_MS unset keeps the [STATS] line it had.
+        char stall_fields[96] = {};
+        if (ShimPipelineStallMs() != 0) {
+            const blackwall::gpu::PipelineStallStats stall = ShimPipelineStallStats();
+            std::snprintf(stall_fields, sizeof(stall_fields),
+                          "stalled_compiles=%llu parked_compiles=%llu ",
+                          static_cast<unsigned long long>(stall.stalled),
+                          static_cast<unsigned long long>(stall.parked_threads));
+        }
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "stalled_compiles=%llu parked_compiles=%llu %s\n",
+                     "%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -10107,9 +10115,7 @@ void MaybePrintStats(uint64_t frame) {
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
                      (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f,
                      static_cast<unsigned long long>(unsupported.diagnosed),
-                     static_cast<unsigned long long>(unsupported.refused),
-                     static_cast<unsigned long long>(stall.stalled),
-                     static_cast<unsigned long long>(stall.parked_threads),
+                     static_cast<unsigned long long>(unsupported.refused), stall_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
