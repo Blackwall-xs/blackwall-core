@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `55f7a82` merged into `n/unsupported-opcode-runtime-policy` (the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `df1b69f` merged into `n/unsupported-opcode-runtime-policy` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -12,8 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **193/193** on
-> this tree's branch `n/unsupported-opcode-runtime-policy` merged with `main` at `55f7a82` (`main` at `55f7a82` carries 192 registered CTest targets, with the `n/view-heap-limit-clamp`, `n/warm-pipeline-manifest` and pure-CPU-label stages among them; the bench 30/60 fps tier stage (#596), the G5 asset-policy gate (#600), the Stage 4 perf gate (#594), the frame-log session metadata (#589), the lifted scalar forms (#571) and the Stage 4 perf-gate baseline follow-up (#606, PR #608) add no CTest target, the crash-safe XGameSave stage (#566) adds `test_xgamesave_persistence`, the warm cache coverage report (#584) adds `test_warm_cache_coverage` and the guest console CPU topology stage (#579, PR #604) adds `test_guest_cpu_topology`; this branch adds `test_i564_unsupported_opcode_policy`, for 193 targets registered; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 192/193).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **195/195** on
+> this tree's branch `n/unsupported-opcode-runtime-policy` merged with `main` at `df1b69f` (`main` at `df1b69f` registers 194 CTest targets: the merged PR #599 (issue #566) adds `test_xgamesave_persistence`, the merged PR #598 (issue #584) adds `test_warm_cache_coverage`, the merged PR #604 (issue #579) adds `test_guest_cpu_topology`, the merged PR #603 (issue #562) adds `test_playability_verifier`, the merged PR #610 adds `test_settings_catalog`, the merged PR #596 (issue #567) extends `test_bench_targets` without adding a target, and the merged PRs #594, #597 (issue #589), #600 (issue #591) and #608 (issue #606) add no CTest target; this branch adds `test_i564_unsupported_opcode_policy`, for 195 targets registered; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 194/195).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81

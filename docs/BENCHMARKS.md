@@ -745,6 +745,16 @@ regression behind a moved goalpost. Record the measured spread (min-max of
 each metric across repeated runs) and the host in the baseline's `source`
 field so the next reviewer can see the evidence the ceiling stands on.
 
+### 6.7 The playability acceptance bar
+
+Stage 4's playability acceptance criteria ([TITLE_BRINGUP.md](TITLE_BRINGUP.md)
+section 9, issue #562) judge a title run at one of the two generic performance
+budget tiers, `30fps` or `60fps`, defined in section 6.3.1 (issue #567, merged as
+PR #596). The criteria reference the tier ids and their nominal rates and do not
+restate the tier thresholds. The run evidence verifier `blackwall_playability_verify`
+and the `blackwall.playability.evidence/1` record it reads are documented in
+[TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.
+
 ## 7. What this does not prove
 
 - **No title ran.** The frame loop is synthetic: it measures the allocator, the

@@ -78,9 +78,13 @@ std::string FrameLogHeaderLine();
 // record. Old readers skip it as a comment; new readers parse it.
 std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata);
 // Parses one session metadata comment line. Returns false (leaving *out
-// unchanged) when the line is not a session metadata line or is malformed.
+// unchanged) when the line is not a session metadata line, carries an unknown
+// key, a future schema, or a value that breaks the value encoding (any white
+// space or control character). Values are a no-space charset: keys and values
+// are `key=value` tokens split on single spaces, so a value may not contain a
+// space.
 bool ParseFrameLogSessionMetadata(const std::string& line,
-                                  FrameLogSessionMetadata* out) noexcept;
+                                  FrameLogSessionMetadata* out);
 // One record line, without its newline.
 std::string FormatFrameLogSample(const FrameLogSample& sample);
 // Reads a whole log. The header must carry this reader's version. Blank lines
@@ -205,6 +209,6 @@ struct FrameLogSessionMismatch {
 
 std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(
     const FrameLogSessionMetadata& baseline,
-    const FrameLogSessionMetadata& candidate) noexcept;
+    const FrameLogSessionMetadata& candidate);
 
 }  // namespace blackwall

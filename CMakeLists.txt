@@ -215,6 +215,7 @@ add_library(blackwall_core STATIC
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
+    src/runtime/settings_catalog.cpp
     src/runtime/memory_telemetry.cpp
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
@@ -234,6 +235,7 @@ add_library(blackwall_core STATIC
     src/bench/workload.cpp
     src/bench/gpu_workload.cpp
     src/bench/targets.cpp
+    src/bench/playability.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -535,6 +537,14 @@ blackwall_enable_warnings(blackwall_frame_capture)
 add_executable(blackwall_frame_log_compare src/bench/frame_log_compare_main.cpp)
 target_link_libraries(blackwall_frame_log_compare PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_frame_log_compare)
+
+# Issue #562: the Stage 4 playability run evidence verifier. Offline like the
+# other tools here: it reads one evidence record and prints PASS or FAIL per
+# criterion, with the evidence fields it needed and did not find.
+add_executable(blackwall_playability_verify src/bench/playability_verify_main.cpp)
+target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
+blackwall_enable_warnings(blackwall_playability_verify)
+blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
@@ -888,6 +898,12 @@ blackwall_add_test(test_frame_log tests/test_frame_log.cpp)
 add_dependencies(test_frame_log blackwall_frame_log_compare)
 blackwall_enable_warnings(test_frame_log)
 
+# Issue #562: the Stage 4 playability acceptance criteria and the run evidence
+# verifier. Device-free, and the test spawns the built tool for its exit codes.
+blackwall_add_test(test_playability_verifier tests/test_playability_verifier.cpp)
+add_dependencies(test_playability_verifier blackwall_playability_verify)
+blackwall_enable_warnings(test_playability_verifier)
+
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
@@ -988,6 +1004,7 @@ blackwall_enable_warnings_for_source(src/core/memory_hotspots.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/settings_catalog.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
@@ -1141,6 +1158,9 @@ blackwall_enable_warnings_for_source(src/gpu/d3d12_core_probe.cpp)
 blackwall_add_test(test_preflight_doctor tests/test_preflight_doctor.cpp)
 target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 blackwall_enable_warnings(test_preflight_doctor)
+blackwall_add_test(test_settings_catalog tests/test_settings_catalog.cpp)
+blackwall_enable_warnings(test_settings_catalog)
+set_tests_properties(test_settings_catalog PROPERTIES LABELS "cpu")
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
 blackwall_add_test(test_guest_cpu_topology tests/test_guest_cpu_topology.cpp)
@@ -1667,6 +1687,7 @@ set_tests_properties(
     test_d3d12x_translate
     test_f57_scoped_cache_keys
     test_i531_view_heap_clamp
+    test_playability_verifier
     test_i564_unsupported_opcode_policy
     test_mesh_shader_emulate
     test_i356_offline_validation

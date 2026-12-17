@@ -19,6 +19,16 @@ constexpr char kFlagsNone[] = "none";
 
 std::string Unsigned(uint64_t value) { return std::to_string(value); }
 
+// Session values are a no-space charset: no white space or control characters,
+// because the session line is a comment whose tokens are split on single
+// spaces. Rejecting them here keeps a written line unambiguous.
+bool IsValidSessionValue(const std::string& value) {
+    for (const char c : value) {
+        if (c == ' ' || c < 0x20 || c == 0x7f) return false;
+    }
+    return true;
+}
+
 std::string FlagsText(bool dropped, bool timeout) {
     if (!dropped && !timeout) return kFlagsNone;
     std::string text;
@@ -155,6 +165,15 @@ std::string JsonEscape(const std::string& text) {
 // "# blackwall-frame-log session schema=1 build_id=... adapter=... ..."
 std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata) {
     if (!metadata.present) return std::string();
+    // Values are a no-space charset: a value that breaks the encoding makes the
+    // whole line unwriteable, so the writer never emits an ambiguous session
+    // line. Schema 1 is the only schema this reader understands.
+    if (!IsValidSessionValue(metadata.build_id) ||
+        !IsValidSessionValue(metadata.adapter) ||
+        !IsValidSessionValue(metadata.resolution) ||
+        !IsValidSessionValue(metadata.switches) ||
+        !IsValidSessionValue(metadata.session_start_utc)) return std::string();
+    if (metadata.schema_version != kFrameLogVersion) return std::string();
     std::string line = "# blackwall-frame-log session";
     line += " schema=" + std::to_string(metadata.schema_version);
     line += " build_id=" + metadata.build_id;
@@ -167,17 +186,16 @@ std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata) {
 }
 
 bool ParseFrameLogSessionMetadata(const std::string& line,
-                                  FrameLogSessionMetadata* out) noexcept {
-    if (out) *out = FrameLogSessionMetadata{};
+                                  FrameLogSessionMetadata* out) {
     const char prefix[] = "# blackwall-frame-log session";
     if (line.rfind(prefix, 0) != 0) return false;
     if (!out) return false;
-    FrameLogSessionMetadata parsed{};
-    parsed.present = true;
     // Skip the space between the prefix and the first key=value token.
     size_t token_start = sizeof(prefix) - 1;
     while (token_start < line.size() && line[token_start] == ' ') ++token_start;
     std::vector<std::string> tokens = SplitTokens(line.substr(token_start));
+    FrameLogSessionMetadata parsed{};
+    parsed.present = true;
     for (const std::string& token : tokens) {
         const size_t equals = token.find('=');
         if (equals == std::string::npos || equals == 0) return false;
@@ -188,23 +206,32 @@ bool ParseFrameLogSessionMetadata(const std::string& line,
             if (!ParseU64(value, &value_u64) || value_u64 > UINT32_MAX) return false;
             parsed.schema_version = static_cast<uint32_t>(value_u64);
         } else if (key == "build_id") {
+            if (!IsValidSessionValue(value)) return false;
             parsed.build_id = value;
         } else if (key == "adapter") {
+            if (!IsValidSessionValue(value)) return false;
             parsed.adapter = value;
         } else if (key == "resolution") {
+            if (!IsValidSessionValue(value)) return false;
             parsed.resolution = value;
         } else if (key == "target_fps") {
             uint64_t value_u64 = 0;
             if (!ParseU64(value, &value_u64) || value_u64 > UINT32_MAX) return false;
             parsed.target_fps = static_cast<uint32_t>(value_u64);
         } else if (key == "switches") {
+            if (!IsValidSessionValue(value)) return false;
             parsed.switches = value;
         } else if (key == "session_start_utc") {
+            if (!IsValidSessionValue(value)) return false;
             parsed.session_start_utc = value;
         } else {
+            // An unknown key, or a future schema this reader does not know, is
+            // an error: the line is not treated as an old log without metadata.
             return false;
         }
     }
+    // A future schema is not parsed as an old log: the reader refuses it.
+    if (parsed.schema_version != kFrameLogVersion) return false;
     *out = parsed;
     return true;
 }
@@ -273,7 +300,18 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
         start = newline == std::string::npos ? text.size() + 1 : newline + 1;
         if (line.empty()) continue;
         if (line.front() == '#') {
-            if (metadata && ParseFrameLogSessionMetadata(line, metadata)) continue;
+            const char kSessionPrefix[] = "# blackwall-frame-log session";
+            if (line.rfind(kSessionPrefix, 0) == 0) {
+                // A session line that fails to parse is an error: it is not
+                // treated as an old log without metadata.
+                FrameLogSessionMetadata parsed_meta{};
+                if (!ParseFrameLogSessionMetadata(line, &parsed_meta)) {
+                    if (error) *error = "malformed session metadata line '" + line + "'";
+                    return false;
+                }
+                if (metadata) *metadata = parsed_meta;
+                continue;
+            }
             continue;
         }
         if (!seen_header) {
@@ -338,11 +376,18 @@ FrameLogWriter::FrameLogWriter(const std::string& path,
     file_ = std::fopen(path.c_str(), "wb");
     if (!file_) return;
     const std::string header = FrameLogHeaderLine() + "\n";
-    const std::string session = FrameLogSessionHeaderLine(metadata);
     const bool wrote_header = std::fwrite(header.data(), 1, header.size(), file_) == header.size();
+    const std::string session = FrameLogSessionHeaderLine(metadata);
+    // metadata.present but an empty session line means the values break the
+    // value encoding or the schema is not 1: refuse to write an ambiguous line
+    // and fail the writer instead of silently dropping the metadata.
     bool wrote_session = true;
     if (!session.empty()) {
-        wrote_session = std::fwrite(session.data(), 1, session.size(), file_) == session.size();
+        const std::string line = session + "\n";  // the session line ends with a newline
+        wrote_session = std::fwrite(line.data(), 1, line.size(), file_) == line.size();
+    } else if (metadata.present) {
+        Fail();
+        return;
     }
     if (!wrote_header || !wrote_session || std::fflush(file_) != 0) {
         Fail();
@@ -417,7 +462,7 @@ FrameLogStatistics SummarizeFrameLog(const std::vector<FrameLogSample>& samples)
 
 std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(
     const FrameLogSessionMetadata& baseline,
-    const FrameLogSessionMetadata& candidate) noexcept {
+    const FrameLogSessionMetadata& candidate) {
     std::vector<FrameLogSessionMismatch> mismatches;
     // Fields absent on either side are older logs without metadata and are not
     // mismatches: nothing can be said about a field one log never recorded.
