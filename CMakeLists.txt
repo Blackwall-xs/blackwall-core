@@ -1407,6 +1407,12 @@ blackwall_enable_warnings(test_i451_texture_pressure_wiring)
 # object and out-of-lock shedding, all behind BLACKWALL_RESIDENCY_HEARTBEAT.
 blackwall_add_test(test_i524_residency_heartbeat tests/test_i524_residency_heartbeat.cpp)
 blackwall_enable_warnings(test_i524_residency_heartbeat)
+# Issue #580: the commit-headroom valve and long-session memory smoother - the
+# pure trim policy, victim ordering, repeat trim stability, the counters and
+# one-line trim log, and the texture wiring's staging-pool trim. Device-free.
+blackwall_add_test(test_i580_commit_valve tests/test_i580_commit_valve.cpp)
+blackwall_enable_warnings(test_i580_commit_valve)
+set_tests_properties(test_i580_commit_valve PROPERTIES LABELS "cpu")
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.

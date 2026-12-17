@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 namespace blackwall::gpu::pressure {
@@ -452,6 +453,58 @@ void TexturePressureWiring::TakeDroppedArenas(std::vector<uint64_t>& out) {
 uint64_t TexturePressureWiring::ArenaPoolBytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return pool_.LiveBytes();
+}
+
+uint64_t TexturePressureWiring::IdleArenaBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    uint64_t idle = 0;
+    for (const ArenaRecord& record : arenas_) {
+        if (!record.in_use && !record.retired) {
+            idle += 1;
+        }
+    }
+    return idle * arena_config_.arena_bytes;
+}
+
+uint64_t TexturePressureWiring::TrimArenasForCommitValve(uint64_t max_bytes, uint64_t now_ms) {
+    if (max_bytes == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!SyncLocked()) {
+        return 0;
+    }
+    // The idle delay is the normal rule; a commit-valve trim drops every idle
+    // arena now, which is the same rule evaluated `idle_trim_ms` later.
+    const uint64_t delay = arena_config_.idle_trim_ms;
+    const uint64_t forced_now =
+        now_ms > std::numeric_limits<uint64_t>::max() - delay
+            ? std::numeric_limits<uint64_t>::max()
+            : now_ms + delay;
+    if (pool_.TrimIdle(forced_now) == 0) {
+        return 0;
+    }
+    std::vector<uint64_t> gone;
+    for (const ArenaRecord& record : arenas_) {
+        if (!record.in_use && !record.retired && forced_now >= record.idle_since_ms &&
+            forced_now - record.idle_since_ms >= delay) {
+            gone.push_back(record.id);
+        }
+    }
+    uint64_t freed = 0;
+    for (const uint64_t id : gone) {
+        arenas_.erase(std::remove_if(arenas_.begin(), arenas_.end(),
+                                     [id](const ArenaRecord& record) { return record.id == id; }),
+                      arenas_.end());
+        ladder_.RemoveSpareHeap(id);
+        dropped_.push_back(id);
+        counts_.arenas_trimmed_idle += 1;
+        freed += arena_config_.arena_bytes;
+    }
+    return freed;
 }
 
 // ---------------------------------------------------------------------------

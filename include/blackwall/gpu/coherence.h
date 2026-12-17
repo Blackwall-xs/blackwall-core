@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -1992,6 +1993,173 @@ private:
     uint64_t next_seq_ = 0;
     DeferredReleaseStats stats_;
     mutable std::mutex mutex_;
+};
+
+// ---------------------------------------------------------------------------
+// The commit-headroom valve and long-session memory smoother (issue #580)
+// ---------------------------------------------------------------------------
+//
+// A long session keeps caches, staging buffers and buffer shadows with fixed
+// lifetimes, so on a 16 GiB machine the process commit climbs toward the limit
+// and the failure arrives as an allocation the runner had every chance to
+// avoid. The valve is the explicit headroom policy in front of that climb.
+//
+// `PlanCommitValve` is the decision, taken from the current commit charge and
+// a configured commit ceiling:
+//
+//  * below the approach threshold - `approach_permille` of the ceiling - it
+//    does nothing at all;
+//  * approaching the ceiling it trims cache victims only, and a bounded step
+//    per consultation so one frame does not pay for the whole trim;
+//  * at the ceiling it adds staging pools to the victims;
+//  * over the ceiling it may drop spillable shadows too, in the same step-free
+//    emergency pass, until the commit is back under the ceiling.
+//
+// Victims are ordered cache first, then staging, then spillable shadows;
+// within a category the least recently used goes first, with the id as the
+// tie-break. A pool that can be trimmed in byte-sized pieces (the kept-mip
+// cache, an idle staging pool) may be taken part-way; a shadow is freed whole.
+// Whatever the target could not be met with is reported as deferred bytes, so
+// the caller's counters show a trim that has more to do rather than claiming a
+// trim that did not happen.
+//
+// The switch `BLACKWALL_COMMIT_VALVE` arms the valve; only the exact value `1`
+// does, and the caller reads it fresh. `BLACKWALL_COMMIT_VALVE_CEILING_BYTES`
+// configures the ceiling; with it absent or unusable the running host's own
+// commit limit is the ceiling, and a host that cannot answer one refuses
+// rather than guessing. `CommitValve` is the stateful wrapper: it accounts the
+// checks, trims, trimmed bytes, deferred trims and refusals, and logs exactly
+// one bounded line per trim.
+
+// The switch that arms the valve. Only the exact value "1" arms it.
+inline constexpr const char* kCommitValveEnvVar = "BLACKWALL_COMMIT_VALVE";
+// The ceiling in bytes a run may configure instead of the host's own limit.
+inline constexpr const char* kCommitValveCeilingEnvVar = "BLACKWALL_COMMIT_VALVE_CEILING_BYTES";
+// The share of the ceiling at which the valve starts trimming, in permille.
+inline constexpr uint32_t kCommitValveApproachPermille = 850;
+// The share of the ceiling a trim aims to leave the commit at, in permille.
+inline constexpr uint32_t kCommitValveLowWaterPermille = 750;
+// The most one non-emergency pass trims, so a trim is a bounded slice of work.
+inline constexpr uint64_t kCommitValveTrimStepBytes = 256ull * 1024ull * 1024ull;
+
+enum class CommitValveState : uint32_t {
+    kBelowThreshold = 0,
+    kApproaching = 1,
+    kAtLimit = 2,
+    kOverLimit = 3,
+};
+
+// The order a victim becomes eligible and is dropped in.
+enum class CommitValveCategory : uint32_t {
+    kCache = 0,
+    kStaging = 1,
+    kSpillableShadow = 2,
+};
+
+const char* CommitValveStateName(CommitValveState state) noexcept;
+const char* CommitValveCategoryName(CommitValveCategory category) noexcept;
+
+// "1" arms the valve; anything else, an unset variable included, leaves it off.
+bool CommitValveSwitchIsOn(const char* value) noexcept;
+
+// A configured ceiling in bytes: a plain positive decimal number, or zero when
+// the value is absent, empty, non-decimal or zero (the host limit applies).
+uint64_t CommitValveCeilingFromValue(const char* value);
+
+// The host's total commit limit in bytes (Windows `ullTotalPageFile`), or zero
+// on a host that cannot answer one; zero makes the valve refuse to act.
+uint64_t HostCommitLimitBytes();
+
+// The commit charge of this process in bytes, or zero on a host that cannot
+// answer one; the caller then falls back to the tracked trimmable usage.
+uint64_t ProcessCommittedBytes();
+
+struct CommitValveConfig {
+    // The commit ceiling in bytes. Zero means no ceiling is configured and
+    // every consult is refused.
+    uint64_t ceiling_bytes = 0;
+    uint32_t approach_permille = kCommitValveApproachPermille;
+    uint32_t low_water_permille = kCommitValveLowWaterPermille;
+    // Per-pass cap on a non-emergency trim; zero removes the cap.
+    uint64_t max_trim_bytes_per_pass = kCommitValveTrimStepBytes;
+};
+
+// One trimmable thing the valve may pick: a whole shadow, or an aggregate pool
+// (cache, staging) that may be taken part-way.
+struct CommitValveCandidate {
+    uint64_t id = 0;
+    CommitValveCategory category = CommitValveCategory::kCache;
+    uint64_t bytes = 0;
+    uint64_t last_used_ms = 0;
+    // True for a pool the caller can trim by byte count; false for a victim
+    // that is freed whole (a shadow). A whole victim is selected even when its
+    // bytes carry the plan past the target.
+    bool partial_allowed = false;
+};
+
+struct CommitValvePlan {
+    CommitValveState state = CommitValveState::kBelowThreshold;
+    // Bytes that have to be released to bring the commit back to the low water
+    // mark. Zero below the threshold or when the consult is refused.
+    uint64_t target_trim_bytes = 0;
+    // The victims to drop, in the order they were selected. A partial pool
+    // carries the byte count to take from it, not its whole size.
+    std::vector<CommitValveCandidate> victims;
+    uint64_t planned_trim_bytes = 0;
+    // Target bytes this pass could not reach (the step cap or not enough
+    // eligible victims), deferred to a later consult.
+    uint64_t deferred_bytes = 0;
+    bool deferred = false;
+    // True when no ceiling is configured and nothing was decided.
+    bool refused = false;
+};
+
+// The pure policy: computes the target trim amount and selects the victims for
+// the given commit charge, ceiling and candidate set.
+CommitValvePlan PlanCommitValve(uint64_t commit_bytes, const CommitValveConfig& config,
+                                const std::vector<CommitValveCandidate>& candidates);
+
+struct CommitValveStats {
+    uint64_t checks = 0;
+    uint64_t trims = 0;
+    uint64_t trimmed_bytes = 0;
+    uint64_t deferred_trims = 0;
+    uint64_t deferred_bytes = 0;
+    uint64_t refusals = 0;
+    uint64_t victims_trimmed = 0;
+};
+
+// The one bounded line a trim logs.
+std::string FormatCommitValveTrimLine(const CommitValvePlan& plan, uint64_t commit_bytes,
+                                      uint64_t ceiling_bytes);
+
+// The stateful valve: accounts the counters and logs one line per trim.
+class CommitValve {
+public:
+    using LogSink = std::function<void(const std::string& line)>;
+
+    explicit CommitValve(const CommitValveConfig& config = {});
+
+    void Configure(const CommitValveConfig& config);
+    CommitValveConfig GetConfig() const;
+
+    // Replaces the log destination. With none set a trim writes one
+    // `[Blackwall][commit-valve]` line to stderr.
+    void SetLogSink(LogSink sink);
+
+    // Consults the valve and accounts the plan. The caller applies the victims
+    // against its own pools; the valve remembers none of them, so a snapshot of
+    // what is left after a trim is what the next consult is given.
+    CommitValvePlan Consult(uint64_t commit_bytes,
+                            const std::vector<CommitValveCandidate>& candidates);
+
+    CommitValveStats GetStats() const;
+
+private:
+    mutable std::mutex mutex_;
+    CommitValveConfig config_{};
+    LogSink sink_;
+    CommitValveStats stats_{};
 };
 
 }  // namespace blackwall::gpu
