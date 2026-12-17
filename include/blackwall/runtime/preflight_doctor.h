@@ -107,6 +107,12 @@ void RunPreflightDoctorChecks(PreflightDoctorReport& report);
 // Formats the report as human-readable text.
 std::string FormatPreflightDoctorReportText(const PreflightDoctorReport& report);
 
+// The schema tag emitted by FormatPreflightDoctorReportJson.
+inline constexpr const char* kPreflightDoctorSchema = "blackwall.doctor/1";
+
+// Returns true only for the expected doctor schema tag; unknown tags are refused.
+bool IsKnownPreflightDoctorSchemaTag(const char* tag);
+
 // Formats the report as JSON.
 std::string FormatPreflightDoctorReportJson(const PreflightDoctorReport& report);
 

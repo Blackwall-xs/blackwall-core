@@ -11,6 +11,7 @@
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #if defined(_WIN32)
@@ -619,6 +620,7 @@ std::string FormatPreflightDoctorReportText(const PreflightDoctorReport& report)
 std::string FormatPreflightDoctorReportJson(const PreflightDoctorReport& report) {
     std::ostringstream out;
     out << "{\n";
+    out << "  \"schema\": \"" << kPreflightDoctorSchema << "\",\n";
     out << "  \"gpu\": {\n";
     out << "    \"has_discrete_gpu\": " << (report.gpu.has_discrete_gpu ? "true" : "false") << ",\n";
     out << "    \"is_warp\": " << (report.gpu.is_warp ? "true" : "false") << ",\n";
@@ -766,10 +768,14 @@ std::string FormatPreflightDoctorReportText(const PreflightDoctorReport&) {
 }
 
 std::string FormatPreflightDoctorReportJson(const PreflightDoctorReport&) {
-    return "{\"error\": \"Preflight doctor only available on Windows\"}\n";
+    return "{\"schema\": \"blackwall.doctor/1\", \"error\": \"Preflight doctor only available on Windows\"}\n";
 }
 
 #endif
+
+bool IsKnownPreflightDoctorSchemaTag(const char* tag) {
+    return tag != nullptr && std::string_view(tag) == kPreflightDoctorSchema;
+}
 
 void RunPreflightDoctorChecks(PreflightDoctorReport& report) {
     CheckGpu(report.gpu);
