@@ -1628,7 +1628,10 @@ target_sources(test_rdna2_ref_oracle PRIVATE tests/rdna2_soft_oracle.cpp)
 blackwall_enable_warnings(test_rdna2_ref_oracle)
 blackwall_add_test(test_shader_cpu_units tests/test_shader_cpu_units.cpp)
 blackwall_enable_warnings(test_shader_cpu_units)
-set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_rdna2_alu_parity test_pe_loader test_shader_cpu_units PROPERTIES LABELS "cpu")
+# Rule for the "cpu" label: a labelled target runs and passes with no GPU, no
+# WARP device requirement and no dxil.dll, and is deterministic. A target that
+# hard-requires dxil.dll stays unlabelled, even when it is otherwise CPU-only.
+set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units PROPERTIES LABELS "cpu")
 # Issue #550: the deterministic pure-CPU shader, IR and validation targets.
 # Each one was audited against its source: it creates no D3D12 device, asks no
 # WARP and touches no host adapter. Where dxil.dll is consulted the test skips
