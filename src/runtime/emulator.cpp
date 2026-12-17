@@ -16,6 +16,7 @@
 #include "blackwall/runtime/thread_sampler.h"
 #include "blackwall/runtime/guest_breakpoints.h"
 #include "blackwall/runtime/guest_reg_probe.h"
+#include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
@@ -291,6 +292,14 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_IN_PROCESS", in_process ? "1" : "0");
     set_env("BLACKWALL_IMPORT_ROUTING", import_routing ? "1" : "0");
     set_env("BLACKWALL_TLS_SLOT0_REDIRECT", tls_slot0_redirect ? "1" : "0");
+
+    // Issue #646: a child-process run reserves nothing in the parent. When the
+    // entry step could not see the resolved mode (for example a title profile
+    // key turned in-process off), whatever it reserved is given back before the
+    // child process is created. With no reservation armed this is a no-op.
+    if (!in_process) {
+        blackwall::runtime::ReleaseAllConsoleRanges();
+    }
 
     const std::string abs_pkg_dir = std::filesystem::absolute(package_dir).string();
     set_env("BLACKWALL_PACKAGE_ROOT", abs_pkg_dir.c_str());
