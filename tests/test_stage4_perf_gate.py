@@ -240,6 +240,131 @@ class TestStage4PerfGate(unittest.TestCase):
         for line in lines:
             self.assertNotIn("--", line)
 
+    def _report_with_frame_time(self, mean_ms, p99_ms):
+        return write_json(self.tmp, "report.json", report([
+            adapter("WARP", mean_ms, p99_ms),
+        ]))
+
+    def test_report_mean_zero_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(0.0, 10.0)), base)
+
+    def test_report_mean_negative_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(-1.0, 10.0)), base)
+
+    def test_report_p99_zero_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(10.0, 0.0)), base)
+
+    def test_report_p99_negative_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(10.0, -5.0)), base)
+
+    def test_report_mean_nan_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(float("nan"), 10.0)), base)
+
+    def test_report_mean_positive_infinity_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(float("inf"), 10.0)), base)
+
+    def test_report_mean_negative_infinity_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(float("-inf"), 10.0)), base)
+
+    def test_report_p99_nan_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(10.0, float("nan"))), base)
+
+    def test_report_p99_positive_infinity_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        self.assertGateError(read_json(self._report_with_frame_time(10.0, float("inf"))), base)
+
+    def test_baseline_target_zero_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 0.0},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_target_negative_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": -5.0},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_target_nan_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": float("nan")},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_target_positive_infinity_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": float("inf")},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_tolerance_negative_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 16.667, "tolerance_pct": -1.0},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_tolerance_nan_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 16.667, "tolerance_pct": float("nan")},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
+    def test_baseline_tolerance_positive_infinity_fails(self):
+        base_path = write_json(self.tmp, "baseline.json", {
+            "schema": "blackwall.bench.title/1",
+            "title_id": "blackwall-synthetic",
+            "metrics": {
+                "frame_time_mean_ms": {"target": 16.667, "tolerance_pct": float("inf")},
+                "frame_time_p99_ms": {"target": 33.333},
+            },
+        })
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base_path)
+
 
 if __name__ == "__main__":
     unittest.main()

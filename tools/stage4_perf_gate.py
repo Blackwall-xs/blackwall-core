@@ -29,6 +29,7 @@ passes and a slow one misses has not been passed (docs/BENCHMARKS.md 6.2).
 
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -75,7 +76,10 @@ def require_list(value, what):
 def require_number(value, what):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise GateError("%s is not a number: %s" % (what, value))
-    return float(value)
+    result = float(value)
+    if not math.isfinite(result):
+        raise GateError("%s is not finite: %s" % (what, value))
+    return result
 
 
 def validate_report(report):
@@ -107,7 +111,12 @@ def validate_report(report):
                 % (index, ", ".join(missing))
             )
         for key in REQUIRED_FRAME_TIME:
-            require_number(frame_time.get(key), "report.adapters[%d].frame_time.%s" % (index, key))
+            value = require_number(frame_time.get(key), "report.adapters[%d].frame_time.%s" % (index, key))
+            if value <= 0:
+                raise GateError(
+                    "report.adapters[%d].frame_time.%s must be positive: %s"
+                    % (index, key, value)
+                )
     return adapters
 
 
@@ -123,10 +132,12 @@ def load_baseline(path):
         if not isinstance(row, dict):
             raise GateError("baseline.metrics.%s is missing or not an object" % metric)
         target = require_number(row.get("target"), "baseline.metrics.%s.target" % metric)
+        if target <= 0:
+            raise GateError("baseline.metrics.%s.target must be positive: %s" % (metric, target))
         tolerance = row.get("tolerance_pct", DEFAULT_TOLERANCE_PCT)
         tolerance = require_number(tolerance, "baseline.metrics.%s.tolerance_pct" % metric)
-        if tolerance < 0:
-            raise GateError("baseline.metrics.%s.tolerance_pct must be non-negative" % metric)
+        if tolerance < 0 or not math.isfinite(tolerance):
+            raise GateError("baseline.metrics.%s.tolerance_pct must be finite and non-negative" % metric)
         targets[metric] = {"target": target, "tolerance_pct": float(tolerance)}
     return targets
 
