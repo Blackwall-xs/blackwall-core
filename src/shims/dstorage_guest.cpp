@@ -20,8 +20,13 @@
 // `BLACKWALL_BCPACK_CACHE_DIR` points at a directory.
 //
 // Structure layouts follow the public GDK reference for dstorage_xs.h and
-// match what a title builds. A vtable slot has a name here only if a title's
-// call confirmed it; the others report themselves when called.
+// match what a title builds, and so does each interface's vtable. Every slot is
+// named in a per-interface table in the declaration order that header gives
+// (IUnknown's three slots, the interface's own methods, then the ones its X1
+// and X2 extensions add). A slot this shim has no handler for answers E_NOTIMPL,
+// never 0 - a title reads 0 as S_OK and carries on against state that never
+// moved - and is named, logged and counted; so is a call past the documented
+// table, which the padded vtables catch before it reads past the array.
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -188,18 +193,154 @@ int32_t WINAPI ObjectQueryInterface(Object* self, const void* /*riid*/, void** o
     return kOk;
 }
 
+// ---- slot names, the unanswered-slot answer and the factory's state --------
+
 const char* const kInterfaceNames[] = {"IDStorageFactoryX", "IDStorageQueueX", "IDStorageFileX",
                                        "IDStorageStatusArrayX"};
 
-template <int Interface, int Slot>
-intptr_t WINAPI UnnamedSlot(Object* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    static std::atomic<int> calls{0};
-    if (calls.fetch_add(1) < 4) {
-        DS_LOG("%s slot %d is not implemented (0x%llx, 0x%llx, 0x%llx)", kInterfaceNames[Interface], Slot,
-               static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-               static_cast<unsigned long long>(a3));
+// The index into kInterfaceNames, the slot tables and the diagnostics exports.
+constexpr uint32_t kFactoryInterface = 0;
+constexpr uint32_t kQueueInterface = 1;
+constexpr uint32_t kFileInterface = 2;
+constexpr uint32_t kStatusArrayInterface = 3;
+constexpr uint32_t kInterfaceCount = 4;
+
+// Every vtable is padded to this many entries with guarded slots, so a call past
+// the documented methods lands on a handler this file owns instead of reading
+// past the array. It leaves room for the IDStorageQueueX1/X2 extension slots.
+constexpr uint32_t kMaxSlots = 16;
+
+// Each interface's vtable shape in the declaration order the public dstorage_xs.h
+// gives: IUnknown's three slots, then the interface's own methods, then the ones
+// its X1 and X2 extensions add. These tables name a slot in the log and tell a
+// documented method this shim does not answer (the queue's EnqueueSetEvent and
+// Query1) apart from a slot past the documented interface.
+const char* const kFactorySlotNames[] = {
+    "QueryInterface", "AddRef", "Release",
+    "CreateQueue",           // 3,  IDStorageFactoryX
+    "OpenFile",              // 4
+    "CreateStatusArray",     // 5
+    "SetCpuAffinity",        // 6
+    "SetDebugFlags",         // 7
+    "SetStagingBufferSize",  // 8
+    "GetStats",              // 9,  IDStorageFactoryX1
+    "CreateQueue1",          // 10, IDStorageFactoryX2
+};
+const char* const kQueueSlotNames[] = {
+    "QueryInterface", "AddRef", "Release",
+    "EnqueueRequest",         // 3,  IDStorageQueueX
+    "EnqueueStatus",          // 4
+    "EnqueueSignal",          // 5
+    "Submit",                 // 6
+    "CancelRequestsWithTag",  // 7
+    "Close",                  // 8
+    "GetErrorEvent",          // 9
+    "RetrieveErrorRecord",    // 10
+    "Query",                  // 11
+    "EnqueueSetEvent",        // 12, IDStorageQueueX1
+    "Query1",                 // 13, IDStorageQueueX2
+};
+const char* const kFileSlotNames[] = {
+    "QueryInterface", "AddRef", "Release",
+    "Close",      // 3, IDStorageFileX
+    "GetHandle",  // 4
+};
+const char* const kStatusArraySlotNames[] = {
+    "QueryInterface", "AddRef", "Release",
+    "IsComplete",  // 3, IDStorageStatusArrayX
+    "GetHResult",  // 4
+};
+
+const char* const* SlotNamesOf(uint32_t interface) {
+    switch (interface) {
+        case kFactoryInterface: return kFactorySlotNames;
+        case kQueueInterface: return kQueueSlotNames;
+        case kFileInterface: return kFileSlotNames;
+        case kStatusArrayInterface: return kStatusArraySlotNames;
+        default: return nullptr;
     }
-    return 0;
+}
+
+uint32_t SlotCountOf(uint32_t interface) {
+    switch (interface) {
+        case kFactoryInterface: return sizeof(kFactorySlotNames) / sizeof(kFactorySlotNames[0]);
+        case kQueueInterface: return sizeof(kQueueSlotNames) / sizeof(kQueueSlotNames[0]);
+        case kFileInterface: return sizeof(kFileSlotNames) / sizeof(kFileSlotNames[0]);
+        case kStatusArrayInterface: return sizeof(kStatusArraySlotNames) / sizeof(kStatusArraySlotNames[0]);
+        default: return 0;
+    }
+}
+
+// The documented name of a slot, or nullptr when the slot is past the
+// interface's table or names no interface.
+const char* SlotNameOf(uint32_t interface, uint32_t slot) {
+    if (interface >= kInterfaceCount || slot >= kMaxSlots) return nullptr;
+    const char* const* names = SlotNamesOf(interface);
+    if (!names || slot >= SlotCountOf(interface)) return nullptr;
+    return names[slot];
+}
+
+// Calls that reached a slot this shim has no handler for, one counter per
+// interface and slot number: a documented method it does not answer and a slot
+// past the documented table both land here.
+std::atomic<uint32_t> g_unanswered_calls[kInterfaceCount][kMaxSlots];
+
+// A slot with no handler. It logs (at most four lines per slot), counts the
+// call, names the slot when the public table names it, and returns E_NOTIMPL:
+// never 0, which a title reads as S_OK and acts on.
+template <uint32_t Interface, uint32_t Slot>
+intptr_t WINAPI UnansweredSlot(Object* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    g_unanswered_calls[Interface][Slot].fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 4) {
+        const char* name = SlotNameOf(Interface, Slot);
+        if (name) {
+            DS_LOG("%s::%s (slot %u) is not answered here: E_NOTIMPL (0x%llx, 0x%llx, 0x%llx)",
+                   kInterfaceNames[Interface], name, Slot, static_cast<unsigned long long>(a1),
+                   static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3));
+        } else {
+            DS_LOG("%s slot %u is past the documented table: E_NOTIMPL (0x%llx, 0x%llx, 0x%llx)",
+                   kInterfaceNames[Interface], Slot, static_cast<unsigned long long>(a1),
+                   static_cast<unsigned long long>(a2), static_cast<unsigned long long>(a3));
+        }
+    }
+    return static_cast<intptr_t>(kNotImpl);
+}
+
+// ---- factory state ----------------------------------------------------------
+
+constexpr uint32_t kDefaultStagingBufferBytes = 32u << 20;
+
+// DSTORAGE_PRIORITY's low, normal, high and realtime buckets, indexed 0 to 3; a
+// priority outside the range is held to the nearest end, as the scheduler does.
+uint32_t PriorityBucketOf(int8_t priority) {
+    const int index = static_cast<int>(priority) + 1;
+    if (index < 0) return 0;
+    if (index > 3) return 3;
+    return static_cast<uint32_t>(index);
+}
+
+// What the factory's own methods record: the CPU affinity, debug flags and
+// staging buffer size a title set, and the open queues and files. The counters
+// answer SetStagingBufferSize's rule that no queue or file may exist when the
+// staging buffer changes, and the counts GetStats reports.
+struct FactoryState {
+    std::mutex mu;
+    uint64_t cpu_affinity = 0;
+    uint32_t debug_flags = 0;
+    uint32_t staging_buffer_bytes = kDefaultStagingBufferBytes;
+    uint32_t open_queues = 0;
+    uint32_t open_files = 0;
+    uint32_t max_open_files = 0;
+    uint32_t cumulative_files = 0;
+    uint32_t open_queues_by_priority[4] = {};
+    uint32_t max_queues_by_priority[4] = {};
+    uint32_t cumulative_queues_by_priority[4] = {};
+};
+
+FactoryState& TheFactoryState() {
+    static FactoryState state;
+    return state;
 }
 
 #define DS_SLOT(fn) reinterpret_cast<void*>(&fn)
@@ -234,11 +375,17 @@ int32_t WINAPI StatusGetHResult(Object* self, uint32_t index) {
     return entry.complete.load() ? entry.hr.load() : kPending;
 }
 
-void* const kStatusArrayVtbl[] = {
+void* const kStatusArrayVtbl[kMaxSlots] = {
     DS_SLOT(ObjectQueryInterface), DS_SLOT(ObjectAddRef), DS_SLOT(ObjectRelease),
-    DS_SLOT(StatusIsComplete),   // 3, confirmed
-    DS_SLOT(StatusGetHResult),   // 4, confirmed
-    DS_SLOT((UnnamedSlot<3, 5>)),
+    DS_SLOT(StatusIsComplete),  // 3, IDStorageStatusArrayX::IsComplete, confirmed
+    DS_SLOT(StatusGetHResult),  // 4, IDStorageStatusArrayX::GetHResult, confirmed
+    // 5 and up are past IDStorageStatusArrayX's documented table.
+    DS_SLOT((UnansweredSlot<kStatusArrayInterface, 5>)), DS_SLOT((UnansweredSlot<kStatusArrayInterface, 6>)),
+    DS_SLOT((UnansweredSlot<kStatusArrayInterface, 7>)), DS_SLOT((UnansweredSlot<kStatusArrayInterface, 8>)),
+    DS_SLOT((UnansweredSlot<kStatusArrayInterface, 9>)), DS_SLOT((UnansweredSlot<kStatusArrayInterface, 10>)),
+    DS_SLOT((UnansweredSlot<kStatusArrayInterface, 11>)), DS_SLOT((UnansweredSlot<kStatusArrayInterface, 12>)),
+    DS_SLOT((UnansweredSlot<kStatusArrayInterface, 13>)), DS_SLOT((UnansweredSlot<kStatusArrayInterface, 14>)),
+    DS_SLOT((UnansweredSlot<kStatusArrayInterface, 15>)),
 };
 
 // ---- file -------------------------------------------------------------------
@@ -258,6 +405,11 @@ void CloseFileLocked(File* file) {
 void DestroyFile(Object* self) {
     auto* file = static_cast<File*>(self);
     CloseFileLocked(file);
+    {
+        FactoryState& state = TheFactoryState();
+        std::lock_guard<std::mutex> lock(state.mu);
+        if (state.open_files > 0) --state.open_files;
+    }
     delete file;
 }
 
@@ -280,11 +432,17 @@ HANDLE WINAPI FileGetHandle(Object* self) {
     return copy;
 }
 
-void* const kFileVtbl[] = {
+void* const kFileVtbl[kMaxSlots] = {
     DS_SLOT(ObjectQueryInterface), DS_SLOT(ObjectAddRef), DS_SLOT(ObjectRelease),
-    DS_SLOT(FileClose),      // 3, confirmed
-    DS_SLOT(FileGetHandle),  // 4, confirmed
-    DS_SLOT((UnnamedSlot<2, 5>)),
+    DS_SLOT(FileClose),      // 3, IDStorageFileX::Close, confirmed
+    DS_SLOT(FileGetHandle),  // 4, IDStorageFileX::GetHandle, confirmed
+    // 5 and up are past IDStorageFileX's documented table.
+    DS_SLOT((UnansweredSlot<kFileInterface, 5>)), DS_SLOT((UnansweredSlot<kFileInterface, 6>)),
+    DS_SLOT((UnansweredSlot<kFileInterface, 7>)), DS_SLOT((UnansweredSlot<kFileInterface, 8>)),
+    DS_SLOT((UnansweredSlot<kFileInterface, 9>)), DS_SLOT((UnansweredSlot<kFileInterface, 10>)),
+    DS_SLOT((UnansweredSlot<kFileInterface, 11>)), DS_SLOT((UnansweredSlot<kFileInterface, 12>)),
+    DS_SLOT((UnansweredSlot<kFileInterface, 13>)), DS_SLOT((UnansweredSlot<kFileInterface, 14>)),
+    DS_SLOT((UnansweredSlot<kFileInterface, 15>)),
 };
 
 // ---- what a request asks the queue to do ------------------------------------
@@ -318,6 +476,20 @@ struct Queue : Object {
     std::deque<Entry> submitted;
     std::thread worker;
     std::atomic<bool> stopping{false};
+    // Close (slot 8): once closed the queue accepts no more work, and Close
+    // waits until everything enqueued before it has run or failed. `running`
+    // names the one entry the worker holds outside `submitted`.
+    bool closed = false;
+    bool closed_logged = false;
+    bool running = false;
+    std::condition_variable idle;
+    // GetErrorEvent (slot 9): the event the queue signals when a request fails.
+    // The queue keeps this handle and hands the title a duplicate of it.
+    HANDLE error_event = nullptr;
+    // What GetStats reports: entries accepted of each kind.
+    std::atomic<uint32_t> requests_enqueued{0};
+    std::atomic<uint32_t> statuses_enqueued{0};
+    std::atomic<uint32_t> signals_enqueued{0};
     // The scheduler slot this queue holds, and the turns its worker has been
     // served: the weight its priority buys is spent one turn at a time.
     int schedule_slot = -1;
@@ -607,6 +779,17 @@ int32_t RunRequest(const Queue* queue, const Entry& entry) {
     return kOk;
 }
 
+// Caller holds queue->mu. Makes the queue's error event on first use, and arms
+// it when a failure is already waiting to be retrieved.
+bool EnsureErrorEventLocked(Queue* queue) {
+    if (!queue->error_event) {
+        queue->error_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!queue->error_event) return false;
+    }
+    if (queue->record.failure_count > 0) SetEvent(queue->error_event);
+    return true;
+}
+
 // ID3D12Fence::Signal, which a queue's EnqueueSignal reaches through the
 // fence's own vtable: IUnknown's three slots, GetCompletedValue,
 // SetEventOnCompletion, then Signal.  A title's fence is the d3d12_xs proxy of
@@ -661,6 +844,7 @@ void RunEntry(Queue* queue, const Entry& entry) {
                     }
                 }
                 queue->record.failure_count++;
+                if (EnsureErrorEventLocked(queue)) SetEvent(queue->error_event);
                 if (queue->first_failure >= 0) queue->first_failure = hr;
             }
         }
@@ -693,18 +877,29 @@ void QueueRun(Queue* queue) {
             queue->submitted.pop_front();
             more_waiting = !queue->submitted.empty();
             queue->queued_depth.store(static_cast<uint32_t>(queue->submitted.size()));
+            queue->running = true;
         }
         // Only one request runs at a time process-wide, under the turn the
         // scheduler grants by priority: a realtime queue's request does not wait
         // behind a low queue's backlog.
         const bool holds_turn = ArbiterWaitTurn(queue);
         if (!holds_turn || queue->stopping.load()) {
+            {
+                std::lock_guard<std::mutex> lock(queue->mu);
+                queue->running = false;
+            }
+            queue->idle.notify_all();
             ReleaseEntry(entry);
             if (holds_turn) ArbiterDropTurn(queue, false);
             return;
         }
         RunEntry(queue, entry);
         ArbiterDropTurn(queue, more_waiting);
+        {
+            std::lock_guard<std::mutex> lock(queue->mu);
+            queue->running = false;
+        }
+        queue->idle.notify_all();
     }
 }
 
@@ -741,7 +936,26 @@ void DestroyQueue(Object* self) {
     queue->queued_depth.store(0);
     for (const Entry& entry : queue->pending) ReleaseEntry(entry);
     for (const Entry& entry : queue->submitted) ReleaseEntry(entry);
+    if (queue->error_event) CloseHandle(queue->error_event);
+    {
+        FactoryState& state = TheFactoryState();
+        std::lock_guard<std::mutex> lock(state.mu);
+        if (state.open_queues > 0) --state.open_queues;
+        const uint32_t bucket = PriorityBucketOf(queue->priority);
+        if (state.open_queues_by_priority[bucket] > 0) --state.open_queues_by_priority[bucket];
+    }
     delete queue;
+}
+
+// A closed queue completes nothing more, whatever is submitted to it; the first
+// attempt is logged and the rest are dropped quietly. Caller holds queue->mu.
+bool RefuseClosedLocked(Queue* queue, const char* method) {
+    if (!queue->closed) return false;
+    if (!queue->closed_logged) {
+        queue->closed_logged = true;
+        DS_LOG("%s called on a closed queue: ignored", method);
+    }
+    return true;
 }
 
 void WINAPI QueueEnqueueRequest(Object* self, const Request* request) {
@@ -751,6 +965,8 @@ void WINAPI QueueEnqueueRequest(Object* self, const Request* request) {
              static_cast<unsigned long long>(request->options), request->source,
              static_cast<unsigned long long>(request->file_offset), request->source_size,
              request->destination, request->destination_size);
+    std::lock_guard<std::mutex> lock(queue->mu);
+    if (RefuseClosedLocked(queue, "EnqueueRequest")) return;
     Entry entry;
     entry.request = *request;
     if (!(request->options & kOptSourceMemory) && !(request->options & kOptSourcePhysical) &&
@@ -758,7 +974,7 @@ void WINAPI QueueEnqueueRequest(Object* self, const Request* request) {
         entry.file = static_cast<File*>(static_cast<Object*>(request->source));
         ObjectAddRef(entry.file);
     }
-    std::lock_guard<std::mutex> lock(queue->mu);
+    queue->requests_enqueued.fetch_add(1, std::memory_order_relaxed);
     EnqueueLocked(queue, entry);
 }
 
@@ -769,30 +985,35 @@ void WINAPI QueueEnqueueStatus(Object* self, Object* status_array, uint32_t inde
         DS_LOG("EnqueueStatus ignored: array=%p index=%u", static_cast<void*>(array), index);
         return;
     }
+    std::lock_guard<std::mutex> lock(queue->mu);
+    if (RefuseClosedLocked(queue, "EnqueueStatus")) return;
     array->entries[index].complete.store(false);
     Entry entry;
     entry.kind = EntryKind::kStatus;
     entry.status = array;
     entry.index = index;
     ObjectAddRef(array);
-    std::lock_guard<std::mutex> lock(queue->mu);
+    queue->statuses_enqueued.fetch_add(1, std::memory_order_relaxed);
     EnqueueLocked(queue, entry);
 }
 
 void WINAPI QueueEnqueueSignal(Object* self, void* fence, uint64_t value) {
     auto* queue = static_cast<Queue*>(self);
     DS_TRACE(8, "EnqueueSignal fence=%p value=%llu", fence, static_cast<unsigned long long>(value));
+    std::lock_guard<std::mutex> lock(queue->mu);
+    if (RefuseClosedLocked(queue, "EnqueueSignal")) return;
     Entry entry;
     entry.kind = EntryKind::kSignal;
     entry.fence = fence;
     entry.fence_value = value;
-    std::lock_guard<std::mutex> lock(queue->mu);
+    queue->signals_enqueued.fetch_add(1, std::memory_order_relaxed);
     EnqueueLocked(queue, entry);
 }
 
 void WINAPI QueueSubmit(Object* self) {
     auto* queue = static_cast<Queue*>(self);
     std::lock_guard<std::mutex> lock(queue->mu);
+    if (queue->closed) return;
     SubmitLocked(queue);
 }
 
@@ -875,19 +1096,60 @@ void WINAPI QueueRetrieveErrorRecord(Object* self, ErrorRecord* out) {
     std::lock_guard<std::mutex> lock(queue->mu);
     *out = queue->record;
     queue->record = ErrorRecord{};
+    // The error event and the record describe the same pending failure, so the
+    // drain disarms the event too (a waiter already consumed the signal; this
+    // covers a title that retrieved without waiting).
+    if (queue->error_event) ResetEvent(queue->error_event);
 }
 
-void* const kQueueVtbl[] = {
+// Close (slot 8): the queue accepts no more work, and every entry enqueued
+// before the call is submitted and run to completion or failure before Close
+// returns, which is what the public reference states. Release still frees the
+// object afterwards.
+void WINAPI QueueClose(Object* self) {
+    auto* queue = static_cast<Queue*>(self);
+    std::unique_lock<std::mutex> lock(queue->mu);
+    if (queue->closed) return;
+    queue->closed = true;
+    SubmitLocked(queue);
+    queue->idle.wait(lock, [queue] {
+        return queue->pending.empty() && queue->submitted.empty() && !queue->running;
+    });
+}
+
+// GetErrorEvent (slot 9): a handle to the event the queue signals when a request
+// fails. The queue keeps its own handle to the event and hands the title a
+// duplicate, so the title may CloseHandle what it was given and the queue's
+// handle stays valid.
+HANDLE WINAPI QueueGetErrorEvent(Object* self) {
+    auto* queue = static_cast<Queue*>(self);
+    std::lock_guard<std::mutex> lock(queue->mu);
+    if (!EnsureErrorEventLocked(queue)) return nullptr;
+    HANDLE copy = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), queue->error_event, GetCurrentProcess(), &copy, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS)) {
+        return nullptr;
+    }
+    return copy;
+}
+
+void* const kQueueVtbl[kMaxSlots] = {
     DS_SLOT(ObjectQueryInterface), DS_SLOT(ObjectAddRef), DS_SLOT(ObjectRelease),
-    DS_SLOT(QueueEnqueueRequest),         // 3, confirmed
-    DS_SLOT(QueueEnqueueStatus),          // 4, confirmed
-    DS_SLOT(QueueEnqueueSignal),          // 5
-    DS_SLOT(QueueSubmit),                 // 6, confirmed
-    DS_SLOT(QueueCancelRequestsWithTag),  // 7
-    DS_SLOT((UnnamedSlot<1, 8>)),
-    DS_SLOT(QueueQuery),                  // 9
-    DS_SLOT(QueueRetrieveErrorRecord),    // 10
-    DS_SLOT((UnnamedSlot<1, 11>)),
+    DS_SLOT(QueueEnqueueRequest),         // 3,  IDStorageQueueX::EnqueueRequest, confirmed
+    DS_SLOT(QueueEnqueueStatus),          // 4,  IDStorageQueueX::EnqueueStatus, confirmed
+    DS_SLOT(QueueEnqueueSignal),          // 5,  IDStorageQueueX::EnqueueSignal
+    DS_SLOT(QueueSubmit),                 // 6,  IDStorageQueueX::Submit, confirmed
+    DS_SLOT(QueueCancelRequestsWithTag),  // 7,  IDStorageQueueX::CancelRequestsWithTag
+    DS_SLOT(QueueClose),                  // 8,  IDStorageQueueX::Close
+    DS_SLOT(QueueGetErrorEvent),          // 9,  IDStorageQueueX::GetErrorEvent
+    DS_SLOT(QueueRetrieveErrorRecord),    // 10, IDStorageQueueX::RetrieveErrorRecord
+    DS_SLOT(QueueQuery),                  // 11, IDStorageQueueX::Query
+    // The two extension methods this shim does not answer are named and
+    // counted, and answer E_NOTIMPL instead of 0.
+    DS_SLOT((UnansweredSlot<kQueueInterface, 12>)),  // 12, IDStorageQueueX1::EnqueueSetEvent
+    DS_SLOT((UnansweredSlot<kQueueInterface, 13>)),  // 13, IDStorageQueueX2::Query1
+    // 14 and up are past the documented queue tables.
+    DS_SLOT((UnansweredSlot<kQueueInterface, 14>)), DS_SLOT((UnansweredSlot<kQueueInterface, 15>)),
 };
 
 // ---- factory ----------------------------------------------------------------
@@ -910,10 +1172,154 @@ int32_t WINAPI FactoryCreateQueue(Object* /*self*/, const QueueDesc* desc, const
     queue->priority = desc->priority;
     queue->schedule_slot = ArbiterAddQueue(queue);
     if (desc->name) queue->name = desc->name;
+    {
+        FactoryState& state = TheFactoryState();
+        std::lock_guard<std::mutex> lock(state.mu);
+        const uint32_t bucket = PriorityBucketOf(queue->priority);
+        ++state.open_queues;
+        ++state.open_queues_by_priority[bucket];
+        ++state.cumulative_queues_by_priority[bucket];
+        if (state.open_queues_by_priority[bucket] > state.max_queues_by_priority[bucket]) {
+            state.max_queues_by_priority[bucket] = state.open_queues_by_priority[bucket];
+        }
+    }
     DS_TRACE(8, "CreateQueue source=%llu capacity=%u name=%s -> %p", static_cast<unsigned long long>(desc->source_type),
              desc->capacity, desc->name ? desc->name : "", static_cast<void*>(queue));
     *out = static_cast<Object*>(queue);
     return kOk;
+}
+
+// IDStorageFactoryX methods beyond creation, then IDStorageFactoryX1::GetStats
+// and the repeated queue creation of IDStorageFactoryX2.
+
+// SetCpuAffinity (slot 6): the mask is kept so a read of the factory's state
+// answers what the title set; the shim's worker threads are not bound to it.
+int32_t WINAPI FactorySetCpuAffinity(Object* /*self*/, uint64_t affinity) {
+    FactoryState& state = TheFactoryState();
+    std::lock_guard<std::mutex> lock(state.mu);
+    state.cpu_affinity = affinity;
+    DS_TRACE(4, "SetCpuAffinity mask=0x%llx", static_cast<unsigned long long>(affinity));
+    return kOk;
+}
+
+// SetDebugFlags (slot 7): flags for the debug layer's enqueue-time validations.
+// The shim has no debug layer, so the word is kept and the void call answers.
+void WINAPI FactorySetDebugFlags(Object* /*self*/, uint32_t flags) {
+    FactoryState& state = TheFactoryState();
+    std::lock_guard<std::mutex> lock(state.mu);
+    state.debug_flags = flags;
+    DS_TRACE(4, "SetDebugFlags flags=0x%x", flags);
+}
+
+// DSTORAGE_STAGING_BUFFER_SIZE's enumerated values: zero and 16 to 32 MiB in
+// 4 MiB steps.
+bool ValidStagingBufferSize(uint32_t size) {
+    switch (size) {
+        case 0u:
+        case 16u << 20:
+        case 20u << 20:
+        case 24u << 20:
+        case 28u << 20:
+        case 32u << 20:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// SetStagingBufferSize (slot 8): only the enumerated sizes are valid and, as the
+// public reference states, only while no queue or file exists; the factory's
+// live counts answer the second rule. The shim decodes into per-request buffers
+// rather than a fixed staging allocation, so the accepted size is kept as state.
+int32_t WINAPI FactorySetStagingBufferSize(Object* /*self*/, uint32_t size) {
+    FactoryState& state = TheFactoryState();
+    std::lock_guard<std::mutex> lock(state.mu);
+    if (!ValidStagingBufferSize(size)) {
+        DS_LOG("SetStagingBufferSize rejected: %u bytes is not a documented size", size);
+        return kInvalidArg;
+    }
+    if (state.open_queues != 0 || state.open_files != 0) {
+        DS_LOG("SetStagingBufferSize rejected: %u queue(s) and %u file(s) exist", state.open_queues,
+               state.open_files);
+        return kInvalidArg;
+    }
+    state.staging_buffer_bytes = size;
+    return kOk;
+}
+
+// DSTORAGE_PRIORITY_STATS and DSTORAGE_STATS as the public reference lays them
+// out: the four priority buckets low to realtime, then the factory-wide fields.
+struct PriorityStats {
+    uint32_t current_queue_count;
+    uint32_t max_queue_count;
+    uint32_t cumulative_queue_count;
+    uint32_t total_status_count;
+    uint32_t total_fence_count;
+    uint32_t pending_request_count;
+    uint32_t total_request_count;
+    uint64_t total_request_source_byte_count;
+    uint64_t total_request_destination_byte_count;
+};
+static_assert(sizeof(PriorityStats) == 48, "DSTORAGE_PRIORITY_STATS size");
+static_assert(offsetof(PriorityStats, total_request_source_byte_count) == 32,
+              "DSTORAGE_PRIORITY_STATS layout");
+
+struct GuestStats {
+    PriorityStats priority[4];
+    uint8_t current_open_virtual_disk_count;
+    uint8_t max_open_virtual_disk_count;
+    uint32_t cumulative_open_virtual_disk_count;
+    uint32_t pending_storage_request_count;
+    uint32_t total_storage_request_count;
+    uint32_t storage_retries;
+    uint32_t storage_errors;
+    uint32_t pending_decompression_request_count;
+    uint32_t total_decompression_request_count;
+    uint32_t decompression_errors;
+    uint32_t staging_buffer_stall_count;
+    uint32_t current_open_file_count;
+    uint32_t max_open_file_count;
+    uint32_t cumulative_open_file_count;
+    uint32_t current_title_memory_usage_bytes;
+    uint32_t max_title_memory_usage_bytes;
+    uint32_t error_count;
+};
+static_assert(sizeof(GuestStats) == 256, "DSTORAGE_STATS size");
+static_assert(offsetof(GuestStats, priority[1]) == 48 && offsetof(GuestStats, error_count) == 252,
+              "DSTORAGE_STATS layout");
+
+// GetStats (slot 9, IDStorageFactoryX1): the counters this shim keeps are the
+// queues' own - entries enqueued and finished, bytes completed, entries still
+// waiting - summed per priority bucket, plus the factory's open file count and
+// the failures across all queues. Fields the shim does not measure (virtual
+// disks, storage and decompression timing, memory footprint) stay zero.
+void WINAPI FactoryGetStats(Object* /*self*/, GuestStats* out) {
+    if (!out) return;
+    *out = GuestStats{};
+    {
+        Arbiter& arbiter = TheArbiter();
+        std::lock_guard<std::mutex> lock(arbiter.mu);
+        for (Queue* queue : arbiter.queues) {
+            if (!queue) continue;
+            PriorityStats& stats = out->priority[PriorityBucketOf(queue->priority)];
+            stats.current_queue_count += 1;
+            stats.pending_request_count += queue->queued_depth.load();
+            stats.total_status_count += queue->statuses_enqueued.load();
+            stats.total_fence_count += queue->signals_enqueued.load();
+            stats.total_request_count += queue->requests_enqueued.load();
+            stats.total_request_source_byte_count += queue->bytes_completed.Value();
+            out->error_count += queue->requests_failed.Value();
+        }
+    }
+    FactoryState& state = TheFactoryState();
+    std::lock_guard<std::mutex> lock(state.mu);
+    for (uint32_t bucket = 0; bucket < 4; ++bucket) {
+        out->priority[bucket].max_queue_count = state.max_queues_by_priority[bucket];
+        out->priority[bucket].cumulative_queue_count = state.cumulative_queues_by_priority[bucket];
+    }
+    out->current_open_file_count = state.open_files;
+    out->max_open_file_count = state.max_open_files;
+    out->cumulative_open_file_count = state.cumulative_files;
 }
 
 int32_t WINAPI FactoryOpenFile(Object* /*self*/, const wchar_t* path, const void* /*riid*/, void** out) {
@@ -941,6 +1347,13 @@ int32_t WINAPI FactoryOpenFile(Object* /*self*/, const wchar_t* path, const void
     file->vtbl = kFileVtbl;
     file->destroy = &DestroyFile;
     file->handle = handle;
+    {
+        FactoryState& state = TheFactoryState();
+        std::lock_guard<std::mutex> lock(state.mu);
+        ++state.open_files;
+        ++state.cumulative_files;
+        if (state.open_files > state.max_open_files) state.max_open_files = state.open_files;
+    }
     DS_TRACE(32, "OpenFile %ls -> %p", path, static_cast<void*>(file));
     *out = static_cast<Object*>(file);
     return kOk;
@@ -967,19 +1380,25 @@ int32_t WINAPI FactoryCreateStatusArray(Object* /*self*/, uint32_t capacity, con
     return kOk;
 }
 
-void* const kFactoryVtbl[] = {
+void* const kFactoryVtbl[kMaxSlots] = {
     DS_SLOT(ObjectQueryInterface), DS_SLOT(ObjectAddRef), DS_SLOT(ObjectRelease),
-    DS_SLOT(FactoryCreateQueue),        // 3, confirmed
-    DS_SLOT(FactoryOpenFile),           // 4, confirmed
-    DS_SLOT(FactoryCreateStatusArray),  // 5, confirmed
+    DS_SLOT(FactoryCreateQueue),           // 3,  IDStorageFactoryX::CreateQueue, confirmed
+    DS_SLOT(FactoryOpenFile),              // 4,  IDStorageFactoryX::OpenFile, confirmed
+    DS_SLOT(FactoryCreateStatusArray),     // 5,  IDStorageFactoryX::CreateStatusArray, confirmed
+    DS_SLOT(FactorySetCpuAffinity),        // 6,  IDStorageFactoryX::SetCpuAffinity
+    DS_SLOT(FactorySetDebugFlags),         // 7,  IDStorageFactoryX::SetDebugFlags
+    DS_SLOT(FactorySetStagingBufferSize),  // 8,  IDStorageFactoryX::SetStagingBufferSize
+    DS_SLOT(FactoryGetStats),              // 9,  IDStorageFactoryX1::GetStats
     // The Xbox factory table repeats queue creation after its extra methods.
     // A title that uses that slot passes the same description (source type at
     // 0, capacity at 8, priority at 0xa, name at 0x10), the same interface id
     // and the same out pointer, so both slots answer with the same handler; a
     // title that gets nothing back there enqueues on a null queue later.
-    DS_SLOT((UnnamedSlot<0, 6>)), DS_SLOT((UnnamedSlot<0, 7>)), DS_SLOT((UnnamedSlot<0, 8>)),
-    DS_SLOT((UnnamedSlot<0, 9>)), DS_SLOT(FactoryCreateQueue),  // 10, queue creation
-    DS_SLOT((UnnamedSlot<0, 11>)),
+    DS_SLOT(FactoryCreateQueue),  // 10, IDStorageFactoryX2::CreateQueue1
+    // 11 and up are past IDStorageFactoryX2's documented table.
+    DS_SLOT((UnansweredSlot<kFactoryInterface, 11>)), DS_SLOT((UnansweredSlot<kFactoryInterface, 12>)),
+    DS_SLOT((UnansweredSlot<kFactoryInterface, 13>)), DS_SLOT((UnansweredSlot<kFactoryInterface, 14>)),
+    DS_SLOT((UnansweredSlot<kFactoryInterface, 15>)),
 };
 
 // The factory is a process-wide singleton and is never destroyed.
@@ -1020,6 +1439,24 @@ extern "C" __declspec(dllexport) int32_t WINAPI BlackwallDStorageGuestBcPackCach
     if (!out) return kPointer;
     *out = blackwall::io::BcPackDecodeCache::Shared().Stats();
     return kOk;
+}
+
+// The name of a vtable slot in the public dstorage_xs.h declaration order, or
+// nullptr past the interface's documented table. `interface_id` is the index
+// kInterfaceNames lists the interfaces in: 0 IDStorageFactoryX, 1
+// IDStorageQueueX, 2 IDStorageFileX, 3 IDStorageStatusArrayX.
+extern "C" __declspec(dllexport) const char* WINAPI BlackwallDStorageGuestSlotName(
+    uint32_t interface_id, uint32_t slot) {
+    return SlotNameOf(interface_id, slot);
+}
+
+// How many calls have landed on a slot with no handler: a documented method
+// this shim does not answer (the IDStorageQueueX1/X2 extension slots) or a slot
+// past the interface's documented table. Both answer E_NOTIMPL and are logged.
+extern "C" __declspec(dllexport) uint32_t WINAPI BlackwallDStorageGuestUnansweredSlotCalls(
+    uint32_t interface_id, uint32_t slot) {
+    if (interface_id >= kInterfaceCount || slot >= kMaxSlots) return 0;
+    return g_unanswered_calls[interface_id][slot].load();
 }
 
 extern "C" __declspec(dllexport) int32_t WINAPI DStorageGetFactory(const void* riid, void** out) {
