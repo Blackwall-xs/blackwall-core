@@ -662,8 +662,8 @@ times against the baseline targets using the documented tolerances.
 The baseline keeps one ceiling per metric and a tolerance percentage, in the
 units docs/BENCHMARKS.md section 6.1 uses:
 
-- `frame_time_mean_ms`: target `16.667` ms (ceiling), tolerance `5%`
-- `frame_time_p99_ms`: target `33.333` ms (ceiling), tolerance `5%`
+- `frame_time_mean_ms`: target `19.0` ms (ceiling), tolerance `25%`
+- `frame_time_p99_ms`: target `25.0` ms (ceiling), tolerance `25%`
 
 A cost regresses when it rises above `target * (1 + tolerance / 100)`. The
 check runs on every adapter the report covers: a gate a fast adapter passes

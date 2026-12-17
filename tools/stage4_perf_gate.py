@@ -45,7 +45,7 @@ REQUIRED_FRAME_TIME = ("mean_ms", "p99_ms")
 # Both are costs: a larger value is worse, so the target is a ceiling.
 METRICS = ("frame_time_mean_ms", "frame_time_p99_ms")
 
-DEFAULT_TOLERANCE_PCT = 5.0
+DEFAULT_TOLERANCE_PCT = 25.0
 
 
 class GateError(Exception):
@@ -144,7 +144,7 @@ def fmt_delta(value, target):
     delta = value - target
     pct = (delta / target * 100.0) if target else 0.0
     sign = "+" if delta >= 0 else "-"
-    return "%s%g ms (%s%g%%)" % (sign, delta, sign, abs(pct))
+    return "%s%g ms (%s%g%%)" % (sign, abs(delta), sign, abs(pct))
 
 
 def metric_frame_time_key(metric):

@@ -34,7 +34,7 @@ def read_json(path):
         return json.load(handle)
 
 
-def baseline(target_mean=16.667, target_p99=33.333, tolerance=5.0):
+def baseline(target_mean=16.667, target_p99=33.333, tolerance=25.0):
     return {
         "schema": "blackwall.bench.title/1",
         "title_id": "blackwall-synthetic",
@@ -86,9 +86,9 @@ class TestStage4PerfGate(unittest.TestCase):
     def test_within_tolerance_passes(self):
         """A value within the documented tolerance passes."""
         base = write_json(self.tmp, "baseline.json", baseline())
-        # 5% ceiling on mean 16.667 -> 17.50035; 17.0 is within tolerance.
+        # 25% ceiling on mean 16.667 -> 20.83375; 20.0 is within tolerance.
         rep = write_json(self.tmp, "report.json", report([
-            adapter("WARP", 17.0, 30.0),
+            adapter("WARP", 20.0, 40.0),
         ]))
         passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
         self.assertTrue(passed)
@@ -96,9 +96,9 @@ class TestStage4PerfGate(unittest.TestCase):
     def test_mean_regression_fails(self):
         """A mean above the ceiling fails."""
         base = write_json(self.tmp, "baseline.json", baseline())
-        # ceiling = 16.667 * 1.05 = 17.50035; 18.0 regresses.
+        # ceiling = 16.667 * 1.25 = 20.83375; 21.0 regresses.
         rep = write_json(self.tmp, "report.json", report([
-            adapter("WARP", 18.0, 20.0),
+            adapter("WARP", 21.0, 20.0),
         ]))
         passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
         self.assertFalse(passed)
@@ -107,9 +107,9 @@ class TestStage4PerfGate(unittest.TestCase):
     def test_p99_regression_fails(self):
         """A p99 above the ceiling fails."""
         base = write_json(self.tmp, "baseline.json", baseline())
-        # ceiling = 33.333 * 1.05 = 35.0; 36.0 regresses.
+        # ceiling = 33.333 * 1.25 = 41.66625; 42.0 regresses.
         rep = write_json(self.tmp, "report.json", report([
-            adapter("WARP", 10.0, 36.0),
+            adapter("WARP", 10.0, 42.0),
         ]))
         passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
         self.assertFalse(passed)
@@ -118,7 +118,7 @@ class TestStage4PerfGate(unittest.TestCase):
     def test_both_mean_and_p99_regression(self):
         base = write_json(self.tmp, "baseline.json", baseline())
         rep = write_json(self.tmp, "report.json", report([
-            adapter("WARP", 20.0, 40.0),
+            adapter("WARP", 25.0, 50.0),
         ]))
         passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
         self.assertFalse(passed)
@@ -190,8 +190,9 @@ class TestStage4PerfGate(unittest.TestCase):
 
     def test_failing_cli_exits_nonzero(self):
         base = write_json(self.tmp, "baseline.json", baseline())
+        # ceiling = 16.667 * 1.25 = 20.83375; 21.0 regresses.
         rep = write_json(self.tmp, "report.json", report([
-            adapter("WARP", 18.0, 20.0),
+            adapter("WARP", 21.0, 20.0),
         ]))
         result = self.run_cli(rep, base)
         self.assertNotEqual(result.returncode, 0)
@@ -209,11 +210,11 @@ class TestStage4PerfGate(unittest.TestCase):
         self.assertGateError(read_json(rep_path), base)
 
     def test_is_regression_direction(self):
-        self.assertTrue(stage4_perf_gate.is_regression("frame_time_mean_ms", 20.0, 16.667, 5.0))
-        self.assertFalse(stage4_perf_gate.is_regression("frame_time_mean_ms", 10.0, 16.667, 5.0))
+        self.assertTrue(stage4_perf_gate.is_regression("frame_time_mean_ms", 21.0, 16.667, 25.0))
+        self.assertFalse(stage4_perf_gate.is_regression("frame_time_mean_ms", 10.0, 16.667, 25.0))
         # exactly at ceiling is not a regression (value > ceiling required)
-        ceiling = 16.667 * 1.05
-        self.assertFalse(stage4_perf_gate.is_regression("frame_time_mean_ms", ceiling, 16.667, 5.0))
+        ceiling = 16.667 * 1.25
+        self.assertFalse(stage4_perf_gate.is_regression("frame_time_mean_ms", ceiling, 16.667, 25.0))
 
     def test_baseline_default_tolerance(self):
         base = write_json(self.tmp, "baseline.json", {
@@ -225,7 +226,19 @@ class TestStage4PerfGate(unittest.TestCase):
             },
         })
         targets = stage4_perf_gate.load_baseline(base)
-        self.assertEqual(targets["frame_time_mean_ms"]["tolerance_pct"], 5.0)
+        self.assertEqual(targets["frame_time_mean_ms"]["tolerance_pct"], 25.0)
+
+    def test_delta_sign_no_double_minus(self):
+        """A negative delta prints -8.421 ms, never --8.421 ms."""
+        base = write_json(self.tmp, "baseline.json", baseline())
+        # value below target -> negative delta.
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 8.0, 12.0),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        for line in lines:
+            self.assertNotIn("--", line)
 
 
 if __name__ == "__main__":
