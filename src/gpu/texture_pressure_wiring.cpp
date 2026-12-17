@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 namespace blackwall::gpu::pressure {
@@ -452,6 +453,91 @@ void TexturePressureWiring::TakeDroppedArenas(std::vector<uint64_t>& out) {
 uint64_t TexturePressureWiring::ArenaPoolBytes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return pool_.LiveBytes();
+}
+
+uint64_t TexturePressureWiring::IdleArenaBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled_.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    uint64_t idle = 0;
+    for (const ArenaRecord& record : arenas_) {
+        if (!record.in_use && !record.retired) {
+            idle += 1;
+        }
+    }
+    return idle * arena_config_.arena_bytes;
+}
+
+uint64_t TexturePressureWiring::TrimArenasForCommitValve(uint64_t max_bytes, uint64_t now_ms) {
+    if (max_bytes == 0) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!SyncLocked()) {
+        return 0;
+    }
+    const uint64_t arena_bytes = arena_config_.arena_bytes;
+    if (arena_bytes == 0) {
+        return 0;
+    }
+    // The idle delay is the normal rule; a commit-valve trim makes every idle
+    // arena eligible now, which is the same rule evaluated `idle_trim_ms` later.
+    const uint64_t delay = arena_config_.idle_trim_ms;
+    const uint64_t forced_now =
+        now_ms > std::numeric_limits<uint64_t>::max() - delay
+            ? std::numeric_limits<uint64_t>::max()
+            : now_ms + delay;
+    std::vector<const ArenaRecord*> eligible;
+    for (const ArenaRecord& record : arenas_) {
+        if (!record.in_use && !record.retired && forced_now >= record.idle_since_ms &&
+            forced_now - record.idle_since_ms >= delay) {
+            eligible.push_back(&record);
+        }
+    }
+    if (eligible.empty()) {
+        return 0;
+    }
+    std::sort(eligible.begin(), eligible.end(),
+              [](const ArenaRecord* left, const ArenaRecord* right) {
+                  if (left->idle_since_ms != right->idle_since_ms) {
+                      return left->idle_since_ms < right->idle_since_ms;
+                  }
+                  return left->id < right->id;
+              });
+    // Whole arenas are dropped, so a partial byte request rounds up to the
+    // first arena count that gives at least `max_bytes` back.
+    uint64_t needed_arenas = (max_bytes - 1) / arena_bytes + 1;
+    if (needed_arenas > eligible.size()) {
+        needed_arenas = eligible.size();
+    }
+    if (needed_arenas == 0) {
+        return 0;
+    }
+    const uint32_t requested =
+        needed_arenas > std::numeric_limits<uint32_t>::max()
+            ? std::numeric_limits<uint32_t>::max()
+            : static_cast<uint32_t>(needed_arenas);
+    const uint32_t trimmed = pool_.TrimIdle(forced_now, requested);
+    if (trimmed == 0) {
+        return 0;
+    }
+    std::vector<uint64_t> selected;
+    selected.reserve(trimmed);
+    for (uint32_t i = 0; i < trimmed && i < eligible.size(); ++i) {
+        selected.push_back(eligible[i]->id);
+    }
+    uint64_t freed = 0;
+    for (const uint64_t id : selected) {
+        arenas_.erase(std::remove_if(arenas_.begin(), arenas_.end(),
+                                     [id](const ArenaRecord& record) { return record.id == id; }),
+                      arenas_.end());
+        ladder_.RemoveSpareHeap(id);
+        dropped_.push_back(id);
+        counts_.arenas_trimmed_idle += 1;
+        freed += arena_bytes;
+    }
+    return freed;
 }
 
 // ---------------------------------------------------------------------------
