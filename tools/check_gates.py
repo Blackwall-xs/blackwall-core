@@ -15,15 +15,21 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
                   tools/generate_status.py produces, and every document quotes
                   the same opcode figure, CTest baseline and AAA readiness
                   total as the Tier 3 tracker they are derived from.
+  G5 (asset policy): no tracked file carries binary magic, a NUL byte or more
+                  than the documented size cap, and no text file carries a
+                  long encoded or compressed-looking run. The explicit
+                  ASSET_ALLOWLIST exempts legitimate fixtures and generated
+                  assets; CONTRIBUTING.md section 10 states how to add one.
 
 G2 here drops the plan repository's task-front-matter check: this repository
 holds runner code, not task files.
 
-Run from anywhere inside the repository:
+Run from anywhere inside the repository, optionally naming the gates to run:
 
     python tools/check_gates.py
+    python tools/check_gates.py G1 G2 G3 G4
 
-Exit status is 0 when every gate passes and 1 otherwise.
+Exit status is 0 when every selected gate passes and 1 otherwise.
 """
 
 import ast
@@ -93,6 +99,52 @@ READINESS_STATEMENTS = (
     re.compile(r"AAA Readiness Queue \(([\d.]+)%"),
 )
 READINESS_SOURCE = "docs/AAA_READINESS.md"
+
+# G5 asset policy. Every tracked file is checked against one documented size
+# cap, a table of binary file magics and an encoded-run scanner for text. The
+# rules are deliberately blunt: the tree holds source, docs and the repository's
+# own tools, never game data, executables, shader blobs or encoded payloads.
+ASSET_SIZE_CAP_BYTES = 2 * 1024 * 1024
+
+# A match on the file head names a binary format, whatever its extension says.
+BINARY_MAGICS = (
+    (b"MZ", "PE/COFF executable"),
+    (b"\x7fELF", "ELF executable"),
+    (b"PK\x03\x04", "ZIP archive"),
+    (b"PK\x05\x06", "ZIP archive"),
+    (b"\x1f\x8b", "gzip stream"),
+    (b"\x89PNG\r\n\x1a\n", "PNG image"),
+    (b"\xff\xd8\xff", "JPEG image"),
+    (b"GIF87a", "GIF image"),
+    (b"GIF89a", "GIF image"),
+    (b"%PDF-", "PDF document"),
+    (b"7z\xbc\xaf\x27\x1c", "7z archive"),
+    (b"Rar!\x1a\x07", "RAR archive"),
+    (b"\xfd7zXZ\x00", "XZ stream"),
+    (b"\x28\xb5\x2f\xfd", "zstd stream"),
+    (b"\x00asm", "WebAssembly module"),
+    (b"DXBC", "DXBC shader container"),
+    (b"BC\xc0\xde", "LLVM bitcode"),
+)
+
+# Binary content without a known magic is still binary when a NUL byte shows up
+# in the head of the file; the rest of the file is not scanned for NULs so a
+# large text file is read once.
+BINARY_PROBE_BYTES = 8192
+
+# Encoded-run scanner thresholds. The widest base64-alphabet run in the tree is
+# 99 characters and there is no long hex run, so these leave a wide margin
+# over ordinary prose and source while catching a pasted encoded blob.
+ENCODED_RUN_MIN_CHARS = 200
+HEX_RUN_MIN_CHARS = 128
+ENCODED_RUN = re.compile(r"[A-Za-z0-9+/]{%d,}={0,2}" % ENCODED_RUN_MIN_CHARS)
+HEX_RUN = re.compile(r"[0-9a-fA-F]{%d,}" % HEX_RUN_MIN_CHARS)
+
+# G5 asset allowlist: repository-relative path -> reason. Use an exact path and
+# keep the reason specific. Only a legitimate test fixture or generated asset
+# belongs here; game data, retail keys, executables, captures and shader blobs
+# never do. Adding an entry is documented in CONTRIBUTING.md section 10.
+ASSET_ALLOWLIST = {}
 
 
 def tracked_files():
@@ -235,6 +287,68 @@ def gate_g4_hits(files):
     return failures, note
 
 
+def asset_allowlisted(rel, allowlist):
+    """True when the file's exact path is an explicit G5 allowlist entry."""
+    return rel in allowlist or rel.replace("\\", "/") in allowlist
+
+
+def gate_g5_hits(files, allowlist=None, size_cap=None):
+    """Asset-policy findings: size cap, binary magic and encoded text runs."""
+    if allowlist is None:
+        allowlist = ASSET_ALLOWLIST
+    if size_cap is None:
+        size_cap = ASSET_SIZE_CAP_BYTES
+    failures = []
+    for rel in files:
+        if not os.path.isfile(rel):
+            continue
+        if asset_allowlisted(rel, allowlist):
+            continue
+        try:
+            size = os.path.getsize(rel)
+        except OSError:
+            failures.append("G5: cannot stat '%s'" % rel)
+            continue
+        if size > size_cap:
+            failures.append(
+                "G5: file '%s' is %d bytes, above the %d-byte size cap"
+                % (rel, size, size_cap)
+            )
+            continue
+        try:
+            with open(rel, "rb") as handle:
+                data = handle.read()
+        except OSError:
+            failures.append("G5: cannot read '%s'" % rel)
+            continue
+        magic = next(
+            (name for signature, name in BINARY_MAGICS if data.startswith(signature)),
+            None,
+        )
+        if magic is not None:
+            failures.append("G5: forbidden binary magic (%s) in '%s'" % (magic, rel))
+            continue
+        if b"\x00" in data[:BINARY_PROBE_BYTES]:
+            failures.append("G5: binary content (NUL byte) in '%s'" % rel)
+            continue
+        text = data.decode("utf-8", errors="ignore")
+        for number, line in enumerate(text.splitlines(), start=1):
+            match = HEX_RUN.search(line)
+            kind = "hex"
+            if match is None:
+                match = ENCODED_RUN.search(line)
+                kind = "base64-like"
+            if match is None:
+                continue
+            # Never echo the matched run back: the report names only its kind
+            # and length, the file and the line.
+            failures.append(
+                "G5: %s encoded run of %d chars in '%s:%d'"
+                % (kind, len(match.group(0)), rel, number)
+            )
+    return failures
+
+
 def report(name, failures, passed_note):
     if failures:
         print("%s: FAIL (%d issue(s))" % (name, len(failures)))
@@ -245,22 +359,41 @@ def report(name, failures, passed_note):
     return True
 
 
-def main():
+GATE_IDS = ("G1", "G2", "G3", "G4", "G5")
+
+
+def main(argv=None):
+    args = list(sys.argv[1:] if argv is None else argv)
+    selected = [arg.upper() for arg in args] if args else list(GATE_IDS)
+    unknown = [gate for gate in selected if gate not in GATE_IDS]
+    if unknown:
+        print(
+            "unknown gate(s): %s; valid gates are %s"
+            % (", ".join(unknown), " ".join(GATE_IDS))
+        )
+        return 1
     try:
         files = tracked_files()
     except (OSError, subprocess.CalledProcessError):
         print("not inside a git repository: run this from the repository root")
         return 1
 
-    g1 = gate_g1_hits(files)
-    g2, markdown_count = gate_g2_hits(files)
-    g3, script_count = gate_g3_hits(files)
-    g4, g4_note = gate_g4_hits(files)
-
-    ok = report("G1 (hygiene)", g1, "%d tracked files" % len(files))
-    ok = report("G2 (docs)", g2, "%d markdown files" % markdown_count) and ok
-    ok = report("G3 (scripts)", g3, "%d python tool(s)" % script_count) and ok
-    ok = report("G4 (status)", g4, g4_note) and ok
+    ok = True
+    if "G1" in selected:
+        g1 = gate_g1_hits(files)
+        ok = report("G1 (hygiene)", g1, "%d tracked files" % len(files)) and ok
+    if "G2" in selected:
+        g2, markdown_count = gate_g2_hits(files)
+        ok = report("G2 (docs)", g2, "%d markdown files" % markdown_count) and ok
+    if "G3" in selected:
+        g3, script_count = gate_g3_hits(files)
+        ok = report("G3 (scripts)", g3, "%d python tool(s)" % script_count) and ok
+    if "G4" in selected:
+        g4, g4_note = gate_g4_hits(files)
+        ok = report("G4 (status)", g4, g4_note) and ok
+    if "G5" in selected:
+        g5 = gate_g5_hits(files)
+        ok = report("G5 (asset policy)", g5, "%d tracked files" % len(files)) and ok
     return 0 if ok else 1
 
 
