@@ -12,8 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **185/185** on
-> this tree's branch `main` at `a22ba1d` (`main` carries 185 registered CTest targets; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure, 184/185).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **186/186** on
+> this tree's branch `main` at `a22ba1d` (`main` carries 186 registered CTest targets; the whole set passes with `BLACKWALL_PREFER_WARP=1`, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure, 185/186).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81

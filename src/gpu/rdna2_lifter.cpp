@@ -12954,6 +12954,12 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, static_cast<uint64_t>(options.quad_helper_lanes));
     h = Fold(h, static_cast<uint64_t>(options.pixel_heap_index));
     h = Fold(h, options.pixel_binding_handles ? 1u : 0u);
+    // Issue #530: the device class the translation is for. The gated choices
+    // above are folded on their own; the class tag makes forcing the class
+    // move the key even where two classes currently resolve to the same
+    // choices, so a module lifted under one device class is never served for
+    // another.
+    h = Fold(h, options.host_device_class_tag);
     // Issue #211: the fences change what a lift emits, so they are part of
     // what the option digest signs.
     h = Fold(h, options.lds_wave_fences ? 1u : 0u);
@@ -13304,7 +13310,15 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         ++stats_.misses;
     }
     std::vector<uint8_t> lifted;
-    Status st = LiftRdna2ToDxil(program, lifted, options, report);
+    // Issue #530: a lift asked for the 32-lane host-wave emulation walks the
+    // pairing cascade (`LiftRdna2ToDxilWithWaveFallback`), so a program the
+    // emulation cannot place on 32-lane host waves still lifts on its own wave
+    // instead of turning the host's default into a new refusal. The answer is
+    // still a pure function of (program, options) and is stored under the key
+    // the requested options name.
+    Status st = options.host_wave_size == 32u
+                    ? LiftRdna2ToDxilWithWaveFallback(program, lifted, options, report)
+                    : LiftRdna2ToDxil(program, lifted, options, report);
     if (!st.ok()) {
         out_dxbc.clear();
         return st;

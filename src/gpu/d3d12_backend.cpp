@@ -5,6 +5,7 @@
 
 #include "blackwall/gpu/adapter_selection.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
+#include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/fence_wait.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/low4g_cushion.h"
@@ -390,6 +391,11 @@ Status D3D12Backend::Initialize(bool prefer_warp, bool enable_debug_layer) {
     } else {
         std::cerr << "[Blackwall][d3d12] The host capability probe failed\n";
     }
+
+    // Issue #530: the host's device class (vendor, conservative RDNA 2 class,
+    // maximum wave lanes) is resolved once here, at device creation, and
+    // published for the translator defaults and the lift key.
+    blackwall::gpu::ResolveHostDeviceFactsForDevice(impl_->device);
 
     // Stage F68: with the stage's switch on, the adapter's dedicated video
     // memory tunes the console profile - a 16 GiB card or more runs the Series
