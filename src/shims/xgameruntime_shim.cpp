@@ -1,6 +1,7 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "blackwall/core/atomic_write.h"
 #include "blackwall/gdk/xgameruntime_abi.h"
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/loader/console_insn.h"
@@ -12,6 +13,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -31,6 +33,7 @@
 #include <vector>
 
 #if defined(_WIN32)
+#  include <io.h>
 #  include <windows.h>
 #endif
 
@@ -195,6 +198,116 @@ fs::path ResolveSaveRoot(const std::string& config_id) {
     return base / SanitizeSaveName(config_id);
 }
 
+// ---------------------------------------------------------------------------
+// Crash-safe blob updates
+//
+// An update stages every blob it writes under a temporary name in the same
+// container directory, flushes it to disk, and only then moves each staged
+// file over its destination in one replace. A process that ends during the
+// staging phase leaves every committed blob as it was, plus at most a few
+// staging files. The marker in the name makes a staging file recognisable: it
+// never counts as a blob, never counts against the quota, and the next open
+// of the provider or the container sweeps it away.
+// ---------------------------------------------------------------------------
+constexpr const char* kSaveStagingMarker = ".bwsave-tmp";
+
+std::atomic<uint64_t> g_save_staging_counter{0};
+
+bool IsSaveStagingName(const std::string& name) {
+    return name.find(kSaveStagingMarker) != std::string::npos;
+}
+
+fs::path StagingPathFor(const fs::path& final_path) {
+    const uint64_t serial = g_save_staging_counter.fetch_add(1, std::memory_order_relaxed);
+    return fs::path(final_path.string() + kSaveStagingMarker + std::to_string(serial));
+}
+
+// Removes the staging files an interrupted update left in one container.
+void SweepStagingFiles(const fs::path& dir) {
+    std::error_code ec;
+    if (!fs::exists(dir, ec)) {
+        return;
+    }
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec) &&
+            IsSaveStagingName(entry.path().filename().string())) {
+            std::error_code remove_ec;
+            fs::remove(entry.path(), remove_ec);
+        }
+    }
+}
+
+// Sweeps every container directory under a provider root.
+void SweepContainerStagingFiles(const fs::path& root) {
+    std::error_code ec;
+    if (!fs::exists(root, ec)) {
+        return;
+    }
+    for (const auto& entry : fs::directory_iterator(root, ec)) {
+        if (entry.is_directory(ec)) {
+            SweepStagingFiles(entry.path());
+        }
+    }
+}
+
+// Writes one blob beside its destination and flushes it to disk, so the bytes
+// are on the volume before the replace can expose them.
+bool WriteStagedBlob(const fs::path& staging_path, const std::vector<uint8_t>& bytes) {
+#if defined(_WIN32)
+    std::FILE* file = nullptr;
+    if (_wfopen_s(&file, staging_path.wstring().c_str(), L"wb") != 0 || !file) {
+        return false;
+    }
+#else
+    std::FILE* file = std::fopen(staging_path.string().c_str(), "wb");
+    if (!file) {
+        return false;
+    }
+#endif
+    bool ok = bytes.empty() ||
+              std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    if (std::fflush(file) != 0) {
+        ok = false;
+    }
+#if defined(_WIN32)
+    if (ok && _commit(_fileno(file)) != 0) {
+        ok = false;
+    }
+#endif
+    if (std::fclose(file) != 0) {
+        ok = false;
+    }
+    return ok;
+}
+
+// Plain positive decimal only; zero, an empty value or anything else is 0.
+uint64_t ParsePositiveDecimal(const char* raw) {
+    if (!raw || !*raw) {
+        return 0;
+    }
+    uint64_t value = 0;
+    for (const char* p = raw; *p; ++p) {
+        if (*p < '0' || *p > '9') {
+            return 0;
+        }
+        const uint64_t digit = static_cast<uint64_t>(*p - '0');
+        if (value > (UINT64_MAX - digit) / 10) {
+            return 0;
+        }
+        value = value * 10 + digit;
+    }
+    return value;
+}
+
+uint64_t ExistingBlobSize(const fs::path& path) {
+    std::error_code ec;
+    if (!fs::is_regular_file(path, ec)) {
+        return 0;
+    }
+    const uint64_t size = static_cast<uint64_t>(fs::file_size(path, ec));
+    return ec ? 0 : size;
+}
+
 uint64_t ComputeDirectorySize(const fs::path& dir) {
     std::error_code ec;
     if (!fs::exists(dir, ec)) {
@@ -202,11 +315,37 @@ uint64_t ComputeDirectorySize(const fs::path& dir) {
     }
     uint64_t total = 0;
     for (const auto& entry : fs::recursive_directory_iterator(dir, ec)) {
-        if (entry.is_regular_file(ec)) {
+        if (entry.is_regular_file(ec) &&
+            !IsSaveStagingName(entry.path().filename().string())) {
             total += entry.file_size(ec);
         }
     }
     return total;
+}
+
+// Bytes the provider would hold once the update is committed: committed blobs
+// everywhere under the root, with this container's blobs adjusted for the
+// pending replaces and deletes. Staging files never count.
+uint64_t ProjectedDirectorySize(const fs::path& root_dir,
+                                const fs::path& container_dir,
+                                const XGameSaveUpdate& update) {
+    uint64_t projected = ComputeDirectorySize(root_dir);
+    for (const auto& del_name : update.pending_deletes) {
+        if (update.pending_writes.count(del_name) != 0) {
+            continue;  // a later write of the same blob wins, so the delete frees nothing
+        }
+        const uint64_t old_size =
+            ExistingBlobSize(container_dir / SanitizeSaveName(del_name));
+        projected = old_size >= projected ? 0 : projected - old_size;
+    }
+    for (const auto& [blob_name, bytes] : update.pending_writes) {
+        const uint64_t old_size =
+            ExistingBlobSize(container_dir / SanitizeSaveName(blob_name));
+        projected = old_size >= projected ? 0 : projected - old_size;
+        const uint64_t added = static_cast<uint64_t>(bytes.size());
+        projected = added > UINT64_MAX - projected ? UINT64_MAX : projected + added;
+    }
+    return projected;
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +1105,14 @@ XGameResult XGameSaveInitializeProvider(
         delete p;
         return XGR_E_FAIL;
     }
+    const uint64_t quota_override =
+        ParsePositiveDecimal(std::getenv("BLACKWALL_SAVE_QUOTA_BYTES"));
+    if (quota_override != 0) {
+        p->max_quota_bytes = quota_override;
+    }
+    // An interrupted update can leave staging files behind; opening the
+    // provider sweeps them so a restart starts from committed blobs only.
+    SweepContainerStagingFiles(p->root_dir);
     RegisterValidHandle(p);
     *provider = p;
     return XGR_S_OK;
@@ -1086,6 +1233,7 @@ XGameResult XGameSaveCreateContainer(
     c->dir_path = provider->root_dir / SanitizeSaveName(name);
     std::error_code ec;
     fs::create_directories(c->dir_path, ec);
+    SweepStagingFiles(c->dir_path);
     RegisterValidHandle(c);
     *containerContext = c;
     return XGR_S_OK;
@@ -1165,7 +1313,8 @@ XGameResult XGameSaveEnumerateContainerInfo(
         uint32_t blob_count = 0;
         uint64_t total_size = 0;
         for (const auto& f : fs::directory_iterator(entry.path(), ec)) {
-            if (f.is_regular_file(ec)) {
+            if (f.is_regular_file(ec) &&
+                !IsSaveStagingName(f.path().filename().string())) {
                 ++blob_count;
                 total_size += f.file_size(ec);
             }
@@ -1306,27 +1455,80 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
         return XGR_E_INVALIDARG;
     }
     auto* provider = updateContext->container->provider;
+    const fs::path& dir = updateContext->container->dir_path;
     std::lock_guard<std::mutex> lock(provider->mutex);
 
     std::error_code ec;
-    fs::create_directories(updateContext->container->dir_path, ec);
+    fs::create_directories(dir, ec);
+    SweepStagingFiles(dir);
 
-    for (const auto& del_name : updateContext->pending_deletes) {
-        fs::remove(updateContext->container->dir_path / SanitizeSaveName(del_name), ec);
+    // The quota is settled before any temporary is created or any blob is
+    // touched, so a refusal reports itself and leaves the data as it was.
+    const uint64_t projected =
+        ProjectedDirectorySize(provider->root_dir, dir, *updateContext);
+    if (projected > provider->max_quota_bytes) {
+        return XGR_E_GS_QUOTA_EXCEEDED;
     }
+
+    // Stage every written blob beside its destination, flushed to disk.
+    struct StagedBlob {
+        fs::path staging_path;
+        fs::path final_path;
+    };
+    std::vector<StagedBlob> staged;
+    staged.reserve(updateContext->pending_writes.size());
+    const uint64_t interrupt_after = ParsePositiveDecimal(
+        std::getenv("BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS"));
+    bool interrupted = false;
     for (const auto& [blob_name, bytes] : updateContext->pending_writes) {
-        fs::path file_path = updateContext->container->dir_path / SanitizeSaveName(blob_name);
-        std::ofstream ofs(file_path, std::ios::binary | std::ios::trunc);
-        if (!ofs) {
+        fs::path final_path = dir / SanitizeSaveName(blob_name);
+        fs::path staging_path = StagingPathFor(final_path);
+        if (!WriteStagedBlob(staging_path, bytes)) {
+            std::error_code cleanup_ec;
+            fs::remove(staging_path, cleanup_ec);
+            for (const auto& staged_blob : staged) {
+                fs::remove(staged_blob.staging_path, cleanup_ec);
+            }
             return XGR_E_FAIL;
         }
-        if (!bytes.empty()) {
-            ofs.write(reinterpret_cast<const char*>(bytes.data()),
-                      static_cast<std::streamsize>(bytes.size()));
+        staged.push_back({std::move(staging_path), std::move(final_path)});
+        if (interrupt_after != 0 && staged.size() >= interrupt_after) {
+            // Simulated interruption for the crash-safety test: the update
+            // stops as if the process had ended before the replace phase.
+            // Nothing is replaced and the staged files stay as the debris a
+            // crash leaves for the next open to sweep.
+            interrupted = true;
+            break;
         }
-        if (!ofs.good()) {
+    }
+    if (interrupted) {
+        return XGR_E_ABORT;
+    }
+
+    // Publish: one atomic replace per blob, so every destination is either the
+    // complete old blob or the complete new one.
+    size_t published = 0;
+    for (const auto& staged_blob : staged) {
+        const blackwall::AtomicWriteOutcome replaced = blackwall::ReplaceFileWithRetry(
+            staged_blob.staging_path.string(), staged_blob.final_path.string());
+        if (!replaced.ok) {
+            std::error_code cleanup_ec;
+            for (size_t i = published; i < staged.size(); ++i) {
+                fs::remove(staged[i].staging_path, cleanup_ec);
+            }
             return XGR_E_FAIL;
         }
+        ++published;
+    }
+
+    // Deletes run only once every replacement is in place, so a failure during
+    // staging never removes data that the update did not replace.
+    for (const auto& del_name : updateContext->pending_deletes) {
+        if (updateContext->pending_writes.count(del_name) != 0) {
+            continue;
+        }
+        std::error_code remove_ec;
+        fs::remove(dir / SanitizeSaveName(del_name), remove_ec);
     }
     return XGR_S_OK;
 }
@@ -1554,7 +1756,8 @@ XGameResult XGameSaveEnumerateBlobInfo(
         return XGR_S_OK;
     }
     for (const auto& entry : fs::directory_iterator(container->dir_path, ec)) {
-        if (!entry.is_regular_file(ec)) {
+        if (!entry.is_regular_file(ec) ||
+            IsSaveStagingName(entry.path().filename().string())) {
             continue;
         }
         entries.emplace_back(entry.path().filename().string(),
