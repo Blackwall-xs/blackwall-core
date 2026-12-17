@@ -88,6 +88,49 @@ std::string DescribeWarmManifestVerify(const WarmManifestVerify& summary);
 std::string DescribeWarmStartManifestLine(const WarmManifestVerify& summary);
 
 // ---------------------------------------------------------------------------
+// Issue #584 - warm cache coverage report
+// ---------------------------------------------------------------------------
+//
+// The coverage of one warm cache directory: how many of the pipeline states the
+// manifest records are backed by cache blobs that are present and valid, how
+// many are missing, how many are corrupt, and the total bytes of the valid
+// blobs. It is produced from `VerifyWarmManifest` plus a second pass over the
+// manifest's own entries, so a missing or corrupt blob is counted and reported
+// but never aborts the computation. The schema is `blackwall.warm-cache-coverage/1`.
+
+struct WarmCacheCoverageReport {
+    // The schema this report is written under, emitted by
+    // FormatWarmCacheCoverageJson.
+    static constexpr std::string_view kSchema = "blackwall.warm-cache-coverage/1";
+    std::string schema = std::string(kSchema);
+    // Pipeline records the manifest lists (the recorded states).
+    uint64_t recorded_states = 0;
+    // States whose named blobs are all present and valid.
+    uint64_t hit_count = 0;
+    // States with at least one named blob missing from the cache.
+    uint64_t miss_count = 0;
+    // States with at least one named blob present but failing its digest,
+    // size, identity or kind check (and no missing blob).
+    uint64_t corrupt_count = 0;
+    // Total bytes of the artifacts that passed their digest check.
+    uint64_t blob_bytes = 0;
+    // hit_count / recorded_states as a percentage, zero when nothing was
+    // recorded.
+    double coverage_pct = 0.0;
+    // The artifact names that are missing or corrupt, deduplicated.
+    std::vector<std::string> missing_or_corrupt;
+};
+
+// Walks `directory`'s warm manifest and returns its coverage. A missing,
+// unreadable or damaged manifest yields a zeroed report rather than failing;
+// missing and corrupt blobs are counted and named, never fatal.
+WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory);
+
+// Renders `report` as one pretty-printed JSON document, one member per line,
+// suitable for embedding in a title report or writing beside the cache.
+std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report);
+
+// ---------------------------------------------------------------------------
 // Cache relevance of every runner switch
 // ---------------------------------------------------------------------------
 //
