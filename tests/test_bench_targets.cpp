@@ -4,16 +4,26 @@
 #include "blackwall/bench/targets.h"
 #include "sx_check.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
 
 namespace {
 
+using blackwall::StatusCode;
+using blackwall::Status;
 using blackwall::XMemAdapterClass;
 using blackwall::bench::AdapterMeasurement;
 using blackwall::bench::DefaultStage4Targets;
 using blackwall::bench::EvaluateStage4;
+using blackwall::bench::ParseStage4BudgetTier;
+using blackwall::bench::Stage4BudgetTier;
+using blackwall::bench::Stage4BudgetTierName;
+using blackwall::bench::Stage4BudgetTierTargets;
+using blackwall::bench::Stage4Target;
+using blackwall::bench::Stage4TierBudget;
+using blackwall::bench::Stage4TierBudgetFor;
 using blackwall::bench::Resolution;
 using blackwall::bench::ResolutionRungMeasurement;
 using blackwall::bench::Stage4Metric;
@@ -97,6 +107,38 @@ TitleMeasurement CompleteMeasurement(const std::string& title_id) {
     measurement.host = "test host";
     measurement.arms = {"frame-loop"};
     measurement.adapters.push_back(CompleteAdapter("test adapter", 200.0));
+    return measurement;
+}
+
+bool Near(double value, double expected) {
+    return std::fabs(value - expected) < 1e-9;
+}
+
+const Stage4Target* FindTarget(const Stage4Targets& targets, Stage4Metric metric) {
+    for (const Stage4Target& target : targets.targets) {
+        if (target.metric == metric) {
+            return &target;
+        }
+    }
+    return nullptr;
+}
+
+// An adapter row at a chosen frame time and its tail percentiles, with the
+// same complete set of readings CompleteAdapter provides.
+AdapterMeasurement AdapterAt(double mean_ms, double p95_ms, double p99_ms) {
+    AdapterMeasurement adapter = CompleteAdapter("test adapter", 1000.0 / mean_ms);
+    adapter.frame_time.mean_ms = mean_ms;
+    adapter.frame_time.p95_ms = p95_ms;
+    adapter.frame_time.p99_ms = p99_ms;
+    adapter.frame_time.fps = 1000.0 / mean_ms;
+    adapter.rendered.fps = 1000.0 / mean_ms;
+    adapter.presented.fps = 1000.0 / mean_ms;
+    return adapter;
+}
+
+TitleMeasurement MeasurementAt(double mean_ms, double p95_ms, double p99_ms) {
+    TitleMeasurement measurement = CompleteMeasurement("some-title");
+    measurement.adapters[0] = AdapterAt(mean_ms, p95_ms, p99_ms);
     return measurement;
 }
 
@@ -309,6 +351,224 @@ void TestUnmeasuredMetricWritesNoValue() {
     SX_REQUIRE(!Contains(json, "\"measured_per_title\": true"));
 }
 
+void TestBudgetTiersExposeThresholds() {
+    SX_REQUIRE(std::string(Stage4BudgetTierName(Stage4BudgetTier::Fps30)) == "30fps");
+    SX_REQUIRE(std::string(Stage4BudgetTierName(Stage4BudgetTier::Fps60)) == "60fps");
+
+    const Stage4TierBudget thirty = Stage4TierBudgetFor(Stage4BudgetTier::Fps30);
+    const Stage4TierBudget sixty = Stage4TierBudgetFor(Stage4BudgetTier::Fps60);
+    SX_REQUIRE(std::string(thirty.id) == "30fps");
+    SX_REQUIRE(std::string(sixty.id) == "60fps");
+
+    // Units: fps floors, ms ceilings, rung counts. The mean ceiling is the
+    // frame budget (1000 / fps), p95 is 1.5x it and p99 is 2x it.
+    SX_REQUIRE(Near(thirty.target_fps, 30.0));
+    SX_REQUIRE(Near(thirty.frame_time_mean_ms, 1000.0 / 30.0));
+    SX_REQUIRE(Near(thirty.frame_time_p95_ms, 1.5 * 1000.0 / 30.0));
+    SX_REQUIRE(Near(thirty.frame_time_p99_ms, 2.0 * 1000.0 / 30.0));
+    SX_REQUIRE(Near(sixty.target_fps, 60.0));
+    SX_REQUIRE(Near(sixty.frame_time_mean_ms, 1000.0 / 60.0));
+    SX_REQUIRE(Near(sixty.frame_time_p95_ms, 25.0));
+    SX_REQUIRE(Near(sixty.frame_time_p99_ms, 2.0 * 1000.0 / 60.0));
+    // A generic tier needs one ladder rung and no scaled rung: the synthetic
+    // three-rung ladder is not part of the tier.
+    SX_REQUIRE(thirty.ladder_rungs == 1.0 && thirty.ladder_scaled_rungs == 0.0);
+    SX_REQUIRE(sixty.ladder_rungs == 1.0 && sixty.ladder_scaled_rungs == 0.0);
+
+    const Stage4BudgetTier tiers[] = {Stage4BudgetTier::Fps30, Stage4BudgetTier::Fps60};
+    for (const Stage4BudgetTier tier : tiers) {
+        const Stage4TierBudget budget = Stage4TierBudgetFor(tier);
+        const Stage4Targets targets = Stage4BudgetTierTargets("any-package", tier);
+        SX_REQUIRE(targets.title_id == "any-package");
+        SX_REQUIRE(targets.budget_tier == budget.id);
+        SX_REQUIRE(Contains(targets.source, budget.id));
+        // Frame-time, percentile and rung rows all carry a threshold; the
+        // memory and copy rows belong to the harness, not to a tier.
+        SX_REQUIRE(targets.targets.size() == 7);
+        const Stage4Target* mean = FindTarget(targets, Stage4Metric::FrameTimeMeanMs);
+        const Stage4Target* p95 = FindTarget(targets, Stage4Metric::FrameTimeP95Ms);
+        const Stage4Target* p99 = FindTarget(targets, Stage4Metric::FrameTimeP99Ms);
+        const Stage4Target* rendered = FindTarget(targets, Stage4Metric::RenderedFps);
+        const Stage4Target* presented = FindTarget(targets, Stage4Metric::PresentedFps);
+        const Stage4Target* rungs = FindTarget(targets, Stage4Metric::LadderRungs);
+        const Stage4Target* scaled = FindTarget(targets, Stage4Metric::LadderScaledRungs);
+        SX_REQUIRE(mean != nullptr && Near(mean->value, budget.frame_time_mean_ms));
+        SX_REQUIRE(p95 != nullptr && Near(p95->value, budget.frame_time_p95_ms));
+        SX_REQUIRE(p99 != nullptr && Near(p99->value, budget.frame_time_p99_ms));
+        SX_REQUIRE(rendered != nullptr && Near(rendered->value, budget.target_fps));
+        SX_REQUIRE(presented != nullptr && Near(presented->value, budget.target_fps));
+        SX_REQUIRE(rungs != nullptr && rungs->value == budget.ladder_rungs);
+        SX_REQUIRE(scaled != nullptr && scaled->value == budget.ladder_scaled_rungs);
+        SX_REQUIRE(FindTarget(targets, Stage4Metric::BytesCopiedPerFrame) == nullptr);
+        SX_REQUIRE(FindTarget(targets, Stage4Metric::PeakRssBytes) == nullptr);
+        SX_REQUIRE(FindTarget(targets, Stage4Metric::PeakCommitBytes) == nullptr);
+    }
+}
+
+void TestBudgetTierSelectionAndRefusal() {
+    Stage4BudgetTier tier = Stage4BudgetTier::Fps60;
+    SX_REQUIRE(ParseStage4BudgetTier("30fps", tier).ok());
+    SX_REQUIRE(tier == Stage4BudgetTier::Fps30);
+    SX_REQUIRE(ParseStage4BudgetTier("60fps", tier).ok());
+    SX_REQUIRE(tier == Stage4BudgetTier::Fps60);
+
+    // A well-formed id this build does not define is refused by name, and the
+    // caller's tier is left untouched.
+    Stage4BudgetTier untouched = Stage4BudgetTier::Fps60;
+    const Status unknown = ParseStage4BudgetTier("45fps", untouched);
+    SX_REQUIRE(unknown.code == StatusCode::InvalidArgument);
+    SX_REQUIRE(Contains(unknown.message, "unknown"));
+    SX_REQUIRE(Contains(unknown.message, "45fps"));
+    SX_REQUIRE(Contains(unknown.message, "30fps"));
+    SX_REQUIRE(Contains(unknown.message, "60fps"));
+    SX_REQUIRE(untouched == Stage4BudgetTier::Fps60);
+
+    const char* malformed[] = {"", "30", "fps", "30fpsx", "thirtyfps", " 30fps",
+                               "30FPS", "-30fps", "30.0fps"};
+    for (const char* text : malformed) {
+        Stage4BudgetTier kept = Stage4BudgetTier::Fps30;
+        const Status status = ParseStage4BudgetTier(text, kept);
+        SX_REQUIRE(status.code == StatusCode::InvalidArgument);
+        SX_REQUIRE(Contains(status.message, "malformed"));
+        SX_REQUIRE(Contains(status.message, text));
+        SX_REQUIRE(Contains(status.message, "30fps"));
+        SX_REQUIRE(Contains(status.message, "60fps"));
+        SX_REQUIRE(kept == Stage4BudgetTier::Fps30);
+    }
+
+    // A tier applies to any title id, and it wins over the synthetic profile
+    // when selected for the synthetic id too.
+    const Stage4Targets generic = Stage4BudgetTierTargets("some-new-title", Stage4BudgetTier::Fps30);
+    SX_REQUIRE(generic.title_id == "some-new-title");
+    SX_REQUIRE(generic.budget_tier == "30fps");
+    const Stage4Targets over_synthetic =
+        Stage4BudgetTierTargets("blackwall-synthetic", Stage4BudgetTier::Fps30);
+    SX_REQUIRE(over_synthetic.budget_tier == "30fps");
+    SX_REQUIRE(FindTarget(over_synthetic, Stage4Metric::LadderRungs)->value == 1.0);
+    SX_REQUIRE(DefaultStage4Targets("blackwall-synthetic").budget_tier.empty());
+}
+
+void TestBudgetTierThresholdPassAndFail() {
+    const Stage4Targets thirty = Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps30);
+    const Stage4Targets sixty = Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps60);
+
+    // A 30 fps run that holds its budget passes the 30 fps tier and misses the
+    // 60 fps tier on every frame-time and rate row.
+    TitleMeasurement run30 = MeasurementAt(33.0, 49.0, 65.0);
+    const Stage4Verdict at30 = EvaluateStage4(run30, thirty, true);
+    SX_REQUIRE(at30.measured_per_title);
+    SX_REQUIRE(at30.targets_met);
+    SX_REQUIRE(Stage4Passed(at30));
+    const Stage4Verdict at30_vs_60 = EvaluateStage4(run30, sixty, true);
+    SX_REQUIRE(!at30_vs_60.targets_met);
+    SX_REQUIRE(!Stage4Passed(at30_vs_60));
+    SX_REQUIRE(!FindMetric(at30_vs_60, Stage4Metric::FrameTimeMeanMs)->target_met);
+    SX_REQUIRE(!FindMetric(at30_vs_60, Stage4Metric::FrameTimeP95Ms)->target_met);
+    SX_REQUIRE(!FindMetric(at30_vs_60, Stage4Metric::FrameTimeP99Ms)->target_met);
+    SX_REQUIRE(!FindMetric(at30_vs_60, Stage4Metric::RenderedFps)->target_met);
+    SX_REQUIRE(!FindMetric(at30_vs_60, Stage4Metric::PresentedFps)->target_met);
+
+    // A 60 fps run passes the 60 fps tier.
+    TitleMeasurement run60 = MeasurementAt(16.0, 24.0, 32.0);
+    const Stage4Verdict at60 = EvaluateStage4(run60, sixty, true);
+    SX_REQUIRE(at60.measured_per_title);
+    SX_REQUIRE(at60.targets_met);
+    SX_REQUIRE(Stage4Passed(at60));
+
+    // Each ceiling and floor of the 30 fps tier can fail the run on its own.
+    struct Miss {
+        double mean_ms;
+        double p95_ms;
+        double p99_ms;
+        Stage4Metric metric;
+    };
+    const Miss misses[] = {
+        {34.0, 49.0, 65.0, Stage4Metric::FrameTimeMeanMs},
+        {32.0, 51.0, 65.0, Stage4Metric::FrameTimeP95Ms},
+        {32.0, 49.0, 67.0, Stage4Metric::FrameTimeP99Ms},
+    };
+    for (const Miss& miss : misses) {
+        const TitleMeasurement slow = MeasurementAt(miss.mean_ms, miss.p95_ms, miss.p99_ms);
+        const Stage4Verdict verdict = EvaluateStage4(slow, thirty, true);
+        SX_REQUIRE(verdict.measured_per_title);
+        SX_REQUIRE(!verdict.targets_met);
+        SX_REQUIRE(!Stage4Passed(verdict));
+        const Stage4MetricResult* row = FindMetric(verdict, miss.metric);
+        SX_REQUIRE(row != nullptr && row->has_target && !row->target_met);
+        // The unthresholded memory and copy rows are measured without a target.
+        const Stage4MetricResult* copies = FindMetric(verdict, Stage4Metric::BytesCopiedPerFrame);
+        SX_REQUIRE(copies != nullptr && copies->measured && !copies->has_target);
+    }
+
+    // A rate below the tier floor fails while the frame-time rows stay inside
+    // their ceilings: a dropped present is a failed floor, not a time miss.
+    TitleMeasurement paced = MeasurementAt(32.0, 49.0, 65.0);
+    paced.adapters[0].rendered.fps = 29.0;
+    paced.adapters[0].presented.fps = 29.0;
+    const Stage4Verdict paced_verdict = EvaluateStage4(paced, thirty, true);
+    SX_REQUIRE(paced_verdict.measured_per_title);
+    SX_REQUIRE(!paced_verdict.targets_met);
+    SX_REQUIRE(!Stage4Passed(paced_verdict));
+    SX_REQUIRE(FindMetric(paced_verdict, Stage4Metric::FrameTimeMeanMs)->target_met);
+    SX_REQUIRE(!FindMetric(paced_verdict, Stage4Metric::RenderedFps)->target_met);
+    SX_REQUIRE(!FindMetric(paced_verdict, Stage4Metric::PresentedFps)->target_met);
+}
+
+void TestBudgetTierDoesNotNeedTheSyntheticLadder() {
+    // One rung at the output resolution: no scaled rung, no three-rung ladder.
+    // The tier accepts it; the synthetic profile misses on the rung floors.
+    TitleMeasurement single = MeasurementAt(16.0, 24.0, 32.0);
+    single.title_id = "blackwall-synthetic";
+    single.adapters[0].rungs.clear();
+    AddRung(single.adapters[0], 1920, 1080, single.adapters[0].output_resolution);
+
+    const Stage4Targets sixty =
+        Stage4BudgetTierTargets("blackwall-synthetic", Stage4BudgetTier::Fps60);
+    const Stage4Verdict tier_verdict = EvaluateStage4(single, sixty, true);
+    SX_REQUIRE(tier_verdict.measured_per_title);
+    SX_REQUIRE(tier_verdict.targets_met);
+    SX_REQUIRE(Stage4Passed(tier_verdict));
+    SX_REQUIRE(FindMetric(tier_verdict, Stage4Metric::LadderRungs)->value == 1.0);
+    SX_REQUIRE(FindMetric(tier_verdict, Stage4Metric::LadderScaledRungs)->value == 0.0);
+    SX_REQUIRE(FindMetric(tier_verdict, Stage4Metric::LadderScaledRungs)->target_met);
+
+    const Stage4Verdict synthetic = EvaluateStage4(single, DefaultStage4Targets("blackwall-synthetic"), true);
+    SX_REQUIRE(synthetic.measured_per_title);
+    SX_REQUIRE(!synthetic.targets_met);
+    SX_REQUIRE(!FindMetric(synthetic, Stage4Metric::LadderRungs)->target_met);
+    SX_REQUIRE(!FindMetric(synthetic, Stage4Metric::LadderScaledRungs)->target_met);
+}
+
+void TestBudgetTierTravelsInBothReports() {
+    TitleMeasurement measurement = MeasurementAt(33.0, 49.0, 65.0);
+    measurement.title_id = "some-title";
+    measurement.stage4 = EvaluateStage4(
+        measurement, Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps30), true);
+    SX_REQUIRE(measurement.stage4.budget_tier == "30fps");
+    SX_REQUIRE(Contains(measurement.stage4.summary, "budget tier: 30fps"));
+
+    std::string json;
+    SX_REQUIRE(WriteTitleJson(measurement, json).ok());
+    SX_REQUIRE(Contains(json, "\"budget_tier\": \"30fps\""));
+    SX_REQUIRE(Contains(json, "\"profile\": \"some-title\""));
+
+    std::string text;
+    SX_REQUIRE(WriteTitleText(measurement, text).ok());
+    SX_REQUIRE(Contains(text, "budget_tier: 30fps"));
+    SX_REQUIRE(Contains(text, "verdict: PASS"));
+
+    // A report judged against a title-id profile carries an empty tier.
+    TitleMeasurement plain = CompleteMeasurement("blackwall-synthetic");
+    plain.stage4 =
+        EvaluateStage4(plain, DefaultStage4Targets(plain.title_id), true);
+    std::string plain_json;
+    SX_REQUIRE(WriteTitleJson(plain, plain_json).ok());
+    SX_REQUIRE(Contains(plain_json, "\"budget_tier\": \"\""));
+    std::string plain_text;
+    SX_REQUIRE(WriteTitleText(plain, plain_text).ok());
+    SX_REQUIRE(!Contains(plain_text, "budget_tier:"));
+}
+
 }  // namespace
 
 int main() {
@@ -325,6 +585,11 @@ int main() {
     TestFullResolutionLadderCountsNoScaledRung();
     TestVerdictTravelsInBothReports();
     TestUnmeasuredMetricWritesNoValue();
+    TestBudgetTiersExposeThresholds();
+    TestBudgetTierSelectionAndRefusal();
+    TestBudgetTierThresholdPassAndFail();
+    TestBudgetTierDoesNotNeedTheSyntheticLadder();
+    TestBudgetTierTravelsInBothReports();
     std::printf("test_bench_targets: all checks passed\n");
     return 0;
 }

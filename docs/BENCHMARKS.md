@@ -15,7 +15,8 @@ experiment arms M1 named and left unrun.
 
 M3 adds the Stage 4 measurement targets: which quantities a per-title report has
 to carry, the "measured per title" gate that says whether it carries them, the
-thresholds a title's numbers are compared with, and the CI job that runs the
+thresholds a title's numbers are compared with, the generic 30 fps and 60 fps
+performance budget tiers any package can select, and the CI job that runs the
 harness once per build and keeps its report (section 6).
 
 Everything here measures the runner's own frame loop and memory machinery. No
@@ -420,6 +421,7 @@ note: <note>
 --------
 stage 4 measurement targets      (omitted when the run was not evaluated)
 profile: <profile>               (each line only when it has a value)
+budget_tier: <30fps|60fps>       (only when a generic budget tier was selected)
 source: <where the thresholds come from>
 metric  measured  value  target  status
 - <metric>: <why it has no reading>   (one line per unmeasured metric)
@@ -445,6 +447,7 @@ build/blackwall_bench --pages 32 --title concept-destruction
 build/blackwall_bench --internal-resolutions 1280x720,1920x1080,2560x1440
 build/blackwall_bench --output-resolution 1920x1080 --cache-mode cold
 build/blackwall_bench --arm r1-rung2-vs-rung3 --duration-s 60 --json r1.json
+build/blackwall_bench --title my-title --budget-tier 30fps --require-targets
 ```
 
 | Flag | Default | Meaning |
@@ -464,6 +467,7 @@ build/blackwall_bench --arm r1-rung2-vs-rung3 --duration-s 60 --json r1.json
 | `--present-swapchain` | off | Present through a DXGI swap chain on a hidden window; a host that cannot present keeps the frame's own submit and fence wait, and `present_path` says `queue-submit` |
 | `--no-stage4` | off | Skip the Stage 4 verdict: the report carries no `stage4` block and no gate runs |
 | `--require-targets` | off | Count the title's thresholds as a gate: the run fails when a measured metric is outside its target |
+| `--budget-tier ID` | none | Judge the run against the generic `30fps` or `60fps` performance budget tier instead of the title-id profile; an unknown or malformed id is refused with a named error |
 
 The exit status is `0` when the run and the gates it counted passed, `1` when the
 run failed and `2` when the Stage 4 gate failed (section 6.4).
@@ -577,6 +581,45 @@ because a target picked before the first measurement is a guess. Adding a title'
 targets means adding one profile to `DefaultStage4Targets`, and that is a code
 change with a test, not a data file.
 
+### 6.3.1 Generic 30 fps and 60 fps performance budget tiers
+
+Any title or package can select a shared acceptance bar instead of a per-title
+profile: `--budget-tier 30fps` or `--budget-tier 60fps`. A tier is a budget
+object derived from one frame-rate target, and selecting it needs neither the
+`blackwall-synthetic` title id nor the synthetic three-rung ladder: an explicit
+tier wins over the title-id profile, including for the synthetic id. A
+malformed id (not a whole frame rate followed by `fps`) or an unknown one (for
+example `45fps`) is refused with `StatusCode::InvalidArgument` and a message
+naming the refused id and the two known tiers; `blackwall_bench` prints that
+message and exits `1`.
+
+| Metric | Unit | Direction | 30fps tier | 60fps tier | Rule |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `frame_time_mean_ms` | `ms` | at most | 33.333 | 16.667 | the frame budget, `1000 / tier fps` |
+| `frame_time_p95_ms` | `ms` | at most | 50.000 | 25.000 | 1.5x the frame budget |
+| `frame_time_p99_ms` | `ms` | at most | 66.667 | 33.333 | 2x the frame budget |
+| `rendered_fps` | `fps` | at least | 30 | 60 | the tier fps |
+| `presented_fps` | `fps` | at least | 30 | 60 | the tier fps |
+| `ladder_rungs` | `count` | at least | 1 | 1 | at least one rung ran |
+| `ladder_scaled_rungs` | `count` | at least | 0 | 0 | no scaled rung required |
+
+The thresholds are `Stage4TierBudgetFor(tier)` in `targets.h`, and they reach
+the report in the same `metrics[]` rows as the synthetic profile: `target` in
+the metric's own unit, `at_least` for the direction and `target_met` for the
+comparison. The 60fps tier shares its frame-time and rate ceilings with the
+synthetic profile's 60 fps floor; it differs in the ladder (one rung, no scaled
+rung required) and in the three rows a tier does not threshold
+(`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`). Those three
+are costs of the harness's own path rather than part of a package's frame
+budget, so a tier leaves them measured and unthresholded.
+
+The verdict names the tier in `budget_tier` and in its summary
+(`(profile: <title_id>, budget tier: 30fps)`), so a playability criterion can
+reference the tier id and the thresholds the report already carries instead of
+copying the numbers. `Stage4BudgetTierTargets(title_id, tier)` is the
+programmatic entry point for a package that judges its own measurement without
+the CLI.
+
 ### 6.4 The verdict in the report
 
 The verdict travels in the same document as the numbers it was taken from: a
@@ -589,6 +632,7 @@ The `stage4` object:
 | Field | Type | Meaning |
 | :--- | :--- | :--- |
 | `profile` | string | The profile's title id |
+| `budget_tier` | string | The generic budget tier the thresholds came from, `30fps` or `60fps`, or empty when the profile was selected by title id alone |
 | `source` | string | Where the thresholds come from, in one sentence |
 | `measured_per_title` | bool | The first gate |
 | `targets_met` | bool | The second gate as computed |
@@ -686,10 +730,12 @@ publish — in the same document as the numbers.
   written with headroom over the M2 recorded ladder, so it catches a run that
   halved, not a run that regressed by a few percent; and it is not enforced on a
   shared runner at all (section 6.2).
-- **A real title has no profile yet.** Any title id other than
-  `blackwall-synthetic` gets the generic profile: its Stage 4 metrics are
-  collected and no threshold is set, so its targets gate says "no threshold"
-  rather than "met".
+- **A real title has no measured profile yet.** Any title id other than
+  `blackwall-synthetic` gets either the generic no-threshold profile or, with
+  `--budget-tier 30fps` or `--budget-tier 60fps`, a generic budget tier. A tier
+  is a shared acceptance bar derived from its frame rate, not a measurement of
+  that title: no title ran, so a tier verdict says the harness's frame loop met
+  the tier on this host, not that a title does.
 - **The verdict judges the harness, not a game.** A `stage4` block that passes
   says the Stage 4 quantities were measured and inside this title's targets on
   this host. It says nothing about a title's frame, because no title ran.

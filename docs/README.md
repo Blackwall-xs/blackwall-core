@@ -26,6 +26,8 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [../include/blackwall/version.hpp](../include/blackwall/version.hpp) | Core developers | Project version and licence identity, generated from the `project(... VERSION ...)` line in `CMakeLists.txt` |
 
 Repository gates run with `python tools/check_gates.py` (`G1` hygiene, `G2` docs,
-`G3` scripts); CI runs the same script on every push and pull request.
+`G3` scripts, `G4` status, `G5` asset policy); CI runs the same script on every
+push and pull request. [CONTRIBUTING.md](../CONTRIBUTING.md) section 10 states
+the G5 rules and how to add an allowlisted asset.
 
 The plan, the glossary, the architecture decision records and the reverse-engineering studies live in [`plan/`](plan/README.md), which the archived planning repository was folded into. The core language decision is [ADR 0001](plan/adr/0001-cplusplus-core-language.md): C++20/CMake, GPL-3.0-or-later.
