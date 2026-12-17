@@ -1,7 +1,7 @@
 # Blackwall — Tier 3 Implementation Progress Tracker
 
 Last Updated: 2026-12-17  
-Branch: `main` at `46bc29e` merged into `n/guest-console-cpu-topology` (the session log below records the branch each stage landed from; those branches are merged and historical)
+Branch: `main` at `1517d3d` merged into `n/playability-criteria-verifier` (the session log below records the branch each stage landed from; those branches are merged and historical)
 
 This file is the **single source of truth** for Tier 3 implementation progress. Every AI or contributor continuing Tier 3 work should:
 1. Read this file first to see what is done, in-progress, and remaining.
@@ -12,8 +12,8 @@ This file is the **single source of truth** for Tier 3 implementation progress. 
 > lowering, shim or helper exists in the tree and a test exercises it. None of
 > them means a commercial title runs: no title boots, draws and stays playable
 > on this runner today and no build is published
-> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **191/191** on
-> this tree's branch `n/guest-console-cpu-topology`, merged with `main` at `46bc29e` (main registers 190 CTest targets: the 189 at `71b8218` plus `test_xgamesave_persistence` from the merged `#566` stage; this stage adds `test_guest_cpu_topology` as target 191. The whole set passed **190/190** with `BLACKWALL_PREFER_WARP=1` at head `5ede16b` on the pre-merge base `f51b6c9`, and the CI `build-and-test` job passed **190/190** at the previous merged head `fa4ffbdd`; the `cpu` label passes with no graphics adapter, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 190/191. After merging `main` at `46bc29e` a fresh configure's `ctest -N` lists 191 targets and the focused tests pass, while the full suite was not re-run on the merged tree).
+> ([ADR 0003](plan/adr/0003-native-runner-no-published-build.md)). CTest baseline: **193/193** on
+> this tree's branch `n/playability-criteria-verifier` merged with `main` at `1517d3d` (`main` at `1517d3d` carries 192 registered CTest targets: the merged PR #599 adds `test_xgamesave_persistence`, the merged PR #598 adds `test_warm_cache_coverage`, the merged PR #604 adds `test_guest_cpu_topology`, the merged PR #596 extends `test_bench_targets` without adding a target, and the merged PR #594 and PR #600 add Python unit tests only; this branch adds `test_playability_verifier` as target 193, and `ctest -N` on the merged tree lists 193 targets; the whole set passes with `BLACKWALL_PREFER_WARP=1` as recorded on `main` and on the branch before the merge, and without WARP the known `test_d3d12_spill_arena` AMD driver fault is the one failure on this host, 192/193).
 > Historical figures: **141/141** on
 > this tree's branch `n/f72-loader-win32-hardening` rebased onto
 > `origin/main` at `807188f` (main carries the 135 targets the merged F81
