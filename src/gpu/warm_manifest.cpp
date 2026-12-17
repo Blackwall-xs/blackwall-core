@@ -864,7 +864,7 @@ private:
         std::snprintf(text, sizeof(text), "%.6f", value);
         std::string s(text);
         if (s.find('.') != std::string::npos) {
-            const size_t last = s.find_last_not_of('0');
+            size_t last = s.find_last_not_of('0');
             // When the last non-zero digit is the decimal point, step past it
             // so we keep one trailing zero: 0.0 stays "0.0", 100.0 stays
             // "100.0" (never "0." / "100.").
