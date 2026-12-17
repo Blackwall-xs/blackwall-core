@@ -28,9 +28,12 @@ Open as of 2026-12-17. The live state is tracked by
 [#354](https://github.com/Blackwall-xs/blackwall-core/issues/354) (bounded loop counters in the RDNA2
 DXIL emitter) and [#421](https://github.com/Blackwall-xs/blackwall-core/issues/421) (guest-internal
 workstream on the first-frame path). The pre-fold `issue: 91` belonged to an unrelated change merged
-in the core repository and was not this task. The last recorded run is
-[`docs/TITLE_BRINGUP.md`](../../../TITLE_BRINGUP.md) (2026-12-08): no frame was reached. The
-acceptance criteria below stay unchecked.
+in the core repository and was not this task. The latest page record is
+[`docs/TITLE_BRINGUP.md`](../../../TITLE_BRINGUP.md) (2026-12-08): no frame was reached. Later
+attempts are recorded in [#272](https://github.com/Blackwall-xs/blackwall-core/issues/272) and
+[#273](https://github.com/Blackwall-xs/blackwall-core/issues/273), and in
+[`reports/i333-early-init-barrier-2026-12-14.md`](../../../../reports/i333-early-init-barrier-2026-12-14.md);
+still no frame. The acceptance criteria below stay unchecked.
 
 ## Scope
 
