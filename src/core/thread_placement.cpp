@@ -1249,6 +1249,9 @@ std::string ThreadPlacementService::Summary() const {
     }
     std::string summary = "thread placement: on; " + selection_.Describe();
     if (!selection_.valid) summary += " (the setting could not be read; using the automatic selection)";
+    // Configure() invalidates the cached topology, so load it before reading
+    // the reserved split or the count prints as zero on the first call.
+    LoadTopologyLocked();
     if (reserved_cores_ > 0) {
         summary += Format("; %u host core(s) reserved for render and system threads",
                           reserved_topology_.physical_core_count());

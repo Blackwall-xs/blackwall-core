@@ -408,6 +408,11 @@ void TestRemapWithReserved() {
     CHECK_EQ(service.GuestTopology().processors().size(), 16u);
     CHECK(service.Summary().find("reserved-core setting could not be read") != std::string::npos);
 
+    // Summary() loads the topology itself: the first call after Configure
+    // reports the reserved count instead of zero.
+    service.Configure(true, "", "1");
+    CHECK(service.Summary().find("1 host core(s) reserved") != std::string::npos);
+
     service.Configure(false, "", "");
 }
 

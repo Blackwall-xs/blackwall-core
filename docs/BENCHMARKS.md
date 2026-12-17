@@ -679,9 +679,12 @@ cmake --build build --target blackwall_bench
 ```
 
 The job gates the measured-per-title gate and reports the thresholds without
-enforcing them, which is the division section 6.2 describes. The first run of the
-job is the case that split exists for: on a two-vCPU `windows-latest` runner with
-the Microsoft Basic Render Driver and 8 GiB of RAM, all ten metrics had a reading
+enforcing them, which is the division section 6.2 describes, and then runs the
+runner-class regression gate (`tools/stage4_perf_gate.py` against
+`tools/stage4_baseline.json`) which enforces the runner-class baseline of
+section 6.6 on the shared `windows-latest` runner. The first run of the job is
+the case that split exists for: on a two-vCPU `windows-latest` runner with the
+Microsoft Basic Render Driver and 8 GiB of RAM, all ten metrics had a reading
 and the thresholds did not - 28.2 rendered fps against the 60 fps floor, 35.4 ms
 mean and 68.8 ms p99 frame time. The gate the job enforces passed, because the
 runner measured what Stage 4 asks for; the gate it reports did not, because a
@@ -692,6 +695,39 @@ names and the same profile string as every other run, so two of them differ by
 their numbers and not by their shape. The verdict also names what the runner
 could not measure — an adapter it did not see, a memory counter the host does not
 publish — in the same document as the numbers.
+
+### 6.6 The CI regression gate and baseline
+
+`tools/stage4_perf_gate.py` compares a Stage 4 JSON report against the stored
+baseline in `tools/stage4_baseline.json`. It is the last step of the
+`stage4-bench` CI job: after `blackwall_bench.exe --json stage4-bench.json`
+writes the report, the gate reads it, validates the required fields
+(`schema`, `title_id`, `adapters[]` with `frame_time.mean_ms` and
+`frame_time.p99_ms` on every adapter), and compares the mean and p99 frame
+times against the baseline targets using the documented tolerances.
+
+The baseline keeps one ceiling per metric and a tolerance percentage, in the
+units docs/BENCHMARKS.md section 6.1 uses, keyed to the runner class named in
+`host_class`:
+
+- `frame_time_mean_ms`: target `27.0` ms (ceiling), tolerance `50%`
+- `frame_time_p99_ms`: target `45.0` ms (ceiling), tolerance `75%`
+
+A cost regresses when it rises above `target * (1 + tolerance / 100)`. The
+check runs on every adapter the report covers: a gate a fast adapter passes
+and a slow one misses has not been passed (section 6.2). It prints plain-text
+deltas (`value target tolerance status delta`) and exits non-zero on a
+regression or a malformed report, so a broken or silently-empty report fails
+the job instead of passing as "no numbers to compare".
+
+**Updating the baseline.** The baseline is checked in with the tree. To raise
+a ceiling because the host the profile was written for genuinely changed, edit
+`tools/stage4_baseline.json` (target and tolerance together), re-run
+`python tools/stage4_perf_gate.py --report stage4-bench.json --baseline
+tools/stage4_baseline.json` against a fresh report to confirm it passes, and
+commit both files in the same PR as the change that justifies the new number.
+Never lower a target to make an existing report pass: that hides a
+regression behind a moved goalpost.
 
 ## 7. What this does not prove
 

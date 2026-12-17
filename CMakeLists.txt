@@ -1111,6 +1111,11 @@ if(NOT WIN32)
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
+# #566: XGameSave crash-safe blob updates, quota enforcement and restart
+# persistence over the shim's local-disk containers. Device-free.
+blackwall_add_test(test_xgamesave_persistence tests/test_xgamesave_persistence.cpp)
+target_link_libraries(test_xgamesave_persistence PRIVATE xgameruntime)
+blackwall_enable_warnings(test_xgamesave_persistence)
 # The console reservation shape is Win32 page management; the Linux CI job
 # exercises the mapping engine host build instead.
 if(WIN32)
@@ -1640,6 +1645,9 @@ set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg
 # the validator-only checks when it is absent, as test_rdna2_cfg above does;
 # targets that fail without dxil.dll, or that create a host device, stay
 # unlabelled.
+# Issue #566: the XGameSave persistence test touches only the filesystem, so it
+# carries the cpu label as well.
+set_tests_properties(test_xgamesave_persistence PROPERTIES LABELS "cpu")
 set_tests_properties(
     test_dxil_lifted_dump
     test_pso_signature_coverage
