@@ -14,6 +14,7 @@
 
 #include "blackwall/gpu/fence_wait.h"
 #include "blackwall/gpu/rt_bvh.h"
+#include "blackwall/runtime/low4g_cushion.h"
 #include "xbox_bvh_builder_gpu.h"
 #include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
@@ -433,6 +434,8 @@ public:
         } else {
             // The title's own device is the proxy of the D3D12 shim, which is
             // not one the host can use: make one of our own.
+            // Issue #526: hold the low-4 GiB cushion before this host device.
+            blackwall::runtime::EnsureLow4gCushionBeforeDevice();
             ID3D12Device5* made = nullptr;
             if (FAILED(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device5),
                                          reinterpret_cast<void**>(&made))) ||

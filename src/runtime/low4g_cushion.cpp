@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -69,14 +70,13 @@ void* ReserveCushionBelow4GiB(uint64_t bytes) {
                PAGE_NOACCESS, &parameter, 1);
 }
 
-void ReleaseCushion(void* base) {
-    if (base != nullptr) {
-        VirtualFree(base, 0, MEM_RELEASE);
-    }
+bool ReleaseCushion(void* base) {
+    if (base == nullptr) return false;
+    return VirtualFree(base, 0, MEM_RELEASE) != 0;
 }
 #else
 void* ReserveCushionBelow4GiB(uint64_t) { return nullptr; }
-void ReleaseCushion(void*) {}
+bool ReleaseCushion(void*) { return false; }
 #endif
 
 bool CushionFitsBelowLimit(const void* base, uint64_t bytes) {
@@ -130,16 +130,73 @@ void LogToStderr(const std::string& line) {
     std::fflush(stderr);
 }
 
-std::mutex& CushionMutex() {
+// --- The process-wide cushion state ----------------------------------------
+//
+// blackwall_core is a static library linked into the runner executable and
+// every shim DLL, so an in-module static would give each module its own
+// cushion: the shim's reserve would never be visible to the runner's release.
+// The state therefore lives in one page every module of the process maps (a
+// named mapping keyed by the process id), with a spin lock in that page as the
+// only lock across them. The pattern follows boot_trace.cpp and av_trace.cpp,
+// which share their shim-side state the same way.
+struct SharedCushionState {
+    volatile long lock;
+    volatile long attempted;
+    volatile long enabled;  // 0 undecided, 1 on, -1 off
+    volatile long no_room_logged;
+    uint64_t base;
+    uint64_t reserve_log_lines;
+    uint64_t no_room_log_lines;
+};
+
+#if defined(_WIN32)
+
+SharedCushionState* SharedCushionPage() {
+    static SharedCushionState* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallLow4gCushion-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedCushionState), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(SharedCushionState));
+            if (view != nullptr) {
+                page = static_cast<SharedCushionState*>(view);
+            }
+        }
+    });
+    // A host that refused the mapping still keeps a module-local copy, so the
+    // cushion stays isolated inside that module only.
+    static SharedCushionState local{};
+    return page != nullptr ? page : &local;
+}
+
+void LockShared(SharedCushionState& shared) {
+    while (InterlockedCompareExchange(&shared.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockShared(SharedCushionState& shared) { InterlockedExchange(&shared.lock, 0); }
+
+#else
+
+SharedCushionState* SharedCushionPage() {
+    static SharedCushionState local{};
+    return &local;
+}
+
+std::mutex& LocalCushionMutex() {
     static std::mutex m;
     return m;
 }
 
-Low4gCushion& ProcessCushion() {
-    static Low4gCushion cushion(kLow4gCushionDefaultBytes, ReserveCushionBelow4GiB,
-                                ReleaseCushion, LogToStderr);
-    return cushion;
-}
+void LockShared(SharedCushionState&) { LocalCushionMutex().lock(); }
+void UnlockShared(SharedCushionState&) { LocalCushionMutex().unlock(); }
+
+#endif
 
 }  // namespace
 
@@ -152,7 +209,8 @@ bool Low4gCushionSwitchIsOn(const char* value) {
 
 bool Low4gCushionEnabled() {
     static const bool enabled = []() {
-        const std::string value = EnvironmentValue("BLACKWALL_LOW4G_CUSHION");
+        const std::string name(kLow4gCushionEnvVar);
+        const std::string value = EnvironmentValue(name.c_str());
         return Low4gCushionSwitchIsOn(value.c_str());
     }();
     return enabled;
@@ -183,31 +241,89 @@ bool Low4gCushion::Reserve() {
 bool Low4gCushion::ReleaseForNoRoom(uint64_t request_bytes) {
     bool released = false;
     if (base_ != nullptr) {
-        if (release_) release_(base_);
-        base_ = nullptr;
-        released = true;
+        if (release_ && release_(base_)) {
+            base_ = nullptr;
+            released = true;
+        }
     }
-    if (log_) {
-        log_(NoRoomLine(request_bytes, released));
-        ++no_room_log_lines_;
+    if (!no_room_logged_) {
+        no_room_logged_ = true;
+        if (log_) {
+            log_(NoRoomLine(request_bytes, released));
+            ++no_room_log_lines_;
+        }
     }
     return released;
 }
 
 bool EnsureLow4gCushionBeforeDevice() {
-    if (!Low4gCushionEnabled()) return false;
-    std::lock_guard<std::mutex> lock(CushionMutex());
-    return ProcessCushion().Reserve();
+    SharedCushionState& state = *SharedCushionPage();
+    bool result = false;
+    bool log_now = false;
+    std::string line;
+
+    LockShared(state);
+    if (state.enabled == 0) {
+        const std::string name(kLow4gCushionEnvVar);
+        const std::string value = EnvironmentValue(name.c_str());
+        state.enabled = Low4gCushionSwitchIsOn(value.c_str()) ? 1 : -1;
+    }
+    if (state.enabled > 0) {
+        if (state.attempted == 0) {
+            state.attempted = 1;
+            void* base = ReserveCushionBelow4GiB(kLow4gCushionDefaultBytes);
+            if (base != nullptr &&
+                !CushionFitsBelowLimit(base, kLow4gCushionDefaultBytes)) {
+                ReleaseCushion(base);
+                base = nullptr;
+            }
+            state.base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(base));
+            line = ReserveLine(base, kLow4gCushionDefaultBytes);
+            ++state.reserve_log_lines;
+            log_now = true;
+            result = base != nullptr;
+        } else {
+            result = state.base != 0;
+        }
+    }
+    UnlockShared(state);
+
+    if (log_now) LogToStderr(line);
+    return result;
 }
 
 bool ReleaseLow4gCushionOnNoRoom(uint64_t request_bytes) {
-    std::lock_guard<std::mutex> lock(CushionMutex());
-    return ProcessCushion().ReleaseForNoRoom(request_bytes);
+    SharedCushionState& state = *SharedCushionPage();
+    bool released = false;
+    bool log_now = false;
+    std::string line;
+
+    LockShared(state);
+    if (state.base != 0) {
+        void* base = reinterpret_cast<void*>(static_cast<uintptr_t>(state.base));
+        if (ReleaseCushion(base)) {
+            state.base = 0;
+            released = true;
+        }
+    }
+    if (state.no_room_logged == 0) {
+        state.no_room_logged = 1;
+        ++state.no_room_log_lines;
+        line = NoRoomLine(request_bytes, released);
+        log_now = true;
+    }
+    UnlockShared(state);
+
+    if (log_now) LogToStderr(line);
+    return released;
 }
 
 void* ProcessLow4gCushionBase() {
-    std::lock_guard<std::mutex> lock(CushionMutex());
-    return ProcessCushion().base();
+    SharedCushionState& state = *SharedCushionPage();
+    LockShared(state);
+    void* base = reinterpret_cast<void*>(static_cast<uintptr_t>(state.base));
+    UnlockShared(state);
+    return base;
 }
 
 }  // namespace blackwall::runtime

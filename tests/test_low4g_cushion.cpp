@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "blackwall/runtime/low4g_cushion.h"
@@ -45,6 +46,7 @@ struct FakeBackend {
     int reserve_calls = 0;
     int release_calls = 0;
     void* released = nullptr;
+    bool release_ok = true;
     std::vector<std::string> lines;
 
     Low4gCushion Make(uint64_t bytes) {
@@ -55,9 +57,10 @@ struct FakeBackend {
                 ++reserve_calls;
                 return answer;
             },
-            [this](void* base) {
+            [this](void* base) -> bool {
                 ++release_calls;
                 released = base;
+                return release_ok;
             },
             [this](const std::string& line) { lines.push_back(line); });
     }
@@ -115,12 +118,45 @@ void TestReserveReleaseAndNoRoomLog() {
     SX_REQUIRE(Contains(backend.lines[1], "bytes=262144"));
     SX_REQUIRE(Contains(backend.lines[1], "cushion_released=yes"));
 
-    // A later no-room request still logs and releases nothing.
+    // A later no-room request releases nothing and does not log again: the
+    // no-room line is emitted once per process, not once per retry.
     SX_REQUIRE(!cushion.ReleaseForNoRoom(4096));
     SX_REQUIRE(backend.release_calls == 1);
-    SX_REQUIRE(cushion.no_room_log_lines() == 2);
-    SX_REQUIRE(backend.lines.size() == 3);
-    SX_REQUIRE(Contains(backend.lines[2], "cushion_released=no"));
+    SX_REQUIRE(cushion.no_room_log_lines() == 1);
+    SX_REQUIRE(backend.lines.size() == 2);
+}
+
+void TestFailedReleaseAndNonCopyable() {
+    static_assert(!std::is_copy_constructible_v<Low4gCushion>,
+                  "the cushion owns a raw base and must not be copied");
+    static_assert(!std::is_copy_assignable_v<Low4gCushion>,
+                  "the cushion owns a raw base and must not be copied");
+    static_assert(!std::is_move_constructible_v<Low4gCushion>,
+                  "the cushion owns a raw base and must not be moved");
+    static_assert(!std::is_move_assignable_v<Low4gCushion>,
+                  "the cushion owns a raw base and must not be moved");
+
+    // A failed free keeps the base held and is not reported as released; the
+    // one no-room line records the failure.
+    FakeBackend backend;
+    void* const fake = reinterpret_cast<void*>(0x20000000ull);
+    backend.answer = fake;
+    backend.release_ok = false;
+    Low4gCushion cushion = backend.Make(kLow4gCushionDefaultBytes);
+    SX_REQUIRE(cushion.Reserve());
+    SX_REQUIRE(!cushion.ReleaseForNoRoom(4096));
+    SX_REQUIRE(cushion.held());
+    SX_REQUIRE(cushion.base() == fake);
+    SX_REQUIRE(backend.release_calls == 1);
+    SX_REQUIRE(backend.lines.size() == 2);
+    SX_REQUIRE(Contains(backend.lines[1], "cushion_released=no"));
+
+    // The base stays held for a later attempt, and the log stays at one line.
+    SX_REQUIRE(!cushion.ReleaseForNoRoom(4096));
+    SX_REQUIRE(cushion.held());
+    SX_REQUIRE(backend.release_calls == 2);
+    SX_REQUIRE(cushion.no_room_log_lines() == 1);
+    SX_REQUIRE(backend.lines.size() == 2);
 }
 
 void TestFailedAndHighReservations() {
@@ -155,7 +191,14 @@ void TestFailedAndHighReservations() {
 
 #if defined(_WIN32)
 void TestRealHostReservation() {
-    // A clean switch value keeps the test independent of the caller's environment.
+    // A clean switch value keeps the test independent of the caller's
+    // environment; the previous value is put back at the end.
+    char* previous = nullptr;
+    size_t previous_length = 0;
+    _dupenv_s(&previous, &previous_length, "BLACKWALL_LOW4G_CUSHION");
+    const bool had_previous = previous != nullptr;
+    const std::string saved(previous != nullptr ? previous : "");
+    std::free(previous);
     _putenv_s("BLACKWALL_LOW4G_CUSHION", "");
     SX_REQUIRE(Low4gCushionEnabled());
     SX_REQUIRE(ProcessLow4gCushionBase() == nullptr);
@@ -193,6 +236,9 @@ void TestRealHostReservation() {
     SX_REQUIRE(!ReleaseLow4gCushionOnNoRoom(64ull * 1024ull));
     SX_REQUIRE(!EnsureLow4gCushionBeforeDevice());
     SX_REQUIRE(ProcessLow4gCushionBase() == nullptr);
+
+    _putenv_s("BLACKWALL_LOW4G_CUSHION",
+              had_previous ? saved.c_str() : "");
 }
 #endif
 
@@ -201,6 +247,7 @@ void TestRealHostReservation() {
 int main() {
     TestSwitchIsDefaultOn();
     TestReserveReleaseAndNoRoomLog();
+    TestFailedReleaseAndNonCopyable();
     TestFailedAndHighReservations();
 #if defined(_WIN32)
     TestRealHostReservation();
