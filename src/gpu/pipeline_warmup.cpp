@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/shader_ir.h"
 
 namespace blackwall::gpu {
@@ -40,6 +41,13 @@ bool ReadBlob(const std::filesystem::path& path, std::vector<uint8_t>& out) {
 WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     WarmupSummary summary;
     const std::filesystem::path directory(options.book_directory);
+    // Issue #530: the offline warm-up translates for the device class of the
+    // adapter it prepares for. With no device in this process the vendor and
+    // the conservative RDNA 2 class come from DXGI's high-performance adapter
+    // and the maximum wave lanes stay unknown, so the lifted modules carry the
+    // same class tag the run folds into its lift key. A process that already
+    // resolved its facts at device creation keeps them.
+    blackwall::gpu::ResolveHostDeviceFactsForWarmup();
     // Issue #525: the startup warm-up burst gets a RAM-bounded worker plan,
     // capped by the in-flight compile job cap. A machine whose numbers cannot be
     // read falls to the smallest safe band, as the pool's own sizing does.

@@ -172,6 +172,7 @@ add_library(blackwall_core STATIC
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
     src/gpu/pso_guard_policy.cpp
+    src/gpu/device_class.cpp
     src/gpu/pso_signature_coverage.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
@@ -1220,6 +1221,13 @@ target_link_libraries(test_title_bringup_tdr PRIVATE d3d12_xs)
 # functions in dxil_validator.h, so the whole table runs without a device.
 blackwall_add_test(test_i378_dxil_passthrough tests/test_i378_dxil_passthrough.cpp)
 blackwall_enable_warnings(test_i378_dxil_passthrough)
+# i530: the host device class (vendor, conservative RDNA 2 generation class,
+# maximum wave lanes) resolved once at device creation, the translator
+# defaults it gates (host wave emulation, pixel lane form, class tag) and the
+# lift key that folds them. The facts resolvers and the derivation are pure
+# functions, so the whole table runs without a device.
+blackwall_add_test(test_i530_device_class_defaults tests/test_i530_device_class_defaults.cpp)
+blackwall_enable_warnings(test_i530_device_class_defaults)
 # i401: what a barrier is allowed to drain. The stage scope of a full drain, the
 # scoping of a drain to the resources a list holds, the coalescing of adjacent
 # transitions, and the tracking of a depth texture apart from its colour copy are
@@ -1336,6 +1344,7 @@ blackwall_enable_warnings_for_source(src/gpu/commit_headroom.cpp)
 blackwall_enable_warnings_for_source(src/gpu/drawn_pso_hotset.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_guard_policy.cpp)
+blackwall_enable_warnings_for_source(src/gpu/device_class.cpp)
 # i345: the state shadow and resolve table are warning-clean on their own, so
 # they opt into the strict flags even though blackwall_core as a whole does not.
 blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)

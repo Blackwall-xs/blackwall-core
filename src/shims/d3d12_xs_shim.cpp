@@ -38,6 +38,7 @@
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/d3d12x_pso_store.h"
+#include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/barrier_scope.h"
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/state_shadow_wiring.h"
@@ -21295,6 +21296,10 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         }
         std::fprintf(stderr, "[Blackwall][d3d12_xs] D3D12XboxCreateDevice real-title proxy created\n");
         std::fflush(stderr);
+        // Issue #530: the host device class (vendor, conservative RDNA 2 class,
+        // maximum wave lanes) is resolved once here, at device creation, and
+        // published for the translator defaults and the lift key.
+        blackwall::gpu::ResolveHostDeviceFactsForDevice(pc_dev);
         auto* proxy = new XboxD3D12DeviceProxy();
         std::fprintf(stderr, "[Blackwall][d3d12_xs] device proxy -> %p\n", static_cast<void*>(proxy));
         std::fflush(stderr);
@@ -21323,6 +21328,12 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     if (FAILED(hr)) {
         hr = CallSystemD3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, target_iid, ppvDevice);
     }
+    // Issue #530: the device class of the adapter this device was created on,
+    // resolved once at device creation (the adapter's identifiers and the
+    // device's own wave-lane answer).
+    if (SUCCEEDED(hr) && ppvDevice != nullptr && *ppvDevice != nullptr) {
+        blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppvDevice);
+    }
 
     if (adapter) adapter->Release();
     factory->Release();
@@ -21349,11 +21360,17 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     // device this path creates.
     blackwall::runtime::EnsureLow4gCushionBeforeDevice();
     const IID target_iid = *reinterpret_cast<const IID*>(riid);
-    return static_cast<int32_t>(CallSystemD3D12CreateDevice(
+    const int32_t created = static_cast<int32_t>(CallSystemD3D12CreateDevice(
         static_cast<IUnknown*>(pAdapter),
         static_cast<D3D_FEATURE_LEVEL>(minimumFeatureLevel),
         target_iid,
         ppDevice));
+    // Issue #530: the device class of the adapter this device was created on,
+    // resolved once at device creation.
+    if (created >= 0 && ppDevice != nullptr && *ppDevice != nullptr) {
+        blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppDevice);
+    }
+    return created;
 #else
     (void)pAdapter; (void)minimumFeatureLevel; (void)riid; (void)ppDevice;
     return XGR_E_FAIL;
