@@ -5281,7 +5281,7 @@ Status LiftRdna2ToDxil(
                 mod.IntConst(i64_t, 0x1FFFFFFFFFFFFFull));
             const dxil::V window_f =
                 mod.EmitCast(cur, dxil::Cast::UiToFp, window, f64_t);
-            dxil::V scale = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(1023u - 53u), shift);
+            dxil::V scale = mod.EmitBin(cur, dxil::Bin::Sub, mod.I32(-53), shift);
             scale = mod.EmitBin(
                 cur, dxil::Bin::Add, scale,
                 mod.EmitSelect(

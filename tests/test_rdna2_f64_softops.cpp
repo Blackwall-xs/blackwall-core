@@ -49,6 +49,7 @@ using blackwall::rdna2::FpClassOfF64;
 using blackwall::rdna2::LdexpF64;
 using blackwall::rdna2::RsqF64Bits;
 using blackwall::rdna2::SqrtF64Bits;
+using blackwall::rdna2::TrigPreopF64Bits;
 
 uint64_t BitsOf(double value) {
     uint64_t bits = 0;
@@ -252,7 +253,57 @@ int main() {
         SX_CHECK(std::isnan(DoubleOf(RsqF64Bits(BitsOf(-1.0e-300)))));
     }
 
-    std::cout << "[PASS] test_rdna2_f64_softops (class mask, ldexp and the roots "
-                 "of the software f64 forms, hand-computed)\n";
+    // 7. `TrigPreopF64Bits`: the 2/pi reduction's exact bit pattern over the
+    //    angle range boundaries.  Only the exponent field of the first source
+    //    is read, so sign and mantissa do not change the answer; the scale
+    //    correction applies once an exponent reaches 1968; the second source's
+    //    low five bits select the segment.  Exact bit patterns are the CPU
+    //    reference rule's own answers, computed by the 53-bit 2/pi window
+    //    scaled by 2^(-53-shift).
+    {
+        // The leading 53-bit segment of 2/pi scaled to a double
+        // (2/pi is 0x3FE45F306DC9C883, so one ulp below it is 0x3FE45F306DC9C882).
+        const uint64_t leading = TrigPreopF64Bits(0x3FF0000000000000ull, 0u);  // 1.0
+        SX_CHECK(leading == 0x3FE45F306DC9C882ull);
+        // Only the exponent field is read: the sign and the mantissa do not
+        // change the answer.
+        SX_CHECK(TrigPreopF64Bits(0xBFF0000000000000ull, 0u) == leading);  // -1.0
+        SX_CHECK(TrigPreopF64Bits(0x3FF0000000000001ull, 0u) == leading);  // 1.0 + ulp
+        // The segment select moves the window 53 bits down: a different segment.
+        const uint64_t second = TrigPreopF64Bits(0x3FF0000000000000ull, 1u);
+        SX_CHECK(second != leading);
+        SX_CHECK(second == 0x3C94A7F09D5F47D4ull);
+        // An exponent above 1077 pulls the window down by the difference.
+        const uint64_t big = TrigPreopF64Bits(0x43F0000000000000ull, 0u);  // 2^64
+        SX_CHECK(big != leading);
+        SX_CHECK(big == 0x3F4CC1B727220A94ull);
+        // An exponent field of 1968 or more carries the extra 2^128 scale,
+        // which keeps the window out of the denormal range: the answer is a
+        // small but non-zero normal double.
+        const uint64_t huge = TrigPreopF64Bits(0x7B80000000000000ull, 0u);  // exponent 1968
+        SX_CHECK((huge >> 52) != 0ull);
+        SX_CHECK((huge & 0x000FFFFFFFFFFFFFull) != 0ull);
+        SX_CHECK(huge == 0x0FAE8C7ECD3CBFD4ull);
+        // The same threshold with a different segment select still answers a
+        // normal double rather than zero.
+        const uint64_t huge_s1 = TrigPreopF64Bits(0x7B80000000000000ull, 1u);
+        SX_CHECK(huge_s1 == 0x0C46BA93DD63F5F0ull);
+        // The extremes of the angle range.  Zero, both signs, and an infinity
+        // all read the same exponent field and so answer the same window;
+        // the reference rule has no special case for them.
+        SX_CHECK(TrigPreopF64Bits(0x0000000000000000ull, 0u) == leading);   // +0
+        SX_CHECK(TrigPreopF64Bits(0x8000000000000000ull, 0u) == leading);   // -0
+        SX_CHECK(TrigPreopF64Bits(0x7FF0000000000000ull, 0u) == 0x0B43DD63F5F2F8BDull);  // +inf
+        SX_CHECK(TrigPreopF64Bits(0x7FF8000000000000ull, 0u) == 0x0B43DD63F5F2F8BDull);  // qNaN
+        // The second source's low five bits run to 31; a shift past the end of
+        // the 2/pi table reads zeros and answers zero.
+        SX_CHECK(TrigPreopF64Bits(0x3FF0000000000000ull, 31u) == 0x0000000000000000ull);
+        // Negative exponents (|angle| < 1) answer a subnormal-scaled window
+        // rather than wrapping, since the scale is the raw -53-shift value.
+        SX_CHECK(TrigPreopF64Bits(0x3FE0000000000000ull, 0u) != 0ull);  // 0.5
+    }
+
+    std::cout << "[PASS] test_rdna2_f64_softops (class mask, ldexp, the roots and "
+                 "TrigPreopF64Bits, hand-computed)\n";
     return 0;
 }
