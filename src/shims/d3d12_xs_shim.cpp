@@ -73,6 +73,7 @@
 #include "blackwall/kernel/xmem_section_promotion.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/impact_counter.h"
+#include "blackwall/runtime/low4g_cushion.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
 
 // The GPU clamping pass of stage D3: the arguments a title's compute shader
@@ -21027,6 +21028,11 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     }
     *ppvDevice = nullptr;
 
+    // Issue #526: reserve the low-4 GiB virtual cushion before the host device
+    // is created, so the driver's shader compiler cannot consume the range the
+    // title's 32-bit pool allocations need.
+    blackwall::runtime::EnsureLow4gCushionBeforeDevice();
+
     // This call is the title's first initialization check and its failure is
     // silent, so entry and result are reported unconditionally on
     // fprintf+fflush (std::cerr does not reach the log in this DLL).
@@ -21222,6 +21228,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     if (!riid || !ppDevice) {
         return static_cast<int32_t>(E_INVALIDARG);
     }
+    // Issue #526: the same cushion as the Xbox device entry, before the host
+    // device this path creates.
+    blackwall::runtime::EnsureLow4gCushionBeforeDevice();
     const IID target_iid = *reinterpret_cast<const IID*>(riid);
     return static_cast<int32_t>(CallSystemD3D12CreateDevice(
         static_cast<IUnknown*>(pAdapter),

@@ -193,6 +193,7 @@ add_library(blackwall_core STATIC
     src/runtime/ecoqos.cpp
     src/runtime/unbuffered_file.cpp
     src/runtime/console_alloc.cpp
+    src/runtime/low4g_cushion.cpp
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
@@ -1287,6 +1288,26 @@ blackwall_add_test(test_f57_drawn_pso_hotset tests/test_f57_drawn_pso_hotset.cpp
 blackwall_enable_warnings(test_f57_drawn_pso_hotset)
 blackwall_add_test(test_f57_commit_headroom tests/test_f57_commit_headroom.cpp)
 blackwall_enable_warnings(test_f57_commit_headroom)
+# Issue #526: the low-4 GiB virtual cushion reserved before host D3D12 device
+# creation. Device-free apart from the real host reservation check.
+blackwall_add_test(test_low4g_cushion tests/test_low4g_cushion.cpp)
+blackwall_enable_warnings(test_low4g_cushion)
+blackwall_enable_warnings_for_source(src/runtime/low4g_cushion.cpp)
+set_tests_properties(test_low4g_cushion PROPERTIES LABELS "cpu")
+if(WIN32)
+    # The same static core linked into a separate DLL and into the test
+    # executable: reserve through the module, release through the runner copy,
+    # and prove both sides see one process-wide cushion state.
+    add_library(test_low4g_cushion_module SHARED tests/test_low4g_cushion_module.cpp)
+    target_link_libraries(test_low4g_cushion_module PRIVATE blackwall_core)
+    target_include_directories(test_low4g_cushion_module PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    blackwall_enable_warnings(test_low4g_cushion_module)
+    blackwall_add_test(test_low4g_cushion_split tests/test_low4g_cushion_split.cpp)
+    target_link_libraries(test_low4g_cushion_split PRIVATE test_low4g_cushion_module)
+    blackwall_enable_warnings(test_low4g_cushion_split)
+    set_tests_properties(test_low4g_cushion_split PROPERTIES LABELS "cpu")
+endif()
 blackwall_add_test(test_d3d12_descriptor_mirror tests/test_d3d12_descriptor_mirror.cpp)
 blackwall_enable_warnings(test_d3d12_descriptor_mirror)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
