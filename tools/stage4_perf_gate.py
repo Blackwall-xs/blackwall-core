@@ -35,6 +35,11 @@ import sys
 
 SCHEMA = "blackwall.bench.title/1"
 
+# Largest finite value the gate accepts as a measurement or a baseline target.
+# A frame time in the trillions of milliseconds cannot be a real reading, so
+# huge finite values are rejected the same way NaN and infinity are.
+_MAX_REASONABLE_VALUE = 1.0e12
+
 # Required top-level members of a Stage 4 JSON report.
 REQUIRED_TOP = ("schema", "title_id", "adapters")
 # Required members of every adapter row the gate reads frame times from.
@@ -79,7 +84,15 @@ def require_number(value, what):
     result = float(value)
     if not math.isfinite(result):
         raise GateError("%s is not finite: %s" % (what, value))
+    if abs(result) > _MAX_REASONABLE_VALUE:
+        raise GateError("%s is unreasonably large: %s" % (what, value))
     return result
+
+
+def require_title_id(value, what):
+    if not isinstance(value, str) or not value:
+        raise GateError("%s is missing or not a non-empty string: %s" % (what, value))
+    return value
 
 
 def validate_report(report):
@@ -88,10 +101,12 @@ def validate_report(report):
     missing = [key for key in REQUIRED_TOP if key not in report]
     if missing:
         raise GateError("report is missing required field(s): %s" % ", ".join(missing))
-    if report.get("schema") != SCHEMA:
+    schema = report.get("schema")
+    if not isinstance(schema, str) or schema != SCHEMA:
         raise GateError(
-            "report schema %r is not %r" % (report.get("schema"), SCHEMA)
+            "report schema %r is not %r" % (schema, SCHEMA)
         )
+    require_title_id(report.get("title_id"), "report.title_id")
     adapters = require_list(report.get("adapters"), "report.adapters")
     if not adapters:
         raise GateError("report.adapters is empty: the report covers no adapter")
@@ -123,6 +138,12 @@ def validate_report(report):
 def load_baseline(path):
     baseline = load_json(path, "baseline")
     require_mapping(baseline, "baseline")
+    schema = baseline.get("schema")
+    if not isinstance(schema, str) or schema != SCHEMA:
+        raise GateError(
+            "baseline schema %r is not %r" % (schema, SCHEMA)
+        )
+    require_title_id(baseline.get("title_id"), "baseline.title_id")
     metrics = baseline.get("metrics")
     if not isinstance(metrics, dict):
         raise GateError("baseline.metrics is missing or not an object")
