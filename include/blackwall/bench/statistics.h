@@ -9,13 +9,14 @@
 // 1-based, so p95 of 20 samples is the 19th smallest and p95 of 100 samples the
 // 95th. The rule is written once because a report is compared with an older
 // one, and two definitions of the same percentile would make a delta that is
-// not a change.
+// not a change. The frame-log summary (src/runtime/frame_log.cpp) uses the same
+// helper, so the two reports cannot disagree.
 
 #include <cmath>
 #include <cstddef>
 #include <vector>
 
-namespace blackwall::bench::detail {
+namespace blackwall::bench {
 
 template <typename Sample>
 Sample NearestRank(const std::vector<Sample>& ascending, double p) {
@@ -33,4 +34,4 @@ Sample NearestRank(const std::vector<Sample>& ascending, double p) {
     return ascending[index];
 }
 
-}  // namespace blackwall::bench::detail
+}  // namespace blackwall::bench
