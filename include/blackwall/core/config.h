@@ -6,14 +6,58 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "blackwall/core/types.h"
 #include "blackwall/gpu/shader_heap.h"
 
 namespace blackwall {
 
+// The named boot modes. Interactive is the retail-safe default: in-process
+// mapping, import routing, TLS slot-0 redirection and a visible present window.
+// ChildProcess keeps the legacy child-process path selectable.
+enum class BootMode : uint8_t { Interactive, ChildProcess };
+
+// The four boot-mode switches one mode resolves to.
+struct BootModeSettings {
+    bool headless = false;
+    bool in_process = true;
+    bool import_routing = true;
+    bool tls_slot0_redirect = true;
+};
+
+inline constexpr BootMode kDefaultBootMode = BootMode::Interactive;
+
+inline constexpr BootModeSettings BootModeDefaults(BootMode mode) noexcept {
+    switch (mode) {
+        case BootMode::ChildProcess:
+            return BootModeSettings{true, false, false, false};
+        case BootMode::Interactive:
+        default:
+            return BootModeSettings{};
+    }
+}
+
+inline bool ParseBootModeName(std::string_view name, BootMode& out) noexcept {
+    if (name == "interactive") {
+        out = BootMode::Interactive;
+        return true;
+    }
+    if (name == "child" || name == "child-process") {
+        out = BootMode::ChildProcess;
+        return true;
+    }
+    return false;
+}
+
 struct EmulatorConfig {
-    bool headless = true;
+    // Boot mode overrides. Empty falls through to the process environment,
+    // then the title profile, then the interactive default; a set value is an
+    // explicit override (CLI flag or caller) and wins over both.
+    std::optional<bool> headless;
+    std::optional<bool> in_process;
+    std::optional<bool> import_routing;
+    std::optional<bool> tls_slot0_redirect;
     bool prefer_warp = false;
     bool enable_debug_layer = false;
     bool trace = false;
@@ -23,7 +67,6 @@ struct EmulatorConfig {
     bool boot_trace = false;
     bool stats = false;
     int32_t fps_cap = -1;  // --fcap: frames per second, 0 = no cap, -1 = the title's own rate
-    bool in_process = false;
     bool force_relocate = false;
     // N4 mapping engine switch (--xmem-mapping). Off by default: with the
     // switch off the runner does not build the engine and nothing in it runs.
@@ -51,12 +94,6 @@ struct EmulatorConfig {
     // values for both.
     gpu::ShaderHeapCeiling shader_heap;
     std::string shim_directory;
-    // E1 import routing, off by default (PeMapOptions::import_routing).
-    bool import_routing = false;
-    // F33 guest TLS slot-0 redirection, off by default
-    // (PeMapOptions::redirect_tls_slot0). With the switch off nothing is
-    // patched and the title's TLS is reached exactly as before.
-    bool tls_slot0_redirect = false;
     // Post-run route and stub report. Written only when asked for explicitly:
     // empty means no report, "-" means none as well.
     std::string report_path;

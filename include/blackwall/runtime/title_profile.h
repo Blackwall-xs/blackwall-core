@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 
+#include "blackwall/core/config.h"
 #include "blackwall/core/status.h"
 
 namespace blackwall {
@@ -24,6 +25,12 @@ struct TitleProfile {
     std::optional<bool> hdr10;                 // BLACKWALL_HDR10
     std::optional<bool> present_vsync;         // BLACKWALL_PRESENT_VSYNC
     std::optional<std::string> guest_cpu_topology;  // BLACKWALL_GUEST_CPU_TOPOLOGY
+    // The four boot-mode keys. Precedence for each is explicit CLI override >
+    // process environment > profile key > interactive default.
+    std::optional<bool> in_process;            // BLACKWALL_IN_PROCESS
+    std::optional<bool> import_routing;        // BLACKWALL_IMPORT_ROUTING
+    std::optional<bool> tls_slot0_redirect;    // BLACKWALL_TLS_SLOT0_REDIRECT
+    std::optional<bool> headless;              // BLACKWALL_HEADLESS
 };
 
 // Parses a profile file at `path`. Missing file is not an error (the profile
@@ -41,5 +48,13 @@ Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out
 // precedence over profile values. Called before the CLI's own set_env calls
 // so the CLI still wins.
 void PublishProfileEnvironment(const TitleProfile& profile) noexcept;
+
+// Resolves the four boot-mode switches with the documented precedence:
+// explicit EmulatorConfig override > existing BLACKWALL_* environment value >
+// title profile key > interactive default. The environment spellings are
+// 1/on/true/yes and 0/off/false/no, case-insensitive; an empty or unrecognised
+// value falls through to the next source.
+BootModeSettings ResolveBootModeSettings(const EmulatorConfig& config,
+                                         const TitleProfile& profile);
 
 }  // namespace blackwall

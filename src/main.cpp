@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -51,7 +52,11 @@ void PrintUsage() {
               << "    BLACKWALL_XAUDIO2_SILENT=1, BLACKWALL_GPU_SKIP_DISPATCH=1) and writes a\n"
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
               << "    rendered, naming which toggle changes the failure mode.\n"
-              << "  blackwall boot <package_dir> [--headless] [--in-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing] [--tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
+              << "      slot-0 redirection and a visible window. Explicit flags override the\n"
+              << "      profile; --mode child (or --child-process) selects the child-process path.\n"
+              << "    --headless hides the present window; --window shows it again.\n"
               << "    --vulkan runs the title's device on the Vulkan backend instead of D3D12, so a\n"
               << "      synthetic bring-up title presents through the D3D12.X to Vulkan present path.\n"
               << "    --boot-trace arms the in-process start-up trace (off by default): the crash\n"
@@ -84,7 +89,9 @@ void PrintUsage() {
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
-    << "      frame_rate, hdr10, present_vsync and guest_cpu_topology. CLI flags and environment\n"
+    << "      frame_rate, hdr10, present_vsync, guest_cpu_topology, in_process,\n"
+    << "      import_routing, tls_slot0_redirect and headless. CLI flags and\n"
+    << "      environment\n"
     << "      variables take precedence over profile values.\n"
     << "  blackwall --diag-mcp\n"
               << "    serves the built-in diagnostic tool on stdin/stdout: JSON-RPC 2.0, one\n"
@@ -635,12 +642,29 @@ int main(int argc, char** argv) {
 
     if (cmd == "boot" && argc >= 3) {
         blackwall::EmulatorConfig cfg;
+        std::optional<blackwall::BootMode> selected_mode;
+        std::optional<bool> cli_headless;
+        std::optional<bool> cli_in_process;
+        std::optional<bool> cli_import_routing;
+        std::optional<bool> cli_tls_slot0_redirect;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
-            if (arg == "--headless") {
-                cfg.headless = true;
+            if (arg == "--mode" && i + 1 < argc) {
+                blackwall::BootMode parsed = blackwall::kDefaultBootMode;
+                if (!blackwall::ParseBootModeName(argv[++i], parsed)) {
+                    std::cerr << "[boot] --mode needs interactive or child, got '"
+                              << argv[i] << "'\n";
+                    return 1;
+                }
+                selected_mode = parsed;
+            } else if (arg == "--headless") {
+                cli_headless = true;
+            } else if (arg == "--window") {
+                cli_headless = false;
             } else if (arg == "--in-process") {
-                cfg.in_process = true;
+                cli_in_process = true;
+            } else if (arg == "--child-process" || arg == "--no-in-process") {
+                cli_in_process = false;
             } else if (arg == "--gpu") {
                 cfg.prefer_warp = false;
             } else if (arg == "--warp") {
@@ -681,9 +705,13 @@ int main(int argc, char** argv) {
                 }
                 cfg.max_frames = static_cast<uint32_t>(frames);
             } else if (arg == "--import-routing") {
-                cfg.import_routing = true;
+                cli_import_routing = true;
+            } else if (arg == "--no-import-routing") {
+                cli_import_routing = false;
             } else if (arg == "--tls-slot0-redirect") {
-                cfg.tls_slot0_redirect = true;
+                cli_tls_slot0_redirect = true;
+            } else if (arg == "--no-tls-slot0-redirect") {
+                cli_tls_slot0_redirect = false;
             } else if (arg == "--thread-placement") {
                 cfg.enable_thread_placement = true;
             } else if (arg == "--cores" && i + 1 < argc) {
@@ -706,6 +734,19 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        // Issue #563: an explicit --mode fixes all four boot-mode switches;
+        // individual flags still override the mode they were given with.
+        if (selected_mode.has_value()) {
+            const blackwall::BootModeSettings defaults = blackwall::BootModeDefaults(*selected_mode);
+            cfg.headless = defaults.headless;
+            cfg.in_process = defaults.in_process;
+            cfg.import_routing = defaults.import_routing;
+            cfg.tls_slot0_redirect = defaults.tls_slot0_redirect;
+        }
+        if (cli_headless.has_value()) cfg.headless = *cli_headless;
+        if (cli_in_process.has_value()) cfg.in_process = *cli_in_process;
+        if (cli_import_routing.has_value()) cfg.import_routing = *cli_import_routing;
+        if (cli_tls_slot0_redirect.has_value()) cfg.tls_slot0_redirect = *cli_tls_slot0_redirect;
         // N7: the shim is a DLL with its own copy of the core library, so the
         // switch and the limit are published in the process environment before the
         // package is opened: the shim is armed for the run's whole life, at the

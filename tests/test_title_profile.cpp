@@ -55,7 +55,11 @@ int main() {
   "frame_rate": 60,
   "hdr10": true,
   "present_vsync": false,
-  "guest_cpu_topology": "8c16t"
+  "guest_cpu_topology": "8c16t",
+  "in_process": false,
+  "import_routing": false,
+  "tls_slot0_redirect": false,
+  "headless": true
 })");
 
         blackwall::TitleProfile profile;
@@ -70,6 +74,10 @@ int main() {
         SX_REQUIRE(profile.hdr10.has_value() && *profile.hdr10 == true);
         SX_REQUIRE(profile.present_vsync.has_value() && *profile.present_vsync == false);
         SX_REQUIRE(profile.guest_cpu_topology.has_value() && *profile.guest_cpu_topology == "8c16t");
+        SX_REQUIRE(profile.in_process.has_value() && *profile.in_process == false);
+        SX_REQUIRE(profile.import_routing.has_value() && *profile.import_routing == false);
+        SX_REQUIRE(profile.tls_slot0_redirect.has_value() && *profile.tls_slot0_redirect == false);
+        SX_REQUIRE(profile.headless.has_value() && *profile.headless == true);
         RemoveProfile(path);
     }
 
@@ -87,6 +95,10 @@ int main() {
         SX_REQUIRE(!profile.frame_rate.has_value());
         SX_REQUIRE(!profile.hdr10.has_value());
         SX_REQUIRE(!profile.present_vsync.has_value());
+        SX_REQUIRE(!profile.in_process.has_value());
+        SX_REQUIRE(!profile.import_routing.has_value());
+        SX_REQUIRE(!profile.tls_slot0_redirect.has_value());
+        SX_REQUIRE(!profile.headless.has_value());
         RemoveProfile(path);
     }
 

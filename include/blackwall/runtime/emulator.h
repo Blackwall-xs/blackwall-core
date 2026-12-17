@@ -10,6 +10,7 @@
 #include "blackwall/core/status.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/loader/game_config.h"
+#include "blackwall/loader/import_router.h"
 #include "blackwall/loader/package_vfs.h"
 #include "blackwall/loader/pe_loader.h"
 #include "blackwall/runtime/readiness_gate.h"
@@ -46,11 +47,22 @@ public:
     // switch is off.
     ReadinessGate* Readiness() noexcept { return readiness_.get(); }
 
+    // Issue #563: what the last BootPackage resolved and what the loader
+    // reported for it, so a test can assert that the boot-mode switches took
+    // effect instead of only that they were published. Reset at the start of
+    // every BootPackage call.
+    const BootModeSettings& LastBootMode() const noexcept { return last_boot_mode_; }
+    size_t LastBootTlsSlot0SitesPatched() const noexcept { return last_boot_tls_slot0_sites_; }
+    ImportRoutingSummary LastBootRoutingSummary() const noexcept { return last_boot_routing_; }
+
 private:
     EmulatorConfig config_;
     DllRedirectionTable redirects_;
     std::unique_ptr<XMemRuntime> xmem_;
     std::unique_ptr<ReadinessGate> readiness_;
+    BootModeSettings last_boot_mode_{};
+    size_t last_boot_tls_slot0_sites_ = 0;
+    ImportRoutingSummary last_boot_routing_{};
 };
 
 }  // namespace blackwall

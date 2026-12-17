@@ -111,6 +111,7 @@ int main() {
 
     const HWND hwnd = FindPresentWindow();
     SX_REQUIRE(hwnd != nullptr);
+    SX_REQUIRE(IsWindowVisible(hwnd));
     const DWORD window_thread = GetWindowThreadProcessId(hwnd, nullptr);
     SX_REQUIRE(window_thread != 0);
     SX_REQUIRE(window_thread != GetCurrentThreadId());
@@ -177,6 +178,28 @@ int main() {
     // The window goes away with the queue.
     SX_REQUIRE(Call(queue, kRelease) == 0);
     SX_REQUIRE(!IsWindow(hwnd));
+
+    // Issue #563: a headless run keeps the present window for its swap chain
+    // but creates it hidden. The runner publishes BLACKWALL_HEADLESS=1 for it.
+    _putenv_s("BLACKWALL_HEADLESS", "1");
+    void* hidden_queue = nullptr;
+    SX_REQUIRE(Call(device, kDevCreateCommandQueue, &qdesc, static_cast<void*>(nullptr), &hidden_queue) == 0);
+    SX_REQUIRE(hidden_queue != nullptr);
+    void* hidden_frame = nullptr;
+    SX_REQUIRE(Call(device, kDevCreateCommittedResource, &hp, uintptr_t{0}, &td,
+                    static_cast<uintptr_t>(D3D12_RESOURCE_STATE_COMMON), static_cast<void*>(nullptr),
+                    static_cast<void*>(nullptr), &hidden_frame) == 0);
+    SX_REQUIRE(hidden_frame != nullptr);
+    uint64_t hidden_plane[8] = {};
+    hidden_plane[1] = 1;
+    hidden_plane[2] = reinterpret_cast<uint64_t>(hidden_frame);
+    SX_REQUIRE(Call(hidden_queue, kQueuePresentX, uintptr_t{1}, hidden_plane,
+                    static_cast<void*>(nullptr)) == 0);
+    const HWND hidden_hwnd = FindPresentWindow();
+    SX_REQUIRE(hidden_hwnd != nullptr);
+    SX_REQUIRE(!IsWindowVisible(hidden_hwnd));
+    SX_REQUIRE(Call(hidden_queue, kRelease) == 0);
+    SX_REQUIRE(!IsWindow(hidden_hwnd));
 
     std::printf("test_d3d12_present_window: OK%s\n", modal ? "" : " (modal part skipped)");
     return 0;
