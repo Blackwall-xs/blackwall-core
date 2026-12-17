@@ -318,6 +318,21 @@ bool ReleaseLow4gCushionOnNoRoom(uint64_t request_bytes) {
     return released;
 }
 
+bool ReleaseProcessLow4gCushion() {
+    SharedCushionState& state = *SharedCushionPage();
+    bool released = false;
+    LockShared(state);
+    if (state.base != 0) {
+        void* base = reinterpret_cast<void*>(static_cast<uintptr_t>(state.base));
+        if (ReleaseCushion(base)) {
+            state.base = 0;
+            released = true;
+        }
+    }
+    UnlockShared(state);
+    return released;
+}
+
 void* ProcessLow4gCushionBase() {
     SharedCushionState& state = *SharedCushionPage();
     LockShared(state);

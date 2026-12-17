@@ -198,6 +198,7 @@ add_library(blackwall_core STATIC
     src/runtime/unbuffered_file.cpp
     src/runtime/console_alloc.cpp
     src/runtime/low4g_cushion.cpp
+    src/runtime/console_reservation.cpp
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
@@ -1464,6 +1465,12 @@ blackwall_add_test(test_low4g_cushion tests/test_low4g_cushion.cpp)
 blackwall_enable_warnings(test_low4g_cushion)
 blackwall_enable_warnings_for_source(src/runtime/low4g_cushion.cpp)
 set_tests_properties(test_low4g_cushion PROPERTIES LABELS "cpu")
+# Issue #646: the console address space reservation table reserved at process
+# entry on an in-process boot, proven over an injectable allocator.
+blackwall_add_test(test_console_reservation_order tests/test_console_reservation_order.cpp)
+blackwall_enable_warnings(test_console_reservation_order)
+blackwall_enable_warnings_for_source(src/runtime/console_reservation.cpp)
+set_tests_properties(test_console_reservation_order PROPERTIES LABELS "cpu")
 if(WIN32)
     # The same static core linked into a separate DLL and into the test
     # executable: reserve through the module, release through the runner copy,
