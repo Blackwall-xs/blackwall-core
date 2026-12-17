@@ -46,7 +46,7 @@ the public surface; the plan and the core stay private.
 
 ## Consequences
 
-- README, `PLAN.md`, `CONTRIBUTING.md`, `AGENTS.md` and the site's documents
+- README, `PLAN.md`, `CONTRIBUTING.md`, `AGENT.md` and the site's documents
   use the same three statements, so a reader cannot get a different answer
   from a different file.
 - A contributor or tester who is not invited is told the route in, instead of
@@ -56,3 +56,16 @@ the public surface; the plan and the core stay private.
 - Wording about "emulation" in code comments, module names (for example
   `src/runtime/emulator.cpp`) and historical notes is not renamed by this
   decision; only what the documents say about the project is.
+
+## Amendment (2026-12-17)
+
+**Decision updated.** `Blackwall-xs/blackwall-core` is now a public repository (see [`CONTRIBUTING.md`](../../../CONTRIBUTING.md) section 0): anyone can read the
+tree, open an issue and send a pull request; there is no invitation and no
+private gate. The Access decision therefore changes from "both code
+repositories are private and entered by invitation" to "the repository is
+public and entered through GitHub issues and pull requests, with the Blackwall
+Discord for coordination only". This reverses a recorded decision and is made
+under ADR 0003's own consequence clause, which requires a new ADR for any
+future release, public mirror or open sign-up; this amendment restates access
+while leaving Distribution (no published build) and Positioning (native title
+runner, not an emulator) unchanged.
