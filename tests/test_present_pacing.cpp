@@ -18,6 +18,7 @@ namespace {
 
 using blackwall::gpu::AveragePresentLatencyUs;
 using blackwall::gpu::PacingConfig;
+using blackwall::gpu::PacingMode;
 using blackwall::gpu::PacingPath;
 using blackwall::gpu::PacingTelemetry;
 using blackwall::gpu::PresentPacer;
@@ -35,6 +36,7 @@ struct FakeHost {
     int vblank_calls = 0;
     bool vblank_answers = true;
     int64_t vblank_advance_us = kInterval;
+    int64_t spin_overshoot_us = 0;
 
     PresentPacer MakePacer(const PacingConfig& config) {
         PresentPacer pacer;
@@ -45,7 +47,8 @@ struct FakeHost {
         });
         pacer.SetSpinWait([this](int64_t deadline_us) {
             spin_deadlines.push_back(deadline_us);
-            if (deadline_us > now_us) now_us = deadline_us;
+            const int64_t landed = deadline_us + spin_overshoot_us;
+            if (landed > now_us) now_us = landed;
         });
         pacer.SetVblankWait([this] {
             ++vblank_calls;
@@ -123,52 +126,54 @@ void TestSlotPerInterval() {
 
 // ---------------------------------------------------------------------------
 // A frame that arrives in the second half of its own interval is late, one that
-// arrives after the slot it should have had has missed slots, and neither of
-// them moves the absolute grid: the frames after them land on the same slots
-// they would have landed on had nothing run long, so there is no catch-up burst
-// and no drift.
+// arrives after the slot it should have had has missed slots. A late frame past
+// the stall threshold rebases the schedule at the current tick, so the next
+// frame waits a whole interval instead of catching up; the frames after a stall
+// are never back-to-back.
 // ---------------------------------------------------------------------------
 void TestLateMissedAndNoCatchUp() {
     FakeHost host;
     PacingConfig config{};
     config.interval_us = static_cast<uint32_t>(kInterval);
+    config.mode = PacingMode::Even;
     PresentPacer pacer = host.MakePacer(config);
 
     SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
     pacer.EndFrame(true);
     SX_REQUIRE(pacer.OriginUs() == 0);
 
-    // Late: past the slot it was held to but inside its own interval.
+    // Late: past the slot it was held to but inside its own interval. Past the
+    // 2 ms stall threshold, so the schedule rebases at this tick.
     host.now_us += kInterval + kInterval / 2 + 100;
+    const int64_t first_stall = host.now_us;
     SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
     pacer.EndFrame(true);
     SX_REQUIRE(pacer.Snapshot().late_frames == 1);
     SX_REQUIRE(pacer.Snapshot().missed_frames == 0);
-    // The late frame took its own slot; the grid did not move.
-    SX_REQUIRE(pacer.LastSlotUs() == kInterval);
+    SX_REQUIRE(pacer.Snapshot().rebase_count == 1);
+    SX_REQUIRE(pacer.LastSlotUs() == first_stall);
+    SX_REQUIRE(pacer.OriginUs() == first_stall);
 
     // Missed: two whole slots went by with no frame in them.
     host.now_us += 3 * kInterval;
+    const int64_t second_stall = host.now_us;
     SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
     pacer.EndFrame(true);
     SX_REQUIRE(pacer.Snapshot().missed_frames == 2);
-    // The frame took the newest slot on the same grid, not a fresh schedule.
-    SX_REQUIRE(pacer.LastSlotUs() == 4 * kInterval);
-    SX_REQUIRE(pacer.OriginUs() == 0);
+    SX_REQUIRE(pacer.Snapshot().rebase_count == 2);
+    SX_REQUIRE(pacer.LastSlotUs() == second_stall);
+    SX_REQUIRE(pacer.OriginUs() == second_stall);
 
-    // The frames after the long one land on the slots the grid always had: the
-    // first one waits for the next slot (never a burst of back-to-back
-    // presents), and the ones after it are one interval apart on the grid.
+    // The frames after the stall land one whole interval later, never as a
+    // catch-up burst.
     SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
-    SX_REQUIRE(host.now_us == 5 * kInterval);
-    SX_REQUIRE(host.spin_deadlines.back() == 5 * kInterval);
+    SX_REQUIRE(host.spin_deadlines.back() == second_stall + kInterval);
     pacer.EndFrame(true);
     SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
-    SX_REQUIRE(host.now_us == 6 * kInterval);
-    SX_REQUIRE(host.spin_deadlines.back() == 6 * kInterval);
+    SX_REQUIRE(host.spin_deadlines.back() == second_stall + 2 * kInterval);
     pacer.EndFrame(true);
     SX_REQUIRE(pacer.Snapshot().missed_frames == 2);
-    std::printf("[test_present_pacing] late frames stay on the absolute grid\n");
+    std::printf("[test_present_pacing] a real stall rebases without a catch-up burst\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -329,12 +334,11 @@ void TestRefreshRateIsTheStatedBudget() {
 }
 
 // ---------------------------------------------------------------------------
-// The absolute grid across simulated minutes: at 30, 60 and 120 Hz, with a
-// workload that overruns its frame every so often, every deadline the schedule
-// hands out still sits a whole number of intervals from the origin. A schedule
-// that re-based on every long frame would have drifted off that grid the first
-// time a frame ran long, and the drift would have grown with every one after
-// it.
+// The even frame-start schedule across simulated minutes: at 30, 60 and 120 Hz,
+// with a workload that overruns its frame every so often, a real stall rebases
+// the grid at the current tick and the frames after it wait whole intervals.
+// Consecutive slots are never closer than one interval, so there is no catch-up
+// burst and no accumulated drift.
 // ---------------------------------------------------------------------------
 void TestZeroDriftAcrossMinutes() {
     struct Rate {
@@ -355,22 +359,8 @@ void TestZeroDriftAcrossMinutes() {
         const int64_t minutes = 3;
         const uint64_t frames =
             static_cast<uint64_t>((minutes * 60 * 1000000) / rate.interval_us);
-        size_t checked_spins = 0;
-        size_t checked_timers = 0;
         for (uint64_t i = 0; i < frames; ++i) {
             SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
-            // Every deadline the schedule handed out is on the grid: the spin
-            // deadlines are the slots themselves, and the timer deadlines are
-            // exactly one spin margin below a slot.
-            for (size_t d = checked_spins; d < host.spin_deadlines.size(); ++d) {
-                SX_REQUIRE(host.spin_deadlines[d] % rate.interval_us == 0);
-            }
-            checked_spins = host.spin_deadlines.size();
-            for (size_t d = checked_timers; d < host.timer_deadlines.size(); ++d) {
-                SX_REQUIRE((host.timer_deadlines[d] + config.spin_margin_us) %
-                           rate.interval_us == 0);
-            }
-            checked_timers = host.timer_deadlines.size();
             pacer.EndFrame(true);
 
             int64_t work = rate.interval_us * 9 / 10;
@@ -390,23 +380,20 @@ void TestZeroDriftAcrossMinutes() {
         // And the waits happened: the schedule held frames to slots throughout.
         SX_REQUIRE(host.spin_deadlines.size() > frames / 2);
         // The slots only ever moved forward, never backward and never two to
-        // the same tick: no catch-up burst, ever.
+        // the same tick, and never closer than one interval: no catch-up burst.
         for (size_t d = 1; d < host.spin_deadlines.size(); ++d) {
             SX_REQUIRE(host.spin_deadlines[d] > host.spin_deadlines[d - 1]);
             SX_REQUIRE(host.spin_deadlines[d] - host.spin_deadlines[d - 1] >= rate.interval_us);
         }
-        // After the three minutes the schedule is still the grid it started as:
-        // the next frame is held to a slot a whole number of intervals from the
-        // origin, the first one after the frame that just presented.
+        // After the three minutes the next frame is still held a whole interval
+        // after the rebased schedule instead of being released immediately.
         const int64_t before_wait = host.now_us;
         SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
-        const int64_t next_slot = host.spin_deadlines.back();
-        SX_REQUIRE(next_slot % rate.interval_us == 0);
-        SX_REQUIRE(next_slot > before_wait);
-        SX_REQUIRE(next_slot <= before_wait + rate.interval_us);
+        SX_REQUIRE(host.spin_deadlines.back() > before_wait);
+        SX_REQUIRE(host.spin_deadlines.back() <= before_wait + rate.interval_us);
         pacer.EndFrame(true);
         std::printf("[test_present_pacing] %s: %llu frames over three simulated minutes,\n"
-                    "                      every slot on the absolute grid\n",
+                    "                      even frame starts, no catch-up\n",
                     rate.name, static_cast<unsigned long long>(frames));
     }
 }
@@ -457,6 +444,166 @@ void TestHybridWaitSplitsSleepAndSpin() {
     std::printf("[test_present_pacing] the hybrid wait splits sleep and spin\n");
 }
 
+// ---------------------------------------------------------------------------
+// Wake-up error under the stall threshold does not accumulate: every spin
+// deadline stays exactly one interval after the last target even when each
+// wake lands 250 us late. No rebase happens for that small overshoot.
+// ---------------------------------------------------------------------------
+void TestAccumulatedWakeErrorDoesNotDrift() {
+    FakeHost host;
+    host.spin_overshoot_us = 250;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+
+    SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
+    pacer.EndFrame(true);
+    constexpr int kFrames = 200;
+    for (int k = 1; k <= kFrames; ++k) {
+        SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
+        SX_REQUIRE(host.spin_deadlines.size() == static_cast<size_t>(k));
+        SX_REQUIRE(host.spin_deadlines.back() == static_cast<int64_t>(k) * kInterval);
+        pacer.EndFrame(true);
+    }
+    const PacingTelemetry telemetry = pacer.Snapshot();
+    SX_REQUIRE(telemetry.rebase_count == 0);
+    SX_REQUIRE(telemetry.late_frames == 0);
+    SX_REQUIRE(telemetry.missed_frames == 0);
+    // The actual start sits a constant 250 us past the grid, not a growing one.
+    SX_REQUIRE(host.now_us == static_cast<int64_t>(kFrames) * kInterval + 250);
+    std::printf("[test_present_pacing] wake error stays bounded instead of accumulating\n");
+}
+
+// ---------------------------------------------------------------------------
+// A frame whose Present or wait timed out is left out of the pacing window, so
+// the next frames keep the target they had instead of being released early.
+// ---------------------------------------------------------------------------
+void TestTimeoutExclusion() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = 10000;
+    config.mode = PacingMode::Smooth;
+    config.smooth_floor_pct = 100;
+    config.window_frames = 2;
+    config.min_fps = 0;
+    config.stall_rebase_us = 1000000;
+    PresentPacer pacer = host.MakePacer(config);
+
+    auto frame = [&](int64_t work_us, bool timed_out = false) {
+        SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
+        pacer.EndFrame(true, timed_out);
+        host.now_us += work_us;
+        return pacer.LastIntervalUs();
+    };
+
+    frame(20000);
+    SX_REQUIRE(frame(20000) == 20000);
+    SX_REQUIRE(frame(20000) == 20000);
+    // This frame times out; its 500 ms duration must not enter the window.
+    SX_REQUIRE(frame(500000, true) == 20000);
+    SX_REQUIRE(pacer.Snapshot().timed_out_frames == 1);
+    const int64_t recovered = frame(0);
+    SX_REQUIRE(recovered == 20000);
+    SX_REQUIRE(pacer.Snapshot().timed_out_frames == 1);
+    std::printf("[test_present_pacing] a timed-out frame is excluded from the pacing window\n");
+}
+
+// ---------------------------------------------------------------------------
+// Percentile limiter: the rolling window holds recent frames, the target rises
+// by half the gap and falls only by 1.5 percent per frame when the candidate is
+// at least 5 percent faster (hysteresis). A fixed-fps interval overrides the
+// asked interval when configured.
+// ---------------------------------------------------------------------------
+void TestPercentileHysteresis() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = 10000;
+    config.mode = PacingMode::Percentile;
+    config.window_frames = 5;
+    config.percentile = 50;
+    config.percentile_headroom_pct = 100;
+    config.hysteresis_pct = 5;
+    config.min_fps = 0;
+    config.max_fps = 0;
+    config.stall_rebase_us = 1000000;
+    PresentPacer pacer = host.MakePacer(config);
+
+    auto frame = [&](int64_t work_us) {
+        SX_REQUIRE(pacer.BeginFrame() == PacingPath::SoftwareTimer);
+        const int64_t interval = pacer.LastIntervalUs();
+        pacer.EndFrame(true);
+        host.now_us += work_us;
+        return interval;
+    };
+
+    // Fill the five-frame window with 10 ms frames: the target stays at 10 ms.
+    for (int i = 0; i < 6; ++i) {
+        SX_REQUIRE(frame(10000) == 10000);
+    }
+    // Drive the median to 20 ms: the target rises by half the gap each frame.
+    frame(20000);
+    frame(20000);
+    frame(20000);
+    frame(20000);
+    frame(20000);
+    const int64_t rise1 = frame(20000);
+    const int64_t rise2 = frame(20000);
+    const int64_t rise3 = frame(20000);
+    SX_REQUIRE(rise1 > 10000 && rise1 < 20000);
+    SX_REQUIRE(rise2 > rise1 && rise2 < 20000);
+    SX_REQUIRE(rise3 > rise2 && rise3 < 20000);
+    const int64_t expected_rise2 = rise1 + (20000 - rise1 + 1) / 2;
+    const int64_t expected_rise3 = rise2 + (20000 - rise2 + 1) / 2;
+    SX_REQUIRE(rise2 == expected_rise2 || rise2 == expected_rise2 - 1);
+    SX_REQUIRE(rise3 == expected_rise3 || rise3 == expected_rise3 - 1);
+
+    // Hysteresis and slow fall on a one-frame window so each sample is direct.
+    FakeHost hyst_host;
+    PacingConfig hyst{};
+    hyst.interval_us = 10000;
+    hyst.mode = PacingMode::Percentile;
+    hyst.window_frames = 1;
+    hyst.percentile = 50;
+    hyst.percentile_headroom_pct = 100;
+    hyst.hysteresis_pct = 5;
+    hyst.min_fps = 0;
+    hyst.max_fps = 0;
+    hyst.stall_rebase_us = 1000000;
+    PresentPacer hyst_pacer = hyst_host.MakePacer(hyst);
+    auto hyst_frame = [&](int64_t work_us) {
+        SX_REQUIRE(hyst_pacer.BeginFrame() == PacingPath::SoftwareTimer);
+        const int64_t interval = hyst_pacer.LastIntervalUs();
+        hyst_pacer.EndFrame(true);
+        hyst_host.now_us += work_us;
+        return interval;
+    };
+    hyst_frame(20000);
+    SX_REQUIRE(hyst_frame(19000) == 20000);  // window sees 20000
+    // 19000 is exactly 5 percent below 20000, so hysteresis holds the target.
+    SX_REQUIRE(hyst_frame(18000) == 20000);
+    // 18000 is more than 5 percent faster: the target falls by 1.5 percent of the gap.
+    SX_REQUIRE(hyst_frame(21000) == 19970);
+    // A slower candidate rises by half the gap.
+    SX_REQUIRE(hyst_frame(10000) == 20485);
+
+    // Fixed-fps interval mode overrides an absent title interval.
+    FakeHost fixed_host;
+    PacingConfig fixed{};
+    fixed.interval_us = 0;
+    fixed.fixed_interval_us = 40000;
+    fixed.mode = PacingMode::Even;
+    PresentPacer fixed_pacer = fixed_host.MakePacer(fixed);
+    SX_REQUIRE(fixed_pacer.BeginFrame() == PacingPath::SoftwareTimer);
+    SX_REQUIRE(fixed_pacer.LastIntervalUs() == 40000);
+    fixed_pacer.EndFrame(true);
+    SX_REQUIRE(fixed_pacer.BeginFrame() == PacingPath::SoftwareTimer);
+    SX_REQUIRE(fixed_host.spin_deadlines.back() == 40000);
+    SX_REQUIRE(fixed_pacer.Snapshot().pacing_budget_us == 40000u);
+    fixed_pacer.EndFrame(true);
+    std::printf("[test_present_pacing] percentile hysteresis and the fixed interval hold\n");
+}
+
 }  // namespace
 
 int main() {
@@ -470,6 +617,9 @@ int main() {
     TestPresentLatency();
     TestReconfigureAndReset();
     TestRefreshRateIsTheStatedBudget();
+    TestAccumulatedWakeErrorDoesNotDrift();
+    TestTimeoutExclusion();
+    TestPercentileHysteresis();
     std::printf("[test_present_pacing] OK\n");
     return 0;
 }
