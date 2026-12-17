@@ -323,6 +323,116 @@ void TestThresholdsAndReports() {
     CHECK(quiet_json.find("\"thresholds_exceeded\": false") != std::string::npos);
 }
 
+// A session metadata line round trips, and old logs that carry none parse fine.
+void TestSessionMetadata() {
+    using blackwall::FrameLogSessionMetadata;
+    using blackwall::CompareFrameLogSessionMetadata;
+    using blackwall::ParseFrameLogSessionMetadata;
+
+    // A full metadata line parses back exactly.
+    FrameLogSessionMetadata parsed{};
+    CHECK(ParseFrameLogSessionMetadata(
+              "# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 "
+              "resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 "
+              "session_start_utc=2026-12-17T12:00:00Z",
+              &parsed));
+    CHECK(parsed.present);
+    CHECK(parsed.schema_version == 1);
+    CHECK(parsed.build_id == "cl-1234");
+    CHECK(parsed.adapter == "Gen9");
+    CHECK(parsed.resolution == "1920x1080");
+    CHECK(parsed.target_fps == 60);
+    CHECK(parsed.switches == "BLACKWALL_FRAME_LOG=1");
+    CHECK(parsed.session_start_utc == "2026-12-17T12:00:00Z");
+
+    // Formatting and parsing agree.
+    FrameLogSessionMetadata metadata{};
+    metadata.present = true;
+    metadata.build_id = "cl-1234";
+    metadata.adapter = "Gen9";
+    metadata.resolution = "1920x1080";
+    metadata.target_fps = 60;
+    metadata.switches = "BLACKWALL_FRAME_LOG=1";
+    metadata.session_start_utc = "2026-12-17T12:00:00Z";
+    const std::string line = blackwall::FrameLogSessionHeaderLine(metadata);
+    CHECK(line == "# blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 "
+                  "resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 "
+                  "session_start_utc=2026-12-17T12:00:00Z");
+    FrameLogSessionMetadata round_tripped{};
+    CHECK(ParseFrameLogSessionMetadata(line, &round_tripped));
+    CHECK(round_tripped.present);
+    CHECK(round_tripped.build_id == metadata.build_id);
+    CHECK(round_tripped.adapter == metadata.adapter);
+    CHECK(round_tripped.resolution == metadata.resolution);
+    CHECK(round_tripped.target_fps == metadata.target_fps);
+    CHECK(round_tripped.switches == metadata.switches);
+    CHECK(round_tripped.session_start_utc == metadata.session_start_utc);
+
+    // Empty metadata formats to nothing and parses as absent.
+    FrameLogSessionMetadata absent{};
+    CHECK(blackwall::FrameLogSessionHeaderLine(absent).empty());
+    CHECK(!absent.present);
+
+    // A comment that is not a session line is not metadata.
+    CHECK(!ParseFrameLogSessionMetadata("# just a comment", &parsed));
+    CHECK(!parsed.present);
+
+    // Malformed metadata is refused.
+    const std::vector<std::string> bad = {
+        "# blackwall-frame-log session schema=abc build_id=x adapter=x resolution=x "
+        "target_fps=0 switches=x session_start_utc=x",
+        "# blackwall-frame-log session build_id=x adapter=x resolution=x switches=x "
+        "session_start_utc=x bogus=1",
+    };
+    for (const std::string& record : bad) {
+        CHECK(!ParseFrameLogSessionMetadata(record, &parsed));
+    }
+
+    // Identical sessions produce no mismatches.
+    FrameLogSessionMetadata a = metadata;
+    FrameLogSessionMetadata b = metadata;
+    CHECK(CompareFrameLogSessionMetadata(a, b).empty());
+
+    // Each mismatch class is named, and absent fields on either side are not
+    // mismatches (older logs that never recorded them).
+    FrameLogSessionMetadata baseline = metadata;
+    FrameLogSessionMetadata candidate = metadata;
+    candidate.build_id = "cl-9999";
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate).size() == 1);
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate)[0].field == "build_id");
+
+    baseline = metadata;
+    candidate = metadata;
+    candidate.adapter = "Other";
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate)[0].field == "adapter");
+
+    baseline = metadata;
+    candidate = metadata;
+    candidate.resolution = "3840x2160";
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate)[0].field == "resolution");
+
+    baseline = metadata;
+    candidate = metadata;
+    candidate.switches = "BLACKWALL_FRAME_LOG=0";
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate)[0].field == "switches");
+
+    // Absent on one side is not a mismatch.
+    baseline = metadata;
+    candidate = metadata;
+    candidate.build_id.clear();
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate).empty());
+
+    baseline = metadata;
+    candidate = metadata;
+    baseline.build_id.clear();
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate).empty());
+
+    // A log with no metadata at all matches any other log.
+    baseline = FrameLogSessionMetadata{};
+    candidate = metadata;
+    CHECK(CompareFrameLogSessionMetadata(baseline, candidate).empty());
+}
+
 // The pacer appends a record per closed frame when the switch is armed.
 void TestPacerEmission() {
     using blackwall::gpu::PacingConfig;
@@ -497,6 +607,42 @@ void TestToolCli() {
     // A missing file is a usage/read error, not a quiet pass.
     CHECK(RunTool(tool, {"--baseline", baseline_path, "--candidate",
                          TempPath("test_frame_log_absent.txt"), "--quiet"}) == 2);
+
+    // Session metadata comparison: identical sessions pass, mismatches exit 3,
+    // --allow-mismatch proceeds, and older logs without metadata match anything.
+    WriteFile(baseline_path, LogText(baseline));
+    WriteFile(candidate_path, LogText(candidate));
+    std::vector<blackwall::FrameLogSample> single;
+    single.push_back(MakeSample(0, 1000));
+    const std::string header = FrameLogHeaderLine() + "\n";
+    blackwall::FrameLogSessionMetadata same{};
+    same.present = true;
+    same.build_id = "cl-1234";
+    same.adapter = "Gen9";
+    same.resolution = "1920x1080";
+    same.target_fps = 60;
+    same.switches = "BLACKWALL_FRAME_LOG=1";
+    same.session_start_utc = "2026-12-17T12:00:00Z";
+    const std::string session_line = blackwall::FrameLogSessionHeaderLine(same) + "\n";
+    WriteFile(baseline_path, header + session_line + LogText(single));
+    WriteFile(candidate_path, header + session_line + LogText(single));
+    CHECK(RunTool(tool, with({})) == 0);
+
+    blackwall::FrameLogSessionMetadata different = same;
+    different.build_id = "cl-9999";
+    const std::string different_session = blackwall::FrameLogSessionHeaderLine(different) + "\n";
+    WriteFile(candidate_path, header + different_session + LogText(single));
+    CHECK(RunTool(tool, with({})) == 3);
+    CHECK(RunTool(tool, with({"--allow-mismatch"})) == 0);
+
+    // Older logs without metadata match anything and never exit 3.
+    WriteFile(baseline_path, header + LogText(single));
+    WriteFile(candidate_path, header + different_session + LogText(single));
+    CHECK(RunTool(tool, with({})) == 0);
+    WriteFile(baseline_path, header + session_line + LogText(single));
+    WriteFile(candidate_path, header + LogText(single));
+    CHECK(RunTool(tool, with({})) == 0);
+
     // Help is a normal exit, not a usage error.
     CHECK(RunTool(tool, {"--help"}) == 0);
     CHECK(RunTool(tool, {"-h"}) == 0);
@@ -531,6 +677,7 @@ int main(int argc, char** argv) {
     // the environment it handed over, so closing frames here must not open the
     // log or create the file.
     if (argc >= 3 && std::strcmp(argv[1], "--unarmed-child") == 0) {
+
         using blackwall::gpu::PacingConfig;
         using blackwall::gpu::PacingMode;
         using blackwall::gpu::PresentPacer;
@@ -567,6 +714,7 @@ int main(int argc, char** argv) {
 
     TestHeaderAndVersion();
     TestRecordRoundTrip();
+    TestSessionMetadata();
     TestSummary();
     TestTimingWindows();
     TestThresholdsAndReports();
