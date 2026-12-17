@@ -4084,10 +4084,14 @@ Status LiftRdna2ToDxil(
 
     // --- Execution-mask data flow ------------------------------------------
 
-    // How a `saveexec` form combines the mask it found with the mask it was
-    // given: the ISA's `s_<and|or|xor>[_n1|_n2|n]_saveexec_b32/64` family,
-    // where `n1` complements the source, `n2` complements the saved mask and a
-    // leading `n` complements the result.
+    // How a `saveexec` or `wrexec` form combines the mask it found with the
+    // mask it was given: the ISA's
+    // `s_<and|or|xor>[_n1|_n2|n]_(save|wr)exec_b32/64` family, where `n1`
+    // complements the source, `n2` complements the saved mask and a leading
+    // `n` complements the result.  Both families share that predicate; a
+    // `saveexec` form leaves the mask it found in its destination, while a
+    // `wrexec` form leaves the mask it computed in EXEC and in the destination
+    // alike.
     struct SaveMaskForm {
         dxil::Bin op = dxil::Bin::And;
         bool not_source = false;
@@ -4110,7 +4114,9 @@ Status LiftRdna2ToDxil(
             {"nor", {dxil::Bin::Or, false, false, true}},
             {"xnor", {dxil::Bin::Xor, false, false, true}},
         };
-        const size_t end = name.find("saveexec");
+        const size_t save_at = name.find("saveexec");
+        const size_t wre_at = name.find("wrexec");
+        const size_t end = save_at != std::string_view::npos ? save_at : wre_at;
         if (end == std::string_view::npos || end < 3u) return SaveMaskForm{};
         const std::string_view stem = name.substr(2, end - 3u);
         for (const auto& form : kForms) {
@@ -4148,27 +4154,42 @@ Status LiftRdna2ToDxil(
     auto exec_active = [&](size_t b, const IrInst& inst) -> dxil::V {
         return mask_active(b, inst, kOperandExec, mask_dwords).value_or(mod.Bool(true));
     };
-    // Narrows the execution mask `mask` into the mask dwords the instruction
-    // writes, and answers whether a lane is left enabled — what the branch a
-    // compiler puts after a save form tests.  A mask a compare writes is the
-    // same all-ones or zero word its scalar form would put in a register.
-    auto write_exec_mask = [&](size_t b, const IrInst& inst, dxil::V mask,
-                               const SaveMaskForm& form) -> dxil::V {
+    // The mask one dword of a save or wrexec form computes from the dword the
+    // instruction found in EXEC and the source dword it names.
+    auto combine_exec_dword = [&](size_t b, dxil::V saved, dxil::V source,
+                                  const SaveMaskForm& form) -> dxil::V {
+        const dxil::V left = form.not_saved ? not_bits(b, saved) : saved;
+        const dxil::V right = form.not_source ? not_bits(b, source) : source;
+        dxil::V next = mod.EmitBin(b, form.op, left, right);
+        if (form.not_result) next = not_bits(b, next);
+        return next;
+    };
+    // Narrows the execution mask into the mask dwords the instruction writes,
+    // taking each dword's source from the matching dword of `source`, and
+    // answers whether a lane is left enabled, which is what the branch a
+    // compiler puts after a save or wrexec form tests.  `out_next`, when given,
+    // receives the computed mask dwords so a wrexec form can put them in its
+    // destination.  A mask a compare writes is the same all-ones or zero word
+    // its scalar form would put in a register.
+    auto write_exec_mask = [&](size_t b, const IrInst& inst,
+                               const std::array<dxil::V, 2>& source,
+                               const SaveMaskForm& form,
+                               std::array<dxil::V, 2>* out_next = nullptr) -> dxil::V {
         std::optional<dxil::V> any;
+        if (out_next != nullptr) *out_next = {mod.I32(0), mod.I32(0)};
         for (const auto& [reg, value] : inst.writes) {
             if (reg.kind != Reg::Kind::S) continue;
             if (reg.index != kOperandExec && reg.index != kOperandExec + 1u) continue;
+            const uint8_t half = static_cast<uint8_t>(reg.index - kOperandExec);
             dxil::V saved = mod.I32(0xFFFFFFFFu);  // no recorded read: every lane was on
             for (const auto& [read_reg, read_value] : inst.reads) {
                 if (read_reg != reg) continue;
                 saved = get_val(read_value, i32_t);
                 break;
             }
-            const dxil::V left = form.not_saved ? not_bits(b, saved) : saved;
-            const dxil::V right = form.not_source ? not_bits(b, mask) : mask;
-            dxil::V next = mod.EmitBin(b, form.op, left, right);
-            if (form.not_result) next = not_bits(b, next);
+            const dxil::V next = combine_exec_dword(b, saved, source[half & 1u], form);
             val_map[value] = next;
+            if (out_next != nullptr) (*out_next)[half & 1u] = next;
             const dxil::V set = mod.EmitCmp(b, dxil::pred::kNe, next, mod.I32(0));
             any = any.has_value() ? mod.EmitBin(b, dxil::Bin::Or, *any, set) : set;
         }
@@ -5743,7 +5764,7 @@ Status LiftRdna2ToDxil(
                                    mod.EmitBin(cur, dxil::Bin::And, is_inf, is_pos), FpClass::kPosInf);
             const dxil::V result = mod.EmitSelect(cur, any_match, mod.I32(UINT32_MAX), mod.I32(0));
             if (name.rfind("v_cmpx_", 0) == 0) {
-                write_exec_mask(cur, inst, result, SaveMaskForm{});
+                write_exec_mask(cur, inst, {result, result}, SaveMaskForm{});
             } else {
                 assign_first_write(inst, result);
             }
@@ -6795,6 +6816,19 @@ Status LiftRdna2ToDxil(
                     const uint32_t pc = static_cast<uint32_t>(
                         inst.machine.offset + 4u * inst.machine.words.size());
                     write_results(inst, {mod.I32(pc), mod.I32(0)});
+                } else if (name == "s_swappc_b64") {
+                    // An indirect call: the destination pair takes the address
+                    // of the instruction after the call, the same constant
+                    // return address `s_call_b64` writes (issue #571).  The
+                    // transfer to the callee is the block's bounded indirect
+                    // exit in the IR, and the callee's `s_setpc_b64` returns
+                    // through the pair this write leaves behind.
+                    const uint32_t pc = static_cast<uint32_t>(
+                        inst.machine.offset + 4u * inst.machine.words.size());
+                    write_results(inst, {mod.I32(pc), mod.I32(0)});
+                } else if (name == "s_setpc_b64" || name == "s_rfe_b64") {
+                    // Control transfers only: the block's exit path lowers the
+                    // jump, and the instruction itself writes nothing.
                 } else if (name == "s_wqm_b32" || name == "s_wqm_b64") {
                     // Quad helper-lane liveness.  The console widens EXEC to
                     // every quad a live lane belongs to so the block runs for a
@@ -7571,19 +7605,53 @@ Status LiftRdna2ToDxil(
                     const dxil::V hi = mod.EmitSelect(cur, none, fb, fb32);
                     const dxil::V low = mod.EmitCmp(cur, dxil::pred::kNe, a, mod.I32(0));
                     assign_first_write(inst, mod.EmitSelect(cur, low, fa, hi));
-                } else if (name.find("saveexec") != std::string_view::npos && !sop->src.empty()) {
-                    // The form saves the mask it found into its destination and
-                    // leaves the narrowed mask in EXEC, so a branch after it
-                    // tests that narrowed mask and a restore puts the outer one
-                    // back.  The saved copy is the mask as it stood before this
-                    // instruction, so it is read before the combine overwrites
-                    // EXEC: the destination holds that mask, not the source
-                    // operand the combine used.
+                } else if ((name.find("saveexec") != std::string_view::npos ||
+                            name.find("wrexec") != std::string_view::npos) &&
+                           !sop->src.empty()) {
+                    // The form combines the mask it found in EXEC with its
+                    // source and leaves the result in EXEC, so a branch after
+                    // it tests that narrowed mask and a restore puts the outer
+                    // one back.  A saveexec form leaves the mask it found in
+                    // its destination; a wrexec form leaves the computed mask
+                    // there (issue #571).  The saved copy is the mask as it
+                    // stood before this instruction, so it is read before the
+                    // combine overwrites EXEC.
+                    const bool wrexec = name.find("wrexec") != std::string_view::npos;
+                    const SaveMaskForm form = save_mask_form(name);
                     const std::array<dxil::V, 2> saved_exec = read_exec_dwords(inst);
-                    const dxil::V mask = read_op(cur, inst, sop->src[0]);
-                    if (sop->dst.has_value()) assign_saved_exec(inst, *sop->dst, saved_exec);
+                    const std::array<dxil::V, 2> source = {
+                        read_sop_half(inst, sop->src[0], 0),
+                        sop->src[0].dwords > 1
+                            ? read_sop_half(inst, sop->src[0], 1)
+                            : read_sop_half(inst, sop->src[0], 0)};
+                    const bool dst_written = sop->dst.has_value() &&
+                                             sop->dst->kind == Operand::Kind::Scalar &&
+                                             sop->dst->code != kOperandNull;
+                    if (!wrexec && dst_written) {
+                        // A saveexec destination holds the mask found before
+                        // the combine; written first so EXEC keeps the new
+                        // value when the destination names EXEC itself.
+                        assign_saved_exec(inst, *sop->dst, saved_exec);
+                    }
+                    std::array<dxil::V, 2> computed{mod.I32(0), mod.I32(0)};
                     const dxil::V active =
-                        write_exec_mask(cur, inst, mask, save_mask_form(name));
+                        write_exec_mask(cur, inst, source, form, &computed);
+                    if (wrexec && dst_written) {
+                        std::array<dxil::V, 2> result{mod.I32(0), mod.I32(0)};
+                        const uint8_t dwords = std::min<uint8_t>(sop->dst->dwords, 2u);
+                        for (uint8_t h = 0; h < dwords; ++h) {
+                            if (h < mask_dwords) {
+                                result[h] = computed[h];
+                            } else {
+                                // A wave with one mask dword has no lanes in
+                                // the upper dword, so that half of the
+                                // computed mask meets an empty saved mask.
+                                result[h] = combine_exec_dword(
+                                    cur, mod.I32(0), source[h & 1u], form);
+                            }
+                        }
+                        assign_saved_exec(inst, *sop->dst, result);
+                    }
                     assign_scc_write(inst, active);
                 } else {
                     record_unsupported(name);
@@ -9825,7 +9893,7 @@ Status LiftRdna2ToDxil(
                         // A 64-bit compare writes a register pair, so both of its
                         // dwords take the mask.
                         if (name.rfind("v_cmpx_", 0) == 0) {
-                            write_exec_mask(cur, inst, mask, SaveMaskForm{});
+                            write_exec_mask(cur, inst, {mask, mask}, SaveMaskForm{});
                         } else {
                             for (const auto& [r, sv] : inst.writes) {
                                 val_map[sv] = mask;
@@ -9837,7 +9905,7 @@ Status LiftRdna2ToDxil(
                         // `exec` that follows sees that.  The compare narrows
                         // the mask that reaches it, so an if inside an if
                         // keeps the outer lanes.
-                        write_exec_mask(cur, inst, mask, SaveMaskForm{});
+                        write_exec_mask(cur, inst, {mask, mask}, SaveMaskForm{});
                     } else {
                         for (const auto& [r, sv] : inst.writes) {
                             val_map[sv] = mask;

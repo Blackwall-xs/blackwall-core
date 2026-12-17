@@ -43,11 +43,13 @@ using blackwall::TranslateXboxShaderToPc;
 using blackwall::UnsupportedOpcodePolicy;
 
 constexpr uint32_t kEndpgm = (0x17Fu << 23) | (1u << 16);
-constexpr uint32_t kSop1 = 0x17Du;
-// The two SOP1 forms the synthetic containers use as unlowered examples. Both
-// are named in the opcode table and neither has a DXIL lowering in the lifter.
-constexpr uint32_t kAndn1WrexecB32 = 0x046u;  // s_andn1_wrexec_b32
-constexpr uint32_t kAndn2WrexecB32 = 0x047u;  // s_andn2_wrexec_b32
+// The two MIMG forms the synthetic containers use as unlowered examples. Both
+// are named in the opcode table and neither has a DXIL lowering in the lifter;
+// the six scalar forms issue #571 lifted are no longer gaps, so the
+// multi-element image forms are the honest example, as in
+// test_i403_lifter_hardening and test_rdna2_alu_parity.
+constexpr uint32_t kImageLoadBy2 = 0x042u;  // image_load_by2
+constexpr uint32_t kImageLoadBy4 = 0x043u;  // image_load_by4
 
 void PushWord(std::vector<uint8_t>& code, uint32_t word) {
     for (int i = 0; i < 4; ++i) {
@@ -71,10 +73,13 @@ void PushExport(std::vector<uint8_t>& code, uint32_t target, uint32_t en, uint8_
                        (static_cast<uint32_t>(src3) << 24));
 }
 
-// `s_andn1_wrexec_b32`-shaped SOP1 instruction, the encoding the lifter's own
-// refusal test uses: opcode 0x17D, the form in bits 15:8, sdst in the low byte.
-void PushWrexecSop1(std::vector<uint8_t>& code, uint32_t form, uint8_t sdst) {
-    PushWord(code, (kSop1 << 23) | (form << 8) | (1u << 16) | sdst);
+// MIMG `image_load_by2`/`image_load_by4` instruction, the encoding the lifter's
+// own refusal tests use: opcode 0x3C in bits 31:26, the form in bits 24:18,
+// vaddr in 7:0 of the second word, vdata in 15:8, srsrc in 20:16.
+void PushMimg(std::vector<uint8_t>& code, uint32_t form, uint8_t vdata, uint8_t srsrc) {
+    PushWord(code, (0x3Cu << 26) | ((form & 0x7Fu) << 18) | (1u << 3) | (1u << 8));
+    PushWord(code, static_cast<uint32_t>(vdata) << 8 |
+                       ((static_cast<uint32_t>(srsrc) >> 2) & 0x1Fu) << 16);
 }
 
 // A pixel program that lowers whole: four moves, an MRT0 export and s_endpgm.
@@ -95,7 +100,7 @@ std::vector<uint8_t> Xs2Container(const std::vector<uint8_t>& code) {
 
 std::vector<uint8_t> OneUnloweredContainer() {
     std::vector<uint8_t> code;
-    PushWrexecSop1(code, kAndn1WrexecB32, 2u);
+    PushMimg(code, kImageLoadBy2, 4u, 8u);
     PushEndpgm(code);
     return Xs2Container(code);
 }
@@ -104,9 +109,9 @@ std::vector<uint8_t> TwoUnloweredContainer() {
     std::vector<uint8_t> code;
     // The later-sorting form first and one of them twice, so a result that is
     // not sorted or not deduplicated fails.
-    PushWrexecSop1(code, kAndn2WrexecB32, 2u);
-    PushWrexecSop1(code, kAndn1WrexecB32, 3u);
-    PushWrexecSop1(code, kAndn1WrexecB32, 4u);
+    PushMimg(code, kImageLoadBy4, 4u, 8u);
+    PushMimg(code, kImageLoadBy2, 4u, 8u);
+    PushMimg(code, kImageLoadBy2, 4u, 8u);
     PushEndpgm(code);
     return Xs2Container(code);
 }
@@ -196,7 +201,7 @@ void DiagnoseNamesTheFormInTheShimResult() {
     SX_REQUIRE(status.ok());
     SX_REQUIRE(result.pc_bytecode.size() >= 32u);
     SX_REQUIRE(result.unsupported_opcodes.size() == 1u);
-    SX_REQUIRE(result.unsupported_opcodes[0] == "s_andn1_wrexec_b32");
+    SX_REQUIRE(result.unsupported_opcodes[0] == "image_load_by2");
 
     blackwall::ShaderModuleInfo info{};
     SX_REQUIRE(blackwall::InspectShaderContainer(result.pc_bytecode, info).ok());
@@ -214,7 +219,7 @@ void DiagnoseNamesTheFormInTheShimResult() {
     ShaderTranslationResult again{};
     SX_REQUIRE(TranslateXboxShaderToPc(OneUnloweredContainer(), again).ok());
     SX_REQUIRE(again.unsupported_opcodes.size() == 1u);
-    SX_REQUIRE(again.unsupported_opcodes[0] == "s_andn1_wrexec_b32");
+    SX_REQUIRE(again.unsupported_opcodes[0] == "image_load_by2");
     const ShaderUnsupportedOpcodeCounters after_two =
         blackwall::GetShaderUnsupportedOpcodeCounters();
     SX_REQUIRE(after_two.diagnosed == 2u);
@@ -230,10 +235,10 @@ void RejectRefusesWithTheNamedForms() {
     const blackwall::Status status = TranslateXboxShaderToPc(OneUnloweredContainer(), refused);
     SX_REQUIRE(!status.ok());
     SX_REQUIRE(status.code == StatusCode::UnsupportedFormat);
-    SX_REQUIRE(status.message.find("s_andn1_wrexec_b32") != std::string::npos);
+    SX_REQUIRE(status.message.find("image_load_by2") != std::string::npos);
     SX_REQUIRE(refused.pc_bytecode.empty());
     SX_REQUIRE(refused.unsupported_opcodes.size() == 1u);
-    SX_REQUIRE(refused.unsupported_opcodes[0] == "s_andn1_wrexec_b32");
+    SX_REQUIRE(refused.unsupported_opcodes[0] == "image_load_by2");
     const ShaderUnsupportedOpcodeCounters after =
         blackwall::GetShaderUnsupportedOpcodeCounters();
     SX_REQUIRE(after.refused == 1u);
@@ -257,7 +262,7 @@ void RejectRefusesWithTheNamedForms() {
     ShaderTranslationResult diagnosed{};
     SX_REQUIRE(TranslateXboxShaderToPc(OneUnloweredContainer(), diagnosed).ok());
     SX_REQUIRE(diagnosed.unsupported_opcodes.size() == 1u);
-    SX_REQUIRE(diagnosed.unsupported_opcodes[0] == "s_andn1_wrexec_b32");
+    SX_REQUIRE(diagnosed.unsupported_opcodes[0] == "image_load_by2");
     const ShaderUnsupportedOpcodeCounters after_back =
         blackwall::GetShaderUnsupportedOpcodeCounters();
     SX_REQUIRE(after_back.refused == 1u);
@@ -287,8 +292,8 @@ void CleanAndMultipleForms() {
     ShaderTranslationResult many{};
     SX_REQUIRE(TranslateXboxShaderToPc(TwoUnloweredContainer(), many).ok());
     SX_REQUIRE(many.unsupported_opcodes.size() == 2u);
-    SX_REQUIRE(many.unsupported_opcodes[0] == "s_andn1_wrexec_b32");
-    SX_REQUIRE(many.unsupported_opcodes[1] == "s_andn2_wrexec_b32");
+    SX_REQUIRE(many.unsupported_opcodes[0] == "image_load_by2");
+    SX_REQUIRE(many.unsupported_opcodes[1] == "image_load_by4");
     Validates(many.pc_bytecode, "two unlowered forms under diagnose");
     counters = blackwall::GetShaderUnsupportedOpcodeCounters();
     SX_REQUIRE(counters.diagnosed == 1u);
@@ -311,7 +316,7 @@ void ThePolicyIsPartOfTheLiftKey() {
     ShaderTranslationResult first{};
     SX_REQUIRE(TranslateXboxShaderToPc(OneUnloweredContainer(), first, &cache).ok());
     SX_REQUIRE(first.unsupported_opcodes.size() == 1u);
-    SX_REQUIRE(first.unsupported_opcodes[0] == "s_andn1_wrexec_b32");
+    SX_REQUIRE(first.unsupported_opcodes[0] == "image_load_by2");
     SX_REQUIRE(cache.Stats().writes == 1u);
 
     // Under reject the same container is refused, not answered from the entry
@@ -322,10 +327,10 @@ void ThePolicyIsPartOfTheLiftKey() {
         TranslateXboxShaderToPc(OneUnloweredContainer(), refused, &cache);
     SX_REQUIRE(!status.ok());
     SX_REQUIRE(status.code == StatusCode::UnsupportedFormat);
-    SX_REQUIRE(status.message.find("s_andn1_wrexec_b32") != std::string::npos);
+    SX_REQUIRE(status.message.find("image_load_by2") != std::string::npos);
     SX_REQUIRE(refused.pc_bytecode.empty());
     SX_REQUIRE(refused.unsupported_opcodes.size() == 1u);
-    SX_REQUIRE(refused.unsupported_opcodes[0] == "s_andn1_wrexec_b32");
+    SX_REQUIRE(refused.unsupported_opcodes[0] == "image_load_by2");
 
     // A second diagnose translation of the same program is answered from the
     // in-memory cache: the module is the same one and the lift did not run
