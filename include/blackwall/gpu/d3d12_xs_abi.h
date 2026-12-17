@@ -749,8 +749,10 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     // 1 when the heap is served through a mirror, 0 when the host heap is the
     // console heap.
     uint32_t Mirrored;
-    // The slots the title asked for and the host slots the mirror has, which is
-    // smaller when the heap is pooled.
+    // The slots the title asked for, and the host slots the heap can place
+    // console descriptors in: for a mirrored heap the mirror's pool (the
+    // effective limit minus the reserved null slot), for a heap the host made
+    // whole its own slot count.
     uint32_t ConsoleSlots;
     uint32_t HostSlots;
     // Writes answered with a host slot, and the writes that reached the dirty

@@ -24,8 +24,8 @@ A row marked "exact `1`" accepts only that spelling: an absent, empty or other v
 | `BLACKWALL_D3D12X_EXTENDED_SLOTS` | off | A value starting with `1` turns on the console extended device and command-list slots. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_D3D12X_FORMAT_PARITY` | off | A value starting with `1` turns on cross-dimension SRV translation, console render-target stand-in formats and derived PSO rebuild. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_D3D12X_TRANSLATE` | off | A value starting with `1` turns on the console-to-PC D3D12.X translation layer. | `src/shims/d3d12_xs_shim.cpp` |
-| `BLACKWALL_DESCRIPTOR_HOST_LIMIT` | 1000000 | Host ceiling on a shader-visible heap, in descriptors; absent, empty, non-decimal or zero keeps 1000000, and the shim applies a floor of 64. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/descriptor_mirror.h`) |
-| `BLACKWALL_DESCRIPTOR_MIRROR` | off | Exact `1` arms the console descriptor heap mirror; any other value leaves it off. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/descriptor_mirror.h`) |
+| `BLACKWALL_DESCRIPTOR_HOST_LIMIT` | 1000000 | Host ceiling on a shader-visible heap, in descriptors; absent, empty, non-decimal or zero keeps 1000000, and the effective limit applies a floor of 64. It is probed once before the first pipeline is translated, and the probe logs one line `[Blackwall][view-heap] host_limit=<n> null_slot=<n> source=<env|default>`. The limit is a real ceiling at heap creation: a shader-visible CBV/SRV/UAV or sampler heap with more slots than the limit is built at the limit whether or not `BLACKWALL_DESCRIPTOR_MIRROR` is armed, its last slot (`limit - 1`) is reserved as the null slot (a null view, or a point sampler on a sampler heap) and the mirror pools only the `limit - 1` slots before it; a view index a shader computes past the limit is clamped to the null slot by the emitter, and the limit is folded into the lift cache key so changing the switch invalidates cached translations. | `src/gpu/descriptor_mirror.cpp`, `src/gpu/rdna2_lifter.cpp`, `src/gpu/shader_ir.cpp`, `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/descriptor_mirror.h`) |
+| `BLACKWALL_DESCRIPTOR_MIRROR` | off | Exact `1` arms the console descriptor heap mirror; any other value leaves it off. The mirror is still used with the switch off for the view-heap ceiling above and for the F65 adapter ceiling; with it off no other heap is pooled and no slot is tracked. | `src/shims/d3d12_xs_shim.cpp` (name in `include/blackwall/gpu/descriptor_mirror.h`) |
 | `BLACKWALL_DEVPROXY_WATCH` | off | A non-empty value not starting with `0` arms the device-proxy header watch; reports go to stderr. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_DISABLE_ECOQOS` | unset (throttling disabled) | Exact `0` restores the host's execution-speed throttling; unset or any other value keeps execution-speed throttling disabled. Timer-resolution throttling is suppressed independently. | `src/runtime/ecoqos.cpp` (name in `include/blackwall/runtime/ecoqos.h`) |
 | `BLACKWALL_DRED` | off | A value starting with `1` arms the expensive DRED breadcrumb-context capture; the base auto-breadcrumb and page-fault capture stays on regardless. | `src/gpu/dred_forensics.cpp`, published by `src/runtime/bounded_boot.cpp` |
@@ -172,6 +172,7 @@ Cache-affecting runner switches:
 
 - `BLACKWALL_D3D12X_FORMAT_PARITY`
 - `BLACKWALL_D3D12X_TRANSLATE`
+- `BLACKWALL_DESCRIPTOR_HOST_LIMIT`
 - `BLACKWALL_DXIL_PASSTHROUGH`
 - `BLACKWALL_EMULATE_MESH_SHADERS`
 - `BLACKWALL_GPU_BACKEND`

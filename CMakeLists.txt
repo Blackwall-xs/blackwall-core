@@ -1340,6 +1340,10 @@ if(WIN32)
 endif()
 blackwall_add_test(test_d3d12_descriptor_mirror tests/test_d3d12_descriptor_mirror.cpp)
 blackwall_enable_warnings(test_d3d12_descriptor_mirror)
+# Issue #531: the view-heap limit probe, the null-slot clamp of computed view
+# indices and the limit field in the lift cache key.
+blackwall_add_test(test_i531_view_heap_clamp tests/test_i531_view_heap_clamp.cpp)
+blackwall_enable_warnings(test_i531_view_heap_clamp)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
 blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)

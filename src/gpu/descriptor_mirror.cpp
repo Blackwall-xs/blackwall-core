@@ -4,7 +4,9 @@
 #include "blackwall/gpu/descriptor_mirror.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
+#include <string>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -36,20 +38,155 @@ uint32_t TrailingZeroes(uint64_t value) noexcept {
 
 }  // namespace
 
+namespace {
+
+// Issue #531: one reading of a published limit value, shared by
+// `HostDescriptorLimitFromValue` and the probe's `from_environment` answer so
+// the two cannot call one string differently. True only for a non-empty run of
+// decimal digits that is neither zero nor past 32 bits; anything else leaves
+// the default in place, exactly as an absent value does.
+bool ParseDescriptorLimit(const char* value, uint32_t& out) noexcept {
+    if (value == nullptr || value[0] == '\0') return false;
+    uint64_t parsed = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
+        if (parsed > 0xFFFFFFFFull) return false;
+    }
+    if (parsed == 0) return false;
+    out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+}  // namespace
+
 bool DescriptorMirrorSwitchIsOn(const char* value) {
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
 uint32_t HostDescriptorLimitFromValue(const char* value) {
-    if (value == nullptr || value[0] == '\0') return kDefaultHostDescriptorLimit;
-    uint64_t parsed = 0;
-    for (const char* p = value; *p != '\0'; ++p) {
-        if (*p < '0' || *p > '9') return kDefaultHostDescriptorLimit;
-        parsed = parsed * 10u + static_cast<uint64_t>(*p - '0');
-        if (parsed > 0xFFFFFFFFull) return kDefaultHostDescriptorLimit;
+    uint32_t limit = 0;
+    return ParseDescriptorLimit(value, limit) ? limit : kDefaultHostDescriptorLimit;
+}
+
+namespace {
+
+// Issue #531: the process probe. It is resolved once, before the first
+// pipeline is translated, and every consumer reads the same recorded answer.
+std::mutex g_view_heap_probe_mutex;
+DescriptorViewHeapLimit g_view_heap_probe;
+bool g_view_heap_probed = false;
+
+DescriptorViewHeapLimit ResolveFromEnvironment() {
+    const std::string name(kDescriptorHostLimitEnvVar);
+#if defined(_MSC_VER)
+    // `_dupenv_s` is the spelling this translation unit's /W4 answers; the
+    // buffer it hands back is the caller's to free.
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, name.c_str()) != 0) value = nullptr;
+    const DescriptorViewHeapLimit resolved = ResolveDescriptorViewHeapLimit(value);
+    std::free(value);
+    return resolved;
+#else
+    return ResolveDescriptorViewHeapLimit(std::getenv(name.c_str()));
+#endif
+}
+
+void LogViewHeapLimit(const DescriptorViewHeapLimit& resolved) {
+    const std::string line = DescriptorViewHeapLimitLine(resolved);
+    std::fprintf(stderr, "%s\n", line.c_str());
+    std::fflush(stderr);
+}
+
+}  // namespace
+
+uint32_t EffectiveHostDescriptorLimit(const char* value) noexcept {
+    const uint32_t published = HostDescriptorLimitFromValue(value);
+    return published < kMinHostDescriptorPool ? kMinHostDescriptorPool : published;
+}
+
+DescriptorViewHeapLimit ResolveDescriptorViewHeapLimit(const char* published) noexcept {
+    DescriptorViewHeapLimit resolved;
+    resolved.limit = EffectiveHostDescriptorLimit(published);
+    resolved.null_slot = DescriptorNullSlotOf(resolved.limit);
+    uint32_t unused = 0;
+    resolved.from_environment = ParseDescriptorLimit(published, unused);
+    return resolved;
+}
+
+ConsoleDescriptorHeapPlan PlanConsoleDescriptorHeap(uint32_t console_descriptors,
+                                                    bool shader_visible,
+                                                    bool view_or_sampler_heap,
+                                                    bool mirror_armed,
+                                                    uint32_t effective_limit,
+                                                    uint32_t adapter_ceiling) noexcept {
+    ConsoleDescriptorHeapPlan plan;
+    const uint32_t limit = effective_limit < kMinHostDescriptorPool
+                               ? kMinHostDescriptorPool
+                               : effective_limit;
+    // Only a shader-visible CBV/SRV/UAV or sampler heap is ever named by a root
+    // table, so only those two kinds are mirrored or held to the limit ceiling.
+    if (view_or_sampler_heap) {
+        plan.limit_ceiling = shader_visible && console_descriptors > limit;
+        plan.switch_mirror = mirror_armed && console_descriptors > limit;
+        plan.adapter_ceiling = adapter_ceiling != 0u && console_descriptors > adapter_ceiling;
+        plan.mirrored = plan.limit_ceiling || plan.switch_mirror || plan.adapter_ceiling;
     }
-    if (parsed == 0) return kDefaultHostDescriptorLimit;
-    return static_cast<uint32_t>(parsed);
+    if (plan.mirrored) {
+        plan.host_descriptors = limit;
+        plan.null_slot = DescriptorNullSlotOf(limit);
+        // The null slot is kept out of the pool: the mirror may hand out only
+        // the slots before it, never the slot the clamp redirects to.
+        plan.pool_slots = plan.null_slot;
+    } else {
+        plan.host_descriptors = console_descriptors;
+    }
+    return plan;
+}
+
+std::string DescriptorViewHeapLimitLine(const DescriptorViewHeapLimit& resolved) {
+    std::string line("[Blackwall][view-heap] host_limit=");
+    line += std::to_string(resolved.limit);
+    line += " null_slot=";
+    line += std::to_string(resolved.null_slot);
+    line += resolved.from_environment ? " source=env" : " source=default";
+    return line;
+}
+
+DescriptorViewHeapLimit ProbedDescriptorViewHeapLimit() {
+    DescriptorViewHeapLimit resolved;
+    bool log_line = false;
+    {
+        std::lock_guard<std::mutex> lock(g_view_heap_probe_mutex);
+        if (!g_view_heap_probed) {
+            g_view_heap_probe = ResolveFromEnvironment();
+            g_view_heap_probed = true;
+            log_line = true;
+        }
+        resolved = g_view_heap_probe;
+    }
+    // The log is written with the probe mutex released: a blocked stderr must
+    // not hold up every lift thread that is waiting on the recorded answer.
+    if (log_line) LogViewHeapLimit(resolved);
+    return resolved;
+}
+
+DescriptorViewHeapLimit ReprobeDescriptorViewHeapLimit() {
+    DescriptorViewHeapLimit resolved;
+    {
+        std::lock_guard<std::mutex> lock(g_view_heap_probe_mutex);
+        g_view_heap_probe = ResolveFromEnvironment();
+        g_view_heap_probed = true;
+        resolved = g_view_heap_probe;
+    }
+    LogViewHeapLimit(resolved);
+    return resolved;
+}
+
+uint32_t ClampViewIndexToNullSlot(uint32_t index, uint32_t limit) noexcept {
+    const uint32_t null_slot = DescriptorNullSlotOf(limit);
+    return index < null_slot ? index : null_slot;
 }
 // ---------------------------------------------------------------------------
 // DescriptorStagingRing

@@ -521,7 +521,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_D3D12X_EXTENDED_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_FORMAT_PARITY", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_D3D12X_TRANSLATE", WarmEnvCacheClass::kCacheAffecting},
-        {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #531 folds the probed view-heap limit into the lift cache key, so
+        // changing this switch invalidates cached translations.
+        {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DESCRIPTOR_MIRROR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DEVPROXY_WATCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DISABLE_ECOQOS", WarmEnvCacheClass::kRuntimeOnly},

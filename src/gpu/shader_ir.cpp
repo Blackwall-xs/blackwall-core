@@ -3,6 +3,7 @@
 
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
+#include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -758,6 +759,11 @@ Status TranslateXboxShaderToPc(
     const ShaderStageMetadata* stage_metadata,
     const std::vector<rdna2::ExtraOutputRow>* extra_outputs) {
     out_result = ShaderTranslationResult{};
+    // Issue #531: the host view-heap limit is probed before the first pipeline
+    // is translated, because a lifted module carries the clamp it was built
+    // with. The probe resolves once per process and logs one line naming the
+    // effective limit; every later translation reads the recorded answer.
+    (void)gpu::ProbedDescriptorViewHeapLimit();
     Status st = InspectShaderContainer(xbox_bytecode, out_result.source_info);
     if (!st.ok()) {
         return st;
