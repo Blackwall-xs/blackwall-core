@@ -161,8 +161,8 @@ void PartialCoverageCountsMissAndCorrupt() {
     // Each corrupted/missing blob named once, deduplicated.
     SX_REQUIRE(report.missing_or_corrupt.size() == 2u);
     SX_REQUIRE(std::set<std::string>(report.missing_or_corrupt.begin(),
-                                     report.missing_or_corrupt.end()) ==
-               report.missing_or_corrupt);
+                                     report.missing_or_corrupt.end()).size() ==
+               report.missing_or_corrupt.size());
 }
 
 void EmptyCoverage() {
