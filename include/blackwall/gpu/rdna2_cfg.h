@@ -91,4 +91,11 @@ struct ControlFlow {
 /// reason rather than a module the DXIL validator later rejects.
 Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flow);
 
+/// Whether `loop` is literal-counted (issue #527): one back edge, a scalar
+/// header phi the latch advances by a constant, and a scalar compare of that
+/// counter against a loop-invariant constant whose result drives a branch that
+/// leaves the loop.  Such a loop has its own finite exit, so the lift leaves it
+/// off the stage-scaled cap; every other loop stays capped as before.
+bool LoopIsLiteralCounted(const IrProgram& program, const LoopRegion& loop);
+
 }  // namespace blackwall::rdna2

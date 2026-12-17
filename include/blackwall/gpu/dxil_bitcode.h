@@ -218,6 +218,24 @@ public:
     /// on a module the first one finished reports 0.
     size_t Optimize();
 
+    /// Issue #527: the loop-shape normalizer, run behind the default-off
+    /// BLACKWALL_LOOP_SHAPE switch.  It gives the module one return block (a
+    /// block whose terminator is Ret, reached by Branch from every former early
+    /// exit), one latch per natural loop (a single block that branches to the
+    /// header, joining the values the old latches supplied) and one exit block
+    /// per natural loop (a single block that dispatches back to the loop's old
+    /// exit targets).  The values the module computes and its effects are
+    /// unchanged.  Returns how many changes it made; a second call reports 0.
+    /// `report`, when given, is filled with the shape the module has after the
+    /// pass last ran.
+    struct LoopShapeReport {
+        uint32_t return_blocks = 0;
+        uint32_t loops = 0;
+        uint32_t loops_with_multiple_latches = 0;
+        uint32_t loops_with_multiple_exits = 0;
+    };
+    size_t NormalizeLoopShape(LoopShapeReport* report = nullptr);
+
     /// Whether the module carries a function declaration (a body-less
     /// function) with this exact name.  Diagnostics for the sweep's tests, in
     /// the same spirit as the instruction and block counts.

@@ -5,9 +5,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 namespace blackwall {
 
@@ -66,5 +68,40 @@ private:
     uint32_t refused_ = 0;
     bool bound_hit_ = false;
 };
+
+// Issue #527: the host loop-cap report sink.  Opt-in through
+// BLACKWALL_LOOP_REPORT=1 (read by the lifter), a lift records the program's
+// code digest and the indices of the loops whose emitted guard can leave at the
+// stage-scaled cap.  Each program is stored and named once; a second lift of
+// the same program is a no-op, so a boot's report is one line per program.
+class LoopCapReportSink {
+public:
+    LoopCapReportSink() = default;
+    ~LoopCapReportSink() = default;
+
+    LoopCapReportSink(const LoopCapReportSink&) = delete;
+    LoopCapReportSink& operator=(const LoopCapReportSink&) = delete;
+
+    // Records the capped loop indices of one program.  Returns true the first
+    // time `program_hash` is recorded, false when the program was already
+    // reported (its stored loop list is left as it was).
+    bool Record(uint64_t program_hash, const std::vector<uint32_t>& loop_indices);
+
+    // How many distinct programs were recorded, and the total loop entries.
+    uint32_t programs() const noexcept;
+    uint32_t entries() const noexcept;
+    bool Reported(uint64_t program_hash) const;
+    std::vector<uint32_t> LoopsOf(uint64_t program_hash) const;
+
+private:
+    mutable std::mutex mutex_;
+    std::map<uint64_t, std::vector<uint32_t>> programs_;
+    uint32_t entries_ = 0;
+};
+
+// One report line for a program: the program hash in sixteen lowercase hex
+// digits followed by each capped loop index, sorted and comma separated.
+std::string FormatLoopCapReportLine(uint64_t program_hash,
+                                    const std::vector<uint32_t>& loop_indices);
 
 }  // namespace blackwall

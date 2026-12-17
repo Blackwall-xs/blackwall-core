@@ -305,6 +305,33 @@ std::vector<uint8_t> SelfLatchLoopCode() {
     return a.code;
 }
 
+/// A loop whose counter is compared against a value the program never states
+/// as a constant: the comparison operand is a scalar input register.  Nothing
+/// proves the iteration count finite, so the loop must keep its stage-scaled
+/// guard (issue #527).
+///
+///   s0 = 0
+/// header: scc = (s0 < s1); if (!scc) goto exit
+///   v0 = s1
+///   s0 += 1; goto header
+/// exit:  exp mrt0, v0
+std::vector<uint8_t> NonLiteralLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));       // s0 = 0
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 1u);            // scc = s0 < s1, s1 is an input
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.vop1(kVop1MovB32, 0u, 1u);              // v0 = s1
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));   // s0 += 1
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
 /// The same folding loop as `FoldedConditionLoopCode`, written for a compute
 /// kernel: there is no pixel export to carry the body's value, so the shape that
 /// reaches the optimizer is the loop alone, and the guard's abort arm returns
@@ -612,6 +639,18 @@ void SetEntryPhiSwitch(const char* value) {
         unsetenv(blackwall::rdna2::kEntryPhiWiringEnvVar);
     } else {
         setenv(blackwall::rdna2::kEntryPhiWiringEnvVar, value, 1);
+    }
+#endif
+}
+
+void SetEnvSwitch(const char* name, const char* value) {
+#if defined(_MSC_VER)
+    _putenv_s(name, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
     }
 #endif
 }
@@ -1534,29 +1573,115 @@ int main() {
         std::vector<uint8_t> module;
         SX_CHECK(LiftRdna2ToDxil(PixelProgram(folded), module, LiftOptions{}, &folded_report).ok());
         SX_CHECK(folded_report.loop_guards == 1u);
+        SX_CHECK(folded_report.loop_literal_exempt == 0u);
         // Compared against the policy's own answer, not the table's, so a run
         // that sets the startup override still sees what the emitter used.
         SX_CHECK(folded_report.loop_counter_cap > 0u);
         SX_CHECK(folded_report.loop_counter_cap ==
                  blackwall::rdna2::LoopCounterCap(HwStage::Ps));
         SX_CHECK(LiftRdna2ToDxil(PixelProgram(nested), module, LiftOptions{}, &nested_report).ok());
-        SX_CHECK(nested_report.loop_guards == 2u);
+        // Issue #527: the outer loop counts to a literal and is exempt; the
+        // inner loop's counter is never advanced, so it stays capped.
+        SX_CHECK(nested_report.loop_guards == 1u);
+        SX_CHECK(nested_report.loop_literal_exempt == 1u);
         SX_CHECK(nested_report.loop_counter_cap ==
                  blackwall::rdna2::LoopCounterCap(HwStage::Ps));
 
-        // A loop that leaves on its own condition is bounded as well: the guard
-        // is not a repair for the folded shapes alone, it is the edge every
-        // natural loop the structuring names carries.
+        // A loop that leaves on a scalar compare of its counter against a
+        // constant, with the counter advanced by a constant on the back edge,
+        // is literal-counted and exempt from the cap (issue #527).
         LiftReport continue_report;
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(ContinueLoopCode()), module, LiftOptions{},
-                                 &continue_report)
+        std::vector<uint8_t> continue_module;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(ContinueLoopCode()), continue_module,
+                                 LiftOptions{}, &continue_report)
                      .ok());
-        SX_CHECK(continue_report.loop_guards == 1u);
+        SX_CHECK(continue_report.loop_guards == 0u);
+        SX_CHECK(continue_report.loop_literal_exempt == 1u);
+        SX_CHECK(ModuleValidates(continue_module, "a literal-counted loop"));
         LiftReport self_latch_report;
-        SX_CHECK(LiftRdna2ToDxil(PixelProgram(self_latch), module, LiftOptions{},
+        std::vector<uint8_t> self_latch_module;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(self_latch), self_latch_module, LiftOptions{},
                                  &self_latch_report)
                      .ok());
-        SX_CHECK(self_latch_report.loop_guards == 1u);
+        SX_CHECK(self_latch_report.loop_guards == 0u);
+        SX_CHECK(self_latch_report.loop_literal_exempt == 1u);
+        SX_CHECK(ModuleValidates(self_latch_module, "a literal-counted self-latch loop"));
+        // A compare against a value that is not a constant is not a literal
+        // count, so the loop keeps its guard.
+        LiftReport non_literal_report;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(NonLiteralLoopCode()), module, LiftOptions{},
+                                 &non_literal_report)
+                     .ok());
+        SX_CHECK(non_literal_report.loop_guards == 1u);
+        SX_CHECK(non_literal_report.loop_literal_exempt == 0u);
+        SX_CHECK(LiftValidates(NonLiteralLoopCode(), "a non-literal loop"));
+
+        // Issue #527: the report and loop-shape switches are read fresh, are
+        // part of the lift key, and leave the default lift unchanged.
+        {
+            const auto key_without = blackwall::rdna2::MakeLiftKey(
+                PixelProgram(NonLiteralLoopCode()), LiftOptions{}, 0);
+            SetEnvSwitch(blackwall::rdna2::kLoopReportEnvVar, "1");
+            const auto key_report = blackwall::rdna2::MakeLiftKey(
+                PixelProgram(NonLiteralLoopCode()), LiftOptions{}, 0);
+            SetEnvSwitch(blackwall::rdna2::kLoopReportEnvVar, nullptr);
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, "1");
+            const auto key_shape = blackwall::rdna2::MakeLiftKey(
+                PixelProgram(NonLiteralLoopCode()), LiftOptions{}, 0);
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, nullptr);
+            SetEnvSwitch("BLACKWALL_LOOP_COUNTER_CAP", "4096");
+            const auto key_cap = blackwall::rdna2::MakeLiftKey(
+                PixelProgram(NonLiteralLoopCode()), LiftOptions{}, 0);
+            SetEnvSwitch("BLACKWALL_LOOP_COUNTER_CAP", nullptr);
+            const auto key_after = blackwall::rdna2::MakeLiftKey(
+                PixelProgram(NonLiteralLoopCode()), LiftOptions{}, 0);
+            SX_CHECK(key_without.options_digest != key_report.options_digest);
+            SX_CHECK(key_without.options_digest != key_shape.options_digest);
+            SX_CHECK(key_without.options_digest != key_cap.options_digest);
+            SX_CHECK(key_without.options_digest == key_after.options_digest);
+
+            // Switch on: the loop-shape normalizer changes the module and the
+            // result still validates.
+            LiftOptions unoptimized = UnoptimizedLift();
+            LiftReport shape_report;
+            std::vector<uint8_t> shaped;
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, "1");
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(NonLiteralLoopCode()), shaped, unoptimized,
+                                     &shape_report)
+                         .ok());
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, nullptr);
+            std::vector<uint8_t> plain;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(NonLiteralLoopCode()), plain, unoptimized)
+                         .ok());
+            SX_CHECK(shaped != plain);
+            SX_CHECK(ModuleValidates(shaped, "the loop-shape normalizer on"));
+            SX_CHECK(ModuleValidates(plain, "the loop-shape normalizer off"));
+            // The same switch over lifted modules with optimizer on: a counted
+            // loop, a folded-condition loop and a self-latch loop keep
+            // validating once the normalizer has rewritten their blocks.
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, "1");
+            std::vector<uint8_t> shaped_counted;
+            std::vector<uint8_t> shaped_folded;
+            std::vector<uint8_t> shaped_self;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(ContinueLoopCode()), shaped_counted).ok());
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(FoldedConditionLoopCode()), shaped_folded).ok());
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(SelfLatchLoopCode()), shaped_self).ok());
+            SetEnvSwitch(blackwall::rdna2::kLoopShapeEnvVar, nullptr);
+            SX_CHECK(ModuleValidates(shaped_counted, "shape switch on, counted loop"));
+            SX_CHECK(ModuleValidates(shaped_folded, "shape switch on, folded loop"));
+            SX_CHECK(ModuleValidates(shaped_self, "shape switch on, self-latch loop"));
+
+            // Report on: the host sink records the program and the module is
+            // unchanged by the report.
+            std::vector<uint8_t> reported;
+            SetEnvSwitch(blackwall::rdna2::kLoopReportEnvVar, "1");
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(NonLiteralLoopCode()), reported,
+                                     UnoptimizedLift())
+                         .ok());
+            SetEnvSwitch(blackwall::rdna2::kLoopReportEnvVar, nullptr);
+            SX_CHECK(reported == plain);
+            SX_CHECK(ModuleValidates(reported, "the loop report switch on"));
+        }
 
         // The same bound on a compute kernel, at the compute stage's own cap: the
         // guard is emitted per stage, not once per lift.
@@ -1566,6 +1691,7 @@ int main() {
                                  LiftOptions{}, &compute_report)
                      .ok());
         SX_CHECK(compute_report.loop_guards == 1u);
+        SX_CHECK(compute_report.loop_literal_exempt == 0u);
         SX_CHECK(compute_report.loop_counter_cap ==
                  blackwall::rdna2::LoopCounterCap(HwStage::Cs));
         // No stage ordering is asserted on the policy answer here: it applies the
