@@ -18,12 +18,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
+#include <vector>
 
 #include <d3d12.h>
 
 #include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/shader_ir.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -890,6 +893,11 @@ int TestBulkDescriptorCopyThroughMirror() {
 
     SX_CHECK_EQ(CallComSlot(heap, kComSlotRelease), 0);
     SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
+    // The device is released here so no live device is left in the process
+    // when the typed-null test below enables the debug layer: enabling it while
+    // another device is alive makes the next WARP creation fail with
+    // DXGI_ERROR_DEVICE_REMOVED.
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     return 0;
 }
 
@@ -928,9 +936,9 @@ int TestMirroredComDescriptorHeap() {
     SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(heap, &stats), 0);
     SX_CHECK_EQ(stats.Mirrored, 1u);
     SX_CHECK_EQ(stats.ConsoleSlots, 200u);
-    // Issue #531: the 64-slot host heap keeps its last slot as the null slot,
-    // so the mirror pools the 63 slots before it.
-    SX_CHECK_EQ(stats.HostSlots, 63u);
+    // Issue #531 and #583: the 64-slot host heap keeps its top five slots as
+    // the typed null bank, so the mirror pools the 59 slots before it.
+    SX_CHECK_EQ(stats.HostSlots, 59u);
     SX_CHECK_EQ(stats.Writes, 0ull);
 
     // GetDesc answers the console's description and not the host heap's.
@@ -1089,6 +1097,265 @@ int TestOversizedBufferSrvIsSanitized() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #583: the per-slot kind side table and the typed null bank, live on
+// WARP, with the host debug layer requested through the shim device path.
+// ---------------------------------------------------------------------------
+//
+// A mirrored heap is created at the 64-slot limit the environment publishes and
+// five console descriptors are written at console slots the host pool does not
+// have directly: a null CBV, a null SRV, a float UAV, a uint UAV and a raw UAV.
+// The mirror's side table records each kind (KindUpdates), a fill past the pool
+// recycles slots and reports the stale kinds cleared with them (KindClears).
+// The typed null SRV at console slot 1 is then bound as a one-entry root SRV
+// table and read by a real compute shader on WARP.
+//
+// Debug layer: the test asks the host for the debug layer (D3D12GetDebugInterface
+// then EnableDebugLayer) before the synthetic device exists and passes
+// ProcessDebugFlags = 1 so the shim device path forwards the same request to
+// D3D12Backend::Initialize. The device then exposes an ID3D12InfoQueue, and the
+// assertion below fails on any stored error or corruption message caused by the
+// typed null read. Only on a host where D3D12GetDebugInterface fails (the
+// Graphics Tools debug layer is not installed) does the test skip the
+// assertion, and it prints the HRESULT. The debug layer is enabled for this
+// last test alone, after the earlier tests have finished: once enabled it stays
+// on for the whole process, and enabling it while another device is alive makes
+// the next WARP creation fail with DXGI_ERROR_DEVICE_REMOVED.
+int TestTypedNullBankAndSideTable() {
+    // Ask for the debug layer before any device is created in this process.
+    HRESULT debug_hr = E_FAIL;
+    bool debug_requested = false;
+    {
+        ID3D12Debug* debug_ctrl = nullptr;
+        debug_hr = D3D12GetDebugInterface(IID_PPV_ARGS(&debug_ctrl));
+        if (SUCCEEDED(debug_hr) && debug_ctrl != nullptr) {
+            debug_ctrl->EnableDebugLayer();
+            debug_ctrl->Release();
+            debug_requested = true;
+        } else if (debug_ctrl != nullptr) {
+            debug_ctrl->Release();
+        }
+        if (!debug_requested) {
+            std::cerr << "[test_d3d12_console_descriptor] debug layer unavailable: "
+                         "D3D12GetDebugInterface returned 0x"
+                      << std::hex << static_cast<unsigned long>(debug_hr) << std::dec
+                      << " (Graphics Tools debug layer not installed on this host); the "
+                         "typed null read runs on WARP without the debug-error assertion\n";
+        }
+    }
+
+    uint64_t device = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    params.ProcessDebugFlags = debug_requested ? D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG : 0u;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
+    SX_CHECK(device != 0);
+
+    void* native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native), 0);
+    SX_CHECK(native != nullptr);
+    auto* native_device = static_cast<ID3D12Device*>(native);
+
+    // The debug layer's queue is drained after creation so only messages this
+    // test causes are judged. When the debug layer was requested the queue must
+    // be there: its absence is a failure, not a skip.
+    ID3D12InfoQueue* info_queue = nullptr;
+    const bool info_queue_present =
+        SUCCEEDED(native_device->QueryInterface(IID_PPV_ARGS(&info_queue))) && info_queue != nullptr;
+    if (debug_requested && !info_queue_present) {
+        std::cerr << "[test_d3d12_console_descriptor] FAILED: the debug layer was enabled "
+                     "but the device exposes no ID3D12InfoQueue\n";
+        return 1;
+    }
+    if (info_queue != nullptr) {
+        info_queue->ClearStoredMessages();
+    }
+
+    D3D12XBOX_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = 200;
+    heap_desc.ShaderVisible = 1;
+    uint64_t heap = 0;
+    SX_CHECK_EQ(D3D12XboxCreateDescriptorHeap(device, &heap_desc, &heap), 0);
+
+    // A null CBV (kind 3), a null SRV (kind 1, R32_UINT buffer), a float UAV
+    // (kind 2, R32_FLOAT buffer), a uint UAV and a raw UAV (kind 2, R32_TYPELESS
+    // raw buffer). The addresses are not registered with the runner, so each
+    // view is a null descriptor of the declared type and kind.
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 3u, 0x50000000ull, 512u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(device, heap, 0u, raw, sizeof(raw), 0u,
+                                                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 512u),
+                    0);
+    }
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 1u, 0x60000000ull, 1024u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(device, heap, 1u, raw, sizeof(raw),
+                                                    42u /* DXGI_FORMAT_R32_UINT */,
+                                                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
+                    0);
+    }
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 2u, 0x70000000ull, 1024u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(device, heap, 2u, raw, sizeof(raw),
+                                                    41u /* DXGI_FORMAT_R32_FLOAT */,
+                                                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
+                    0);
+    }
+    {
+        uint8_t raw[32] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 2u, 0x71000000ull, 1024u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(device, heap, 3u, raw, sizeof(raw),
+                                                    42u /* DXGI_FORMAT_R32_UINT */,
+                                                    D3D12XBOX_CONSOLE_VIEW_BUFFER, 0u, 1024u),
+                    0);
+    }
+    {
+        uint8_t raw[64] = {};
+        BuildConsoleDescriptor(raw, sizeof(raw), 2u, 0x80000000ull, 4096u);
+        SX_CHECK_EQ(D3D12XboxWriteConsoleDescriptor(device, heap, 4u, raw, sizeof(raw), 0u,
+                                                    D3D12XBOX_CONSOLE_VIEW_RAW_BUFFER, 0u, 4096u),
+                    0);
+    }
+
+    // The typed null SRV at console slot 1 is read through a one-entry root SRV
+    // table on a real compute shader.
+    std::vector<D3D12XBOX_ROOT_PARAMETER_DESC> root_params;
+    {
+        D3D12XBOX_ROOT_PARAMETER_DESC table{};
+        table.Kind = D3D12XBOX_ROOT_PARAMETER_KIND_TABLE;
+        table.ShaderRegister = 0u;
+        table.RangeType = D3D12XBOX_DESCRIPTOR_RANGE_SRV;
+        table.HeapType = D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        table.BaseDescriptor = 0u;
+        table.NumDescriptors = 1u;
+        root_params.push_back(table);
+        D3D12XBOX_ROOT_PARAMETER_DESC uav{};
+        uav.Kind = D3D12XBOX_ROOT_PARAMETER_KIND_UAV;
+        uav.ShaderRegister = 0u;
+        uav.NumDescriptors = 0u;
+        root_params.push_back(uav);
+    }
+    D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC sig_desc{};
+    sig_desc.NumParameters = static_cast<uint32_t>(root_params.size());
+    sig_desc.Parameters = root_params.data();
+    uint64_t rs = 0;
+    SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(device, &sig_desc, &rs), 0);
+    SX_CHECK(rs != 0);
+
+    const std::string cs_src = R"(
+        Buffer<uint> Data : register(t0);
+        RWByteAddressBuffer Out : register(u0);
+        [numthreads(4, 1, 1)]
+        void main(uint3 tid : SV_DispatchThreadID) {
+            uint v = Data[tid.x];
+            Out.Store(tid.x * 4u, v);
+        }
+    )";
+    std::vector<uint8_t> cs_dxbc;
+    const blackwall::Status compiled =
+        blackwall::CompileHlslToDxbc(cs_src, "main", "cs_5_1", cs_dxbc);
+    SX_CHECK(compiled.ok());
+    D3D12XBOX_COMPUTE_PSO_DESC pso_desc{};
+    pso_desc.RootSignatureHandle = rs;
+    pso_desc.CS = {cs_dxbc.data(), cs_dxbc.size()};
+    uint64_t pso = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &pso_desc, &pso), 0);
+
+    SX_CHECK_EQ(D3D12XboxSetRootTable(device, rs, 0u, heap, 1u, 1u), 0);
+    uint32_t out[4] = {0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu};
+    SX_CHECK_EQ(D3D12XboxDispatchCompute(device, pso, 1u, 1u, 1u, nullptr, 0u, out,
+                                         sizeof(out)),
+                0);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        SX_CHECK_EQ(out[i], 0u);
+    }
+
+    if (info_queue != nullptr) {
+        const UINT64 stored = info_queue->GetNumStoredMessages();
+        uint32_t errors = 0;
+        for (UINT64 i = 0; i < stored; ++i) {
+            SIZE_T length = 0;
+            if (FAILED(info_queue->GetMessage(i, nullptr, &length)) || length == 0) continue;
+            std::vector<char> bytes(length);
+            auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+            if (FAILED(info_queue->GetMessage(i, message, &length))) continue;
+            if (message->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
+                message->Severity == D3D12_MESSAGE_SEVERITY_ERROR) {
+                ++errors;
+                std::cerr << "[test_d3d12_console_descriptor] debug layer error: "
+                          << (message->pDescription ? message->pDescription : "") << "\n";
+            }
+        }
+        if (errors != 0u) {
+            info_queue->Release();
+            std::cerr << "[test_d3d12_console_descriptor] FAILED: debug layer stored "
+                      << errors << " error or corruption message(s) for the typed null read\n";
+            return 1;
+        }
+        std::cout << "[test_d3d12_console_descriptor] debug layer on: "
+                  << stored << " stored message(s) drained, 0 error or corruption\n";
+    }
+    if (info_queue != nullptr) info_queue->Release();
+
+    SX_CHECK_EQ(D3D12XboxDestroyPipelineState(device, pso), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(device, heap), 0);
+
+    // The mirror's side table on a COM mirrored heap: the stats export reads
+    // KindUpdates and KindClears for a heap the guest device made. Five kinds are
+    // written, then the fill past the 59-slot pool recycles slots and clears
+    // their stale kinds.
+    {
+        void* guest_device = nullptr;
+        SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+        SX_CHECK(guest_device != nullptr);
+        D3D12_DESCRIPTOR_HEAP_DESC com_heap_desc{};
+        com_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        com_heap_desc.NumDescriptors = 200;
+        com_heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        void* com_heap = nullptr;
+        SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateDescriptorHeap,
+                                reinterpret_cast<uintptr_t>(&com_heap_desc), uintptr_t{0},
+                                reinterpret_cast<uintptr_t>(&com_heap)),
+                    0);
+        SX_CHECK(com_heap != nullptr);
+        const uintptr_t cpu_start =
+            static_cast<uintptr_t>(CallComSlot(com_heap, kHeapSlotGetCPUStart));
+        const uintptr_t increment = static_cast<uintptr_t>(
+            CallComSlot(guest_device, kDeviceSlotGetDescriptorIncrement,
+                        static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)));
+        SX_CHECK(cpu_start != 0);
+        SX_CHECK(increment != 0);
+        D3D12_SHADER_RESOURCE_VIEW_DESC null_srv{};
+        null_srv.Format = DXGI_FORMAT_R32_UINT;
+        null_srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        null_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        null_srv.Buffer.NumElements = 0;
+        for (uint32_t slot = 0u; slot < 80u; ++slot) {
+            SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateShaderResourceView,
+                                    uintptr_t{0}, reinterpret_cast<uintptr_t>(&null_srv),
+                                    cpu_start + slot * increment),
+                        0);
+        }
+        D3D12XBOX_DESCRIPTOR_MIRROR_STATS stats{};
+        SX_CHECK_EQ(D3D12XboxGetGuestDescriptorHeapMirrorStats(com_heap, &stats), 0);
+        SX_CHECK_EQ(stats.Mirrored, 1u);
+        SX_CHECK_EQ(stats.HostSlots, 59u);
+        SX_CHECK_EQ(stats.KindUpdates, 80ull);
+        SX_CHECK(stats.Evictions > 0ull);
+        SX_CHECK(stats.KindClears > 0ull);
+        SX_CHECK_EQ(CallComSlot(com_heap, kComSlotRelease), 0);
+        SX_CHECK_EQ(CallComSlot(guest_device, kComSlotRelease), 0);
+    }
+
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1108,6 +1375,7 @@ int main() {
     if (TestMirroredComDescriptorHeap() != 0) return 1;
     if (TestBulkDescriptorCopyThroughMirror() != 0) return 1;
     if (TestOversizedBufferSrvIsSanitized() != 0) return 1;
+    if (TestTypedNullBankAndSideTable() != 0) return 1;
 
     std::cout << "[PASS] test_d3d12_console_descriptor\n";
     return 0;

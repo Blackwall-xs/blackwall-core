@@ -7,9 +7,15 @@
 #include "blackwall/kernel/xmemory.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 // The bidirectional UAV diff runs its inner loop over AVX2 when the host has
 // it. MSVC exposes the intrinsics without `/arch:AVX2`, which is what makes the
@@ -3216,6 +3222,287 @@ size_t DeferredReleaseQueue::PendingCount() const {
 }
 
 DeferredReleaseStats DeferredReleaseQueue::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
+// The commit-headroom valve and long-session memory smoother (issue #580)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The part of `ceiling` that `permille` names, in bytes, without overflowing a
+// 64-bit product: the ceiling rounded down to its permille share.
+uint64_t ScaledCeiling(uint64_t ceiling, uint32_t permille) {
+    return (ceiling / 1000ull) * permille + ((ceiling % 1000ull) * permille) / 1000ull;
+}
+
+uint32_t CategoryRank(CommitValveCategory category) noexcept {
+    return static_cast<uint32_t>(category);
+}
+
+}  // namespace
+
+const char* CommitValveStateName(CommitValveState state) noexcept {
+    switch (state) {
+        case CommitValveState::kBelowThreshold: return "below-threshold";
+        case CommitValveState::kApproaching: return "approaching";
+        case CommitValveState::kAtLimit: return "at-limit";
+        case CommitValveState::kOverLimit: return "over-limit";
+    }
+    return "unknown";
+}
+
+const char* CommitValveCategoryName(CommitValveCategory category) noexcept {
+    switch (category) {
+        case CommitValveCategory::kCache: return "cache";
+        case CommitValveCategory::kStaging: return "staging";
+        case CommitValveCategory::kSpillableShadow: return "spillable-shadow";
+    }
+    return "unknown";
+}
+
+bool CommitThrottleDue(int64_t last_run_us, int64_t now_us, int64_t interval_us) noexcept {
+    if (interval_us <= 0) {
+        return true;
+    }
+    if (last_run_us == kCommitThrottleNeverRunUs) {
+        return true;
+    }
+    if (now_us < last_run_us) {
+        return true;
+    }
+    // Unsigned subtraction cannot overflow; both timestamps order now >= last.
+    const uint64_t elapsed = static_cast<uint64_t>(now_us) - static_cast<uint64_t>(last_run_us);
+    return elapsed >= static_cast<uint64_t>(interval_us);
+}
+
+bool CommitValveSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+uint64_t CommitValveCeilingFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') {
+        return 0;
+    }
+    uint64_t ceiling = 0;
+    for (const char* digit = value; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') {
+            return 0;
+        }
+        const uint64_t part = static_cast<uint64_t>(*digit - '0');
+        if (ceiling > (std::numeric_limits<uint64_t>::max() - part) / 10ull) {
+            return 0;
+        }
+        ceiling = ceiling * 10ull + part;
+    }
+    // Zero is not a ceiling: it would make every byte over the limit.
+    return ceiling == 0 ? 0 : ceiling;
+}
+
+uint64_t HostCommitLimitBytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return static_cast<uint64_t>(status.ullTotalPageFile);
+    }
+#endif
+    // A host that cannot answer the limit has no ceiling the valve can trust.
+    return 0;
+}
+
+uint64_t ProcessCommittedBytes() {
+#if defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX counters{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(),
+                             reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters),
+                             sizeof(counters)) != 0) {
+        return static_cast<uint64_t>(counters.PagefileUsage);
+    }
+#endif
+    return 0;
+}
+
+CommitValvePlan PlanCommitValve(uint64_t commit_bytes, const CommitValveConfig& config,
+                                const std::vector<CommitValveCandidate>& candidates) {
+    CommitValvePlan plan;
+    const uint64_t ceiling = config.ceiling_bytes;
+    if (ceiling == 0) {
+        // No configured ceiling: the valve refuses rather than guesses, and the
+        // refusal is visible in the counters.
+        plan.refused = true;
+        return plan;
+    }
+
+    if (commit_bytes > ceiling) {
+        plan.state = CommitValveState::kOverLimit;
+    } else if (commit_bytes == ceiling) {
+        plan.state = CommitValveState::kAtLimit;
+    } else if (commit_bytes >= ScaledCeiling(ceiling, config.approach_permille)) {
+        plan.state = CommitValveState::kApproaching;
+    } else {
+        plan.state = CommitValveState::kBelowThreshold;
+    }
+
+    if (plan.state == CommitValveState::kBelowThreshold) {
+        return plan;
+    }
+
+    const uint64_t low_water = ScaledCeiling(ceiling, config.low_water_permille);
+    plan.target_trim_bytes = commit_bytes > low_water ? commit_bytes - low_water : 0;
+    if (plan.target_trim_bytes == 0) {
+        return plan;
+    }
+
+    // The eligible categories grow with the state: approaching trims caches,
+    // at the limit adds staging buffers, and only over the limit may spillable
+    // shadows go too.
+    uint32_t max_rank = CategoryRank(CommitValveCategory::kCache);
+    if (plan.state == CommitValveState::kOverLimit) {
+        max_rank = CategoryRank(CommitValveCategory::kSpillableShadow);
+    } else if (plan.state == CommitValveState::kAtLimit) {
+        max_rank = CategoryRank(CommitValveCategory::kStaging);
+    }
+
+    // One bounded step per non-emergency consult keeps a trim from being a
+    // hitch; the emergency pass over the ceiling ignores the cap.
+    uint64_t budget = plan.target_trim_bytes;
+    if (plan.state != CommitValveState::kOverLimit && config.max_trim_bytes_per_pass != 0 &&
+        budget > config.max_trim_bytes_per_pass) {
+        budget = config.max_trim_bytes_per_pass;
+    }
+
+    std::vector<CommitValveCandidate> ordered;
+    ordered.reserve(candidates.size());
+    for (const CommitValveCandidate& candidate : candidates) {
+        if (candidate.bytes == 0 || CategoryRank(candidate.category) > max_rank) {
+            continue;
+        }
+        ordered.push_back(candidate);
+    }
+    std::sort(ordered.begin(), ordered.end(),
+              [](const CommitValveCandidate& left, const CommitValveCandidate& right) {
+                  const uint32_t left_rank = CategoryRank(left.category);
+                  const uint32_t right_rank = CategoryRank(right.category);
+                  if (left_rank != right_rank) return left_rank < right_rank;
+                  if (left.last_used_ms != right.last_used_ms) {
+                      return left.last_used_ms < right.last_used_ms;
+                  }
+                  return left.id < right.id;
+              });
+
+    uint64_t remaining = budget;
+    for (const CommitValveCandidate& candidate : ordered) {
+        if (remaining == 0) {
+            break;
+        }
+        uint64_t take = candidate.bytes;
+        if (candidate.partial_allowed && take > remaining) {
+            take = remaining;
+        }
+        if (take == 0) {
+            continue;
+        }
+        CommitValveCandidate victim = candidate;
+        victim.bytes = take;
+        plan.victims.push_back(victim);
+        plan.planned_trim_bytes += take;
+        if (take >= remaining) {
+            remaining = 0;
+        } else {
+            remaining -= take;
+        }
+    }
+
+    plan.deferred = plan.planned_trim_bytes < plan.target_trim_bytes;
+    plan.deferred_bytes = plan.deferred ? plan.target_trim_bytes - plan.planned_trim_bytes : 0;
+    return plan;
+}
+
+std::string FormatCommitValveTrimLine(const CommitValvePlan& plan, uint64_t commit_bytes,
+                                      uint64_t ceiling_bytes) {
+    uint64_t cache_victims = 0;
+    uint64_t staging_victims = 0;
+    uint64_t shadow_victims = 0;
+    for (const CommitValveCandidate& victim : plan.victims) {
+        switch (victim.category) {
+            case CommitValveCategory::kCache: cache_victims += 1; break;
+            case CommitValveCategory::kStaging: staging_victims += 1; break;
+            case CommitValveCategory::kSpillableShadow: shadow_victims += 1; break;
+        }
+    }
+    char line[320] = {};
+    std::snprintf(line, sizeof(line),
+                  "trim state=%s target=%llu planned=%llu deferred=%llu cache_victims=%llu "
+                  "staging_victims=%llu shadow_victims=%llu commit=%llu ceiling=%llu",
+                  CommitValveStateName(plan.state),
+                  static_cast<unsigned long long>(plan.target_trim_bytes),
+                  static_cast<unsigned long long>(plan.planned_trim_bytes),
+                  static_cast<unsigned long long>(plan.deferred_bytes),
+                  static_cast<unsigned long long>(cache_victims),
+                  static_cast<unsigned long long>(staging_victims),
+                  static_cast<unsigned long long>(shadow_victims),
+                  static_cast<unsigned long long>(commit_bytes),
+                  static_cast<unsigned long long>(ceiling_bytes));
+    return std::string(line);
+}
+
+CommitValve::CommitValve(const CommitValveConfig& config) : config_(config) {}
+
+void CommitValve::Configure(const CommitValveConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_ = config;
+}
+
+CommitValveConfig CommitValve::GetConfig() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+void CommitValve::SetLogSink(LogSink sink) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sink_ = std::move(sink);
+}
+
+CommitValvePlan CommitValve::Consult(uint64_t commit_bytes,
+                                     const std::vector<CommitValveCandidate>& candidates) {
+    std::string line;
+    LogSink sink;
+    CommitValvePlan plan;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.checks += 1;
+        plan = PlanCommitValve(commit_bytes, config_, candidates);
+        if (plan.refused) {
+            stats_.refusals += 1;
+        }
+        if (!plan.victims.empty()) {
+            stats_.trims += 1;
+            stats_.victims_trimmed += plan.victims.size();
+            stats_.trimmed_bytes += plan.planned_trim_bytes;
+            line = FormatCommitValveTrimLine(plan, commit_bytes, config_.ceiling_bytes);
+        }
+        if (plan.deferred) {
+            stats_.deferred_trims += 1;
+            stats_.deferred_bytes += plan.deferred_bytes;
+        }
+        sink = sink_;
+    }
+    // The line is emitted outside the lock so a sink may call back into the
+    // valve or block on its own I/O without holding anything.
+    if (!line.empty()) {
+        if (sink) {
+            sink(line);
+        } else {
+            std::fprintf(stderr, "[Blackwall][commit-valve] %s\n", line.c_str());
+        }
+    }
+    return plan;
+}
+
+CommitValveStats CommitValve::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
 }
