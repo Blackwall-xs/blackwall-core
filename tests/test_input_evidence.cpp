@@ -103,6 +103,75 @@ void CheckKindCounts(const blackwall::diag::Json& counts, const char* kind, uint
     SX_REQUIRE(Number(*row, "disconnects") == 0.0);
 }
 
+// Issue #620 review B2: a begin while the switch is unset is inert and leaves
+// the page unarmed, and the armed check made there stores an off answer in the
+// module's armed cache. A later armed begin in the same process must still arm
+// the page, reset it and count fresh, because InputEvidenceBeginRun() reads the
+// environment directly rather than trusting the off cache.
+void TestUnarmedBeginThenArmedBegin() {
+    SetSwitch("");
+    InputEvidenceBeginRun();
+    const InputEvidenceSnapshot cold = SnapshotInputEvidence();
+    SX_REQUIRE(!cold.present);
+    SX_REQUIRE(cold.presented_frames == 0);
+    SX_REQUIRE(cold.counts[0].polls == 0);
+
+    SetSwitch("1");
+    InputEvidenceBeginRun();
+    uint64_t gi = 0;
+    SX_REQUIRE(GameInputCreate(&gi) == 0);
+    InputEvidenceNotePresentedFrame();
+    GAMEINPUT_GAMEPAD_STATE pad{};
+    pad.Buttons = GAMEINPUT_GAMEPAD_A;
+    SX_REQUIRE(GameInputInjectGamepadState(gi, 0, &pad) == 0);
+    uint64_t reading = 0;
+    SX_REQUIRE(GameInputGetCurrentReading(gi, GAMEINPUT_KIND_GAMEPAD, 0, &reading) == 0);
+    const InputEvidenceSnapshot armed = SnapshotInputEvidence();
+    SX_REQUIRE(armed.present);
+    SX_REQUIRE(armed.presented_frames == 1);
+    SX_REQUIRE(armed.counts[0].devices_connected == 1);
+    SX_REQUIRE(armed.counts[0].polls == 1);
+    SX_REQUIRE(armed.counts[0].readings == 1);
+    SX_REQUIRE(armed.counts[0].changes == 1);
+    GameInputDestroy(gi);
+}
+
+// Issue #620 review B2: an armed begin always resets the page, so counts and
+// presented frames of an earlier armed run in the same process never leak into
+// the next run's document.
+void TestBeginRunClearsPreviousRun() {
+    SetSwitch("1");
+    InputEvidenceBeginRun();
+    const InputEvidenceSnapshot cleared = SnapshotInputEvidence();
+    SX_REQUIRE(!cleared.present);
+    SX_REQUIRE(cleared.presented_frames == 0);
+    SX_REQUIRE(cleared.changes_recorded == 0);
+    SX_REQUIRE(cleared.change_events.empty());
+    for (uint32_t k = 0; k < 3; ++k) {
+        SX_REQUIRE(cleared.counts[k].devices_connected == 0);
+        SX_REQUIRE(cleared.counts[k].polls == 0);
+        SX_REQUIRE(cleared.counts[k].readings == 0);
+        SX_REQUIRE(cleared.counts[k].changes == 0);
+    }
+
+    uint64_t gi = 0;
+    SX_REQUIRE(GameInputCreate(&gi) == 0);
+    InputEvidenceNotePresentedFrame();
+    GAMEINPUT_GAMEPAD_STATE pad{};
+    pad.Buttons = GAMEINPUT_GAMEPAD_A;
+    SX_REQUIRE(GameInputInjectGamepadState(gi, 0, &pad) == 0);
+    uint64_t reading = 0;
+    SX_REQUIRE(GameInputGetCurrentReading(gi, GAMEINPUT_KIND_GAMEPAD, 0, &reading) == 0);
+    const InputEvidenceSnapshot fresh = SnapshotInputEvidence();
+    SX_REQUIRE(fresh.present);
+    SX_REQUIRE(fresh.presented_frames == 1);
+    SX_REQUIRE(fresh.counts[0].polls == 1);
+    SX_REQUIRE(fresh.counts[0].readings == 1);
+    SX_REQUIRE(fresh.counts[0].changes == 1);
+    SX_REQUIRE(fresh.changes_recorded == 1);
+    GameInputDestroy(gi);
+}
+
 // A run with no device: present false, every counter zero, zero latency
 // samples, and the playability verifier's input_present criterion fails.
 void TestNoDeviceRun() {
@@ -388,11 +457,13 @@ void TestComReadingPath() {
 }  // namespace
 
 int main() {
+    TestUnarmedBeginThenArmedBegin();
     TestNoDeviceRun();
     TestConnectedNotRead();
     TestScriptedTitle();
     TestRingIsBounded();
     TestComReadingPath();
+    TestBeginRunClearsPreviousRun();
     std::printf("[test_input_evidence] OK: counters, change frames, bounded ring, present "
                 "boolean and the playability input_present row\n");
     return 0;

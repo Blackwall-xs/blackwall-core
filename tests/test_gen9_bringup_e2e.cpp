@@ -48,6 +48,7 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/bench/playability.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -793,6 +794,25 @@ void LegInputEvidence(const std::filesystem::path& package_dir, const std::files
     }
     const blackwall::diag::Json* high_water = doc.Find("high_water");
     CHECK(high_water != nullptr);
+
+    // The document is the playability record's `input` member: the verifier
+    // reads `input.present` and ignores the other members.
+    std::string record =
+        "{\"schema\":\"blackwall.playability.evidence/1\",\"title_id\":\"gen9-bringup-input-evidence\","
+        "\"tier\":\"60fps\",\"boot_report\":{\"schema\":\"blackwall.boot-report/1\","
+        "\"exit_class\":\"clean\",\"frames_presented\":24,\"device_lost\":false,\"fault\":null},"
+        "\"sustained\":{\"presented_fps\":60.0,\"seconds\":60.0},\"input\":";
+    record += text;
+    record +=
+        ",\"audio\":{\"present\":true},"
+        "\"memory\":{\"measured\":true,\"peak_commit_bytes\":1000,\"budget_bytes\":2000}}";
+    const blackwall::bench::PlayabilityVerdict verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(record);
+    CHECK(verdict.status == blackwall::bench::PlayabilityStatus::kPass);
+    const blackwall::bench::PlayabilityCriterionResult* input_row =
+        verdict.Find(blackwall::bench::PlayabilityCriterion::InputPresent);
+    CHECK(input_row != nullptr && input_row->passed);
+
     std::printf("[gen9] input evidence: present=%s gamepad polls=%.0f changes=%.0f samples=%zu\n",
                 present != nullptr && present->boolean ? "true" : "false",
                 polls != nullptr ? polls->number : 0.0, changes != nullptr ? changes->number : 0.0,
@@ -843,8 +863,9 @@ int main() {
     JudgePacingTelemetry();
 
     // 3b. The input evidence document a run with BLACKWALL_INPUT_EVIDENCE armed
-    //     writes: the title's gamepad polls and state changes are counted and
-    //     the document passes the playability verifier's input_present row.
+    //     writes: the title's gamepad polls and state changes are counted, and
+    //     the document is accepted as the playability record's `input` member
+    //     with the verifier's input_present row passing.
     LegInputEvidence(package_dir, xvd_path, package.bundle.size());
 
     // 4. The same package twice as a child process, where the title's report lands

@@ -16,10 +16,12 @@
 // A shim is a DLL with its own copy of this module (blackwall_core is a static
 // library), so the counters live in one page every module of the process maps,
 // keyed by the process id, the same shape av_trace.cpp uses. The input reading
-// path adds relaxed atomics only: one relaxed add for a reading served and
-// one relaxed load of the pending-change flag, no lock and no allocation on
-// the poll path. The change-event ring and the snapshot take a small spin
-// lock, because they are rare: a state change and the end of the run.
+// path allocates nothing: it adds one relaxed add for a reading served and
+// one relaxed load of the pending-change flag, and a poll that observes a
+// state change or closes a pending one also takes the page spin lock, so the
+// lock is taken at most once per change. The change-event ring and the
+// snapshot take the same small spin lock, because they are rare: a state
+// change and the end of the run.
 //
 // The switch is unset or empty by default, and the path is then inert: nothing
 // is counted beyond one cached armed check per reading path and no document is
@@ -34,7 +36,11 @@
 //                    reads, so the whole document works as that record's
 //                    `input` member (the verifier ignores unknown members)
 //   counts           per device kind: devices_connected, polls, readings,
-//                    changes, disconnects
+//                    changes, disconnects. polls and readings share one
+//                    64-bit word per kind as two 32-bit halves (polls low,
+//                    readings high), so each counter wraps at 2^32 (about 828
+//                    days at one poll per frame and 60 fps); at the wrap a
+//                    carry out of the poll half advances the readings half
 //   totals           the same five counters summed over the kinds
 //   high_water       presented_frames (the shared present counter),
 //                    changes_recorded (total state-change events ever, the
@@ -81,14 +87,18 @@ enum class InputKind : uint32_t { Gamepad = 0, Keyboard = 1, Mouse = 2 };
 const char* InputKindName(InputKind kind) noexcept;
 
 // True when BLACKWALL_INPUT_EVIDENCE is non-empty for this process, or the
-// shared page says the runner or a test armed the record. The answer is read
-// from the page once it has been published; until then it is the environment,
-// read once per module.
+// shared page says the runner or a test armed the record. An armed page is
+// read first and also stores 1 in this module's armed cache; while the page
+// is unarmed the environment is read once per module and cached.
 bool InputEvidenceArmed();
 
-// Starts a run: arms the shared page and clears every counter and the ring.
-// A run that does not call this starts from the zeroed page a new process maps.
-// Does nothing when the switch is unset.
+// Starts a run: reads the page's armed flag and, while that flag is unset,
+// the environment directly (a module's armed cache may say off from an earlier
+// check made while the switch was unset). When either is armed it arms the
+// page, sets this module's armed cache on and clears every counter and the
+// ring for the run. A run that does not call this starts from the zeroed page
+// a new process maps. Does nothing when the page is unarmed and the switch is
+// unset.
 void InputEvidenceBeginRun();
 
 // Producers. Each is inert (one armed check, no page write) when the switch is

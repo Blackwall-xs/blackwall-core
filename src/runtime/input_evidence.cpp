@@ -131,9 +131,13 @@ void UnlockPage(SharedInputEvidence&) {}
 
 #endif
 
-// The per-module armed cache: -1 undecided, 0 off, 1 on. The page's armed flag
-// is the source of truth, so a module whose cache says off still sees the
-// runner or a test arm the record after it made its first check.
+// The per-module armed cache: -1 undecided, 0 off, 1 on. Once a module has
+// checked the environment, the cache keeps that answer for the process. The
+// page's armed flag is the source of truth, so a module whose cache says off
+// still counts as soon as the runner or a test arms the page, and reading the
+// flag set also stores 1 here. A run that arms the record after the switch was
+// off starts through InputEvidenceBeginRun(), which reads the environment
+// itself instead of the cache.
 std::atomic<int> g_armed{-1};
 
 bool EnvironmentArmed() {
@@ -199,7 +203,10 @@ const char* InputKindName(InputKind kind) noexcept {
 
 bool InputEvidenceArmed() {
     SharedInputEvidence& page = *SharedPage();
-    if (page.armed.load(std::memory_order_relaxed) != 0) return true;
+    if (page.armed.load(std::memory_order_relaxed) != 0) {
+        g_armed.store(1, std::memory_order_relaxed);
+        return true;
+    }
     int state = g_armed.load(std::memory_order_relaxed);
     if (state < 0) {
         state = EnvironmentArmed() ? 1 : 0;
@@ -210,9 +217,14 @@ bool InputEvidenceArmed() {
 }
 
 void InputEvidenceBeginRun() {
-    if (!InputEvidenceArmed()) return;
     SharedInputEvidence& page = *SharedPage();
+    // The cold once-per-run entry reads the page and the environment directly:
+    // a module that already checked the switch while it was off carries an off
+    // cache from that check, and the runner must still arm and reset for a run
+    // whose switch is set now.
+    if (page.armed.load(std::memory_order_relaxed) == 0 && !EnvironmentArmed()) return;
     page.armed.store(1, std::memory_order_relaxed);
+    g_armed.store(1, std::memory_order_relaxed);
     LockPage(page);
     ResetPage(page);
     UnlockPage(page);
