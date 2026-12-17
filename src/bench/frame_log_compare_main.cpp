@@ -33,8 +33,11 @@ void PrintUsage() {
         "  --max-windows N           fail when more than N timing windows are found\n"
         "  --json PATH               also write the report as JSON (\"-\" for stdout)\n"
         "  --quiet                   print only the threshold verdict\n"
+        "  --allow-mismatch          proceed even when baseline and candidate session\n"
+        "                            metadata (build, adapter, resolution, switches) differ\n"
         "\n"
-        "Exit status: 0 no threshold exceeded, 1 a threshold was exceeded, 2 usage or read error.\n");
+        "Exit status: 0 no threshold exceeded, 1 a threshold was exceeded, 2 usage or read\n"
+        "error, 3 incompatible session metadata unless --allow-mismatch.\n");
 }
 
 bool ParseInt(const char* text, int64_t* out) {
@@ -52,6 +55,7 @@ struct Options {
     std::string json_path;
     bool quiet = false;
     bool help = false;
+    bool allow_mismatch = false;
     blackwall::FrameLogComparisonOptions comparison{};
 };
 
@@ -84,6 +88,8 @@ bool ParseOptions(int argc, char** argv, Options* options) {
         } else if (arg == "--max-windows" && next(&value) && ParseInt(value, &number) && number >= 0) {
             options->comparison.check_windows = true;
             options->comparison.max_windows = static_cast<size_t>(number);
+        } else if (arg == "--allow-mismatch") {
+            options->allow_mismatch = true;
         } else if (arg == "--help" || arg == "-h") {
             options->help = true;
             return true;
@@ -111,16 +117,34 @@ int main(int argc, char** argv) {
         PrintUsage();
         return 0;
     }
+    blackwall::FrameLogSessionMetadata baseline_metadata;
+    blackwall::FrameLogSessionMetadata candidate_metadata;
     std::vector<blackwall::FrameLogSample> baseline;
     std::vector<blackwall::FrameLogSample> candidate;
     std::string error;
-    if (!blackwall::ReadFrameLogFile(options.baseline_path, &baseline, &error)) {
+    if (!blackwall::ReadFrameLogFile(options.baseline_path, &baseline, &baseline_metadata, &error)) {
         std::fprintf(stderr, "blackwall_frame_log_compare: baseline: %s\n", error.c_str());
         return 2;
     }
-    if (!blackwall::ReadFrameLogFile(options.candidate_path, &candidate, &error)) {
+    if (!blackwall::ReadFrameLogFile(options.candidate_path, &candidate, &candidate_metadata, &error)) {
         std::fprintf(stderr, "blackwall_frame_log_compare: candidate: %s\n", error.c_str());
         return 2;
+    }
+
+    const std::vector<blackwall::FrameLogSessionMismatch> mismatches =
+        blackwall::CompareFrameLogSessionMetadata(baseline_metadata, candidate_metadata);
+    const bool incompatible = !mismatches.empty();
+    if (incompatible && !options.allow_mismatch) {
+        if (!options.quiet) {
+            for (const blackwall::FrameLogSessionMismatch& mismatch : mismatches) {
+                std::fprintf(stderr,
+                             "blackwall_frame_log_compare: session mismatch on %s: baseline '%s', "
+                             "candidate '%s'\n",
+                             mismatch.field.c_str(), mismatch.baseline_value.c_str(),
+                             mismatch.candidate_value.c_str());
+            }
+        }
+        return 3;
     }
 
     const blackwall::FrameLogComparison comparison =

@@ -202,8 +202,11 @@ NativeProgram CoalesceRawSrvPixel() {
 
 NativeProgram StrictlyRefusedProgram() {
     std::vector<uint8_t> code;
-    // SOP1 s_andn1_wrexec_b32 s1, s2: a named instruction with no lowering.
-    PushWord(code, (0x17Du << 23) | (0x046u << 8) | (1u << 16) | 2u);
+    // MIMG image_load_by2 v0, v4, s8: a multi-element image form with no
+    // lowering, so the report names it and the strict policy refuses the
+    // program.  The six scalar forms issue #571 lifted are no longer gaps.
+    PushWord(code, (0x3Cu << 26) | (0x42u << 18) | (1u << 3) | (1u << 8));
+    PushWord(code, 0u | (4u << 8) | ((8u >> 2) << 16));
     PushEndpgm(code);
     NativeProgram program{};
     program.stage = HwStage::Cs;

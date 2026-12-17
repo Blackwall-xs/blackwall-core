@@ -588,6 +588,19 @@ void TestMalformedAndRefusals() {
     SX_REQUIRE(boot_schema_verdict.status == PlayabilityStatus::kRefused);
     SX_REQUIRE(boot_schema_verdict.ExitCode() == 2);
     SX_REQUIRE(Contains(boot_schema_verdict.error, "unknown boot report schema tag"));
+
+    // A boot report object with no schema, or a schema that is not a string, is
+    // refused the same way, not read field by field.
+    for (const char* literal : {"{\"exit_class\":\"clean\"}", "{\"schema\":1}",
+                               "{\"schema\":null}"}) {
+        Evidence bad_boot_schema;
+        bad_boot_schema.boot_report_raw = true;
+        bad_boot_schema.boot_report_literal = literal;
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(bad_boot_schema.Build());
+        SX_REQUIRE(verdict.status == PlayabilityStatus::kRefused);
+        SX_REQUIRE(verdict.ExitCode() == 2);
+        SX_REQUIRE(Contains(verdict.error, "unknown boot report schema tag"));
+    }
 }
 
 void TestCli() {
