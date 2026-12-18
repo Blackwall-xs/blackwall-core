@@ -48,8 +48,11 @@ the Windows baseline. The Windows baseline on `main` at `2d05fd98` is **209**:
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
 `test_gameinput_readings` from issue #632 and `test_xaudio2_extensible` from
 issue #641. The contract audits **217** managed targets (209 `win32`, 8
-`linux-safe`, 47 `cpu`, 170 `gpu`, 9 `vulkan`). Issue #637 extends
-`test_xmem_mapping` and adds no CTest target.
+`linux-safe`, 46 `cpu`, 171 `gpu`, 9 `vulkan`). Issue #637 extends
+`test_xmem_mapping` and adds no CTest target. Issue #677 relabels
+`test_settings_catalog` from `win32;cpu` to `win32;gpu`, because it drives the
+runner and on Windows `blackwall --doctor --json` creates a D3D12 device, and
+adds no CTest target.
 
 Run the audit alone with:
 
