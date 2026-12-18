@@ -413,6 +413,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", "uint"},
     {"BLACKWALL_ROOT_BINDING_PROMOTION", "bool"},
     {"BLACKWALL_RT_DUMP", "path"},
+    {"BLACKWALL_SAFE_MODE", "bool"},
     {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", "uint"},
     {"BLACKWALL_SAVE_QUOTA_BYTES", "bytes"},
     {"BLACKWALL_SAVE_ROOT", "path"},

@@ -191,9 +191,13 @@ size_t ReserveConsoleRangesForEntry(ConsoleReservationTable& table, bool switch_
 // Process-level table and entry step (called from main). On a host without
 // Win32 address-space management the entry step reserves nothing and writes no
 // line. The entry step reads BLACKWALL_CONSOLE_RESERVATION and the process
-// table, and returns the number of ranges reserved.
+// table, and returns the number of ranges reserved. The two-argument form also
+// takes the safe-mode answer the entry step resolved from the CLI flags and
+// BLACKWALL_SAFE_MODE: with safe mode on it reserves nothing, even when an
+// inherited BLACKWALL_CONSOLE_RESERVATION is exactly "1".
 ConsoleReservationTable& ProcessConsoleReservation();
 size_t ReserveConsoleRangesAtEntry(bool in_process);
+size_t ReserveConsoleRangesAtEntry(bool in_process, bool safe_mode);
 
 // Release one process range when the guest allocation for it commits, and the
 // matching note for a release a guest path performed. Both are idempotent.
