@@ -202,11 +202,13 @@ NativeProgram CoalesceRawSrvPixel() {
 
 NativeProgram StrictlyRefusedProgram() {
     std::vector<uint8_t> code;
-    // MIMG image_load_by2 v0, v4, s8: a multi-element image form with no
-    // lowering, so the report names it and the strict policy refuses the
-    // program.  The six scalar forms issue #571 lifted are no longer gaps.
-    PushWord(code, (0x3Cu << 26) | (0x42u << 18) | (1u << 3) | (1u << 8));
-    PushWord(code, 0u | (4u << 8) | ((8u >> 2) << 16));
+    // SMEM s_atc_probe: a named cache-probe form with no lowering, so the
+    // report names it and the strict policy refuses the program.  It names no
+    // register, so nothing it writes needs a value.  The six scalar forms issue
+    // #571 lifted and the multi-element image forms issue #630 lifted are no
+    // longer gaps.
+    PushWord(code, (0x3Du << 26) | (0x026u << 18) | (30u << 6) | 4u);
+    PushWord(code, 0u);
     PushEndpgm(code);
     NativeProgram program{};
     program.stage = HwStage::Cs;
