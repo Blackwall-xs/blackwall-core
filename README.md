@@ -142,10 +142,12 @@ repository is public, so no invitation is needed.
    gate script, and it is the same one CI runs: `G1` hygiene (no personal absolute
    paths, no forbidden binaries or game assets in the tracked tree), `G2` docs (every
    relative markdown link resolves), `G3` scripts (every `tools/*.py` parses) and `G4`
-   status (the committed status artifacts are exactly what `python
+   status (the committed status artifacts and the generated shared baseline header
+   blocks are exactly what `python
    tools/generate_status.py` produces, every document quotes the opcode figure,
-   CTest baseline and AAA readiness total the Tier 3 tracker carries, and the
-   registered Windows CTest target count in `CMakeLists.txt` equals that baseline),
+   CTest baseline and AAA readiness total the Tier 3 tracker carries, the
+   registered Windows CTest target count in `CMakeLists.txt` equals that baseline,
+   and a hand-edited shared baseline header line fails the gate),
    `G5` asset
    policy (no tracked file above 2 MiB, none with binary magic or a NUL byte, and no
    long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10) and
@@ -244,7 +246,11 @@ python tools/check_gates.py
 files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
 `G3 (scripts)` checks that `tools/*.py` parses, `G4 (status)` checks that
 `docs/status.svg`, `docs/status.html` and the status block below are exactly what
-`python tools/generate_status.py` renders, that every document quotes the same
+`python tools/generate_status.py` renders, that the generated shared baseline
+header blocks in `docs/AAA_READINESS.md`, `docs/HANDOFF.md` and
+`docs/TIER3_PROGRESS.md` match a fresh render (a hand-edited block or a
+branch-specific baseline line fails the gate, issue #670), that every document
+quotes the same
 opcode figure, CTest baseline and AAA readiness total as `docs/TIER3_PROGRESS.md`
 and `docs/AAA_READINESS.md`, and that the registered Windows CTest target count in
 `CMakeLists.txt` equals that CTest baseline, `G5 (asset policy)` rejects tracked files above

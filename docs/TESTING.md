@@ -36,38 +36,22 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
 - A `vulkan` target adds `vulkan` to its lane labels, for example
   `"win32;gpu;vulkan"`, `"win32;cpu;vulkan"` or
   `"linux-safe;cpu;vulkan"`.
-- The number of `win32` targets equals the CTest baseline that
-  [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) states, because that baseline is the
-  Windows target count. Adding a Windows target therefore updates the baseline
-  and the labels in the same pull request.
+- The number of `win32` targets equals the Windows target count in the
+  generated baseline block of [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), because
+  that count is recomputed from `CMakeLists.txt`. Adding a Windows target
+  updates the labels and then runs `python tools/generate_status.py`, which
+  rewrites the block; PRs do not hand-edit it.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `19eb0098` is **214**:
-210 `blackwall_add_test` names plus the four literal `add_test` runner blocks
-(`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
-`test_boot_rt_showcase`, `test_boot_default_interactive`), including
-`test_i621_package_drive` from issue #621, `test_gameinput_readings` from
-issue #632, `test_xaudio2_extensible` from issue #641, `test_virtual_query_cache`
-from issue #683, `test_placed_shadow_slab_allocator` from issue #682,
-`test_streamed_buffer_range_pool` from issue #685,
-`test_x64_prologue_relocator` from issue #684 and `test_mip_residency_guard`
-from issue #686. The contract audits **222**
-managed targets (214 `win32`, 8 `linux-safe`, 51 `cpu`, 171 `gpu`, 9 `vulkan`).
-Issue #637 extends `test_xmem_mapping` and adds no CTest target. Issue #653
-extends gate G4 and adds no CTest target.
-Issue #677 relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`,
-because it drives the runner and on Windows `blackwall --doctor --json` creates
-a D3D12 device, and adds no CTest target. Issue #691 extends
-`test_f80_hierarchical_writewatch` and adds no CTest target.
-This branch adds `test_frame_stall_watchdog` from issue #617 as Windows
-target 215, so the merged tree registers **215** Windows targets (211
-`blackwall_add_test` names plus the four literal blocks) and the contract
-audits **223** managed targets (215 `win32`, 8 `linux-safe`, 52 `cpu`,
-171 `gpu`, 9 `vulkan`).
-The earlier `main` at `d36205f9` carried **208** Windows targets (204
-`blackwall_add_test` names plus the four literal blocks) and **216** managed
-targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
-carried **207** Windows targets and **215** managed targets.
+the Windows baseline. The Windows target count, the managed-target counts and
+the four literal `add_test` runner blocks (`test_boot_hello_scarlett`,
+`test_warm_pipeline_cache`, `test_boot_rt_showcase`,
+`test_boot_default_interactive`) that the count includes are stated in the
+generated baseline block at the top of [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md);
+run `python tools/check_test_labels.py` for the current label counts, and PRs do
+not hand-edit that block. Per-branch notes from earlier bases are frozen in
+[`BASELINE_HISTORY.md`](BASELINE_HISTORY.md).
+
 
 Run the audit alone with:
 
@@ -84,12 +68,15 @@ without a CMake configure. The accounting rule is one target per unique
 line, indented or not, that does not carry the `linux-safe` label. The helper's own
 `add_test(NAME ${name} ...)` template line is not a target, and the eight
 `linux-safe` host targets are managed separately by the label contract above.
-When the count differs from the CTest baseline in
+When the count differs from the generated baseline block in
 [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), G4 fails with both numbers and names
-the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
+the count to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
-a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (215/215 on this branch over `main` at `19eb0098`).
+a build tree uses the figure the generated baseline block states, recomputed
+from `CMakeLists.txt`, so the generated artifacts and the shared baseline header
+agree. G4 also fails when a committed baseline block differs from a fresh render
+or a document adds a branch-specific `Base Branch:` or `Branch:` line (issue
+#670).
 
 ## 2. Running each label set locally
 

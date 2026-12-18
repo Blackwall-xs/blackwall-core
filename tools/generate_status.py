@@ -22,10 +22,12 @@ Outputs:
   - docs/status.svg   (fixed 900px GitHub-dark purple contribution graph SVG)
   - docs/status.html  (responsive standalone HTML matching the same design DNA)
   - README.md         (auto-updated status section between BLACKWALL_STATUS markers)
+  - the shared baseline header block in docs/AAA_READINESS.md, docs/HANDOFF.md
+    and docs/TIER3_PROGRESS.md (issue #670)
 
-Run with `--check` to verify the three artifacts are exactly what a fresh render
-produces (`python tools/check_gates.py` runs that check as gate G4) without
-writing anything.
+Run with `--check` to verify the three artifacts and the shared baseline header
+blocks are exactly what a fresh render produces (`python tools/check_gates.py`
+runs that check as gate G4) without writing anything.
 """
 
 from __future__ import annotations
@@ -33,10 +35,17 @@ from __future__ import annotations
 import argparse
 import html
 import math
+import os
 import pathlib
 import re
+import sys
 import textwrap
 from dataclasses import dataclass
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import check_test_labels  # noqa: E402  (the label contract the baseline block counts)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TRACKER_PATH = ROOT / "docs/TIER3_PROGRESS.md"
@@ -45,6 +54,27 @@ STATUS_HTML_PATH = ROOT / "docs/status.html"
 README_PATH = ROOT / "README.md"
 STATUS_START = "<!-- BLACKWALL_STATUS_START -->"
 STATUS_END = "<!-- BLACKWALL_STATUS_END -->"
+
+# Shared baseline header (issue #670). Every document that states the tree's
+# current CTest baseline carries the same generated block between these markers.
+# A PR never edits the block by hand: the generator recomputes the target count
+# from CMakeLists.txt and the label counts from the G6 label contract, and gate
+# G4 fails when a committed block differs from a fresh render.
+BASELINE_START = "<!-- BLACKWALL_BASELINE_START -->"
+BASELINE_END = "<!-- BLACKWALL_BASELINE_END -->"
+BASELINE_DOCS = (
+    "docs/AAA_READINESS.md",
+    "docs/HANDOFF.md",
+    "docs/TIER3_PROGRESS.md",
+)
+BASELINE_BLOCK_PATTERN = re.compile(
+    re.escape(BASELINE_START) + r".*?" + re.escape(BASELINE_END), re.DOTALL
+)
+# The old shared baseline header put a branch SHA beside the base marker. A line
+# like that is hand-maintained and fails G4; PRs add entries, never this header.
+HAND_MAINTAINED_BASELINE_LINE = re.compile(
+    r"(?m)^(?:\*\*Base Branch:\*\*|Branch:)\s+`main`\s+at\s+`[0-9a-f]{7,40}`"
+)
 
 # ADR 0003 (`docs/plan/adr/0003-native-runner-no-published-build.md`) fixes what
 # this runner will never do: publish a build, acquire retail content keys, or
@@ -106,10 +136,13 @@ def read_tracker(path: pathlib.Path = TRACKER_PATH) -> TrackerFacts:
         )
     baseline = TEST_BASELINE_PATTERN.search(text)
     if baseline is None:
-        raise SystemExit(
-            f"[generate_status] {path.relative_to(ROOT)} no longer states the CTest baseline "
-            "('CTest baseline: **passed/total**'); restore that sentence or update this reader."
-        )
+        # The generated baseline block owns the sentence; before the first
+        # generation of a tree, or for a caller passing a partial document,
+        # recompute the figure from CMakeLists.txt instead of failing.
+        counted = read_cmake_baseline()["registered"]
+        tests_passed, tests_total = counted, counted
+    else:
+        tests_passed, tests_total = int(baseline.group(1)), int(baseline.group(2))
 
     stages: dict[str, tuple[int, int]] = {}
     sections = STAGE_HEADING_PATTERN.split(text)
@@ -121,10 +154,65 @@ def read_tracker(path: pathlib.Path = TRACKER_PATH) -> TrackerFacts:
     return TrackerFacts(
         opcodes_tracked=int(opcodes.group(1)),
         opcodes_total=int(opcodes.group(2)),
-        tests_passed=int(baseline.group(1)),
-        tests_total=int(baseline.group(2)),
+        tests_passed=tests_passed,
+        tests_total=tests_total,
         stages=stages,
     )
+
+
+# Accounting rule for the registered CTest target count (issue #653): a Windows
+# configure registers one target per unique `blackwall_add_test(<name> ...)` call
+# plus every literal `add_test(NAME <name> ...)` line, indented or not, that does
+# not carry the `linux-safe` label. The helper's own `add_test(NAME ${name} ...)`
+# body line is a template for the name it was given, not a target of its own.
+# The eight `linux-safe` host targets are registered only under `if(NOT WIN32)`
+# and are managed separately by the #657 label contract (gate G6).
+HELPER_TEST_CALL = re.compile(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)")
+LITERAL_ADD_TEST = re.compile(
+    r"^[ \t]*add_test\(\s*NAME\s+([A-Za-z0-9_]+)", re.MULTILINE
+)
+LINUX_SAFE_LABEL = re.compile(
+    r'set_tests_properties\(\s*([A-Za-z0-9_]+)\s+PROPERTIES\s+LABELS\s+"[^"]*\blinux-safe\b'
+)
+
+
+def count_registered_test_targets(cmake_text: str) -> int:
+    """Count the CTest targets a Windows configure registers (rule above)."""
+    helper_names = set(HELPER_TEST_CALL.findall(cmake_text))
+    literal_names = set(LITERAL_ADD_TEST.findall(cmake_text))
+    linux_safe = set(LINUX_SAFE_LABEL.findall(cmake_text))
+    return len(helper_names | (literal_names - linux_safe))
+
+
+def read_cmake_baseline(cmake_text: str | None = None) -> dict[str, int]:
+    """Recompute the CTest target and label counts from CMakeLists.txt (issue #670).
+
+    The registered Windows target count and the label contract's `win32` count
+    come from two separate readers; when they disagree, or when the label
+    contract rejects a target, the baseline block must not be written, so this
+    raises SystemExit with the reason.
+    """
+    if cmake_text is None:
+        cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")
+    label_failures, counts = check_test_labels.audit_cmake_text(cmake_text)
+    if label_failures:
+        raise SystemExit(
+            "[generate_status] CMakeLists.txt breaks the CTest label contract: "
+            + "; ".join(label_failures[:3])
+        )
+    registered = count_registered_test_targets(cmake_text)
+    if counts["win32"] != registered:
+        raise SystemExit(
+            "[generate_status] CMakeLists.txt registers %d Windows CTest targets, "
+            "the label contract counts %d win32 targets; the two must agree"
+            % (registered, counts["win32"])
+        )
+    helper_names = set(HELPER_TEST_CALL.findall(cmake_text))
+    result = dict(counts)
+    result["registered"] = registered
+    result["helper_names"] = len(helper_names)
+    result["literal_blocks"] = registered - len(helper_names)
+    return result
 
 
 FACTS = read_tracker()
@@ -393,28 +481,95 @@ def count_def_exports(def_path: pathlib.Path) -> int:
     return count
 
 
-# Accounting rule for the registered CTest target count (issue #653): a Windows
-# configure registers one target per unique `blackwall_add_test(<name> ...)` call
-# plus every literal `add_test(NAME <name> ...)` line, indented or not, that does
-# not carry the `linux-safe` label. The helper's own `add_test(NAME ${name} ...)`
-# body line is a template for the name it was given, not a target of its own.
-# The eight `linux-safe` host targets are registered only under `if(NOT WIN32)`
-# and are managed separately by the #657 label contract (gate G6).
-HELPER_TEST_CALL = re.compile(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)")
-LITERAL_ADD_TEST = re.compile(
-    r"^[ \t]*add_test\(\s*NAME\s+([A-Za-z0-9_]+)", re.MULTILINE
-)
-LINUX_SAFE_LABEL = re.compile(
-    r'set_tests_properties\(\s*([A-Za-z0-9_]+)\s+PROPERTIES\s+LABELS\s+"[^"]*\blinux-safe\b'
-)
+def render_baseline_block(counts: dict[str, int]) -> str:
+    """Render the generated shared baseline header block from counted figures."""
+    total = counts["registered"]
+    line = (
+        "CTest baseline: **{p}/{t}** Windows CTest targets counted in `CMakeLists.txt` "
+        "({h} `blackwall_add_test` names plus {l} literal `add_test` blocks); "
+        "{m} managed targets in the label contract ({w} `win32`, {ls} `linux-safe`, "
+        "{cpu} `cpu`, {gpu} `gpu`, {v} `vulkan`). This block is generated by "
+        "`tools/generate_status.py`; PRs do not edit it by hand."
+    ).format(
+        p=total,
+        t=total,
+        h=counts["helper_names"],
+        l=counts["literal_blocks"],
+        m=counts["targets"],
+        w=counts["win32"],
+        ls=counts["linux-safe"],
+        cpu=counts["cpu"],
+        gpu=counts["gpu"],
+        v=counts["vulkan"],
+    )
+    return "\n".join([BASELINE_START, line, BASELINE_END])
 
 
-def count_registered_test_targets(cmake_text: str) -> int:
-    """Count the CTest targets a Windows configure registers (rule above)."""
-    helper_names = set(HELPER_TEST_CALL.findall(cmake_text))
-    literal_names = set(LITERAL_ADD_TEST.findall(cmake_text))
-    linux_safe = set(LINUX_SAFE_LABEL.findall(cmake_text))
-    return len(helper_names | (literal_names - linux_safe))
+def apply_baseline_block(text: str, block: str) -> str:
+    """Replace the marked block in a document, or insert one after its heading."""
+    if BASELINE_START in text or BASELINE_END in text:
+        if len(BASELINE_BLOCK_PATTERN.findall(text)) != 1:
+            raise ValueError("unbalanced BLACKWALL_BASELINE markers")
+        return BASELINE_BLOCK_PATTERN.sub(lambda _: block, text, count=1)
+    lines = text.split("\n")
+    if lines and lines[0].startswith("# "):
+        return "\n".join([lines[0], "", block] + lines[1:])
+    return block + "\n\n" + text
+
+
+def baseline_doc_paths() -> list[pathlib.Path]:
+    return [ROOT / rel for rel in BASELINE_DOCS]
+
+
+def check_baseline_docs(doc_paths=None, block: str | None = None) -> list[str]:
+    """Report a hand-edited, missing or duplicated shared baseline header."""
+    if block is None:
+        block = render_baseline_block(read_cmake_baseline())
+    problems: list[str] = []
+    for raw_path in doc_paths if doc_paths is not None else baseline_doc_paths():
+        path = pathlib.Path(raw_path)
+        try:
+            label = str(path.relative_to(ROOT))
+        except ValueError:
+            label = str(path)
+        if not path.exists():
+            problems.append("%s: missing generated baseline block" % label)
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        matches = BASELINE_BLOCK_PATTERN.findall(text)
+        if len(matches) != 1:
+            problems.append(
+                "%s: expected one generated baseline block between the markers, found %d; "
+                "do not hand-edit the shared baseline header, run `python tools/generate_status.py`"
+                % (label, len(matches))
+            )
+        elif matches[0] != block:
+            problems.append(
+                "%s: generated baseline block differs from a fresh render of CMakeLists.txt; "
+                "do not hand-edit it, run `python tools/generate_status.py`" % label
+            )
+        stale_line = HAND_MAINTAINED_BASELINE_LINE.search(text)
+        if stale_line is not None:
+            problems.append(
+                "%s: hand-maintained baseline line '%s' names a branch commit; PRs do not "
+                "edit the shared baseline header" % (label, stale_line.group(0))
+            )
+    return problems
+
+
+def write_baseline_docs(block: str) -> list[pathlib.Path]:
+    """Write the generated block into every shared baseline document."""
+    written: list[pathlib.Path] = []
+    for path in baseline_doc_paths():
+        if path.exists():
+            text = path.read_text(encoding="utf-8")
+        else:
+            text = "# %s\n" % path.stem
+        updated = apply_baseline_block(text, block)
+        if updated != text:
+            path.write_text(updated, encoding="utf-8")
+        written.append(path)
+    return written
 
 
 def collect_metrics() -> tuple[list[Subsystem], int, int]:
@@ -1524,7 +1679,7 @@ def build_artifacts(
 
 
 def check_artifacts() -> int:
-    """Gate G4: the committed artifacts must be exactly what a fresh render produces."""
+    """Gate G4: the committed artifacts and baseline blocks match a fresh render."""
     svg, html_doc, readme, tests_text, exports = build_artifacts(build_dir=None)
     problems: list[str] = []
     for path, rendered in (
@@ -1535,16 +1690,18 @@ def check_artifacts() -> int:
         committed = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
         if committed != rendered:
             problems.append(str(path.relative_to(ROOT)))
+    problems.extend(check_baseline_docs())
     if problems:
         print(
             "[generate_status] stale: "
-            + ", ".join(problems)
+            + "; ".join(problems)
             + " (run `python tools/generate_status.py` and commit the result)"
         )
         return 1
     print(
-        "[generate_status] up to date: docs/status.svg, docs/status.html and the README status block "
-        f"match the tracker (opcodes={TIER3_OPCODE_FIGURE}, exports={exports}, tests: {tests_text})"
+        "[generate_status] up to date: docs/status.svg, docs/status.html, the README status block "
+        "and the shared baseline header blocks match the tracker "
+        f"(opcodes={TIER3_OPCODE_FIGURE}, exports={exports}, tests: {tests_text})"
     )
     return 0
 
@@ -1575,10 +1732,14 @@ def main() -> None:
     STATUS_SVG_PATH.write_text(svg, encoding="utf-8")
     STATUS_HTML_PATH.write_text(html_doc, encoding="utf-8")
     README_PATH.write_text(readme, encoding="utf-8")
+    baseline_counts = read_cmake_baseline()
+    write_baseline_docs(render_baseline_block(baseline_counts))
     print(
         f"[generate_status] Wrote {STATUS_SVG_PATH.relative_to(ROOT)}, "
         f"{STATUS_HTML_PATH.relative_to(ROOT)}, and updated README.md "
-        f"(exports={total_exports}, tests: {tests_text})"
+        f"(exports={total_exports}, tests: {tests_text}); shared baseline header: "
+        f"{baseline_counts['registered']} Windows CTest targets, "
+        f"{baseline_counts['targets']} managed"
     )
 
 

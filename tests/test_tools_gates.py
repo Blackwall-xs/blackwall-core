@@ -9,6 +9,8 @@ Standard library only: unittest + tempfile. No tracked files are mutated.
 import json
 import os
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -313,6 +315,244 @@ class TestGateG4RegisteredTargets(unittest.TestCase):
                 TestRegisteredTargetCount.FIXTURE, facts.tests_total
             )
         self.assertEqual(failures, [])
+
+
+BASELINE_CMAKE_FIXTURE = (
+    "function(blackwall_add_test name src)\n"
+    "    add_test(NAME ${name} COMMAND ${name})\n"
+    '    set_tests_properties(${name} PROPERTIES LABELS "win32;gpu")\n'
+    "endfunction()\n"
+    "blackwall_add_test(test_alpha tests/test_alpha.cpp)\n"
+    "blackwall_add_test(test_beta tests/test_beta.cpp)\n"
+    "    add_test(NAME test_literal COMMAND test_literal)\n"
+    'set_tests_properties(test_literal PROPERTIES LABELS "win32;gpu")\n'
+    "add_test(NAME test_host COMMAND test_host)\n"
+    'set_tests_properties(test_host PROPERTIES LABELS "linux-safe;cpu")\n'
+)
+
+
+def baseline_doc(body=""):
+    return (
+        "# Tracker\n\n"
+        + generate_status.BASELINE_START
+        + "\n"
+        + generate_status.BASELINE_END
+        + "\n\n"
+        + body
+    )
+
+
+class TestGeneratedBaselineHeader(unittest.TestCase):
+    def test_counts_recomputed_from_cmake_fixture(self):
+        counts = generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        self.assertEqual(counts["registered"], 3)
+        self.assertEqual(counts["helper_names"], 2)
+        self.assertEqual(counts["literal_blocks"], 1)
+        self.assertEqual(counts["targets"], 4)
+        self.assertEqual(counts["win32"], 3)
+        self.assertEqual(counts["linux-safe"], 1)
+        self.assertEqual(counts["cpu"], 1)
+        self.assertEqual(counts["gpu"], 3)
+        self.assertEqual(counts["vulkan"], 0)
+
+    def test_block_states_counted_figures_and_no_branch_sha(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        lines = block.splitlines()
+        self.assertEqual(lines[0], generate_status.BASELINE_START)
+        self.assertEqual(lines[-1], generate_status.BASELINE_END)
+        line = lines[1]
+        self.assertIn("CTest baseline: **3/3**", line)
+        self.assertIn("2 `blackwall_add_test` names plus 1 literal `add_test` blocks", line)
+        self.assertIn("4 managed targets", line)
+        self.assertIn("3 `win32`, 1 `linux-safe`, 1 `cpu`, 3 `gpu`, 0 `vulkan`", line)
+        # The shared header no longer carries a branch commit or a date.
+        self.assertIsNone(re.search(r"`[0-9a-f]{7,40}`", block))
+        self.assertIsNone(re.search(r"\d{4}-\d{2}-\d{2}", block))
+
+    def test_label_contract_failure_refuses_to_render(self):
+        broken = BASELINE_CMAKE_FIXTURE + (
+            "add_test(NAME test_bare COMMAND test_bare)\n"
+        )
+        with self.assertRaises(SystemExit) as raised:
+            generate_status.read_cmake_baseline(broken)
+        self.assertIn("label contract", str(raised.exception))
+
+    def test_counter_disagreement_refuses_to_render(self):
+        # A helper target relabelled linux-safe: the registered counter still
+        # counts it as a Windows target, the label contract does not.
+        broken = (
+            "function(blackwall_add_test name src)\n"
+            "    add_test(NAME ${name} COMMAND ${name})\n"
+            "endfunction()\n"
+            "blackwall_add_test(test_alpha tests/test_alpha.cpp)\n"
+            'set_tests_properties(test_alpha PROPERTIES LABELS "linux-safe;cpu")\n'
+        )
+        with self.assertRaises(SystemExit) as raised:
+            generate_status.read_cmake_baseline(broken)
+        self.assertIn("the two must agree", str(raised.exception))
+
+    def test_empty_cmake_lists_zero(self):
+        counts = generate_status.read_cmake_baseline("")
+        self.assertEqual(counts["registered"], 0)
+        block = generate_status.render_baseline_block(counts)
+        self.assertIn("CTest baseline: **0/0**", block)
+
+    def test_insert_after_heading_and_replace_idempotent(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        plain_doc = "# Doc\n\nBody text.\n"
+        once = generate_status.apply_baseline_block(plain_doc, block)
+        self.assertTrue(once.startswith("# Doc\n\n" + generate_status.BASELINE_START))
+        self.assertIn("Body text.\n", once)
+        twice = generate_status.apply_baseline_block(once, block)
+        self.assertEqual(once, twice)
+
+    def test_insert_without_heading_prepends(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        doc = "plain text\n"
+        updated = generate_status.apply_baseline_block(doc, block)
+        self.assertTrue(updated.startswith(generate_status.BASELINE_START))
+        self.assertTrue(updated.endswith("plain text\n"))
+
+    def test_unbalanced_markers_rejected(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        with self.assertRaises(ValueError):
+            generate_status.apply_baseline_block(
+                "# Doc\n\n" + generate_status.BASELINE_START + "\n", block
+            )
+
+    def test_clean_docs_pass_and_hand_edit_fails(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        clean_doc = generate_status.apply_baseline_block(baseline_doc("checklist\n"), block)
+        with tempfile.TemporaryDirectory() as directory:
+            clean = [
+                make_file(directory, name, clean_doc) for name in ("a.md", "b.md")
+            ]
+            self.assertEqual(generate_status.check_baseline_docs(clean, block=block), [])
+            hand_edited = make_file(
+                directory, "c.md", clean_doc.replace("**3/3**", "**4/4**")
+            )
+            problems = generate_status.check_baseline_docs([hand_edited], block=block)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("c.md", problems[0])
+            self.assertIn("differs from a fresh render", problems[0])
+
+    def test_missing_duplicate_and_branch_line_reported(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        one_block = generate_status.apply_baseline_block("# Doc\n\nbody\n", block)
+        with tempfile.TemporaryDirectory() as directory:
+            no_block = make_file(directory, "none.md", "# Doc\n\nno block\n")
+            problems = generate_status.check_baseline_docs([no_block], block=block)
+            self.assertTrue(any("expected one generated baseline block" in p for p in problems))
+
+            twice = make_file(directory, "twice.md", one_block + "\n" + one_block)
+            problems = generate_status.check_baseline_docs([twice], block=block)
+            self.assertTrue(any("found 2" in p for p in problems))
+
+            missing = os.path.join(directory, "absent.md")
+            problems = generate_status.check_baseline_docs([missing], block=block)
+            self.assertTrue(any("missing generated baseline block" in p for p in problems))
+
+            branch_line = make_file(
+                directory,
+                "branch.md",
+                one_block
+                + "\n**Base Branch:** `main` at `19eb0098` as this branch's merged base\n",
+            )
+            problems = generate_status.check_baseline_docs([branch_line], block=block)
+            self.assertTrue(any("hand-maintained baseline line" in p for p in problems))
+
+    def test_current_tree_docs_carry_fresh_block(self):
+        counts = generate_status.read_cmake_baseline()
+        block = generate_status.render_baseline_block(counts)
+        self.assertEqual(counts["registered"], 215)
+        self.assertEqual(generate_status.check_baseline_docs(), [])
+        for path in generate_status.baseline_doc_paths():
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(
+                generate_status.BASELINE_BLOCK_PATTERN.findall(text), [block], str(path)
+            )
+
+    def test_read_tracker_without_baseline_sentence_uses_cmake_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(
+                directory,
+                "TIER3_PROGRESS.md",
+                "468 of the 468 GFX10 opcodes the tracker counts\n",
+            )
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+        counted = generate_status.read_cmake_baseline()["registered"]
+        self.assertEqual(facts.tests_total, counted)
+        self.assertEqual(facts.tests_passed, counted)
+
+    @unittest.skipUnless(shutil.which("git"), "git is needed for the merge check")
+    def test_two_branches_adding_entries_merge_without_baseline_conflict(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        base_doc = generate_status.apply_baseline_block(
+            "# TIER3\n\n## Checklist\n- [x] base entry\n\n"
+            "## Session Log\n- [x] base session\n",
+            block,
+        )
+        branch_a = base_doc.replace(
+            "- [x] base entry\n", "- [x] base entry\n- [x] entry A\n"
+        )
+        branch_b = base_doc + "- [x] entry B\n"
+        branch_a = generate_status.apply_baseline_block(branch_a, block)
+        branch_b = generate_status.apply_baseline_block(branch_b, block)
+        self.assertEqual(
+            generate_status.BASELINE_BLOCK_PATTERN.findall(branch_a),
+            generate_status.BASELINE_BLOCK_PATTERN.findall(branch_b),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            base_path = make_file(directory, "base.md", base_doc)
+            a_path = make_file(directory, "a.md", branch_a)
+            b_path = make_file(directory, "b.md", branch_b)
+            result = subprocess.run(
+                ["git", "merge-file", "-p", b_path, base_path, a_path],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("<<<<<<<", result.stdout)
+        self.assertIn("entry A", result.stdout)
+        self.assertIn("entry B", result.stdout)
+        self.assertEqual(result.stdout.count(generate_status.BASELINE_START), 1)
+
+    def test_gate_g4_surfaces_generator_check_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(
+                directory,
+                "tools/generate_status.py",
+                "import sys\nprint('[generate_status] stale: docs/TIER3_PROGRESS.md')\nsys.exit(1)\n",
+            )
+            with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+                make_file(directory, "CMakeLists.txt", handle.read())
+            make_file(
+                directory,
+                "docs/AAA_READINESS.md",
+                "**Current Overall Progress:** **100.0%**\n",
+            )
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                failures, _ = check_gates.gate_g4_hits([])
+            finally:
+                os.chdir(previous)
+        self.assertTrue(failures)
+        self.assertTrue(all(f.startswith("G4:") for f in failures))
 
 
 class TestPreflightDoctor(unittest.TestCase):
