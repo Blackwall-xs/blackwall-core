@@ -58,6 +58,7 @@
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_signature_coverage.h"
@@ -10189,6 +10190,12 @@ void MaybePrintStats(uint64_t frame) {
         // policy, cumulative since process start.
         const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
             blackwall::GetShaderUnsupportedOpcodeCounters();
+        // Issue #622: structural validation checks of translated modules and
+        // pipeline-cache records that diagnosed a failed rule or refused it
+        // under BLACKWALL_STRUCTURAL_POLICY=reject, cumulative since process
+        // start.
+        const blackwall::StructuralValidationCounters structural =
+            blackwall::GetStructuralValidationCounters();
         // Issue #616: the pipeline compiles the stall bound refused and the
         // compile threads it left parked, cumulative since process start. Both
         // fields are printed only when the bound was armed, so a run with
@@ -10207,7 +10214,7 @@ void MaybePrintStats(uint64_t frame) {
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "%s%s\n",
+                     "structural=%llu structural_refused=%llu %s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -10217,7 +10224,9 @@ void MaybePrintStats(uint64_t frame) {
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
                      (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f,
                      static_cast<unsigned long long>(unsupported.diagnosed),
-                     static_cast<unsigned long long>(unsupported.refused), stall_fields,
+                     static_cast<unsigned long long>(unsupported.refused),
+                     static_cast<unsigned long long>(structural.diagnosed),
+                     static_cast<unsigned long long>(structural.refused), stall_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -22011,9 +22020,15 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
                          (chosen.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " (WARP/software)"
                                                                      : " (hardware)");
             std::fflush(stderr);
+            // Issue #582: state the selected adapter's dedicated VRAM before
+            // the first present so the live evidence record's memory budget
+            // band reflects it (no-op while the evidence writer is off).
+            blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
+                static_cast<uint64_t>(chosen.DedicatedVideoMemory));
         } else {
             std::fprintf(stderr, "[Blackwall][d3d12] Adapter: none\n");
             std::fflush(stderr);
+            blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(0u);
         }
     }
 
@@ -22359,6 +22374,13 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
         }
         ProbeDredSupport(static_cast<ID3D12Device*>(state->backend->NativeDevice()), state->tdr);
     }
+    // Issue #582: publish the selected adapter's dedicated VRAM before the first
+    // present so the live run evidence record's memory budget band follows the
+    // adapter the device was created on. The Vulkan backend reports no
+    // dedicated VRAM here, so it leaves the band at the unknown lowest band; a
+    // no-op while the evidence writer is off.
+    blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
+        state->backend ? state->backend->AdapterInfo().dedicated_video_memory : 0u);
     // Issue #531: the same early view-heap probe the COM device path takes, so
     // the effective limit is recorded and logged before the first translation.
     (void)blackwall::gpu::ProbedDescriptorViewHeapLimit();

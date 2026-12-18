@@ -2173,4 +2173,117 @@ private:
     CommitValveStats stats_{};
 };
 
+
+// ---------------------------------------------------------------------------
+// Memory budget metrics and generic VRAM-band budgets (issue #582)
+// ---------------------------------------------------------------------------
+//
+// A run reports its process memory (current and peak RSS and commit) and the
+// GPU allocation bytes the runner tracks. The generic budget policy turns a
+// device's dedicated VRAM into one of five bands and gives every band the same
+// three ceilings, so a report on a small card and a report on a large card are
+// read against the budget of the card they ran on instead of one fixed number.
+//
+// The band boundaries reuse the low-VRAM and console figures this tree already
+// names: under 4 GiB, 4 to 6 GiB, 6 to 10 GiB, 10 to 16 GiB and 16 GiB or
+// more. An unknown, UMA or software adapter reports no dedicated VRAM and
+// falls to the lowest band, so an absent figure never reads as the largest
+// card.
+//
+// Every ceiling has the same two thresholds: at or below warn_permille of the
+// ceiling (800, 80 percent) the status is pass, above it and at or below the
+// ceiling the status is warn, and above the ceiling the status is fail. A
+// measurement is evaluated at the larger of its current and peak reading, so a
+// peak that came back down still counts against the budget for the run.
+
+inline constexpr uint64_t kMemoryBudgetGiB = 1024ull * 1024ull * 1024ull;
+inline constexpr uint64_t kMemoryBudgetBand4GiB = 4ull * kMemoryBudgetGiB;
+inline constexpr uint64_t kMemoryBudgetBand6GiB = 6ull * kMemoryBudgetGiB;
+inline constexpr uint64_t kMemoryBudgetBand10GiB = 10ull * kMemoryBudgetGiB;
+inline constexpr uint64_t kMemoryBudgetBand16GiB = 16ull * kMemoryBudgetGiB;
+inline constexpr uint32_t kMemoryBudgetWarnPermille = 800;
+
+enum class VramBand : uint32_t {
+    kUnder4GiB = 0,
+    k4To6GiB = 1,
+    k6To10GiB = 2,
+    k10To16GiB = 3,
+    k16GiBPlus = 4,
+};
+
+// Stable band name: "under-4gib", "4to6gib", "6to10gib", "10to16gib" or
+// "16gib-plus".
+const char* VramBandName(VramBand band) noexcept;
+
+// The band for `dedicated_vram_bytes`. Zero (unknown, UMA or software) selects
+// the lowest band.
+VramBand ClassifyVramBand(uint64_t dedicated_vram_bytes) noexcept;
+
+enum class MemoryBudgetStatus : uint32_t {
+    kPass = 0,
+    kWarn = 1,
+    kFail = 2,
+};
+
+// Stable status name: "pass", "warn" or "fail".
+const char* MemoryBudgetStatusName(MemoryBudgetStatus status) noexcept;
+
+struct MemoryBudgetLimits {
+    uint64_t rss_bytes = 0;
+    uint64_t commit_bytes = 0;
+    uint64_t gpu_bytes = 0;
+};
+
+struct MemoryBudgetPolicy {
+    VramBand band = VramBand::kUnder4GiB;
+    uint32_t warn_permille = kMemoryBudgetWarnPermille;
+    MemoryBudgetLimits limits{};
+};
+
+// The ceilings of one band:
+//   under-4gib   rss 2 GiB  commit 3 GiB  tracked GPU 1 GiB
+//   4to6gib      rss 3 GiB  commit 4 GiB  tracked GPU 2 GiB
+//   6to10gib     rss 4 GiB  commit 6 GiB  tracked GPU 4 GiB
+//   10to16gib    rss 6 GiB  commit 8 GiB  tracked GPU 8 GiB
+//   16gib-plus   rss 8 GiB  commit 12 GiB tracked GPU 12 GiB
+MemoryBudgetPolicy MemoryBudgetPolicyForBand(VramBand band) noexcept;
+MemoryBudgetPolicy MemoryBudgetPolicyForDevice(uint64_t dedicated_vram_bytes) noexcept;
+
+// The status of `used_bytes` against `limit_bytes`: pass at or below 80
+// percent, warn above 80 percent up to the limit inclusive, fail above the
+// limit. A zero limit is an unset budget: zero usage passes and any usage
+// fails. A warn_permille above 1000 is clamped to 1000.
+MemoryBudgetStatus ClassifyMemoryBudget(
+    uint64_t used_bytes,
+    uint64_t limit_bytes,
+    uint32_t warn_permille = kMemoryBudgetWarnPermille) noexcept;
+
+struct MemoryBudgetUsage {
+    uint64_t rss_bytes = 0;
+    uint64_t peak_rss_bytes = 0;
+    uint64_t commit_bytes = 0;
+    uint64_t peak_commit_bytes = 0;
+    uint64_t tracked_gpu_bytes = 0;
+    uint64_t peak_tracked_gpu_bytes = 0;
+};
+
+struct MemoryBudgetMeasurement {
+    VramBand band = VramBand::kUnder4GiB;
+    MemoryBudgetLimits limits{};
+    // The reading each status was evaluated at: the larger of current and peak.
+    uint64_t rss_bytes = 0;
+    uint64_t commit_bytes = 0;
+    uint64_t tracked_gpu_bytes = 0;
+    MemoryBudgetStatus rss = MemoryBudgetStatus::kPass;
+    MemoryBudgetStatus commit = MemoryBudgetStatus::kPass;
+    MemoryBudgetStatus gpu = MemoryBudgetStatus::kPass;
+    MemoryBudgetStatus overall = MemoryBudgetStatus::kPass;
+};
+
+// Evaluates the three readings against the policy. `overall` is the worst of
+// the three statuses (fail beats warn beats pass).
+MemoryBudgetMeasurement EvaluateMemoryBudget(
+    const MemoryBudgetUsage& usage,
+    const MemoryBudgetPolicy& policy) noexcept;
+
 }  // namespace blackwall::gpu
