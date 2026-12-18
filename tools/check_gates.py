@@ -20,6 +20,10 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
                   long encoded or compressed-looking run. The explicit
                   ASSET_ALLOWLIST exempts legitimate fixtures and generated
                   assets; CONTRIBUTING.md section 10 states how to add one.
+  G6 (test labels): every managed CTest target in CMakeLists.txt carries
+                  contract labels (cpu, gpu, win32, linux-safe, vulkan), and
+                  the win32 target count matches the CTest baseline. The rules
+                  and the local label-set commands are in docs/TESTING.md.
 
 G2 here drops the plan repository's task-front-matter check: this repository
 holds runner code, not task files.
@@ -43,6 +47,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # leaving a __pycache__ directory in the tree the gate is checking.
 sys.dont_write_bytecode = True
 
+import check_test_labels  # noqa: E402  (the label contract G6 checks)
 import generate_status  # noqa: E402  (the status figures G4 checks live in that tool)
 
 # G1 personal-path pattern. A drive-absolute path names a path on the machine
@@ -287,6 +292,21 @@ def gate_g4_hits(files):
     return failures, note
 
 
+def gate_g6_hits(cmake_path="CMakeLists.txt"):
+    """The CTest label contract of CMakeLists.txt (issue #570)."""
+    empty = {"targets": 0, "cpu": 0, "gpu": 0, "win32": 0, "linux-safe": 0, "vulkan": 0}
+    if not os.path.isfile(cmake_path):
+        return ["G6: '%s' is missing" % cmake_path], empty
+    text = read_text(cmake_path)
+    if text is None:
+        return ["G6: cannot read '%s'" % cmake_path], empty
+    facts = generate_status.read_tracker()
+    findings, counts = check_test_labels.audit(
+        text, expected_windows=facts.tests_total
+    )
+    return ["G6: %s" % finding for finding in findings], counts
+
+
 def asset_allowlisted(rel, allowlist):
     """True when the file's exact path is an explicit G5 allowlist entry."""
     return rel in allowlist or rel.replace("\\", "/") in allowlist
@@ -359,7 +379,7 @@ def report(name, failures, passed_note):
     return True
 
 
-GATE_IDS = ("G1", "G2", "G3", "G4", "G5")
+GATE_IDS = ("G1", "G2", "G3", "G4", "G5", "G6")
 
 
 def main(argv=None):
@@ -394,6 +414,11 @@ def main(argv=None):
     if "G5" in selected:
         g5 = gate_g5_hits(files)
         ok = report("G5 (asset policy)", g5, "%d tracked files" % len(files)) and ok
+    if "G6" in selected:
+        g6, g6_counts = gate_g6_hits()
+        ok = report(
+            "G6 (test labels)", g6, check_test_labels.format_counts(g6_counts)
+        ) and ok
     return 0 if ok else 1
 
 
