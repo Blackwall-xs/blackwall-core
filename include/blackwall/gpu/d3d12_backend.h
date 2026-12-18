@@ -82,6 +82,11 @@ public:
     // Shutdown() (which the destructor also runs) with the count kept in
     // RetiredLiftEntriesOnTeardown(). The cache stores no pointer to the
     // device, so device teardown leaves no dangling reference.
+    //
+    // Single-threaded contract: the lazy creation on first use is not locked
+    // (unlike the D3D12.X shim's cache accessor, which holds its own mutex).
+    // Call LiftCache() from one thread, or create the cache before any worker
+    // thread can reach it; the cache it returns is itself thread safe.
     rdna2::LiftCache& LiftCache();
     const rdna2::LiftCache* LiftCacheIfCreated() const noexcept;
     uint64_t RetiredLiftEntriesOnTeardown() const noexcept { return retired_lift_entries_; }

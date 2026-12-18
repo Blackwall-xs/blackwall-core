@@ -213,11 +213,17 @@ and files it retired.
    owns its own cache, and the D3D12.X device proxy owns the cache it creates
    on first use). The cache holds no pointer, reference or handle to the
    device; its binding is an opaque counter token (`LiftDeviceBinding`).
+   `D3D12Backend::LiftCache()` creates its cache lazily on first call and that
+   creation is single-threaded: create the cache before any worker thread
+   reaches it (or call it from one thread). The cache itself is thread safe.
 2. Device teardown: the owner calls `RetireForDeviceTeardown()` before the
    device is released. Every in-memory entry is dropped and counted, the
    binding is released and the cache becomes detached: it answers no lookup
    and accepts no lift until it is bound to a device again. A lift that was
-   already running when the teardown landed stores nothing. `D3D12Backend`
+   already running when the teardown landed stores nothing, and a lift that
+   was already running when a translator reload landed stores nothing either
+   (neither in memory nor on disk), so no uncounted stale entry is left
+   behind. `D3D12Backend`
    runs this in `Shutdown()` (also from the destructor) and reports the count
    through `RetiredLiftEntriesOnTeardown()`. The shim device proxy owns its
    cache through a `std::unique_ptr`, so destroying the device destroys the

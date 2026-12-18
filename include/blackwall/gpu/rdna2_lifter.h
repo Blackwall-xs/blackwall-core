@@ -726,10 +726,12 @@ LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
 // What the cache did.  `hits` counts every answer that came from a memory or a
 // disk entry, `misses` every lift the translator was asked for, `writes` every
 // entry that reached the disk, and `corrupt_rejections` every entry that failed
-// validation and was deleted.  `retired_entries` counts in-memory entries
-// dropped by a retirement (device teardown, translator identity change or an
-// explicit clear), `retired_disk_entries` counts stale entry files deleted by
-// an identity sweep, and the two event counters say why the retirements ran.
+// validation and was deleted.  `retired_entries` counts everything a retirement
+// dropped: in-memory entries retired by a device teardown, a translator
+// identity change or an explicit clear, plus stale entry files deleted from the
+// cache directory by an identity sweep (warm-up, reload or an explicit sweep).
+// `retired_disk_entries` counts the disk part alone, and the two event counters
+// say why the retirements ran.
 struct LiftCacheStats {
     uint64_t hits = 0;
     uint64_t misses = 0;

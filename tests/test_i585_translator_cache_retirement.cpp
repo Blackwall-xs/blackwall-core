@@ -35,6 +35,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#define BLACKWALL_TEST_GETPID _getpid
+#else
+#include <unistd.h>
+#define BLACKWALL_TEST_GETPID getpid
+#endif
+
 #include "blackwall/gpu/d3d12_backend.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/lift_cache.h"
@@ -79,8 +87,14 @@ NativeProgram SimpleProgram(uint32_t vgprs) {
     return program;
 }
 
+// A per-process unique scratch directory: two runs of this test on one host
+// (two worktrees or a shared CI host) must never delete each other's files.
 std::filesystem::path FreshDir(const char* name) {
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / name;
+    static int invocation = 0;
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        (std::string(name) + "-" + std::to_string(BLACKWALL_TEST_GETPID()) + "-" +
+         std::to_string(invocation++));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(dir, ec);

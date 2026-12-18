@@ -13491,8 +13491,10 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         std::lock_guard<std::mutex> lock(mutex_);
         // A device teardown that landed while the lift ran wins: the entry is
         // not kept in memory and not written to disk, so it cannot outlive the
-        // device that asked for it.
-        if (!detached_) {
+        // device that asked for it. A translator reload that landed the same way
+        // also wins: an entry keyed under an identity the cache no longer holds
+        // would be an uncounted stale entry, so it is not stored either.
+        if (!detached_ && key.translator_digest == identity_.digest) {
             memory_[key.combined] = lifted;
             stored = true;
         }
@@ -13524,20 +13526,25 @@ uint32_t LiftCache::WarmUpFromDisk() {
     uint32_t loaded = 0;
     for (const auto& entry : std::filesystem::directory_iterator(directory_, ec)) {
         if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
+        // A per-entry error code: one failed stat or delete must not end the
+        // warm-up with the rest of the directory unread.
+        std::error_code entry_ec;
+        if (!entry.is_regular_file(entry_ec)) continue;
         const std::string name = entry.path().filename().string();
         if (!HasEntrySuffix(name)) continue;
         LiftKey key;
         std::vector<uint8_t> payload;
         if (!ReadEntry(entry.path().string(), nullptr, &key, payload)) {
             ++stats_.corrupt_rejections;
-            std::filesystem::remove(entry.path(), ec);
+            std::error_code remove_ec;
+            std::filesystem::remove(entry.path(), remove_ec);
             continue;
         }
         // Issue #585: an entry of another translator identity is retired, not
         // served: delete it and count it, and keep sweeping the directory.
         if (key.translator_digest != identity_.digest) {
-            std::filesystem::remove(entry.path(), ec);
+            std::error_code remove_ec;
+            std::filesystem::remove(entry.path(), remove_ec);
             ++stats_.retired_entries;
             ++stats_.retired_disk_entries;
             continue;
@@ -13581,7 +13588,10 @@ uint64_t LiftCache::SweepStaleDiskEntriesLocked() {
     uint64_t retired = 0;
     for (const auto& entry : std::filesystem::directory_iterator(directory_, ec)) {
         if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
+        // One error must not poison the rest of the sweep: every entry gets its
+        // own error code for the stat and the delete.
+        std::error_code entry_ec;
+        if (!entry.is_regular_file(entry_ec)) continue;
         const std::string name = entry.path().filename().string();
         if (!HasEntrySuffix(name)) continue;
         // Read just the fixed header. Only an entry whose header validates as
@@ -13602,8 +13612,9 @@ uint64_t LiftCache::SweepStaleDiskEntriesLocked() {
             continue;
         }
         if (header.translator_digest == identity_.digest) continue;
-        std::filesystem::remove(entry.path(), ec);
-        if (!ec) ++retired;
+        std::error_code remove_ec;
+        std::filesystem::remove(entry.path(), remove_ec);
+        if (!remove_ec) ++retired;
     }
     return retired;
 }

@@ -174,6 +174,9 @@ struct D3D12Backend::Impl {
 D3D12Backend::D3D12Backend() : impl_(std::make_unique<Impl>()) {}
 D3D12Backend::~D3D12Backend() { Shutdown(); }
 
+// Single-threaded contract (issue #585): the lazy creation below is not locked,
+// so the first call must happen on one thread, before worker threads reach the
+// cache; the cache it returns is thread safe on its own.
 rdna2::LiftCache& D3D12Backend::LiftCache() {
     if (!lift_cache_) {
         if (lift_device_token_ == 0) lift_device_token_ = gpu::NextLiftDeviceToken();
@@ -831,6 +834,9 @@ struct D3D12Backend::Impl {};
 D3D12Backend::D3D12Backend() = default;
 D3D12Backend::~D3D12Backend() { Shutdown(); }
 
+// Single-threaded contract (issue #585): the lazy creation below is not locked,
+// so the first call must happen on one thread, before worker threads reach the
+// cache; the cache it returns is thread safe on its own.
 rdna2::LiftCache& D3D12Backend::LiftCache() {
     if (!lift_cache_) {
         if (lift_device_token_ == 0) lift_device_token_ = gpu::NextLiftDeviceToken();
