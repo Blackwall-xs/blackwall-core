@@ -430,6 +430,152 @@ class TestGateG4RegisteredTargets(unittest.TestCase):
         self.assertEqual(failures, [])
 
 
+class TestGateG7Wording(unittest.TestCase):
+    # The forbidden label is assembled from parts so this file's own string
+    # literals stay clean for G7.
+    OLD_BANNER = (
+        '      const char* banner = "Blackwall - Xbox Series X|S (Scarlett) '
+        + "HLE "
+        + 'Emulator\\n";\n'
+    )
+
+    def test_old_usage_banner_string_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "main.cpp", self.OLD_BANNER)
+            failures = check_gates.gate_g7_hits([path])
+        self.assertGreaterEqual(len(failures), 1)
+        self.assertIn("G7: product-identity wording", failures[0])
+        self.assertIn("main.cpp:1", failures[0])
+
+    def test_mechanism_phrase_and_module_path_pass(self):
+        content = (
+            '#include "blackwall/runtime/emulator.h"\n'
+            "// the VEH emulator inside this console CPU instruction emulator\n"
+            "blackwall::EmulatorConfig cfg;\n"
+            'const char* a = "an instruction decoder";\n'
+            'const char* b = "a VEH handler";\n'
+            'const char* c = "an API layer";\n'
+            'const char* d = "Zen 2 console CPU instruction emulator";\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "mechanisms.cpp", content)
+            self.assertEqual(check_gates.gate_g7_hits([path]), [])
+
+    def test_char_literal_quote_does_not_hide_a_later_banner(self):
+        content = (
+            "if (c == '\"') return;\n"
+            'const char* banner = "a plain title runner banner\\\\n";\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "quote.cpp", content)
+            self.assertEqual(check_gates.gate_g7_hits([path]), [])
+            stale = content + self.OLD_BANNER
+            path = make_file(directory, "stale.cpp", stale)
+            failures = check_gates.gate_g7_hits([path])
+        self.assertGreaterEqual(len(failures), 1)
+        self.assertIn("stale.cpp:3", failures[0])
+
+    def test_raw_string_literal_is_scanned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            good = make_file(
+                directory,
+                "shader.cpp",
+                'const char* source = R"hlsl(// a raw shader, no labels here)hlsl";\n',
+            )
+            self.assertEqual(check_gates.gate_g7_hits([good]), [])
+            bad = make_file(
+                directory,
+                "message.cpp",
+                'const char* note = R"(' + self.OLD_BANNER + ')";\n',
+            )
+            failures = check_gates.gate_g7_hits([bad])
+        self.assertGreaterEqual(len(failures), 1)
+        self.assertIn("message.cpp:1", failures[0])
+
+    def test_allowlisted_file_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "main.cpp", self.OLD_BANNER)
+            failures = check_gates.gate_g7_hits(
+                [path], allowlist={path: "states the wording rule"}
+            )
+        self.assertEqual(failures, [])
+
+    def test_markdown_prose_hit_fails_and_inline_code_path_passes(self):
+        label = "HLE " + "emulator"
+        with tempfile.TemporaryDirectory() as directory:
+            bad = make_file(
+                directory,
+                "doc.md",
+                "Blackwall is an " + label + " today.\n",
+            )
+            failures = check_gates.gate_g7_hits([bad])
+            self.assertGreaterEqual(len(failures), 1)
+            for failure in failures:
+                self.assertIn("G7: product-identity wording", failure)
+            good = make_file(
+                directory,
+                "clean.md",
+                "Blackwall reads `src/runtime/emulator.cpp` and runs the title.\n",
+            )
+            self.assertEqual(check_gates.gate_g7_hits([good]), [])
+
+    def test_current_tree_passes(self):
+        previous = os.getcwd()
+        os.chdir(REPO_ROOT)
+        try:
+            files = check_gates.tracked_files()
+            failures = check_gates.gate_g7_hits(files)
+            reader_failures, reader_sites = check_gates.gate_g7_reader_sites()
+        finally:
+            os.chdir(previous)
+        self.assertGreater(len(files), 0)
+        self.assertEqual(failures, [])
+        self.assertEqual(reader_failures, [])
+        self.assertGreater(reader_sites, 100)
+
+    def _switch_doc(self, reader_cell):
+        return (
+            "# Switches\n\n"
+            "## Runner switches\n\n"
+            "| Name | Default | Effect | Where read |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `BLACKWALL_DEMO` | off | Demo switch. | " + reader_cell + " |\n\n"
+            "## Test and synthetic-title switches\n\n"
+            "| Name | Default | Effect | Where read |\n"
+        )
+
+    def test_missing_reader_site_path_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = "src/runtime/" + "missing_reader.cpp"
+            doc = make_file(directory, "ENV_SWITCHES.md", self._switch_doc("`" + missing + "`"))
+            failures, sites = check_gates.gate_g7_reader_sites(doc_path=doc)
+        self.assertEqual(sites, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("does not exist", failures[0])
+
+    def test_existing_reader_site_path_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(directory, "reader.cpp", "// reader\n")
+            doc = make_file(directory, "ENV_SWITCHES.md", self._switch_doc("`reader.cpp`"))
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                failures, sites = check_gates.gate_g7_reader_sites(doc_path=doc)
+            finally:
+                os.chdir(previous)
+        self.assertEqual(failures, [])
+        self.assertEqual(sites, 1)
+
+    def test_switch_doc_without_headings_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            doc = make_file(directory, "ENV_SWITCHES.md", "# Switches only\n")
+            failures, sites = check_gates.gate_g7_reader_sites(doc_path=doc)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(sites, 0)
+        self.assertIn("headings", failures[0])
+
+
 BASELINE_CMAKE_FIXTURE = (
     "function(blackwall_add_test name src)\n"
     "    add_test(NAME ${name} COMMAND ${name})\n"
