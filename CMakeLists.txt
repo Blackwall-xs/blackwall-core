@@ -223,6 +223,7 @@ add_library(blackwall_core STATIC
     src/runtime/driver_cache_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
+    src/runtime/x64_prologue_relocator.cpp
     src/runtime/av_trace.cpp
     src/runtime/title_profile.cpp
     src/runtime/save_roots.cpp
@@ -847,6 +848,8 @@ endfunction()
 
 blackwall_add_test(test_version tests/test_version.cpp)
 blackwall_enable_warnings(test_version)
+blackwall_add_test(test_x64_prologue_relocator tests/test_x64_prologue_relocator.cpp)
+blackwall_enable_warnings(test_x64_prologue_relocator)
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
 # Issue #563: the named boot modes, the four profile keys, their precedence and
 # a default interactive boot of the synthetic probe guest.
@@ -1119,6 +1122,7 @@ if(WIN32)
 endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/x64_prologue_relocator.cpp)
 # Issue #425: the bounded memory and coherence hotspot profiler is warning-clean
 # at the policy levels like the rest of the telemetry it feeds.
 blackwall_enable_warnings_for_source(src/core/memory_hotspots.cpp)
@@ -1930,7 +1934,7 @@ blackwall_enable_warnings(test_shader_cpu_units)
 # Rule for the "cpu" label: a labelled target runs and passes with no GPU, no
 # WARP device requirement and no dxil.dll, and is deterministic. A target that
 # hard-requires dxil.dll stays unlabelled, even when it is otherwise CPU-only.
-set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units test_guest_cpu_topology PROPERTIES LABELS "win32;cpu")
+set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units test_guest_cpu_topology test_x64_prologue_relocator PROPERTIES LABELS "win32;cpu")
 # Issue #550: the deterministic pure-CPU shader, IR and validation targets.
 # Each one was audited against its source: it creates no D3D12 device, asks no
 # WARP and touches no host adapter. Where dxil.dll is consulted the test skips
