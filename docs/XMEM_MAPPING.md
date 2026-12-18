@@ -444,21 +444,69 @@ fails with `OutOfMemory`.
   and the unified manager when they are constructed. The runner and its tests
   pass their options explicitly, so the switches apply to the host-side engine
   and not yet to a guest `XMem` call routed through the shims.
-- The existing `xgameruntime` / `xmem.dll` shim page table remains in place.
-  Routing guest XMem calls through this engine is a later stage and would
-  change current title behaviour.
+- The existing `xgameruntime` / `xmem.dll` shim page table remains in place and
+  still answers every guest XMem call. Issue #638 wires a guest allocation's
+  range descriptor into the per-range policy behind `BLACKWALL_XMEM_OPEN_HEAP`
+  (off by default): `XMemGuestAllocationRouter` records the rung and asks an
+  injected existing-heaps probe about rung 3, and only a probe that answers `Ok`
+  records the range on an opened heap. Every other rung, and every refused probe,
+  falls through to the shim path unchanged. No live D3D12 probe is installed on
+  the guest path yet, so a real rung 3 decision with the switch on still falls
+  through, and a resource description for P5 and P6 and placed resources over the
+  opened heap remain the next steps.
 - Per-frame copied bytes are rolled by the caller. There is no frame boundary
   hook in the current guest loop.
-- The per-range policy decides and counts; it does not yet serve a title's
-  ranges. No guest allocation is routed through `XMemRangePolicy`, so a rung 3
-  decision still means "this range may be served by an opened heap" rather than
-  a heap the runner opened and placed a resource on. Wiring placed resources
-  over the opened heap is the next step, and it needs a resource description to
-  feed P5 and P6.
+- The per-range policy decides and counts, and the guest router is the one path
+  that feeds it a guest allocation. A rung 3 decision still means "this range may
+  be served by an opened heap" until the host installs a probe that opens one.
 - R2 takes rung 2 where `CanOpenExistingHeap` fails, per the amended P7 above;
   that copy breaks C2, so a title that reads a range the GPU wrote in the same
   frame reads the previous frame's bytes until something fences it. R3 stays
   level C on rung 2 until M1's `r3-rowmajor-sample` arm runs.
+
+## Guest allocation routing (issue #638)
+
+The policy decided and counted but served no guest call. `XMemGuestAllocationRouter`
+(`include/blackwall/kernel/xmem_mapping.h`, `src/kernel/xmem_mapping.cpp`), owned
+by `XMemRuntime` as `GuestAllocations()`, is the guest-facing wiring. It makes
+no platform call: the existing-heaps probe is injected as an
+`XMemGuestHeapOpenFn`, and `XMemProbeOutcome` is the probe's vocabulary.
+
+- **The switch.** `XMemOpenHeapSwitchIsOn` reads `BLACKWALL_XMEM_OPEN_HEAP` (on
+  when the value is non-empty and not exactly `0`, off by default, the same rule
+  the `d3d12_xs` open-heap path uses). With the switch off `Route` returns an
+  unobserved `Unchanged` route and calls neither the policy, the metrics nor the
+  probe, so a run behaves exactly as before.
+- **The route.** With the switch on the guest allocation's descriptor is
+  completed as one whole allocation when the caller left both allocation fields
+  zero, then fed to `XMemRangePolicy::Apply`. The policy counters record the
+  rung and, for rung 2, its copied bytes in the range class.
+- **Rung 3.** The range is offered to the injected probe. `Ok` fills
+  `XMemGuestHeapPlacement` (base, size and the probe's opaque heap handle) and
+  the route action is `OpenedHeap`; `Refused`, `Unsupported`, `Skipped`, `Failed`
+  or a missing probe leave the range on the current shim path (`FellThrough`)
+  and count the outcome in the router stats.
+- **Other rungs.** Rung 1, 2 and 4 are recorded (`CustomUmaHeap`, `StagingCopy`,
+  `Refused`) and fall through to the current shim path unchanged. A range that
+  cannot open a heap stays on rung 2 and is counted in both the policy metrics
+  and the router stats.
+- **The guest call.** `XMemAllocatePhysicalPages` in
+  `src/shims/xgameruntime_shim.cpp` calls the router when the switch is on, with
+  a descriptor built from the allocation's page range and section commitment;
+  with the switch off the block is not entered.
+
+`tests/test_xmem_mapping.cpp` covers the switch parser and spelling, the
+switch-off no-op, an openable synthetic allocation taking rung 3 with the probe
+reporting `Ok` and the placement recorded, the integrated rung 1 path leaving
+the probe uncalled, rung 2 for the ceiling (4 GiB inclusive, one 64 KiB page over
+it rung 2), alignment, empty, uncommitted, GPU-write-target and R4 ranges with
+the copy bytes counted, every non-accepting probe outcome and the missing-probe
+fall-through, the R6 refusal and log, and `XMemRuntime` owning the router. The
+Linux `test_xmem_mapping_host` build compiles `src/kernel/xmem_existing_heaps.cpp`
+too because the router reads the probe outcome names. Not verified: a live
+D3D12 probe on the guest path, placed resources over an opened heap, or a
+frame-time or residency effect of the wiring; those are the measurement-gated
+half of the issue.
 
 ## F71: dynamic section promotion (a fourth rung over a backing the runner named)
 
