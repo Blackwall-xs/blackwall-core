@@ -291,9 +291,16 @@ class TestGateG4RegisteredTargets(unittest.TestCase):
                 TestRegisteredTargetCount.FIXTURE, facts.tests_total
             )
         self.assertEqual(len(failures), 1)
+        self.assertEqual(
+            failures[0],
+            "G4: CMakeLists.txt registers 3 Windows CTest targets, the tracker quotes 4; "
+            "update 'CTest baseline: **3/3**' in docs/TIER3_PROGRESS.md "
+            "(and the win32 target labels) in the same change",
+        )
         self.assertIn("registers 3 Windows CTest targets", failures[0])
         self.assertIn("the tracker quotes 4", failures[0])
-        self.assertIn("CTest baseline: **4/4**", failures[0])
+        self.assertIn("CTest baseline: **3/3**", failures[0])
+        self.assertNotIn("CTest baseline: **4/4**", failures[0])
         self.assertIn("docs/TIER3_PROGRESS.md", failures[0])
 
     def test_matching_totals_pass(self):

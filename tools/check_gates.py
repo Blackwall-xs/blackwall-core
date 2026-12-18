@@ -241,7 +241,7 @@ def gate_g4_registered_targets(cmake_text, tracker_total, tracker_rel="docs/TIER
         return [
             "G4: CMakeLists.txt registers %d Windows CTest targets, the tracker quotes %d; "
             "update 'CTest baseline: **%d/%d**' in %s (and the win32 target labels) in the same change"
-            % (counted, tracker_total, tracker_total, tracker_total, tracker_rel)
+            % (counted, tracker_total, counted, counted, tracker_rel)
         ]
     return []
 
