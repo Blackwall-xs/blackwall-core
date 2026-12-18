@@ -570,7 +570,13 @@ HidTransport TransportFromReportId(uint8_t report_id) {
 
 // Reads one pending report without blocking. Returns false when no report is
 // ready, and closes the device when the pad has gone away.
-bool ReadPadReport(HidPad& pad, GAMEINPUT_GAMEPAD_STATE* out) {
+void KeepRawReport(HidPad& pad, DWORD bytes, std::vector<uint8_t>* out_raw_report) {
+    if (!out_raw_report) return;
+    const DWORD kept = std::min<DWORD>(bytes, static_cast<DWORD>(pad.buffer.size()));
+    out_raw_report->assign(pad.buffer.begin(), pad.buffer.begin() + kept);
+}
+
+bool ReadPadReport(HidPad& pad, GAMEINPUT_GAMEPAD_STATE* out, std::vector<uint8_t>* out_raw_report) {
     if (pad.handle == INVALID_HANDLE_VALUE) return false;
     if (!pad.read_pending) {
         std::memset(&pad.overlapped, 0, sizeof(pad.overlapped));
@@ -580,8 +586,10 @@ bool ReadPadReport(HidPad& pad, GAMEINPUT_GAMEPAD_STATE* out) {
         if (ReadFile(pad.handle, pad.buffer.data(), static_cast<DWORD>(pad.buffer.size()), &read,
                      &pad.overlapped)) {
             pad.read_pending = false;
-            return read > 0 && DecodeHidReport(pad.type, pad.buffer[0], pad.buffer.data() + 1,
-                                               read - 1, out);
+            if (read == 0) return false;
+            const bool ok = DecodeHidReport(pad.type, pad.buffer[0], pad.buffer.data() + 1, read - 1, out);
+            if (ok) KeepRawReport(pad, read, out_raw_report);
+            return ok;
         }
         if (GetLastError() != ERROR_IO_PENDING) {
             pad.Close();
@@ -599,12 +607,16 @@ bool ReadPadReport(HidPad& pad, GAMEINPUT_GAMEPAD_STATE* out) {
     }
     pad.read_pending = false;
     if (transferred == 0) return false;
-    return DecodeHidReport(pad.type, pad.buffer[0], pad.buffer.data() + 1, transferred - 1, out);
+    const bool ok = DecodeHidReport(pad.type, pad.buffer[0], pad.buffer.data() + 1, transferred - 1, out);
+    if (ok) KeepRawReport(pad, transferred, out_raw_report);
+    return ok;
 }
 
 }  // namespace
 
-bool PollHidPad(GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t* out_product_id) {
+bool PollHidPad(
+    GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t* out_product_id,
+    std::vector<uint8_t>* out_raw_report) {
     if (out == nullptr) return false;
     std::lock_guard<std::mutex> lk(HidMutex());
     HidPad& pad = HidDevice();
@@ -617,7 +629,7 @@ bool PollHidPad(GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t*
         if (!OpenFirstSupported(pad)) return false;
     }
     GAMEINPUT_GAMEPAD_STATE state{};
-    if (!ReadPadReport(pad, &state)) return false;
+    if (!ReadPadReport(pad, &state, out_raw_report)) return false;
     pad.transport = TransportFromReportId(pad.buffer.empty() ? 0u : pad.buffer[0]);
     *out = state;
     if (out_vendor_id) *out_vendor_id = pad.vendor_id;
@@ -652,10 +664,13 @@ void ResetHidPad() {
 
 #else
 
-bool PollHidPad(GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t* out_product_id) {
+bool PollHidPad(
+    GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t* out_product_id,
+    std::vector<uint8_t>* out_raw_report) {
     (void)out;
     (void)out_vendor_id;
     (void)out_product_id;
+    (void)out_raw_report;
     return false;
 }
 
