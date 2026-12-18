@@ -752,7 +752,9 @@ int main() {
         using FnLocale = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, size_t, char*);
         using FnEnumerate = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uint32_t, uint32_t, void*, void*);
         using FnRegister = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, void*, void*, void*, uint64_t*);
-        using FnOther = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+        using FnInstall = XGameResult (BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint32_t,
+                                                               const XPackageChunkSelector*, uint32_t, bool,
+                                                               XTaskQueueHandle, uint64_t*);
         const XGameResult kTooSmall = static_cast<XGameResult>(0x8007007Au);
         auto set_env = [](const char* name, const std::string& value) {
 #if defined(_WIN32)
@@ -822,10 +824,13 @@ int main() {
         CHECK(LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, token, true));
         CHECK(!LoadVtableSlot<FnPkgUnregister>(package, 0x128)(package, 0, true));
 
-        // A slot nothing identifies is in the table and fails. +0x88 is
-        // XPackageInstallChunks, which the offline shim does not answer: there
-        // is no download path, so it says so rather than queueing an install.
-        CHECK(LoadVtableSlot<FnOther>(package, 0x88)(package, 0, 0, 0) == kENotImpl);
+        // +0x88 is XPackageInstallChunks, answered from the offline package
+        // model (issue #636): with no identifier the call is refused as invalid
+        // arguments rather than E_NOTIMPL.
+        uint64_t install_monitor = 7ull;
+        CHECK(LoadVtableSlot<FnInstall>(package, 0x88)(package, nullptr, 0u, nullptr, 0u, false,
+                                                       nullptr, &install_monitor) == XGR_E_INVALIDARG);
+        CHECK(install_monitor == 0ull);
         CHECK(LoadVtableSlot<FnRelease>(package, 0x10)(package) == 0u);
     }
 

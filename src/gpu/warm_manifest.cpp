@@ -816,13 +816,17 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
         if (PipelineDigest(record.entry, artifacts) != record.digest) {
             corrupt = true;
         }
+        WarmCacheStateStatus status = WarmCacheStateStatus::kHit;
         if (missing) {
             ++report.miss_count;
+            status = WarmCacheStateStatus::kMiss;
         } else if (corrupt) {
             ++report.corrupt_count;
+            status = WarmCacheStateStatus::kCorrupt;
         } else {
             ++report.hit_count;
         }
+        report.states.push_back(WarmCacheStateCoverage{record.key, status});
     }
 
     report.missing_or_corrupt.assign(missing_or_corrupt.begin(),
@@ -966,7 +970,31 @@ private:
 
 }  // namespace
 
-std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report) {
+namespace {
+
+// The members shared by the standalone hot set document and the additive
+// `hotset_coverage` member of the coverage document.
+void WriteHotsetCoverageFields(CoverageJsonWriter& writer, const HotsetCoverageReport& report) {
+    writer.Field("schema", report.schema);
+    writer.Field("drawn_states", report.drawn_states);
+    writer.Field("covered_drawn_states", report.covered_drawn_states);
+    writer.Field("uncovered_drawn_states", report.uncovered_drawn_states);
+    writer.Field("absent_drawn_states", report.absent_drawn_states);
+    writer.Field("corrupt_drawn_states", report.corrupt_drawn_states);
+    writer.Field("missing_drawn_states", report.missing_drawn_states);
+    writer.Field("coverage_pct", report.coverage_pct);
+    writer.Name("uncovered_hashes");
+    writer.OpenArray();
+    for (uint64_t hash : report.uncovered_hashes) {
+        writer.String(Hex16(hash));
+    }
+    writer.CloseArray();
+}
+
+}  // namespace
+
+std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report,
+                                        const HotsetCoverageReport* hotset_coverage) {
     CoverageJsonWriter writer;
     writer.OpenObject();
     writer.Field("schema", report.schema);
@@ -982,6 +1010,86 @@ std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report) {
         writer.String(name);
     }
     writer.CloseArray();
+    if (hotset_coverage != nullptr) {
+        writer.Name("hotset_coverage");
+        writer.OpenObject();
+        WriteHotsetCoverageFields(writer, *hotset_coverage);
+        writer.CloseObject();
+    }
+    writer.CloseObject();
+    return writer.Take();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #654 - drawn hot set coverage
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The best of several manifest records for one key: a hit outranks a corrupt
+// record, which outranks a record missing a blob.
+int StateStatusRank(WarmCacheStateStatus status) {
+    switch (status) {
+        case WarmCacheStateStatus::kHit: return 0;
+        case WarmCacheStateStatus::kCorrupt: return 1;
+        case WarmCacheStateStatus::kMiss: return 2;
+    }
+    return 2;
+}
+
+}  // namespace
+
+HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report,
+                                           const std::vector<HotsetEntry>& hotset) {
+    HotsetCoverageReport out;
+    std::map<uint64_t, WarmCacheStateStatus> best;
+    for (const WarmCacheStateCoverage& state : report.states) {
+        const auto it = best.find(state.key);
+        if (it == best.end()) {
+            best.emplace(state.key, state.status);
+        } else if (StateStatusRank(state.status) < StateStatusRank(it->second)) {
+            it->second = state.status;
+        }
+    }
+    // A set sorts and deduplicates the hot set: a repeated drawn hash is one
+    // state, and a zero hash is not a state.
+    std::set<uint64_t> drawn;
+    for (const HotsetEntry& entry : hotset) {
+        if (entry.hash != 0) drawn.insert(entry.hash);
+    }
+    out.drawn_states = static_cast<uint64_t>(drawn.size());
+    for (uint64_t hash : drawn) {
+        bool uncovered = false;
+        const auto it = best.find(hash);
+        if (it == best.end()) {
+            ++out.absent_drawn_states;
+            uncovered = true;
+        } else if (it->second == WarmCacheStateStatus::kHit) {
+            ++out.covered_drawn_states;
+        } else {
+            if (it->second == WarmCacheStateStatus::kCorrupt) {
+                ++out.corrupt_drawn_states;
+            } else {
+                ++out.missing_drawn_states;
+            }
+            uncovered = true;
+        }
+        if (uncovered && out.uncovered_hashes.size() < kMaxHotsetUncoveredHashes) {
+            out.uncovered_hashes.push_back(hash);
+        }
+    }
+    out.uncovered_drawn_states = out.drawn_states - out.covered_drawn_states;
+    if (out.drawn_states > 0) {
+        out.coverage_pct = (static_cast<double>(out.covered_drawn_states) * 100.0) /
+                           static_cast<double>(out.drawn_states);
+    }
+    return out;
+}
+
+std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report) {
+    CoverageJsonWriter writer;
+    writer.OpenObject();
+    WriteHotsetCoverageFields(writer, report);
     writer.CloseObject();
     return writer.Take();
 }

@@ -670,19 +670,38 @@ the numbers it failed on.
 
 ### 6.5 CI
 
-`.github/workflows/ci.yml` runs the harness once per build on a Windows runner
-and keeps its report as the job's artifact:
+`.github/workflows/ci.yml` runs the harness three times per build on a Windows
+runner and keeps each report as the job's artifact (issue #656):
 
 ```
 cmake --build build --target blackwall_bench
 ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json
+./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json
 ```
+
+The default warm run writes `stage4-bench.json`, the cold translation cache run
+writes `stage4-bench-cold.json` and the generic 30 fps tier run writes
+`stage4-bench-30fps.json`. Each report is uploaded as its own artifact
+(`stage4-bench-report`, `stage4-bench-cold-report`,
+`stage4-bench-30fps-report`) even when a gate step fails, so the report that
+explains a failure is never lost. The cold run exercises the first-run path
+every new user sees: the translation cache is cleared before the recorded
+frames, so the first recorded frame translates and the rest hit. The 30 fps run
+selects the tier with `--budget-tier 30fps`; its thresholds are reported and not
+enforced on the shared runner, matching the split described below, and the gate
+asserts only that the verdict names the tier and reports all ten Stage 4
+metrics. Passing `--require-targets` on that run stays a quiet-host exercise.
 
 The job gates the measured-per-title gate and reports the thresholds without
 enforcing them, which is the division section 6.2 describes, and then runs the
 runner-class regression gate (`tools/stage4_perf_gate.py` against
-`tools/stage4_baseline.json`) which enforces the runner-class baseline of
-section 6.6 on the shared `windows-latest` runner. The first run of the job is
+`tools/stage4_baseline.json`) on each of the three reports, which enforces the
+runner-class baseline of section 6.6 on the shared `windows-latest` runner. The
+gate also validates the translation cache counts each report carries (a warm
+run reports more hits than misses and the warm hits floor, a cold run reports at
+least the cold misses floor) and, for the 30 fps report, asserts that the
+verdict names the tier and reports every metric. The first run of the job is
 the case that split exists for: on a two-vCPU `windows-latest` runner with the
 Microsoft Basic Render Driver and 8 GiB of RAM, all ten metrics had a reading
 and the thresholds did not - 28.2 rendered fps against the 60 fps floor, 35.4 ms
@@ -715,6 +734,32 @@ it was measured on:
 - host fields: `host.cpu_count`, `host.ram_class`, `host.adapter`
 - `frame_time_mean_ms`: target `27.0` ms (ceiling), tolerance `50%`
 - `frame_time_p99_ms`: target `45.0` ms (ceiling), tolerance `75%`
+- additive `cache` block, keyed by `host_class`: `warm_hits_floor` `1` (warm
+  hits floor) and `cold_misses_floor` `1` (cold misses floor)
+
+**Translation cache counts (issue #656).** When an adapter carries a `cache`
+block the gate reads `hits`, `misses` and `entries`. A warm run (`cache_mode`
+`warm`) must report more hits than misses and at least `warm_hits_floor` hits;
+a cold run (`cache_mode` `cold`) must report at least `cold_misses_floor`
+misses; a declared `cache_mode` whose counts break that mode's rule fails, and a
+report with no declared `cache_mode` is judged as warm when it has no misses
+and as cold otherwise. A missing `cache` block is tolerated so older reports
+keep passing. The `cache`
+block in `tools/stage4_baseline.json` is additive and keyed by the baseline's
+`host_class`; a baseline without one uses floor 1 for each. The counts are
+deterministic for the harness frame loop: on the recorded `--frames 60 --warmup
+4` run the warm path reports hits 60, misses 0, entries 1 and the cold path
+hits 59, misses 1, entries 1, and that spread is recorded in the baseline
+`source` beside the frame-time spread. The floors are 1 so they reject a warm
+report with zero cache hits and a cold report with no translation without
+pinning the recorded frame count.
+
+**Budget tier assertion.** With `--expect-budget-tier 30fps` the gate also
+reads the report's `stage4` verdict and asserts that `budget_tier` names the
+tier, that `measured_per_title` is true and that every Stage 4 metric (the ten
+names in section 6.1) has a `measured` reading with a value. It does not turn
+the tier thresholds into a gate; that stays `--require-targets` on a quiet
+host. The 30 fps CI invocation runs the gate with this assertion.
 
 A cost regresses when it rises above `target * (1 + tolerance / 100)`. The
 check runs on every adapter the report covers: a gate a fast adapter passes
@@ -743,7 +788,10 @@ commit both files in the same PR as the change that justifies the new number.
 Never lower a target to make an existing report pass: that hides a
 regression behind a moved goalpost. Record the measured spread (min-max of
 each metric across repeated runs) and the host in the baseline's `source`
-field so the next reviewer can see the evidence the ceiling stands on.
+field so the next reviewer can see the evidence the ceiling stands on. The
+additive `cache` floors follow the same rule: edit them with the host class and
+record the measured cache counts in `source`, and never lower a floor to let a
+zero-hit warm report or a zero-miss cold report pass.
 
 ### 6.7 The playability acceptance bar
 
