@@ -945,9 +945,69 @@ int main() {
         }
     }
 
+    // 11. Issue #630: the eight un-packed multi-element image forms.  Each one
+    //     lifts whole in a compute program, is not named as a gap, and dxil.dll
+    //     accepts the module the lowering wrote with the optimizer off and on.
+    //     The `_by4` forms select one component (four elements, one dword each)
+    //     and the `_by2` forms select two (two elements, two dwords each), which
+    //     is the span the decoder declares for them.
+    {
+        struct Form {
+            uint32_t opcode;
+            const char* name;
+            uint32_t dmask;
+        };
+        const Form forms[] = {
+            {0x042, "image_load_by2", 0x3},
+            {0x043, "image_load_by4", 0x1},
+            {0x04a, "image_load_mip_by2", 0x3},
+            {0x04b, "image_load_mip_by4", 0x1},
+            {0x052, "image_store_by2", 0x3},
+            {0x053, "image_store_by4", 0x1},
+            {0x05a, "image_store_mip_by2", 0x3},
+            {0x05b, "image_store_mip_by4", 0x1},
+        };
+        for (const Form& f : forms) {
+            const blackwall::rdna2::NativeProgram prog = MimgFormProgram(f.opcode, f.dmask, false);
+            blackwall::rdna2::LiftOptions unoptimized{};
+            unoptimized.optimize = false;
+            std::vector<uint8_t> unoptimized_dxbc;
+            blackwall::rdna2::LiftReport unoptimized_report{};
+            const blackwall::Status ust = blackwall::rdna2::LiftRdna2ToDxil(
+                prog, unoptimized_dxbc, unoptimized, &unoptimized_report);
+            if (!ust.ok()) {
+                std::cerr << "[test_rdna2_stages] " << f.name << " lift failed: "
+                          << ust.message << "\n";
+            }
+            SX_CHECK(ust.ok());
+            SX_CHECK(unoptimized_report.unsupported_opcodes.empty());
+            const blackwall::dxil::DxilValidationResult uvr = Validate(unoptimized_dxbc);
+            if (uvr.available && !uvr.passed) {
+                std::cerr << "[test_rdna2_stages] dxil.dll refused " << f.name
+                          << " (optimizer off): '" << uvr.error << "'\n";
+            }
+            if (uvr.available) SX_CHECK(uvr.passed);
+
+            const LiftResult r = LiftWithReport(prog);
+            if (!r.ok) {
+                std::cerr << "[test_rdna2_stages] " << f.name << " lift failed: " << r.error
+                          << "\n";
+            }
+            SX_CHECK(r.ok);
+            SX_CHECK(r.report.unsupported_opcodes.empty());
+            const blackwall::dxil::DxilValidationResult vr = Validate(r.dxbc);
+            if (vr.available && !vr.passed) {
+                std::cerr << "[test_rdna2_stages] dxil.dll refused " << f.name << ": '"
+                          << vr.error << "'\n";
+            }
+            if (vr.available) SX_CHECK(vr.passed);
+        }
+    }
+
     std::cout << "[PASS] test_rdna2_stages (hull, domain and geometry stages; SM 6.6 sampler "
                  "binding; lib_6_6 DXR exports and the inline RayQuery traversal loop; "
                  "F46 vertex OutputPositionPresent, hull control-point reads and the "
-                 "shader override loader; MIMG packed-channel and half-precision forms)\n";
+                 "shader override loader; MIMG packed-channel and half-precision forms; "
+                 "un-packed multi-element image forms)\n";
     return 0;
 }

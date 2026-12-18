@@ -22,9 +22,10 @@
 //   - `v_trig_preop_f64` answers a different segment for a different segment
 //     select;
 //   - a form this stage could not lower is still named by the report and
-//     refused by the strict policy (the multi-element `image_load_by2` is the
+//     refused by the strict policy (the SMEM cache probe `s_atc_probe` is the
 //     example now that issue #571 has lifted the wave-mask writes, the
-//     swap-call and the exception return);
+//     swap-call and the exception return, and issue #630 has lifted the
+//     multi-element image forms);
 //   - each of the four wave-mask writes issue #571 lifted differs from the zero
 //     destination the old fallback left behind.
 
@@ -111,16 +112,6 @@ void PushVop3(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint32_
     PushWord(code, ((src2 & 0x1FFu) << 18) | ((src1 & 0x1FFu) << 9) | (src0 & 0x1FFu));
 }
 
-// MIMG `image_<op> vaddr, vdata, srsrc`: the two-word shape the multi-element
-// image forms are encoded in.
-void PushMimg(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vaddr, uint8_t vdata,
-              uint8_t srsrc) {
-    PushWord(code, (0x3Cu << 26) | ((opcode >> 7) & 1u) | ((opcode & 0x7Fu) << 18) |
-                       (1u << 3) | (1u << 8));
-    PushWord(code, static_cast<uint32_t>(vaddr) | (static_cast<uint32_t>(vdata) << 8) |
-                       ((static_cast<uint32_t>(srsrc >> 2) & 0x1Fu) << 16));
-}
-
 // DS `ds_<op> vdst, vaddr, data[, data2], offset`.
 void PushDs(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint8_t addr,
             uint8_t data0, uint8_t data1, uint32_t offset) {
@@ -129,6 +120,14 @@ void PushDs(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint8_t a
     PushWord(code, (static_cast<uint32_t>(vdst) << 24) |
                        (static_cast<uint32_t>(data1) << 16) |
                        (static_cast<uint32_t>(data0) << 8) | addr);
+}
+
+// SMEM `s_atc_probe`/`s_atc_probe_buffer`: encoding 0x3D in bits 31:26, the
+// opcode in bits 25:18, the cache mask literal in bits 12:6, the resource base
+// in 5:0; no register is read or written, so the second word is zero.
+void PushSmemProbe(std::vector<uint8_t>& code, uint32_t opcode) {
+    PushWord(code, (0x3Du << 26) | ((opcode & 0xFFu) << 18) | (30u << 6) | 4u);
+    PushWord(code, 0u);
 }
 
 // The spill arena's store: the observable sink every lifted program ends with.
@@ -660,11 +659,12 @@ int main() {
 
     // 10. The forms this stage could not lower are still named by the report,
     //     and the strict policy refuses a program that uses one.  The six forms
-    //     issue #571 lifted are no longer gaps, so the multi-element image form
-    //     `image_load_by2` is the honest example.
+    //     issue #571 lifted and the multi-element image forms issue #630 lifted
+    //     are no longer gaps, so the named SMEM cache probe `s_atc_probe` is
+    //     the honest example.
     {
         std::vector<uint8_t> c;
-        PushMimg(c, 0x042u, 0u, 4u, 8u);  // image_load_by2
+        PushSmemProbe(c, 0x026u);  // s_atc_probe
         const NativeProgram prog = MakeCompute(c);
         std::vector<uint8_t> dxbc;
         LiftReport report{};
@@ -672,7 +672,7 @@ int main() {
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(prog, dxbc, options, &report).ok());
         bool named = false;
         for (const auto& op : report.unsupported_opcodes) {
-            if (op == "image_load_by2") named = true;
+            if (op == "s_atc_probe") named = true;
         }
         SX_CHECK(named);
 
@@ -682,7 +682,7 @@ int main() {
         const blackwall::Status st =
             blackwall::rdna2::LiftRdna2ToDxil(prog, refused, strict);
         SX_CHECK(!st.ok());
-        SX_CHECK(st.message.find("image_load_by2") != std::string::npos);
+        SX_CHECK(st.message.find("s_atc_probe") != std::string::npos);
     }
 
     // 11. A pixel shader carrying a 16-bit interpolation still lifts and
