@@ -38,8 +38,6 @@ std::string SanitizeValueChars(const std::string& value) {
         out.push_back(c);
         prev_underscore = false;
     }
-    // Drop a trailing underscore so values like "Gen 9 " don't end on '_'.
-    if (!out.empty() && out.back() == '_') out.pop_back();
     return out;
 }
 
@@ -106,7 +104,9 @@ void SetSessionMetadata(const FrameLogSessionMetadata& metadata) noexcept {
 
 FrameLogSessionMetadata TakePendingSessionMetadata() noexcept {
     g_metadata_taken = true;
-    return g_pending_metadata;
+    FrameLogSessionMetadata taken = g_pending_metadata;
+    g_pending_metadata = FrameLogSessionMetadata{};
+    return taken;
 }
 
 void ResetPendingSessionMetadataForTests() noexcept {
