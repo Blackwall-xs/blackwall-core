@@ -1,6 +1,6 @@
 # Blackwall — Living Progress & Agent Handoff
 
-Updated: 2026-12-18
+Updated: 2026-12-19
 
 > **Snapshot, not live state.** The commit, PR numbers and percentages below
 > are what the tree looked like at this update. Check `origin/main`, its CI run
@@ -58,6 +58,7 @@ python tools/generate_status.py --check   :: gate G4: artifacts must match a fre
 
 ## 3. Recent Completed Milestones (`feat/xgameruntime-gaps`)
 
+* **Issue #677 (`n/fix-schemas-doctor-fields-drift-gate-and-settings-catalog-label`):** follow-up to the PR #676 review. `docs/SCHEMAS.md` section 1 now lists the `blackwall.doctor/1` members `FormatPreflightDoctorReportJson` actually emits, plus the non-Windows `schema` plus `error` shape, and `TestDoctorSchemaDocMatchesEmitter` compares it with the emitter output. `tests/test_settings_catalog.cpp` adds a reader-derived expected type and clamp table, per-type syntax invariants and type-swap and clamp-swap regression fixtures, so a catalog regression that still uses one of the eight allowed type words fails. `test_settings_catalog` is relabelled `win32;gpu` in `CMakeLists.txt` because it drives the runner and the doctor creates a D3D12 device on Windows; no CTest target is added. 209/209 CTest pass locally with `BLACKWALL_PREFER_WARP=1` over `main` at `6d56b89d`; the label contract audits 217 managed targets (209 `win32`, 8 `linux-safe`, 46 `cpu`, 171 `gpu`, 9 `vulkan`). Tests, docs and one CMake label line only; no A/B applies.
 * **Issue #637 (`n/copy-xmem-fallback-page-contents-back-to-the-store-before`):** `XMemVirtualAllocator::~XMemVirtualAllocator` now copies every still-bound fallback page back to the store through the same `CopyPageToStore` path `UnbindPage` uses before dropping the view, records the copied bytes in `XMemMetrics`, and keeps the exact-host-VA path unchanged. Already unbound pages are not copied twice; a refused or throwing copy is recorded in `XMemMetrics` (`failed_copies_total`) and the teardown continues. Covered by three new functions in `test_xmem_mapping` (also run by `test_xmem_mapping_host`), with an A/B probe on `origin/main` at `18e8022f` (evidence beyond the class B requirement) showing the control losing the bytes and the head returning the pattern. Merged with `origin/main` at `2d05fd98` (PR #672, issue #641, adding `test_xaudio2_extensible` as target 209): baseline is 209/209 Windows CTest targets and 217 managed targets, and this slice adds no CTest target.
 * **Tier 1 GDK & Audio/Texture Parity**:
   * `XUser` (`35` exports + 37-slot `{01ACD177}`), `XGameSave` (`27` exports + 33-slot `{704C3F58}`), `XPackage` (`UnregisterPackageInstalled`), `d3d12_xs` `CmdList::FlushPipelineX` (slot `67`/`69`).

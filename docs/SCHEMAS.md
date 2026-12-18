@@ -20,14 +20,47 @@ Validated via `IsKnownPreflightDoctorSchemaTag`.
 `"schema": "blackwall.doctor/1"` is always emitted as the **first** top-level
 member on both Windows and non-Windows hosts.
 
+### Windows output
+
+Every top-level member and every object member below is emitted in the order
+listed, exactly as `FormatPreflightDoctorReportJson` writes it. The member list
+of each object row is the backticked names in its Members column.
+
+| Top-level member | Type | Members |
+| :--- | :--- | :--- |
+| `schema` | string | Always `"blackwall.doctor/1"`. |
+| `gpu` | object | `has_discrete_gpu`, `is_warp`, `adapter_description`, `vendor_id`, `device_id`, `dedicated_vram_bytes`, `shared_system_memory_bytes`, `is_uma`, `feature_level`, `shader_model`, `resource_binding_tier`, `raytracing_tier`, `mesh_shader_tier`, `gpu_upload_heap_supported`, `recommended_profile`, `warnings`, `errors`. |
+| `agility_sdk` | object | `colocated_found`, `colocated_path`, `colocated_version`, `system32_loaded`, `system32_path`, `system32_version`, `feature_tier`, `has_device15`, `has_enhanced_barriers`, `has_byte_offset_srvs`, `warnings`, `errors`. |
+| `os_memory` | object | `virtual_alloc2_available`, `mem_reserve_placeholder_supported`, `create_file_mapping2_available`, `total_physical_ram_bytes`, `available_ram_bytes`, `pagefile_size_bytes`, `commit_limit_bytes`, `commit_headroom_bytes`, `commit_headroom_warning`, `pagefile_warning`, `timer_resolution_1ms_available`, `warnings`, `errors`. |
+| `tdr` | object | `tdr_level_present`, `tdr_level`, `tdr_delay_present`, `tdr_delay`, `tdr_ddi_delay_present`, `tdr_ddi_delay`, `tdr_warning`, `warnings`, `errors`. |
+| `summary` | object | `overall_pass`, `has_warnings`, `has_errors`. |
+
+The `warnings` and `errors` members are arrays of strings. Boolean members are
+JSON booleans (`has_discrete_gpu`, `is_warp`, `is_uma`,
+`gpu_upload_heap_supported`, `colocated_found`, `system32_loaded`,
+`has_device15`, `has_enhanced_barriers`, `has_byte_offset_srvs`,
+`virtual_alloc2_available`, `mem_reserve_placeholder_supported`,
+`create_file_mapping2_available`, `commit_headroom_warning`, `pagefile_warning`,
+`timer_resolution_1ms_available`, `tdr_level_present`, `tdr_delay_present`,
+`tdr_ddi_delay_present`, `tdr_warning`, `overall_pass`, `has_warnings`,
+`has_errors`). `vendor_id`, `device_id`, `dedicated_vram_bytes`,
+`shared_system_memory_bytes`, `feature_level`, `total_physical_ram_bytes`,
+`available_ram_bytes`, `pagefile_size_bytes`, `commit_limit_bytes`,
+`commit_headroom_bytes`, `tdr_level`, `tdr_delay` and `tdr_ddi_delay` are JSON
+numbers. `colocated_version` and `system32_version` are
+`"major.minor.build.revision"` strings; `adapter_description`,
+`recommended_profile`, `colocated_path`, `colocated_version`, `system32_path`,
+`system32_version`, `feature_tier`, `shader_model`, `resource_binding_tier`,
+`raytracing_tier` and `mesh_shader_tier` are JSON strings.
+
+### Non-Windows output
+
+On a non-Windows host only these two top-level members are emitted:
+
 | Top-level member | Type | Contents |
 | :--- | :--- | :--- |
 | `schema` | string | Always `"blackwall.doctor/1"`. |
-| `gpu` | object | `present`, `vendor_id`, `device_id`, `dedicated_vram_bytes`, `shared_system_memory_bytes`, `is_uma`, `gpu_upload_heap_supported`, `recommended_profile`, `description`. |
-| `agility_sdk` | object | `available`, `sdk_version`, `feature_tier`. |
-| `os_memory` | object | `total_physical_bytes`, `available_physical_bytes`, `commit_headroom_bytes`, `pagefile_warning`. |
-| `tdr` | object | `tdr_level`, `tdr_delay_seconds`, `tdr_warning`. |
-| `summary` | object | `overall_pass`, `warnings` (array of strings). |
+| `error` | string | `"Preflight doctor only available on Windows"`. |
 
 ---
 
@@ -60,8 +93,13 @@ Each object in `rows` has seven string fields:
 | `stage` | When in the run the switch is consulted (e.g. `"read at use"`, `"read once per process"`, `"published by the runner"`, `"resolved at device creation"`). |
 | `reader` | Reader/publisher source file(s), matching `docs/ENV_SWITCHES.md` (backticks stripped). |
 
-Parity, type/clamp consistency, drift detection, and CLI dispatch are verified
-by [`tests/test_settings_catalog.cpp`](../tests/test_settings_catalog.cpp).
+[`tests/test_settings_catalog.cpp`](../tests/test_settings_catalog.cpp) verifies
+row-by-row parity with `docs/ENV_SWITCHES.md`, each row's `type` and non-`none`
+`clamp` against a reader-derived expected table held in the test, per-type
+syntax invariants on the default, accepted and clamp wording, type-swap and
+clamp-swap drift regressions, the `blackwall.doctor/1` member names above
+against the emitter output, and CLI dispatch of both subcommands. The C++
+reader code itself is neither parsed nor executed by the test.
 
 ---
 
