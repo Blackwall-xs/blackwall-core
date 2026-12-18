@@ -24,6 +24,7 @@
 
 #include "blackwall/core/thread_placement.h"
 #include "blackwall/core/thread_priority.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -257,9 +258,18 @@ void PipelineCompileJobGate::Acquire() {
     std::unique_lock<std::mutex> lock(mutex_);
     if (in_flight_ >= cap_) {
         ++contended_;
+        // Issue #617: name the compile-gate wait while the watchdog is armed.
+#if defined(_WIN32)
+        runtime::FrameStallWaitScope frame_stall_wait(
+            runtime::StallWaitKind::CompileGateWait, 0, "compile gate slot");
+        (void)frame_stall_wait;
+#endif
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+#if defined(_WIN32)
+    runtime::FrameStallNoteCompileInFlight(1);
+#endif
     ++acquisitions_;
     if (in_flight_ > peak_) peak_ = in_flight_;
     // An unnumbered holder owns an index too, kept here so Release hands back
@@ -275,7 +285,12 @@ void PipelineCompileJobGate::Release() {
         unnamed_slots_.pop_back();
         if (slot < slot_used_.size() && slot_used_[slot]) {
             slot_used_[slot] = false;
-            if (in_flight_ != 0) --in_flight_;
+            if (in_flight_ != 0) {
+                --in_flight_;
+#if defined(_WIN32)
+                runtime::FrameStallNoteCompileInFlight(-1);
+#endif
+            }
         }
     }
     slots_cv_.notify_one();
@@ -285,9 +300,18 @@ uint32_t PipelineCompileJobGate::AcquireSlot() {
     std::unique_lock<std::mutex> lock(mutex_);
     if (in_flight_ >= cap_) {
         ++contended_;
+        // Issue #617: name the compile-gate wait while the watchdog is armed.
+#if defined(_WIN32)
+        runtime::FrameStallWaitScope frame_stall_wait(
+            runtime::StallWaitKind::CompileGateWait, 0, "compile gate slot");
+        (void)frame_stall_wait;
+#endif
         slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
     }
     ++in_flight_;
+#if defined(_WIN32)
+    runtime::FrameStallNoteCompileInFlight(1);
+#endif
     ++acquisitions_;
     if (in_flight_ > peak_) peak_ = in_flight_;
     return TakeFreeSlotLocked();
@@ -297,7 +321,12 @@ void PipelineCompileJobGate::ReleaseSlot(uint32_t slot) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (slot < slot_used_.size() && slot_used_[slot]) {
         slot_used_[slot] = false;
-        if (in_flight_ != 0) --in_flight_;
+        if (in_flight_ != 0) {
+            --in_flight_;
+#if defined(_WIN32)
+            runtime::FrameStallNoteCompileInFlight(-1);
+#endif
+        }
     }
     slots_cv_.notify_one();
 }
@@ -728,9 +757,18 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key) {
     impl_->waits.fetch_add(1, std::memory_order_relaxed);
     const Clock::time_point start = Clock::now();
     const auto deadline = start + std::chrono::milliseconds(impl_->wait_ms);
-    const bool finished = impl_->done_cv.wait_until(lock, deadline, [&job]() {
-        return job.state == Impl::State::kDone || job.state == Impl::State::kFailed;
-    });
+    bool finished = false;
+    {
+        // Issue #617: name the pooled compile wait while the watchdog is armed.
+#if defined(_WIN32)
+        runtime::FrameStallWaitScope frame_stall_wait(
+            runtime::StallWaitKind::CompilePoolWait, key, "pooled compile");
+        (void)frame_stall_wait;
+#endif
+        finished = impl_->done_cv.wait_until(lock, deadline, [&job]() {
+            return job.state == Impl::State::kDone || job.state == Impl::State::kFailed;
+        });
+    }
     result.waited_us = MicrosSince(start);
     if (job.state == Impl::State::kDone) {
         result.outcome = PipelineWait::kReady;

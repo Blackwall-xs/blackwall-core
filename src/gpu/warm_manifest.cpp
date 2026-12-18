@@ -547,6 +547,11 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG_PATH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #617: the frame-stall watchdog only observes the present path
+        // and exits; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_FRAME_STALL_GRACE_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_STALL_REPORT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GBV", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_GPU_BACKEND", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_GPU_BARRIER_SCOPE", WarmEnvCacheClass::kRuntimeOnly},

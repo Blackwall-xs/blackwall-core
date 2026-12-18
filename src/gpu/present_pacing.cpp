@@ -8,6 +8,7 @@
 #include <thread>
 
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/run_evidence.h"
 
 namespace blackwall::gpu {
@@ -192,6 +193,12 @@ int64_t PresentPacer::ChooseIntervalUs(int64_t asked_us) {
 }
 
 PacingPath PresentPacer::BeginFrame() {
+    // Issue #617: while the frame-stall watchdog is armed, the present slot
+    // wait is named in the shared wait table. With the switch off this is one
+    // cached false check and a destructor that does nothing.
+    runtime::FrameStallWaitScope frame_stall_wait(runtime::StallWaitKind::PresentWait, 0,
+                                                  "present slot");
+    (void)frame_stall_wait;
     // Issue #618: with BLACKWALL_EVIDENCE_OUT armed the run evidence session
     // exists from the first slot a run takes, so a run that presents no frame
     // still records the frames it reached, and the slot's start is the run

@@ -27,6 +27,27 @@ the cached writer (`FrameLogWriter::FromEnvironment()`).
 The switch is a class B change: with it off, `PresentPacer::EndFrame` writes
 nothing and the pacer reads no extra clock.
 
+## Frame-stall watchdog (issue #617)
+
+`BLACKWALL_FRAME_STALL_MS` (default 0 off, positive enables) arms the
+frame-stall watchdog on the in-process play path: when no frame has been
+presented for that window, `blackwall::runtime::FrameStallWatchdog`
+(`src/runtime/frame_stall_watchdog.cpp`) writes one named
+`[Blackwall][frame-stall]` report block to stderr and, when
+`BLACKWALL_FRAME_STALL_REPORT` names a file, to that file, then exits the process
+with code 86 so `diagnose` and `blackwall.boot-report/1` classify the run as exit
+class `stall`. The report carries the elapsed time since the last present (and
+the last present timestamp), the frames presented, the named wait slots parked
+threads recorded (fence wait, compile pool wait, compile gate wait, present
+wait, command queue wait, guest call), the last shim-result ring entries, the
+all-thread dump and whether pipeline compiles are in flight; it carries no
+personal path and no guest RVA. The trigger rate is one report per run, and
+`BLACKWALL_FRAME_STALL_GRACE_MS` (default 0) opens a grace window after the first
+report in which a presented frame recovers the title once; a second stall window
+exits with no second report. With `BLACKWALL_FRAME_STALL_MS` unset the watchdog
+thread never starts, no shared page is mapped and the present path changes
+nothing.
+
 ## Where a record comes from
 
 `PresentPacer::EndFrame` (`src/gpu/present_pacing.cpp`) appends one record per
