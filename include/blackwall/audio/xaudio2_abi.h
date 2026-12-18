@@ -172,6 +172,22 @@ struct XAUDIO2_EFFECT_STATS {
     uint64_t EffectsCrashed;
 };
 
+// Process-wide XMA2 decode counters (issue #627): blocks decoded and handed to
+// a host voice (a block the host later refuses is still counted as decoded),
+// blocks rejected (bad input, overlap, the block or byte ceiling, a worker
+// decode failure or a host refusal at completion), decoded frames, jobs
+// currently accepted and not yet completed to a host voice, the highest that
+// queue depth reached, and an FNV-1a 64 digest of the decoded PCM bytes in
+// submission order.
+struct XAUDIO2_XMA2_DECODE_STATS {
+    uint32_t DecodedBlocks;
+    uint32_t RejectedBlocks;
+    uint64_t DecodedFrames;
+    uint32_t QueuedJobs;
+    uint32_t PeakQueueDepth;
+    uint64_t PcmDigest;
+};
+
 // Synthetic XMA2 packet header used by Blackwall's XMA2->PCM bridge.
 struct XMA2_PACKET_HEADER {
     uint32_t Magic;         // 'XMA2' (0x32414D58)
@@ -308,6 +324,12 @@ BLACKWALL_XAUDIO2_API int32_t XAudio2WriteWavFile(
 // did. Fills the counters from a process-wide tally.
 BLACKWALL_XAUDIO2_API int32_t BlackwallXAudio2EffectStats(
     XAUDIO2_EFFECT_STATS* out_stats);
+
+// XMA2 decode worker counters (issue #627): the FIFO queue depth and its peak,
+// the decoded and rejected block totals, the dense frame count and the PCM
+// digest in submission order. Fills the counters from a process-wide tally.
+BLACKWALL_XAUDIO2_API int32_t BlackwallXAudio2Xma2Stats(
+    XAUDIO2_XMA2_DECODE_STATS* out_stats);
 
 // XMA2 packet encode/decode bridge
 BLACKWALL_XAUDIO2_API int32_t Xma2DecodePacket(
