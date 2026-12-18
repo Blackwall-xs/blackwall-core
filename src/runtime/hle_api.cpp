@@ -6,6 +6,7 @@
 #include "../loader/guest_modules.h"
 #include "blackwall/runtime/boot_trace.h"
 #include "blackwall/runtime/console_alloc.h"
+#include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/low4g_cushion.h"
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/runtime/unbuffered_file.h"
@@ -810,6 +811,10 @@ extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD allo
     // D3D12 device was created may be holding the range the request needs, so
     // release it once and retry the same placement.
     if (blackwall::runtime::ReleaseLow4gCushionOnNoRoom(static_cast<uint64_t>(size))) {
+        // Issue #646: the cushion row of the console reservation table is now
+        // released too, so the table and the cushion state agree.
+        blackwall::runtime::NoteConsoleRangeReleased(
+            blackwall::runtime::ConsoleReservationPurpose::Low4gCushion);
         if (void* placed =
                 VirtualAllocBelow4GiB(size, request.host_alloc_type, request.host_protect)) {
             blackwall::console_insn::InvalidatePermissionCache();

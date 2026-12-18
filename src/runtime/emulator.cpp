@@ -16,6 +16,7 @@
 #include "blackwall/runtime/thread_sampler.h"
 #include "blackwall/runtime/guest_breakpoints.h"
 #include "blackwall/runtime/guest_reg_probe.h"
+#include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
@@ -25,6 +26,8 @@
 #include "blackwall/runtime/xmem_alloc_hooks.h"
 #include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/ecoqos.h"
+#include "blackwall/input/input_evidence.h"
+#include "blackwall/runtime/run_evidence.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -213,6 +216,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         SetEnvironmentVariableA(key, value);
         _putenv_s(key, value);
     };
+    // Issue #618: the exit class the run evidence writer states. The present
+    // pacer runs in the shim module, which links its own copy of the writer and
+    // finalizes when that module unloads, so the runner states the real class
+    // in the process environment before the shim unloads. An empty value means
+    // the runner has not stated one (the writer then records `unknown`, never
+    // `clean` on its own). With --evidence-out unset nothing is published.
+    auto publish_evidence_exit_class = [&](const char* exit_class) {
+        if (!config_.evidence_out_path.empty()) {
+            set_env(kRunEvidenceExitClassSwitchName, exit_class);
+        }
+    };
 
     if (!shim_dir.empty()) {
         std::string new_path = shim_dir;
@@ -231,6 +245,23 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_FCAP", std::to_string(config_.fps_cap).c_str());
     if (!report.config.title_id.empty()) {
         set_env("BLACKWALL_TITLE_ID", report.config.title_id.c_str());
+    }
+    // Issue #618: the run evidence writer switches, published only when the
+    // run asked for a record. With no path set none of them is touched and the
+    // run writes no record.
+    if (!config_.evidence_out_path.empty()) {
+        set_env("BLACKWALL_EVIDENCE_OUT", config_.evidence_out_path.c_str());
+        if (!config_.evidence_tier.empty()) {
+            set_env("BLACKWALL_EVIDENCE_TIER", config_.evidence_tier.c_str());
+        }
+        if (!config_.evidence_memory_budget_bytes.empty()) {
+            set_env("BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES",
+                    config_.evidence_memory_budget_bytes.c_str());
+        }
+        // No exit class yet: a stale value inherited from the caller's
+        // environment must not leak into this run's record, and a child guest
+        // process inherits the empty value.
+        set_env(kRunEvidenceExitClassSwitchName, "");
     }
 
     // M141: load the optional per-title profile (CLI --profile path, else the
@@ -291,6 +322,14 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_IN_PROCESS", in_process ? "1" : "0");
     set_env("BLACKWALL_IMPORT_ROUTING", import_routing ? "1" : "0");
     set_env("BLACKWALL_TLS_SLOT0_REDIRECT", tls_slot0_redirect ? "1" : "0");
+
+    // Issue #646: a child-process run reserves nothing in the parent. When the
+    // entry step could not see the resolved mode (for example a title profile
+    // key turned in-process off), whatever it reserved is given back before the
+    // child process is created. With no reservation armed this is a no-op.
+    if (!in_process) {
+        blackwall::runtime::ReleaseAllConsoleRanges();
+    }
 
     const std::string abs_pkg_dir = std::filesystem::absolute(package_dir).string();
     set_env("BLACKWALL_PACKAGE_ROOT", abs_pkg_dir.c_str());
@@ -377,6 +416,29 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << blackwall::runtime::kDriverCacheTrimPeriodMs << std::endl;
         }
     }
+
+    // Issue #620: input evidence is opt-in by environment. With
+    // BLACKWALL_INPUT_EVIDENCE set to a path, the run starts from cleared
+    // counters and writes one `blackwall.input-evidence/1` document there when
+    // it returns, with one stats line; unset, the shims record nothing and no
+    // file is written. The child-process boot runs the guest in its own
+    // process, so the counters this process holds stay empty and the document
+    // reports no input there.
+    blackwall::input::InputEvidenceBeginRun();
+    struct InputEvidenceGuard {
+        ~InputEvidenceGuard() {
+            const char* path = std::getenv(blackwall::input::kInputEvidenceSwitchName);
+            if (path == nullptr || path[0] == '\0') return;
+            const blackwall::input::InputEvidenceSnapshot snapshot =
+                blackwall::input::SnapshotInputEvidence();
+            std::string error;
+            if (!blackwall::input::WriteInputEvidenceDocument(path, snapshot, &error)) {
+                std::cerr << "[Blackwall][input-evidence] document not written: " << error << "\n";
+            }
+            std::cout << blackwall::input::FormatInputEvidenceStatsLine(snapshot, path) << std::endl;
+        }
+    } input_evidence_guard;
+    (void)input_evidence_guard;
 
     if (in_process) {
         // N12: the start-up trace is armed before the image is mapped, so the
@@ -538,9 +600,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
         if (!call_st.ok()) {
+            publish_evidence_exit_class(kRunEvidenceExitBootError);
             return call_st;
         }
         if (exit_code != 0) {
+            // The runner states the guest's real exit class before the shim
+            // module unloads, so the evidence record cannot claim a clean exit.
+            publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
             // The same two forms the child path reports: the decimal code and
             // the hex spelling a host exception leaves behind, so a STATUS_*
             // code is readable at a glance.
@@ -551,6 +617,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                  "In-process guest exited with non-zero code: " +
                                      std::to_string(exit_code) + " (" + hex_buf + ")");
         }
+        publish_evidence_exit_class(kRunEvidenceExitClean);
         return Status::Ok();
     }
 
@@ -574,6 +641,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
     SetErrorMode(previous_error_mode);
     if (!created) {
+        publish_evidence_exit_class(kRunEvidenceExitBootError);
         return Status::Error(StatusCode::DeviceError,
                              "CreateProcessA failed for guest executable: " + report.executable_path);
     }
@@ -589,16 +657,19 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     CloseHandle(pi.hProcess);
 
     if (timed_out) {
+        publish_evidence_exit_class(kRunEvidenceExitGuestTimeout);
         return Status::Error(StatusCode::DeviceError, "Guest process did not exit within 60 seconds and was stopped");
     }
 
     if (exit_code != 0) {
+        publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
         char hex_buf[32] = {};
         std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(exit_code));
         return Status::Error(StatusCode::DeviceError,
                              "Guest process exited with non-zero code: " +
                                  std::to_string(exit_code) + " (" + hex_buf + ")");
     }
+    publish_evidence_exit_class(kRunEvidenceExitClean);
     return Status::Ok();
 #else
     return Status::Error(StatusCode::NotImplemented, "Guest PE boot currently requires Windows");

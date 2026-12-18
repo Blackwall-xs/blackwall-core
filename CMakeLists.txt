@@ -164,6 +164,7 @@ add_library(blackwall_core STATIC
     src/gpu/shader_heap.cpp
     src/gpu/descriptor_mirror.cpp
     src/gpu/pipeline_pool.cpp
+    src/gpu/pipeline_stall.cpp
     src/gpu/pipeline_warmup.cpp
     src/gpu/warm_manifest.cpp
     src/gpu/commit_headroom.cpp
@@ -194,11 +195,13 @@ add_library(blackwall_core STATIC
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
     src/runtime/av_sync_harness.cpp
+    src/runtime/input_evidence.cpp
     src/runtime/timer_resolution.cpp
     src/runtime/ecoqos.cpp
     src/runtime/unbuffered_file.cpp
     src/runtime/console_alloc.cpp
     src/runtime/low4g_cushion.cpp
+    src/runtime/console_reservation.cpp
     src/runtime/readiness_gate.cpp
     src/runtime/tdr_diagnostics.cpp
     src/runtime/crash_symbolizer.cpp
@@ -214,6 +217,7 @@ add_library(blackwall_core STATIC
     src/runtime/boot_trace.cpp
     src/runtime/av_trace.cpp
     src/runtime/title_profile.cpp
+    src/runtime/save_roots.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
@@ -238,6 +242,7 @@ add_library(blackwall_core STATIC
     src/bench/gpu_workload.cpp
     src/bench/targets.cpp
     src/bench/playability.cpp
+    src/runtime/run_evidence.cpp
 )
 
 target_include_directories(blackwall_core PUBLIC
@@ -548,7 +553,9 @@ target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
+blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
+blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
 blackwall_enable_warnings_for_source(src/gpu/frame_capture.cpp)
@@ -936,6 +943,14 @@ blackwall_add_test(test_playability_verifier tests/test_playability_verifier.cpp
 add_dependencies(test_playability_verifier blackwall_playability_verify)
 blackwall_enable_warnings(test_playability_verifier)
 
+# Issue #618: the playability run evidence writer (the live accumulator, the
+# offline directory builder and `blackwall run-evidence`). Device-free, and the
+# test spawns the built verifier over the writer's output.
+blackwall_add_test(test_run_evidence tests/test_run_evidence.cpp)
+add_dependencies(test_run_evidence blackwall_playability_verify)
+blackwall_enable_warnings(test_run_evidence)
+set_tests_properties(test_run_evidence PROPERTIES LABELS "cpu")
+
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
@@ -1037,6 +1052,7 @@ blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/settings_catalog.cpp)
+blackwall_enable_warnings_for_source(src/runtime/save_roots.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
@@ -1166,6 +1182,11 @@ target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
 blackwall_add_test(test_xgamesave_persistence tests/test_xgamesave_persistence.cpp)
 target_link_libraries(test_xgamesave_persistence PRIVATE xgameruntime)
 blackwall_enable_warnings(test_xgamesave_persistence)
+# Issue #623: durable per-user save and PLS roots, one-time legacy migration
+# and filesystem-backed space figures. Device-free.
+blackwall_add_test(test_save_roots tests/test_save_roots.cpp)
+target_link_libraries(test_save_roots PRIVATE xgameruntime)
+blackwall_enable_warnings(test_save_roots)
 # The console reservation shape is Win32 page management; the Linux CI job
 # exercises the mapping engine host build instead.
 if(WIN32)
@@ -1459,6 +1480,12 @@ blackwall_add_test(test_low4g_cushion tests/test_low4g_cushion.cpp)
 blackwall_enable_warnings(test_low4g_cushion)
 blackwall_enable_warnings_for_source(src/runtime/low4g_cushion.cpp)
 set_tests_properties(test_low4g_cushion PROPERTIES LABELS "cpu")
+# Issue #646: the console address space reservation table reserved at process
+# entry on an in-process boot, proven over an injectable allocator.
+blackwall_add_test(test_console_reservation_order tests/test_console_reservation_order.cpp)
+blackwall_enable_warnings(test_console_reservation_order)
+blackwall_enable_warnings_for_source(src/runtime/console_reservation.cpp)
+set_tests_properties(test_console_reservation_order PROPERTIES LABELS "cpu")
 if(WIN32)
     # The same static core linked into a separate DLL and into the test
     # executable: reserve through the module, release through the runner copy,
@@ -1485,9 +1512,15 @@ blackwall_add_test(test_i585_translator_cache_retirement tests/test_i585_transla
 blackwall_enable_warnings(test_i585_translator_cache_retirement)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
 blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
+# Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
+# slot handover and the late answer, over a fake blocking sink.
+blackwall_add_test(test_i616_pipeline_compile_stall tests/test_i616_pipeline_compile_stall.cpp)
+blackwall_enable_warnings(test_i616_pipeline_compile_stall)
+set_tests_properties(test_i616_pipeline_compile_stall PROPERTIES LABELS "cpu")
 blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_enable_warnings_for_source(src/gpu/descriptor_mirror.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_pool.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pipeline_stall.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
 blackwall_enable_warnings_for_source(src/gpu/warm_manifest.cpp)
 blackwall_enable_warnings_for_source(src/gpu/commit_headroom.cpp)
@@ -1588,6 +1621,13 @@ blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
 target_link_libraries(test_gameinput_hid PRIVATE GameInput)
 blackwall_add_test(test_gameinput_haptics tests/test_gameinput_haptics.cpp)
 target_link_libraries(test_gameinput_haptics PRIVATE GameInput)
+# Issue #620: the input evidence record, its GameInput shim counters and the
+# `blackwall.input-evidence/1` document the playability verifier's
+# `input_present` criterion reads.
+blackwall_add_test(test_input_evidence tests/test_input_evidence.cpp)
+target_link_libraries(test_input_evidence PRIVATE GameInput)
+blackwall_enable_warnings(test_input_evidence)
+set_tests_properties(test_input_evidence PROPERTIES LABELS "cpu")
 blackwall_add_test(test_xapu_opus tests/test_xapu_opus.cpp)
 target_link_libraries(test_xapu_opus PRIVATE xapu)
 
@@ -1729,7 +1769,7 @@ set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg
 # unlabelled.
 # Issue #566: the XGameSave persistence test touches only the filesystem, so it
 # carries the cpu label as well.
-set_tests_properties(test_xgamesave_persistence PROPERTIES LABELS "cpu")
+set_tests_properties(test_xgamesave_persistence test_save_roots PROPERTIES LABELS "cpu")
 set_tests_properties(
     test_dxil_lifted_dump
     test_pso_signature_coverage
