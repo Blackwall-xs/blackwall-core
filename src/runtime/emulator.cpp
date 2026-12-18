@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <thread>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/loader/pe_mapper.h"
@@ -24,6 +25,7 @@
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
 #include "blackwall/runtime/xmem_alloc_hooks.h"
@@ -722,12 +724,64 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             runtime::ArmBootReportForFault(boot_report_guard.path, last_boot_report_);
         }
         StageTimer guest_stage(&last_boot_report_, "guest");
+        // Issue #617: the frame-stall watchdog for the play path. With
+        // BLACKWALL_FRAME_STALL_MS unset (the default 0) no thread starts and
+        // no shared page is mapped; every hook it installs is one cached false
+        // check, so the boot is byte for byte the one it was before.
+        const runtime::FrameStallConfig frame_stall_config =
+            runtime::FrameStallConfigFromEnvironment();
+        runtime::FrameStallWatchdog frame_stall_watchdog(frame_stall_config);
+        std::atomic<bool> frame_stall_stop{false};
+        std::thread frame_stall_thread;
+        struct FrameStallThreadGuard {
+            std::atomic<bool>* stop;
+            std::thread* thread;
+            ~FrameStallThreadGuard() {
+                if (stop != nullptr) stop->store(true, std::memory_order_release);
+                if (thread != nullptr && thread->joinable()) thread->join();
+            }
+        } frame_stall_thread_guard{&frame_stall_stop, &frame_stall_thread};
+        (void)frame_stall_thread_guard;
+        if (frame_stall_config.Enabled()) {
+            frame_stall_watchdog.SetExitHook([&]() {
+                last_boot_report_.frames = QueryShimFrameCounts();
+                last_boot_report_.exit_class = runtime::BootExitClass::Stall;
+                if (boot_report_guard.wanted) {
+                    runtime::DisarmBootReportForFault();
+                    last_boot_report_status_ = runtime::WriteBootReportJson(
+                        boot_report_guard.path, last_boot_report_);
+                }
+                publish_evidence_exit_class(kRunEvidenceExitStall);
+                std::cout.flush();
+                std::cerr.flush();
+            });
+            frame_stall_watchdog.Start();
+            frame_stall_thread = std::thread([&]() {
+                const uint32_t poll_ms = frame_stall_config.poll_ms;
+                while (!frame_stall_stop.load(std::memory_order_acquire)) {
+                    if (frame_stall_watchdog.Poll() ==
+                        runtime::FrameStallWatchdog::Step::Exited) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+                }
+            });
+            std::cout << "[Blackwall][frame-stall] armed threshold_ms="
+                      << frame_stall_config.stall_ms
+                      << " grace_ms=" << frame_stall_config.grace_ms
+                      << " poll_ms=" << frame_stall_config.poll_ms << " report="
+                      << (frame_stall_config.report_path.empty() ? "stderr" : "stderr+file")
+                      << std::endl;
+        }
         // The call into the guest sits in an SEH wrapper whose filter runs on
         // the second pass, after any handler the title itself owns has had its
         // turn: a fault the guest swallows and then dies from further on still
         // prints the shim-result ring here, with the value the fault was
         // chasing in it. The wrapper never handles the exception, so a fault
         // does not come back and the path after it runs only for a clean call.
+        const uint32_t guest_call_wait_slot = runtime::FrameStallWaitEnter(
+            runtime::StallWaitKind::GuestCall, 0,
+            call_export ? "guest export entry" : "guest native entry");
         if (call_export) {
             void* entry = image.GetExportAddress(config_.in_process_entry);
             if (entry) {
@@ -765,6 +819,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 call_st = Status::Error(StatusCode::NotFound, "PE image has no entry point");
             }
         }
+        runtime::FrameStallWaitLeave(guest_call_wait_slot);
         guest_stage.Stop();
         runtime::DisarmBootReportForFault();
         SetCrashFaultObserver(nullptr);
@@ -869,20 +924,22 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
 
     if (exit_code != 0) {
-        // Issue #569: the child's exit code is the report's evidence on this
-        // path. A device-removal code names a lost device, an exception code a
-        // guest fault, any other non-zero code a plain non-zero exit.
+        // Issue #569/#617: the child's exit code is the report's evidence on
+        // this path. The frame-stall code names a stall, a device-removal code
+        // names a lost device, an exception code a guest fault, any other
+        // non-zero code a plain non-zero exit.
         const uint32_t code = static_cast<uint32_t>(exit_code);
-        if (runtime::BootCodeNamesDeviceLost(code)) {
+        last_boot_report_.exit_class = runtime::BootExitClassForProcessExit(false, exit_code);
+        if (last_boot_report_.exit_class == runtime::BootExitClass::HostFault) {
             last_boot_report_.device_lost = true;
             last_boot_report_.device_lost_reason = runtime::BootDeviceLostReasonName(code);
-            last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
-        } else if (runtime::BootCodeNamesFault(code)) {
+        } else if (runtime::BootCodeNamesFault(code) &&
+                   !runtime::BootCodeNamesFrameStall(code)) {
             runtime::ApplyBootGuestExitFault(&last_boot_report_, code);
-        } else {
-            last_boot_report_.exit_class = runtime::BootExitClass::GuestNonZero;
         }
-        publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
+        publish_evidence_exit_class(runtime::BootCodeNamesFrameStall(code)
+                                        ? kRunEvidenceExitStall
+                                        : kRunEvidenceExitGuestNonZero);
         char hex_buf[32] = {};
         std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(exit_code));
         return Status::Error(StatusCode::DeviceError,

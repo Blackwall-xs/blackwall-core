@@ -12,6 +12,7 @@
 #include "blackwall/runtime/diagnose_report.h"
 
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "sx_check.h"
 
 #include <string>
@@ -420,6 +421,30 @@ void TestCrashEvidenceFolded() {
                std::string::npos);
 }
 
+// Issue #617: the frame-stall watchdog exit code is classified `stall` with a
+// ranked finding and a verdict sentence naming the watchdog.
+void TestFrameStallExitCodeClassified() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = blackwall::runtime::kFrameStallExitCode;
+    outcome.wall_ms = 1500;
+    const std::string log =
+        "[Blackwall][frame-stall] FRAME STALL: no frame presented for 320 ms "
+        "(threshold 250 ms, grace 0 ms)\n"
+        "[Blackwall][frame-stall] end\n";
+    const DiagnoseReport report =
+        BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(report.boot_exit_class == "stall");
+    SX_REQUIRE(!report.findings.empty());
+    SX_REQUIRE(report.findings.front().kind == "stall");
+    SX_REQUIRE(report.findings.front().score == 900);
+    SX_REQUIRE(report.verdict.find("frame stall watchdog") != std::string::npos);
+    SX_REQUIRE(FormatDiagnoseJson(report).find("\"exit_class\":\"stall\"") != std::string::npos);
+    SX_REQUIRE(FormatDiagnoseMarkdown(report).find("exit class stall") != std::string::npos);
+}
+
 // A timed-out run that still saw a fatal first-chance must not say both that it
 // ended without a terminating fault and that it terminated in one.
 void TestVerdictTimedOutWithFault() {
@@ -451,5 +476,6 @@ int main() {
     TestVerdictTimedOutWithFault();
     TestCrashEvidenceFolded();
     TestStalledCompileLines();
+    TestFrameStallExitCodeClassified();
     return 0;
 }

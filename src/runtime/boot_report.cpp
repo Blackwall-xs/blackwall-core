@@ -25,6 +25,7 @@
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/version.hpp"
 
 namespace blackwall::runtime {
@@ -111,6 +112,7 @@ const char* BootExitClassName(BootExitClass exit_class) noexcept {
         case BootExitClass::GuestNonZero: return "guest-exit-nonzero";
         case BootExitClass::Timeout: return "timeout";
         case BootExitClass::BootError: return "boot-error";
+        case BootExitClass::Stall: return "stall";
     }
     return "boot-error";
 }
@@ -120,6 +122,7 @@ bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept
     const BootExitClass classes[] = {
         BootExitClass::Clean,   BootExitClass::GuestFault, BootExitClass::HostFault,
         BootExitClass::GuestNonZero, BootExitClass::Timeout, BootExitClass::BootError,
+        BootExitClass::Stall,
     };
     for (BootExitClass candidate : classes) {
         if (name == BootExitClassName(candidate)) {
@@ -128,6 +131,20 @@ bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept
         }
     }
     return false;
+}
+
+bool BootCodeNamesFrameStall(uint32_t code) noexcept {
+    return static_cast<int>(code) == kFrameStallExitCode;
+}
+
+BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code) noexcept {
+    if (timed_out) return BootExitClass::Timeout;
+    if (exit_code == 0) return BootExitClass::Clean;
+    const uint32_t code = static_cast<uint32_t>(exit_code);
+    if (BootCodeNamesFrameStall(code)) return BootExitClass::Stall;
+    if (BootCodeNamesDeviceLost(code)) return BootExitClass::HostFault;
+    if (BootCodeNamesFault(code)) return BootExitClass::GuestFault;
+    return BootExitClass::GuestNonZero;
 }
 
 const char* BootFaultClassName(uint32_t code) noexcept {

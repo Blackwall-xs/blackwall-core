@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <string>
 
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -132,6 +133,11 @@ FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait
         report.outcome = FenceWaitOutcome::DeviceRemoved;
         return report;
     }
+    // Issue #617: name the fence wait in the frame-stall wait table while the
+    // watchdog is armed. With the switch off this enters nothing.
+    runtime::FrameStallWaitScope frame_stall_wait(
+        runtime::StallWaitKind::FenceWait, static_cast<uint64_t>(timeout_ms), "fence wait");
+    (void)frame_stall_wait;
     uint32_t remaining = timeout_ms;
     while (remaining > 0) {
         const uint32_t slice = HeartbeatSliceFor(remaining, interval);

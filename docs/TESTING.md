@@ -49,9 +49,11 @@ the Windows baseline. The Windows baseline on `main` at `d36205f9` is **208**:
 `test_gameinput_readings` from issue #632. The merged tree of this branch is
 **209** (205 `blackwall_add_test` names plus the four literal blocks), adding
 `test_xaudio2_extensible` from issue #641 as the 209th Windows target, and the
-contract audits **217** managed targets there (209 `win32`, 8 `linux-safe`,
-47 `cpu`, 170 `gpu`, 9 `vulkan`); `main` at `d36205f9` carries **216** (208
-`win32` plus the eight `linux-safe` hosts).
+merged tree of this branch is **210** (206 `blackwall_add_test` names plus the
+four literal blocks), adding `test_frame_stall_watchdog` from issue #617 as the
+210th Windows target; the contract audits **218** managed targets there (210
+`win32`, 8 `linux-safe`, 48 `cpu`, 170 `gpu`, 9 `vulkan`); `main` at `d36205f9`
+carries **216** (208 `win32` plus the eight `linux-safe` hosts).
 
 Run the audit alone with:
 
