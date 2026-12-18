@@ -748,7 +748,7 @@ void TestSessionBuilder() {
         "cl-\xe2\x98\x85-1234", "Gen9", "1920x1080", 60, "BLACKWALL_FRAME_LOG=1",
         "2026-12-17T12:00:00Z");
     CHECK(nonascii.present);
-    CHECK(nonascii.build_id == "cl_-_1234");
+    CHECK(nonascii.build_id == "cl-_-1234");
 
     // A control character is replaced.
     FrameLogSessionMetadata control = BuildSessionMetadata(
