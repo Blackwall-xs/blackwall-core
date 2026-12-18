@@ -21,8 +21,9 @@
 //     config, thousands of PSOs, the aliasing round and the present round.
 //     It is off by default (class B), because it exists to be heavy.
 //
-// A host with no adapter at all skips whole: the skip is printed, not
-// silent. The debug layer, GBV and DRED are the validation matrix test's
+// A host with no adapter at all skips whole through the CTest skip contract
+// (`tests/skip_report.h`, exit 77), so CTest lists the test as Skipped and
+// not Passed. The debug layer, GBV and DRED are the validation matrix test's
 // business (test_f70_validation_matrix), not this one's.
 
 #include "sx_check.h"
@@ -34,6 +35,7 @@
 #include <vector>
 
 #include "f70_torture_kernel.h"
+#include "skip_report.h"
 
 #if defined(_WIN32)
 
@@ -54,7 +56,7 @@ bool CreateTortureDevice(bool prefer_warp, ID3D12Device** out_device,
     *out_device = nullptr;
     IDXGIFactory4* factory = nullptr;
     if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
-        std::cout << "[skip] torture: CreateDXGIFactory1 failed\n";
+        std::fprintf(stderr, "[test_f70_torture_harness] CreateDXGIFactory1 failed\n");
         return false;
     }
     IDXGIAdapter1* adapter = nullptr;
@@ -118,7 +120,10 @@ int main() {
     ID3D12Device* device = nullptr;
     if (!CreateTortureDevice(false, &device, &description)) {
         if (!CreateTortureDevice(true, &device, &description)) {
-            return 0;  // the skip is printed above; no adapter, no harness
+            // No adapter at all: the harness cannot run on this host.
+            return blackwall::test::ReportSkip(
+                "test_f70_torture_harness",
+                "no D3D12 adapter (hardware or WARP) available");
         }
     }
     std::cout << "[adapter] \"" << description << "\"\n";
@@ -196,8 +201,7 @@ int main() {
 #else
 
 int main() {
-    std::cout << "[skip] test_f70_torture_harness: Windows only\n";
-    return 0;
+    return blackwall::test::ReportSkip("test_f70_torture_harness", "not a Windows host");
 }
 
 #endif
