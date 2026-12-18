@@ -242,6 +242,7 @@ add_library(blackwall_core STATIC
     src/runtime/matrix_command.cpp
     src/runtime/impact_counter.cpp
     src/runtime/frame_log.cpp
+    src/runtime/frame_stall_watchdog.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -567,6 +568,7 @@ blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
+blackwall_enable_warnings_for_source(src/runtime/frame_stall_watchdog.cpp)
 blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
@@ -805,6 +807,24 @@ if(WIN32)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/fault_probe/MicrosoftGame.Config"
             "$<TARGET_FILE_DIR:fault_probe>/MicrosoftGame.Config"
     )
+    # Issue #617: the sleeping synthetic guest. It presents one frame and then
+    # sleeps past a short stall threshold, so a boot with the frame-stall switch
+    # armed exercises the watchdog report and exit code end to end.
+    add_executable(stall_probe tests/synthetic_games/stall_probe/main.cpp)
+    target_link_libraries(stall_probe PRIVATE d3d12_xs xgameruntime)
+    target_include_directories(stall_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(stall_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/stall_probe"
+    )
+    add_custom_command(TARGET stall_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/stall_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:stall_probe>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:d3d12_xs>"
+            "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE_DIR:stall_probe>"
+    )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -867,7 +887,7 @@ endif()
 blackwall_add_test(test_boot_report tests/test_boot_report.cpp)
 blackwall_enable_warnings(test_boot_report)
 if(WIN32)
-    add_dependencies(test_boot_report default_boot_probe fault_probe blackwall d3d12_xs xgameruntime)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe blackwall d3d12_xs xgameruntime)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -996,6 +1016,13 @@ blackwall_enable_warnings(test_f78_pass_profiler)
 blackwall_add_test(test_frame_log tests/test_frame_log.cpp)
 add_dependencies(test_frame_log blackwall_frame_log_compare)
 blackwall_enable_warnings(test_frame_log)
+
+# Issue #617: the frame-stall watchdog state machine with an injected present
+# counter and clock, the wait-slot registry, the report formatter and the
+# stall exit-class classification. Device-free, no sleep and no exit.
+blackwall_add_test(test_frame_stall_watchdog tests/test_frame_stall_watchdog.cpp)
+blackwall_enable_warnings(test_frame_stall_watchdog)
+set_tests_properties(test_frame_stall_watchdog PROPERTIES LABELS "win32;cpu")
 
 # Issue #562: the Stage 4 playability acceptance criteria and the run evidence
 # verifier. Device-free, and the test spawns the built tool for its exit codes.

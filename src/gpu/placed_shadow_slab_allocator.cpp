@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace blackwall::gpu {
 
@@ -26,14 +27,20 @@ PlacedShadowSlabAllocator::PlacedShadowSlabAllocator(
     if (slab_bytes_ == 0 || !IsPowerOfTwo(slab_bytes_)) {
         slab_bytes_ = kDefaultShadowSlabBytes;
     }
+    // Enforce Finding 4: a slab must be at least the small-shadow threshold so
+    // no sub-allocation ever exceeds a slab, and at least the alignment so the
+    // alignment mask fits.
+    if (slab_bytes_ < kSmallShadowThresholdBytes) {
+        slab_bytes_ = kSmallShadowThresholdBytes;
+    }
     if (slab_bytes_ < alignment_ || !IsPowerOfTwo(alignment_)) {
         alignment_ = kDefaultShadowAlignment;
     }
 }
 
-std::int64_t PlacedShadowSlabAllocator::NewSlab() noexcept {
+std::int64_t PlacedShadowSlabAllocator::NewSlab() {
     Slab slab;
-    slab.slab_id = static_cast<std::int64_t>(next_slab_id_++);
+    slab.slab_id = next_slab_id_++;
     slab.size_bytes = slab_bytes_;
     slab.free_blocks.push_back(Slab::FreeBlock{0, slab_bytes_});
     slabs_.push_back(std::move(slab));
@@ -41,11 +48,23 @@ std::int64_t PlacedShadowSlabAllocator::NewSlab() noexcept {
 }
 
 std::optional<PlacedShadowSlabAllocator::Fit>
-PlacedShadowSlabAllocator::FindFit(std::size_t aligned_size) noexcept {
+PlacedShadowSlabAllocator::FindFit(std::size_t aligned_size,
+                                   std::size_t alignment) {
     for (std::size_t i = 0; i < slabs_.size(); ++i) {
         const Slab& slab = slabs_[i];
         for (std::size_t j = 0; j < slab.free_blocks.size(); ++j) {
-            if (slab.free_blocks[j].size >= aligned_size) {
+            const Slab::FreeBlock& block = slab.free_blocks[j];
+            const std::size_t aligned_offset = AlignUp(block.offset, alignment);
+            if (aligned_offset < block.offset) {
+                // AlignUp overflowed: this block cannot serve the alignment.
+                continue;
+            }
+            const std::size_t end = aligned_offset + aligned_size;
+            if (end < aligned_offset) {
+                // Overflow: cannot fit.
+                continue;
+            }
+            if (end <= block.offset + block.size) {
                 return Fit{i, j};
             }
         }
@@ -73,7 +92,7 @@ void PlacedShadowSlabAllocator::Coalesce(Slab& slab) noexcept {
 
 Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
                                            std::size_t alignment,
-                                           SlabAllocation* out) noexcept {
+                                           SlabAllocation* out) {
     if (out == nullptr) {
         return Status::Error(StatusCode::InvalidArgument,
                              "Allocate: out parameter is null");
@@ -90,8 +109,7 @@ Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
     }
 
     // Overflow guard: the aligned size must not wrap around size_t.
-    const std::size_t aligned_size =
-        (size_bytes + alignment - 1) & ~(alignment - 1);
+    const std::size_t aligned_size = AlignUp(size_bytes, alignment);
     if (aligned_size < size_bytes) {
         return Status::Error(StatusCode::InvalidArgument,
                              "Allocate: size_bytes overflows alignment");
@@ -110,21 +128,56 @@ Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
         return Status::Ok();
     }
 
-    // First-fit over the existing slabs' free blocks, splitting the remainder.
-    if (const std::optional<Fit> fit = FindFit(aligned_size); fit.has_value()) {
-        Slab& slab = slabs_[fit->slab_index];
-        Slab::FreeBlock& block = slab.free_blocks[fit->free_block_index];
-        out->kind = AllocationKind::SlabAllocation;
-        out->slab_id = slab.slab_id;
-        out->offset = block.offset;
+    // Finding 4: an allocation that cannot fit in a slab cannot be slab-served.
+    if (aligned_size > slab_bytes_) {
+        out->kind = AllocationKind::StandaloneCommit;
+        out->slab_id = kNullSlabId;
+        out->offset = 0;
         out->size_bytes = aligned_size;
         out->alignment = alignment;
-        block.offset += aligned_size;
-        block.size -= aligned_size;
-        if (block.size == 0) {
-            slab.free_blocks.erase(slab.free_blocks.begin() +
-                                   fit->free_block_index);
+        ++standalone_count_;
+        live_standalone_bytes_ += aligned_size;
+        ++fallback_count_;
+        return Status::Ok();
+    }
+
+    // First-fit over the existing slabs' free blocks, splitting the head-prefix
+    // and tail free blocks around the aligned allocation.
+    if (const std::optional<Fit> fit = FindFit(aligned_size, alignment);
+        fit.has_value()) {
+        Slab& slab = slabs_[fit->slab_index];
+        Slab::FreeBlock& block = slab.free_blocks[fit->free_block_index];
+        const std::size_t aligned_offset = AlignUp(block.offset, alignment);
+        out->kind = AllocationKind::SlabAllocation;
+        out->slab_id = slab.slab_id;
+        out->offset = aligned_offset;
+        out->size_bytes = aligned_size;
+        out->alignment = alignment;
+
+        // Split the head prefix (bytes before the aligned offset) stays free.
+        const std::size_t head = aligned_offset - block.offset;
+        // Tail starts after the allocation.
+        const std::size_t tail_start = aligned_offset + aligned_size;
+        const std::size_t tail_size =
+            (block.offset + block.size) - tail_start;
+
+        slab.free_blocks.erase(slab.free_blocks.begin() +
+                               fit->free_block_index);
+        if (tail_size != 0) {
+            slab.free_blocks.insert(slab.free_blocks.begin() +
+                                    fit->free_block_index,
+                                    Slab::FreeBlock{tail_start, tail_size});
         }
+        if (head != 0) {
+            slab.free_blocks.insert(slab.free_blocks.begin() +
+                                    fit->free_block_index,
+                                    Slab::FreeBlock{block.offset, head});
+        }
+        Coalesce(slab);
+
+        live_allocations_.push_back(LiveAllocation{slab.slab_id,
+                                                   aligned_offset,
+                                                   aligned_size});
         live_slab_bytes_ += aligned_size;
         return Status::Ok();
     }
@@ -139,14 +192,19 @@ Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
         Slab::FreeBlock& block = slab.free_blocks.front();
         out->kind = AllocationKind::SlabAllocation;
         out->slab_id = new_id;
-        out->offset = block.offset;
+        out->offset = block.offset;  // block starts at 0; aligned below
         out->size_bytes = aligned_size;
         out->alignment = alignment;
-        block.offset += aligned_size;
-        block.size -= aligned_size;
+        const std::size_t aligned_offset = AlignUp(block.offset, alignment);
+        out->offset = aligned_offset;
+        block.offset = aligned_offset + aligned_size;
+        block.size = slab_bytes_ - block.offset;
         if (block.size == 0) {
             slab.free_blocks.clear();
         }
+        live_allocations_.push_back(LiveAllocation{new_id,
+                                                   aligned_offset,
+                                                   aligned_size});
         live_slab_bytes_ += aligned_size;
         return Status::Ok();
     }
@@ -162,7 +220,7 @@ Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
     return Status::Ok();
 }
 
-Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) noexcept {
+Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) {
     if (alloc.kind == AllocationKind::StandaloneCommit) {
         if (alloc.size_bytes == 0) {
             return Status::Error(StatusCode::InvalidArgument,
@@ -178,30 +236,42 @@ Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) noexcept {
         return Status::Ok();
     }
 
-    // Slab allocation: validate slab_id and range against a live block.
-    const std::size_t slab_index =
-        static_cast<std::size_t>(alloc.slab_id);
-    if (alloc.slab_id == kNullSlabId || slab_index >= slabs_.size() ||
-        slabs_[slab_index].slab_id != alloc.slab_id) {
+    // Finding 3 + Finding 5: slab allocations validate the exact live
+    // (slab_id, offset, size_bytes) against the live-allocation table BEFORE
+    // mutating free lists or live_slab_bytes_. Look up the slab by stable
+    // slab_id, never by table index (RetireUnusedSlabs compacts the table).
+    const std::optional<std::size_t> slab_index = FindSlabIndex(alloc.slab_id);
+    if (!slab_index.has_value()) {
         return Status::Error(StatusCode::InvalidArgument,
                              "Free: unknown slab_id");
     }
-    Slab& slab = slabs_[slab_index];
+    Slab& slab = slabs_[*slab_index];
+
+    // The allocation must be recorded as live: exact (slab_id, offset, size).
+    auto live_it = std::find_if(live_allocations_.begin(),
+                                live_allocations_.end(),
+                                [&](const LiveAllocation& live) {
+                                    return live.slab_id == alloc.slab_id &&
+                                           live.offset == alloc.offset &&
+                                           live.size_bytes == alloc.size_bytes;
+                                });
+    if (live_it == live_allocations_.end()) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "Free: no live allocation matches "
+                             "(slab_id, offset, size_bytes)");
+    }
+
+    // Range sanity against the slab.
     if (alloc.offset > slab.size_bytes ||
         slab.size_bytes - alloc.offset < alloc.size_bytes) {
         return Status::Error(StatusCode::InvalidArgument,
                              "Free: allocation range outside the slab");
     }
 
-    // The range being freed must not overlap any existing free block;
-    // otherwise it's a double-free or freeing unallocated memory.
-    for (const auto& fb : slab.free_blocks) {
-        if (alloc.offset < fb.offset + fb.size &&
-            fb.offset < alloc.offset + alloc.size_bytes) {
-            return Status::Error(StatusCode::InvalidArgument,
-                                 "Free: range overlaps a free block");
-        }
-    }
+    // Remove the live record before mutating free lists (atomicity of the
+    // free: if anything below threw we'd have already removed, but nothing
+    // below throws).
+    live_allocations_.erase(live_it);
 
     // Return the block and coalesce adjacent free blocks.
     Slab::FreeBlock freed{alloc.offset, alloc.size_bytes};
@@ -220,7 +290,7 @@ Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) noexcept {
     return Status::Ok();
 }
 
-std::size_t PlacedShadowSlabAllocator::RetireUnusedSlabs() noexcept {
+std::size_t PlacedShadowSlabAllocator::RetireUnusedSlabs() {
     std::size_t retired = 0;
     std::size_t write = 0;
     for (std::size_t read = 0; read < slabs_.size(); ++read) {
@@ -240,6 +310,19 @@ std::size_t PlacedShadowSlabAllocator::RetireUnusedSlabs() noexcept {
     }
     slabs_.resize(write);
     return retired;
+}
+
+std::optional<std::size_t>
+PlacedShadowSlabAllocator::FindSlabIndex(std::int64_t slab_id) const {
+    if (slab_id == kNullSlabId) {
+        return std::nullopt;
+    }
+    for (std::size_t i = 0; i < slabs_.size(); ++i) {
+        if (slabs_[i].slab_id == slab_id) {
+            return i;
+        }
+    }
+    return std::nullopt;
 }
 
 SlabAllocatorStats PlacedShadowSlabAllocator::Stats() const noexcept {

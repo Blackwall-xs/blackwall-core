@@ -78,6 +78,7 @@
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/low4g_cushion.h"
 #include "blackwall/runtime/tdr_diagnostics.h"
@@ -1442,6 +1443,9 @@ void PresentPacingPresentBegin() {
 
 // Closes the frame's slot and records the frame against it.
 void PresentPacingEndFrame(bool presented, bool timed_out = false) {
+    // Issue #617: the present path feeds the shared frame-stall counter. With
+    // BLACKWALL_FRAME_STALL_MS unset this is one cached false check.
+    if (presented) blackwall::runtime::FrameStallNotePresented();
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.slot_open) return;
@@ -12440,7 +12444,16 @@ void ApplyBottomOfPipeWaits(XboxD3D12CommandQueueProxy* obj,
             g_bop_refusals.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        const HRESULT hr = obj->pc_queue->Wait(fence, armed.value);
+        HRESULT hr = E_FAIL;
+        {
+            // Issue #617: name the command-queue wait while the watchdog is
+            // armed; with the switch off this enters nothing.
+            blackwall::runtime::FrameStallWaitScope frame_stall_wait(
+                blackwall::runtime::StallWaitKind::CommandQueueWait, armed.value,
+                "queue wait");
+            (void)frame_stall_wait;
+            hr = obj->pc_queue->Wait(fence, armed.value);
+        }
         fence->Release();
         if (SUCCEEDED(hr)) g_bop_waits_ordered.fetch_add(1, std::memory_order_relaxed);
     }
@@ -22465,6 +22478,8 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     // stamps its change events with this present counter. With it unset the
     // call is one armed check and nothing is written.
     blackwall::input::InputEvidenceNotePresentedFrame();
+    // Issue #617: the Vulkan present path feeds the shared frame-stall count too.
+    blackwall::runtime::FrameStallNotePresented();
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
