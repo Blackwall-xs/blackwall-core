@@ -113,3 +113,5 @@ reader code itself is neither parsed nor executed by the test.
 | `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness` | [`docs/AV_SYNC.md`](AV_SYNC.md) |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness | [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 | `blackwall.frame-log` | `BLACKWALL_FRAME_LOG=1` | [`docs/FRAME_LOG.md`](FRAME_LOG.md) |
+| `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
+| `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
