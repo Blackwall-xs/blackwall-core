@@ -16,7 +16,10 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
                   the same opcode figure, CTest baseline and AAA readiness
                   total as the Tier 3 tracker they are derived from, and the
                   registered Windows CTest target count in CMakeLists.txt
-                  equals the tracker's CTest baseline (issue #653).
+                  equals the tracker's CTest baseline (issue #653), and the
+                  current-state baseline and target-profile figures in the
+                  AAA_READINESS, HANDOFF and TIER3_PROGRESS headers match the
+                  tracker and CMakeLists.txt (issue #709).
   G5 (asset policy): no tracked file carries binary magic, a NUL byte or more
                   than the documented size cap, and no text file carries a
                   long encoded or compressed-looking run. The explicit
@@ -99,6 +102,22 @@ MARKDOWN_LINK = re.compile(r"\[[^\]]+\]\(([^)\s]+)\)")
 OPCODE_FIGURE = re.compile(r"(\d+) of the (\d+) GFX10 opcodes the tracker counts")
 CTEST_BASELINE = re.compile(r"CTest baseline:\s*[^\n]*?(\d+)/(\d+)")
 MARKDOWN_EMPHASIS = re.compile(r"[*`]")
+# Current-state baseline figures (issue #709). The AAA_READINESS Test Baseline
+# line, the HANDOFF snapshot line and the TIER3_PROGRESS branch line state the
+# baseline of the current tree without the 'CTest baseline:' marker the check
+# above requires, so a stale figure there passed G4. These forms are checked
+# against the tracker and the CMakeLists.txt target profile; historical entries
+# keep their own count and never use the current-state wording.
+CURRENT_TEST_BASELINE = re.compile(r"Test Baseline:\s*(\d+)/(\d+)\s+CTest tests passing")
+MERGED_TREE_BASELINE = re.compile(r"the merged tree baseline (?:is|of) (\d+)/(\d+)")
+MERGED_TREE_PROFILE = re.compile(
+    r"the merged tree baseline is (\d+)/(\d+) \((\d+) Windows CTest targets: "
+    r"(\d+) blackwall_add_test names plus (\d+) literal add_test\(NAME \.\.\.\) blocks; "
+    r"(\d+) managed targets: (\d+) win32, (\d+) linux-safe, (\d+) cpu, (\d+) gpu, (\d+) vulkan\)"
+)
+BASE_BRANCH_PROFILE = re.compile(
+    r"Base Branch:.*?\(\s*(\d+) Windows CTest targets and (\d+) managed targets\s*\)"
+)
 READINESS_TOTAL = re.compile(r"Current Overall Progress:\*\*\s*\*\*([\d.]+)%\*\*")
 READINESS_STATEMENTS = (
     re.compile(r"Overall AAA Title Readiness:\s*\**([\d.]+)%"),
@@ -246,6 +265,63 @@ def gate_g4_registered_targets(cmake_text, tracker_total, tracker_rel="docs/TIER
     return []
 
 
+def expected_target_profile(cmake_text):
+    """Return the current Windows and managed CTest target profile of CMakeLists.txt."""
+    helper_names = set(generate_status.HELPER_TEST_CALL.findall(cmake_text))
+    literal_names = set(generate_status.LITERAL_ADD_TEST.findall(cmake_text))
+    linux_safe = set(generate_status.LINUX_SAFE_LABEL.findall(cmake_text))
+    literal_windows = literal_names - linux_safe
+    _, counts = check_test_labels.audit_cmake_text(cmake_text)
+    return {
+        "windows": len(helper_names | literal_windows),
+        "helper": len(helper_names),
+        "literal": len(literal_windows),
+        "managed": counts["targets"],
+        "win32": counts["win32"],
+        "linux-safe": counts["linux-safe"],
+        "cpu": counts["cpu"],
+        "gpu": counts["gpu"],
+        "vulkan": counts["vulkan"],
+    }
+
+
+def gate_g4_current_state_failures(rel, number, line, facts, profile):
+    """G4 sub-check (issue #709): current-state baseline figures match the tree."""
+    failures = []
+    plain = MARKDOWN_EMPHASIS.sub("", line)
+    for pattern in (CURRENT_TEST_BASELINE, MERGED_TREE_BASELINE):
+        for passed, total in pattern.findall(plain):
+            if (int(passed), int(total)) != (facts.tests_passed, facts.tests_total):
+                failures.append(
+                    "G4: '%s:%d' quotes a current-state CTest baseline of %s/%s, the tracker says %s/%s"
+                    % (rel, number, passed, total, facts.tests_passed, facts.tests_total)
+                )
+    if profile is None:
+        return failures
+    for match in MERGED_TREE_PROFILE.findall(plain):
+        got = tuple(int(value) for value in match)
+        expected = (
+            facts.tests_passed, facts.tests_total,
+            profile["windows"], profile["helper"], profile["literal"],
+            profile["managed"], profile["win32"], profile["linux-safe"],
+            profile["cpu"], profile["gpu"], profile["vulkan"],
+        )
+        if got != expected:
+            failures.append(
+                "G4: '%s:%d' quotes a current-state target profile %s, "
+                "CMakeLists.txt and the tracker say %s"
+                % (rel, number, "/".join(str(v) for v in got), "/".join(str(v) for v in expected))
+            )
+    for windows, managed in BASE_BRANCH_PROFILE.findall(plain):
+        if (int(windows), int(managed)) != (profile["windows"], profile["managed"]):
+            failures.append(
+                "G4: '%s:%d' quotes a current-state base of %s Windows CTest targets and "
+                "%s managed targets, CMakeLists.txt has %d and %d"
+                % (rel, number, windows, managed, profile["windows"], profile["managed"])
+            )
+    return failures
+
+
 def gate_g4_hits(files):
     """Generated artifacts and the current-state figures every document quotes."""
     failures = []
@@ -260,6 +336,7 @@ def gate_g4_hits(files):
         failures.extend("G4: %s" % line.strip() for line in detail if line.strip())
 
     facts = generate_status.read_tracker()
+    profile = None
     if not os.path.isfile("CMakeLists.txt"):
         failures.append("G4: 'CMakeLists.txt' is missing")
     else:
@@ -267,6 +344,7 @@ def gate_g4_hits(files):
         if cmake_text is None:
             failures.append("G4: cannot read 'CMakeLists.txt'")
         else:
+            profile = expected_target_profile(cmake_text)
             failures.extend(gate_g4_registered_targets(cmake_text, facts.tests_total))
 
     markdown = [f for f in files if f.lower().endswith(".md") and os.path.isfile(f)]
@@ -298,6 +376,9 @@ def gate_g4_hits(files):
                         "G4: '%s:%d' quotes a CTest baseline of %s/%s, the tracker says %s/%s"
                         % (rel, number, passed, total, facts.tests_passed, facts.tests_total)
                     )
+            failures.extend(
+                gate_g4_current_state_failures(rel, number, line, facts, profile)
+            )
             if readiness_total is not None and rel != READINESS_SOURCE:
                 for pattern in READINESS_STATEMENTS:
                     for quoted in pattern.findall(line):

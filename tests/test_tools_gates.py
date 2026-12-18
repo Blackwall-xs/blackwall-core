@@ -315,6 +315,115 @@ class TestGateG4RegisteredTargets(unittest.TestCase):
         self.assertEqual(failures, [])
 
 
+class TestGateG4CurrentStateFigures(unittest.TestCase):
+    FACTS = generate_status.TrackerFacts(
+        opcodes_tracked=468,
+        opcodes_total=468,
+        tests_passed=215,
+        tests_total=215,
+        stages={},
+    )
+    PROFILE = {
+        "windows": 215,
+        "helper": 211,
+        "literal": 4,
+        "managed": 223,
+        "win32": 215,
+        "linux-safe": 8,
+        "cpu": 52,
+        "gpu": 171,
+        "vulkan": 9,
+    }
+    PROFILE_TAIL = (
+        "(215 Windows CTest targets: 211 `blackwall_add_test` names plus "
+        "4 literal `add_test(NAME ...)` blocks; 223 managed targets: 215 `win32`, "
+        "8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`)"
+    )
+
+    def _failures(self, rel, line):
+        return check_gates.gate_g4_current_state_failures(
+            rel, 4, line, self.FACTS, self.PROFILE
+        )
+
+    def test_current_state_baseline_and_profile_pass(self):
+        line = (
+            "**Test Baseline:** **215/215** CTest tests passing (`100%` with "
+            "`BLACKWALL_PREFER_WARP=1`; the merged tree baseline is 215/215 "
+            + self.PROFILE_TAIL
+            + ");"
+        )
+        self.assertEqual(self._failures("docs/AAA_READINESS.md", line), [])
+
+    def test_stale_test_baseline_line_fails(self):
+        line = "**Test Baseline:** **214/214** CTest tests passing (`100%` with `BLACKWALL_PREFER_WARP=1`)"
+        failures = self._failures("docs/AAA_READINESS.md", line)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("docs/AAA_READINESS.md:4", failures[0])
+        self.assertIn("214/214", failures[0])
+        self.assertIn("215/215", failures[0])
+
+    def test_stale_tier3_merged_tree_baseline_fails(self):
+        line = (
+            "Branch: `main` at `56d289fd`; so the merged tree baseline is "
+            "214/214;"
+        )
+        failures = self._failures("docs/TIER3_PROGRESS.md", line)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("docs/TIER3_PROGRESS.md:4", failures[0])
+        self.assertIn("214/214", failures[0])
+        self.assertIn("215/215", failures[0])
+
+    def test_stale_tier3_merged_tree_profile_fails(self):
+        stale = self.PROFILE_TAIL.replace(
+            "223 managed targets: 215", "222 managed targets: 214"
+        )
+        line = (
+            "Branch: `main` at `56d289fd`; so the merged tree baseline is "
+            "215/215 "
+            + stale
+            + ";"
+        )
+        failures = self._failures("docs/TIER3_PROGRESS.md", line)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("current-state target profile", failures[0])
+        self.assertIn("222/214", failures[0])
+        self.assertIn("223/215", failures[0])
+
+    def test_stale_base_branch_profile_fails(self):
+        line = (
+            "**Base Branch:** `main` at `56d289fd` (214 Windows CTest targets and "
+            "222 managed targets);"
+        )
+        failures = self._failures("docs/AAA_READINESS.md", line)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("214 Windows CTest targets and 222 managed targets", failures[0])
+        self.assertIn("215 and 223", failures[0])
+
+    def test_current_docs_current_state_figures_pass(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+            cmake_text = handle.read()
+        profile = check_gates.expected_target_profile(cmake_text)
+        facts = generate_status.read_tracker()
+        self.assertEqual(profile["windows"], profile["helper"] + profile["literal"])
+        self.assertEqual(profile["windows"], facts.tests_total)
+        for rel in (
+            "docs/AAA_READINESS.md",
+            "docs/TIER3_PROGRESS.md",
+            "docs/HANDOFF.md",
+            "docs/TESTING.md",
+        ):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+            for number, line in enumerate(lines, start=1):
+                self.assertEqual(
+                    check_gates.gate_g4_current_state_failures(
+                        rel, number, line, facts, profile
+                    ),
+                    [],
+                    "%s:%d" % (rel, number),
+                )
+
+
 class TestPreflightDoctor(unittest.TestCase):
     def test_instantiation(self):
         doctor = preflight_doctor.PreflightDoctor()

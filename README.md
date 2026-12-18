@@ -144,8 +144,10 @@ repository is public, so no invitation is needed.
    relative markdown link resolves), `G3` scripts (every `tools/*.py` parses) and `G4`
    status (the committed status artifacts are exactly what `python
    tools/generate_status.py` produces, every document quotes the opcode figure,
-   CTest baseline and AAA readiness total the Tier 3 tracker carries, and the
-   registered Windows CTest target count in `CMakeLists.txt` equals that baseline),
+   CTest baseline and AAA readiness total the Tier 3 tracker carries, the
+   current-state baseline and target-profile headers match the tracker and
+   `CMakeLists.txt`, and the registered Windows CTest target count in
+   `CMakeLists.txt` equals that baseline),
    `G5` asset
    policy (no tracked file above 2 MiB, none with binary magic or a NUL byte, and no
    long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10) and
@@ -246,8 +248,9 @@ files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
 `docs/status.svg`, `docs/status.html` and the status block below are exactly what
 `python tools/generate_status.py` renders, that every document quotes the same
 opcode figure, CTest baseline and AAA readiness total as `docs/TIER3_PROGRESS.md`
-and `docs/AAA_READINESS.md`, and that the registered Windows CTest target count in
-`CMakeLists.txt` equals that CTest baseline, `G5 (asset policy)` rejects tracked files above
+and `docs/AAA_READINESS.md`, that the current-state baseline and target-profile
+headers match the tracker and `CMakeLists.txt`, and that the registered Windows
+CTest target count in `CMakeLists.txt` equals that CTest baseline, `G5 (asset policy)` rejects tracked files above
 the 2 MiB size cap, files with binary magic or a NUL byte, and long encoded runs
 in text, with an explicit allowlist in `tools/check_gates.py` for documented
 fixtures and generated assets ([CONTRIBUTING.md](CONTRIBUTING.md) section 10), and
