@@ -583,6 +583,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_MINIDUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_MINIDUMP_KEEP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_NET_HOST_SOCKETS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PACKAGE_DRIVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PACKAGE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_BOOK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},

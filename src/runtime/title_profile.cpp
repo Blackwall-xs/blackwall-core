@@ -9,6 +9,8 @@
 
 #include "blackwall/runtime/title_profile.h"
 
+#include "blackwall/runtime/virtual_drive.h"
+
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -246,6 +248,18 @@ bool ApplyField(const std::string& key, const std::string& value, TitleProfile& 
         profile.guest_cpu_topology = value;
         return true;
     }
+    if (key == "package_drive") {
+        const char letter = vfs::ParsePackageDriveLetter(value);
+        if (letter == 0) return false;
+        profile.package_drive = letter;
+        return true;
+    }
+    if (key == "require_drive") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return false;
+        profile.require_drive = parsed;
+        return true;
+    }
     // Unknown keys are ignored: the file may carry future knobs.
     return true;
 }
@@ -365,6 +379,10 @@ void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
     }
     if (profile.guest_cpu_topology.has_value()) {
         set_if_absent("BLACKWALL_GUEST_CPU_TOPOLOGY", profile.guest_cpu_topology);
+    }
+    if (profile.package_drive.has_value()) {
+        set_if_absent("BLACKWALL_PACKAGE_DRIVE",
+                      std::optional<std::string>(std::string(1, *profile.package_drive)));
     }
 }
 

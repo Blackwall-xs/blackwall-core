@@ -31,6 +31,10 @@ struct TitleProfile {
     std::optional<bool> import_routing;        // BLACKWALL_IMPORT_ROUTING
     std::optional<bool> tls_slot0_redirect;    // BLACKWALL_TLS_SLOT0_REDIRECT
     std::optional<bool> headless;              // BLACKWALL_HEADLESS
+    // Issue #621: the package drive letter and whether a letter that cannot be
+    // mapped refuses the boot instead of picking a free one.
+    std::optional<char> package_drive;         // BLACKWALL_PACKAGE_DRIVE
+    std::optional<bool> require_drive;         // --require-drive
 };
 
 // Parses a profile file at `path`. Missing file is not an error (the profile

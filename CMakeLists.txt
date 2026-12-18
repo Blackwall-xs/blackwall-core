@@ -1602,6 +1602,14 @@ blackwall_add_test(test_console_reservation_order tests/test_console_reservation
 blackwall_enable_warnings(test_console_reservation_order)
 blackwall_enable_warnings_for_source(src/runtime/console_reservation.cpp)
 set_tests_properties(test_console_reservation_order PROPERTIES LABELS "win32;cpu")
+# Issue #621: the package drive letter collision, the reason classification, the
+# letter picker, the named lines, the --require-drive refusal and its exit code,
+# and a synthetic boot with the preferred letter occupied by a foreign volume.
+blackwall_add_test(test_i621_package_drive tests/test_i621_package_drive.cpp)
+blackwall_enable_warnings(test_i621_package_drive)
+if(WIN32)
+    add_dependencies(test_i621_package_drive default_boot_probe blackwall)
+endif()
 if(WIN32)
     # The same static core linked into a separate DLL and into the test
     # executable: reserve through the module, release through the runner copy,
