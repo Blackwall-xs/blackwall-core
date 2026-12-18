@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_sections.h"
 
 // N4 - XMem memory mapping for the runner core.
@@ -721,6 +722,127 @@ private:
     bool wrote_summary_ = false;
 };
 
+// ---------------------------------------------------------------------------
+// Issue #638 - routing guest XMem allocations through the range policy
+// ---------------------------------------------------------------------------
+//
+// The per-range policy above decides and counts, but no guest allocation was
+// routed through it: the `xgameruntime` shim page table still answers every
+// guest `XMem` call. This router is the wiring between the two. Behind the
+// existing opt-in switch (`BLACKWALL_XMEM_OPEN_HEAP`, off by default) it feeds
+// each guest allocation's range descriptor to `XMemRangePolicy::Apply`, records
+// the rung, and for a rung 3 decision asks the existing-heaps probe to open a
+// heap over the range. When the probe accepts, the range is recorded as placed
+// on that heap; every other answer, and every other rung, falls through to the
+// current shim path unchanged. With the switch off the router observes nothing
+// and calls neither the policy nor the probe, so a run behaves exactly as it
+// did before this wiring existed.
+//
+// The router makes no platform call: the probe is injected, which is what lets
+// a device-free test drive it with a synthetic adapter memory description and
+// a synthetic heap probe.
+
+// The opt-in switch parser. On when the value is non-empty and not exactly
+// "0", which is the rule the `d3d12_xs` open-heap switch already used.
+bool XMemOpenHeapSwitchIsOn(const char* value) noexcept;
+
+// A descriptor for one whole guest allocation: its own allocation, committed,
+// one protection, a buffer, with the cross-adapter flag the switch states for
+// the run's placed resources. A caller that needs a different class, shape or
+// size changes the returned descriptor before routing it.
+inline XMemRangeDescriptor MakeXMemGuestAllocationDescriptor(
+    uint64_t base, uint64_t size,
+    XMemRangeClass range_class = XMemRangeClass::R2CpuAndGpu) noexcept {
+    XMemRangeDescriptor range{};
+    range.base = base;
+    range.size = size;
+    range.allocation_base = base;
+    range.allocation_size = size;
+    range.range_class = range_class;
+    range.shape = XMemRangeShape::Buffer;
+    range.committed = true;
+    range.one_protection = true;
+    range.cross_adapter_flag = true;
+    return range;
+}
+
+// The heap a probe opened over one range. `heap` is the probe's own opaque
+// handle, null when it accepted with none; the router never dereferences it.
+struct XMemGuestHeapPlacement {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    void* heap = nullptr;
+};
+
+enum class XMemGuestRouteAction : uint32_t {
+    Unchanged = 0,     // switch off: nothing observed, the shim path serves it
+    OpenedHeap = 1,    // rung 3 accepted by the probe: recorded on the opened heap
+    CustomUmaHeap = 2, // rung 1: counted, the shim path serves it unchanged
+    StagingCopy = 3,   // rung 2: counted, the shim path serves it unchanged
+    Refused = 4,       // rung 4: counted and logged, the shim path serves it unchanged
+    FellThrough = 5,   // rung 3 refused by the probe: counted, the shim path serves it
+};
+
+const char* XMemGuestRouteActionName(XMemGuestRouteAction action) noexcept;
+
+struct XMemGuestAllocationRoute {
+    bool observed = false;
+    XMemGuestRouteAction action = XMemGuestRouteAction::Unchanged;
+    XMemRangeServed served{};
+    XMemProbeOutcome probe_outcome = XMemProbeOutcome::Skipped;
+    XMemGuestHeapPlacement placement{};
+    std::string reason;
+};
+
+// The existing-heaps probe for one range. Answers Ok and fills the placement
+// when a heap was opened over the range; Refused, Unsupported, Skipped or
+// Failed leave the range on the current shim path. The host installs the live
+// D3D12 probe; a test installs a synthetic one.
+using XMemGuestHeapOpenFn = std::function<XMemProbeOutcome(const XMemRangeDescriptor& range,
+                                                           XMemGuestHeapPlacement& out_placement)>;
+
+class XMemGuestAllocationRouter {
+public:
+    explicit XMemGuestAllocationRouter(XMemRangePolicy& policy);
+
+    void SetEnabled(bool enabled) noexcept;
+    bool IsEnabled() const noexcept;
+    void SetHeapOpener(XMemGuestHeapOpenFn opener);
+    bool HasHeapOpener() const noexcept;
+
+    // Routes one guest allocation. With the switch off this returns an
+    // unobserved, unchanged route and touches nothing. With it on the
+    // descriptor is completed as its own whole allocation when the caller left
+    // both allocation fields zero, fed to the policy, and a rung 3 decision is
+    // offered to the probe. The policy counters always record the rung; the
+    // probe's answer decides whether the range is recorded on an opened heap or
+    // falls through.
+    XMemGuestAllocationRoute Route(XMemRangeDescriptor range);
+
+    struct Stats {
+        uint64_t observed = 0;
+        uint64_t opened_heap = 0;
+        uint64_t custom_uma_heap = 0;
+        uint64_t staging_copy = 0;
+        uint64_t refused = 0;
+        uint64_t fell_through = 0;
+        uint64_t opened_heap_bytes = 0;
+        uint64_t probe_ok = 0;
+        uint64_t probe_refused = 0;
+        uint64_t probe_unsupported = 0;
+        uint64_t probe_skipped = 0;
+        uint64_t probe_failed = 0;
+    };
+    Stats GetStats() const;
+
+private:
+    XMemRangePolicy& policy_;
+    bool enabled_ = false;
+    XMemGuestHeapOpenFn opener_;
+    mutable std::mutex mutex_;
+    Stats stats_{};
+};
+
 // Owns one page store, one allocator, one metrics block and the heap plan.
 // The runner constructs one per process and uses it for the guest memory
 // contract; tests construct their own.
@@ -738,6 +860,8 @@ public:
     const XMemHeapPlan& HeapPlan() const noexcept { return heap_plan_; }
     XMemRangePolicy& Policy() noexcept { return policy_; }
     const XMemRangePolicy& Policy() const noexcept { return policy_; }
+    XMemGuestAllocationRouter& GuestAllocations() noexcept { return guest_router_; }
+    const XMemGuestAllocationRouter& GuestAllocations() const noexcept { return guest_router_; }
 
     // Exercises reserve, commit, identity read/write, scatter map, unmap and
     // metrics in the current process. Returns a one-line summary for the
@@ -754,6 +878,7 @@ private:
     XMemMetrics metrics_;
     XMemVirtualAllocator allocator_;
     XMemRangePolicy policy_;
+    XMemGuestAllocationRouter guest_router_;
     XMemAdapterMemoryInfo adapter_{};
     XMemHeapPlan heap_plan_{};
     bool initialized_ = false;

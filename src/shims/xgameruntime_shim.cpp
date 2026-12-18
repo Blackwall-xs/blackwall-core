@@ -2745,7 +2745,38 @@ int32_t XMemAllocatePhysicalPages(
         blackwall::kXMemPageRegistryKindHostPages, /*gpu_visible=*/true);
     // The plan the adapter gets is the plan these pages are served under; asking
     // for the shared runtime initializes it once, from DXGI, for both DLLs.
-    blackwall::SharedXMemRuntime();
+    blackwall::XMemRuntime& xmem_runtime = blackwall::SharedXMemRuntime();
+    // Issue #638: behind the existing open-heap switch, route this guest
+    // allocation's range descriptor through the per-range policy. The shim page
+    // table still serves the allocation; only when the policy takes rung 3 and
+    // the existing-heaps probe accepts the range is it recorded on an opened
+    // heap. With the switch off none of this runs and the path is unchanged.
+    if (blackwall::XMemOpenHeapSwitchIsOn(std::getenv("BLACKWALL_XMEM_OPEN_HEAP"))) {
+        blackwall::XMemGuestAllocationRouter& router = xmem_runtime.GuestAllocations();
+        router.SetEnabled(true);
+        blackwall::XMemRangeDescriptor range = blackwall::MakeXMemGuestAllocationDescriptor(
+            static_cast<uint64_t>(first_frame) * (kXMemPageSize / kXMemFramesPerPage), total_bytes,
+            blackwall::XMemRangeClass::R2CpuAndGpu);
+#if defined(_WIN32)
+        range.committed = section->handle != nullptr;
+#else
+        range.committed = !section->fallback_storage.empty();
+#endif
+        const blackwall::XMemGuestAllocationRoute route = router.Route(range);
+        if (TraceEnabled()) {
+            char line[256] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][xmem] guest-route base=0x%llX bytes=0x%llX rung=%s "
+                          "action=%s probe=%s\n",
+                          static_cast<unsigned long long>(range.base),
+                          static_cast<unsigned long long>(range.size),
+                          blackwall::XMemRungName(route.served.rung),
+                          blackwall::XMemGuestRouteActionName(route.action),
+                          blackwall::XMemProbeOutcomeName(route.probe_outcome));
+            std::fputs(line, stderr);
+            std::fflush(stderr);
+        }
+    }
     if (TraceEnabled()) {
         char line[192] = {};
         std::snprintf(line, sizeof(line),
