@@ -208,7 +208,8 @@ void WriteFramerate(JsonWriter& writer, const char* prefix, const FramerateRepor
     writer.Field((head + "paced_presents").c_str(), report.paced_presents);
 }
 
-void WriteProcessMemory(JsonWriter& writer, const ProcessMemoryReport& report) {
+void WriteProcessMemory(JsonWriter& writer, const ProcessMemoryReport& report,
+                        uint64_t dedicated_video_memory) {
     writer.Name("memory");
     writer.OpenObject();
     writer.Field("measured", report.measured);
@@ -220,6 +221,31 @@ void WriteProcessMemory(JsonWriter& writer, const ProcessMemoryReport& report) {
     writer.Field("observed_peak_rss_bytes", report.observed_peak_rss_bytes);
     writer.Field("observed_peak_commit_bytes", report.observed_peak_commit_bytes);
     writer.Field("page_faults", report.page_faults);
+    writer.Field("tracked_gpu_bytes", report.tracked_gpu_bytes);
+    writer.Field("peak_tracked_gpu_bytes", report.peak_tracked_gpu_bytes);
+    // Issue #582: the generic VRAM-band budget the adapter's memory is judged
+    // against. The band comes from the adapter's dedicated VRAM (zero, an
+    // unknown or UMA adapter, selects the lowest band).
+    const gpu::MemoryBudgetPolicy policy =
+        gpu::MemoryBudgetPolicyForDevice(dedicated_video_memory);
+    writer.Field("band", gpu::VramBandName(policy.band));
+    writer.Field("rss_limit_bytes", policy.limits.rss_bytes);
+    writer.Field("commit_limit_bytes", policy.limits.commit_bytes);
+    writer.Field("gpu_limit_bytes", policy.limits.gpu_bytes);
+    if (report.measured) {
+        gpu::MemoryBudgetUsage usage;
+        usage.rss_bytes = report.rss_bytes;
+        usage.peak_rss_bytes = report.peak_rss_bytes;
+        usage.commit_bytes = report.commit_bytes;
+        usage.peak_commit_bytes = report.peak_commit_bytes;
+        usage.tracked_gpu_bytes = report.tracked_gpu_bytes;
+        usage.peak_tracked_gpu_bytes = report.peak_tracked_gpu_bytes;
+        const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
+        writer.Field("rss_status", gpu::MemoryBudgetStatusName(measured.rss));
+        writer.Field("commit_status", gpu::MemoryBudgetStatusName(measured.commit));
+        writer.Field("gpu_status", gpu::MemoryBudgetStatusName(measured.gpu));
+        writer.Field("budget_status", gpu::MemoryBudgetStatusName(measured.overall));
+    }
     writer.CloseObject();
 }
 
@@ -258,7 +284,8 @@ void WriteGpuWorkload(JsonWriter& writer, const GpuWorkloadReport& report) {
     writer.CloseObject();
 }
 
-void WriteLadderRung(JsonWriter& writer, const ResolutionRungMeasurement& rung) {
+void WriteLadderRung(JsonWriter& writer, const ResolutionRungMeasurement& rung,
+                     uint64_t dedicated_video_memory) {
     writer.OpenObject();
     WriteResolution(writer, "internal", rung.internal);
     WriteResolution(writer, "output", rung.output);
@@ -269,13 +296,14 @@ void WriteLadderRung(JsonWriter& writer, const ResolutionRungMeasurement& rung) 
     WriteCopies(writer, rung.copies);
     WriteFramerate(writer, "rendered", rung.rendered);
     WriteFramerate(writer, "presented", rung.presented);
-    WriteProcessMemory(writer, rung.memory);
+    WriteProcessMemory(writer, rung.memory, dedicated_video_memory);
     WriteCache(writer, rung.cache);
     WriteGpuWorkload(writer, rung.gpu);
     writer.CloseObject();
 }
 
-void WriteArmRung(JsonWriter& writer, const ArmRungMeasurement& rung) {
+void WriteArmRung(JsonWriter& writer, const ArmRungMeasurement& rung,
+                  uint64_t dedicated_video_memory) {
     writer.OpenObject();
     writer.Field("rung", rung.rung);
     writer.Field("range_class", rung.range_class);
@@ -289,13 +317,13 @@ void WriteArmRung(JsonWriter& writer, const ArmRungMeasurement& rung) {
     WriteCopies(writer, rung.copies);
     WriteFramerate(writer, "rendered", rung.rendered);
     WriteFramerate(writer, "presented", rung.presented);
-    WriteProcessMemory(writer, rung.memory);
+    WriteProcessMemory(writer, rung.memory, dedicated_video_memory);
     WriteCache(writer, rung.cache);
     WriteGpuWorkload(writer, rung.gpu);
     writer.CloseObject();
 }
 
-void WriteArm(JsonWriter& writer, const ArmMeasurement& arm) {
+void WriteArm(JsonWriter& writer, const ArmMeasurement& arm, uint64_t dedicated_video_memory) {
     writer.OpenObject();
     writer.Field("arm", arm.name);
     writer.Field("hypothesis", arm.hypothesis);
@@ -304,7 +332,7 @@ void WriteArm(JsonWriter& writer, const ArmMeasurement& arm) {
     writer.Name("rungs");
     writer.OpenArray();
     for (const ArmRungMeasurement& rung : arm.rungs) {
-        WriteArmRung(writer, rung);
+        WriteArmRung(writer, rung, dedicated_video_memory);
     }
     writer.CloseArray();
     writer.CloseObject();
@@ -330,13 +358,30 @@ void WriteAdapter(JsonWriter& writer, const AdapterMeasurement& adapter) {
     WriteFramerate(writer, "presented", adapter.presented);
     WritePageOps(writer, adapter.page_ops);
     WriteCopies(writer, adapter.copies);
-    WriteProcessMemory(writer, adapter.memory);
+    WriteProcessMemory(writer, adapter.memory, adapter.dedicated_video_memory);
     writer.Name("rungs");
     writer.OpenArray();
     for (const ResolutionRungMeasurement& rung : adapter.rungs) {
-        WriteLadderRung(writer, rung);
+        WriteLadderRung(writer, rung, adapter.dedicated_video_memory);
     }
     writer.CloseArray();
+    writer.CloseObject();
+}
+
+void WriteMemoryBudget(JsonWriter& writer, const gpu::MemoryBudgetMeasurement& measured) {
+    writer.Name("memory_budget");
+    writer.OpenObject();
+    writer.Field("band", gpu::VramBandName(measured.band));
+    writer.Field("rss_bytes", measured.rss_bytes);
+    writer.Field("commit_bytes", measured.commit_bytes);
+    writer.Field("tracked_gpu_bytes", measured.tracked_gpu_bytes);
+    writer.Field("rss_limit_bytes", measured.limits.rss_bytes);
+    writer.Field("commit_limit_bytes", measured.limits.commit_bytes);
+    writer.Field("gpu_limit_bytes", measured.limits.gpu_bytes);
+    writer.Field("rss_status", gpu::MemoryBudgetStatusName(measured.rss));
+    writer.Field("commit_status", gpu::MemoryBudgetStatusName(measured.commit));
+    writer.Field("gpu_status", gpu::MemoryBudgetStatusName(measured.gpu));
+    writer.Field("status", gpu::MemoryBudgetStatusName(measured.overall));
     writer.CloseObject();
 }
 
@@ -379,6 +424,9 @@ void WriteStage4(JsonWriter& writer, const Stage4Verdict& verdict) {
         writer.CloseObject();
     }
     writer.CloseArray();
+    if (verdict.has_memory_budget) {
+        WriteMemoryBudget(writer, verdict.memory_budget);
+    }
     writer.CloseObject();
 }
 
@@ -432,8 +480,11 @@ Status WriteTitleJson(const TitleMeasurement& measurement, std::string& out) {
     writer.CloseArray();
     writer.Name("arm_results");
     writer.OpenArray();
+    const uint64_t adapter_vram = measurement.adapters.empty()
+                                      ? 0
+                                      : measurement.adapters.front().dedicated_video_memory;
     for (const ArmMeasurement& arm : measurement.arm_results) {
-        WriteArm(writer, arm);
+        WriteArm(writer, arm, adapter_vram);
     }
     writer.CloseArray();
     WriteComparison(writer, measurement.Compare());
