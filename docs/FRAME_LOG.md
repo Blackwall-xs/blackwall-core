@@ -6,7 +6,8 @@ frame-time percentiles, frame-period statistics with hitch counts, timeout and
 pacing-miss counts, and the synthetic timing windows where one run differs from
 the other by more than a threshold. Issue #568 adds the frame-period statistics,
 the hitch counts and the period thresholds; issue #589 adds an optional session
-metadata comment line, compared on mismatch (exit 3).
+metadata comment line, compared on mismatch (exit 3); issue #645 adds the
+optional bottleneck verdict record and prints the verdict in the comparison.
 
 Nothing here names a title, a package or a capture. A record is the runner's own
 frame schedule, and the comparison runs on any host with no device, no clock and
@@ -95,9 +96,10 @@ default; the comparison tool takes the threshold as an option
 
 ## Schema, version 2
 
-One header line, then one line per frame, then one session summary line. Fields
-are `key=value` tokens separated by single spaces and always written in this
-order, though a reader accepts any order:
+One header line, then one line per frame, then (in schema v2) an optional
+`verdict` record, then one session summary line. Fields are `key=value` tokens
+separated by single spaces and always written in this order, though a reader
+accepts any order:
 
 ```
 blackwall-frame-log v2
@@ -120,7 +122,9 @@ Two different things in this format carry the word "session": the optional
 metadata comment line above (`# blackwall-frame-log session ...`, issue #589)
 and the `session frames=N ...` summary record a closed v2 log ends with (issue
 #568). The first is a comment line of its own schema (`schema=1`); the second is
-a schema v2 record.
+a schema v2 record. The optional `verdict` record of issue #645 sits between the
+last frame record and the session summary, so the session summary stays the
+log's last line.
 
 ### Session metadata comment line, optional
 
@@ -180,6 +184,65 @@ The reader refuses a session summary record when:
 - a frame record follows the session line (the summary is the log's last line);
 - the summary's `frames` does not equal the number of frame records.
 
+## Bottleneck verdict record (issue #645)
+
+The frame log states which limiter owned the run through one optional `verdict`
+record, written by `FrameLogWriter::Finish()` after the frame records and before
+the session summary. The pure function `EvaluateBottleneckVerdict` takes a
+`BottleneckRunSummary` (the frame-period series, the optional per-frame CPU split
+and compile counts, the dropped and timeout flag counts, optional wait-time
+evidence from I1 and optional draw counts) and returns one verdict with the rules
+that fired and their evidence. It adds no sampling: `SummarizeBottleneckRun`
+builds the summary from the frame records alone, and the writer records the
+verdict from those records.
+
+Fixed thresholds (`include/blackwall/runtime/frame_log.h`): minimum window
+`kFrameLogBottleneckMinFrames` = 60 frames; slow period
+`kFrameLogBottleneckSlowPeriodUs` = 20000 us (the 50 fps line); title CPU line
+`kFrameLogBottleneckTitleCpuUs` = 16667 us (one 60 Hz interval); compile burst
+`kFrameLogBottleneckCompileBurstCount` = 2 compiles on slow-period frames; draw
+line `kFrameLogBottleneckDrawsPerFrame` = 500 draw calls per frame; flag line
+`kFrameLogBottleneckFlagPercent` = 1 percent of the run (at least one frame);
+wait line = 25 percent of the summed period.
+
+Below the 60-frame minimum the verdict is `insufficient_evidence`: no rule fires,
+no thread is named and no slow frame is attributed. Nine rules are evaluated in
+this order, every rule whose condition holds is recorded in order with its compact
+`key=value` evidence, and the first is the primary verdict. The primary rule
+names the thread and whether it is a title thread or a runner thread.
+
+| Order | Rule | Fires when | Evidence | Thread (role) |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | `compile-burst` | At least 2 background compiles fall on slow-period frames | `compiles_in_slow_frames`, `compiles_total`, `slow_frames` | `runner-compile` (runner) |
+| 2 | `present-timeout` | Timed-out frames reach the 1 percent flag line (at least one) | `timeout_frames`, `frames` | `runner-present` (runner) |
+| 3 | `present-dropped` | Dropped frames reach the 1 percent flag line (at least one) | `dropped_frames`, `frames` | `runner-present` (runner) |
+| 4 | `runner-wait` | Wait evidence is present and runner wait is at least 25 percent of the summed period | `runner_wait_us`, `total_period_us` | `runner-wait` (runner) |
+| 5 | `title-wait` | Wait evidence is present and title wait is at least 25 percent of the summed period | `title_wait_us`, `total_period_us` | `title-main` (title) |
+| 6 | `period-bound` | p95 period is over 20000 us and the wait share is at least half the period (or the CPU split is absent) | `p95_period_us`, `wait_us`, `total_period_us` | `runner-pacing` (runner) |
+| 7 | `title-cpu-bound` | The CPU split is present and p95 CPU time is over 16667 us | `p95_cpu_us`, `threshold_us` | `title-main` (title) |
+| 8 | `draw-bound` | Draw counts are present and reach 500 draw calls per frame | `draw_calls`, `frames`, `threshold_per_frame` | `title-render` (title) |
+| 9 | `slow-frame` | The max period is over 20000 us while p95 is at or under it (one isolated spike) | `frame`, `period_us`, `cpu_us`, `wait_us` | `title-main` (title) or `runner-pacing` (runner) by the slower half of that frame |
+
+Regardless of the primary rule, the verdict attributes the slowest frame once the
+window is wide enough (`attr_frame`, `attr_period_us`, `attr_role`), and the
+background compile count is reported on its own line with `compile_burst` true
+when a burst fired. A run where no rule holds is within budget (`rule=none`, no
+thread named). All rules are pure integer arithmetic over the summary.
+
+The record line is one `verdict` token followed by the same keys the writer
+always writes in this order (a reader accepts any order), with the fired rules
+as `name[evidence]` entries separated by `;`:
+
+```
+verdict insufficient=0 rule=period-bound thread=runner-pacing role=runner frames=120 min_frames=60 p95_period_us=34667 max_period_us=34667 slow_frames=120 compiles=0 compile_burst=0 attr_frame=0 attr_period_us=34667 attr_role=runner rules=period-bound[p95_period_us=34667,wait_us=3200040,total_period_us=4160040]
+```
+
+A reader refuses a verdict record in a v1 log, a repeated verdict, a verdict
+after the session summary, a frame record after a verdict, a missing, repeated or
+unknown key, a bad number, an unknown rule or role, or a rule list whose first
+entry disagrees with `rule`. An old log without the line parses as before with
+`BottleneckVerdict::present == false`.
+
 ### Reading an older log
 
 Schema v1 (`blackwall-frame-log v1`) is the same record format without the
@@ -188,9 +251,12 @@ session summary. A reader accepts both `blackwall-frame-log v1` and
 that was cut off before the writer closed (no session line), both parse with the
 frame records intact and `FrameLogSessionSummary::present == false`; the
 comparison tool recomputes every statistic from the records, so a v1 log and a
-v2 log with a summary compare the same way. One reader fills both the metadata
-comment line and the session summary record; the shorter `ParseFrameLogText`
-overloads expose one output at a time.
+v2 log with a summary compare the same way. A log without the optional verdict
+record (every log written before issue #645) parses with
+`BottleneckVerdict::present == false` and the comparison tool judges it from the
+records. One reader fills the metadata comment line, the session summary record
+and the verdict record; the shorter `ParseFrameLogText` overloads expose one
+output at a time.
 
 ## Comparison tool
 
@@ -238,6 +304,11 @@ side are not reported, so an old log compares against any other log.
   is over a non-zero `pacing_target_us`) and the dropped count.
 - For each log, its frame-period statistics: frame count, period mean, p95, p99,
   1 percent low, max, and the hitch count with the threshold it was taken at.
+- For each log, its bottleneck verdict: the recorded verdict when the log carries
+  one, otherwise the verdict recomputed from the records. It prints the primary
+  rule with the thread and role (or `insufficient evidence` or `within budget`),
+  one `rule fired:` line per fired rule with its evidence, the attributed slow
+  frame, and a `background compiles:` line of its own.
 - The delta of median, p95 and p99 `cpu_us` between the two logs.
 - The delta of the frame-period p95, the frame-period 1 percent low and the
   hitch count between the two logs.
@@ -282,7 +353,7 @@ tool reads no clock, no environment and no host state.
 
 ## Tests
 
-`tests/test_frame_log.cpp` (CTest target `test_frame_log`) covers the header and
+`tests/test_frame_log.cpp` (CTest target `test_frame_log`, `win32;cpu`) covers the header and
 version rules (v1 and v2 accepted, any other refused), the record round trip,
 malformed records, duplicate keys and non-ascending frame ids, the nearest-rank
 percentiles and the three counters, the frame-period statistics against
@@ -299,4 +370,19 @@ reconfigure, the switch-off path through a child process, and the built tool's
 exit codes, help exit, JSON-only stdout, the negative period delta budget and
 mixed v1/v2 inputs over synthetic log files. It also covers session metadata:
 identical sessions pass, each mismatch class exits 3, `--allow-mismatch`
-proceeds, and older logs without metadata match anything.
+proceeds, and older logs without metadata match anything. Issue #645 adds the
+bottleneck verdict: a period-bound series returns `period-bound` with its
+evidence and attributed slow frame, a compile spike in the same slow window
+returns `compile-burst` ahead of `period-bound` (and one compile does not), a
+series below the 60-frame minimum and an empty series return insufficient
+evidence with no rule and no thread, the 60-frame boundary evaluates, every one
+of the nine rules fires on its own input and all eight non-spike rules fire in
+documented order, format/parse round trips, the writer emits the verdict before
+the session summary, a log without the line parses as before with
+`present == false`, and malformed, duplicated, misplaced or contradictory
+verdict records are refused. `tests/test_frame_log_compare.cpp` (CTest target
+`test_frame_log_compare`, `win32;cpu`) covers the comparison tool's verdict
+output: period-bound for both logs, a recorded compile-burst verdict printed
+ahead of period-bound with the compile line marked as a burst, a short series
+printing insufficient evidence with no fired rule, an older log judged from its
+records, and a malformed verdict record making the tool exit 2.

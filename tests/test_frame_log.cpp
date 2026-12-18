@@ -55,8 +55,17 @@ std::string g_self_exe;
         }                                                                            \
     } while (0)
 
+using blackwall::BottleneckRule;
+using blackwall::BottleneckRuleHit;
+using blackwall::BottleneckRunSummary;
+using blackwall::BottleneckThreadRole;
+using blackwall::BottleneckVerdict;
 using blackwall::CompareFrameLogs;
+using blackwall::EvaluateBottleneckVerdict;
+using blackwall::FormatFrameLogBottleneckVerdict;
 using blackwall::FormatFrameLogComparison;
+using blackwall::ParseFrameLogVerdict;
+using blackwall::SummarizeBottleneckRun;
 using blackwall::FormatFrameLogComparisonJson;
 using blackwall::FormatFrameLogSample;
 using blackwall::FormatFrameLogSessionSummary;
@@ -1065,6 +1074,288 @@ void TestToolCli() {
     std::remove(json_path.c_str());
 }
 
+// Issue #645: the pure bottleneck verdict, its nine ordered rules, its
+// insufficient-evidence guard and its optional frame-log record.
+void TestBottleneckVerdict() {
+    std::vector<FrameLogSample> period_bound;
+    for (uint64_t i = 0; i < 120; ++i) {
+        FrameLogSample sample = MakeSample(i, 8000);
+        sample.gpu_wait_us = 26667;  // period 34667 us, over the 20 ms line
+        period_bound.push_back(sample);
+    }
+    const BottleneckVerdict base =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(period_bound));
+    CHECK(base.present && !base.insufficient_evidence && base.has_rule);
+    CHECK(base.rule == BottleneckRule::PeriodBound);
+    CHECK(base.thread_name == "runner-pacing");
+    CHECK(base.thread_role == BottleneckThreadRole::RunnerThread);
+    CHECK(base.rules.size() == 1);
+    CHECK(base.rules.size() == 1 && base.rules[0].rule == BottleneckRule::PeriodBound);
+    CHECK(base.rules.size() == 1 &&
+          base.rules[0].evidence.find("p95_period_us=34667") != std::string::npos);
+    CHECK(base.frames == 120 && base.min_frames == 60);
+    CHECK(base.p95_period_us == 34667 && base.max_period_us == 34667);
+    CHECK(base.slow_frames == 120);
+    CHECK(base.has_attributed_frame && base.attributed_frame == 0);
+    CHECK(base.attributed_period_us == 34667);
+    CHECK(base.attributed_role == BottleneckThreadRole::RunnerThread);
+    CHECK(base.compile_count == 0 && !base.compile_burst);
+
+    // A compile spike in the same slow window fires compile-burst ahead of
+    // period-bound per the documented order, and both carry their evidence.
+    BottleneckRunSummary compiled = SummarizeBottleneckRun(period_bound);
+    compiled.frame_compiles.assign(compiled.frame_period_us.size(), 0);
+    compiled.frame_compiles[5] = 1;
+    compiled.frame_compiles[6] = 1;
+    const BottleneckVerdict burst = EvaluateBottleneckVerdict(compiled);
+    CHECK(burst.has_rule && burst.rule == BottleneckRule::CompileBurst);
+    CHECK(burst.compile_count == 2 && burst.compile_burst);
+    CHECK(burst.thread_name == "runner-compile");
+    CHECK(burst.thread_role == BottleneckThreadRole::RunnerThread);
+    CHECK(burst.rules.size() == 2);
+    CHECK(burst.rules.size() == 2 && burst.rules[0].rule == BottleneckRule::CompileBurst &&
+          burst.rules[1].rule == BottleneckRule::PeriodBound);
+    CHECK(burst.rules.size() == 2 &&
+          burst.rules[0].evidence.find("compiles_in_slow_frames=2") != std::string::npos);
+    // One compile below the burst threshold does not fire.
+    compiled.frame_compiles[6] = 0;
+    const BottleneckVerdict one_compile = EvaluateBottleneckVerdict(compiled);
+    CHECK(!one_compile.compile_burst);
+    CHECK(one_compile.rule == BottleneckRule::PeriodBound);
+
+    // Below the minimum window the verdict is insufficient evidence and never
+    // guesses; the boundary itself evaluates.
+    std::vector<FrameLogSample> short_series(period_bound.begin(), period_bound.begin() + 59);
+    const BottleneckVerdict insufficient =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(short_series));
+    CHECK(insufficient.present && insufficient.insufficient_evidence);
+    CHECK(!insufficient.has_rule && insufficient.rules.empty());
+    CHECK(insufficient.thread_name == "none" &&
+          insufficient.thread_role == BottleneckThreadRole::Unknown);
+    CHECK(!insufficient.has_attributed_frame);
+    const BottleneckVerdict empty = EvaluateBottleneckVerdict(BottleneckRunSummary{});
+    CHECK(empty.present && empty.insufficient_evidence && empty.frames == 0);
+    CHECK(empty.rules.empty() && !empty.has_attributed_frame);
+    std::vector<FrameLogSample> minimum(period_bound.begin(), period_bound.begin() + 60);
+    const BottleneckVerdict at_minimum =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(minimum));
+    CHECK(!at_minimum.insufficient_evidence && at_minimum.has_rule);
+
+    // Steady 60 Hz paced frames are within budget: no rule fires.
+    std::vector<FrameLogSample> steady;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample sample = MakeSample(i, 8000);
+        sample.gpu_wait_us = 8667;
+        steady.push_back(sample);
+    }
+    const BottleneckVerdict quiet = EvaluateBottleneckVerdict(SummarizeBottleneckRun(steady));
+    CHECK(!quiet.insufficient_evidence && !quiet.has_rule && quiet.rules.empty());
+    CHECK(quiet.thread_name == "none" && quiet.thread_role == BottleneckThreadRole::Unknown);
+    CHECK(quiet.has_attributed_frame && quiet.attributed_period_us == 16667);
+
+    // Each remaining rule fires on its own input.
+    BottleneckRunSummary timeout_run = SummarizeBottleneckRun(steady);
+    timeout_run.timeout_frames = 1;
+    const BottleneckVerdict timeout = EvaluateBottleneckVerdict(timeout_run);
+    CHECK(timeout.rule == BottleneckRule::PresentTimeout);
+    CHECK(timeout.thread_name == "runner-present");
+    CHECK(timeout.rules.size() == 1 &&
+          timeout.rules[0].evidence.find("timeout_frames=1") != std::string::npos);
+    BottleneckRunSummary dropped_run = SummarizeBottleneckRun(steady);
+    dropped_run.dropped_frames = 1;
+    const BottleneckVerdict dropped = EvaluateBottleneckVerdict(dropped_run);
+    CHECK(dropped.rule == BottleneckRule::PresentDropped);
+    CHECK(dropped.thread_role == BottleneckThreadRole::RunnerThread);
+    const uint64_t total = 16667 * 100;
+    BottleneckRunSummary runner_wait = SummarizeBottleneckRun(steady);
+    runner_wait.has_wait_evidence = true;
+    runner_wait.runner_wait_us = total;
+    const BottleneckVerdict wait = EvaluateBottleneckVerdict(runner_wait);
+    CHECK(wait.rule == BottleneckRule::RunnerWait);
+    CHECK(wait.thread_name == "runner-wait");
+    BottleneckRunSummary title_wait = SummarizeBottleneckRun(steady);
+    title_wait.has_wait_evidence = true;
+    title_wait.title_wait_us = total;
+    const BottleneckVerdict wait_title = EvaluateBottleneckVerdict(title_wait);
+    CHECK(wait_title.rule == BottleneckRule::TitleWait);
+    CHECK(wait_title.thread_name == "title-main");
+    CHECK(wait_title.thread_role == BottleneckThreadRole::TitleThread);
+
+    std::vector<FrameLogSample> cpu_bound;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample sample = MakeSample(i, 20000);
+        sample.gpu_wait_us = 1000;
+        cpu_bound.push_back(sample);
+    }
+    const BottleneckVerdict cpu = EvaluateBottleneckVerdict(SummarizeBottleneckRun(cpu_bound));
+    CHECK(cpu.rule == BottleneckRule::TitleCpuBound);
+    CHECK(cpu.thread_name == "title-main");
+    CHECK(cpu.thread_role == BottleneckThreadRole::TitleThread);
+    CHECK(cpu.rules.size() == 1 &&
+          cpu.rules[0].evidence.find("p95_cpu_us=20000") != std::string::npos);
+
+    BottleneckRunSummary draws = SummarizeBottleneckRun(steady);
+    draws.has_draw_count = true;
+    draws.draw_calls = 100 * 499;
+    CHECK(!EvaluateBottleneckVerdict(draws).has_rule);
+    draws.draw_calls = 100 * 500;
+    const BottleneckVerdict draw = EvaluateBottleneckVerdict(draws);
+    CHECK(draw.rule == BottleneckRule::DrawBound);
+    CHECK(draw.thread_name == "title-render");
+    CHECK(draw.thread_role == BottleneckThreadRole::TitleThread);
+
+    std::vector<FrameLogSample> slow_frame = steady;
+    slow_frame[50].cpu_us = 50000;
+    slow_frame[50].gpu_wait_us = 40000;  // one 90000 us isolated spike
+    const BottleneckVerdict slow = EvaluateBottleneckVerdict(SummarizeBottleneckRun(slow_frame));
+    CHECK(slow.rule == BottleneckRule::SlowFrame);
+    CHECK(slow.p95_period_us <= 20000 && slow.max_period_us == 90000);
+    CHECK(slow.has_attributed_frame && slow.attributed_frame == 50);
+    CHECK(slow.attributed_period_us == 90000);
+    CHECK(slow.attributed_role == BottleneckThreadRole::TitleThread);
+    CHECK(slow.thread_name == "title-main");
+    CHECK(slow.rules.size() == 1 &&
+          slow.rules[0].evidence.find("frame=50") != std::string::npos);
+
+    // Rule order: the first eight rules fire together in documented order.
+    BottleneckRunSummary all{};
+    all.frame_period_us.assign(120, 34667);
+    all.frame_cpu_us.assign(120, 17000);
+    all.frame_compiles.assign(120, 0);
+    all.frame_compiles[0] = 2;
+    all.timeout_frames = 2;
+    all.dropped_frames = 2;
+    all.has_wait_evidence = true;
+    all.runner_wait_us = 1200000;
+    all.title_wait_us = 1200000;
+    all.has_draw_count = true;
+    all.draw_calls = 120 * 500;
+    const BottleneckVerdict ordered = EvaluateBottleneckVerdict(all);
+    CHECK(ordered.rules.size() == 8);
+    if (ordered.rules.size() == 8) {
+        CHECK(ordered.rules[0].rule == BottleneckRule::CompileBurst);
+        CHECK(ordered.rules[1].rule == BottleneckRule::PresentTimeout);
+        CHECK(ordered.rules[2].rule == BottleneckRule::PresentDropped);
+        CHECK(ordered.rules[3].rule == BottleneckRule::RunnerWait);
+        CHECK(ordered.rules[4].rule == BottleneckRule::TitleWait);
+        CHECK(ordered.rules[5].rule == BottleneckRule::PeriodBound);
+        CHECK(ordered.rules[6].rule == BottleneckRule::TitleCpuBound);
+        CHECK(ordered.rules[7].rule == BottleneckRule::DrawBound);
+    }
+    CHECK(ordered.rule == BottleneckRule::CompileBurst);
+    CHECK(ordered.thread_name == "runner-compile");
+
+    // Format and parse round trip, including the fired-rule evidence.
+    const std::string base_line = FormatFrameLogBottleneckVerdict(base);
+    CHECK(base_line.rfind("verdict insufficient=0 rule=period-bound thread=runner-pacing ", 0) == 0);
+    CHECK(base_line.find("rules=period-bound[") != std::string::npos);
+    BottleneckVerdict parsed{};
+    std::string error;
+    CHECK(ParseFrameLogVerdict(base_line, &parsed, &error));
+    CHECK(error.empty() && parsed.present && parsed.has_rule);
+    CHECK(parsed.rule == BottleneckRule::PeriodBound);
+    CHECK(parsed.thread_name == "runner-pacing");
+    CHECK(parsed.rules.size() == 1 && parsed.rules[0].evidence == base.rules[0].evidence);
+    CHECK(parsed.frames == 120 && parsed.p95_period_us == 34667);
+    CHECK(parsed.has_attributed_frame && parsed.attributed_frame == 0);
+    const std::string burst_line = FormatFrameLogBottleneckVerdict(burst);
+    CHECK(ParseFrameLogVerdict(burst_line, &parsed, &error));
+    CHECK(parsed.rule == BottleneckRule::CompileBurst && parsed.rules.size() == 2);
+    CHECK(parsed.compile_count == 2 && parsed.compile_burst);
+    const std::string insufficient_line = FormatFrameLogBottleneckVerdict(insufficient);
+    CHECK(ParseFrameLogVerdict(insufficient_line, &parsed, &error));
+    CHECK(parsed.insufficient_evidence && !parsed.has_rule && parsed.rules.empty());
+    CHECK(parsed.thread_role == BottleneckThreadRole::Unknown);
+
+    // A log with a verdict record parses it; an old log without the line parses
+    // as before with `present == false` and the same frames and summary.
+    const std::string old_log =
+        LogText(period_bound) + FormatFrameLogSessionSummary(SummarizeFramePeriods(period_bound)) +
+        "\n";
+    std::vector<FrameLogSample> samples;
+    FrameLogSessionSummary summary;
+    blackwall::FrameLogSessionMetadata metadata;
+    BottleneckVerdict log_verdict;
+    CHECK(ParseFrameLogText(old_log, &samples, &summary, &metadata, &log_verdict, &error));
+    CHECK(samples.size() == 120 && summary.present && !log_verdict.present);
+    CHECK(ParseFrameLogText(old_log, &samples, &log_verdict, &error));
+    CHECK(samples.size() == 120 && !log_verdict.present);
+    const std::string new_log =
+        LogText(period_bound) + base_line + "\n" +
+        FormatFrameLogSessionSummary(SummarizeFramePeriods(period_bound)) + "\n";
+    CHECK(ParseFrameLogText(new_log, &samples, &summary, &metadata, &log_verdict, &error));
+    CHECK(samples.size() == 120 && summary.present && log_verdict.present);
+    CHECK(log_verdict.rule == BottleneckRule::PeriodBound);
+
+    // The writer emits the verdict line before the session summary.
+    const std::string writer_path = TempPath("test_frame_log_verdict_writer.txt");
+    std::remove(writer_path.c_str());
+    {
+        blackwall::FrameLogWriter writer(writer_path);
+        CHECK(writer.ok());
+        for (const FrameLogSample& sample : period_bound) writer.Record(sample);
+        writer.Finish();
+        CHECK(writer.ok());
+    }
+    std::ifstream in(writer_path, std::ios::binary);
+    const std::string written((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+    const size_t verdict_pos = written.find("verdict ");
+    const size_t session_pos = written.find("session ");
+    CHECK(verdict_pos != std::string::npos && session_pos != std::string::npos);
+    CHECK(verdict_pos < session_pos);
+    CHECK(ParseFrameLogText(written, &samples, &summary, &metadata, &log_verdict, &error));
+    CHECK(samples.size() == 120 && summary.present && log_verdict.present);
+    CHECK(log_verdict.rule == BottleneckRule::PeriodBound);
+    std::remove(writer_path.c_str());
+
+    // Malformed verdict records and misplaced lines are refused.
+    const std::vector<std::string> bad_lines = {
+        "verdict",
+        base_line + " extra=1",
+        "verdict insufficient=0 rule=period-bound thread=runner-pacing role=runner frames=1",
+        FormatFrameLogBottleneckVerdict(base) + " frames=1",
+        "verdict insufficient=0 rule=made-up thread=runner-pacing role=runner frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown rules=none",
+        "verdict insufficient=1 rule=period-bound thread=none role=unknown frames=0 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown rules=none",
+        "verdict insufficient=0 rule=period-bound thread=none role=unknown frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown rules=none",
+        "verdict insufficient=0 rule=none thread=none role=unknown frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown "
+        "rules=period-bound[x=1]",
+        "verdict insufficient=0 rule=period-bound thread=none role=sideways frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown "
+        "rules=period-bound[x=1]",
+    };
+    for (const std::string& bad : bad_lines) {
+        std::string bad_error;
+        BottleneckVerdict rejected{};
+        CHECK(!ParseFrameLogVerdict(bad, &rejected, &bad_error));
+        CHECK(!bad_error.empty());
+    }
+    const std::string one = FormatFrameLogSample(period_bound[0]);
+    const std::string session_line = FormatFrameLogSessionSummary(SummarizeFramePeriods(period_bound));
+    const std::vector<std::string> bad_logs = {
+        "blackwall-frame-log v1\n" + one + "\n" + base_line + "\n",
+        "blackwall-frame-log v2\n" + one + "\n" + base_line + "\n" + base_line + "\n",
+        "blackwall-frame-log v2\n" + one + "\n" + session_line + "\n" + base_line + "\n",
+        "blackwall-frame-log v2\n" + one + "\n" + base_line + "\n" + one + "\n",
+    };
+    for (const std::string& bad : bad_logs) {
+        std::string bad_error;
+        samples.assign(1, period_bound[0]);
+        log_verdict = base;
+        CHECK(!ParseFrameLogText(bad, &samples, &log_verdict, &bad_error));
+        CHECK(!bad_error.empty() && samples.empty() && !log_verdict.present);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1114,6 +1405,7 @@ int main(int argc, char** argv) {
     TestFramePeriodStatistics();
     TestSessionSummaryRecord();
     TestPeriodComparison();
+    TestBottleneckVerdict();
     TestTimingWindows();
     TestThresholdsAndReports();
     TestPacerEmission();
