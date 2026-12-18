@@ -629,14 +629,22 @@ BottleneckVerdict EvaluateBottleneckVerdict(const BottleneckRunSummary& run) {
              "title_wait_us=" + Unsigned(run.title_wait_us) +
                  ",total_period_us=" + Unsigned(total_period));
     }
+    // A p95 period over the slow-period line always fires at least one rule:
+    // period-bound when the title CPU share does not own the overrun (p95 CPU
+    // at or under its line, or no CPU split) or when the wait share is at
+    // least half the period, and title-cpu-bound otherwise. Within budget is
+    // reserved for runs whose p95 period is at or under the line.
+    const bool period_over = verdict.p95_period_us > kFrameLogBottleneckSlowPeriodUs;
+    const bool title_cpu_over = has_cpu && p95_cpu > kFrameLogBottleneckTitleCpuUs;
     const bool wait_dominates = !total_wait_known || total_wait >= total_cpu;
-    if (verdict.p95_period_us > kFrameLogBottleneckSlowPeriodUs && wait_dominates) {
+    if (period_over && (!title_cpu_over || wait_dominates)) {
         push(BottleneckRule::PeriodBound,
              "p95_period_us=" + Unsigned(verdict.p95_period_us) +
-                 ",wait_us=" + Unsigned(total_wait) +
+                 ",wait_us=" +
+                 (total_wait_known ? Unsigned(total_wait) : std::string("unknown")) +
                  ",total_period_us=" + Unsigned(total_period));
     }
-    if (has_cpu && p95_cpu > kFrameLogBottleneckTitleCpuUs) {
+    if (title_cpu_over) {
         push(BottleneckRule::TitleCpuBound,
              "p95_cpu_us=" + Unsigned(p95_cpu) +
                  ",threshold_us=" + Unsigned(kFrameLogBottleneckTitleCpuUs));

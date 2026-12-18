@@ -218,7 +218,7 @@ names the thread and whether it is a title thread or a runner thread.
 | 3 | `present-dropped` | Dropped frames reach the 1 percent flag line (at least one) | `dropped_frames`, `frames` | `runner-present` (runner) |
 | 4 | `runner-wait` | Wait evidence is present and runner wait is at least 25 percent of the summed period | `runner_wait_us`, `total_period_us` | `runner-wait` (runner) |
 | 5 | `title-wait` | Wait evidence is present and title wait is at least 25 percent of the summed period | `title_wait_us`, `total_period_us` | `title-main` (title) |
-| 6 | `period-bound` | p95 period is over 20000 us and the wait share is at least half the period (or the CPU split is absent) | `p95_period_us`, `wait_us`, `total_period_us` | `runner-pacing` (runner) |
+| 6 | `period-bound` | p95 period is over 20000 us, and either the title CPU share is at or under 16667 us (or the CPU split is absent) or the wait share is at least half the period | `p95_period_us`, `wait_us`, `total_period_us` | `runner-pacing` (runner) |
 | 7 | `title-cpu-bound` | The CPU split is present and p95 CPU time is over 16667 us | `p95_cpu_us`, `threshold_us` | `title-main` (title) |
 | 8 | `draw-bound` | Draw counts are present and reach 500 draw calls per frame | `draw_calls`, `frames`, `threshold_per_frame` | `title-render` (title) |
 | 9 | `slow-frame` | The max period is over 20000 us while p95 is at or under it (one isolated spike) | `frame`, `period_us`, `cpu_us`, `wait_us` | `title-main` (title) or `runner-pacing` (runner) by the slower half of that frame |
@@ -227,7 +227,12 @@ Regardless of the primary rule, the verdict attributes the slowest frame once th
 window is wide enough (`attr_frame`, `attr_period_us`, `attr_role`), and the
 background compile count is reported on its own line with `compile_burst` true
 when a burst fired. A run where no rule holds is within budget (`rule=none`, no
-thread named). All rules are pure integer arithmetic over the summary.
+thread named). Any run whose p95 period is over 20000 us fires at least one of
+`period-bound`, `title-cpu-bound` or `slow-frame`, so a below-50 fps run is never
+reported as within budget: `title-cpu-bound` when the title CPU share is over its
+line and the wait share is under half the period, and `period-bound` otherwise.
+When the CPU split is absent the `period-bound` evidence reads `wait_us=unknown`.
+All rules are pure integer arithmetic over the summary.
 
 The record line is one `verdict` token followed by the same keys the writer
 always writes in this order (a reader accepts any order), with the fired rules
@@ -241,7 +246,9 @@ A reader refuses a verdict record in a v1 log, a repeated verdict, a verdict
 after the session summary, a frame record after a verdict, a missing, repeated or
 unknown key, a bad number, an unknown rule or role, or a rule list whose first
 entry disagrees with `rule`. An old log without the line parses as before with
-`BottleneckVerdict::present == false`.
+`BottleneckVerdict::present == false`. The line is a v2 record, so a pre-#645
+reader that predates it refuses a new log carrying it as a malformed record;
+backward compatibility (an old log in the current reader) holds.
 
 ### Reading an older log
 
@@ -377,12 +384,16 @@ returns `compile-burst` ahead of `period-bound` (and one compile does not), a
 series below the 60-frame minimum and an empty series return insufficient
 evidence with no rule and no thread, the 60-frame boundary evaluates, every one
 of the nine rules fires on its own input and all eight non-spike rules fire in
-documented order, format/parse round trips, the writer emits the verdict before
+documented order, a 120-frame 25000 us period series with title CPU as the
+larger share at or under 16667 us still returns `period-bound` (pure verdict and
+writer-produced log), format/parse round trips, the writer emits the verdict before
 the session summary, a log without the line parses as before with
 `present == false`, and malformed, duplicated, misplaced or contradictory
 verdict records are refused. `tests/test_frame_log_compare.cpp` (CTest target
 `test_frame_log_compare`, `win32;cpu`) covers the comparison tool's verdict
 output: period-bound for both logs, a recorded compile-burst verdict printed
 ahead of period-bound with the compile line marked as a burst, a short series
-printing insufficient evidence with no fired rule, an older log judged from its
-records, and a malformed verdict record making the tool exit 2.
+printing insufficient evidence with no fired rule, a 25000 us period series with
+title CPU as the larger half at or under 16667 us printed as `period-bound` and
+never `within budget`, an older log judged from its records, and a malformed
+verdict record making the tool exit 2.

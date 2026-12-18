@@ -9,6 +9,8 @@
 //   * a log carrying a compile-burst verdict record prints that rule ahead of
 //     period-bound with its compile evidence;
 //   * a short series prints insufficient evidence and no guessed rule;
+//   * a 25000 us period series whose title CPU share is the larger half but at
+//     or under 16667 us prints period-bound, never within budget;
 //   * an older log without the verdict record still parses and is judged from
 //     its records;
 //   * a malformed verdict record makes the tool exit 2 as a read error.
@@ -189,6 +191,24 @@ void TestVerdictInComparison() {
     CHECK(candidate_pos != std::string::npos &&
           output.find("rule fired:", candidate_pos) == std::string::npos);
     CHECK(output.find("candidate verdict: period-bound") == std::string::npos);
+
+    // A 25000 us period series (40 fps) with title CPU as the larger share at
+    // or under 16667 us must not read within budget: the recomputed verdict is
+    // period-bound.
+    std::vector<FrameLogSample> title_half_series;
+    for (uint64_t i = 0; i < 120; ++i) {
+        title_half_series.push_back(MakeSample(i, 14000, 11000));  // 25000 us period
+    }
+    WriteFile(candidate_path, LogText(title_half_series));
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(),
+                         {"--baseline", baseline_path, "--candidate", candidate_path}, &output) ==
+          0);
+    CHECK(output.find("candidate verdict: period-bound (runner thread, role runner-pacing)") !=
+          std::string::npos);
+    CHECK(output.find("rule fired: period-bound evidence: p95_period_us=25000") !=
+          std::string::npos);
+    CHECK(output.find("candidate verdict: within budget") == std::string::npos);
 
     // A malformed verdict record is a read error: exit 2, no report.
     std::string malformed = "blackwall-frame-log v2\n";

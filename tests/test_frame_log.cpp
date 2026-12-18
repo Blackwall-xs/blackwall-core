@@ -1194,6 +1194,54 @@ void TestBottleneckVerdict() {
     CHECK(cpu.rules.size() == 1 &&
           cpu.rules[0].evidence.find("p95_cpu_us=20000") != std::string::npos);
 
+    // Regression (issue #645 review): a 120-frame log with p95 period 25000 us
+    // (40 fps) and the title CPU share as the larger half at or under 16667 us
+    // must still fire a rule, and a writer-produced log of that series must
+    // record period-bound instead of rule=none.
+    std::vector<FrameLogSample> title_half_slow;
+    for (uint64_t i = 0; i < 120; ++i) {
+        FrameLogSample sample = MakeSample(i, 14000);
+        sample.gpu_wait_us = 11000;  // period 25000 us, title CPU the larger half
+        title_half_slow.push_back(sample);
+    }
+    const BottleneckVerdict title_half =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(title_half_slow));
+    CHECK(title_half.present && !title_half.insufficient_evidence && title_half.has_rule);
+    CHECK(title_half.frames == 120 && title_half.p95_period_us == 25000);
+    CHECK(title_half.max_period_us == 25000 && title_half.slow_frames == 120);
+    CHECK(title_half.rule == BottleneckRule::PeriodBound);
+    CHECK(title_half.thread_name == "runner-pacing");
+    CHECK(title_half.thread_role == BottleneckThreadRole::RunnerThread);
+    CHECK(title_half.rules.size() == 1 && title_half.rules[0].rule == BottleneckRule::PeriodBound);
+    CHECK(title_half.rules.size() == 1 &&
+          title_half.rules[0].evidence.find("p95_period_us=25000") != std::string::npos);
+    CHECK(title_half.attributed_period_us == 25000 && title_half.attributed_frame == 0);
+    CHECK(title_half.attributed_role == BottleneckThreadRole::TitleThread);
+    const std::string title_half_line = FormatFrameLogBottleneckVerdict(title_half);
+    CHECK(title_half_line.rfind("verdict insufficient=0 rule=period-bound thread=runner-pacing ", 0) ==
+          0);
+    const std::string title_half_writer_path = TempPath("test_frame_log_title_half_slow.txt");
+    std::remove(title_half_writer_path.c_str());
+    {
+        blackwall::FrameLogWriter writer(title_half_writer_path);
+        CHECK(writer.ok());
+        for (const FrameLogSample& sample : title_half_slow) writer.Record(sample);
+        writer.Finish();
+        CHECK(writer.ok());
+    }
+    std::ifstream title_half_in(title_half_writer_path, std::ios::binary);
+    const std::string title_half_written((std::istreambuf_iterator<char>(title_half_in)),
+                                         std::istreambuf_iterator<char>());
+    std::vector<FrameLogSample> title_half_samples;
+    BottleneckVerdict title_half_log_verdict;
+    std::string title_half_error;
+    CHECK(ParseFrameLogText(title_half_written, &title_half_samples, &title_half_log_verdict,
+                            &title_half_error));
+    CHECK(title_half_samples.size() == 120 && title_half_log_verdict.present);
+    CHECK(title_half_log_verdict.rule == BottleneckRule::PeriodBound);
+    CHECK(title_half_log_verdict.p95_period_us == 25000 && title_half_log_verdict.has_rule);
+    std::remove(title_half_writer_path.c_str());
+
     BottleneckRunSummary draws = SummarizeBottleneckRun(steady);
     draws.has_draw_count = true;
     draws.draw_calls = 100 * 499;
