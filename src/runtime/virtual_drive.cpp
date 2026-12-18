@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sstream>
 
 #if defined(_WIN32)
 #  include <windows.h>
@@ -14,6 +15,143 @@
 
 namespace blackwall {
 namespace vfs {
+
+namespace {
+
+constexpr uint32_t kAllLettersMask = (1u << 26) - 1u;
+
+bool LetterInRange(char letter) { return letter >= 'A' && letter <= 'Z'; }
+
+uint32_t LetterBit(char letter) { return LetterInRange(letter) ? (1u << (letter - 'A')) : 0u; }
+
+std::string LetterName(char letter) {
+    if (!LetterInRange(letter)) {
+        return "<none>";
+    }
+    return std::string(1, letter);
+}
+
+}  // namespace
+
+const char* PackageDriveStatusName(PackageDriveStatus status) noexcept {
+    switch (status) {
+        case PackageDriveStatus::Mapped: return "mapped";
+        case PackageDriveStatus::AlreadyMapped: return "already-mapped";
+        case PackageDriveStatus::InvalidLetter: return "invalid-letter";
+        case PackageDriveStatus::InvalidTarget: return "target-invalid";
+        case PackageDriveStatus::LetterBusyForeign: return "letter-busy-foreign-volume";
+        case PackageDriveStatus::LetterBusyOwnMapping: return "letter-busy-own-mapping";
+        case PackageDriveStatus::LetterBusyStaleMapping: return "letter-busy-stale-mapping";
+        case PackageDriveStatus::MapFailed: return "map-failed";
+    }
+    return "unknown";
+}
+
+const char* PackageDriveStatusDetail(PackageDriveStatus status) noexcept {
+    switch (status) {
+        case PackageDriveStatus::Mapped: return "the letter maps to the package folder";
+        case PackageDriveStatus::AlreadyMapped:
+            return "this process already holds a package drive mapping";
+        case PackageDriveStatus::InvalidLetter: return "the letter is not in A..Z";
+        case PackageDriveStatus::InvalidTarget:
+            return "the package folder path is empty or too long";
+        case PackageDriveStatus::LetterBusyForeign: return "another volume already uses the letter";
+        case PackageDriveStatus::LetterBusyOwnMapping:
+            return "another live Blackwall process holds the letter";
+        case PackageDriveStatus::LetterBusyStaleMapping:
+            return "a leftover Blackwall mapping could not be removed";
+        case PackageDriveStatus::MapFailed: return "the host refused the mapping";
+    }
+    return "unknown result";
+}
+
+PackageDriveStatus ClassifyPackageDriveAttempt(char letter,
+                                               const PackageDriveHostSnapshot& snapshot) noexcept {
+    if (!LetterInRange(letter)) {
+        return PackageDriveStatus::InvalidLetter;
+    }
+    const uint32_t bit = LetterBit(letter);
+    if ((snapshot.own_mapped_letters & bit) != 0 || snapshot.marker_owner_self) {
+        return PackageDriveStatus::AlreadyMapped;
+    }
+    if ((snapshot.logical_drives & bit) == 0) {
+        return PackageDriveStatus::Mapped;
+    }
+    if (snapshot.marker_present && snapshot.marker_owner_alive) {
+        return PackageDriveStatus::LetterBusyOwnMapping;
+    }
+    if (snapshot.marker_present) {
+        return PackageDriveStatus::LetterBusyStaleMapping;
+    }
+    return PackageDriveStatus::LetterBusyForeign;
+}
+
+char PickPackageDriveLetter(char preferred, uint32_t unavailable_mask) noexcept {
+    if (!LetterInRange(preferred)) {
+        preferred = kDefaultPackageDriveLetter;
+    }
+    const uint32_t taken = unavailable_mask & kAllLettersMask;
+    const int start = preferred - 'A';
+    for (int step = 0; step < 26; ++step) {
+        const int index = (start + step) % 26;
+        if ((taken & (1u << index)) == 0) {
+            return static_cast<char>('A' + index);
+        }
+    }
+    return 0;
+}
+
+char ParsePackageDriveLetter(std::string_view text) noexcept {
+    if (text.empty() || text.size() > 2) {
+        return 0;
+    }
+    char letter = text[0];
+    if (letter >= 'a' && letter <= 'z') {
+        letter = static_cast<char>(letter - 'a' + 'A');
+    }
+    if (!LetterInRange(letter)) {
+        return 0;
+    }
+    if (text.size() == 2 && text[1] != ':') {
+        return 0;
+    }
+    return letter;
+}
+
+std::string FormatPackageDriveOutcomeLine(const PackageDriveMapResult& result,
+                                          const std::string& target) {
+    std::ostringstream out;
+    out << "[Blackwall][vfs] package drive " << LetterName(result.letter) << ": ";
+    if (result.ok()) {
+        out << "mapped to " << target << " status=" << PackageDriveStatusName(result.status);
+        return out.str();
+    }
+    out << "not mapped status=" << PackageDriveStatusName(result.status) << " ("
+        << PackageDriveStatusDetail(result.status) << ")";
+    return out.str();
+}
+
+std::string FormatPackageDriveCollisionLine(char requested, PackageDriveStatus requested_status,
+                                            char chosen) {
+    std::ostringstream out;
+    out << "[Blackwall][vfs] package drive " << LetterName(requested)
+        << ": collision status=" << PackageDriveStatusName(requested_status) << " ("
+        << PackageDriveStatusDetail(requested_status) << "); ";
+    if (LetterInRange(chosen)) {
+        out << "using " << LetterName(chosen) << ":";
+    } else {
+        out << "no free letter remains";
+    }
+    return out.str();
+}
+
+std::string FormatPackageDriveRefusalLine(char requested, PackageDriveStatus status) {
+    std::ostringstream out;
+    out << "[Blackwall][vfs] package drive " << LetterName(requested)
+        << ": refused status=" << PackageDriveStatusName(status) << " ("
+        << PackageDriveStatusDetail(status) << ")";
+    return out.str();
+}
 
 #if defined(_WIN32)
 
@@ -51,6 +189,57 @@ bool DriveTargets(const char* device, const char* target) {
         path = current + 4;
     }
     return SamePath(path, target);
+}
+
+// What a Blackwall marker file says about the process that wrote it.
+struct MarkerInfo {
+    bool present = false;
+    bool parsed = false;
+    unsigned long pid = 0;
+    std::string target;
+    bool owner_alive = false;
+    bool owner_self = false;
+};
+
+MarkerInfo ReadMarker(char letter) {
+    MarkerInfo info;
+    char marker[MAX_PATH + 32] = {};
+    if (!MarkerPath(letter, marker, sizeof(marker))) {
+        return info;
+    }
+    std::FILE* file = std::fopen(marker, "rb");
+    if (!file) {
+        return info;
+    }
+    info.present = true;
+    char target[MAX_PATH + 1] = {};
+    const bool parsed = std::fscanf(file, "%lu", &info.pid) == 1 && std::fgetc(file) == 10 &&
+                        std::fgets(target, sizeof(target), file) != nullptr;
+    std::fclose(file);
+    if (!parsed) {
+        return info;
+    }
+    info.parsed = true;
+    info.target = target;
+    while (!info.target.empty() &&
+           (info.target.back() == '\n' || info.target.back() == '\r')) {
+        info.target.pop_back();
+    }
+    if (info.pid == GetCurrentProcessId()) {
+        info.owner_self = true;
+        info.owner_alive = true;
+    } else if (HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, info.pid)) {
+        info.owner_alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
+        CloseHandle(process);
+    }
+    return info;
+}
+
+uint32_t OwnMappedLetterMask() {
+    if (!g_mapped.load()) {
+        return 0;
+    }
+    return LetterBit(g_device[0]);
 }
 
 // Serialises recovery and mapping of one drive letter across processes, so a
@@ -96,57 +285,82 @@ BOOL WINAPI ConsoleHandler(DWORD) {
 }  // namespace
 
 bool RecoverStaleDrive(char letter) {
+    if (!LetterInRange(letter)) {
+        return false;
+    }
     DriveLock lock(letter);
+    const MarkerInfo info = ReadMarker(letter);
+    if (!info.present) {
+        return false;
+    }
     char marker[MAX_PATH + 32] = {};
     if (!MarkerPath(letter, marker, sizeof(marker))) {
         return false;
     }
-    std::FILE* file = std::fopen(marker, "rb");
-    if (!file) {
-        return false;
-    }
-    unsigned long pid = 0;
-    char target[MAX_PATH + 1] = {};
-    const bool parsed = std::fscanf(file, "%lu", &pid) == 1 && std::fgetc(file) == 10 &&
-                        std::fgets(target, sizeof(target), file) != nullptr;
-    std::fclose(file);
-    if (!parsed) {
+    if (!info.parsed) {
         DeleteFileA(marker);
         return false;
     }
-    if (pid == GetCurrentProcessId()) {
+    if (info.owner_self || info.owner_alive) {
         return false;
-    }
-    if (HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid)) {
-        const bool alive = WaitForSingleObject(process, 0) == WAIT_TIMEOUT;
-        CloseHandle(process);
-        if (alive) {
-            return false;  // another instance owns the mapping
-        }
     }
     const char device[3] = {letter, ':', 0};
+    const uint32_t bit = LetterBit(letter);
+    const bool present = (static_cast<uint32_t>(GetLogicalDrives()) & bit) != 0;
     bool removed = false;
-    if (DriveTargets(device, target)) {
+    if (present && DriveTargets(device, info.target.c_str())) {
         removed = DefineDosDeviceA(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, device,
-                                   target) != 0;
+                                   info.target.c_str()) != 0;
     }
-    DeleteFileA(marker);
-    return removed;
+    const bool still_present = (static_cast<uint32_t>(GetLogicalDrives()) & bit) != 0;
+    if (!still_present) {
+        DeleteFileA(marker);
+        return removed;
+    }
+    // The mapping is still on the letter: keep the marker so the next attempt
+    // reports this as our stale mapping rather than a foreign volume.
+    return false;
 }
 
-bool MapPackageDrive(char letter, const std::string& target) {
-    if (g_mapped.load() || target.empty() || target.size() > MAX_PATH || letter < 'A' ||
-        letter > 'Z') {
-        return false;
+uint32_t PackageDriveLettersInUse() noexcept {
+    uint32_t mask = static_cast<uint32_t>(GetLogicalDrives());
+    mask |= OwnMappedLetterMask();
+    return mask;
+}
+
+PackageDriveMapResult TryMapPackageDrive(char letter, const std::string& target) {
+    PackageDriveMapResult result;
+    result.letter = letter;
+    if (!LetterInRange(letter)) {
+        result.status = PackageDriveStatus::InvalidLetter;
+        return result;
+    }
+    if (target.empty() || target.size() > MAX_PATH) {
+        result.status = PackageDriveStatus::InvalidTarget;
+        return result;
+    }
+    if (g_mapped.load()) {
+        result.status = PackageDriveStatus::AlreadyMapped;
+        return result;
     }
     DriveLock lock(letter);
     RecoverStaleDrive(letter);
-    if (GetLogicalDrives() & (1u << (letter - 'A'))) {
-        return false;
+    const MarkerInfo marker = ReadMarker(letter);
+    PackageDriveHostSnapshot snapshot;
+    snapshot.logical_drives = static_cast<uint32_t>(GetLogicalDrives());
+    snapshot.own_mapped_letters = OwnMappedLetterMask();
+    snapshot.marker_present = marker.present;
+    snapshot.marker_owner_alive = marker.owner_alive;
+    snapshot.marker_owner_self = marker.owner_self;
+    const PackageDriveStatus classified = ClassifyPackageDriveAttempt(letter, snapshot);
+    if (classified != PackageDriveStatus::Mapped) {
+        result.status = classified;
+        return result;
     }
     const char device[3] = {letter, ':', 0};
     if (!DefineDosDeviceA(0, device, target.c_str())) {
-        return false;
+        result.status = PackageDriveStatus::MapFailed;
+        return result;
     }
     g_device[0] = letter;
     std::memcpy(g_target, target.c_str(), target.size() + 1);
@@ -166,10 +380,85 @@ bool MapPackageDrive(char letter, const std::string& target) {
         SetConsoleCtrlHandler(&ConsoleHandler, TRUE);
         std::atexit(&UnmapPackageDrive);
     }
-    return true;
+    result.status = PackageDriveStatus::Mapped;
+    return result;
+}
+
+#else  // !_WIN32
+
+bool RecoverStaleDrive(char) { return false; }
+
+uint32_t PackageDriveLettersInUse() noexcept { return 0; }
+
+PackageDriveMapResult TryMapPackageDrive(char letter, const std::string& target) {
+    PackageDriveMapResult result;
+    result.letter = letter;
+    if (!LetterInRange(letter)) {
+        result.status = PackageDriveStatus::InvalidLetter;
+        return result;
+    }
+    if (target.empty()) {
+        result.status = PackageDriveStatus::InvalidTarget;
+        return result;
+    }
+    result.status = PackageDriveStatus::MapFailed;
+    return result;
+}
+
+#endif
+
+bool MapPackageDrive(char letter, const std::string& target) {
+    return TryMapPackageDrive(letter, target).ok();
+}
+
+PackageDriveSelection MapPackageDriveWithFallback(char preferred, const std::string& target,
+                                                  bool require_preferred) {
+    PackageDriveSelection selection;
+    selection.requested = preferred;
+    const PackageDriveMapResult first = TryMapPackageDrive(preferred, target);
+    selection.requested_status = first.status;
+    selection.chosen_status = first.status;
+    if (first.ok()) {
+        selection.chosen = preferred;
+        selection.chosen_status = PackageDriveStatus::Mapped;
+        selection.mapped = true;
+        return selection;
+    }
+    selection.collision = true;
+    // A bad letter, a bad target or a second mapping in this process has no
+    // free letter to fall back to; only an occupied or refused letter does.
+    if (require_preferred || first.status == PackageDriveStatus::InvalidLetter ||
+        first.status == PackageDriveStatus::InvalidTarget ||
+        first.status == PackageDriveStatus::AlreadyMapped) {
+        return selection;
+    }
+    // The picker never returns a letter already present on the host or one
+    // this process maps, and every failed attempt adds its letter, so a
+    // refused letter is never retried.
+    uint32_t unavailable = PackageDriveLettersInUse();
+    unavailable |= LetterBit(preferred);
+    char cursor = LetterInRange(preferred) ? preferred : kDefaultPackageDriveLetter;
+    for (int attempt = 0; attempt < 26; ++attempt) {
+        const char candidate = PickPackageDriveLetter(cursor, unavailable);
+        if (!LetterInRange(candidate) || candidate == cursor) {
+            break;
+        }
+        const PackageDriveMapResult mapped = TryMapPackageDrive(candidate, target);
+        if (mapped.ok()) {
+            selection.chosen = candidate;
+            selection.chosen_status = PackageDriveStatus::Mapped;
+            selection.mapped = true;
+            return selection;
+        }
+        selection.chosen_status = mapped.status;
+        unavailable |= LetterBit(candidate);
+        cursor = candidate;
+    }
+    return selection;
 }
 
 void UnmapPackageDrive() {
+#if defined(_WIN32)
     if (!g_mapped.exchange(false)) {
         return;
     }
@@ -177,15 +466,8 @@ void UnmapPackageDrive() {
     if (g_marker[0]) {
         DeleteFileA(g_marker);
     }
-}
-
-#else  // !_WIN32
-
-bool MapPackageDrive(char, const std::string&) { return false; }
-void UnmapPackageDrive() {}
-bool RecoverStaleDrive(char) { return false; }
-
 #endif
+}
 
 }  // namespace vfs
 }  // namespace blackwall

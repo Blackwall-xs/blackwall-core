@@ -143,6 +143,20 @@ the run has established, and what it has not:
 - **Not established.** Anything about rendering. There is no frame, no
   translated pipeline, no D3D12.X call and therefore no fidelity comparison.
 
+Dated note (2026-12-17, issue #621): the package-mount class also had a
+runner-side collision path. The runner mapped the package folder to a fixed `G:`
+and refused silently when the host already had a drive on that letter, so the run
+set the working directory to the package folder instead and booted with no
+mapping, and a title that opened its own package path through `G:` read the
+unrelated host volume. The runner now prints one named `[Blackwall][vfs]` line
+for the collision (`letter-busy-foreign-volume`, `letter-busy-own-mapping`,
+`letter-busy-stale-mapping`), maps the first free letter above the preference and
+publishes that letter, or refuses to boot with `--require-drive`. `G:` stays the
+default preference and a host with `G:` free behaves as before. The driver letter
+can be changed with `--package-drive <letter>`, `BLACKWALL_PACKAGE_DRIVE` or the
+profile key `package_drive`. This change does not explain the trap recorded
+above.
+
 The child-process row is not a second opinion on the same failure. In that mode
 Windows loads the title's imported DLLs from the package directory first, and the
 package ships the console builds of `Bink2Scarlett.dll` and

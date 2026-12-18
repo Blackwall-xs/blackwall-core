@@ -14,8 +14,21 @@
 #include "blackwall/loader/package_vfs.h"
 #include "blackwall/loader/pe_loader.h"
 #include "blackwall/runtime/readiness_gate.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 namespace blackwall {
+
+// Issue #621: what the last BootPackage call did with the package drive letter,
+// so a test can assert the collision and the chosen letter and the future boot
+// report (issue #569) can carry both fields.
+struct PackageDriveBootRecord {
+    char requested = 0;
+    char chosen = 0;
+    bool collision = false;
+    bool mapped = false;
+    vfs::PackageDriveStatus requested_status = vfs::PackageDriveStatus::InvalidLetter;
+    vfs::PackageDriveStatus chosen_status = vfs::PackageDriveStatus::InvalidLetter;
+};
 
 struct PackageInspectionReport {
     GameConfig config;
@@ -54,6 +67,9 @@ public:
     const BootModeSettings& LastBootMode() const noexcept { return last_boot_mode_; }
     size_t LastBootTlsSlot0SitesPatched() const noexcept { return last_boot_tls_slot0_sites_; }
     ImportRoutingSummary LastBootRoutingSummary() const noexcept { return last_boot_routing_; }
+    const PackageDriveBootRecord& LastBootPackageDrive() const noexcept {
+        return last_boot_package_drive_;
+    }
 
 private:
     EmulatorConfig config_;
@@ -63,6 +79,7 @@ private:
     BootModeSettings last_boot_mode_{};
     size_t last_boot_tls_slot0_sites_ = 0;
     ImportRoutingSummary last_boot_routing_{};
+    PackageDriveBootRecord last_boot_package_drive_{};
 };
 
 }  // namespace blackwall

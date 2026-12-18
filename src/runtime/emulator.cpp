@@ -139,6 +139,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     last_boot_mode_ = BootModeSettings{};
     last_boot_tls_slot0_sites_ = 0;
     last_boot_routing_ = ImportRoutingSummary{};
+    last_boot_package_drive_ = PackageDriveBootRecord{};
     PackageInspectionReport report;
     Status st = InspectPackage(package_dir, report);
     if (!st.ok()) {
@@ -254,10 +255,14 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             bool present;
             std::string value;
         };
-        Saved saved[4] = {{"BLACKWALL_HEADLESS", false, {}},
+        // Issue #621 adds the package drive letter the boot resolved, so a
+        // second BootPackage in the same process resolves from its own config,
+        // environment and profile again.
+        Saved saved[5] = {{"BLACKWALL_HEADLESS", false, {}},
                           {"BLACKWALL_IN_PROCESS", false, {}},
                           {"BLACKWALL_IMPORT_ROUTING", false, {}},
-                          {"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}}};
+                          {"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}},
+                          {"BLACKWALL_PACKAGE_DRIVE", false, {}}};
         BootModeEnvironmentGuard() {
             for (Saved& entry : saved) {
                 const char* value = std::getenv(entry.name);
@@ -304,14 +309,67 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     const std::string abs_pkg_dir = std::filesystem::absolute(package_dir).string();
     set_env("BLACKWALL_PACKAGE_ROOT", abs_pkg_dir.c_str());
 
-    // Real Xbox Series X|S titles (e.g. Unity Game Core nativePlugins.txt) reference G:/.
-    // The mapping is skipped when G: is already assigned on the host.
+    // Issue #621: the package drive letter is configurable (--package-drive,
+    // BLACKWALL_PACKAGE_DRIVE, profile key `package_drive`), default 'G' because
+    // real Xbox Series X|S titles reference G:/. Precedence: explicit CLI value
+    // > existing environment value > profile key > 'G'. When the preferred
+    // letter cannot be mapped the runner prints one named line for the reason
+    // and either picks the first free letter above it or, with --require-drive,
+    // refuses to boot.
+    char requested_drive = config_.package_drive;
+    if (requested_drive == 0) {
+        const char* env_text = std::getenv("BLACKWALL_PACKAGE_DRIVE");
+        requested_drive = vfs::ParsePackageDriveLetter(env_text != nullptr ? env_text : "");
+    }
+    if (requested_drive == 0 && profile.package_drive.has_value()) {
+        requested_drive = *profile.package_drive;
+    }
+    if (requested_drive == 0) {
+        requested_drive = vfs::kDefaultPackageDriveLetter;
+    }
+    const bool require_drive =
+        config_.require_package_drive || profile.require_drive.value_or(false);
+    {
+        const char resolved_drive[2] = {requested_drive, 0};
+        set_env("BLACKWALL_PACKAGE_DRIVE", resolved_drive);
+    }
+
     struct VirtualDriveGuard {
         ~VirtualDriveGuard() { vfs::UnmapPackageDrive(); }
     } g_drive_guard;
-    const bool drive_mapped = vfs::MapPackageDrive('G', abs_pkg_dir);
-    if (drive_mapped) {
-        std::cout << "[Blackwall][vfs] Mapped virtual G:\\ -> " << abs_pkg_dir << "\n";
+    const vfs::PackageDriveSelection drive_selection =
+        vfs::MapPackageDriveWithFallback(requested_drive, abs_pkg_dir, require_drive);
+    const bool drive_mapped = drive_selection.mapped;
+    last_boot_package_drive_.requested = drive_selection.requested;
+    last_boot_package_drive_.chosen = drive_selection.chosen;
+    last_boot_package_drive_.collision = drive_selection.collision;
+    last_boot_package_drive_.mapped = drive_selection.mapped;
+    last_boot_package_drive_.requested_status = drive_selection.requested_status;
+    last_boot_package_drive_.chosen_status = drive_selection.chosen_status;
+    const vfs::PackageDriveMapResult requested_result{drive_selection.requested_status,
+                                                      drive_selection.requested};
+    std::cout << vfs::FormatPackageDriveOutcomeLine(requested_result, abs_pkg_dir) << std::endl;
+    if (drive_selection.collision) {
+        if (require_drive) {
+            std::cout << vfs::FormatPackageDriveRefusalLine(drive_selection.requested,
+                                                            drive_selection.requested_status)
+                      << std::endl;
+            return Status::Error(
+                StatusCode::DeviceError,
+                "package drive " + std::string(1, drive_selection.requested) +
+                    ": unavailable (" +
+                    vfs::PackageDriveStatusName(drive_selection.requested_status) +
+                    "); --require-drive refuses to boot");
+        }
+        std::cout << vfs::FormatPackageDriveCollisionLine(drive_selection.requested,
+                                                          drive_selection.requested_status,
+                                                          drive_selection.chosen)
+                  << std::endl;
+    }
+    if (drive_selection.mapped && drive_selection.collision) {
+        const vfs::PackageDriveMapResult chosen_result{vfs::PackageDriveStatus::Mapped,
+                                                       drive_selection.chosen};
+        std::cout << vfs::FormatPackageDriveOutcomeLine(chosen_result, abs_pkg_dir) << std::endl;
     }
 
     if (config_.max_frames > 0) {
@@ -510,7 +568,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         } else {
             set_env("BLACKWALL_REAL_TITLE", "1");
             // A title's relative paths start at its package root, as on the console.
-            SetCurrentDirectoryA(drive_mapped ? "G:\\" : abs_pkg_dir.c_str());
+            std::string mapped_root;
+            if (drive_mapped) {
+                mapped_root.push_back(drive_selection.chosen);
+                mapped_root += ":\\";
+            }
+            SetCurrentDirectoryA(drive_mapped ? mapped_root.c_str() : abs_pkg_dir.c_str());
             std::cout << "[Blackwall][loader] Entering native PE entry point at "
                       << image.EntryPointAddress() << std::endl;
             void* entry = image.EntryPointAddress();
