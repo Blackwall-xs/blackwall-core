@@ -24,10 +24,13 @@ bool ValidatePrologueBytes(const uint8_t* code, size_t code_len,
 // prologue, and appends an absolute jump-back to `src_va + stolen_bytes`.
 //
 // `out_trampoline` receives the relocated prologue plus the jump-back stub.
-// `out_stolen_bytes` receives the total number of source bytes stolen.
-// Returns InvalidArgument on bad input or unsupported/truncated instructions,
-// NotImplemented on opcodes the decoder does not yet handle, and OutOfRange
-// when a relocated RIP-relative displacement cannot be expressed as int32.
+// `out_stolen_bytes` receives the total number of source bytes stolen. Both
+// output parameters are written only on success and keep their pre-call value
+// on every failure path.
+// Returns InvalidArgument on bad input, a truncated instruction, an
+// unsupported short branch, or a relocated RIP-relative displacement that
+// cannot be expressed as int32, and NotImplemented on opcodes the decoder does
+// not handle (including REX.W mov r64, imm64).
 Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
                            uint64_t src_va, uint64_t trampoline_va,
                            size_t min_patch_bytes, std::vector<uint8_t>* out_trampoline,
