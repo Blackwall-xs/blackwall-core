@@ -121,6 +121,111 @@ struct FrameLogSessionSummary {
     FramePeriodStatistics period;
 };
 
+// Issue #645: the bottleneck verdict. One pure function over a summarized run
+// names the limiter that owned the run. The fixed thresholds are chosen here
+// and documented in docs/FRAME_LOG.md; no sampling is added.
+inline constexpr size_t kFrameLogBottleneckMinFrames = 60;
+inline constexpr uint64_t kFrameLogBottleneckSlowPeriodUs = 20000;  // 50 fps line
+inline constexpr uint64_t kFrameLogBottleneckTitleCpuUs = 16667;    // one 60 Hz interval
+inline constexpr uint64_t kFrameLogBottleneckCompileBurstCount = 2;
+inline constexpr uint64_t kFrameLogBottleneckDrawsPerFrame = 500;
+inline constexpr uint64_t kFrameLogBottleneckFlagPercent = 1;
+
+// Nine ordered rules, evaluated top to bottom; every rule whose condition holds
+// is recorded in order and the first is the primary verdict.
+enum class BottleneckRule : uint8_t {
+    CompileBurst = 0,
+    PresentTimeout = 1,
+    PresentDropped = 2,
+    RunnerWait = 3,
+    TitleWait = 4,
+    PeriodBound = 5,
+    TitleCpuBound = 6,
+    DrawBound = 7,
+    SlowFrame = 8,
+};
+
+inline constexpr size_t kFrameLogBottleneckRuleCount = 9;
+
+const char* BottleneckRuleName(BottleneckRule rule) noexcept;
+bool BottleneckRuleFromName(const std::string& name, BottleneckRule* out) noexcept;
+
+// Which side of the boundary the limiting thread belongs to: a title thread or
+// a runner thread.
+enum class BottleneckThreadRole : uint8_t {
+    Unknown = 0,
+    TitleThread = 1,
+    RunnerThread = 2,
+};
+
+const char* BottleneckThreadRoleName(BottleneckThreadRole role) noexcept;
+bool BottleneckThreadRoleFromName(const std::string& name,
+                                  BottleneckThreadRole* out) noexcept;
+
+// The summarized run the pure verdict function reads. Only `frame_period_us`
+// is required. `frame_cpu_us` and `frame_compiles`, when present, must align
+// one-to-one with `frame_period_us` (a mismatched length is ignored). Wait
+// times come from the wait-time evidence record (I1) when present, draw counts
+// from the draw telemetry when present; neither is sampled here.
+struct BottleneckRunSummary {
+    std::vector<uint64_t> frame_period_us;
+    std::vector<uint64_t> frame_cpu_us;
+    std::vector<uint32_t> frame_compiles;
+    size_t dropped_frames = 0;
+    size_t timeout_frames = 0;
+    bool has_wait_evidence = false;
+    uint64_t runner_wait_us = 0;
+    uint64_t title_wait_us = 0;
+    bool has_draw_count = false;
+    uint64_t draw_calls = 0;
+};
+
+// One rule that fired, carrying the compact evidence that justified it
+// (`key=value` pairs joined by commas, no spaces).
+struct BottleneckRuleHit {
+    BottleneckRule rule = BottleneckRule::PeriodBound;
+    std::string evidence;
+};
+
+// One verdict over a summarized run. `present` is false for a log without a
+// verdict record; `insufficient_evidence` is true for a series below the
+// minimum window, where no rule fires and no thread is named.
+struct BottleneckVerdict {
+    bool present = false;
+    bool insufficient_evidence = false;
+    bool has_rule = false;
+    BottleneckRule rule = BottleneckRule::PeriodBound;
+    std::vector<BottleneckRuleHit> rules;
+    std::string thread_name;
+    BottleneckThreadRole thread_role = BottleneckThreadRole::Unknown;
+    size_t frames = 0;
+    size_t min_frames = kFrameLogBottleneckMinFrames;
+    uint64_t p95_period_us = 0;
+    uint64_t max_period_us = 0;
+    size_t slow_frames = 0;
+    uint64_t compile_count = 0;
+    bool compile_burst = false;
+    bool has_attributed_frame = false;
+    uint64_t attributed_frame = 0;
+    uint64_t attributed_period_us = 0;
+    BottleneckThreadRole attributed_role = BottleneckThreadRole::Unknown;
+};
+
+// The pure verdict over a summarized run. Fixed thresholds, ordered rules, no
+// I/O and no clock; a series below kFrameLogBottleneckMinFrames answers
+// `insufficient_evidence` and never guesses.
+BottleneckVerdict EvaluateBottleneckVerdict(const BottleneckRunSummary& run);
+// Builds the summarized run from frame records: period, CPU split and the
+// dropped/timeout flags. The optional evidence fields stay unset.
+BottleneckRunSummary SummarizeBottleneckRun(const std::vector<FrameLogSample>& samples);
+// "verdict insufficient=0 rule=... thread=... role=... frames=... ... rules=..."
+std::string FormatFrameLogBottleneckVerdict(const BottleneckVerdict& verdict);
+// Parses one optional verdict record line. Returns false (leaving *out
+// unchanged) on an unknown key, a repeated key, a missing key, a bad number,
+// an unknown rule or role, or a rule list that disagrees with `rule`.
+bool ParseFrameLogVerdict(const std::string& line, BottleneckVerdict* out,
+                          std::string* error);
+
 // "blackwall-frame-log v2"
 std::string FrameLogHeaderLine();
 // The optional session metadata comment line (#589), or empty when
@@ -157,17 +262,29 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
 // the log carries one. A log without metadata leaves `metadata->present` false.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionMetadata* metadata, std::string* error);
-// The combined read: one pass fills both the metadata comment line (#589) and
-// the v2 session summary record (#568). Either output may be null.
+// The same read, also answering the optional bottleneck verdict record (#645).
+// A log without the line leaves `verdict->present` false.
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       BottleneckVerdict* verdict, std::string* error);
+// The combined read: one pass fills the metadata comment line (#589), the v2
+// session summary record (#568) and the optional verdict record (#645). Either
+// output may be null.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
                        std::string* error);
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
+                       BottleneckVerdict* verdict, std::string* error);
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       std::string* error);
 // Same as above, but also captures the optional session metadata header when the
 // log carries one. Older logs that lack metadata leave `metadata` unchanged.
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       FrameLogSessionMetadata* metadata, std::string* error);
+// Same as above, also answering the session summary and the optional verdict.
+bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
+                      FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
+                      BottleneckVerdict* verdict, std::string* error);
 
 FramePeriodStatistics SummarizeFramePeriods(
     const std::vector<FrameLogSample>& samples,
@@ -213,9 +330,9 @@ private:
     bool opened_ = false;
     bool failed_ = false;
     bool finished_ = false;
-    // Frame periods (cpu_us + gpu_wait_us) of the records written, for the
-    // session summary the close appends.
-    std::vector<uint64_t> periods_;
+    // Records written, for the session summary and the verdict the close
+    // appends.
+    std::vector<FrameLogSample> samples_;
 };
 
 // Nearest-rank percentiles over `cpu_us` (the post-slot work), using the same
@@ -282,6 +399,10 @@ struct FrameLogComparison {
     // hitch threshold the options name.
     FramePeriodStatistics baseline_period;
     FramePeriodStatistics candidate_period;
+    // Bottleneck verdicts (#645) recomputed from each log's records; the tool
+    // replaces either with the log's recorded verdict when it carries one.
+    BottleneckVerdict baseline_verdict;
+    BottleneckVerdict candidate_verdict;
     std::vector<FrameTimingWindow> windows;
     // One line per threshold the comparison exceeded; empty when none was.
     std::vector<std::string> violations;

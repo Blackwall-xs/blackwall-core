@@ -1,0 +1,32 @@
+{
+  "schema": "blackwall.playability.evidence/1",
+  "title_id": "synthetic-beta",
+  "tier": "30fps",
+  "host_class": "windows-warp",
+  "adapter": "warp-basic-render-driver",
+  "date": "2026-12-18",
+  "boot_report": {
+    "schema": "blackwall.boot-report/1",
+    "runner_version": "0.1.1",
+    "exit_class": "clean",
+    "frames_presented": 3600,
+    "device_lost": false,
+    "fault": null
+  },
+  "sustained": {
+    "presented_fps": 30.1,
+    "seconds": 60.0
+  },
+  "input": {
+    "present": true
+  },
+  "audio": {
+    "present": true
+  },
+  "memory": {
+    "measured": true,
+    "peak_commit_bytes": 3435973836,
+    "budget_bytes": 8589934592,
+    "band": "4to6gib"
+  }
+}
