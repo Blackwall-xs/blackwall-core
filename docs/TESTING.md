@@ -42,7 +42,7 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `5a0a3184` is **213**:
+the Windows baseline. The Windows baseline on `main` at `a854588b` is **213**:
 209 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
@@ -88,7 +88,7 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (214/214 on this branch over `main` at `5a0a3184`).
+tracker baseline (214/214 on this branch over `main` at `a854588b`).
 
 ## 2. Running each label set locally
 
