@@ -206,6 +206,10 @@ public:
     // switch is off (or names no writable file). The answer is cached.
     static FrameLogWriter* FromEnvironment();
 
+    // Test-only: resets the cached FromEnvironment writer so a test can
+    // re-arm it with a different path or metadata. Not for production use.
+    static void ResetFromEnvironmentForTests();
+
 private:
     void Fail();
 

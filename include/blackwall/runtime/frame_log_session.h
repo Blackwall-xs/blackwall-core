@@ -28,25 +28,33 @@ FrameLogSessionMetadata BuildSessionMetadata(const std::string& build_id,
                                              const std::string& switches,
                                              const std::string& session_start_utc);
 
-// Sanitizes one session value to the no-space charset. Returns the value
-// unchanged when every character is encodable, or an empty string when the
-// value contains a space, a control character or DEL, so the caller can fail
-// closed.
+// Sanitizes one session value to the documented ASCII no-space charset: every
+// byte that is a space, a control character (< 0x20) or DEL (0x7f), or any
+// non-ASCII byte (>= 0x80), is replaced with '_'. Leading/trailing '_' runs
+// are collapsed to a single '_', and an empty result stays empty. Returns the
+// sanitized value, or an empty string when the input is empty.
 std::string SanitizeSessionValue(const std::string& value);
 
-// The build this binary was produced from: kVersionBanner when it carries a
-// changelist/hash, else the build literal "0.1.0".
+// The no-space build this binary was produced from: kVersionBanner sanitized
+// to the session charset, or "0.1.0" when the banner carries no encodable
+// characters.
 std::string SessionBuildId();
 
 // The session start as ISO-8601 UTC from the system clock, e.g.
 // "2026-12-17T12:00:00Z".
 std::string SessionStartUtc();
 
-// One-time session metadata store. The runner hands the metadata in once at
-// boot; FrameLogWriter::FromEnvironment() reads it before writing the header,
-// so the session line lands before the first record. Calling SetSessionMetadata
-// after the writer has already been armed is a no-op (one-time enforcement).
+// One-time session metadata store. SetSessionMetadata publishes the pending
+// metadata once; it does not mark it consumed. TakePendingSessionMetadata
+// returns the pending metadata and marks it consumed, so a second take yields
+// empty metadata and the metadata can only reach the writer once - before the
+// header is written. Calling SetSessionMetadata after TakePendingSessionMetadata
+// has run is a no-op (one-time enforcement).
 void SetSessionMetadata(const FrameLogSessionMetadata& metadata) noexcept;
 FrameLogSessionMetadata TakePendingSessionMetadata() noexcept;
+
+// Test-only: clears the pending metadata and the consumed flag so tests start
+// from a clean state. Not for production use.
+void ResetPendingSessionMetadataForTests() noexcept;
 
 }  // namespace blackwall

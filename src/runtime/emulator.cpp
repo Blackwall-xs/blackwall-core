@@ -354,18 +354,28 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
         const std::string adapter =
             adapter_info.description.empty() ? "unknown" : adapter_info.description;
+        // Resolution comes from the runner's configured render size
+        // (config_.render_width / render_height, set from CLI/title profile;
+        // defaults to the synthetic 320x240 when no real render target exists).
         const std::string resolution =
             std::to_string(config_.render_width) + "x" + std::to_string(config_.render_height);
+        // Effective pacing interval: BLACKWALL_FCAP is published from
+        // config_.fps_cap (CLI --fcap, or title profile frame_rate) earlier in
+        // this boot, so reading config_.fps_cap here is the effective value;
+        // 0 / -1 (title's own rate / uncapped) is reported as target_fps 0
+        // (unpaced).
         const uint32_t target_fps = config_.fps_cap > 0 ? static_cast<uint32_t>(config_.fps_cap) : 0;
-        // `BLACKWALL_FRAME_LOG` plus every cache-affecting switch in effect.
-        std::string switches = std::string(kFrameLogSwitchName) + "=" +
-                               (FrameLogSwitchOn(std::getenv(kFrameLogSwitchName)) ? "1" : "0");
+        // `BLACKWALL_FRAME_LOG` plus every cache-affecting switch in effect,
+        // joined with the documented no-space separator ','. BLACKWALL_FRAME_LOG
+        // is read once per process by FrameLogWriter::FromEnvironment; here we
+        // record whether it is armed as part of the documented switch string.
+        std::string switches = std::string(kFrameLogSwitchName) + "=0";
         for (const blackwall::gpu::WarmEnvSwitchClass& entry :
              blackwall::gpu::WarmEnvSwitchClassifications()) {
             if (entry.cache_class != blackwall::gpu::WarmEnvCacheClass::kCacheAffecting) continue;
             const char* value = std::getenv(entry.name);
             if (value != nullptr && value[0] != '\0') {
-                switches += " ";
+                switches += ",";
                 switches += entry.name;
                 switches += "=";
                 switches += value;

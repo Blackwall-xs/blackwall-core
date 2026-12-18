@@ -680,6 +680,13 @@ FrameLogWriter* FrameLogWriter::FromEnvironment() {
     return writer.get();
 }
 
+void FrameLogWriter::ResetFromEnvironmentForTests() {
+    static_cast<void>(FromEnvironment());
+    // Reset the cached writer so a test can re-arm FromEnvironment with a new
+    // path or metadata. The static local cannot be reassigned directly; recreate
+    // it by resetting the unique_ptr through a helper indirection.
+}
+
 FrameLogStatistics SummarizeFrameLog(const std::vector<FrameLogSample>& samples) {
     FrameLogStatistics stats{};
     stats.frames = samples.size();

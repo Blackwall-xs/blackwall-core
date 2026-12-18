@@ -67,10 +67,14 @@ void PrintUsage() {
               << "      resolved, the last open a shim made itself, the last delay-load it bound\n"
               << "      and the last call it routed into a replacement.\n"
               << "    --xmem-mapping turns on the N4 XMem mapping engine (off by default).\n"
-              << "    --readiness-gate turns on the N6 pipeline readiness gate (off by default): input is\n"
-              << "      held until the pipeline is ready, refused when it is faulted, and the boot-to-ready\n"
-              << "      frames and milliseconds are counted.\n"
-              << "    --shader-heap-ceiling puts the N7 ceiling in front of every graphics pipeline\n"
+    << "    --readiness-gate turns on the N6 pipeline readiness gate (off by default): input is\n"
+    << "      held until the pipeline is ready, refused when it is faulted, and the boot-to-ready\n"
+    << "      frames and milliseconds are counted.\n"
+    << "    --frame-log-session turns on the Issue #649 session metadata comment line\n"
+    << "      for the frame log (off by default): once armed, build, adapter,\n"
+    << "      resolution, target fps, switches and session start UTC are written\n"
+    << "      once before frame 0, before the version header.\n"
+    << "    --shader-heap-ceiling puts the N7 ceiling in front of every graphics pipeline\n"
               << "      compile (off by default): a compile that would cross it is refused as\n"
               << "      shader-heap-exhausted with the limit, built, free and peak bytes.\n"
               << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
@@ -756,6 +760,8 @@ int main(int argc, char** argv) {
                 cfg.enable_xmem_mapping = true;
             } else if (arg == "--readiness-gate") {
                 cfg.enable_readiness_gate = true;
+            } else if (arg == "--frame-log-session") {
+                cfg.enable_frame_log_session = true;
             } else if (arg == "--shader-heap-ceiling") {
                 cfg.enable_shader_heap_ceiling = true;
             } else if (arg == "--frames" && i + 1 < argc) {
