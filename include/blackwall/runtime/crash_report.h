@@ -71,4 +71,62 @@ void SetCrashFaultObserver(CrashFaultObserver observer);
 // Windows structures this answers the context line alone.
 std::string FormatCrashReport(const std::string& context, const void* exception_pointers);
 
+// Issue #624: the crash evidence record and bounded minidump retention.
+//
+// Every crash the fault path dumps also leaves one structured record beside
+// the dump, under the same `<pid>-<tick>-<phase>` stamp:
+//
+//   blackwall-minidump-<pid>-<tick>-<phase>.dmp
+//   blackwall-crash-evidence-<pid>-<tick>-<phase>.json
+//
+// The record is one `blackwall.crash-evidence/1` JSON document: phase (`guest`
+// or `unhandled`), exception code and name, the faulting address with its
+// class (`guest`, `host-module` or `unknown`), module base name and
+// module-relative offset, the raw stack frames, the boot-trace snapshot
+// fields and the names
+// of the BLACKWALL_* switches present at crash time. It carries no title name
+// and no host path: modules are base names and the guest image is
+// `guest-image`. It is written from fixed buffers, so the first-chance path
+// allocates nothing, replaced into place through a temporary name, and is
+// best-effort: a failure to write it never masks the text report.
+//
+// The stamp is wall-clock time (a FILETIME tick, 100 ns units since 1601),
+// not uptime, so a newer crash sorts after every earlier session's files even
+// across a reboot; the group this call just wrote is also exempt from the
+// sweep that follows it.
+//
+// After the write, the dump folder is swept to keep the newest
+// `BLACKWALL_MINIDUMP_KEEP` groups (default 8, clamped to 1..64) and delete
+// the older ones. Only files carrying the runner's exact own names above (and
+// the `<name>.json.tmp` temporary a crashed write can leave) are ever
+// deleted; any other file in the folder is foreign and is left alone.
+inline constexpr const char* kCrashEvidenceSchema = "blackwall.crash-evidence/1";
+inline constexpr unsigned kDefaultMinidumpKeep = 8;
+inline constexpr unsigned kMaxMinidumpKeep = 64;
+inline constexpr unsigned kCrashEvidenceMaxFrames = 16;
+
+// The outcome of one retention sweep, so the caller can log it and a test can
+// hold it against a folder of synthetic files.
+struct CrashRetentionResult {
+    unsigned keep = 0;              // the cap applied
+    unsigned kept_groups = 0;        // distinct dump/evidence stamps kept
+    unsigned removed_dumps = 0;
+    unsigned removed_evidence = 0;
+};
+
+// The retention cap from `BLACKWALL_MINIDUMP_KEEP`: a plain decimal in
+// [1, 64]; absent, empty, non-decimal or zero keeps the default 8, and a
+// larger value is capped at 64. Reads the environment only and allocates
+// nothing, so the fault path can call it.
+unsigned MinidumpKeepFromEnvironment();
+
+// Sweeps `directory`: groups the runner's own dump and evidence files by the
+// `<pid>-<tick>-<phase>` stamp in their names and deletes every group older
+// than the newest `keep`, both files of a group together. `keep` is clamped to
+// [1, 64] and 0 means the default 8. A file whose name is not exactly one of
+// the runner's own (a foreign file, a directory, a name with another shape) is
+// never touched. Windows only; a host without Windows answers the applied cap
+// and removes nothing.
+CrashRetentionResult PruneCrashArtifacts(const char* directory, unsigned keep);
+
 }  // namespace blackwall
