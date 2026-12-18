@@ -494,7 +494,10 @@ private:
     // reports whether the platform accepted it. The destructor uses it to learn
     // whether a frame may still be mapped before it returns that frame to the
     // store, and the frames and the reservations are torn down in that order so
-    // the invariant holds for the whole teardown.
+    // the invariant holds for the whole teardown. Before the destructor drops a
+    // fallback view it copies that page back to the store through
+    // CopyPageToStore; an exact view is already backed by the store section and
+    // is dropped without a copy.
     bool DropPageView(uintptr_t address, bool exact_view) noexcept;
     // Rolls one already-bound page of a failed multi-page bind back: unbinds it
     // and records its frame's fate in *outcome when given, or drops the binding

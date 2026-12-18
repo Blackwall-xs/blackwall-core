@@ -786,16 +786,51 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
     // A page whose platform view the host refused to drop keeps its frame
     // allocated, the same rule the rest of the engine follows: the frame is
     // retained and never reissued, because a second address must not alias it.
+    //
+    // Before a fallback view is dropped, its private page is the only copy of
+    // the frame's bytes, so it is copied back through the same CopyPageToStore
+    // path UnbindPage uses. An exact view maps the store's own section, so the
+    // store already holds its bytes and no copy is made. A page already unbound
+    // is not in pages_ and is never copied twice. The counters are local because
+    // a destructor cannot report; a refused copy is counted, the view is still
+    // dropped, and nothing retries the copy. store_ outlives this body on the
+    // runtime's member order, and a store without usable backing answers an
+    // error status rather than crashing the teardown.
     std::vector<detail::XMemFrameOutcome> outcomes;
     outcomes.reserve(pages_.size());
+    size_t copied_pages = 0;
+    size_t failed_copies = 0;
     for (const auto& page : pages_) {
+        const uintptr_t address = page.first;
+        const Binding binding = page.second;
+        if (!binding.exact_view && binding.pfn != kXMemInvalidPfn) {
+            // Leave the watch before reading the page back, the same order
+            // UnbindPage follows; DropPageView also forgets it before the view
+            // goes, which is a safe no-op for an address already unwatched.
+            store_.ForgetDirtyWatch(reinterpret_cast<void*>(address),
+                                    static_cast<size_t>(kXMemPageBytes));
+            try {
+                const Status copied = store_.CopyPageToStore(
+                    binding.pfn, reinterpret_cast<const void*>(address), kXMemPageBytes);
+                if (copied.ok()) {
+                    metrics_.RecordCopiedBytes(kXMemPageBytes);
+                    ++copied_pages;
+                } else {
+                    ++failed_copies;
+                }
+            } catch (...) {
+                ++failed_copies;
+            }
+        }
         detail::XMemFrameOutcome outcome;
-        outcome.pfn = page.second.pfn;
-        outcome.owned = page.second.owned;
+        outcome.pfn = binding.pfn;
+        outcome.owned = binding.owned;
         outcome.bound = true;
-        outcome.unbound = DropPageView(page.first, page.second.exact_view);
+        outcome.unbound = DropPageView(address, binding.exact_view);
         outcomes.push_back(outcome);
     }
+    (void)copied_pages;
+    (void)failed_copies;
 
     for (const auto& entry : regions_) {
         const uintptr_t base = entry.second.base;

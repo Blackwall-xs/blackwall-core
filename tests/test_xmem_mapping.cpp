@@ -915,6 +915,100 @@ void TestDestructorReturnsOwnedFrames() {
     SX_REQUIRE(store.UsedPageCount() == baseline);
 }
 
+// Issue #637: a fallback page still bound at allocator teardown is copied back
+// to the store before its private view is dropped. The test also covers the
+// other two teardown rules: a page already unbound is not copied a second time,
+// and the copy count is observable through the copied-byte metric.
+void TestDestructorCopiesFallbackPagesToStore() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    std::vector<XMemPfn> pages;
+    SX_REQUIRE(store.AllocatePages(2, pages).ok());
+
+    const uint8_t first_seed = 0x37;
+    const uint8_t second_seed = 0x91;
+    uint64_t before_teardown = 0;
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(true);
+    {
+        XMemVirtualAllocator allocator(store, metrics);
+        void* base = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), 2 * kXMemPageBytes,
+                                     Page64K(), &base)
+                       .ok());
+        SX_REQUIRE(allocator.Map(base, pages).ok());
+        // Both fallback binds copied one page in from the store.
+        SX_REQUIRE(metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount()).bytes_copied_total ==
+                   2 * kXMemPageBytes);
+
+        auto* first = static_cast<uint8_t*>(base);
+        auto* second = first + kXMemPageBytes;
+        FillPattern(first, kXMemPageBytes, first_seed);
+        FillPattern(second, kXMemPageBytes, second_seed);
+
+        // Unbinding the second page copies it back once and removes its binding,
+        // so teardown must not copy it again.
+        SX_REQUIRE(allocator.Unmap(second, kXMemPageBytes).ok());
+        before_teardown =
+            metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount()).bytes_copied_total;
+        SX_REQUIRE(before_teardown == 3 * kXMemPageBytes);
+        SX_REQUIRE(allocator.MappedPageCount() == 1);
+    }
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(false);
+
+    // Exactly the one still-bound fallback page was copied back at teardown.
+    const XMemMetricsSnapshot after = metrics.Snapshot(0, store.UsedPageCount());
+    SX_REQUIRE(after.bytes_copied_total - before_teardown == kXMemPageBytes);
+    SX_REQUIRE(after.bytes_copied_total == 4 * kXMemPageBytes);
+
+    std::vector<uint8_t> readback(kXMemPageBytes);
+    SX_REQUIRE(store.CopyPageFromStore(pages[0], readback.data(), readback.size()).ok());
+    for (size_t i = 0; i < readback.size(); ++i) {
+        SX_REQUIRE(readback[i] == static_cast<uint8_t>(first_seed + i));
+    }
+    SX_REQUIRE(store.CopyPageFromStore(pages[1], readback.data(), readback.size()).ok());
+    for (size_t i = 0; i < readback.size(); ++i) {
+        SX_REQUIRE(readback[i] == static_cast<uint8_t>(second_seed + i));
+    }
+
+    // Map bound caller-owned frames, so they remain the caller's to free.
+    SX_REQUIRE(store.IsAllocated(pages[0]));
+    SX_REQUIRE(store.IsAllocated(pages[1]));
+    SX_REQUIRE(store.FreePages(pages).ok());
+}
+
+// The exact-host-VA path is unchanged: the view is the store's own section, so
+// writes already reach the store and teardown records no copy.
+void TestDestructorLeavesExactHostVaPathUnchanged() {
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(false);
+    if (!XMemVirtualAllocator::ExactHostVaSupported()) {
+        return;
+    }
+
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    std::vector<XMemPfn> pages;
+    SX_REQUIRE(store.AllocatePages(1, pages).ok());
+
+    const uint8_t seed = 0x5C;
+    {
+        XMemVirtualAllocator allocator(store, metrics);
+        void* base = nullptr;
+        SX_REQUIRE(allocator.Reserve(nullptr, kXMemPageBytes, Page64K(), &base).ok());
+        SX_REQUIRE(allocator.Map(base, pages).ok());
+        FillPattern(static_cast<uint8_t*>(base), kXMemPageBytes, seed);
+        SX_REQUIRE(metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount()).bytes_copied_total == 0);
+    }
+
+    // No copy at bind and no copy at teardown on the exact path.
+    SX_REQUIRE(metrics.Snapshot(0, store.UsedPageCount()).bytes_copied_total == 0);
+    std::vector<uint8_t> readback(kXMemPageBytes);
+    SX_REQUIRE(store.CopyPageFromStore(pages[0], readback.data(), readback.size()).ok());
+    for (size_t i = 0; i < readback.size(); ++i) {
+        SX_REQUIRE(readback[i] == static_cast<uint8_t>(seed + i));
+    }
+    SX_REQUIRE(store.FreePages(pages).ok());
+}
+
 void TestMetricsFrames() {
     XMemMetrics metrics;
     metrics.Record(XMemPageOp::Map, 1000);
@@ -1516,6 +1610,8 @@ int main(int argc, char** argv) {
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
         {"reservation-modes", TestReservationModesAndCopyFallback},
         {"destructor-teardown", TestDestructorReturnsOwnedFrames},
+        {"destructor-copies-fallback", TestDestructorCopiesFallbackPagesToStore},
+        {"destructor-exact-path-unchanged", TestDestructorLeavesExactHostVaPathUnchanged},
         {"metrics-frames", TestMetricsFrames},
         {"heap-plan-selection", TestHeapPlanSelection},
         {"rung-table-discrete", TestRungTableOnDiscreteAdapter},

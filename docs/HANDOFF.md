@@ -1,6 +1,6 @@
 # Blackwall — Living Progress & Agent Handoff
 
-Updated: 2026-12-17
+Updated: 2026-12-18
 
 > **Snapshot, not live state.** The commit, PR numbers and percentages below
 > are what the tree looked like at this update. Check `origin/main`, its CI run
@@ -58,6 +58,7 @@ python tools/generate_status.py --check   :: gate G4: artifacts must match a fre
 
 ## 3. Recent Completed Milestones (`feat/xgameruntime-gaps`)
 
+* **Issue #637 (`n/copy-xmem-fallback-page-contents-back-to-the-store-before`):** `XMemVirtualAllocator::~XMemVirtualAllocator` now copies every still-bound fallback page back to the store through the same `CopyPageToStore` path `UnbindPage` uses before dropping the view, records the copied bytes in `XMemMetrics`, and keeps the exact-host-VA path unchanged. Already unbound pages are not copied twice; a refused copy is counted and the teardown continues. Covered by two new functions in `test_xmem_mapping` (also run by `test_xmem_mapping_host`), with a Class C A/B probe on `origin/main` at `18e8022f` showing the control losing the bytes and the head returning the pattern. Baseline stays 207/207 Windows CTest targets and 215 managed targets (no new CTest target).
 * **Tier 1 GDK & Audio/Texture Parity**:
   * `XUser` (`35` exports + 37-slot `{01ACD177}`), `XGameSave` (`27` exports + 33-slot `{704C3F58}`), `XPackage` (`UnregisterPackageInstalled`), `d3d12_xs` `CmdList::FlushPipelineX` (slot `67`/`69`).
   * `InitializeApiImplEx2` + app lifecycle notifications (`RegisterAppStateChangeNotification`, `RegisterAppConstrainedChangeNotification`).
