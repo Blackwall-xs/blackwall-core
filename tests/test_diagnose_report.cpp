@@ -341,6 +341,85 @@ void TestValidatorCallReasonHexPrefix() {
     SX_REQUIRE(FindClass(report, "dxil", "call failed 0x<num>, refused by policy") != nullptr);
 }
 
+// Issue #624: the newest crash evidence record beside the dumps folds into the
+// diagnose document; a malformed record or another schema tag folds nothing.
+void TestCrashEvidenceFolded() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(0xC0000005u);
+    ArtifactSummary artifacts;
+    artifacts.minidumps = 1;
+    artifacts.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"exception\":{\"code\":\"0xc0000005\",\"name\":\"ACCESS_VIOLATION\","
+        "\"thread_id\":9},"
+        "\"fault\":{\"address\":\"0x7ff612345678\",\"address_class\":\"host-module\","
+        "\"module\":\"test_crash_report.exe\",\"module_offset\":\"0x5678\"},"
+        "\"dump_written\":true,\"frames\":[\"test_crash_report.exe+0x5678\"],"
+        "\"boot_trace\":{\"enabled\":false},"
+        "\"switches\":[\"BLACKWALL_AV_TRACE\",\"BLACKWALL_MINIDUMP_DIR\"]}";
+    const DiagnoseReport report = BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.crash_evidence.present);
+    SX_REQUIRE(report.crash_evidence.schema == "blackwall.crash-evidence/1");
+    SX_REQUIRE(report.crash_evidence.phase == "unhandled");
+    SX_REQUIRE(report.crash_evidence.exception_code == "0xc0000005");
+    SX_REQUIRE(report.crash_evidence.exception_name == "ACCESS_VIOLATION");
+    SX_REQUIRE(report.crash_evidence.address_class == "host-module");
+    SX_REQUIRE(report.crash_evidence.module == "test_crash_report.exe");
+    SX_REQUIRE(report.crash_evidence.module_offset == "0x5678");
+    SX_REQUIRE(report.crash_evidence.dump_written);
+    SX_REQUIRE(report.crash_evidence.frames.size() == 1u);
+    SX_REQUIRE(report.crash_evidence.switches.size() == 2u);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"crash_evidence\":{\"present\":true") != std::string::npos);
+    SX_REQUIRE(json.find("blackwall.crash-evidence/1") != std::string::npos);
+    SX_REQUIRE(json.find("\"module\":\"test_crash_report.exe\"") != std::string::npos);
+    SX_REQUIRE(json.find("\"address_class\":\"host-module\"") != std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("## Crash evidence record") != std::string::npos);
+    SX_REQUIRE(markdown.find("test_crash_report.exe") != std::string::npos);
+    SX_REQUIRE(markdown.find("ACCESS_VIOLATION") != std::string::npos);
+
+    // Note 6: a crafted local record with a backtick or a newline cannot break
+    // the Markdown section; the characters are folded to plain single-line text.
+    ArtifactSummary crafted;
+    crafted.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"exception\":{\"code\":\"0xc0000005\",\"name\":\"ACCESS\\nVIOLATION\","
+        "\"thread_id\":9},"
+        "\"fault\":{\"address\":\"0x7ff612345678\",\"address_class\":\"host-module\","
+        "\"module\":\"evil`tick\\nline\",\"module_offset\":\"0x1\"},"
+        "\"dump_written\":true,"
+        "\"switches\":[\"BLACK`WALL\\nX\"]}";
+    const DiagnoseReport crafted_report = BuildDiagnoseReport("", options, outcome, crafted);
+    SX_REQUIRE(crafted_report.crash_evidence.present);
+    const std::string crafted_markdown = FormatDiagnoseMarkdown(crafted_report);
+    SX_REQUIRE(crafted_markdown.find("- Module: `evil'tick line`+0x1") != std::string::npos);
+    SX_REQUIRE(crafted_markdown.find("- Exception: ACCESS VIOLATION (0xc0000005)") !=
+               std::string::npos);
+    SX_REQUIRE(crafted_markdown.find("`BLACK'WALL X`") != std::string::npos);
+
+    // A record that does not parse, or carries another schema tag, folds
+    // nothing and never fails the report.
+    ArtifactSummary malformed;
+    malformed.crash_evidence = "{not json";
+    SX_REQUIRE(!BuildDiagnoseReport("", options, outcome, malformed).crash_evidence.present);
+    ArtifactSummary other_schema;
+    other_schema.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/2\",\"phase\":\"guest\"}";
+    SX_REQUIRE(!BuildDiagnoseReport("", options, outcome, other_schema).crash_evidence.present);
+
+    // No record at all: present false, and the Markdown says so.
+    const DiagnoseReport none = BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+    SX_REQUIRE(!none.crash_evidence.present);
+    SX_REQUIRE(FormatDiagnoseJson(none).find("\"crash_evidence\":{\"present\":false") !=
+               std::string::npos);
+    SX_REQUIRE(FormatDiagnoseMarkdown(none).find("No crash evidence record was found.") !=
+               std::string::npos);
+}
+
 // A timed-out run that still saw a fatal first-chance must not say both that it
 // ended without a terminating fault and that it terminated in one.
 void TestVerdictTimedOutWithFault() {
@@ -370,6 +449,7 @@ int main() {
     TestFaultHostStackFromAvTrace();
     TestValidatorCallReasonHexPrefix();
     TestVerdictTimedOutWithFault();
+    TestCrashEvidenceFolded();
     TestStalledCompileLines();
     return 0;
 }
