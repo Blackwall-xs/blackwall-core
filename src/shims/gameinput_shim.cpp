@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -47,6 +48,10 @@ constexpr int32_t kE_HANDLE = static_cast<int32_t>(0x80070006u);
 constexpr int32_t kE_POINTER = static_cast<int32_t>(0x80004003u);
 constexpr int32_t kE_NOTIMPL = static_cast<int32_t>(0x80004001u);
 constexpr int32_t kGAMEINPUT_E_READING_NOT_FOUND = static_cast<int32_t>(0x838A0002u);
+constexpr int32_t kGAMEINPUT_E_REFERENCE_READING_TOO_OLD = static_cast<int32_t>(0x838A0004u);
+// Issue #749: the bounded ring of COM reading snapshots behind next/previous.
+constexpr size_t kReadingRingCapacity = 64;
+constexpr uint64_t kUnknownDeviceId = 0xFFFFFFFFFFFFFFFFull;
 
 constexpr uint64_t kVirtualGamepadId = 1;
 constexpr uint64_t kVirtualKeyboardId = 2;
@@ -71,6 +76,43 @@ struct ReadingEntry {
     std::vector<uint8_t> raw_report;
 };
 
+// Issue #749: one entry of the bounded COM reading ring. Next-reading and
+// previous-reading walk it, and a reading callback receives a borrowed snapshot
+// of the entry the state change produced.
+struct GiReadingRingEntry {
+    uint64_t snapshot_index = 0;
+    uint64_t device_id = 0;
+    uint32_t input_kind = 0;
+    uint64_t sequence = 0;
+    uint64_t timestamp = 0;
+    GAMEINPUT_GAMEPAD_STATE gamepad{};
+    std::vector<GAMEINPUT_KEY_STATE> keys;
+    GAMEINPUT_MOUSE_STATE mouse{};
+    std::vector<uint8_t> raw_report;
+};
+
+// One row of the callback table behind RegisterReadingCallback,
+// RegisterDeviceCallback and RegisterSystemButtonCallback. StopCallback marks
+// the row stopped; UnregisterCallback removes it.
+enum GiCallbackType : uint32_t {
+    kGiCallbackDevice = 0,
+    kGiCallbackReading = 1,
+    kGiCallbackSystemButton = 2,
+};
+
+struct GiCallbackRecord {
+    uint64_t token = 0;
+    uint32_t type = 0;
+    uintptr_t device = 0;
+    uint32_t input_kind = 0;
+    uint32_t status_filter = 0;
+    uint32_t button_filter = 0;
+    float analog_threshold = 0.0f;
+    uintptr_t context = 0;
+    uintptr_t callback = 0;
+    bool stopped = false;
+};
+
 struct GameInputObject {
     // First field is the COM vtable pointer so real Xbox binaries can call
     // IGameInput methods directly through the pointer returned by GameInputCreate,
@@ -84,6 +126,14 @@ struct GameInputObject {
     std::vector<GAMEINPUT_DEVICE_INFO> devices;
     std::unordered_map<uint64_t, GAMEINPUT_RUMBLE_PARAMS> rumble;
     std::deque<ReadingEntry> history;
+
+    // Issue #749: bounded ring of the most recent COM reading snapshots, the
+    // callback table the device callback shares with reading and system button
+    // registrations, and the last focus policy a title set.
+    std::deque<GiReadingRingEntry> reading_ring;
+    uint64_t next_snapshot_index = 1;
+    std::unordered_map<uint64_t, GiCallbackRecord> callbacks;
+    uint32_t focus_policy = 0;
 
     // State behind the guest-facing readings (IGameInput::GetCurrentReading).
     bool gamepad_injected = false;
@@ -122,6 +172,24 @@ struct GameInputObject {
         if (history.size() > 256) {
             history.pop_front();
         }
+    }
+
+    // A snapshot whose state did not move reuses the newest ring entry of the
+    // same kind and device, so the ring holds one entry per real state change.
+    const GiReadingRingEntry& RecordComReading(const GiReadingRingEntry& candidate) {
+        for (auto it = reading_ring.rbegin(); it != reading_ring.rend(); ++it) {
+            if (it->input_kind != candidate.input_kind || it->device_id != candidate.device_id) continue;
+            if (it->sequence == candidate.sequence) return *it;
+            break;
+        }
+        GiReadingRingEntry entry = candidate;
+        entry.snapshot_index = next_snapshot_index++;
+        entry.timestamp = NowUs();
+        reading_ring.push_back(std::move(entry));
+        if (reading_ring.size() > kReadingRingCapacity) {
+            reading_ring.pop_front();
+        }
+        return reading_ring.back();
     }
 };
 
@@ -176,12 +244,17 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentTimestamp(void* self, uintptr_t, uintptr_
 }
 
 // ---------------------------------------------------------------------------
-// Guest-facing IGameInputDevice and IGameInputReading.
+// Guest-facing IGameInput, IGameInputDevice and IGameInputReading.
 //
-// Slot numbers and layouts come from the console GameInput.dll and from the
-// test title's device callback, not from this repository's flat API:
-//  - device: slot 3 returns a pointer to the device information, slot 4 the
-//    status bits, slot 5 fills a 20-byte battery state; 18 methods in all.
+// Slot numbers and layouts follow the public GameInput.h declaration order,
+// which is also the console's:
+//  - IGameInput: 22 slots (0..21). Reading history is 5 GetNextReading and 6
+//    GetPreviousReading; the callback table is 8 RegisterReadingCallback,
+//    9 RegisterDeviceCallback and 10 RegisterSystemButtonCallback, stopped by
+//    12 StopCallback and removed by 13 UnregisterCallback; 21 SetFocusPolicy.
+//  - device: 22 slots (0..21). Slot 3 returns a pointer to the device
+//    information, slot 4 the status bits, slot 5 fills a 20-byte battery state
+//    and slot 21 releases exclusive raw access.
 //  - reading: slots 3..24 follow the public GameInput.h order: slot 14 counts
 //    the keys a keyboard reading carries, slot 15 copies them, slot 16 copies
 //    the 40-byte mouse state, and slot 22 copies the 28-byte gamepad state and
@@ -246,6 +319,9 @@ struct GiReadingProxy {
     uint64_t device_id = 0;
     uint64_t sequence = 0;
     uint64_t timestamp = 0;
+    // Issue #749: the ring entry this reading was copied from, which is what
+    // next-reading and previous-reading walk from.
+    uint64_t snapshot_index = 0;
     GAMEINPUT_GAMEPAD_STATE gamepad{};
     std::vector<GAMEINPUT_KEY_STATE> keys;
     GAMEINPUT_MOUSE_STATE mouse{};
@@ -361,7 +437,7 @@ intptr_t BLACKWALL_GI_CALL DevSetRumbleState(void*, uintptr_t params, uintptr_t,
     return 0;
 }
 
-// The public IGameInputDevice slot names for the 21-slot table this shim
+// The public IGameInputDevice slot names for the 22-slot table this shim
 // installs. An unsupported method answers the named E_NOTIMPL refusal and bumps
 // the process-wide refusal counter so a run can say how often it was asked.
 constexpr const char* kDeviceSlotNames[] = {
@@ -383,10 +459,11 @@ constexpr const char* kDeviceSlotNames[] = {
     "SendRawDeviceOutputWithResponse",
     "ExecuteRawDeviceIoControl",
     "AcquireExclusiveRawDeviceAccess",
+    "ReleaseExclusiveRawDeviceAccess",
 };
 
 const char* DeviceSlotName(int slot) {
-    return slot >= 3 && slot <= 20 ? kDeviceSlotNames[slot - 3] : "unknown";
+    return slot >= 3 && slot <= 21 ? kDeviceSlotNames[slot - 3] : "unknown";
 }
 
 std::atomic<uint64_t> g_device_refusals{0};
@@ -439,13 +516,22 @@ intptr_t BLACKWALL_GI_CALL DevAcquireExclusiveRawDeviceAccess(void*, uintptr_t, 
     return 0;
 }
 
+// Issue #749: exclusive raw access is never acquired, so the void release the
+// public device table ends with is accepted and traced.
+intptr_t BLACKWALL_GI_CALL DevReleaseExclusiveRawDeviceAccess(void*, uintptr_t, uintptr_t, uintptr_t) {
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInputDevice::ReleaseExclusiveRawDeviceAccess (slot 21)\n";
+    }
+    return 0;
+}
+
 template <size_t... Is>
 constexpr std::array<GiComFn, sizeof...(Is) + 3> MakeDeviceVtable(std::index_sequence<Is...>) {
     return {&DevQueryInterface, &DevAddRef, &DevRelease, &DevTracedSlot<static_cast<int>(Is + 3)>...};
 }
 
-std::array<GiComFn, 21> BuildDeviceVtable() {
-    auto vtbl = MakeDeviceVtable(std::make_index_sequence<18>{});
+std::array<GiComFn, 22> BuildDeviceVtable() {
+    auto vtbl = MakeDeviceVtable(std::make_index_sequence<19>{});
     vtbl[3] = &DevGetDeviceInfo;
     vtbl[4] = &DevGetDeviceStatus;
     vtbl[5] = &DevGetBatteryState;
@@ -456,6 +542,7 @@ std::array<GiComFn, 21> BuildDeviceVtable() {
     vtbl[12] = &DevSendInputSynchronizationHint;
     vtbl[13] = &DevPowerOff;
     vtbl[20] = &DevAcquireExclusiveRawDeviceAccess;
+    vtbl[21] = &DevReleaseExclusiveRawDeviceAccess;
     return vtbl;
 }
 
@@ -824,20 +911,41 @@ intptr_t BLACKWALL_GI_CALL ReadGetUiNavigationState(void* self, uintptr_t out_st
     return 1;
 }
 
-// Every remaining reading method returns a count or a bool: zero means "this
-// reading has none of that".
+// Issue #749: the reading slots the offline snapshot has no data for (touch,
+// motion and the unidentified console-only slots 25..28) answer 0 through a
+// named, counted refusal instead of a generic traced stub.
+constexpr const char* kReadingSlotNames[] = {
+    "GetInputKind",           "GetSequenceNumber",       "GetTimestamp",
+    "GetDevice",              "GetRawReport",            "GetControllerAxisCount",
+    "GetControllerAxisState", "GetControllerButtonCount", "GetControllerButtonState",
+    "GetControllerSwitchCount", "GetControllerSwitchState", "GetKeyCount",
+    "GetKeyState",            "GetMouseState",           "GetTouchCount",
+    "GetTouchState",          "GetMotionState",          "GetArcadeStickState",
+    "GetFlightStickState",    "GetGamepadState",         "GetRacingWheelState",
+    "GetUiNavigationState",
+};
+
+const char* ReadingSlotName(int slot) {
+    if (slot >= 3 && slot <= 24) return kReadingSlotNames[slot - 3];
+    return "ConsoleOnlySlot";
+}
+
+std::atomic<uint64_t> g_reading_refusals{0};
+
 template <int Slot>
-intptr_t BLACKWALL_GI_CALL ReadEmptySlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GI_CALL ReadNamedRefusalSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    const uint64_t count = g_reading_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
     if (GameInputTraceEnabled()) {
-        std::cerr << "[Blackwall][GameInput] reading::vtable[" << Slot << "](a1=0x" << std::hex << a1 << ", a2=0x"
-                  << a2 << ", a3=0x" << a3 << std::dec << ") -> 0" << std::endl;
+        std::cerr << "[Blackwall][GameInput] IGameInputReading::" << ReadingSlotName(Slot) << " (slot " << Slot
+                  << ", a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec
+                  << ") -> 0 (#" << count << ")\n";
     }
     return 0;
 }
 
 template <size_t... Is>
 constexpr std::array<GiComFn, sizeof...(Is) + 3> MakeReadingVtable(std::index_sequence<Is...>) {
-    return {&ReadQueryInterface, &ReadAddRef, &ReadRelease, &ReadEmptySlot<static_cast<int>(Is + 3)>...};
+    return {&ReadQueryInterface, &ReadAddRef, &ReadRelease, &ReadNamedRefusalSlot<static_cast<int>(Is + 3)>...};
 }
 
 std::array<GiComFn, 29> BuildReadingVtable() {
@@ -865,6 +973,144 @@ std::array<GiComFn, 29> BuildReadingVtable() {
 }
 
 const auto kGiReadingVtbl = BuildReadingVtable();
+
+// ---------------------------------------------------------------------------
+// Issue #749: reading history, reading callbacks and the shared callback table.
+// ---------------------------------------------------------------------------
+
+uintptr_t DevicePointerForId(uint64_t device_id) {
+    if (device_id == kVirtualKeyboardId) return reinterpret_cast<uintptr_t>(&VirtualKeyboard());
+    if (device_id == kVirtualMouseId) return reinterpret_cast<uintptr_t>(&VirtualMouse());
+    if (device_id == kVirtualGamepadId) return reinterpret_cast<uintptr_t>(&VirtualGamepad());
+    return 0;
+}
+
+// A device pointer filter of zero means "any device"; a pointer that is not one
+// of the virtual devices matches no reading.
+uint64_t DeviceIdForPointer(uintptr_t device) {
+    if (device == 0) return 0;
+    if (device == reinterpret_cast<uintptr_t>(&VirtualGamepad())) return kVirtualGamepadId;
+    if (device == reinterpret_cast<uintptr_t>(&VirtualKeyboard())) return kVirtualKeyboardId;
+    if (device == reinterpret_cast<uintptr_t>(&VirtualMouse())) return kVirtualMouseId;
+    return kUnknownDeviceId;
+}
+
+// A gamepad snapshot carries the controller axis, button and switch kinds too,
+// so a callback or history filter naming any of them matches a gamepad reading.
+uint32_t ReadingKindMask(uint32_t input_kind) {
+    if ((input_kind & GAMEINPUT_KIND_GAMEPAD) != 0) {
+        return GAMEINPUT_KIND_GAMEPAD | GAMEINPUT_KIND_CONTROLLER_AXIS | GAMEINPUT_KIND_CONTROLLER_BUTTON |
+               GAMEINPUT_KIND_CONTROLLER_SWITCH;
+    }
+    return input_kind;
+}
+
+bool ReadingKindMatches(uint32_t filter, uint32_t input_kind) {
+    return filter == 0 || (ReadingKindMask(input_kind) & filter) != 0;
+}
+
+GiReadingProxy* CloneReadingProxy(const GiReadingProxy& source) {
+    auto* reading = new (std::nothrow) GiReadingProxy();
+    if (!reading) return nullptr;
+    reading->lpVtbl = kGiReadingVtbl.data();
+    reading->input_kind = source.input_kind;
+    reading->device_id = source.device_id;
+    reading->sequence = source.sequence;
+    reading->timestamp = source.timestamp;
+    reading->snapshot_index = source.snapshot_index;
+    reading->gamepad = source.gamepad;
+    reading->keys = source.keys;
+    reading->mouse = source.mouse;
+    reading->raw_report = source.raw_report;
+    return reading;
+}
+
+GiReadingProxy* ReadingFromRingEntry(const GiReadingRingEntry& entry) {
+    GiReadingProxy source;
+    source.input_kind = entry.input_kind;
+    source.device_id = entry.device_id;
+    source.sequence = entry.sequence;
+    source.timestamp = entry.timestamp;
+    source.snapshot_index = entry.snapshot_index;
+    source.gamepad = entry.gamepad;
+    source.keys = entry.keys;
+    source.mouse = entry.mouse;
+    source.raw_report = entry.raw_report;
+    return CloneReadingProxy(source);
+}
+
+typedef void (BLACKWALL_GI_CALL* GiReadingCallbackFn)(uint64_t token, void* context, void* reading,
+                                                     bool has_overrun);
+
+// The analog threshold filters a gamepad change: a change of buttons fires it,
+// and an axis-only change fires it only when some axis moved at least the
+// threshold away from the previous snapshot of the same kind.
+bool ReadingChangeExceedsThreshold(GameInputObject* obj, const GiReadingProxy* changed, float threshold) {
+    if (changed->input_kind != GAMEINPUT_KIND_GAMEPAD || threshold <= 0.0f) return true;
+    GAMEINPUT_GAMEPAD_STATE previous{};
+    bool have_previous = false;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        for (auto it = obj->reading_ring.rbegin(); it != obj->reading_ring.rend(); ++it) {
+            if (it->snapshot_index >= changed->snapshot_index) continue;
+            if (it->input_kind == changed->input_kind && it->device_id == changed->device_id) {
+                previous = it->gamepad;
+                have_previous = true;
+                break;
+            }
+        }
+    }
+    if (!have_previous) return true;
+    if (previous.Buttons != changed->gamepad.Buttons) return true;
+    const float now_axes[] = {changed->gamepad.LeftTrigger,       changed->gamepad.RightTrigger,
+                              changed->gamepad.LeftThumbstickX,    changed->gamepad.LeftThumbstickY,
+                              changed->gamepad.RightThumbstickX,   changed->gamepad.RightThumbstickY};
+    const float was_axes[] = {previous.LeftTrigger,        previous.RightTrigger,
+                              previous.LeftThumbstickX,    previous.LeftThumbstickY,
+                              previous.RightThumbstickX,   previous.RightThumbstickY};
+    for (size_t i = 0; i < std::size(now_axes); ++i) {
+        if (std::fabs(now_axes[i] - was_axes[i]) >= threshold) return true;
+    }
+    return false;
+}
+
+// Fires every active reading callback whose device and kind filter match the
+// snapshot a state change produced. The title runs with the object lock
+// dropped on a reading of its own, and the lent reference is taken back after
+// the call; the callback may stop or unregister itself.
+void NotifyReadingCallbacks(GameInputObject* obj, const GiReadingProxy* changed, uintptr_t device_ptr) {
+    std::vector<GiCallbackRecord> matches;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        for (const auto& kv : obj->callbacks) {
+            const GiCallbackRecord& reg = kv.second;
+            if (reg.stopped || reg.type != kGiCallbackReading || reg.callback == 0) continue;
+            if (reg.device != 0 && reg.device != device_ptr) continue;
+            if (!ReadingKindMatches(reg.input_kind, changed->input_kind)) continue;
+            matches.push_back(reg);
+        }
+    }
+    for (const GiCallbackRecord& reg : matches) {
+        if (!ReadingChangeExceedsThreshold(obj, changed, reg.analog_threshold)) continue;
+        bool active = false;
+        {
+            std::lock_guard<std::mutex> lk(obj->mu);
+            const auto it = obj->callbacks.find(reg.token);
+            active = it != obj->callbacks.end() && !it->second.stopped;
+        }
+        if (!active) continue;
+        GiReadingProxy* callback_reading = CloneReadingProxy(*changed);
+        if (!callback_reading) continue;
+        if (GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::reading callback tok=" << reg.token
+                      << " kind=0x" << std::hex << changed->input_kind << std::dec
+                      << " seq=" << changed->sequence << "\n";
+        }
+        reinterpret_cast<GiReadingCallbackFn>(reg.callback)(reg.token, reinterpret_cast<void*>(reg.context),
+                                                           callback_reading, false);
+        ReadRelease(callback_reading, 0, 0, 0);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Host input for the virtual gamepad, in this order of precedence:
@@ -1144,7 +1390,15 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
         }
         reading->gamepad = now;
         reading->sequence = obj->gamepad_sequence;
-        reading->timestamp = obj->NowUs();
+        GiReadingRingEntry entry;
+        entry.input_kind = reading->input_kind;
+        entry.device_id = reading->device_id;
+        entry.sequence = reading->sequence;
+        entry.gamepad = reading->gamepad;
+        entry.raw_report = reading->raw_report;
+        const GiReadingRingEntry& recorded = obj->RecordComReading(entry);
+        reading->timestamp = recorded.timestamp;
+        reading->snapshot_index = recorded.snapshot_index;
         if (changed && GameInputTraceEnabled()) {
             std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: gamepad buttons=0x" << std::hex
                       << reading->gamepad.Buttons << std::dec << " seq=" << reading->sequence << "\n";
@@ -1161,7 +1415,15 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
             state_changed = true;
         }
         reading->sequence = obj->keyboard_sequence;
-        reading->timestamp = obj->NowUs();
+        GiReadingRingEntry entry;
+        entry.input_kind = reading->input_kind;
+        entry.device_id = reading->device_id;
+        entry.sequence = reading->sequence;
+        entry.keys = reading->keys;
+        entry.mouse = reading->mouse;
+        const GiReadingRingEntry& recorded = obj->RecordComReading(entry);
+        reading->timestamp = recorded.timestamp;
+        reading->snapshot_index = recorded.snapshot_index;
         if (changed && GameInputTraceEnabled()) {
             std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: keyboard keys="
                       << reading->keys.size() << " seq=" << reading->sequence << "\n";
@@ -1179,7 +1441,14 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
             state_changed = true;
         }
         reading->sequence = obj->mouse_sequence;
-        reading->timestamp = obj->NowUs();
+        GiReadingRingEntry entry;
+        entry.input_kind = reading->input_kind;
+        entry.device_id = reading->device_id;
+        entry.sequence = reading->sequence;
+        entry.mouse = reading->mouse;
+        const GiReadingRingEntry& recorded = obj->RecordComReading(entry);
+        reading->timestamp = recorded.timestamp;
+        reading->snapshot_index = recorded.snapshot_index;
         if (changed && GameInputTraceEnabled()) {
             std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: mouse buttons=0x" << std::hex
                       << reading->mouse.Buttons << std::dec << " pos=" << reading->mouse.PositionX << ","
@@ -1199,8 +1468,74 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
         blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Mouse, state_changed,
                                                    reading->sequence, reading->mouse.Buttons);
     }
+    // Issue #749: a state change is delivered to the reading callbacks on the
+    // same snapshot, after the ring entry is recorded.
+    if (state_changed) {
+        NotifyReadingCallbacks(obj, reading, DevicePointerForId(reading->device_id));
+    }
     *out = reading;
     return kS_OK;
+}
+
+// IGameInput::GetNextReading (vtable[5]) and GetPreviousReading (vtable[6]):
+// walk the bounded ring of reading snapshots from a reference reading, for the
+// first snapshot after (or before) it whose kind and device match the filter.
+intptr_t WalkReadingRing(void* self, uintptr_t reference, uint32_t input_kind, uintptr_t device,
+                         uintptr_t ppReading, bool forward) {
+    auto* obj = static_cast<GameInputObject*>(self);
+    auto** out = reinterpret_cast<void**>(ppReading);
+    if (!obj || !out || reference < 0x10000) return kE_INVALIDARG;
+    *out = nullptr;
+    const auto* ref = reinterpret_cast<const GiReadingProxy*>(reference);
+    const uint64_t device_id = DeviceIdForPointer(device);
+    GiReadingProxy* answer = nullptr;
+    bool found_reference = false;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        const size_t count = obj->reading_ring.size();
+        for (size_t step = 0; step < count; ++step) {
+            const GiReadingRingEntry& entry = forward ? obj->reading_ring[step] : obj->reading_ring[count - 1 - step];
+            if (!found_reference) {
+                found_reference = entry.snapshot_index == ref->snapshot_index;
+                continue;
+            }
+            if (device_id == kUnknownDeviceId) continue;
+            if (device_id != 0 && entry.device_id != device_id) continue;
+            if (!ReadingKindMatches(input_kind, entry.input_kind)) continue;
+            answer = ReadingFromRingEntry(entry);
+            break;
+        }
+    }
+    const char* verb = forward ? "GetNextReading" : "GetPreviousReading";
+    if (!found_reference) {
+        if (GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::" << verb << " -> GAMEINPUT_E_REFERENCE_READING_TOO_OLD\n";
+        }
+        return kGAMEINPUT_E_REFERENCE_READING_TOO_OLD;
+    }
+    if (!answer) {
+        if (GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::" << verb << "(kind=0x" << std::hex << input_kind
+                      << std::dec << ") -> GAMEINPUT_E_READING_NOT_FOUND\n";
+        }
+        return kGAMEINPUT_E_READING_NOT_FOUND;
+    }
+    *out = answer;
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::" << verb << "(kind=0x" << std::hex << input_kind
+                  << std::dec << ") -> S_OK (seq=" << answer->sequence << ")\n";
+    }
+    return kS_OK;
+}
+
+intptr_t BLACKWALL_GI_CALL GiGetNextReading(
+    void* self, uintptr_t reference, uint32_t input_kind, uintptr_t device, uintptr_t ppReading) {
+    return WalkReadingRing(self, reference, input_kind, device, ppReading, true);
+}
+
+intptr_t BLACKWALL_GI_CALL GiGetPreviousReading(
+    void* self, uintptr_t reference, uint32_t input_kind, uintptr_t device, uintptr_t ppReading) {
+    return WalkReadingRing(self, reference, input_kind, device, ppReading, false);
 }
 
 // IGameInput::RegisterDeviceCallback (vtable[9] / +0x48):
@@ -1223,10 +1558,25 @@ intptr_t BLACKWALL_GI_CALL GiRegisterDeviceCallback(
                   << ", enum=" << std::dec << static_cast<uint32_t>(enum_kind) << ", context=0x" << std::hex
                   << context << ", callback=0x" << callback_fn << std::dec << ") -> S_OK (tok=" << tok << ")\n";
     }
+    // Issue #749: the registration joins the shared callback table so
+    // StopCallback and UnregisterCallback reach it on the same shape as the
+    // reading and system button callbacks.
+    if (obj && callback_fn) {
+        GiCallbackRecord reg;
+        reg.token = tok;
+        reg.type = kGiCallbackDevice;
+        reg.device = device;
+        reg.input_kind = static_cast<uint32_t>(input_filter);
+        reg.status_filter = static_cast<uint32_t>(status_filter);
+        reg.context = context;
+        reg.callback = callback_fn;
+        std::lock_guard<std::mutex> lk(obj->mu);
+        obj->callbacks[tok] = reg;
+    }
     // Every virtual device is always connected, so an enumerating registration
     // reports each one the filter matches, before returning (the title asks for
-    // blocking enumeration). None of them ever disconnects: nothing is kept for
-    // later.
+    // blocking enumeration). None of them ever disconnects, so no later device
+    // callbacks exist to fire.
     using DeviceCallback = void (BLACKWALL_GI_CALL*)(uint64_t token, void* context, void* device, uint64_t timestamp,
                                                      uint32_t current_status, uint32_t previous_status);
     const uint32_t filter_kind = static_cast<uint32_t>(input_filter);
@@ -1244,21 +1594,119 @@ intptr_t BLACKWALL_GI_CALL GiRegisterDeviceCallback(
     return kS_OK;
 }
 
-intptr_t BLACKWALL_GI_CALL GiStopCallback(void* /*self*/, uintptr_t tok, uintptr_t, uintptr_t) {
+// Adds a registration to the shared callback table and answers its token.
+uint64_t StoreCallback(GameInputObject* obj, GiCallbackRecord reg, uintptr_t out_token_ptr) {
+    const uint64_t tok = obj->next_callback_token.fetch_add(1, std::memory_order_relaxed);
+    reg.token = tok;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        obj->callbacks[tok] = reg;
+    }
+    if (out_token_ptr) *reinterpret_cast<uint64_t*>(out_token_ptr) = tok;
+    return tok;
+}
+
+// IGameInput::RegisterReadingCallback (vtable[8]):
+//   HRESULT RegisterReadingCallback(
+//       IGameInputDevice* device, GameInputKind inputKind, float analogThreshold,
+//       void* context, GameInputReadingCallback callbackFunc,
+//       GameInputCallbackToken* callbackToken);
+intptr_t BLACKWALL_GI_CALL GiRegisterReadingCallback(
+    void* self, uintptr_t device, uint32_t input_filter, float analog_threshold, uintptr_t context,
+    uintptr_t callback_fn, uintptr_t out_token_ptr) {
+    auto* obj = static_cast<GameInputObject*>(self);
+    if (!obj || !callback_fn) {
+        if (out_token_ptr) *reinterpret_cast<uint64_t*>(out_token_ptr) = 0;
+        return kE_INVALIDARG;
+    }
+    GiCallbackRecord reg;
+    reg.type = kGiCallbackReading;
+    reg.device = device;
+    reg.input_kind = input_filter;
+    reg.analog_threshold = analog_threshold > 0.0f ? analog_threshold : 0.0f;
+    reg.context = context;
+    reg.callback = callback_fn;
+    const uint64_t tok = StoreCallback(obj, reg, out_token_ptr);
     if (GameInputTraceEnabled()) {
-        std::cerr << "[Blackwall][GameInput] IGameInput::StopCallback(tok=" << tok << ")\n";
+        std::cerr << "[Blackwall][GameInput] IGameInput::RegisterReadingCallback(kind=0x" << std::hex
+                  << input_filter << std::dec << ", threshold=" << analog_threshold << ", tok=" << tok
+                  << ") -> S_OK\n";
+    }
+    return kS_OK;
+}
+
+// IGameInput::RegisterSystemButtonCallback (vtable[10]):
+//   HRESULT RegisterSystemButtonCallback(
+//       IGameInputDevice* device, GameInputSystemButtons buttonFilter,
+//       void* context, GameInputSystemButtonCallback callbackFunc,
+//       GameInputCallbackToken* callbackToken);
+// The virtual gamepad carries no Guide or Share button, so the registration is
+// kept in the callback table and no state change can fire it.
+intptr_t BLACKWALL_GI_CALL GiRegisterSystemButtonCallback(
+    void* self, uintptr_t device, uint32_t button_filter, uintptr_t context, uintptr_t callback_fn,
+    uintptr_t out_token_ptr) {
+    auto* obj = static_cast<GameInputObject*>(self);
+    if (!obj || !callback_fn) {
+        if (out_token_ptr) *reinterpret_cast<uint64_t*>(out_token_ptr) = 0;
+        return kE_INVALIDARG;
+    }
+    GiCallbackRecord reg;
+    reg.type = kGiCallbackSystemButton;
+    reg.device = device;
+    reg.button_filter = button_filter;
+    reg.context = context;
+    reg.callback = callback_fn;
+    const uint64_t tok = StoreCallback(obj, reg, out_token_ptr);
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::RegisterSystemButtonCallback(buttons=0x" << std::hex
+                  << button_filter << std::dec << ", tok=" << tok << ") -> S_OK\n";
+    }
+    return kS_OK;
+}
+
+// IGameInput::StopCallback (vtable[12], void): the registration stays in the
+// table and stops being delivered.
+intptr_t BLACKWALL_GI_CALL GiStopCallback(void* self, uintptr_t tok, uintptr_t, uintptr_t) {
+    auto* obj = static_cast<GameInputObject*>(self);
+    bool stopped = false;
+    if (obj) {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        const auto it = obj->callbacks.find(tok);
+        if (it != obj->callbacks.end()) {
+            it->second.stopped = true;
+            stopped = true;
+        }
+    }
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::StopCallback(tok=" << tok
+                  << ") -> " << (stopped ? "stopped" : "unknown token") << "\n";
     }
     return 0;
 }
 
-intptr_t BLACKWALL_GI_CALL GiUnregisterCallback(void* /*self*/, uintptr_t tok, uintptr_t, uintptr_t) {
-    if (GameInputTraceEnabled()) {
-        std::cerr << "[Blackwall][GameInput] IGameInput::UnregisterCallback(tok=" << tok << ") -> true\n";
+// IGameInput::UnregisterCallback (vtable[13], bool): true when a registration
+// was removed. Delivery is synchronous, so there is no in-flight callback to
+// wait for and the timeout is not spent.
+intptr_t BLACKWALL_GI_CALL GiUnregisterCallback(void* self, uintptr_t tok, uintptr_t timeout_us, uintptr_t) {
+    auto* obj = static_cast<GameInputObject*>(self);
+    bool removed = false;
+    if (obj) {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        removed = obj->callbacks.erase(tok) != 0;
     }
-    return 1;
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::UnregisterCallback(tok=" << tok
+                  << ", timeout=" << timeout_us << ") -> " << (removed ? "true" : "false") << "\n";
+    }
+    return removed ? 1 : 0;
 }
 
-intptr_t BLACKWALL_GI_CALL GiSetFocusPolicy(void* /*self*/, uintptr_t policy, uintptr_t, uintptr_t) {
+intptr_t BLACKWALL_GI_CALL GiSetFocusPolicy(void* self, uintptr_t policy, uintptr_t, uintptr_t) {
+    auto* obj = static_cast<GameInputObject*>(self);
+    if (obj) {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        obj->focus_policy = static_cast<uint32_t>(policy);
+    }
     if (GameInputTraceEnabled()) {
         std::cerr << "[Blackwall][GameInput] IGameInput::SetFocusPolicy(0x"
                   << std::hex << policy << std::dec << ")\n";
@@ -1266,12 +1714,31 @@ intptr_t BLACKWALL_GI_CALL GiSetFocusPolicy(void* /*self*/, uintptr_t policy, ui
     return 0;
 }
 
+// Issue #749: every IGameInput slot the offline model does not serve answers a
+// named, counted E_NOTIMPL refusal.
+constexpr const char* kIGameInputSlotNames[] = {
+    "GetCurrentTimestamp",           "GetCurrentReading",          "GetNextReading",
+    "GetPreviousReading",            "GetTemporalReading",         "RegisterReadingCallback",
+    "RegisterDeviceCallback",        "RegisterSystemButtonCallback", "RegisterKeyboardLayoutCallback",
+    "StopCallback",                  "UnregisterCallback",         "CreateDispatcher",
+    "CreateAggregateDevice",         "FindDeviceFromId",           "FindDeviceFromObject",
+    "FindDeviceFromPlatformHandle",  "FindDeviceFromPlatformString", "EnableOemDeviceSupport",
+    "SetFocusPolicy",
+};
+
+const char* IGameInputSlotName(int slot) {
+    return slot >= 3 && slot <= 21 ? kIGameInputSlotNames[slot - 3] : "unknown";
+}
+
+std::atomic<uint64_t> g_gameinput_refusals{0};
+
 template <int Slot>
-intptr_t BLACKWALL_GI_CALL GiTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+intptr_t BLACKWALL_GI_CALL GiNamedRefusalSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    const uint64_t count = g_gameinput_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
     if (GameInputTraceEnabled()) {
-        std::cerr << "[Blackwall][GameInput] IGameInput::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
+        std::cerr << "[Blackwall][GameInput] IGameInput::" << IGameInputSlotName(Slot) << " (slot " << Slot
+                  << ", a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec
+                  << ") -> E_NOTIMPL (#" << count << ")\n";
     }
     return kE_NOTIMPL;
 }
@@ -1282,18 +1749,22 @@ constexpr std::array<GiComFn, sizeof...(Is) + 3> MakeGiVtable(std::index_sequenc
         &GiQueryInterface,
         &GiAddRef,
         &GiRelease,
-        &GiTracedSlot<static_cast<int>(Is + 3)>...,
+        &GiNamedRefusalSlot<static_cast<int>(Is + 3)>...,
     };
 }
 
-std::array<GiComFn, 32> BuildGiVtable() {
-    auto vtbl = MakeGiVtable(std::make_index_sequence<29>{});
+std::array<GiComFn, 22> BuildGiVtable() {
+    auto vtbl = MakeGiVtable(std::make_index_sequence<19>{});
     vtbl[3] = &GiGetCurrentTimestamp;
     vtbl[4] = &GiGetCurrentReading;
+    vtbl[5] = reinterpret_cast<GiComFn>(&GiGetNextReading);
+    vtbl[6] = reinterpret_cast<GiComFn>(&GiGetPreviousReading);
+    vtbl[8] = reinterpret_cast<GiComFn>(&GiRegisterReadingCallback);
     vtbl[9] = reinterpret_cast<GiComFn>(&GiRegisterDeviceCallback);
-    vtbl[13] = &GiStopCallback;
-    vtbl[14] = &GiUnregisterCallback;
-    vtbl[22] = &GiSetFocusPolicy;
+    vtbl[10] = reinterpret_cast<GiComFn>(&GiRegisterSystemButtonCallback);
+    vtbl[12] = &GiStopCallback;
+    vtbl[13] = &GiUnregisterCallback;
+    vtbl[21] = &GiSetFocusPolicy;
     return vtbl;
 }
 

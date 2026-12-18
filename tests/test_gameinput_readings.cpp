@@ -75,25 +75,40 @@ constexpr int kReadGetControllerButtonCount = 10;
 constexpr int kReadGetControllerButtonState = 11;
 constexpr int kReadGetControllerSwitchCount = 12;
 constexpr int kReadGetControllerSwitchState = 13;
+constexpr int kReadGetTouchCount = 17;
+constexpr int kReadGetTouchState = 18;
+constexpr int kReadGetMotionState = 19;
 constexpr int kReadGetArcadeStickState = 20;
 constexpr int kReadGetFlightStickState = 21;
 constexpr int kReadGetGamepadState = 22;
 constexpr int kReadGetRacingWheelState = 23;
 constexpr int kReadGetUiNavigationState = 24;
+constexpr int kGiGetNextReading = 5;
+constexpr int kGiGetPreviousReading = 6;
 constexpr int kDevRelease = 2;
+constexpr int kDevGetDeviceInfo = 3;
+constexpr int kDevGetDeviceStatus = 4;
+constexpr int kDevGetBatteryState = 5;
 constexpr int kDevCreateForceFeedbackEffect = 6;
 constexpr int kDevIsForceFeedbackMotorPoweredOn = 7;
 constexpr int kDevSetForceFeedbackMotorGain = 8;
 constexpr int kDevSetHapticMotorState = 9;
+constexpr int kDevSetRumbleState = 10;
 constexpr int kDevSetInputSynchronizationState = 11;
 constexpr int kDevSendInputSynchronizationHint = 12;
 constexpr int kDevPowerOff = 13;
 constexpr int kDevCreateRawDeviceReport = 14;
+constexpr int kDevGetRawDeviceFeature = 15;
+constexpr int kDevSetRawDeviceFeature = 16;
+constexpr int kDevSendRawDeviceOutput = 17;
+constexpr int kDevSendRawDeviceOutputWithResponse = 18;
 constexpr int kDevExecuteRawDeviceIoControl = 19;
 constexpr int kDevAcquireExclusiveRawDeviceAccess = 20;
+constexpr int kDevReleaseExclusiveRawDeviceAccess = 21;
 
 constexpr intptr_t kE_NOTIMPL = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 constexpr intptr_t kE_INVALIDARG = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
+constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0002u));
 
 constexpr uint32_t kGamepadButtonBits[GAMEINPUT_CONTROLLER_BUTTON_COUNT] = {
     GAMEINPUT_GAMEPAD_MENU,
@@ -216,6 +231,15 @@ void TestSyntheticDualShock4Reading() {
     CHECK_EQ(Call(reading, kReadGetControllerSwitchState, uintptr_t{1}, &switch_position), intptr_t{1});
     CHECK_EQ(switch_position, static_cast<int32_t>(GAMEINPUT_SWITCH_RIGHT));
 
+    // The touch, motion and console-only reading slots answer 0 through the
+    // named counted refusal on a reading that carries none of them.
+    CHECK_EQ(Call(reading, kReadGetTouchCount), intptr_t{0});
+    uint8_t touch_buffer[64] = {};
+    CHECK_EQ(Call(reading, kReadGetTouchState, uintptr_t{1}, touch_buffer), intptr_t{0});
+    CHECK_EQ(Call(reading, kReadGetMotionState, touch_buffer), intptr_t{0});
+    CHECK_EQ(Call(reading, 25), intptr_t{0});
+    CHECK_EQ(Call(reading, 28), intptr_t{0});
+
     // Unpowered per-kind getters answer false.
     GAMEINPUT_ARCADE_STICK_STATE arcade{};
     GAMEINPUT_FLIGHT_STICK_STATE flight{};
@@ -303,10 +327,143 @@ void TestSyntheticDualShock4Reading() {
     CHECK_EQ(GameInputDestroy(gi), 0);
 }
 
+// Issue #749: sweep every slot of the IGameInputDevice table. Each slot must
+// answer a non-refusal value or the named counted E_NOTIMPL refusal; slot 21
+// (ReleaseExclusiveRawDeviceAccess) exists on the public table and previously
+// fell off the end of the 21-slot shim vtable.
+void TestDeviceSlotSweep() {
+    uint64_t gi = 0;
+    CHECK_EQ(GameInputCreate(&gi), 0);
+    void* input = reinterpret_cast<void*>(gi);
+    void* reading = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    CHECK(reading != nullptr);
+    void* device = nullptr;
+    Call(reading, kReadGetDevice, &device);
+    CHECK(device != nullptr);
+    if (device) {
+        intptr_t answer[22] = {};
+        answer[kDevGetDeviceInfo] = Call(device, kDevGetDeviceInfo);
+        CHECK(answer[kDevGetDeviceInfo] != 0);
+        answer[kDevGetDeviceStatus] = Call(device, kDevGetDeviceStatus);
+        CHECK_EQ(answer[kDevGetDeviceStatus] & 3, intptr_t{3});
+        uint32_t battery[5] = {};
+        answer[kDevGetBatteryState] = Call(device, kDevGetBatteryState, battery);
+        CHECK_EQ(answer[kDevGetBatteryState], intptr_t{0});
+        CHECK_EQ(battery[4], 0xFFFFFFFFu);
+        void* effect = nullptr;
+        answer[kDevCreateForceFeedbackEffect] =
+            Call(device, kDevCreateForceFeedbackEffect, uintptr_t{0}, static_cast<void*>(nullptr), &effect);
+        CHECK_EQ(answer[kDevCreateForceFeedbackEffect], kE_NOTIMPL);
+        answer[kDevIsForceFeedbackMotorPoweredOn] = Call(device, kDevIsForceFeedbackMotorPoweredOn, uintptr_t{0});
+        CHECK_EQ(answer[kDevIsForceFeedbackMotorPoweredOn], intptr_t{0});
+        answer[kDevSetForceFeedbackMotorGain] = Call(device, kDevSetForceFeedbackMotorGain, uintptr_t{0}, 0.5f);
+        CHECK_EQ(answer[kDevSetForceFeedbackMotorGain], intptr_t{0});
+        answer[kDevSetHapticMotorState] =
+            Call(device, kDevSetHapticMotorState, uintptr_t{0}, static_cast<void*>(nullptr));
+        CHECK_EQ(answer[kDevSetHapticMotorState], kE_NOTIMPL);
+        answer[kDevSetRumbleState] = Call(device, kDevSetRumbleState, static_cast<void*>(nullptr));
+        CHECK_EQ(answer[kDevSetRumbleState], intptr_t{0});
+        answer[kDevSetInputSynchronizationState] = Call(device, kDevSetInputSynchronizationState, uintptr_t{1});
+        CHECK_EQ(answer[kDevSetInputSynchronizationState], intptr_t{0});
+        answer[kDevSendInputSynchronizationHint] = Call(device, kDevSendInputSynchronizationHint);
+        CHECK_EQ(answer[kDevSendInputSynchronizationHint], intptr_t{0});
+        answer[kDevPowerOff] = Call(device, kDevPowerOff);
+        CHECK_EQ(answer[kDevPowerOff], intptr_t{0});
+        void* raw_report = nullptr;
+        answer[kDevCreateRawDeviceReport] =
+            Call(device, kDevCreateRawDeviceReport, uintptr_t{0}, uintptr_t{1}, &raw_report);
+        CHECK_EQ(answer[kDevCreateRawDeviceReport], kE_NOTIMPL);
+        answer[kDevGetRawDeviceFeature] = Call(device, kDevGetRawDeviceFeature, uintptr_t{0}, &raw_report);
+        CHECK_EQ(answer[kDevGetRawDeviceFeature], kE_NOTIMPL);
+        answer[kDevSetRawDeviceFeature] = Call(device, kDevSetRawDeviceFeature, static_cast<void*>(nullptr));
+        CHECK_EQ(answer[kDevSetRawDeviceFeature], kE_NOTIMPL);
+        answer[kDevSendRawDeviceOutput] = Call(device, kDevSendRawDeviceOutput, static_cast<void*>(nullptr));
+        CHECK_EQ(answer[kDevSendRawDeviceOutput], kE_NOTIMPL);
+        answer[kDevSendRawDeviceOutputWithResponse] =
+            Call(device, kDevSendRawDeviceOutputWithResponse, static_cast<void*>(nullptr), &raw_report);
+        CHECK_EQ(answer[kDevSendRawDeviceOutputWithResponse], kE_NOTIMPL);
+        answer[kDevExecuteRawDeviceIoControl] =
+            Call(device, kDevExecuteRawDeviceIoControl, uintptr_t{0}, uintptr_t{0}, static_cast<void*>(nullptr),
+                 uintptr_t{0}, static_cast<void*>(nullptr), static_cast<void*>(nullptr));
+        CHECK_EQ(answer[kDevExecuteRawDeviceIoControl], kE_NOTIMPL);
+        answer[kDevAcquireExclusiveRawDeviceAccess] =
+            Call(device, kDevAcquireExclusiveRawDeviceAccess, uint64_t{0});
+        CHECK_EQ(answer[kDevAcquireExclusiveRawDeviceAccess], intptr_t{0});
+        answer[kDevReleaseExclusiveRawDeviceAccess] = Call(device, kDevReleaseExclusiveRawDeviceAccess);
+        CHECK_EQ(answer[kDevReleaseExclusiveRawDeviceAccess], intptr_t{0});
+        Call(device, kDevRelease);
+    }
+    Call(reading, 2);
+    CHECK_EQ(GameInputDestroy(gi), 0);
+}
+
+// Issue #749: the COM reading-history slots walk the bounded ring of reading
+// snapshots from a reference reading, filtering by kind and device.
+void TestComReadingHistory() {
+    uint64_t gi = 0;
+    CHECK_EQ(GameInputCreate(&gi), 0);
+    void* input = reinterpret_cast<void*>(gi);
+    void* r0 = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &r0),
+             0);
+    CHECK(r0 != nullptr);
+    GAMEINPUT_GAMEPAD_STATE step{};
+    step.Buttons = GAMEINPUT_GAMEPAD_Y;
+    step.LeftThumbstickY = 0.75f;
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step), 0);
+    void* r1 = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &r1),
+             0);
+    CHECK(r1 != nullptr);
+    void* next = nullptr;
+    CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &next),
+             0);
+    CHECK(next != nullptr);
+    if (next) {
+        GAMEINPUT_GAMEPAD_STATE got{};
+        CHECK_EQ(Call(next, kReadGetGamepadState, &got) & 0xFF, intptr_t{1});
+        CHECK_EQ(got.Buttons, step.Buttons);
+        CHECK_NEAR(got.LeftThumbstickY, step.LeftThumbstickY);
+        void* previous = nullptr;
+        CHECK_EQ(Call(input, kGiGetPreviousReading, next, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                      static_cast<void*>(nullptr), &previous),
+                 0);
+        CHECK(previous != nullptr);
+        if (previous) {
+            GAMEINPUT_GAMEPAD_STATE back{};
+            CHECK_EQ(Call(previous, kReadGetGamepadState, &back) & 0xFF, intptr_t{1});
+            CHECK_EQ(back.Buttons, 0u);
+            Call(previous, 2);
+        }
+        Call(next, 2);
+    }
+    void* none = nullptr;
+    CHECK_EQ(Call(input, kGiGetNextReading, r1, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &none),
+             kReadingNotFound);
+    CHECK(none == nullptr);
+    // The first snapshot of the ring has no previous reading.
+    CHECK_EQ(Call(input, kGiGetPreviousReading, r0, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &none),
+             kReadingNotFound);
+    CHECK(none == nullptr);
+    Call(r0, 2);
+    Call(r1, 2);
+    CHECK_EQ(GameInputDestroy(gi), 0);
+}
+
 }  // namespace
 
 int main() {
     TestSyntheticDualShock4Reading();
+    TestDeviceSlotSweep();
+    TestComReadingHistory();
     if (g_failures != 0) {
         std::cerr << "[test_gameinput_readings] " << g_failures << " check(s) failed\n";
         return 1;
