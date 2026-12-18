@@ -81,7 +81,9 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
                              "bad relocation input");
     }
 
-    out_trampoline->clear();
+    // Build the trampoline in a local buffer and hand it to the caller only
+    // on success, so a failure leaves both output parameters untouched.
+    std::vector<uint8_t> trampoline;
     size_t stolen_bytes = 0;
     size_t cursor = 0;
 
@@ -96,7 +98,11 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
 
         // Legacy prefixes.
         size_t prefix_len = 0;
+        bool has_66 = false;
         while (prefix_len < remaining && IsLegacyPrefix(src_code[cursor + prefix_len])) {
+            if (src_code[cursor + prefix_len] == 0x66) {
+                has_66 = true;
+            }
             ++prefix_len;
         }
         cursor += prefix_len;
@@ -107,8 +113,10 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
 
         // Optional REX.
         size_t rex_len = 0;
+        bool rex_w = false;
         if (IsRexPrefix(src_code[cursor])) {
             rex_len = 1;
+            rex_w = (src_code[cursor] & 0x08) != 0;
             ++cursor;
         }
         if (cursor >= src_len) {
@@ -188,8 +196,14 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
                 case 0xBD:
                 case 0xBE:
                 case 0xBF:
-                    // mov r32/r64, imm32 (REX.W would be imm64, not supported here).
-                    imm_size = 4;
+                    // mov r, imm: imm16 with a 0x66 prefix, imm32 otherwise.
+                    // REX.W would be imm64, which this decoder does not model
+                    // and fails closed on instead of stealing half an immediate.
+                    if (rex_w) {
+                        return fail(StatusCode::NotImplemented,
+                                    "REX.W mov imm64 not supported");
+                    }
+                    imm_size = has_66 ? 2 : 4;
                     break;
                 case 0x81:
                 case 0x83:
@@ -245,7 +259,9 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
         bool has_sib = false;
 
         if (has_modrm) {
-            if (insn_len > src_len - insn_start) {
+            // Strict guard: the ModRM byte sits at insn_start + insn_len, so it
+            // exists only while insn_len < src_len - insn_start.
+            if (insn_len >= src_len - insn_start) {
                 return fail(StatusCode::InvalidArgument, "truncated ModRM");
             }
             const uint8_t modrm = src_code[modrm_abs];
@@ -255,18 +271,28 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
             insn_len += 1;  // ModRM byte itself.
 
             // SIB.
+            size_t disp_size = 0;
             if (mod != 0x3 && rm == 0x4) {
                 has_sib = true;
+                if (insn_len >= src_len - insn_start) {
+                    return fail(StatusCode::InvalidArgument, "truncated SIB");
+                }
+                const uint8_t sib = src_code[insn_start + insn_len];
                 insn_len += 1;
+                const uint8_t sib_base = sib & 0x7;
+                // mod==0 with SIB base==5 has no base register and always
+                // carries a disp32, the absolute-address form.
+                if (mod == 0x0 && sib_base == 0x5) {
+                    disp_size = 4;
+                }
             }
 
             // Displacement.
-            size_t disp_size = 0;
             if (mod == 0x0) {
                 if (rm == 0x5) {
                     disp_size = 4;  // RIP-relative disp32.
                 }
-                // mod==0, rm!=5: no displacement.
+                // mod==0, rm!=5: no displacement except SIB no-base above.
             } else if (mod == 0x1) {
                 disp_size = 1;  // disp8.
             } else if (mod == 0x2) {
@@ -274,15 +300,17 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
             }
             insn_len += disp_size;
 
-            // Immediate (for C7 / group 1 etc.).
+            // Immediate size: a 0x66 prefix halves the 32-bit immediate to 16
+            // bits unless REX.W overrides it.
+            const size_t modrm_imm32 = (has_66 && !rex_w) ? 2 : 4;
             if (op == 0xC7) {
-                imm_size = 4;
+                imm_size = modrm_imm32;
                 insn_len += imm_size;
             } else if (op == 0x83) {
                 imm_size = 1;
                 insn_len += imm_size;
             } else if (op == 0x81) {
-                imm_size = 4;
+                imm_size = modrm_imm32;
                 insn_len += imm_size;
             }
         }
@@ -332,21 +360,20 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
                             "relocated displacement out of int32 range");
             }
             // Copy the instruction bytes, then patch the disp32 field in place.
-            out_trampoline->insert(out_trampoline->end(), src_code + insn_start,
-                                   src_code + insn_start + insn_len);
-            size_t tramp_disp_field = out_trampoline->size() - insn_len +
+            trampoline.insert(trampoline.end(), src_code + insn_start,
+                              src_code + insn_start + insn_len);
+            size_t tramp_disp_field = trampoline.size() - insn_len +
                                       (disp_field - insn_start);
             if ((disp_field - insn_start) + 4 > insn_len ||
-                tramp_disp_field + 4 > out_trampoline->size()) {
-                out_trampoline->clear();
+                tramp_disp_field + 4 > trampoline.size()) {
                 return fail(StatusCode::InvalidArgument,
                             "displacement field out of bounds");
             }
-            WriteDisp32(&(*out_trampoline)[tramp_disp_field],
+            WriteDisp32(&trampoline[tramp_disp_field],
                         static_cast<int32_t>(new_disp64));
         } else {
-            out_trampoline->insert(out_trampoline->end(), src_code + insn_start,
-                                   src_code + insn_start + insn_len);
+            trampoline.insert(trampoline.end(), src_code + insn_start,
+                              src_code + insn_start + insn_len);
         }
 
         stolen_bytes += insn_len;
@@ -355,13 +382,14 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
 
     // Append jump-back stub: FF 25 00 00 00 00 + 8-byte little-endian target.
     const uint8_t jmp_stub[6] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
-    out_trampoline->insert(out_trampoline->end(), jmp_stub, jmp_stub + 6);
+    trampoline.insert(trampoline.end(), jmp_stub, jmp_stub + 6);
     uint64_t jump_target = src_va + stolen_bytes;
     for (int i = 0; i < 8; ++i) {
-        out_trampoline->push_back(
+        trampoline.push_back(
             static_cast<uint8_t>((jump_target >> (8 * i)) & 0xFF));
     }
 
+    out_trampoline->swap(trampoline);
     *out_stolen_bytes = stolen_bytes;
     return Status::Ok();
 }
