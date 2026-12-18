@@ -11,12 +11,26 @@
 
 namespace blackwall {
 
+// Issue #588: the title profile schema version. The file carries an optional
+// integer `version` key. Version 1 is current; version 0 is the legacy
+// unversioned file (and the explicit `"version": 0`) and stays accepted.
+// Both accepted versions are validated against the version 1 key set, so an
+// older accepted file takes the same key precedence as a version 1 file:
+// explicit CLI flag > process environment > profile key > default. Any other
+// version is refused with the version and the accepted range named.
+inline constexpr int kTitleProfileMinVersion = 0;
+inline constexpr int kTitleProfileVersion = 1;
+
 // Safe per-title runtime knobs loaded from an external, user-supplied
 // `profiles/<title_id>.json` file. blackwall-core carries no bundled profiles
 // and no title names: every field is optional and absent means "use the
 // default". CLI flags and environment variables take precedence over profile
 // values, which take precedence over compiled-in defaults.
 struct TitleProfile {
+    // The schema version the loaded file declared: kTitleProfileVersion when
+    // the file carries `"version": 1`, and kTitleProfileMinVersion for a
+    // legacy unversioned file or an explicit `"version": 0`.
+    int schema_version = kTitleProfileMinVersion;
     std::optional<bool> prefer_warp;           // BLACKWALL_PREFER_WARP
     std::optional<std::string> gpu_backend;    // BLACKWALL_GPU_BACKEND
     std::optional<std::string> shader_override_dir;  // BLACKWALL_SHADER_OVERRIDE_DIR
@@ -35,11 +49,16 @@ struct TitleProfile {
     // mapped refuses the boot instead of picking a free one.
     std::optional<char> package_drive;         // BLACKWALL_PACKAGE_DRIVE
     std::optional<bool> require_drive;         // --require-drive
+    // Issue #588: the safe-mode key. Precedence for the resolved value is
+    // explicit CLI override > BLACKWALL_SAFE_MODE > this key > off.
+    std::optional<bool> safe_mode;             // BLACKWALL_SAFE_MODE
 };
 
 // Parses a profile file at `path`. Missing file is not an error (the profile
-// is optional); malformed JSON is. Unknown keys are ignored so the file can
-// carry future knobs without breaking older runners.
+// is optional); malformed JSON is. The schema is versioned: the `version` key
+// accepts kTitleProfileMinVersion (legacy, also the value when the key is
+// absent) through kTitleProfileVersion, an unknown version is refused naming
+// it, an unknown key is refused naming the key, and a duplicate key is refused.
 Status LoadTitleProfile(const std::string& path, TitleProfile& out);
 
 // Resolves `profiles/<title_id>.json` under the user config/data dir

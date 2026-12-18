@@ -75,6 +75,9 @@ public:
     const PackageDriveBootRecord& LastBootPackageDrive() const noexcept {
         return last_boot_package_drive_;
     }
+    // Issue #588: whether the last BootPackage call resolved safe mode on.
+    // Reset at the start of every BootPackage call.
+    bool LastBootSafeMode() const noexcept { return last_boot_safe_mode_; }
 
     // Issue #569: the report of the last BootPackage call and whether writing
     // it succeeded. LastBootReportStatus() is not ok when a report path was
@@ -92,6 +95,7 @@ private:
     size_t last_boot_tls_slot0_sites_ = 0;
     ImportRoutingSummary last_boot_routing_{};
     PackageDriveBootRecord last_boot_package_drive_{};
+    bool last_boot_safe_mode_ = false;
     runtime::BootReport last_boot_report_{};
     Status last_boot_report_status_ = Status::Ok();
 };
