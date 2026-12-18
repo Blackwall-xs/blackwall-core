@@ -224,6 +224,7 @@ add_library(blackwall_core STATIC
     src/runtime/x64_prologue_relocator.cpp
     src/runtime/av_trace.cpp
     src/runtime/title_profile.cpp
+    src/runtime/safe_mode.cpp
     src/runtime/save_roots.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
@@ -875,6 +876,14 @@ blackwall_add_test(test_skip_contract tests/test_skip_contract.cpp)
 blackwall_enable_warnings(test_skip_contract)
 set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
+# Issue #588: the runner safe-mode switch, the documented safe-mode set drift
+# check, the versioned title profile validation and precedence with explicit
+# CLI flags, and a synthetic boot with safe mode on that still reaches present.
+blackwall_add_test(test_i588_safe_mode_profile tests/test_i588_safe_mode_profile.cpp)
+blackwall_enable_warnings(test_i588_safe_mode_profile)
+if(WIN32)
+    add_dependencies(test_i588_safe_mode_profile blackwall default_boot_probe d3d12_xs xgameruntime)
+endif()
 # Issue #563: the named boot modes, the four profile keys, their precedence and
 # a default interactive boot of the synthetic probe guest.
 blackwall_add_test(test_boot_mode_defaults tests/test_boot_mode_defaults.cpp)

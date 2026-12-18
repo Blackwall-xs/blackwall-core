@@ -37,6 +37,15 @@
 // a null constant-buffer view over it. A recycled slot therefore never keeps a
 // view of a resource that may already be gone.
 //
+// Issue #647: built with `twin_slots` on, the pool is split into a read half and
+// a write half at one fixed offset. The read slot is what a submitted list
+// names; the write twin is where a title's descriptor write lands. A write
+// therefore never changes a read slot a list still names. Every committed write
+// bumps the pair's generation, and one sync before an execute call drains the
+// dirty bitset and copies back only the slots whose generation is ahead of the
+// generation last synced. A resource destroy marks every slot that named the
+// resource stale, so the next sync copies it again.
+//
 // Nothing in this file reads a title, and no value here comes from one. The
 // switch is off until a run asks for it: `kDescriptorMirrorEnabledByDefault` is
 // the single place the default is written down, and with it off no heap is
@@ -47,10 +56,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace blackwall::gpu {
@@ -420,6 +431,39 @@ struct DescriptorMirrorStats {
     // so the side table adds no lock and no shared cache line to a write.
     uint64_t kind_updates = 0;
     uint64_t kind_clears = 0;
+    // Issue #647: slots an execute-time sync copied from their write twin into
+    // their read view, sync calls refused because another sync was in progress,
+    // and slots a resource destroy marked stale.
+    uint64_t synced_slots = 0;
+    uint64_t refused_double_sync = 0;
+    uint64_t stale_marks = 0;
+};
+
+// Issue #647: one slot an execute-time sync copies from its write twin into its
+// read view. `read_slot` is the host slot a submitted list names, `twin_slot`
+// is the host slot the title wrote, `generation` is the write generation the
+// read view now holds, and `life` is the pair's life epoch when the pass was
+// built: a pair recycled since then has a new epoch and the copy is refused.
+struct DescriptorMirrorSync {
+    uint32_t console_slot = kInvalidDescriptorSlot;
+    uint32_t read_slot = kInvalidDescriptorSlot;
+    uint32_t twin_slot = kInvalidDescriptorSlot;
+    uint64_t generation = 0;
+    uint64_t life = 0;
+};
+
+// Issue #647: the copy callback `CopySyncedSlot` runs with the pair protected.
+using DescriptorMirrorCopyFn = void (*)(void* context, const DescriptorMirrorSync& entry);
+
+// Issue #647: the minimal re-sync set of one SyncBeforeExecute call. `slots` is
+// empty when nothing changed since the last sync, which is the pristine path
+// and emits no sync. `drained` is how many slots the dirty bitset named before
+// the generation compare. `refused` is true when another sync was already in
+// progress: the call did nothing and counted one refused double-sync.
+struct DescriptorMirrorSyncPass {
+    std::vector<DescriptorMirrorSync> slots;
+    uint32_t drained = 0;
+    bool refused = false;
 };
 
 // The mirror of one console descriptor heap over a bounded host slot pool.
@@ -447,21 +491,93 @@ public:
         // True when the pool took another console slot's host slot to answer,
         // so the caller owes a clear for it (reported through TakeClears too).
         bool recycled = false;
+        // Issue #647: the read slot of the pair, which is what a submitted list
+        // names. With twin slots on it differs from `host_slot`, the write twin;
+        // with them off the two are the same slot.
+        uint32_t read_slot = kInvalidDescriptorSlot;
     };
 
+    // Issue #647: `twin_slots` splits the host pool into a read half and a write
+    // half, each of `host_slots / 2` slots, with the twin of read slot `i` at
+    // `i + host_slots / 2`. A pool of fewer than two slots cannot form a pair
+    // and stays untwinned. With twins off every slot is its own twin and every
+    // method behaves as it did before.
     DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
-                     uint32_t shard_count = kDescriptorMirrorShardCount);
+                     uint32_t shard_count = kDescriptorMirrorShardCount,
+                     bool twin_slots = false);
 
-    // The host slot `console_slot` is written at. A resident slot answers with
-    // its own host slot; a slot with none is given one, evicting the shard's
-    // least recently used unpinned slot when the shard is full.
+    // The host slot `console_slot` is written at: its write twin when twins are
+    // on, the slot itself otherwise. A resident slot answers with its own write
+    // slot; a slot with none is given a pair, evicting the shard's least
+    // recently used unpinned slot when the shard is full. The read slot of the
+    // pair is never answered here and never changes on a write.
     WriteTarget BeginWrite(uint32_t console_slot);
 
-    // Records a completed write into `console_slot`: the dirty bit and the
-    // write counter. A slot the caller never got a host slot for is ignored, and
-    // so is one another thread evicted between `BeginWrite` and this call: the
-    // mark is the record of a write into a resident slot, not of an attempt.
+    // Records a completed write into `console_slot`: the generation bump on the
+    // pair, the dirty bit and the write counter. A slot the caller never got a
+    // host slot for is ignored, and so is one another thread evicted between
+    // `BeginWrite` and this call: the mark is the record of a write into a
+    // resident slot, not of an attempt.
     void CommitWrite(uint32_t console_slot);
+
+    // Issue #647: true when the pool is split into read slots and write twins.
+    bool twin_slots() const noexcept { return twin_offset_ != 0; }
+    // Issue #647: true when the pair side arrays (generation, synced mark and
+    // life epoch) were allocated, which only happens with twins on. With twins
+    // off the constructor allocates none of them, so an unarmed mirror pays no
+    // extra memory for #647.
+    bool twin_arrays_allocated() const noexcept { return slot_generation_ != nullptr; }
+    // The write twin of a host slot: the slot itself when twins are off, and
+    // the slot itself again when it is already a twin.
+    uint32_t TwinOfHostSlot(uint32_t host_slot) const noexcept;
+    // The write twin the console slot's writes land in, or
+    // `kInvalidDescriptorSlot` when the console slot has no pair.
+    uint32_t TwinSlot(uint32_t console_slot) const noexcept;
+    // The write generation of a console slot: bumped on every committed write
+    // and on every stale mark. 0 when the console slot has no host slot or
+    // twins are off.
+    uint64_t SlotGeneration(uint32_t console_slot) const noexcept;
+    // The generation last copied into the read view, 0 when never synced or
+    // when twins are off.
+    uint64_t LastSyncedGeneration(uint32_t console_slot) const noexcept;
+    // True when the console slot is resident and its writes since the last
+    // sync have not been copied into its read view. False when twins are off.
+    bool SlotStale(uint32_t console_slot) const noexcept;
+    // Marks every resident slot that names `resource_token` stale, so the next
+    // sync copies it again, and answers how many slots were marked. A token of
+    // `kNoKeptDescriptorResource` marks nothing, a mirror with twins off
+    // answers 0 at once (there is no read view to refresh), and a mirror that
+    // keeps no resource token answers 0 without scanning the pool.
+    uint32_t MarkResourceStale(uint64_t resource_token);
+    // Issue #647: the one-at-a-time sync gate. TryBeginSync answers false and
+    // counts one refused double-sync when a sync is already in progress; a
+    // caller that got true owes EndSync. SyncBeforeExecute runs both itself.
+    bool TryBeginSync();
+    void EndSync();
+    // Issue #647: the one sync an execute call runs. It drains the dirty bitset
+    // once, keeps only the slots whose write generation differs from the
+    // generation last synced (the write-watch compare), records the pass and
+    // answers the minimal set to re-copy from twin to read. The generation
+    // compare, the entry and the synced mark are taken under the owning shard's
+    // mutex, the mutex a recycle runs under, so a pair recycled by a concurrent
+    // BeginWrite cannot receive a synced mark from its previous life. With twins
+    // off it does nothing and answers an empty pass without draining.
+    DescriptorMirrorSyncPass SyncBeforeExecute();
+    // Issue #647: performs the copy of one sync entry with its pair protected:
+    // the owning shard's mutex is held from the re-check to the return of
+    // `copy`, so the pair cannot be recycled or given to another console slot
+    // while it is copied. Answers false without calling `copy` when the pair no
+    // longer belongs to the entry's console slot, has started a new life (its
+    // epoch moved), no longer holds the entry's generation, or is not the pair
+    // the pass recorded as synced. A refused entry leaves the slot stale for
+    // the next sync.
+    bool CopySyncedSlot(const DescriptorMirrorSync& entry, DescriptorMirrorCopyFn copy,
+                        void* context);
+    // Issue #647: a test seam. When set, `SyncBeforeExecute` calls it for each
+    // drained console slot just before it takes the owning shard's mutex to
+    // re-read the pair, so a test can recycle the pair at a fixed point. The
+    // shim and the runner never set it.
+    void SetSyncHook(std::function<void(uint32_t)> hook) { sync_hook_ = std::move(hook); }
 
     // Makes `count` console slots starting at `base` resident and contiguous,
     // pinning them, and answers the host slot the run starts at. A window that
@@ -595,9 +711,19 @@ private:
 
     bool IsSlotSafeToRecycle(uint32_t host_slot) const noexcept;
 
+    // Issue #647: the slots the pool may hand out as pairs, which is the twin
+    // offset when twins are on and the whole pool when they are off.
+    uint32_t pair_slots() const noexcept {
+        return twin_offset_ == 0 ? host_slots_ : twin_offset_;
+    }
+    // The read slot a console slot maps to, or `kInvalidDescriptorSlot`.
+    uint32_t ReadSlotOf(uint32_t console_slot) const noexcept;
+
     uint32_t console_slots_ = 0;
     uint32_t host_slots_ = 0;
     uint32_t shard_count_ = 1;
+    // Issue #647: the twin offset (and pair count), 0 when twins are off.
+    uint32_t twin_offset_ = 0;
 
     // console slot -> host slot + 1, or 0 for none.
     std::unique_ptr<std::atomic<uint32_t>[]> mapping_;
@@ -614,6 +740,14 @@ private:
     // cleared). The F56 UAV clear form is derived from this one record.
     std::unique_ptr<std::atomic<uint8_t>[]> slot_kind_;
     std::unique_ptr<std::atomic<uint64_t>[]> slot_fence_;
+    // Issue #647: read slot -> the generation its writes have brought it to,
+    // the generation last copied into the read view, and the pair's life epoch
+    // bumped on every recycle. A slot is re-synced when the two generations
+    // differ. The three arrays are allocated only when twins are on (sized to
+    // the pair count); with twins off they stay null.
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_generation_;
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_synced_;
+    std::unique_ptr<std::atomic<uint64_t>[]> slot_epoch_;
 
     // The shards are held by pointer because a mutex is neither copyable nor
     // movable, and a vector of them is not reallocatable.
@@ -634,6 +768,16 @@ private:
     std::atomic<uint64_t> delayed_recycles_{0};
     std::atomic<uint64_t> kind_updates_{0};
     std::atomic<uint64_t> kind_clears_{0};
+
+    // Issue #647: the one-at-a-time sync gate and its counters, plus the number
+    // of resident slots that hold a resource token, so a resource destroy with
+    // nothing to mark does not scan the pool.
+    std::mutex sync_mutex_;
+    std::atomic<uint64_t> synced_slots_{0};
+    std::atomic<uint64_t> refused_double_sync_{0};
+    std::atomic<uint64_t> stale_marks_{0};
+    std::atomic<uint32_t> token_slots_{0};
+    std::function<void(uint32_t)> sync_hook_;
 
     std::atomic<uint64_t> writes_{0};
     std::atomic<uint64_t> marks_{0};
