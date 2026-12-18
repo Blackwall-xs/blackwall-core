@@ -164,6 +164,7 @@ add_library(blackwall_core STATIC
     src/gpu/shader_heap.cpp
     src/gpu/descriptor_mirror.cpp
     src/gpu/pipeline_pool.cpp
+    src/gpu/pipeline_stall.cpp
     src/gpu/pipeline_warmup.cpp
     src/gpu/warm_manifest.cpp
     src/gpu/commit_headroom.cpp
@@ -1505,9 +1506,15 @@ blackwall_add_test(test_i531_view_heap_clamp tests/test_i531_view_heap_clamp.cpp
 blackwall_enable_warnings(test_i531_view_heap_clamp)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
 blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
+# Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
+# slot handover and the late answer, over a fake blocking sink.
+blackwall_add_test(test_i616_pipeline_compile_stall tests/test_i616_pipeline_compile_stall.cpp)
+blackwall_enable_warnings(test_i616_pipeline_compile_stall)
+set_tests_properties(test_i616_pipeline_compile_stall PROPERTIES LABELS "cpu")
 blackwall_enable_warnings_for_source(src/gpu/shader_heap.cpp)
 blackwall_enable_warnings_for_source(src/gpu/descriptor_mirror.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_pool.cpp)
+blackwall_enable_warnings_for_source(src/gpu/pipeline_stall.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pipeline_warmup.cpp)
 blackwall_enable_warnings_for_source(src/gpu/warm_manifest.cpp)
 blackwall_enable_warnings_for_source(src/gpu/commit_headroom.cpp)

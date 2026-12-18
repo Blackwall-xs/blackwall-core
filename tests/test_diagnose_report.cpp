@@ -138,6 +138,8 @@ void TestRecordedLog() {
     SX_REQUIRE(report.refusals.size() == 4);
     SX_REQUIRE(report.refusals.front().count == 2);
     SX_REQUIRE(report.pso_cache_summary.find("dxil_refused=2") != std::string::npos);
+    // Issue #616: no stall line in this log, so the counter stays at zero.
+    SX_REQUIRE(report.stalled_compiles == 0u);
 
     // The barrier semaphore and the event were never signalled; the released
     // semaphore and the one that started with a count are not defects.
@@ -219,6 +221,42 @@ void TestRecordedLog() {
     SX_REQUIRE(markdown.find("## Refusal classes") != std::string::npos);
     SX_REQUIRE(markdown.find("## Unreleased sync objects") != std::string::npos);
     SX_REQUIRE(markdown.find("## Stubbed imports") != std::string::npos);
+}
+
+// Issue #616: every `[Blackwall][pipeline] compile_stalled` line the shim wrote
+// is one host pipeline compile the stall bound refused. The count is carried in
+// the report, the JSON and the Markdown, and no other line adds to it.
+void TestStalledCompileLines() {
+    const char* const log =
+        "[Blackwall][pipeline] compile_stalled state=00000000006160a5 wait_ms=250 slot=3 role=caller\n"
+        "[Blackwall][pipeline] compile_stalled state=00000000006160b6 wait_ms=250 slot=3 role=worker\n"
+        "[Blackwall][pipeline] compile_stalled state=00000000006160c7 wait_ms=250 slot=3 role=caller\n"
+        "[Blackwall][d3d12_xs] pipeline-cache records: seen=8 created=6 refused=0 struct_blocks=0 "
+        "dxil_refused=0 dxil_call_failed=0 dxil_policy_refused=0 dxil_unvalidated=0 "
+        "sig_underbound=0 sig_coverage=8\n";
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    outcome.wall_ms = 1500;
+    ArtifactSummary artifacts;
+
+    const DiagnoseReport report = BuildDiagnoseReport(log, options, outcome, artifacts);
+    SX_REQUIRE(report.stalled_compiles == 3u);
+    SX_REQUIRE(report.refusals.empty());
+
+    const std::string json = FormatDiagnoseJson(report);
+    Json document;
+    std::string error;
+    SX_REQUIRE(Json::Parse(json, &document, &error));
+    const Json* stalled = document.Find("stalled_compiles");
+    SX_REQUIRE(stalled != nullptr && stalled->type == Json::Type::kNumber);
+    SX_REQUIRE(stalled->number == 3.0);
+
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("Stalled host compiles") != std::string::npos);
+    SX_REQUIRE(markdown.find("refused them): 3") != std::string::npos);
 }
 
 void TestEmptyAndTimedOutLogs() {
@@ -332,5 +370,6 @@ int main() {
     TestFaultHostStackFromAvTrace();
     TestValidatorCallReasonHexPrefix();
     TestVerdictTimedOutWithFault();
+    TestStalledCompileLines();
     return 0;
 }

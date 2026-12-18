@@ -127,6 +127,11 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 
 // Only a plain decimal number is a wait; anything else leaves the default.
 uint32_t PipelineWaitMsFromValue(const char* value);
+
+// Issue #616: true on a thread the pool's worker loop is running, false on every
+// other thread. A compile submitted from a worker and one submitted from the
+// title's own thread are named apart by it in the stall log line.
+bool OnPipelineWorkerThread() noexcept;
 // The worker count a published value names, clamped to [1, kMaxPipelineWorkers].
 uint32_t PipelineWorkersFromValue(const char* value);
 
@@ -156,8 +161,23 @@ public:
     // (the shim's guarded compile passes non-access-violation exceptions on)
     // calls Acquire/Release directly inside a `__finally`, because a C++
     // destructor-held slot does not run during SEH unwinding under /EHsc.
+    //
+    // Every holder owns one index in [0, cap()) whether or not it was told
+    // which: Acquire takes a free index the way AcquireSlot does and Release
+    // hands that index back, so the numbered flags, `in_flight_` and the cap
+    // always agree and no index is ever held by two holders. Holding acquire
+    // and release pairs is the caller's contract.
     void Acquire();
     void Release();
+
+    // Issue #616: the same acquire, answering which of the cap's slots in
+    // [0, cap()) the caller now holds, and the matching release by index. A
+    // numbered holder counts against the same cap as an unnumbered one, and its
+    // index stays its own until `ReleaseSlot` hands it back, so a refusal can
+    // name the slot a parked compile still held. `ReleaseSlot` of an index that
+    // is not held does nothing, which makes a second release harmless.
+    uint32_t AcquireSlot();
+    void ReleaseSlot(uint32_t slot);
 
     uint32_t cap() const noexcept { return cap_; }
     uint32_t in_flight();
@@ -166,6 +186,10 @@ public:
     uint64_t contended();
 
 private:
+    // Called with `mutex_` held. Takes the lowest free index, which always
+    // exists while every holder owns one flag.
+    uint32_t TakeFreeSlotLocked();
+
     std::mutex mutex_;
     std::condition_variable slots_cv_;
     uint32_t cap_ = kDefaultCompileJobCap;
@@ -173,6 +197,12 @@ private:
     uint32_t peak_ = 0;
     uint64_t acquisitions_ = 0;
     uint64_t contended_ = 0;
+    // One flag per slot, grown on the first acquire. Every holder of a slot,
+    // numbered or not, owns exactly one true flag.
+    std::vector<bool> slot_used_;
+    // The indices the unnumbered Acquire holds, most recent last, so Release
+    // clears the flag its own Acquire set.
+    std::vector<uint32_t> unnamed_slots_;
 };
 
 // The worker plan of one warm-up burst. The request (0 means the machine's own
