@@ -136,9 +136,11 @@ enum class VoiceKind { kSource, kSubmix, kMastering };
 struct EngineProxy;
 
 // One slot of the effect chain the title installed on a voice. The effect
-// itself is the title's own object and is never handed to the host engine (the
-// host cannot call into a console XAPO); the slot keeps the state the title can
-// read back: whether it is enabled and the parameters it was last given.
+// object is the title's own IXAPO implementation: the host engine drives it
+// when the host accepts the chain (the silent output engine runs it over each
+// 10 ms pass), and this slot keeps the state the title can read back when the
+// shim answers here instead: whether the slot is enabled and the parameters it
+// was last given.
 struct EffectSlot {
     bool enabled = true;
     std::vector<uint8_t> parameters;
@@ -478,13 +480,17 @@ int32_t WINAPI VoiceSetOutputVoices(VoiceProxy* v, const VoiceSends* sends) {
 //
 // The chain is forwarded to the host voice first: the title's effect objects are
 // its own IXAPO implementations in this process, so the host engine can call
-// them and its DSP runs for real. Only when the host refuses the chain (an
-// effect object it cannot drive, an XAPO its runtime will not accept, or a
-// silent engine with no effect support) does the voice fall back to keeping the
-// chain guest-side: the slot count, each slot's initial state and the parameters
-// a later SetEffectParameters stores are still answered from this state, so a
-// title's EnableEffect / DisableEffect / GetEffectState / SetEffectParameters /
+// them and its DSP runs for real. The silent output engine accepts the chain as
+// well and runs the title's objects itself over every 10 ms pass, so a run
+// without an audio device still executes them. Only when the host refuses the
+// chain (an effect object it cannot drive, or an XAPO its runtime will not
+// accept) does the voice fall back to keeping the chain guest-side: the slot
+// count, each slot's initial state and the parameters a later
+// SetEffectParameters stores are still answered from this state, so a title's
+// EnableEffect / DisableEffect / GetEffectState / SetEffectParameters /
 // GetEffectParameters calls behave as the API defines instead of being refused.
+// On that fallback the effect objects themselves stay uncalled, which is the
+// honest gap stated in the docs.
 int32_t WINAPI VoiceSetEffectChain(VoiceProxy* v, const EffectChain* chain) {
     if (!chain) {
         v->effect_count = 0;

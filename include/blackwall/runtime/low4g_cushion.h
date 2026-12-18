@@ -82,4 +82,10 @@ bool EnsureLow4gCushionBeforeDevice();
 bool ReleaseLow4gCushionOnNoRoom(uint64_t request_bytes);
 void* ProcessLow4gCushionBase();
 
+// Issue #646: release the process cushion from the console reservation table's
+// release path. The shared state is cleared under the same lock, so the
+// cushion is not reserved again, and no no-room line is written. Idempotent:
+// true only when a held cushion was released.
+bool ReleaseProcessLow4gCushion();
+
 }  // namespace blackwall::runtime

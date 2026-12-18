@@ -643,6 +643,30 @@ DsBvhStackResult DsBvhStackStep(DsBvhStackForm form, uint32_t addr, uint32_t dat
                                 const uint32_t* data1, uint8_t data1_count,
                                 uint32_t* lds, uint32_t lds_dwords);
 
+// --- Issue #630: the un-packed multi-element image forms --------------------
+//
+// The eight `_by2`/`_by4` image forms, each with a plain and a `_mip` load and
+// store, read or write `N` horizontal elements (2 for `_by2`, 4 for `_by4`) at
+// consecutive texture coordinates.  Every element carries the components the
+// DMASK selects, in ascending channel order, one dword each, so the data
+// operand spans `N x popcount(DMASK)` dwords in element-major order.  The two
+// rules below state that mapping over plain numbers: `MimgDataDwords` sums the
+// span, `src/gpu/rdna2_lifter.cpp` reads and writes VDATA through the same slot
+// rule, and a test checks both against hand-computed answers.
+
+// The number of horizontal elements the form handles: 2 for the `_by2` and
+// `_pck2` forms, 4 for the `_by4` and `_pck4` forms and 1 for every other image
+// form.
+uint8_t MimgElementCount(std::string_view name);
+
+// The data-operand dword one component of one element occupies.  `element` is
+// the element's position from the access's base coordinate (0 to
+// `MimgElementCount` less one) and `selected` the component's position among
+// the DMASK-selected channels in ascending order (0 to popcount(DMASK) less
+// one).  An empty DMASK selects no channel; the span the form declares still
+// counts one component, which is the `comps` floor `MimgDataDwords` applies.
+uint32_t MimgElementSlot(uint8_t dmask, uint32_t element, uint32_t selected);
+
 struct SopFields {
     std::optional<Operand> dst;
     std::vector<Operand> src;

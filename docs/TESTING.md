@@ -12,7 +12,7 @@ labels from one fixed vocabulary:
 
 | Label | Meaning |
 | :--- | :--- |
-| `win32` | The target is defined on Windows only. `blackwall_core` is a Windows library, so every `blackwall_add_test` target and every runner `add_test` target is `win32`. |
+| `win32` | The target is built and runs on Windows only. `blackwall_core` is a Windows library, so every `blackwall_add_test` target and every runner `add_test` target is `win32`. A non-Windows configure still lists the CTest entry, but only the `linux-safe` host targets are buildable there. |
 | `linux-safe` | The target is defined on a non-Windows host and passes there with no display and no GPU. |
 | `cpu` | Audited to run and pass with no graphics adapter, no WARP device requirement and no `dxil.dll` dependency, and deterministic. |
 | `gpu` | The GPU-capable lane: may create a D3D12 or Vulkan device, need a graphics adapter or WARP, or drive the Windows runner. |
@@ -42,10 +42,12 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `47de84d` is **199**:
-195 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `7cefb242` is **204**:
+200 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
-`test_boot_rt_showcase`, `test_boot_default_interactive`).
+`test_boot_rt_showcase`, `test_boot_default_interactive`). With the eight
+non-Windows host targets (four CPU hosts and the four portable Vulkan and
+udmabuf hosts) the contract audits **212** managed targets.
 
 Run the audit alone with:
 
@@ -100,10 +102,12 @@ contract; the suite history for it is at the top of
 
 ### Linux host targets
 
-The runner and `blackwall_core` are Windows-only, so a Linux configure defines
-the standalone host targets only: the eight targets below are excluded from the
-default build and built by name. They carry `linux-safe`; the four CPU host
-tests also carry `cpu` and the four Vulkan host tests also carry `vulkan`.
+The runner and `blackwall_core` are Windows-only, so a Linux configure builds
+only the standalone host targets: the eight targets below are excluded from the
+default build and built by name. (CMake still writes a CTest entry for every
+target the file registers, so select the host ones by name or with
+`-R '_host$'`.) They carry `linux-safe`; the four CPU host tests also carry
+`cpu` and the four Vulkan host tests also carry `vulkan`.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON

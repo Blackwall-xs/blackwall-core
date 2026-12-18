@@ -124,6 +124,19 @@ struct BLACKWALL_FX_EQUALIZER_PARAMETERS {
     float BandGainDb[BLACKWALL_FX_EQ_BANDS];
 };
 
+// What the silent output's XAPO chain execution did so far (issue #626):
+// every Process call that returned, every slot refused at process time (a
+// LockForProcess failure, or an output channel count above the console's 8
+// channels), and every call that faulted or threw and was caught. A chain
+// wider than the console's 8 slots is refused at SetEffectChain with
+// E_INVALIDARG and moves none of these counters. The fallback on any failure
+// is passthrough.
+struct XAUDIO2_EFFECT_STATS {
+    uint64_t EffectsRun;
+    uint64_t EffectsRefused;
+    uint64_t EffectsCrashed;
+};
+
 // Synthetic XMA2 packet header used by Blackwall's XMA2->PCM bridge.
 struct XMA2_PACKET_HEADER {
     uint32_t Magic;         // 'XMA2' (0x32414D58)
@@ -254,6 +267,12 @@ BLACKWALL_XAUDIO2_API int32_t XAudio2WriteWavFile(
     uint16_t channels,
     const float* interleaved_pcm,
     uint32_t frame_count);
+
+// Silent output effect-chain counters (issue #626): the title's own IXAPO
+// objects run on the quiet output path, and a run reads back what the chain
+// did. Fills the counters from a process-wide tally.
+BLACKWALL_XAUDIO2_API int32_t BlackwallXAudio2EffectStats(
+    XAUDIO2_EFFECT_STATS* out_stats);
 
 // XMA2 packet encode/decode bridge
 BLACKWALL_XAUDIO2_API int32_t Xma2DecodePacket(

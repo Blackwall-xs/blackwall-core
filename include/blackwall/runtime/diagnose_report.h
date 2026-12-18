@@ -120,6 +120,10 @@ struct DiagnoseReport {
     // The runner's periodic pipeline-cache totals line (a snapshot every 256
     // records, not the final tally), when it printed one.
     std::string pso_cache_summary;
+    // Issue #616: the host pipeline compiles the stall bound refused, counted
+    // from the shim's `[Blackwall][pipeline] compile_stalled` lines. Each line
+    // is one compile whose caller stopped waiting at `BLACKWALL_PIPELINE_STALL_MS`.
+    uint64_t stalled_compiles = 0;
     FaultInfo fault;
     std::vector<RefusalClass> refusals;  // ranked, most frequent first
     std::vector<SyncObject> unreleased;  // ranked, most waiters first

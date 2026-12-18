@@ -7,6 +7,7 @@
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/save_roots.h"
 
 #include <algorithm>
 #include <atomic>
@@ -153,6 +154,10 @@ struct XGameSaveProvider {
     std::string config_id;
     fs::path root_dir;
     uint64_t max_quota_bytes = kSaveQuotaBytes;
+    // Host volume free space recorded when the provider opened, so the quota
+    // answer is bounded by the real disk without a volume query per call.
+    bool volume_known = false;
+    uint64_t volume_available_free = 0;
     std::mutex mutex;
 };
 
@@ -172,17 +177,7 @@ struct XGameSaveUpdate {
 namespace {
 
 std::string SanitizeSaveName(const std::string& raw) {
-    std::string out;
-    out.reserve(raw.size());
-    for (char c : raw) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-            (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') {
-            out.push_back(c);
-        } else {
-            out.push_back('_');
-        }
-    }
-    return out.empty() ? "default" : out;
+    return blackwall::SanitizeSaveName(raw);
 }
 
 // A name of only dots resolves to the directory itself or its parent.
@@ -190,12 +185,43 @@ bool IsValidSaveName(const char* name) {
     return name && name[std::strspn(name, ".")] != '\0';
 }
 
-fs::path ResolveSaveRoot(const std::string& config_id) {
-    const char* env_root = std::getenv("BLACKWALL_SAVE_ROOT");
-    fs::path base = (env_root && *env_root)
-                        ? fs::path(env_root)
-                        : (fs::temp_directory_path() / "blackwall_saves");
-    return base / SanitizeSaveName(config_id);
+uint64_t SaveUserXuid(XUserHandle user) {
+    uint64_t xuid = 0;
+    if (user && XUserGetId(user, &xuid) == XGR_S_OK && xuid != 0) {
+        return xuid;
+    }
+    return blackwall::kDefaultSaveUserXuid;
+}
+
+uint64_t DefaultSignedInXuid() {
+    blackwall::XUserProfile profile;
+    if (blackwall::XGameRuntimeHle::Instance().GetDefaultUser(profile) && profile.xuid != 0) {
+        return profile.xuid;
+    }
+    return blackwall::kDefaultSaveUserXuid;
+}
+
+// The provider root for one user and configuration. Explicit
+// BLACKWALL_SAVE_ROOT keeps the old layout and skips the legacy migration; the
+// default layout copies the legacy temp tree once per configuration into the
+// default signed-in user's root only, because the legacy layout had no user
+// folder. An empty path means the migration failed and the open must not
+// proceed silently.
+fs::path SaveRootForXuid(uint64_t xuid, const std::string& config_id) {
+    const fs::path env_root = blackwall::EnvSaveRoot();
+    const fs::path root = blackwall::ResolveSaveRoot(config_id, xuid, env_root);
+    if (env_root.empty() && xuid == DefaultSignedInXuid()) {
+        const blackwall::MigrationOutcome outcome = blackwall::MigrateLegacyRootOnce(
+            blackwall::ResolveLegacySaveRoot(config_id), root);
+        if (outcome == blackwall::MigrationOutcome::kFailed) {
+            return fs::path();
+        }
+    }
+    return root;
+}
+
+fs::path SaveRootForUser(XUserHandle user, const std::string& config_id) {
+    return SaveRootForXuid(SaveUserXuid(user), config_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -209,17 +235,16 @@ fs::path ResolveSaveRoot(const std::string& config_id) {
 // never counts as a blob, never counts against the quota, and the next open
 // of the provider or the container sweeps it away.
 // ---------------------------------------------------------------------------
-constexpr const char* kSaveStagingMarker = ".bwsave-tmp";
-
 std::atomic<uint64_t> g_save_staging_counter{0};
 
 bool IsSaveStagingName(const std::string& name) {
-    return name.find(kSaveStagingMarker) != std::string::npos;
+    return blackwall::IsSaveMetadataName(name);
 }
 
 fs::path StagingPathFor(const fs::path& final_path) {
     const uint64_t serial = g_save_staging_counter.fetch_add(1, std::memory_order_relaxed);
-    return fs::path(final_path.string() + kSaveStagingMarker + std::to_string(serial));
+    return fs::path(final_path.string() + blackwall::kSaveStagingMarker +
+                    std::to_string(serial));
 }
 
 // Removes the staging files an interrupted update left in one container.
@@ -308,28 +333,13 @@ uint64_t ExistingBlobSize(const fs::path& path) {
     return ec ? 0 : size;
 }
 
-uint64_t ComputeDirectorySize(const fs::path& dir) {
-    std::error_code ec;
-    if (!fs::exists(dir, ec)) {
-        return 0;
-    }
-    uint64_t total = 0;
-    for (const auto& entry : fs::recursive_directory_iterator(dir, ec)) {
-        if (entry.is_regular_file(ec) &&
-            !IsSaveStagingName(entry.path().filename().string())) {
-            total += entry.file_size(ec);
-        }
-    }
-    return total;
-}
-
-// Bytes the provider would hold once the update is committed: committed blobs
-// everywhere under the root, with this container's blobs adjusted for the
-// pending replaces and deletes. Staging files never count.
-uint64_t ProjectedDirectorySize(const fs::path& root_dir,
+// Bytes the provider would hold once the update is committed: `base_size`
+// committed bytes everywhere under the root, with this container's blobs
+// adjusted for the pending replaces and deletes. Staging files never count.
+uint64_t ProjectedDirectorySize(uint64_t base_size,
                                 const fs::path& container_dir,
                                 const XGameSaveUpdate& update) {
-    uint64_t projected = ComputeDirectorySize(root_dir);
+    uint64_t projected = base_size;
     for (const auto& del_name : update.pending_deletes) {
         if (update.pending_writes.count(del_name) != 0) {
             continue;  // a later write of the same blob wins, so the delete frees nothing
@@ -597,6 +607,38 @@ constexpr uint8_t kSyntheticGamerPicPng[] = {
     0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
 };
 
+// Test hook for the per-user save-root fixtures: BLACKWALL_USER_XUID, a plain
+// positive decimal or 0x-prefixed hex id, overrides the default profile's id
+// on a newly created handle. Unset, zero or an unparseable value keeps the
+// default id.
+uint64_t OptionalUserXuidOverride() {
+    const char* raw = std::getenv("BLACKWALL_USER_XUID");
+    if (!raw || !*raw) return 0;
+    unsigned base = 10;
+    if (raw[0] == '0' && (raw[1] == 'x' || raw[1] == 'X')) {
+        base = 16;
+        raw += 2;
+    }
+    if (*raw == '\0') return 0;
+    uint64_t value = 0;
+    for (const char* p = raw; *p; ++p) {
+        unsigned digit = 0;
+        if (*p >= '0' && *p <= '9') {
+            digit = static_cast<unsigned>(*p - '0');
+        } else if (base == 16 && *p >= 'a' && *p <= 'f') {
+            digit = static_cast<unsigned>(*p - 'a') + 10u;
+        } else if (base == 16 && *p >= 'A' && *p <= 'F') {
+            digit = static_cast<unsigned>(*p - 'A') + 10u;
+        } else {
+            return 0;
+        }
+        if (digit >= base) return 0;
+        if (value > (UINT64_MAX - digit) / base) return 0;
+        value = value * base + digit;
+    }
+    return value;
+}
+
 XUser* CreateDefaultUserHandle() {
     auto* user = new (std::nothrow) XUser();
     if (!user) return nullptr;
@@ -604,6 +646,10 @@ XUser* CreateDefaultUserHandle() {
     if (blackwall::XGameRuntimeHle::Instance().GetDefaultUser(profile)) {
         user->xuid = profile.xuid;
         user->gamertag_classic = profile.gamertag;
+    }
+    const uint64_t override_xuid = OptionalUserXuidOverride();
+    if (override_xuid != 0) {
+        user->xuid = override_xuid;
     }
     RegisterValidHandle(user);
     std::lock_guard<std::mutex> lock(g_users_mutex);
@@ -1098,12 +1144,22 @@ XGameResult XGameSaveInitializeProvider(
         return XGR_E_OUTOFMEMORY;
     }
     p->config_id = configurationId;
-    p->root_dir = ResolveSaveRoot(p->config_id);
+    p->root_dir = SaveRootForUser(requestingUser, p->config_id);
+    if (p->root_dir.empty()) {
+        delete p;
+        return XGR_E_FAIL;
+    }
     std::error_code ec;
     fs::create_directories(p->root_dir, ec);
     if (ec) {
         delete p;
         return XGR_E_FAIL;
+    }
+    // One host volume query per open; the quota answer is bounded by it.
+    blackwall::VolumeSpace volume;
+    if (blackwall::QueryVolumeSpace(p->root_dir, &volume)) {
+        p->volume_known = true;
+        p->volume_available_free = volume.available_free_bytes;
     }
     const uint64_t quota_override =
         ParsePositiveDecimal(std::getenv("BLACKWALL_SAVE_QUOTA_BYTES"));
@@ -1174,10 +1230,13 @@ XGameResult XGameSaveGetRemainingQuota(
         return XGR_E_INVALIDARG;
     }
     std::lock_guard<std::mutex> lock(provider->mutex);
-    const uint64_t used = ComputeDirectorySize(provider->root_dir);
-    *remainingQuota = (used >= provider->max_quota_bytes)
-                          ? 0
-                          : static_cast<int64_t>(provider->max_quota_bytes - used);
+    blackwall::SaveSpaceFigures figures;
+    if (!blackwall::ComputeSaveSpace(provider->root_dir, provider->max_quota_bytes,
+                                     provider->volume_available_free,
+                                     provider->volume_known, &figures)) {
+        return XGR_E_FAIL;
+    }
+    *remainingQuota = static_cast<int64_t>(figures.remaining_bytes);
     return XGR_S_OK;
 }
 
@@ -1463,11 +1522,21 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
     SweepStagingFiles(dir);
 
     // The quota is settled before any temporary is created or any blob is
-    // touched, so a refusal reports itself and leaves the data as it was.
-    const uint64_t projected =
-        ProjectedDirectorySize(provider->root_dir, dir, *updateContext);
+    // touched, so a refusal reports itself and leaves the data as it was. The
+    // bounded walk fails honestly instead of refusing on a partial total.
+    uint64_t used_now = 0;
+    if (!blackwall::MeasureDirectoryBytesBounded(provider->root_dir, &used_now)) {
+        return XGR_E_FAIL;
+    }
+    const uint64_t projected = ProjectedDirectorySize(used_now, dir, *updateContext);
     if (projected > provider->max_quota_bytes) {
         return XGR_E_GS_QUOTA_EXCEEDED;
+    }
+    if (provider->volume_known) {
+        const uint64_t added = projected > used_now ? projected - used_now : 0;
+        if (added > provider->volume_available_free) {
+            return XGR_E_GS_QUOTA_EXCEEDED;
+        }
     }
 
     // Stage every written blob beside its destination, flushed to disk.
@@ -1816,10 +1885,16 @@ XGameResult XGameSaveFilesGetFolderWithUiAsync(
         return XGR_E_INVALIDARG;
     }
     std::string cfg = configurationId;
-    return BeginAsyncOperation(async, [cfg](XAsyncState* st) {
+    const uint64_t xuid = SaveUserXuid(requestingUser);
+    return BeginAsyncOperation(async, [xuid, cfg](XAsyncState* st) {
         std::string folder;
         try {
-            const fs::path dir = fs::absolute(ResolveSaveRoot(cfg)).make_preferred();
+            const fs::path root = SaveRootForXuid(xuid, cfg);
+            if (root.empty()) {
+                CompleteAsyncState(st, XGR_E_FAIL, 0);
+                return;
+            }
+            const fs::path dir = fs::absolute(root).make_preferred();
             fs::create_directories(dir);
             folder = dir.string();
         } catch (const std::exception&) {
@@ -1866,8 +1941,19 @@ XGameResult XGameSaveFilesGetRemainingQuota(
     if (!userContext || !configurationId || !*configurationId) {
         return XGR_E_INVALIDARG;
     }
-    const uint64_t used = ComputeDirectorySize(ResolveSaveRoot(configurationId));
-    *remainingQuota = used >= kSaveQuotaBytes ? 0 : static_cast<int64_t>(kSaveQuotaBytes - used);
+    const fs::path root = SaveRootForUser(userContext, configurationId);
+    if (root.empty()) {
+        return XGR_E_FAIL;
+    }
+    blackwall::VolumeSpace volume;
+    const bool volume_known = blackwall::QueryVolumeSpace(root, &volume);
+    blackwall::SaveSpaceFigures figures;
+    if (!blackwall::ComputeSaveSpace(root, kSaveQuotaBytes,
+                                     volume.available_free_bytes, volume_known,
+                                     &figures)) {
+        return XGR_E_FAIL;
+    }
+    *remainingQuota = static_cast<int64_t>(figures.remaining_bytes);
     return XGR_S_OK;
 }
 

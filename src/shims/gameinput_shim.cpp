@@ -3,6 +3,7 @@
 
 #include "blackwall/input/gameinput_abi.h"
 
+#include "blackwall/input/input_evidence.h"
 #include "gameinput_hid.h"
 
 #if defined(_WIN32)
@@ -95,6 +96,14 @@ struct GameInputObject {
     GAMEINPUT_MOUSE_STATE last_mouse{};
     uint64_t keyboard_sequence = 1;
     uint64_t mouse_sequence = 1;
+
+    // Issue #620: the last state of each kind the scripted C reading path
+    // served, so a reading whose state differs from it counts as one state
+    // change. Zero is the initial state, the same baseline the COM path uses,
+    // and the fields are only touched while the input evidence record is armed.
+    GAMEINPUT_GAMEPAD_STATE c_gamepad{};
+    std::vector<GAMEINPUT_KEY_STATE> c_keys;
+    GAMEINPUT_MOUSE_STATE c_mouse{};
 
     uint64_t NowUs() const {
         const auto elapsed = std::chrono::steady_clock::now() - start_time;
@@ -765,6 +774,9 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
     // Polls are frequent: trace the first one and every change of state.
     static std::atomic<bool> first_poll{true};
     bool changed = first_poll.exchange(false, std::memory_order_relaxed);
+    // The evidence record counts a state change only when the sequence moves,
+    // not on the first poll the trace flags above.
+    bool state_changed = false;
     if (wants_gamepad) {
         reading->input_kind = GAMEINPUT_KIND_GAMEPAD;
         reading->device_id = kVirtualGamepadId;
@@ -779,6 +791,7 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
             obj->last_gamepad = now;
             ++obj->gamepad_sequence;
             changed = true;
+            state_changed = true;
         }
         reading->gamepad = now;
         reading->sequence = obj->gamepad_sequence;
@@ -796,6 +809,7 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
             obj->last_keys = reading->keys;
             ++obj->keyboard_sequence;
             changed = true;
+            state_changed = true;
         }
         reading->sequence = obj->keyboard_sequence;
         reading->timestamp = obj->NowUs();
@@ -813,6 +827,7 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
             obj->last_mouse = reading->mouse;
             ++obj->mouse_sequence;
             changed = true;
+            state_changed = true;
         }
         reading->sequence = obj->mouse_sequence;
         reading->timestamp = obj->NowUs();
@@ -821,6 +836,19 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
                       << reading->mouse.Buttons << std::dec << " pos=" << reading->mouse.PositionX << ","
                       << reading->mouse.PositionY << " seq=" << reading->sequence << "\n";
         }
+    }
+    // Issue #620: count the reading and, when the state moved, one change
+    // event stamped with the shared present counter. Inert with the switch
+    // unset: one armed check.
+    if (reading->input_kind == GAMEINPUT_KIND_GAMEPAD) {
+        blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Gamepad, state_changed,
+                                                   reading->sequence, reading->gamepad.Buttons);
+    } else if (reading->input_kind == GAMEINPUT_KIND_KEYBOARD) {
+        blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Keyboard, state_changed,
+                                                   reading->sequence, reading->keys.size());
+    } else {
+        blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Mouse, state_changed,
+                                                   reading->sequence, reading->mouse.Buttons);
     }
     *out = reading;
     return kS_OK;
@@ -978,6 +1006,12 @@ int32_t GameInputCreate(uint64_t* out_game_input) {
     mouse_init.input_kind = GAMEINPUT_KIND_MOUSE;
     obj->PushReading(std::move(mouse_init));
 
+    // Issue #620: the three virtual devices this client makes available. With
+    // BLACKWALL_INPUT_EVIDENCE unset each call is one armed check.
+    blackwall::input::InputEvidenceNoteDeviceConnected(blackwall::input::InputKind::Gamepad);
+    blackwall::input::InputEvidenceNoteDeviceConnected(blackwall::input::InputKind::Keyboard);
+    blackwall::input::InputEvidenceNoteDeviceConnected(blackwall::input::InputKind::Mouse);
+
     const uint64_t h = reinterpret_cast<uint64_t>(obj.get());
     {
         std::lock_guard<std::mutex> lk(State().mu);
@@ -1059,6 +1093,32 @@ int32_t GameInputGetCurrentReading(
         const bool dev_ok = (device_id == 0) || (it->device_id == device_id);
         if (kind_ok && dev_ok) {
             *out_reading = it->handle;
+            // Issue #620: the scripted C reading path counts the reading and a
+            // state change whenever the state served differs from the previous
+            // one for that kind. Inert with the switch unset.
+            if (blackwall::input::InputEvidenceArmed()) {
+                bool state_changed = false;
+                uint64_t detail = 0;
+                blackwall::input::InputKind kind = blackwall::input::InputKind::Mouse;
+                if (it->input_kind == GAMEINPUT_KIND_GAMEPAD) {
+                    kind = blackwall::input::InputKind::Gamepad;
+                    state_changed =
+                        std::memcmp(&it->gamepad, &obj->c_gamepad, sizeof(it->gamepad)) != 0;
+                    obj->c_gamepad = it->gamepad;
+                    detail = it->gamepad.Buttons;
+                } else if (it->input_kind == GAMEINPUT_KIND_KEYBOARD) {
+                    kind = blackwall::input::InputKind::Keyboard;
+                    state_changed = !SameKeyState(it->keys, obj->c_keys);
+                    obj->c_keys = it->keys;
+                    detail = it->keys.size();
+                } else {
+                    state_changed =
+                        std::memcmp(&it->mouse, &obj->c_mouse, sizeof(it->mouse)) != 0;
+                    obj->c_mouse = it->mouse;
+                    detail = it->mouse.Buttons;
+                }
+                blackwall::input::InputEvidenceNoteReading(kind, state_changed, it->handle, detail);
+            }
             return kS_OK;
         }
     }

@@ -770,6 +770,341 @@ void TestParallelDetile() {
     (void)scratch;
 }
 
+// The 1D thin family: the 8x8 element micro-tile in Morton order, the tiles laid
+// out a tile row at a time, and every level padded to whole 256-byte quanta.
+void TestThin1DFamily() {
+    const uint32_t thin = xg::kSwizzleMode1DThin;
+
+    // The family has a selector of its own: it is not one of the console's
+    // verified swizzle mode values, its block is the 256-byte level quantum,
+    // and the formats it tiles are the five element sizes it is written for.
+    for (uint32_t mode : {uint32_t{0}, uint32_t{1}, uint32_t{2}, uint32_t{3}, uint32_t{4},
+                          uint32_t{5}, uint32_t{6}, uint32_t{7}, uint32_t{8}, uint32_t{9},
+                          uint32_t{10}, uint32_t{11}, uint32_t{16}, uint32_t{17}, uint32_t{18},
+                          uint32_t{19}, uint32_t{20}, uint32_t{21}, uint32_t{22}, uint32_t{23},
+                          uint32_t{24}, uint32_t{25}, uint32_t{26}, uint32_t{27}}) {
+        SX_REQUIRE(mode != thin);
+    }
+    SX_REQUIRE(xg::SwizzleBlockBytes(thin) == 256);
+    SX_REQUIRE(xg::SwizzleBlockBytes(thin) == xg::kThin1DLevelAlignmentBytes);
+    SX_REQUIRE(xg::kThin1DMicroTileEdge == 8);
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(thin, kRgba8));   // 4 bytes
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(thin, kR8));      // 1 byte
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(thin, 49));       // R8G8, 2 bytes
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(thin, 10));       // R16G16B16A16_FLOAT, 8 bytes
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(thin, kBc1));     // 8 bytes
+    SX_REQUIRE(xg::IsSwizzleModeAddressed(thin, kBc3));     // 16 bytes
+    SX_REQUIRE(!xg::IsSwizzleModeAddressed(thin, 6));       // 12 bytes: no thin tiling
+    SX_REQUIRE(!xg::IsPipeXorMode(thin));
+
+    // The Morton code, checked against a second implementation written here from
+    // the geometry: the low bit of each coordinate takes a bit of the code, with
+    // x in the even positions and y in the odd ones. The table is then what the
+    // address checks below are compared with, never the function under test.
+    uint32_t table[8][8] = {};
+    for (uint32_t y = 0; y < 8; ++y) {
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t sx = (x & 1u) | ((x & 2u) << 1) | ((x & 4u) << 2);
+            const uint32_t sy = (y & 1u) | ((y & 2u) << 1) | ((y & 4u) << 2);
+            table[y][x] = sx | (sy << 1);
+            SX_REQUIRE(xg::Thin1DMortonIndex(x, y) == table[y][x]);
+        }
+    }
+    SX_REQUIRE(table[0][0] == 0 && table[0][1] == 1 && table[1][0] == 2);
+    SX_REQUIRE(table[1][1] == 3 && table[0][2] == 4 && table[0][4] == 16 && table[4][0] == 32);
+    SX_REQUIRE(table[7][7] == 63);
+    {
+        bool seen[64] = {};
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (uint32_t x = 0; x < 8; ++x) {
+                SX_REQUIRE(!seen[table[y][x]]);
+                seen[table[y][x]] = true;
+            }
+        }
+    }
+    // The code is six bits: coordinates past the micro-tile wrap modulo 8.
+    SX_REQUIRE(xg::Thin1DMortonIndex(9, 10) == xg::Thin1DMortonIndex(1, 2));
+
+    // Padded extent: height up to the micro-tile edge, width up to the edge and
+    // then a micro-tile at a time until the byte size is a whole 256-byte quantum.
+    struct ExtentCase {
+        uint32_t w, h, bpe, pitch, ph;
+    };
+    const ExtentCase extents[] = {
+        {1, 1, 4, 8, 8},         // 8x8x4 = 256
+        {1, 1, 1, 32, 8},        // 32x8x1 = 256
+        {1, 1, 2, 16, 8},        // 16x8x2 = 256
+        {1, 1, 8, 8, 8},         // 8x8x8 = 512, two quanta already
+        {1, 1, 16, 8, 8},        // 8x8x16 = 1024
+        {3, 3, 4, 8, 8},         // 8x8x4 = 256
+        {5, 5, 2, 16, 8},        // 8x8x2 = 128, one more micro-tile: 16x8x2 = 256
+        {9, 1, 4, 16, 8},        // 16x8x4 = 512
+        {100, 1, 4, 104, 8},     // 104x8x4 = 3328 = 13 quanta
+        {1024, 1, 4, 1024, 8},   // 1024x8x4 = 32768
+        {16, 16, 8, 16, 16},     // 16x16x8 = 2048
+        {17, 17, 8, 24, 24},     // 24x24x8 = 4608 = 18 quanta
+        {33, 33, 16, 40, 40},    // 40x40x16 = 25600 = 100 quanta
+    };
+    for (const ExtentCase& c : extents) {
+        uint32_t pitch = 0, ph = 0;
+        SX_REQUIRE(xg::Thin1DPaddedExtent(c.w, c.h, c.bpe, &pitch, &ph));
+        SX_REQUIRE(pitch == c.pitch && ph == c.ph);
+        SX_REQUIRE(pitch % 8 == 0 && ph % 8 == 0);
+        SX_REQUIRE((static_cast<uint64_t>(pitch) * ph * c.bpe) % 256 == 0);
+        SX_REQUIRE(pitch >= c.w && ph >= c.h);
+    }
+    {
+        uint32_t pitch = 0, ph = 0;
+        SX_REQUIRE(!xg::Thin1DPaddedExtent(0, 1, 4, &pitch, &ph));
+        SX_REQUIRE(!xg::Thin1DPaddedExtent(1, 0, 4, &pitch, &ph));
+        SX_REQUIRE(!xg::Thin1DPaddedExtent(1, 1, 12, &pitch, &ph));
+        SX_REQUIRE(!xg::Thin1DPaddedExtent(1, 1, 3, &pitch, &ph));
+        SX_REQUIRE(!xg::Thin1DPaddedExtent(1, 1, 4, nullptr, &ph));
+        SX_REQUIRE(!xg::Thin1DPaddedExtent(1, 1, 4, &pitch, nullptr));
+        uint64_t off = 0;
+        SX_REQUIRE(!xg::Thin1DTiledOffset(0, 0, 8, 4, nullptr));
+        SX_REQUIRE(!xg::Thin1DTiledOffset(0, 0, 0, 4, &off));
+        SX_REQUIRE(!xg::Thin1DTiledOffset(0, 0, 12, 4, &off));
+        SX_REQUIRE(!xg::Thin1DTiledOffset(0, 0, 8, 12, &off));
+        SX_REQUIRE(!xg::Thin1DTiledOffset(8, 0, 8, 4, &off));
+        uint32_t x = 0, y = 0;
+        SX_REQUIRE(!xg::Thin1DLinearPosition(3, 8, 4, &x, &y));
+        SX_REQUIRE(!xg::Thin1DLinearPosition(0, 8, 4, nullptr, &y));
+        SX_REQUIRE(!xg::Thin1DLinearPosition(0, 10, 4, &x, &y));
+    }
+
+    // Linear -> tiled and tiled -> linear on known offsets of a pitch-16 level:
+    // a 4-byte element's Morton code puts x bit 0 at address bit 2 and y bit 0
+    // at address bit 3, and the next micro-tile in the row starts 64 elements on.
+    {
+        const uint64_t expected_4b[8] = {
+            // (0,0), (1,0), (0,1), (2,0), (0,2), (4,0), (0,4), (7,7)
+            0, 4, 8, 16, 32, 64, 128, 252};
+        const uint32_t xs[8] = {0, 1, 0, 2, 0, 4, 0, 7};
+        const uint32_t ys[8] = {0, 0, 1, 0, 2, 0, 4, 7};
+        for (int i = 0; i < 8; ++i) {
+            uint64_t off = ~0ull;
+            SX_REQUIRE(xg::Thin1DTiledOffset(xs[i], ys[i], 16, 4, &off));
+            SX_REQUIRE(off == expected_4b[i]);
+            uint32_t x = 99, y = 99;
+            SX_REQUIRE(xg::Thin1DLinearPosition(off, 16, 4, &x, &y));
+            SX_REQUIRE(x == xs[i] && y == ys[i]);
+        }
+        uint64_t off = 0;
+        SX_REQUIRE(xg::Thin1DTiledOffset(8, 0, 16, 4, &off) && off == 256);
+        SX_REQUIRE(xg::Thin1DTiledOffset(9, 0, 16, 4, &off) && off == 260);
+        SX_REQUIRE(xg::Thin1DTiledOffset(8, 1, 16, 4, &off) && off == 264);
+        // Tile row 1 is two micro-tiles on: 2 * 64 elements * 4 bytes.
+        SX_REQUIRE(xg::Thin1DTiledOffset(0, 8, 16, 4, &off) && off == 512);
+        // Row neighbours differ in the element size's lowest address bit, column
+        // neighbours in the next one up.
+        for (uint32_t y = 0; y < 8; ++y) {
+            for (uint32_t x = 0; x < 8; x += 2) {
+                uint64_t a = 0, b = 0;
+                SX_REQUIRE(xg::Thin1DTiledOffset(x, y, 16, 4, &a));
+                SX_REQUIRE(xg::Thin1DTiledOffset(x + 1, y, 16, 4, &b));
+                SX_REQUIRE(b - a == 4);
+            }
+        }
+        for (uint32_t x = 0; x < 8; ++x) {
+            for (uint32_t y = 0; y < 8; y += 2) {
+                uint64_t a = 0, b = 0;
+                SX_REQUIRE(xg::Thin1DTiledOffset(x, y, 16, 4, &a));
+                SX_REQUIRE(xg::Thin1DTiledOffset(x, y + 1, 16, 4, &b));
+                SX_REQUIRE(b - a == 8);
+            }
+        }
+    }
+    {
+        // The same geometry at 16 bytes per element: the code starts at address
+        // bit 4, so row neighbours differ by 16 and column neighbours by 32.
+        uint64_t off = 0;
+        SX_REQUIRE(xg::Thin1DTiledOffset(1, 0, 16, 16, &off) && off == 16);
+        SX_REQUIRE(xg::Thin1DTiledOffset(0, 1, 16, 16, &off) && off == 32);
+        SX_REQUIRE(xg::Thin1DTiledOffset(2, 0, 16, 16, &off) && off == 64);
+        SX_REQUIRE(xg::Thin1DTiledOffset(4, 0, 16, 16, &off) && off == 256);
+        SX_REQUIRE(xg::Thin1DTiledOffset(0, 4, 16, 16, &off) && off == 512);
+        SX_REQUIRE(xg::Thin1DTiledOffset(7, 7, 16, 16, &off) && off == 1008);
+        SX_REQUIRE(xg::Thin1DTiledOffset(0, 8, 16, 16, &off) && off == 2048);
+    }
+
+    // Bijection and full coverage of a small surface at 32-bit and BC element
+    // sizes: every element position of the padded level maps to its own bytes
+    // and every byte of the level is covered by exactly one element.
+    for (uint32_t bpe : {uint32_t{4}, uint32_t{8}, uint32_t{16}}) {
+        const uint32_t w = 20, h = 9;
+        uint32_t pitch = 0, ph = 0;
+        SX_REQUIRE(xg::Thin1DPaddedExtent(w, h, bpe, &pitch, &ph));
+        const size_t bytes = static_cast<size_t>(pitch) * ph * bpe;
+        std::vector<uint8_t> owner(bytes, 0);
+        std::vector<uint8_t> slots(static_cast<size_t>(pitch) * ph, 0);
+        for (uint32_t y = 0; y < ph; ++y) {
+            for (uint32_t x = 0; x < pitch; ++x) {
+                uint64_t off = ~0ull;
+                SX_REQUIRE(xg::Thin1DTiledOffset(x, y, pitch, bpe, &off));
+                SX_REQUIRE(off + bpe <= bytes);
+                for (uint32_t b = 0; b < bpe; ++b) {
+                    SX_REQUIRE(owner[off + b] == 0);
+                    owner[off + b] = 1;
+                }
+                uint32_t lx = 0, ly = 0;
+                SX_REQUIRE(xg::Thin1DLinearPosition(off, pitch, bpe, &lx, &ly));
+                SX_REQUIRE(lx == x && ly == y);
+                SX_REQUIRE(slots[off / bpe] == 0);
+                slots[off / bpe] = 1;
+            }
+        }
+        for (uint8_t slot : slots) SX_REQUIRE(slot == 1);
+    }
+
+    auto l = std::make_unique<XG_RESOURCE_LAYOUT>();
+
+    // The layout's own address, for three element sizes, against the geometry
+    // recomputed from the table built above rather than from the library.
+    for (uint32_t format : {kRgba8, kBc1, kBc3}) {
+        const uint32_t bpe = xg::FormatBytesPerElement(format);
+        xg::ComputeTexture2DLayout(DescMode(40, 24, 1, format, thin), l.get());
+        SX_REQUIRE(xg::IsAddressable(*l));
+        const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[0];
+        SX_REQUIRE(m.SwizzleMode == thin && m.Reserved64 == 0);
+        uint32_t pitch = 0, ph = 0;
+        SX_REQUIRE(xg::Thin1DPaddedExtent(m.WidthElements, m.HeightElements, bpe, &pitch, &ph));
+        SX_REQUIRE(m.PaddedWidthElements == pitch && m.PaddedHeightElements == ph);
+        SX_REQUIRE(m.SizeBytes == static_cast<uint64_t>(pitch) * ph * bpe);
+        SX_REQUIRE(m.PitchBytes == pitch * bpe);
+        SX_REQUIRE(m.AlignmentBytes == 256 && l->BaseAlignmentBytes == 256);
+        const uint32_t tiles_wide = pitch / 8;
+        for (uint32_t y = 0; y < m.HeightElements; ++y) {
+            for (uint32_t x = 0; x < m.WidthElements; ++x) {
+                const uint64_t expected =
+                    (static_cast<uint64_t>(y / 8) * tiles_wide + x / 8) * 64ull * bpe +
+                    static_cast<uint64_t>(table[y % 8][x % 8]) * bpe;
+                SX_REQUIRE(Offset(*l, 0, 0, x, y) == expected);
+                uint64_t direct = 0;
+                SX_REQUIRE(xg::Thin1DTiledOffset(x, y, pitch, bpe, &direct));
+                SX_REQUIRE(direct == expected);
+            }
+        }
+    }
+
+    // A 1D resource in the family is addressable and is laid out by the
+    // geometry: 100 elements wide pads to 104 across (104x8x4 = 3328 bytes, 13
+    // quanta) and 8 down.
+    XG_TEXTURE1D_DESC d1{};
+    d1.Width = 100;
+    d1.MipLevels = 1;
+    d1.ArraySize = 1;
+    d1.Format = kRgba8;
+    d1.SwizzleMode = thin;
+    xg::ComputeTexture1DLayout(d1, l.get());
+    SX_REQUIRE(l->Dimension == 2 && l->Planes == 1 && xg::IsAddressable(*l));
+    SX_REQUIRE(l->BaseAlignmentBytes == 256 && l->Plane[0].BaseAlignmentBytes == 256);
+    SX_REQUIRE(xg::LayoutBlockBytes(*l) == 256);
+    SX_REQUIRE(l->MipLevels == 1 && l->Plane[0].Reserved2C == 1 && l->Plane[0].Reserved30 == 0);
+    {
+        const XG_MIPLEVEL_LAYOUT& m = l->Plane[0].MipLayout[0];
+        SX_REQUIRE(m.SwizzleMode == thin && m.Reserved64 == 0);
+        SX_REQUIRE(m.WidthElements == 100 && m.HeightElements == 1);
+        SX_REQUIRE(m.PaddedWidthElements == 104 && m.PaddedHeightElements == 8);
+        SX_REQUIRE(m.PitchPixels == 104 && m.PitchBytes == 416);
+        SX_REQUIRE(m.SizeBytes == 3328 && l->SizeBytes == 3328);
+        SX_REQUIRE(m.AlignmentBytes == 256 && m.OffsetBytes == 0);
+    }
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 0) == 0);
+    SX_REQUIRE(Offset(*l, 0, 0, 1, 0) == 4);
+    SX_REQUIRE(Offset(*l, 0, 0, 0, 1) == 8);
+    SX_REQUIRE(Offset(*l, 0, 0, 2, 0) == 16);
+    SX_REQUIRE(Offset(*l, 0, 0, 8, 0) == 256);
+    SX_REQUIRE(Offset(*l, 0, 0, 99, 0) == (12ull * 64 + table[0][3]) * 4);
+    // The copy path walks the same addresses: a row in, a row out.
+    {
+        std::vector<uint8_t> memory(static_cast<size_t>(l->SizeBytes), 0);
+        std::vector<uint8_t> rows(400, 0);
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = static_cast<uint8_t>(i * 5 + 3);
+        SX_REQUIRE(xg::CopyIntoSubresource(*l, memory.data(), 0, 0, rows.data(), 400));
+        std::vector<uint8_t> back(rows.size(), 0);
+        SX_REQUIRE(xg::CopyFromSubresource(*l, memory.data(), 0, 0, back.data(), 400));
+        SX_REQUIRE(std::memcmp(rows.data(), back.data(), rows.size()) == 0);
+    }
+    // Array slices repeat the level one 256-byte-aligned level apart.
+    d1.ArraySize = 2;
+    xg::ComputeTexture1DLayout(d1, l.get());
+    SX_REQUIRE(l->SizeBytes == 6656 && l->Plane[0].Reserved10 == 3328);
+    SX_REQUIRE(Offset(*l, 0, 1, 1, 0) == 3328 + 4);
+    SX_REQUIRE(xg::IsAddressable(*l));
+
+    // A 2D resource with levels in the family reports the same mip tail
+    // boundary the other families do (Reserved2C names the first tail mip,
+    // Reserved30 the count, Reserved64 marks the mip in the tail block), and
+    // the mip that sits in the tail block is refused by the plain untile
+    // equation exactly as theirs is.
+    xg::ComputeTexture2DLayout(DescMode(64, 64, 7, kRgba8, thin), l.get());
+    SX_REQUIRE(xg::IsAddressable(*l));
+    const XG_PLANE_LAYOUT& p = l->Plane[0];
+    SX_REQUIRE(p.Reserved2C == 6 && p.Reserved30 == 1);
+    const uint64_t expected_offsets[7] = {6144, 2048, 1024, 768, 512, 256, 0};
+    const uint64_t expected_sizes[7] = {16384, 4096, 1024, 256, 256, 256, 256};
+    for (uint32_t m = 0; m < 7; ++m) {
+        SX_REQUIRE(p.MipLayout[m].OffsetBytes == expected_offsets[m]);
+        SX_REQUIRE(p.MipLayout[m].SizeBytes == expected_sizes[m]);
+        SX_REQUIRE(p.MipLayout[m].OffsetBytes % 256 == 0);
+        SX_REQUIRE(p.MipLayout[m].AlignmentBytes == 256);
+        SX_REQUIRE(p.MipLayout[m].SwizzleMode == thin);
+        SX_REQUIRE(p.MipLayout[m].Reserved64 == (m == 6 ? 1u : 0u));
+    }
+    SX_REQUIRE(p.Reserved10 == 22528 && l->SizeBytes == 22528);
+    {
+        xg::UntileParams params{};
+        SX_REQUIRE(!xg::UntileParamsFor(*l, 6, 0, &params));
+        SX_REQUIRE(params.block_bytes == 0);
+        SX_REQUIRE(xg::UntileParamsFor(*l, 0, 0, &params));
+        SX_REQUIRE(params.block_bytes == 256 && params.block_w == 8 && params.block_h == 8);
+        SX_REQUIRE(params.pitch_blocks == 8 && params.block_bytes == 64 * 4);
+        SX_REQUIRE(params.width_elements == 64 && params.height_elements == 64);
+        SX_REQUIRE(params.bytes_per_element == 4);
+        SX_REQUIRE(params.pattern_terms[0] == (2u << 8) && params.pattern_terms[1] == (2u << 8));
+        SX_REQUIRE(params.pattern_terms[2] == ((0u << 8) | 0u));  // address bit 2: x bit 0
+        SX_REQUIRE(params.pattern_terms[3] == ((1u << 8) | 0u));  // address bit 3: y bit 0
+        SX_REQUIRE(params.pattern_terms[4] == ((0u << 8) | 1u));  // address bit 4: x bit 1
+        SX_REQUIRE(params.pattern_terms[5] == ((1u << 8) | 1u));
+        SX_REQUIRE(params.pattern_terms[6] == ((0u << 8) | 2u));
+        SX_REQUIRE(params.pattern_terms[7] == ((1u << 8) | 2u));
+    }
+    {
+        // The same boundary and the same refusal on a 4 KB family, as the
+        // control: the first mip the layout packs into the tail block is
+        // refused by the plain untile equation there too.
+        xg::ComputeTexture2DLayout(DescMode(64, 64, 7, kRgba8, XG_SWIZZLE_MODE_4KB_S), l.get());
+        const XG_PLANE_LAYOUT& c = l->Plane[0];
+        SX_REQUIRE(c.Reserved30 >= 1 && c.Reserved2C < 7);
+        SX_REQUIRE(c.MipLayout[c.Reserved2C].Reserved64 == 1);
+        xg::UntileParams params{};
+        SX_REQUIRE(!xg::UntileParamsFor(*l, c.Reserved2C, 0, &params));
+    }
+
+    // Every element of every subresource lands on its own bytes and copies back
+    // the way it went in, at 4, 8 and 16 bytes and over mip chains and arrays.
+    CheckDisjoint(DescMode(64, 64, 7, kRgba8, thin));
+    RoundTrip(DescMode(64, 64, 7, kRgba8, thin));
+    RoundTrip(DescMode(64, 64, 7, kRgba8, thin, 2));
+    CheckDisjoint(DescMode(40, 24, 5, kBc1, thin, 2));
+    RoundTrip(DescMode(40, 24, 5, kBc1, thin, 2));
+    RoundTrip(DescMode(33, 17, 6, kBc3, thin));
+    RoundTrip(DescMode(128, 64, 8, 49, thin));  // R8G8
+    RoundTrip(DescMode(48, 80, 7, 10, thin));   // R16G16B16A16_FLOAT
+
+    // No described resource shape suggests the thin family; the suggestion
+    // table answers the same for every dimension as before.
+    SX_REQUIRE(xg::SuggestSwizzleMode(2, kRgba8, 1024, 1, 1, 1, false, false) ==
+               XG_SWIZZLE_MODE_4KB_S);
+    SX_REQUIRE(xg::SuggestSwizzleMode(3, kRgba8, 64, 64, 1, 1, false, false) ==
+               XG_SWIZZLE_MODE_4KB_S);
+    SX_REQUIRE(xg::SuggestSwizzleMode(4, kRgba8, 64, 64, 8, 1, false, false) ==
+               XG_SWIZZLE_MODE_4KB_S);
+    SX_REQUIRE(xg::SuggestSwizzleMode(3, kRgba8, 64, 64, 1, 1, false, true) ==
+               XG_SWIZZLE_MODE_64KB_R_X);
+}
+
 }  // namespace
 
 int main() {
@@ -782,6 +1117,7 @@ int main() {
     Test64KRoundTrip();
     TestVolumes1DAndBuffers();
     TestPipeXor();
+    TestThin1DFamily();
     TestParallelDetile();
     std::printf("test_xg_layout: OK\n");
     return 0;
