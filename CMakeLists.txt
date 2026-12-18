@@ -133,6 +133,7 @@ add_library(blackwall_core STATIC
     src/gpu/root_binding.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
+    src/gpu/deferred_cmdlist.cpp
     src/gpu/dirty_diff.cpp
     src/gpu/bcpack_gpu.cpp
     src/gpu/vulkan_backend.cpp
@@ -1479,7 +1480,12 @@ target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
 # jobs run in the order they were handed over and that a caller's ticket only
 # completes once its job has; the second half plans the diff pass and runs it on a
 # live device, so a buffer written through a compute dispatch reports exactly the
-# pages that changed; the third half drives the writeback tracker's elision.
+# pages that changed; the third half drives the writeback tracker's elision. The
+# deferred command-list translation pool (issue #648) runs device-free in the
+# same target: a synthetic list translated on the workers records the same
+# commands in the same order as inline translation, a non-deferrable call is a
+# barrier, a refused or failed call falls back inline and counts, and the switch
+# off leaves the inline path unchanged.
 blackwall_add_test(test_d3d12_async_submit tests/test_d3d12_async_submit.cpp)
 # F81: dependency-closed submission splitting, sliced GPU fence waits with
 # early device-removed detection, and the idle driver-cache working-set
