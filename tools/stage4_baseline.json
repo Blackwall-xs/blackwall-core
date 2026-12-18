@@ -8,10 +8,16 @@
     "ram_class": "8 GiB",
     "adapter": "Microsoft Basic Render Driver (WARP)"
   },
-  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver, 2 vCPU, 8 GiB): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter",
+  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver, 2 vCPU, 8 GiB): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter; translation cache counts derive from the harness frame loop (--frames 60 --warmup 4): warm hits 60-60, misses 0-0, entries 1-1; cold hits 59-59, misses 1-1, entries 1-1, and the local run over the same flags matched both; the cache floors warm_hits_floor 1 and cold_misses_floor 1 reject a warm report with zero hits and a cold report with zero misses without pinning the recorded frame count",
   "hidden_regression_margin_pct": {
     "frame_time_mean_ms": 50.0,
     "frame_time_p99_ms": 75.0
+  },
+  "cache": {
+    "windows-latest / Microsoft Basic Render Driver": {
+      "warm_hits_floor": 1,
+      "cold_misses_floor": 1
+    }
   },
   "metrics": {
     "frame_time_mean_ms": {

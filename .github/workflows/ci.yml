@@ -75,14 +75,19 @@ jobs:
   # exact-host-VA APIs are missing, so its tests are built and run on a
   # non-Windows host as well. The runner target itself is Windows-only, so this
   # job configures the project and builds the standalone engine test target.
-  # M3: the Stage 4 measurement framework. The harness runs once per build on the
-  # runner, and its per-title report is the artifact the job leaves behind, so
-  # every title run produces a document with the same schema, the same metric
-  # names and the same profile string as the next one (docs/BENCHMARKS.md,
-  # section 6). What the job gates is the measured-per-title gate: every Stage 4
-  # quantity has a reading on this host. The title's thresholds are reported and
-  # not enforced, because a shared runner is not a measurement host; a run that
-  # wants them counted passes `--require-targets` on a quiet host.
+  # M3: the Stage 4 measurement framework. The harness runs three times per build
+  # on the runner (docs/BENCHMARKS.md section 6.5): the default warm run, a cold
+  # translation cache run and a run at the generic 30 fps budget tier. Each
+  # produces a per-title report with the same schema, the same metric names and
+  # the same profile string as the next one (docs/BENCHMARKS.md, section 6), and
+  # each report is kept as an artifact. What the job gates is the
+  # measured-per-title gate: every Stage 4 quantity has a reading on this host.
+  # The title's thresholds are reported and not enforced, because a shared runner
+  # is not a measurement host; a run that wants them counted passes
+  # `--require-targets` on a quiet host. The performance gate also checks the
+  # translation cache counts (warm hits exceed misses and reach the floor, a cold
+  # run reaches its misses floor) and asserts that the 30 fps verdict names the
+  # tier and reports every metric.
   stage4-bench:
     name: Stage 4 bench report
     runs-on: windows-latest
@@ -103,8 +108,20 @@ jobs:
       - name: Run the Stage 4 frame loop
         run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
 
+      - name: Run the Stage 4 frame loop with a cold translation cache
+        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json
+
+      - name: Run the Stage 4 frame loop at the 30 fps budget tier
+        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json
+
       - name: Run the Stage 4 performance regression gate
         run: python tools/stage4_perf_gate.py --report stage4-bench.json
+
+      - name: Run the Stage 4 performance regression gate for the cold cache
+        run: python tools/stage4_perf_gate.py --report stage4-bench-cold.json
+
+      - name: Run the Stage 4 performance regression gate at the 30 fps tier
+        run: python tools/stage4_perf_gate.py --report stage4-bench-30fps.json --expect-budget-tier 30fps
 
       # Kept even when the gate fails: the report is what says which metric had
       # no reading, so losing it would leave the failure unexplained.
@@ -114,6 +131,22 @@ jobs:
         with:
           name: stage4-bench-report
           path: stage4-bench.json
+          if-no-files-found: error
+
+      - name: Keep the cold cache report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4-bench-cold-report
+          path: stage4-bench-cold.json
+          if-no-files-found: error
+
+      - name: Keep the 30 fps report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4-bench-30fps-report
+          path: stage4-bench-30fps.json
           if-no-files-found: error
 
   cpu-shader-linux:

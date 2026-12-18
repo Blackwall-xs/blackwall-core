@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (696 of 697 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `218/218` targets, `216` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `218/218` targets, `216` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -27,10 +27,10 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **PE64 Loader, TLS & Zen 2 VEH** | `Core` | `13 of 13` | `100%` | PE32+ mapping, tls_slot0.cpp, api_set.cpp, load_config.cpp, FindExportInImage/GetProcAddress, side-by-side MappedPeImage, console_alloc.cpp (#150), Zen 2 VEH (CLWB/CLZERO/RDPRU/MONITORX/MWAITX/RDPID/EXTRQ/INSERTQ) |
 | **Middleware (Bink2 / FSR)** | `Middleware` | `11 of 11` | `100%` | 36 Bink2Scarlett + 22 FidelityFX exports; FSR 2/3 temporal history, Bink 2 bitstream frames whose skip packets keep the previous picture instead of failing the stream, intra/inter/skip macroblocks with half-pel motion compensation and dequantized DCT residuals written as planar YUV/alpha straight into the title's frame buffers (#172), slice-coded frames with the in-loop deblocking filter and the KB2 header revisions with declared track formats, the MDCT, block DCT-IV and lapped RDFT audio tracks decoded to PCM with track selection and audio/video timestamp sync (#215), and an ffx_upscaler_shim dispatch with the DX12 ID3D12Resource*/ID3D12GraphicsCommandList* shape beside the CPU RGBA path (#152) |
 | **XMem, Physical Pages & Coherence** | `xgameruntime` | `8 of 8` | `100%` | 28 exports (xgameruntime + xmem.dll); 64 KB/4 MB aliasing landed; the XMemRuntime and the shared physical-page registry are wired into xgameruntime and d3d12_xs, non-UAV DEFAULT buffers are shadowed on Map, real host heaps back CreateHeap/CreatePlacedResource placements with heapOffset aliasing, the shadow pool is chunk-staged under the DXGI budget (#147), the pooled VRAM slabs and the 40-bit GPU address to copy page directory answer small transient buffers and raw accesses (#168), and the GPU fault-logging UAV (u253) with per-frame directory backfill and pre-dispatch speculative page preparation resolve raw 64-bit pointer accesses (#222) |
+| **XSystem, XPackage & WinRT** | `xgameruntime` | `6 of 6` | `100%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; XPackage mount/chunk/install-monitor/write-stats slots, the install-chunk and uninstall slots answered from the offline package model (#636), every XNetworking slot (#151) and the typed XWinRT projections for the 20 built-in offline classes |
 | **XVC/XVD Content Decryption** | `Storage` | `6 of 6` | `100%` | 6 of 6 in-scope items: AES-128-CBC 4 KB page decryption, SetContentKey/ClearContentKey for caller-supplied CIKs, SHA-256 user-data verification, XVD header parsing, per-block hash-tree verification against the header's root hash and the mutable block table the reads resolve through; retail key/licence acquisition is out of scope per ADR 0003 and is not part of the denominator |
 | **DirectStorage & XVD** | `Storage` | `5 of 5` | `100%` | 27 DStorage exports + XVD container; COM dstorage_guest wired to dstorage_codec + EnqueueSignal/CancelRequestsWithTag/RetrieveErrorRecord (#149) landed; SHA-256 hash tree over the stored XVD blocks checked block by block against the header's root hash (tampered pages refused), and the mutable logical-to-physical block table ReadUserData/ReadUserDataStreamed resolve through (#167) |
 | **Host Bring-up (Threads, Input Parity, HUD)** | `Platform` | `5 of 5` | `100%` | P-core/CCD thread placement with the plan it reports (render/RHI on primary P-core threads, workers on SMT siblings, one CCD when it fits, the spill stated when it does not) and the Windows affinity behind it; HID haptics parity, so the console's four rumble motors reach a DualShock 4 (two) and a DualSense (four) through the same GameInput call as XInput, over USB or Bluetooth; and a CPU-only diagnostic HUD that lays the frame, shader, thread and input counters out on a 5x7 bitmap font as an R8 coverage image (`test_thread_placement`, `test_gameinput_haptics`, `test_diagnostic_hud`) |
-| **XSystem, XPackage & WinRT** | `xgameruntime` | `5 of 5` | `100%` | 24 exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; XPackage mount/chunk/install-monitor/write-stats slots, every XNetworking slot (#151) and the typed XWinRT projections for the 20 built-in offline classes |
 | **PresentX / Display** | `Graphics` | `4 of 4` | `100%` | Single-plane PresentX -> DXGI FlipDiscard swapchain, multi-plane HUD composition with per-plane scaling drawn on the present list, and an HDR10 (PQ over Rec.2020) colour space on a 10-bit chain (#152) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `3 of 3` | `100%` | 8 C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb; a build carrying the title's own command list records onto it and submits nothing, so no frame waits on a private-queue fence (#152) |
 | **Networking (HTTP / XCurl)** | `Networking` | `2 of 2` | `100%` | 44 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, WinHTTP live transport, async callbacks, headers |
@@ -158,7 +158,8 @@ repository is public, so no invitation is needed.
    `Gates G1-G4`, the required check context; G1-G6 checks on `ubuntu-latest`),
    `build-and-test` (the Release configure, build and full `ctest` run above on
    `windows-latest`, `ctest -L cpu` then `ctest -L gpu`), `stage4-bench` (display
-   name `Stage 4 bench report`), `cpu-shader-linux` (the RDNA2 CPU host tests),
+   name `Stage 4 bench report`, the warm, cold cache and 30 fps tier bench runs
+   with their performance gate), `cpu-shader-linux` (the RDNA2 CPU host tests),
    `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and
    `vulkan-portable-linux` (the portable Vulkan host tests with no display). Two
    optional hardware GPU lanes, `live-gpu-windows` and `live-vulkan-linux`, run
@@ -236,9 +237,14 @@ compile clean at `/W4` (MSVC) and `-Wall -Wextra` (GCC/Clang).
 `./build/blackwall_bench` is the M1 measurement harness: it runs the synthetic
 frame loop once per adapter the host offers and prints the per-title report of
 frame time, page-op cost, bytes copied per frame and the integrated-against-
-discrete comparison (`--json PATH` stores the same numbers). It takes no title
-and no game data; the measured quantities, the arms and the honest limits are
-in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+discrete comparison (`--json PATH` stores the same numbers). The
+`--cache-mode cold|warm` option selects a cleared or warmed translation cache
+and `--budget-tier 30fps|60fps` judges the run against a generic performance
+budget tier; the
+`stage4-bench` CI job runs the default warm, cold cache and 30 fps invocations
+and gates all three reports (docs/BENCHMARKS.md sections 6.5 and 6.6). It takes
+no title and no game data; the measured quantities, the arms and the honest
+limits are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Repository gates
 

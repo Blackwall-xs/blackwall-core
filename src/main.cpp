@@ -128,7 +128,7 @@ void PrintUsage() {
               << "    N child processes, one per shard; --dry-run plans the shard and compiles\n"
               << "    nothing. The book is written by a run with BLACKWALL_PIPELINE_BOOK set.\n"
               << "  blackwall prepare-shaders <book_dir> [--verify] [--workers N] [--wait-ms N]\n"
-              << "         [--dry-run]\n"
+              << "         [--dry-run] [--coverage-json PATH] [--hotset PATH]\n"
               << "    Offline shader preparation for a launcher pre-run stage: warms the shader\n"
               << "    cache from the book and writes the warm pipeline manifest; --verify checks\n"
               << "    the manifest and the cache without translating or deleting anything.\n"
@@ -595,6 +595,8 @@ int main(int argc, char** argv) {
                 options.dry_run = true;
             } else if (arg == "--coverage-json" && i + 1 < argc) {
                 options.coverage_json_path = argv[++i];
+            } else if (arg == "--hotset" && i + 1 < argc) {
+                options.hotset_path = argv[++i];
             } else {
                 std::cerr << "[prepare-shaders] unknown option: " << arg << "\n";
                 PrintUsage();
@@ -644,6 +646,25 @@ int main(int argc, char** argv) {
         }
         const blackwall::gpu::WarmCacheCoverageReport coverage =
             blackwall::gpu::ComputeWarmCacheCoverage(options.book_directory);
+        // Issue #654: drawn hot set coverage. A named --hotset path that cannot
+        // be read is an error; the default drawn-pipelines.txt is measured only
+        // when it is present in the book directory.
+        const std::string hotset_file =
+            options.hotset_path.empty()
+                ? options.book_directory + "/" +
+                      std::string(blackwall::gpu::kDrawnPipelinesFileName)
+                : options.hotset_path;
+        std::vector<blackwall::gpu::HotsetEntry> hotset_entries;
+        std::uint64_t hotset_unparsed = 0;
+        bool have_hotset = blackwall::gpu::LoadDrawnHotsetFile(
+            hotset_file, &hotset_entries, &hotset_unparsed);
+        if (!have_hotset && !options.hotset_path.empty()) {
+            std::cerr << "[prepare-shaders] could not read hotset " << hotset_file << "\n";
+            return 1;
+        }
+        const blackwall::gpu::HotsetCoverageReport hotset_coverage =
+            have_hotset ? blackwall::gpu::ComputeHotsetCoverage(coverage, hotset_entries)
+                        : blackwall::gpu::HotsetCoverageReport{};
         if (!options.coverage_json_path.empty()) {
             std::ofstream out(options.coverage_json_path, std::ios::binary | std::ios::trunc);
             if (!out) {
@@ -651,7 +672,8 @@ int main(int argc, char** argv) {
                           << options.coverage_json_path << "\n";
                 return 1;
             }
-            out << blackwall::gpu::FormatWarmCacheCoverageJson(coverage);
+            out << blackwall::gpu::FormatWarmCacheCoverageJson(
+                coverage, have_hotset ? &hotset_coverage : nullptr);
             out.put('\n');
         }
         std::cout << "[prepare-shaders] coverage="
@@ -660,6 +682,14 @@ int main(int argc, char** argv) {
                   << coverage.miss_count << " missing, "
                   << coverage.corrupt_count << " corrupt, "
                   << coverage.blob_bytes << " blob bytes)\n";
+        if (have_hotset) {
+            std::cout << "[prepare-shaders] hotset-coverage="
+                      << hotset_coverage.coverage_pct << "% ("
+                      << hotset_coverage.covered_drawn_states << "/"
+                      << hotset_coverage.drawn_states << " drawn states, "
+                      << hotset_coverage.uncovered_drawn_states << " uncovered, "
+                      << hotset_unparsed << " unparsed lines)\n";
+        }
         return report("ok", 0, verify, warmed, failed);
     }
 
