@@ -1219,26 +1219,96 @@ const std::array<Slot, kPackageSlots> kPackageVtbl = MakePackageVtbl(std::make_i
 // The earlier XPackage interface the title asks by at start-up answers a
 // different slot order than the latest one, and a bigger table. A title call
 // proves the order differs: after the package QueryInterface call it names,
-// slot 4 takes (self, &iid, &out) — a QueryInterface shape — and the result
+// slot 4 takes (self, &iid, &out), a QueryInterface shape, and the result
 // releases through slot 2. A scan of every title call site that queries this
 // pair (eighteen of them) shows slots 3-7, 9, 12, 14, 16-19, 25, 26, 34, 37,
 // 38 and 39 in use, so the table is forty entries: handing the latest
 // thirty-nine-entry table to the slot-39 call read past its end and the
-// title called the garbage pointer. Only slot 4 is identified
-// (QueryInterface); the rest stay on the logged unimplemented answer, in
-// this interface's own slot numbering, so the next old-order slot a title
-// reaches names itself in the trace instead of corrupting its stack.
+// title called the garbage pointer.
+//
+// The slot names follow the public declaration order of the earlier
+// XPackage.h as this tree reconstructs it, the way kPackageSlotNames does for
+// the latest table. The title-confirmed anchors are IUnknown at slots 0 to 2,
+// slot 4 as the re-query method (the title's call takes its &iid and &out
+// shape), and slot 39 as XPackageEnumeratePackages (the title's call carries
+// its kind, scope, context and callback shape). The other slots follow this
+// ordering assumption: the latest order with
+// XPackageGetCurrentProcessPackageIdentifier ahead of
+// XPackageIsPackagedProcess and one more slot for the re-query, which shifts
+// latest slot 5 and up by one (latest 5 GetPackageKind at 6 through latest 34
+// UninstallPackage at 35). Applied literally, that rule would put
+// XPackageEnumeratePackages at 36 and
+// XPackageUnregisterInstallationProgressChanged at 39, so the tail is
+// rearranged around the confirmed slot 39: XPackageEnumeratePackages sits at
+// 39 (its latest-order position at 36 is freed),
+// XPackageUnregisterInstallationProgressChanged takes that freed slot 36, and
+// slots 37 and 38 keep XPackageRegisterPackageInstalled and
+// XPackageUnregisterPackageInstalled where the shift rule places them
+// (latest 36 and 37). Only slots 4 and 39 are confirmed against a title's
+// calls; every other slot is the same class of placement as the latest
+// table's unconfirmed slots.
+//
+// Each slot whose name has a handler on the latest table answers through
+// that handler, so both tables serve one offline package model: the identity
+// queries, features, chunk availability, the download estimate and install
+// order, the user locale, the installation monitor and its progress
+// registration, package enumeration and install notifications, the mount
+// shapes, the mount path, the write stats and the progress-changed
+// unregistration. The install and uninstall chunk slots stay on the logged
+// E_NOTIMPL, as the latest table answers them: nothing can be downloaded or
+// installed here, so promising an install would leave a title waiting on
+// work this shim cannot start. An unmapped slot names itself in the trace, in
+// this interface's own slot numbering, instead of corrupting the caller's
+// stack.
 constexpr int kPackageEarlierSlots = 40;
+
+constexpr const char* kPackageEarlierSlotNames[kPackageEarlierSlots] = {
+    "QueryInterface",                                // 0
+    "AddRef",                                        // 1
+    "Release",                                       // 2
+    "XPackageGetCurrentProcessPackageIdentifier",    // 3  (reached)
+    "QueryInterface",                                // 4  (confirmed shape: (&iid, &out))
+    "XPackageIsPackagedProcess",                     // 5  (reached)
+    "XPackageGetPackageKind",                        // 6  (reached)
+    "XPackageEnumerateFeatures",                     // 7  (reached)
+    "XPackageEnumerateChunkAvailability",            // 8
+    "XPackageFindChunkAvailability",                 // 9  (reached)
+    "XPackageEstimateDownloadSize",                  // 10
+    "XPackageChangeChunkInstallOrder",               // 11
+    "XPackageGetUserLocale",                         // 12 (reached)
+    "XPackageGetInstallationProgress",               // 13
+    "XPackageCreateInstallationMonitor",             // 14 (reached)
+    "XPackageUpdateInstallationMonitor",             // 15
+    "XPackageCloseInstallationMonitorHandle",        // 16 (reached)
+    "XPackageRegisterInstallationProgressChanged",   // 17 (reached)
+    "XPackageInstallChunks",                         // 18 (reached, no offline answer)
+    "XPackageInstallChunksAsync",                    // 19 (reached, no offline answer)
+    "XPackageInstallChunksResult",                   // 20
+    "XPackageEnumeratePackages",                     // 21
+    "XPackageRegisterPackageInstalled",              // 22
+    "XPackageUnregisterPackageInstalled",            // 23
+    "XPackageMount",                                 // 24
+    "XPackageMountWithUiAsync",                      // 25 (reached)
+    "XPackageMountWithUiResult",                     // 26 (reached)
+    "XPackageCloseMountHandle",                      // 27
+    "XPackageGetMountPathSize",                      // 28
+    "XPackageEnumeratePackages",                     // 29
+    "XPackageRegisterPackageInstalled",              // 30
+    "XPackageUnregisterPackageInstalled",            // 31
+    "XPackageGetMountPath",                          // 32
+    "XPackageGetWriteStats",                         // 33
+    "XPackageUninstallChunks",                       // 34 (reached, no offline answer)
+    "XPackageUninstallPackage",                      // 35
+    "XPackageUnregisterInstallationProgressChanged", // 36 (tail rearrangement: shifted rule put it at 39)
+    "XPackageRegisterPackageInstalled",              // 37 (reached)
+    "XPackageUnregisterPackageInstalled",            // 38 (reached)
+    "XPackageEnumeratePackages",                     // 39 (confirmed shape: kind, scope, context, callback; shifted rule put it at 36)
+};
 
 template <int Index>
 XGameResult BLACKWALL_GDK_CALLBACK PackageEarlierUnimplemented(void* /*self*/, uintptr_t a1, uintptr_t a2,
                                                                 uintptr_t a3) {
-    std::fprintf(stderr,
-                 "[Blackwall][xgameruntime] XPackage earlier-interface slot %d (0x%llx, 0x%llx, 0x%llx) -> E_NOTIMPL\n",
-                 Index, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-                 static_cast<unsigned long long>(a3));
-    std::fflush(stderr);
-    return kNotImplemented;
+    return LogUnimplemented(kPackageEarlierSlotNames[Index], "0B9D556E", Index, a1, a2, a3);
 }
 
 template <size_t... I>
@@ -1248,11 +1318,48 @@ std::array<Slot, kPackageEarlierSlots> MakePackageEarlierVtbl(std::index_sequenc
     vtbl[0] = reinterpret_cast<Slot>(&TableQueryInterface);
     vtbl[1] = reinterpret_cast<Slot>(&TableAddRef);
     vtbl[2] = reinterpret_cast<Slot>(&TableRelease);
+    vtbl[3] = reinterpret_cast<Slot>(&PackageGetCurrentProcessPackageIdentifier);
+    // Slot 4 of the earlier header is its re-query method: same (self, &iid,
+    // &out) shape as slot 0, answered by the same QueryInterface handler, so
+    // the id it asks for lands on the table of that interface.
     vtbl[4] = reinterpret_cast<Slot>(&TableQueryInterface);
-    // The title's slot-39 call carries (kind, scope, context, callback) — the
+    vtbl[5] = reinterpret_cast<Slot>(&PackageIsPackagedProcess);
+    vtbl[6] = reinterpret_cast<Slot>(&PackageGetPackageKind);
+    vtbl[7] = reinterpret_cast<Slot>(&PackageEnumerateFeatures);
+    vtbl[8] = reinterpret_cast<Slot>(&PackageEnumerateChunkAvailability);
+    vtbl[9] = reinterpret_cast<Slot>(&PackageFindChunkAvailability);
+    vtbl[10] = reinterpret_cast<Slot>(&PackageEstimateDownloadSize);
+    vtbl[11] = reinterpret_cast<Slot>(&PackageChangeChunkInstallOrder);
+    vtbl[12] = reinterpret_cast<Slot>(&PackageGetUserLocale);
+    vtbl[13] = reinterpret_cast<Slot>(&PackageGetInstallationProgress);
+    vtbl[14] = reinterpret_cast<Slot>(&PackageCreateInstallationMonitor);
+    vtbl[15] = reinterpret_cast<Slot>(&PackageUpdateInstallationMonitor);
+    vtbl[16] = reinterpret_cast<Slot>(&PackageCloseInstallationMonitorHandle);
+    vtbl[17] = reinterpret_cast<Slot>(&PackageRegisterInstallationProgressChanged);
+    // 18 to 20: install chunks, left on the logged E_NOTIMPL: nothing can be
+    // downloaded here, so a title is not promised an install that cannot start.
+    vtbl[21] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
+    vtbl[22] = reinterpret_cast<Slot>(&PackageRegisterPackageInstalled);
+    vtbl[23] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
+    vtbl[24] = reinterpret_cast<Slot>(&PackageMount);
+    vtbl[25] = reinterpret_cast<Slot>(&PackageMountWithUiAsync);
+    vtbl[26] = reinterpret_cast<Slot>(&PackageMountWithUiResult);
+    vtbl[27] = reinterpret_cast<Slot>(&PackageCloseMountHandle);
+    vtbl[28] = reinterpret_cast<Slot>(&PackageGetMountPathSize);
+    vtbl[29] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
+    vtbl[30] = reinterpret_cast<Slot>(&PackageRegisterPackageInstalled);
+    vtbl[31] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
+    vtbl[32] = reinterpret_cast<Slot>(&PackageGetMountPath);
+    vtbl[33] = reinterpret_cast<Slot>(&PackageGetWriteStats);
+    // 34 and 35: uninstalling chunks or the package, left on the logged
+    // E_NOTIMPL: offline there is nothing to uninstall.
+    vtbl[36] = reinterpret_cast<Slot>(&PackageUnregisterInstallationProgressChanged);
+    // The title's slot-39 call carries (kind, scope, context, callback), the
     // XPackageEnumeratePackages shape. E_NOTIMPL here left the title's package
     // count unset and a later init check failed on it, so the slot answers the
     // same offline enumerate the latest table gives: no packages, S_OK.
+    vtbl[37] = reinterpret_cast<Slot>(&PackageRegisterPackageInstalled);
+    vtbl[38] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
     vtbl[39] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
     return vtbl;
 }
