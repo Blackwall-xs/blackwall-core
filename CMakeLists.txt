@@ -234,6 +234,7 @@ add_library(blackwall_core STATIC
     src/runtime/memory_telemetry.cpp
     src/runtime/diag_mcp.cpp
     src/runtime/diagnose_report.cpp
+    src/runtime/crash_classification.cpp
     src/runtime/diagnose_command.cpp
     src/runtime/bounded_boot.cpp
     src/runtime/matrix_report.cpp
@@ -1178,6 +1179,7 @@ if(WIN32)
 endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/crash_classification.cpp)
 blackwall_enable_warnings_for_source(src/runtime/x64_prologue_relocator.cpp)
 # Issue #425: the bounded memory and coherence hotspot profiler is warning-clean
 # at the policy levels like the rest of the telemetry it feeds.
