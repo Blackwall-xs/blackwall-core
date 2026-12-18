@@ -9,6 +9,8 @@
 // frame report's memory object and Stage 4 memory budget block, and the session
 // record's memory fields, band status and growth drift.
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -48,6 +50,7 @@ using blackwall::FramePresentMode;
 using blackwall::RunEvidenceAccumulator;
 using blackwall::RunEvidenceBuildResult;
 using blackwall::RunEvidenceConfig;
+using blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes;
 using blackwall::RunEvidenceSession;
 using blackwall::XMemAdapterClass;
 using blackwall::bench::AdapterMeasurement;
@@ -633,6 +636,22 @@ void TestFromEnvironmentDedicatedVramSelectsBand() {
     SetEnvText("BLACKWALL_TITLE_ID", "");
 }
 
+// The publish helper is a no-op while the evidence writer is off and writes
+// the byte count into the process environment when it is armed.
+void TestPublishDedicatedVramEnv() {
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", "");
+    SetEnvText("BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", "");
+    PublishRunEvidenceDedicatedVideoMemoryBytes(8 * kGiB);
+    SX_REQUIRE(std::getenv("BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES") == nullptr);
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", "evidence.json");
+    PublishRunEvidenceDedicatedVideoMemoryBytes(8 * kGiB);
+    const char* published = std::getenv("BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES");
+    SX_REQUIRE(published != nullptr);
+    SX_REQUIRE(std::string(published) == "8589934592");
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", "");
+    SetEnvText("BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", "");
+}
+
 }  // namespace
 
 int main() {
@@ -650,6 +669,7 @@ int main() {
     TestDirectoryBuilderPre582MemoryJsonOmitsAbsentStatuses();
     TestDirectoryBuilderOptionalFieldsPresentCarryStatuses();
     TestFromEnvironmentDedicatedVramSelectsBand();
+    TestPublishDedicatedVramEnv();
     std::printf("test_memory_budget: all checks passed\n");
     return 0;
 }
