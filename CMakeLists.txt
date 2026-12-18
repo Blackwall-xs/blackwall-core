@@ -1357,6 +1357,8 @@ target_include_directories(test_preflight_doctor PRIVATE ${CMAKE_CURRENT_SOURCE_
 blackwall_enable_warnings(test_preflight_doctor)
 blackwall_add_test(test_settings_catalog tests/test_settings_catalog.cpp)
 blackwall_enable_warnings(test_settings_catalog)
+add_dependencies(test_settings_catalog blackwall)
+target_compile_definitions(test_settings_catalog PRIVATE BLACKWALL_CLI_PATH="$<TARGET_FILE:blackwall>")
 set_tests_properties(test_settings_catalog PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)

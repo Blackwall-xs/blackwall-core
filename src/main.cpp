@@ -202,8 +202,7 @@ int main(int argc, char** argv) {
             std::cerr << "[settings-catalog] unexpected option: " << argv[2] << "\n";
             return 2;
         }
-        blackwall::SettingsCatalog catalog;
-        std::cout << blackwall::FormatSettingsCatalogJson(catalog);
+        std::cout << blackwall::FormatSettingsCatalogJson();
         return 0;
     }
     if (cmd == "--diag-mcp") {
