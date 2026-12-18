@@ -238,6 +238,7 @@ add_library(blackwall_core STATIC
     src/runtime/matrix_command.cpp
     src/runtime/impact_counter.cpp
     src/runtime/frame_log.cpp
+    src/runtime/frame_log_session.cpp
     src/runtime/frame_stall_watchdog.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
@@ -564,6 +565,7 @@ blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
+blackwall_enable_warnings_for_source(src/runtime/frame_log_session.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_stall_watchdog.cpp)
 blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)

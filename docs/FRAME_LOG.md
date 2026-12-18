@@ -140,7 +140,7 @@ frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 fl
 | `adapter` | The adapter the run used. |
 | `resolution` | The render resolution, e.g. `1920x1080`. |
 | `target_fps` | The fixed frame rate the run was paced to, or `0` when unpaced. |
-| `switches` | The title/run switches that shaped the log. |
+| `switches` | The title/run switches that shaped the log. Cache-affecting switches in effect are joined with `,` (a no-space separator), e.g. `BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64`. |
 | `session_start_utc` | ISO-8601 UTC when the session started, e.g. `2026-12-17T12:00:00Z`. |
 
 The line is a comment, so older readers that do not understand it skip it and
@@ -151,7 +151,9 @@ fields name a title, a package, a capture or a user path.
 
 The session line is one comment line whose tokens are `key=value` pairs split
 on single spaces. Values use a no-space charset: a value may not contain a
-space, a tab, or any control character. `FrameLogSessionHeaderLine` refuses to
+space, a tab, or any control character, and may not contain a non-ASCII byte
+(>= 0x80). Invalid bytes are replaced with `_` and runs of `_` are collapsed,
+so a value keeps its identity while staying encodable. `FrameLogSessionHeaderLine` refuses to
 format a line whose values break that encoding, or whose `schema` is not `1`,
 so the writer never emits an ambiguous session line; `FrameLogWriter` fails
 when it is asked to write metadata it cannot encode. A malformed session line,

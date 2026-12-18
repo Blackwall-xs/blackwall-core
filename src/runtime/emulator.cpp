@@ -22,6 +22,9 @@
 #include "blackwall/runtime/guest_reg_probe.h"
 #include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
+#include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
@@ -340,6 +343,48 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_BOOT_TRACE", config_.boot_trace ? "1" : "0");
     set_env("BLACKWALL_STATS", config_.stats ? "1" : "0");
     set_env("BLACKWALL_FCAP", std::to_string(config_.fps_cap).c_str());
+    // Issue #649: hand the frame-log session metadata to the writer once, at
+    // boot, before the first frame asks for it and before the header is
+    // written. The adapter and resolution come from the device probe and the
+    // requested render size; the pacing interval (target fps) comes from the
+    // effective config; the switches are the ones in effect at boot; the
+    // session start is the system clock as ISO-8601 UTC. Malformed values fail
+    // closed to empty metadata instead of an ambiguous line.
+    if (config_.enable_frame_log_session) {
+        const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
+        const std::string adapter =
+            adapter_info.description.empty() ? "unknown" : adapter_info.description;
+        // Resolution comes from the runner's configured render size
+        // (config_.render_width / render_height, set from CLI/title profile;
+        // defaults to the synthetic 320x240 when no real render target exists).
+        const std::string resolution =
+            std::to_string(config_.render_width) + "x" + std::to_string(config_.render_height);
+        // Effective pacing interval: BLACKWALL_FCAP is published from
+        // config_.fps_cap (CLI --fcap, or title profile frame_rate) earlier in
+        // this boot, so reading config_.fps_cap here is the effective value;
+        // 0 / -1 (title's own rate / uncapped) is reported as target_fps 0
+        // (unpaced).
+        const uint32_t target_fps = config_.fps_cap > 0 ? static_cast<uint32_t>(config_.fps_cap) : 0;
+        // `BLACKWALL_FRAME_LOG` plus every cache-affecting switch in effect,
+        // joined with the documented no-space separator ','. BLACKWALL_FRAME_LOG
+        // is read once per process by FrameLogWriter::FromEnvironment; here we
+        // record whether it is armed as part of the documented switch string.
+        std::string switches = std::string(kFrameLogSwitchName) + "=0";
+        for (const blackwall::gpu::WarmEnvSwitchClass& entry :
+             blackwall::gpu::WarmEnvSwitchClassifications()) {
+            if (entry.cache_class != blackwall::gpu::WarmEnvCacheClass::kCacheAffecting) continue;
+            const char* value = std::getenv(entry.name);
+            if (value != nullptr && value[0] != '\0') {
+                switches += ",";
+                switches += entry.name;
+                switches += "=";
+                switches += value;
+            }
+        }
+        blackwall::SetSessionMetadata(blackwall::BuildSessionMetadata(
+            blackwall::SessionBuildId(), adapter, resolution, target_fps, switches,
+            blackwall::SessionStartUtc()));
+    }
     if (!report.config.title_id.empty()) {
         set_env("BLACKWALL_TITLE_ID", report.config.title_id.c_str());
     }

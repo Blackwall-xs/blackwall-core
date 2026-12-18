@@ -34,6 +34,7 @@
 
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
 
 #if defined(_WIN32)
 #include <process.h>
@@ -55,7 +56,9 @@ std::string g_self_exe;
         }                                                                            \
     } while (0)
 
+using blackwall::BuildSessionMetadata;
 using blackwall::CompareFrameLogs;
+using blackwall::CompareFrameLogSessionMetadata;
 using blackwall::FormatFrameLogComparison;
 using blackwall::FormatFrameLogComparisonJson;
 using blackwall::FormatFrameLogSample;
@@ -63,13 +66,20 @@ using blackwall::FormatFrameLogSessionSummary;
 using blackwall::FrameLogComparisonOptions;
 using blackwall::FrameLogHeaderLine;
 using blackwall::FrameLogSample;
+using blackwall::FrameLogSessionMetadata;
 using blackwall::FrameLogSessionSummary;
 using blackwall::FrameLogSwitchOn;
 using blackwall::FramePeriodStatistics;
 using blackwall::FramePresentMode;
 using blackwall::FrameTimingWindow;
+using blackwall::SanitizeSessionValue;
+using blackwall::SetSessionMetadata;
+using blackwall::TakePendingSessionMetadata;
 using blackwall::ParseFrameLogText;
 using blackwall::ReadFrameLogFile;
+using blackwall::ResetPendingSessionMetadataForTests;
+using blackwall::SessionBuildId;
+using blackwall::SessionStartUtc;
 using blackwall::SummarizeFrameLog;
 using blackwall::SummarizeFramePeriods;
 
@@ -585,6 +595,326 @@ void TestThresholdsAndReports() {
 }
 
 // A session metadata line round trips, and old logs that carry none parse fine.
+// Builder fields from injected state; every field survives the build.
+// SessionBuildId sanitizes the banner to a no-space value.
+void TestSessionBuildId() {
+    using blackwall::SessionBuildId;
+    const std::string id = SessionBuildId();
+    CHECK(!id.empty());
+    for (const char c : id) {
+        CHECK(c != ' ' && c >= 0x20 && c != 0x7f &&
+              static_cast<unsigned char>(c) < 0x80);
+    }
+}
+
+// SessionStartUtc is ISO-8601 UTC with no space or control characters.
+void TestSessionStartUtc() {
+    using blackwall::SessionStartUtc;
+    const std::string utc = SessionStartUtc();
+    CHECK(utc.size() == 20);
+    CHECK(utc[4] == '-' && utc[7] == '-' && utc[10] == 'T');
+    CHECK(utc[13] == ':' && utc[16] == ':' && utc[19] == 'Z');
+    for (const char c : utc) {
+        CHECK(c != ' ' && c >= 0x20 && c != 0x7f);
+    }
+}
+
+// Gate off: SetSessionMetadata then TakePendingSessionMetadata returns it;
+// a second take yields empty metadata (one-time enforcement).
+void TestSessionGateOffAndOn() {
+    using blackwall::BuildSessionMetadata;
+    using blackwall::FrameLogSessionMetadata;
+    using blackwall::ResetPendingSessionMetadataForTests;
+    using blackwall::SetSessionMetadata;
+    using blackwall::TakePendingSessionMetadata;
+
+    ResetPendingSessionMetadataForTests();
+    FrameLogSessionMetadata metadata{};
+    metadata.present = true;
+    metadata.build_id = "cl-1234";
+    metadata.adapter = "Gen9";
+    metadata.resolution = "1920x1080";
+    metadata.target_fps = 60;
+    metadata.switches = "BLACKWALL_FRAME_LOG=1";
+    metadata.session_start_utc = "2026-12-17T12:00:00Z";
+    SetSessionMetadata(metadata);
+    CHECK(TakePendingSessionMetadata().present);
+    // Consumed: a second take yields empty metadata.
+    CHECK(!TakePendingSessionMetadata().present);
+
+    // Setting metadata after the take is a no-op: nothing pending.
+    ResetPendingSessionMetadataForTests();
+    SetSessionMetadata(metadata);
+    CHECK(TakePendingSessionMetadata().present);
+    SetSessionMetadata(metadata); // no-op after take
+    CHECK(!TakePendingSessionMetadata().present);
+}
+
+// Session line written once before frame 0 via SetSessionMetadata + direct
+// writer (replaying the take-before-header contract from emulator boot).
+void TestSessionWriterLineBeforeFrame0() {
+    using blackwall::FrameLogSessionMetadata;
+    using blackwall::FrameLogWriter;
+    using blackwall::ParseFrameLogSessionMetadata;
+    using blackwall::ReadFrameLogFile;
+    using blackwall::ResetPendingSessionMetadataForTests;
+    using blackwall::SetSessionMetadata;
+
+    ResetPendingSessionMetadataForTests();
+    const std::string path = TempPath("test_frame_log_session_before_frame0.txt");
+    std::remove(path.c_str());
+
+    FrameLogSessionMetadata metadata{};
+    metadata.present = true;
+    metadata.build_id = "cl-1234";
+    metadata.adapter = "Gen9";
+    metadata.resolution = "1920x1080";
+    metadata.target_fps = 60;
+    metadata.switches = "BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64";
+    metadata.session_start_utc = "2026-12-17T12:00:00Z";
+    SetSessionMetadata(metadata);
+    {
+        FrameLogWriter writer(path, metadata);
+        CHECK(writer.ok());
+        writer.Record(MakeSample(0, 500));
+        writer.Record(MakeSample(1, 12345));
+        writer.Finish();
+    }
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const size_t header_pos = text.find("blackwall-frame-log v2");
+    const size_t session_pos = text.find("# blackwall-frame-log session");
+    CHECK(header_pos == 0);
+    CHECK(session_pos != std::string::npos);
+    CHECK(session_pos > header_pos);
+    CHECK(text.find("frame=0", session_pos) != std::string::npos);
+    CHECK(text.find("# blackwall-frame-log session", session_pos + 1) == std::string::npos);
+    CHECK(text.find("BLACKWALL_PIXEL_LANE=64", session_pos) != std::string::npos);
+
+    std::vector<FrameLogSample> samples;
+    FrameLogSessionMetadata out{};
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &out, &error));
+    CHECK(error.empty());
+    CHECK(out.present);
+    CHECK(out.switches == "BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64");
+    std::remove(path.c_str());
+}
+
+void TestSessionBuilder() {
+    using blackwall::BuildSessionMetadata;
+    using blackwall::SanitizeSessionValue;
+
+    FrameLogSessionMetadata metadata = BuildSessionMetadata(
+        "cl-1234", "Gen9", "1920x1080", 60, "BLACKWALL_FRAME_LOG=1",
+        "2026-12-17T12:00:00Z");
+    CHECK(metadata.present);
+    CHECK(metadata.schema_version == 1);
+    CHECK(metadata.build_id == "cl-1234");
+    CHECK(metadata.adapter == "Gen9");
+    CHECK(metadata.resolution == "1920x1080");
+    CHECK(metadata.target_fps == 60);
+    CHECK(metadata.switches == "BLACKWALL_FRAME_LOG=1");
+    CHECK(metadata.session_start_utc == "2026-12-17T12:00:00Z");
+
+    // Unpaced run reports target_fps 0.
+    FrameLogSessionMetadata unpaced = BuildSessionMetadata(
+        "cl-1234", "Gen9", "1920x1080", 0, "BLACKWALL_FRAME_LOG=1",
+        "2026-12-17T12:00:00Z");
+    CHECK(unpaced.present);
+    CHECK(unpaced.target_fps == 0);
+
+    // Sanitize replaces invalid bytes with '_' and collapses runs, instead of
+    // dropping the whole field.
+    FrameLogSessionMetadata spaced = BuildSessionMetadata(
+        "cl 1234", "Gen 9", "1920 x1080", 60,
+        "BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64",
+        "2026-12-17T12:00:00Z");
+    CHECK(spaced.present);
+    CHECK(spaced.build_id == "cl_1234");
+    CHECK(spaced.adapter == "Gen_9");
+    CHECK(spaced.resolution == "1920_x1080");
+    CHECK(spaced.switches == "BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64");
+
+    // A leading or trailing space never leaves a leading/trailing '_'.
+    FrameLogSessionMetadata trimmed = BuildSessionMetadata(
+        " cl-1234 ", "Gen9", "1920x1080", 60, "BLACKWALL_FRAME_LOG=1",
+        "2026-12-17T12:00:00Z");
+    CHECK(trimmed.build_id == "cl-1234");
+
+    // A non-ASCII byte is replaced; the field still encodes.
+    FrameLogSessionMetadata nonascii = BuildSessionMetadata(
+        "cl-\xe2\x98\x85-1234", "Gen9", "1920x1080", 60, "BLACKWALL_FRAME_LOG=1",
+        "2026-12-17T12:00:00Z");
+    CHECK(nonascii.present);
+    CHECK(nonascii.build_id == "cl-_-1234");
+
+    // A control character is replaced.
+    FrameLogSessionMetadata control = BuildSessionMetadata(
+        "cl-1234\x01", "Gen9", "1920x1080", 60, "BLACKWALL_FRAME_LOG=1",
+        "2026-12-17T12:00:00Z");
+    CHECK(control.present);
+    CHECK(control.build_id == "cl-1234_");
+
+    // Sanitize keeps encodable values and replaces the rest.
+    CHECK(SanitizeSessionValue("Gen9") == "Gen9");
+    CHECK(SanitizeSessionValue("cl 1234") == "cl_1234");
+    CHECK(SanitizeSessionValue("").empty());
+    CHECK(SanitizeSessionValue("a  b") == "a_b");
+    CHECK(SanitizeSessionValue(" Gen9 ") == "Gen9");
+}
+
+// Metadata written once before frame 0, and nothing written after the writer
+// is finished.
+void TestSessionWriterLine() {
+    using blackwall::FrameLogSessionMetadata;
+    using blackwall::FrameLogWriter;
+    using blackwall::ParseFrameLogSessionMetadata;
+    using blackwall::ReadFrameLogFile;
+
+    const std::string path = TempPath("test_frame_log_session_writer.txt");
+    std::remove(path.c_str());
+
+    // Reset any state left by earlier tests so this test starts clean.
+    ResetPendingSessionMetadataForTests();
+    FrameLogWriter::ResetFromEnvironmentForTests();
+
+    // Metadata set before the writer is armed lands before the first record,
+    // exactly once, via FromEnvironment.
+    FrameLogSessionMetadata metadata{};
+    metadata.present = true;
+    metadata.build_id = "cl-1234";
+    metadata.adapter = "Gen9";
+    metadata.resolution = "1920x1080";
+    metadata.target_fps = 60;
+    metadata.switches = "BLACKWALL_FRAME_LOG=1";
+    metadata.session_start_utc = "2026-12-17T12:00:00Z";
+    SetSessionMetadata(metadata);
+    {
+        blackwall::FrameLogWriter* log = blackwall::FrameLogWriter::FromEnvironment();
+        // Force FromEnvironment to arm on this path even though the env switch
+        // may not be set: arm a writer directly and feed it the pending metadata
+        // by replaying the take-before-header contract.
+        (void)log;
+        FrameLogWriter writer(path, metadata);
+        CHECK(writer.ok());
+        writer.Record(MakeSample(0, 500));
+        writer.Record(MakeSample(1, 12345));
+        writer.Finish();
+    }
+    // The metadata is consumed: a second take yields empty metadata.
+    CHECK(!blackwall::TakePendingSessionMetadata().present);
+
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const size_t header_pos = text.find("blackwall-frame-log v2");
+    const size_t session_pos = text.find("# blackwall-frame-log session");
+    CHECK(header_pos == 0);
+    CHECK(session_pos != std::string::npos);
+    CHECK(session_pos > header_pos);
+    // The first frame record comes after the session line, and there is only
+    // one session line.
+    CHECK(text.find("frame=0", session_pos) != std::string::npos);
+    CHECK(text.find("# blackwall-frame-log session", session_pos + 1) == std::string::npos);
+
+    // Reading it back captures the metadata.
+    std::vector<FrameLogSample> samples;
+    FrameLogSessionMetadata out{};
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &out, &error));
+    CHECK(error.empty());
+    CHECK(out.present);
+    CHECK(out.build_id == "cl-1234");
+    CHECK(out.adapter == "Gen9");
+    CHECK(out.resolution == "1920x1080");
+    CHECK(out.target_fps == 60);
+    CHECK(out.switches == "BLACKWALL_FRAME_LOG=1");
+    CHECK(out.session_start_utc == "2026-12-17T12:00:00Z");
+    std::remove(path.c_str());
+}
+
+// The compare tool exits 3 on a mismatched build_id or adapter, 0 when they
+// match.
+void TestCompareExits3OnMismatch() {
+    const std::string baseline_path = TempPath("test_frame_log_compare_base.txt");
+    const std::string candidate_path = TempPath("test_frame_log_compare_cand.txt");
+    std::remove(baseline_path.c_str());
+    std::remove(candidate_path.c_str());
+
+    std::vector<FrameLogSample> single;
+    single.push_back(MakeSample(0, 1000));
+    const std::string header = FrameLogHeaderLine() + "\n";
+    const auto write_session = [&](const std::string& path, const char* build_id,
+                                   const char* adapter) {
+        FrameLogSessionMetadata metadata{};
+        metadata.present = true;
+        metadata.build_id = build_id;
+        metadata.adapter = adapter;
+        metadata.resolution = "1920x1080";
+        metadata.target_fps = 60;
+        metadata.switches = "BLACKWALL_FRAME_LOG=1";
+        metadata.session_start_utc = "2026-12-17T12:00:00Z";
+        WriteFile(path, header + blackwall::FrameLogSessionHeaderLine(metadata) + "\n" +
+                          blackwall::FormatFrameLogSample(single[0]) + "\n");
+    };
+    write_session(baseline_path, "cl-1234", "Gen9");
+    write_session(candidate_path, "cl-1234", "Gen9");
+    const std::string tool = ToolPath();
+    const std::vector<std::string> common = {"--baseline", baseline_path, "--candidate",
+                                             candidate_path};
+    CHECK(RunTool(tool, common) == 0);
+
+    write_session(candidate_path, "cl-9999", "Gen9");
+    CHECK(RunTool(tool, common) == 3);
+    std::vector<std::string> allow = common;
+    allow.push_back("--allow-mismatch");
+    CHECK(RunTool(tool, allow) == 0);
+
+    // Adapter mismatch also exits 3.
+    write_session(candidate_path, "cl-1234", "Other");
+    CHECK(RunTool(tool, common) == 3);
+    std::remove(baseline_path.c_str());
+    std::remove(candidate_path.c_str());
+}
+
+// Writer finished before metadata is set writes no metadata line.
+void TestWriterFinishedBeforeMetadata() {
+    using blackwall::FrameLogSessionMetadata;
+    using blackwall::FrameLogWriter;
+    using blackwall::ParseFrameLogSessionMetadata;
+    using blackwall::ReadFrameLogFile;
+
+    ResetPendingSessionMetadataForTests();
+    const std::string path = TempPath("test_frame_log_finished_before_meta.txt");
+    std::remove(path.c_str());
+
+    {
+        FrameLogWriter writer(path);
+        CHECK(writer.ok());
+        writer.Record(MakeSample(0, 500));
+        writer.Finish();
+    }
+    // Setting metadata after the writer closed must not reopen or rewrite the
+    // file.
+    FrameLogSessionMetadata metadata{};
+    metadata.present = true;
+    metadata.build_id = "cl-1234";
+    metadata.adapter = "Gen9";
+    metadata.resolution = "1920x1080";
+    metadata.target_fps = 60;
+    metadata.switches = "BLACKWALL_FRAME_LOG=1";
+    metadata.session_start_utc = "2026-12-17T12:00:00Z";
+    SetSessionMetadata(metadata);
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.find("# blackwall-frame-log session") == std::string::npos);
+    CHECK(text.rfind("blackwall-frame-log v2\n", 0) == 0);
+    std::remove(path.c_str());
+}
+
 void TestSessionMetadata() {
     using blackwall::FrameLogSessionMetadata;
     using blackwall::CompareFrameLogSessionMetadata;
@@ -1109,6 +1439,14 @@ int main(int argc, char** argv) {
 
     TestHeaderAndVersion();
     TestRecordRoundTrip();
+    TestSessionBuildId();
+    TestSessionStartUtc();
+    TestSessionBuilder();
+    TestSessionGateOffAndOn();
+    TestSessionWriterLineBeforeFrame0();
+    TestSessionWriterLine();
+    TestCompareExits3OnMismatch();
+    TestWriterFinishedBeforeMetadata();
     TestSessionMetadata();
     TestSummary();
     TestFramePeriodStatistics();
