@@ -18,7 +18,9 @@
 //    address names, and a shadow's marked ranges come back byte-exact beside
 //    the host watch's own;
 //  * the kernel's read-only watch answers the same dirty pages it always
-//    did, with its pages striped over the 64 address shards;
+//    did, with its pages striped over the 64 address shards, rejects both
+//    range wraparound guards and rolls a failed call back across shards
+//    without losing a watch that existed before the call;
 //  * a small GPU-owned shadow buffer is sub-allocated inside a 16 MiB slab,
 //    at the placement alignment, and the slack cap (`kept <= 2 * live +
 //    64 MiB`) turns a fragmented pool's next request to the standalone
@@ -577,14 +579,21 @@ void TestKernelWatchOverflowRejection() {
         return;
     }
     XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const uint64_t failures_before = watch.PageFailureCount();
     // The last byte of the range wraps past the top of the address space.
     const uintptr_t near_top = UINTPTR_MAX - 4095;
     Status overflow = watch.Watch(reinterpret_cast<void*>(near_top), 8192, 0xF801, 0);
     SX_REQUIRE(!overflow.ok());
     SX_REQUIRE(overflow.code == StatusCode::InvalidArgument);
-    // Nothing was recorded: the watch stays clean.
+    // The second guard: the last byte fits in uintptr_t, but the last page
+    // ends at the top page and the page span wraps back to zero.
+    Status collapsed = watch.Watch(reinterpret_cast<void*>(near_top), 4096, 0xF801, 0);
+    SX_REQUIRE(!collapsed.ok());
+    SX_REQUIRE(collapsed.code == StatusCode::InvalidArgument);
+    // Nothing was recorded and no page was touched: the watch stays clean.
     SX_REQUIRE(watch.WatchedPageCount() == 0);
     SX_REQUIRE(watch.WatchedShardCount() == 0);
+    SX_REQUIRE(watch.PageFailureCount() == failures_before);
 #endif
 }
 
@@ -594,6 +603,7 @@ void TestKernelWatchRollbackClean() {
         return;
     }
     XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    const uint64_t failures_before = watch.PageFailureCount();
     // Reserve two pages, commit only the first. Watching both protects the
     // first (recorded) and fails on the uncommitted second, so the call must
     // roll back: restore the first page's protection and erase its entry.
@@ -602,9 +612,99 @@ void TestKernelWatchRollbackClean() {
     SX_REQUIRE(VirtualAlloc(reserve, 4096, MEM_COMMIT, PAGE_READWRITE) == reserve);
     Status rolled = watch.Watch(reserve, 2 * 4096, 0xF802, 0);
     SX_REQUIRE(!rolled.ok());
+    SX_REQUIRE(rolled.code == StatusCode::DeviceError);
+    // The one failing page is counted and the restore succeeded.
+    SX_REQUIRE(watch.PageFailureCount() == failures_before + 1);
     // No stale WatchedPage entry survives the rollback.
     SX_REQUIRE(watch.WatchedPageCount() == 0);
     SX_REQUIRE(watch.WatchedShardCount() == 0);
+    // The first page is back to the protection it had before the call.
+    MEMORY_BASIC_INFORMATION restored{};
+    SX_REQUIRE(VirtualQuery(reserve, &restored, sizeof(restored)) == sizeof(restored));
+    SX_REQUIRE(restored.Protect == PAGE_READWRITE);
+    VirtualFree(reserve, 0, MEM_RELEASE);
+#endif
+}
+
+void TestKernelWatchCrossShardRollback() {
+#if defined(_WIN32)
+    if (!XMemDirtyPageWatch::Supported()) {
+        return;
+    }
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    SX_REQUIRE(watch.WatchedPageCount() == 0);
+    const uint64_t failures_before = watch.PageFailureCount();
+    const uint64_t faults_before = watch.HandledFaultCount();
+
+    // The watch stripes pages over 64 shards of 64 MiB, so a range that
+    // crosses a 64 MiB boundary is protected in two different shards. Reserve
+    // 192 MiB without committing it and pick a boundary whose earlier page is
+    // not in the last shard, so the failing page's shard is visited after the
+    // earlier shard's pages.
+    constexpr uintptr_t kShardBytes = 64ull * kMiB;
+    constexpr uintptr_t kShardCount = 64;
+    constexpr size_t kPageBytes = 4096;
+    void* reserve = VirtualAlloc(nullptr, 192 * kMiB, MEM_RESERVE, PAGE_NOACCESS);
+    SX_REQUIRE(reserve != nullptr);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(reserve);
+    uintptr_t boundary = ((base / kShardBytes) + 1) * kShardBytes;
+    while (((boundary / kShardBytes - 1) % kShardCount) == kShardCount - 1) {
+        boundary += kShardBytes;
+    }
+    SX_REQUIRE(boundary + kPageBytes <= base + 192 * kMiB);
+    const uintptr_t earlier_shard = (boundary / kShardBytes - 1) % kShardCount;
+    const uintptr_t later_shard = (boundary / kShardBytes) % kShardCount;
+    SX_REQUIRE(earlier_shard + 1 == later_shard);
+
+    // Three pages around the boundary: the two before it are committed, the
+    // one at it is left uncommitted so its VirtualProtect fails after the two
+    // earlier-shard pages were protected.
+    uint8_t* inserted_page = reinterpret_cast<uint8_t*>(boundary - 2 * kPageBytes);
+    uint8_t* watched_page = reinterpret_cast<uint8_t*>(boundary - kPageBytes);
+    SX_REQUIRE(VirtualAlloc(inserted_page, 2 * kPageBytes, MEM_COMMIT, PAGE_READWRITE) == inserted_page);
+
+    auto protection_of = [](void* page) {
+        MEMORY_BASIC_INFORMATION info{};
+        const SIZE_T queried = VirtualQuery(page, &info, sizeof(info));
+        SX_REQUIRE(queried == sizeof(info));
+        return info.Protect;
+    };
+
+    // A page watched before the failing call, under its own token and index.
+    SX_REQUIRE(watch.Watch(watched_page, kPageBytes, 1, 7).ok());
+    SX_REQUIRE(watch.WatchedPageCount() == 1);
+    SX_REQUIRE(protection_of(watched_page) == PAGE_READONLY);
+
+    // The failing call covers an unwatched committed page, the page watched
+    // before it, and the uncommitted page across the shard boundary.
+    Status rolled = watch.Watch(inserted_page, 3 * kPageBytes, 2, 9);
+    SX_REQUIRE(!rolled.ok());
+    SX_REQUIRE(rolled.code == StatusCode::DeviceError);
+
+    // Exactly the one failing page is counted: both rollback restores worked.
+    SX_REQUIRE(watch.PageFailureCount() == failures_before + 1);
+    // The entry this call inserted is gone; the earlier watch survives.
+    SX_REQUIRE(watch.WatchedPageCount() == 1);
+    SX_REQUIRE(watch.WatchedPageCountFor(1) == 1);
+    SX_REQUIRE(watch.WatchedPageCountFor(2) == 0);
+    SX_REQUIRE(watch.WatchedShardCount() == 1);
+    // The inserted page is back to its original protection, the pre-existing
+    // watched page stays read-only and watchable.
+    SX_REQUIRE(protection_of(inserted_page) == PAGE_READWRITE);
+    SX_REQUIRE(protection_of(watched_page) == PAGE_READONLY);
+
+    // The surviving watch is usable: a write faults into the handler and the
+    // take reports the pre-existing entry's index.
+    watched_page[0] ^= 0x5A;
+    SX_REQUIRE(watch.HandledFaultCount() == faults_before + 1);
+    std::vector<uint32_t> dirty;
+    SX_REQUIRE(watch.TakeDirty(1, dirty).ok());
+    SX_REQUIRE(dirty.size() == 1 && dirty[0] == 7);
+
+    watch.Forget(1);
+    SX_REQUIRE(watch.WatchedPageCount() == 0);
+    SX_REQUIRE(watch.WatchedShardCount() == 0);
+    SX_REQUIRE(protection_of(watched_page) == PAGE_READWRITE);
     VirtualFree(reserve, 0, MEM_RELEASE);
 #endif
 }
@@ -621,6 +721,7 @@ int main() {
     TestKernelWatchSharding();
     TestKernelWatchOverflowRejection();
     TestKernelWatchRollbackClean();
+    TestKernelWatchCrossShardRollback();
     TestShadowSlabSubAllocation();
     TestShadowSlabSlackCapFallback();
     TestSpillBackPromotion();
