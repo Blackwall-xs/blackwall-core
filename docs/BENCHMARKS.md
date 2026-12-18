@@ -830,7 +830,12 @@ enforce_targets)` in `targets.h` is the programmatic entry point:
   reason naming the frame log, and the measured-per-title gate fails on them.
 - The adapter row is marked `source = frame_log` (JSON, beside `cache_mode`)
   and a harness run is marked `workload`, so a stored report says where its
-  numbers came from.
+  numbers came from. A frame log opens no adapter and stages nothing, so the
+  adapter row's transport fields stay at their zero values and are not
+  measurements: the `output_resolution` pair, `rendered_coalesced_presents`,
+  `rendered_paced_presents`, `presented_coalesced_presents`,
+  `presented_paced_presents`, the `cache`, `copies`, `page_ops` and `memory`
+  objects and the empty `rungs` array.
 
 The verdict is the same `stage4` block: `--title ID` files the report under a
 title id (else the generic `frame-log` id), `--budget-tier 30fps|60fps`

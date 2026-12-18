@@ -176,7 +176,10 @@ private:
 // the two never disagree about the drift. `one_percent_low_fps` is the rate the
 // slowest 1% of intervals implies: 1000 divided by `frame_ms_p99`. Two separate
 // recorders feed this struct, one over rendered frames and one over presents,
-// which is why the two can disagree in a run whose present is throttled.
+// which is why the two can disagree in a run whose present is throttled. A
+// frame-log row is the exception: `presented_fps` counts the non-dropped records
+// over the period span while `presented_frame_ms_mean` covers every period, so
+// on that row the two can disagree.
 struct FramerateReport {
     uint64_t frames = 0;
     double fps = 0.0;
