@@ -175,6 +175,7 @@ add_library(blackwall_core STATIC
     src/gpu/pso_seh_guard.cpp
     src/gpu/pso_guard_policy.cpp
     src/gpu/device_class.cpp
+    src/gpu/lift_cache.cpp
     src/gpu/pso_signature_coverage.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
@@ -1186,6 +1187,7 @@ if(NOT WIN32)
         src/gpu/rdna2_wave.cpp
         src/gpu/rdna2_waterfall.cpp
         src/gpu/rdna2_lifter.cpp
+        src/gpu/lift_cache.cpp
         src/gpu/dxil_bitcode.cpp
         src/gpu/dxil_validator.cpp
         src/gpu/descriptor_mirror.cpp
@@ -1620,6 +1622,10 @@ blackwall_enable_warnings(test_d3d12_descriptor_mirror)
 # indices and the limit field in the lift cache key.
 blackwall_add_test(test_i531_view_heap_clamp tests/test_i531_view_heap_clamp.cpp)
 blackwall_enable_warnings(test_i531_view_heap_clamp)
+# Issue #585: translator-identity cache retirement, device ownership and the
+# stale-entry sweep.
+blackwall_add_test(test_i585_translator_cache_retirement tests/test_i585_translator_cache_retirement.cpp)
+blackwall_enable_warnings(test_i585_translator_cache_retirement)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
 blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 # Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
@@ -1638,6 +1644,7 @@ blackwall_enable_warnings_for_source(src/gpu/drawn_pso_hotset.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_guard_policy.cpp)
 blackwall_enable_warnings_for_source(src/gpu/device_class.cpp)
+blackwall_enable_warnings_for_source(src/gpu/lift_cache.cpp)
 # i345: the state shadow and resolve table are warning-clean on their own, so
 # they opt into the strict flags even though blackwall_core as a whole does not.
 blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)
@@ -1897,6 +1904,7 @@ set_tests_properties(
     test_d3d12x_translate
     test_f57_scoped_cache_keys
     test_i531_view_heap_clamp
+    test_i585_translator_cache_retirement
     test_playability_verifier
     test_i564_unsupported_opcode_policy
     test_mesh_shader_emulate
