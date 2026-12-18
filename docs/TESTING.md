@@ -48,13 +48,16 @@ the Windows baseline. The Windows baseline on `main` at `6d56b89d` is **209**:
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
 `test_i621_package_drive` from issue #621, `test_gameinput_readings` from
 issue #632 and `test_xaudio2_extensible` from issue #641. The contract audits
-**217** managed targets (209 `win32`, 8 `linux-safe`, 47 `cpu`, 170 `gpu`,
+**217** managed targets (209 `win32`, 8 `linux-safe`, 46 `cpu`, 171 `gpu`,
 9 `vulkan`). Issue #637 extends `test_xmem_mapping` and adds no CTest target.
-Issue #653 extends gate G4 and adds no CTest target. The earlier `main` at
-`d36205f9` carried **208** Windows targets (204 `blackwall_add_test` names plus
-the four literal blocks) and **216** managed targets (208 `win32` plus the eight
-`linux-safe` hosts); `main` at `18e8022f` carried **207** Windows targets and
-**215** managed targets.
+Issue #653 extends gate G4 and adds no CTest target.
+Issue #677 relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`,
+because it drives the runner and on Windows `blackwall --doctor --json` creates
+a D3D12 device, and adds no CTest target.
+The earlier `main` at `d36205f9` carried **208** Windows targets (204
+`blackwall_add_test` names plus the four literal blocks) and **216** managed
+targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
+carried **207** Windows targets and **215** managed targets.
 
 Run the audit alone with:
 

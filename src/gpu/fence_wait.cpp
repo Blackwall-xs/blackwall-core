@@ -135,12 +135,24 @@ FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait
     uint32_t remaining = timeout_ms;
     while (remaining > 0) {
         const uint32_t slice = HeartbeatSliceFor(remaining, interval);
-        if (wait_slice(context, slice)) {
+        const FenceSliceResult slice_result = wait_slice(context, slice);
+        if (slice_result == FenceSliceResult::Signalled) {
             report.outcome = FenceWaitOutcome::Signalled;
             report.waited_ms += slice;
             report.slices += 1;
             return report;
         }
+        if (slice_result == FenceSliceResult::Failed) {
+            // Fail fast: a slice the host could not serve ends the wait at
+            // once without burning the rest of the bound. The slice was still
+            // served, so its time counts like the Signalled and Timeout ones.
+            report.waited_ms += slice;
+            report.slices += 1;
+            report.outcome = FenceWaitOutcome::WaitFailed;
+            return report;
+        }
+        // Timeout: "not yet", the slice's time is spent and the loop
+        // continues while budget remains.
         report.waited_ms += slice;
         report.slices += 1;
         remaining -= slice;
@@ -205,9 +217,14 @@ struct GpuFenceContext {
     HANDLE event;
 };
 
-bool WaitSliceOnEvent(void* context, uint32_t slice_ms) {
+FenceSliceResult WaitSliceOnEvent(void* context, uint32_t slice_ms) {
     auto* state = static_cast<GpuFenceContext*>(context);
-    return WaitForSingleObject(state->event, slice_ms) == WAIT_OBJECT_0;
+    const DWORD result = WaitForSingleObject(state->event, slice_ms);
+    if (result == WAIT_OBJECT_0) return FenceSliceResult::Signalled;
+    if (result == WAIT_TIMEOUT) return FenceSliceResult::Timeout;
+    // WAIT_FAILED, WAIT_ABANDONED and anything else the wait object reports:
+    // the slice could not be served, fail fast instead of burning the bound.
+    return FenceSliceResult::Failed;
 }
 
 int32_t FenceDeviceRemovedReason(void* context) {

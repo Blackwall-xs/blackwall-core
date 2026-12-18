@@ -49,11 +49,13 @@ struct FakeFence {
     uint32_t reason_polls = 0;
 };
 
-bool WaitSlice(void* context, uint32_t slice_ms) {
+blackwall::gpu::FenceSliceResult WaitSlice(void* context, uint32_t slice_ms) {
     auto* fence = static_cast<FakeFence*>(context);
     fence->slice_requests.push_back(slice_ms);
     return fence->signal_on_slice != 0 &&
-           fence->slice_requests.size() >= fence->signal_on_slice;
+                   fence->slice_requests.size() >= fence->signal_on_slice
+               ? blackwall::gpu::FenceSliceResult::Signalled
+               : blackwall::gpu::FenceSliceResult::Timeout;
 }
 
 int32_t RemovedReason(void* context) {
