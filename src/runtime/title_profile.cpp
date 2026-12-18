@@ -21,6 +21,8 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -187,81 +189,92 @@ bool ResolveModeFlag(const std::optional<bool>& explicit_value, bool default_val
     return default_value;
 }
 
-bool ApplyField(const std::string& key, const std::string& value, TitleProfile& profile) {
+// Applies one key of the version 1 schema. An unknown key is refused by name;
+// a value of the wrong shape is refused by key.
+Status ApplyField(const std::string& key, const std::string& value, TitleProfile& profile) {
+    auto invalid = [&key]() {
+        return Status::Error(StatusCode::ParseError,
+                             "invalid title profile value for key '" + key + "'");
+    };
     if (key == "prefer_warp") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.prefer_warp = parsed;
-        return true;
+        return Status::Ok();
     }
-    if (key == "gpu_backend") { profile.gpu_backend = value; return true; }
-    if (key == "shader_override_dir") { profile.shader_override_dir = value; return true; }
+    if (key == "gpu_backend") { profile.gpu_backend = value; return Status::Ok(); }
+    if (key == "shader_override_dir") { profile.shader_override_dir = value; return Status::Ok(); }
     if (key == "skip_bink") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.skip_bink = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "frame_rate") {
         int32_t parsed = 0;
-        if (!ParseInt(value, parsed)) return false;
+        if (!ParseInt(value, parsed)) return invalid();
         profile.frame_rate = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "hdr10") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.hdr10 = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "present_vsync") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.present_vsync = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "in_process") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.in_process = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "import_routing") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.import_routing = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "tls_slot0_redirect") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.tls_slot0_redirect = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "headless") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.headless = parsed;
-        return true;
+        return Status::Ok();
     }
     if (key == "guest_cpu_topology") {
         profile.guest_cpu_topology = value;
-        return true;
+        return Status::Ok();
     }
     if (key == "package_drive") {
         const char letter = vfs::ParsePackageDriveLetter(value);
-        if (letter == 0) return false;
+        if (letter == 0) return invalid();
         profile.package_drive = letter;
-        return true;
+        return Status::Ok();
     }
     if (key == "require_drive") {
         bool parsed = false;
-        if (!ParseBool(value, parsed)) return false;
+        if (!ParseBool(value, parsed)) return invalid();
         profile.require_drive = parsed;
-        return true;
+        return Status::Ok();
     }
-    // Unknown keys are ignored: the file may carry future knobs.
-    return true;
+    if (key == "safe_mode") {
+        bool parsed = false;
+        if (!ParseBool(value, parsed)) return invalid();
+        profile.safe_mode = parsed;
+        return Status::Ok();
+    }
+    return Status::Error(StatusCode::ParseError, "unknown title profile key '" + key + "'");
 }
 
 Status ParseProfileObject(std::string_view json, TitleProfile& profile) {
@@ -270,37 +283,103 @@ Status ParseProfileObject(std::string_view json, TitleProfile& profile) {
     if (tok.type != JsonToken::Type::BraceOpen) {
         return Status::Error(StatusCode::ParseError, "profile JSON must be an object");
     }
+    struct Entry {
+        std::string key;
+        std::string value;
+        bool is_number = false;
+    };
+    std::vector<Entry> entries;
     tok = lexer.Next();
-    if (tok.type == JsonToken::Type::BraceClose) return Status::Ok();  // {}
-    while (tok.type == JsonToken::Type::String) {
+    if (tok.type == JsonToken::Type::BraceClose) {
+        profile.schema_version = kTitleProfileMinVersion;
+        return Status::Ok();  // {}
+    }
+    bool closed = false;
+    while (true) {
+        if (tok.type != JsonToken::Type::String) {
+            return Status::Error(StatusCode::ParseError, "malformed profile object");
+        }
         const std::string key = tok.text;
         tok = lexer.Next();
         if (tok.type != JsonToken::Type::Colon) {
             return Status::Error(StatusCode::ParseError, "expected ':' after profile key '" + key + "'");
         }
         tok = lexer.Next();
-        std::string value;
+        Entry entry;
+        entry.key = key;
         switch (tok.type) {
-            case JsonToken::Type::String: value = tok.text; break;
-            case JsonToken::Type::True: value = "true"; break;
-            case JsonToken::Type::False: value = "false"; break;
-            case JsonToken::Type::Number: value = tok.text; break;
+            case JsonToken::Type::String: entry.value = tok.text; break;
+            case JsonToken::Type::True: entry.value = "true"; break;
+            case JsonToken::Type::False: entry.value = "false"; break;
+            case JsonToken::Type::Number: entry.value = tok.text; entry.is_number = true; break;
             default:
                 return Status::Error(StatusCode::ParseError,
                                      "unsupported JSON value for profile key '" + key + "'");
         }
-        if (!ApplyField(key, value, profile)) {
-            return Status::Error(StatusCode::ParseError, "invalid profile value for key '" + key + "'");
-        }
+        entries.push_back(std::move(entry));
         tok = lexer.Next();
         if (tok.type == JsonToken::Type::Comma) {
             tok = lexer.Next();
             continue;
         }
-        if (tok.type == JsonToken::Type::BraceClose) return Status::Ok();
+        if (tok.type == JsonToken::Type::BraceClose) {
+            closed = true;
+            break;
+        }
         return Status::Error(StatusCode::ParseError, "expected ',' or '}' in profile object");
     }
-    return Status::Error(StatusCode::ParseError, "malformed profile object");
+    if (!closed) {
+        return Status::Error(StatusCode::ParseError, "malformed profile object");
+    }
+
+    // Issue #588: the schema version is read first. An absent version key is
+    // the legacy schema 0; version 1 is current; both are validated against
+    // the version 1 key set below and anything else is refused by value.
+    int version = kTitleProfileMinVersion;
+    bool saw_version = false;
+    for (const Entry& entry : entries) {
+        if (entry.key != "version") continue;
+        if (saw_version) {
+            return Status::Error(StatusCode::ParseError, "duplicate title profile key 'version'");
+        }
+        saw_version = true;
+        if (!entry.is_number) {
+            return Status::Error(StatusCode::ParseError,
+                                 "title profile version must be a JSON number, got '" +
+                                     entry.value + "'");
+        }
+        int32_t parsed = 0;
+        if (!ParseInt(entry.value, parsed)) {
+            return Status::Error(StatusCode::ParseError,
+                                 "title profile version must be a plain integer, got '" +
+                                     entry.value + "'");
+        }
+        if (parsed < kTitleProfileMinVersion || parsed > kTitleProfileVersion) {
+            return Status::Error(StatusCode::ParseError,
+                                 "unsupported title profile version " + entry.value +
+                                     " (supported: " + std::to_string(kTitleProfileMinVersion) +
+                                     " to " + std::to_string(kTitleProfileVersion) + ")");
+        }
+        version = parsed;
+    }
+    profile.schema_version = version;
+
+    std::vector<std::string> seen_keys;
+    for (const Entry& entry : entries) {
+        if (entry.key == "version") continue;
+        bool duplicate = false;
+        for (const std::string& seen : seen_keys) {
+            if (seen == entry.key) { duplicate = true; break; }
+        }
+        if (duplicate) {
+            return Status::Error(StatusCode::ParseError,
+                                 "duplicate title profile key '" + entry.key + "'");
+        }
+        seen_keys.push_back(entry.key);
+        const Status applied = ApplyField(entry.key, entry.value, profile);
+        if (!applied.ok()) return applied;
+    }
+    return Status::Ok();
 }
 
 }  // namespace
@@ -383,6 +462,10 @@ void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
     if (profile.package_drive.has_value()) {
         set_if_absent("BLACKWALL_PACKAGE_DRIVE",
                       std::optional<std::string>(std::string(1, *profile.package_drive)));
+    }
+    if (profile.safe_mode.has_value()) {
+        set_if_absent("BLACKWALL_SAFE_MODE",
+                      std::optional<std::string>(*profile.safe_mode ? "1" : "0"));
     }
 }
 

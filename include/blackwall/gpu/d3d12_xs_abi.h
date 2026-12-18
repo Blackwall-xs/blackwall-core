@@ -781,6 +781,12 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     // stale kinds cleared when a host slot was recycled.
     uint64_t KindUpdates;
     uint64_t KindClears;
+    // Issue #647: slots an execute-time sync copied from their write twin into
+    // their read view, sync calls refused because another sync was in progress,
+    // and slots a resource destroy marked stale.
+    uint64_t SyncedSlots;
+    uint64_t RefusedDoubleSync;
+    uint64_t StaleMarks;
 } D3D12XBOX_DESCRIPTOR_MIRROR_STATS;
 
 // The counters of the mirrored COM descriptor heap `guest_heap` is, or -1 when

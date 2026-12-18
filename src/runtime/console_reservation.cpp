@@ -327,10 +327,15 @@ ConsoleReservationTable& ProcessConsoleReservation() {
     return table;
 }
 
-size_t ReserveConsoleRangesAtEntry(bool in_process) {
+size_t ReserveConsoleRangesAtEntry(bool in_process, bool safe_mode) {
     const std::string value = EnvironmentValue(std::string(kConsoleReservationEnvVar).c_str());
     return ReserveConsoleRangesForEntry(ProcessConsoleReservation(),
-                                        ConsoleReservationSwitchIsOn(value.c_str()), in_process);
+                                        ConsoleReservationSwitchIsOn(value.c_str()) && !safe_mode,
+                                        in_process);
+}
+
+size_t ReserveConsoleRangesAtEntry(bool in_process) {
+    return ReserveConsoleRangesAtEntry(in_process, false);
 }
 #else
 ConsoleReservationTable& ProcessConsoleReservation() {
@@ -339,6 +344,7 @@ ConsoleReservationTable& ProcessConsoleReservation() {
     return table;
 }
 
+size_t ReserveConsoleRangesAtEntry(bool, bool) { return 0; }
 size_t ReserveConsoleRangesAtEntry(bool) { return 0; }
 #endif
 
