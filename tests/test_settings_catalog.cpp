@@ -448,6 +448,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_XAUDIO2_SILENT", "bool"},
     {"BLACKWALL_XGR_DISCOVER", "bool"},
     {"BLACKWALL_XMA_NO_AVX2", "bool"},
+    {"BLACKWALL_XMA_SYNC_DECODE", "bool"},
     {"BLACKWALL_XMEM_FILEBACKED", "bool"},
     {"BLACKWALL_XMEM_OPEN_HEAP", "bool"},
     {"BLACKWALL_XMEM_PROMOTION", "bool"},

@@ -184,6 +184,7 @@ const SettingsCatalogRow kCatalogRows[] = {
     { "BLACKWALL_XAUDIO2_SILENT", "bool", "off", "A value starting with 1 forces the silent null XAudio2 engine.", "none", "read at use", "src/shims/xaudio2_guest.cpp" },
     { "BLACKWALL_XGR_DISCOVER", "bool", "off", "A non-empty value not starting with 0 answers unknown QueryApiImpl interfaces with the discovery table.", "none", "read at use", "src/shims/xgr_api_tables.cpp" },
     { "BLACKWALL_XMA_NO_AVX2", "bool", "off", "A non-empty value not starting with 0 disables the AVX2 path in the XMA2 decoder.", "none", "read at use", "src/shims/xma2_decoder.cpp" },
+    { "BLACKWALL_XMA_SYNC_DECODE", "bool", "off", "A non-empty value not starting with 0 restores synchronous XMA2 decode on the submitting thread for a bisect.", "none", "read at use", "src/shims/xaudio2_guest.cpp" },
     { "BLACKWALL_XMEM_FILEBACKED", "bool", "on when BLACKWALL_XMEM_SECTION_DIR is set, otherwise off", "Turns file-backed XMem sections on or off; an explicit value overrides the directory-implied default.", "none", "read at use", "src/kernel/xmem_sections.cpp" },
     { "BLACKWALL_XMEM_OPEN_HEAP", "bool", "off", "A non-empty value not exactly 0 allows heaps opened over XMem ranges (the open-heap rung).", "none", "read at use", "src/shims/d3d12_xs_shim.cpp" },
     { "BLACKWALL_XMEM_PROMOTION", "bool", "on", "Opt-out: only exact 0 refuses promotion of heap spans into dedicated sections.", "none", "read at use", "src/kernel/xmem_section_promotion.cpp" },

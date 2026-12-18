@@ -786,7 +786,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, "
                 "xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the "
                 "title's effect chain kept on the voice and executed by the silent output engine on the quiet "
-                "path (#626), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy "
+                "path (#626), a per-engine FIFO XMA2 decode worker with in-order pass completion, the 256-block "
+                "ceiling, queued/peak stats and the sync bisect switch (#627), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy "
                 "into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band "
                 "envelope through an MDCT overlap-add (#152)"
             ),

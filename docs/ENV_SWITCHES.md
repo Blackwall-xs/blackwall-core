@@ -154,6 +154,7 @@ The default boot mode is the named `interactive` mode: in-process mapping, impor
 | `BLACKWALL_XAUDIO2_SILENT` | off | A value starting with `1` forces the silent null XAudio2 engine. | `src/shims/xaudio2_guest.cpp` |
 | `BLACKWALL_XGR_DISCOVER` | off | A non-empty value not starting with `0` answers unknown `QueryApiImpl` interfaces with the discovery table. | `src/shims/xgr_api_tables.cpp` |
 | `BLACKWALL_XMA_NO_AVX2` | off | A non-empty value not starting with `0` disables the AVX2 path in the XMA2 decoder. | `src/shims/xma2_decoder.cpp` |
+| `BLACKWALL_XMA_SYNC_DECODE` | off | A non-empty value not starting with `0` restores synchronous XMA2 decode on the submitting thread for a bisect. | `src/shims/xaudio2_guest.cpp` |
 | `BLACKWALL_XMEM_FILEBACKED` | on when `BLACKWALL_XMEM_SECTION_DIR` is set, otherwise off | Turns file-backed XMem sections on or off; an explicit value overrides the directory-implied default. | `src/kernel/xmem_sections.cpp` |
 | `BLACKWALL_XMEM_OPEN_HEAP` | off | A non-empty value not exactly `0` allows heaps opened over XMem ranges (the open-heap rung). | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_XMEM_PROMOTION` | on | Opt-out: only exact `0` refuses promotion of heap spans into dedicated sections. | `src/kernel/xmem_section_promotion.cpp` |
@@ -180,6 +181,7 @@ These switches are read only by the test harness or the synthetic test titles un
 | `BLACKWALL_GEN9_XVD` | `gen9_bringup_assets.xvd` | Path to the gen9_bringup XVD asset. | `tests/synthetic_games/gen9_bringup/main.cpp` |
 | `BLACKWALL_REF_ORACLE_STRICT` | off | A value starting with `1` makes reference-oracle differences fail the test. | `tests/test_rdna2_ref_oracle.cpp` |
 | `BLACKWALL_TEST_BC` | 1 | Lowest BC format number the BCPack GPU decode parity test runs. | `tests/test_bcpack_gpu.cpp` |
+| `BLACKWALL_XMA_TEST_STALL_MS` | 0 (off) | Holds each XMA2 decode worker job for the stated milliseconds before decoding, so `test_xaudio2_guest` can prove submit returns and the block ceiling refuses while the worker is stalled. | `src/shims/xaudio2_guest.cpp`, `tests/test_xaudio2_guest.cpp` |
 
 ## Cache classification of the runner switches
 
