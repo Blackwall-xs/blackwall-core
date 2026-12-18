@@ -1,0 +1,6 @@
+# drawn-pipelines.txt - fixture hot set for issue #654 (synthetic keys only)
+# One hash per line, sixteen hex digits, optional 'dropped' mark.
+000000000000a001
+000000000000a002
+000000000000a003 dropped
+000000000000b001

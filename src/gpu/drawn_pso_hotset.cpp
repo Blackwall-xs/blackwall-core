@@ -154,12 +154,14 @@ bool DrawnPsoHotset::Save(const std::string& path) const {
     return blackwall::WriteFileAtomicWithRetry(path, text.data(), text.size()).ok;
 }
 
-bool DrawnPsoHotset::Load(const std::string& path) {
+bool LoadDrawnHotsetFile(const std::string& path, std::vector<HotsetEntry>* entries,
+                         std::uint64_t* unparsed_lines) {
+    std::vector<HotsetEntry> loaded;
+    std::unordered_map<std::uint64_t, bool> seen;
+    std::uint64_t unparsed = 0;
     if (path.empty()) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in) return false;
-    std::unordered_map<std::uint64_t, bool> loaded;
-    std::uint64_t unparsed = 0;
     std::string line;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -169,10 +171,23 @@ bool DrawnPsoHotset::Load(const std::string& path) {
             ++unparsed;
             continue;
         }
-        loaded.emplace(entry.hash, entry.dropped_once);
+        if (seen.emplace(entry.hash, entry.dropped_once).second) {
+            loaded.push_back(entry);
+        }
     }
+    if (entries != nullptr) *entries = std::move(loaded);
+    if (unparsed_lines != nullptr) *unparsed_lines = unparsed;
+    return true;
+}
+
+bool DrawnPsoHotset::Load(const std::string& path) {
+    std::vector<HotsetEntry> loaded;
+    std::uint64_t unparsed = 0;
+    if (!LoadDrawnHotsetFile(path, &loaded, &unparsed)) return false;
+    std::unordered_map<std::uint64_t, bool> hot;
+    for (const HotsetEntry& entry : loaded) hot.emplace(entry.hash, entry.dropped_once);
     std::lock_guard<std::mutex> lock(mutex_);
-    hot_ = std::move(loaded);
+    hot_ = std::move(hot);
     unparsed_lines_ = unparsed;
     return true;
 }
