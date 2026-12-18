@@ -20,6 +20,20 @@ extern "C" {
 static constexpr uint16_t BLACKWALL_WAVE_FORMAT_PCM = 0x0001;
 static constexpr uint16_t BLACKWALL_WAVE_FORMAT_IEEE_FLOAT = 0x0003;
 static constexpr uint16_t BLACKWALL_WAVE_FORMAT_XMA2 = 0x0166;
+static constexpr uint16_t BLACKWALL_WAVE_FORMAT_EXTENSIBLE = 0xFFFE;
+
+// Sub-format GUIDs of a WAVEFORMATEXTENSIBLE descriptor in memory order: the
+// wave-format tag sits in the low word of data1, the high word and data2 are
+// zero, data3 is 0x0010 and the tail is the fixed KSDATAFORMAT_SUBTYPE base.
+static constexpr uint8_t BLACKWALL_SUBFORMAT_PCM[16] = {
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+static constexpr uint8_t BLACKWALL_SUBFORMAT_IEEE_FLOAT[16] = {
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+static constexpr uint8_t BLACKWALL_SUBFORMAT_XMA2[16] = {
+    0x66, 0x01, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
+    0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
 
 struct XAUDIO2_WAVE_FORMAT {
     uint16_t FormatTag;
@@ -27,6 +41,27 @@ struct XAUDIO2_WAVE_FORMAT {
     uint32_t SampleRate;
     uint16_t BitsPerSample;
     uint16_t BlockAlign;
+};
+
+// 40-byte WAVEFORMATEXTENSIBLE layout of the flat exports (the layout the
+// guest-facing path's decoder-fed voice builder already writes). When the
+// FormatTag of the descriptor XAudio2CreateSourceVoice receives is
+// BLACKWALL_WAVE_FORMAT_EXTENSIBLE, the caller passes a pointer to this
+// structure through the format parameter and the shim reads the whole 40
+// bytes. CbSize must be at least 22; ValidBitsPerSample is 0 (the container
+// width) or at most BitsPerSample; ChannelMask is 0 (unassigned positions) or
+// names exactly Channels bits among speaker positions 0..17.
+struct XAUDIO2_WAVE_FORMAT_EXTENSIBLE {
+    uint16_t FormatTag;
+    uint16_t Channels;
+    uint32_t SampleRate;
+    uint32_t AvgBytesPerSec;
+    uint16_t BlockAlign;
+    uint16_t BitsPerSample;
+    uint16_t CbSize;
+    uint16_t ValidBitsPerSample;
+    uint32_t ChannelMask;
+    uint8_t SubFormat[16];
 };
 
 struct XAUDIO2_BUFFER {

@@ -70,6 +70,17 @@ static_assert(offsetof(XAUDIO2_WAVE_FORMAT, SampleRate) == 4);
 static_assert(offsetof(XAUDIO2_WAVE_FORMAT, BitsPerSample) == 8);
 static_assert(offsetof(XAUDIO2_WAVE_FORMAT, BlockAlign) == 10);
 static_assert(sizeof(XAUDIO2_WAVE_FORMAT) == 12);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, FormatTag) == 0);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, Channels) == 2);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, SampleRate) == 4);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, AvgBytesPerSec) == 8);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, BlockAlign) == 12);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, BitsPerSample) == 14);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, CbSize) == 16);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, ValidBitsPerSample) == 18);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, ChannelMask) == 20);
+static_assert(offsetof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, SubFormat) == 24);
+static_assert(sizeof(XAUDIO2_WAVE_FORMAT_EXTENSIBLE) == 40);
 
 static_assert(offsetof(XAUDIO2_BUFFER, Flags) == 0);
 static_assert(offsetof(XAUDIO2_BUFFER, AudioBytes) == 4);
@@ -263,6 +274,10 @@ void CheckXAudio2Structs() {
     SX_CHECK_OFFSET(XAUDIO2_WAVE_FORMAT, FormatTag, 0);
     SX_CHECK_OFFSET(XAUDIO2_WAVE_FORMAT, SampleRate, 4);
     SX_CHECK_SIZEOF(XAUDIO2_WAVE_FORMAT, 12);
+    SX_CHECK_OFFSET(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, CbSize, 16);
+    SX_CHECK_OFFSET(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, ChannelMask, 20);
+    SX_CHECK_OFFSET(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, SubFormat, 24);
+    SX_CHECK_SIZEOF(XAUDIO2_WAVE_FORMAT_EXTENSIBLE, 40);
     SX_CHECK_OFFSET(XAUDIO2_BUFFER, AudioData, 8);
     SX_CHECK_OFFSET(XAUDIO2_BUFFER, Context, 40);
     SX_CHECK_SIZEOF(XAUDIO2_BUFFER, 48);
