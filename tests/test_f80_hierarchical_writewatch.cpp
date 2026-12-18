@@ -567,6 +567,48 @@ void TestDeferredRelease() {
     SX_REQUIRE(stats.released == 6);
 }
 
+// ---------------------------------------------------------------------------
+// The kernel's read-only watch: overflow rejection and rollback
+// ---------------------------------------------------------------------------
+
+void TestKernelWatchOverflowRejection() {
+#if defined(_WIN32)
+    if (!XMemDirtyPageWatch::Supported()) {
+        return;
+    }
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    // The last byte of the range wraps past the top of the address space.
+    const uintptr_t near_top = UINTPTR_MAX - 4095;
+    Status overflow = watch.Watch(reinterpret_cast<void*>(near_top), 8192, 0xF801, 0);
+    SX_REQUIRE(!overflow.ok());
+    SX_REQUIRE(overflow.code == StatusCode::InvalidArgument);
+    // Nothing was recorded: the watch stays clean.
+    SX_REQUIRE(watch.WatchedPageCount() == 0);
+    SX_REQUIRE(watch.WatchedShardCount() == 0);
+#endif
+}
+
+void TestKernelWatchRollbackClean() {
+#if defined(_WIN32)
+    if (!XMemDirtyPageWatch::Supported()) {
+        return;
+    }
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    // Reserve two pages, commit only the first. Watching both protects the
+    // first (recorded) and fails on the uncommitted second, so the call must
+    // roll back: restore the first page's protection and erase its entry.
+    void* reserve = VirtualAlloc(nullptr, 2 * 4096, MEM_RESERVE, PAGE_NOACCESS);
+    SX_REQUIRE(reserve != nullptr);
+    SX_REQUIRE(VirtualAlloc(reserve, 4096, MEM_COMMIT, PAGE_READWRITE) == reserve);
+    Status rolled = watch.Watch(reserve, 2 * 4096, 0xF802, 0);
+    SX_REQUIRE(!rolled.ok());
+    // No stale WatchedPage entry survives the rollback.
+    SX_REQUIRE(watch.WatchedPageCount() == 0);
+    SX_REQUIRE(watch.WatchedShardCount() == 0);
+    VirtualFree(reserve, 0, MEM_RELEASE);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -577,6 +619,8 @@ int main() {
     TestJournalConcurrentMarks();
     TestShadowBuffersSharded();
     TestKernelWatchSharding();
+    TestKernelWatchOverflowRejection();
+    TestKernelWatchRollbackClean();
     TestShadowSlabSubAllocation();
     TestShadowSlabSlackCapFallback();
     TestSpillBackPromotion();

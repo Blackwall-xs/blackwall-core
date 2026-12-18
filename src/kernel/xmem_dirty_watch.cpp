@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdint>
 #include <map>
 #include <mutex>
 #include <vector>
@@ -176,8 +177,21 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
     if (!address || bytes == 0) {
         return Status::Error(StatusCode::InvalidArgument, "A watched range needs an address and a size");
     }
-    const uintptr_t first = PageBase(reinterpret_cast<uintptr_t>(address));
-    const uintptr_t last = PageBase(reinterpret_cast<uintptr_t>(address) + bytes - 1) + kWatchPageBytes;
+    const uintptr_t address_value = reinterpret_cast<uintptr_t>(address);
+    // A range whose last byte would wrap past the top of the address space
+    // cannot be watched: `address + bytes - 1` overflows uintptr_t.
+    if (bytes - 1 > UINTPTR_MAX - address_value) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The watched range wraps past the top of the address space");
+    }
+    const uintptr_t first = PageBase(address_value);
+    const uintptr_t last = PageBase(address_value + bytes - 1) + kWatchPageBytes;
+    // A range whose page span collapses back to at or below its first page
+    // overflowed past the top page and cannot be watched.
+    if (last <= first) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "The watched range overflows past the top page");
+    }
     // The pages of the range are grouped by the shard they belong to, so each
     // shard's lock is taken once and only over its own pages.
     std::array<std::vector<uintptr_t>, kWatchShardCount> per_shard;
@@ -194,7 +208,12 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
     // becomes an entry, and an entry is never left on an unprotected page. A
     // failure rolls the whole call back - the pages every shard already
     // protected go back to the protection they had, and no entry is recorded.
-    std::vector<std::pair<uintptr_t, DWORD>> done;
+    struct DonePage {
+        uint32_t shard_index;
+        uintptr_t page;
+        DWORD previous_protection;
+    };
+    std::vector<DonePage> done;
     done.reserve((last - first) / kWatchPageBytes);
     for (uint32_t shard_index = 0; shard_index < kWatchShardCount; ++shard_index) {
         if (per_shard[shard_index].empty()) {
@@ -205,15 +224,33 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
         for (uintptr_t page : per_shard[shard_index]) {
             DWORD previous = 0;
             if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
-                for (const auto& [done_page, done_protection] : done) {
+                // Roll back every page this call already protected: restore its
+                // protection and erase the WatchedPage entry each shard recorded,
+                // across shards 0..shard_index, taking each affected shard's lock.
+                uint32_t locked_shard = kWatchShardCount;
+                for (const auto& done_page : done) {
+                    if (done_page.shard_index != locked_shard) {
+                        if (locked_shard != kWatchShardCount && locked_shard != shard_index) {
+                            WatchShards()[locked_shard].mutex.unlock();
+                        }
+                        locked_shard = done_page.shard_index;
+                        if (locked_shard != shard_index) {
+                            WatchShards()[locked_shard].mutex.lock();
+                        }
+                    }
+                    WatchShard& done_shard = WatchShards()[done_page.shard_index];
                     DWORD ignored = 0;
-                    VirtualProtect(reinterpret_cast<void*>(done_page), kWatchPageBytes, done_protection,
-                                   &ignored);
+                    VirtualProtect(reinterpret_cast<void*>(done_page.page), kWatchPageBytes,
+                                   done_page.previous_protection, &ignored);
+                    done_shard.pages.erase(done_page.page);
+                }
+                if (locked_shard != kWatchShardCount && locked_shard != shard_index) {
+                    WatchShards()[locked_shard].mutex.unlock();
                 }
                 PageFailures().fetch_add(1, std::memory_order_relaxed);
                 return Status::Error(StatusCode::DeviceError, "A page of the watched range could not be protected");
             }
-            done.emplace_back(page, previous);
+            done.emplace_back(DonePage{shard_index, page, previous});
             WatchedPage& entry = shard.pages[page];
             entry.token = token;
             entry.index = index;
