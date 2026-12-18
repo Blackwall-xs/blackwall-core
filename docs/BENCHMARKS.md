@@ -741,8 +741,10 @@ it was measured on:
 block the gate reads `hits`, `misses` and `entries`. A warm run (`cache_mode`
 `warm`) must report more hits than misses and at least `warm_hits_floor` hits;
 a cold run (`cache_mode` `cold`) must report at least `cold_misses_floor`
-misses; a report whose declared `cache_mode` disagrees with its counts fails. A
-missing `cache` block is tolerated so older reports keep passing. The `cache`
+misses; a declared `cache_mode` whose counts break that mode's rule fails, and a
+report with no declared `cache_mode` is judged as warm when it has no misses
+and as cold otherwise. A missing `cache` block is tolerated so older reports
+keep passing. The `cache`
 block in `tools/stage4_baseline.json` is additive and keyed by the baseline's
 `host_class`; a baseline without one uses floor 1 for each. The counts are
 deterministic for the harness frame loop: on the recorded `--frames 60 --warmup

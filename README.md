@@ -235,9 +235,10 @@ compile clean at `/W4` (MSVC) and `-Wall -Wextra` (GCC/Clang).
 `./build/blackwall_bench` is the M1 measurement harness: it runs the synthetic
 frame loop once per adapter the host offers and prints the per-title report of
 frame time, page-op cost, bytes copied per frame and the integrated-against-
-discrete comparison (`--json PATH` stores the same numbers). `--cache-mode
-cold|warm` selects a cleared or warmed translation cache and `--budget-tier
-30fps|60fps` judges the run against a generic performance budget tier; the
+discrete comparison (`--json PATH` stores the same numbers). The
+`--cache-mode cold|warm` option selects a cleared or warmed translation cache
+and `--budget-tier 30fps|60fps` judges the run against a generic performance
+budget tier; the
 `stage4-bench` CI job runs the default warm, cold cache and 30 fps invocations
 and gates all three reports (docs/BENCHMARKS.md sections 6.5 and 6.6). It takes
 no title and no game data; the measured quantities, the arms and the honest
