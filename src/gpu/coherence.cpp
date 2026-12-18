@@ -3507,4 +3507,118 @@ CommitValveStats CommitValve::GetStats() const {
     return stats_;
 }
 
+
+// ---------------------------------------------------------------------------
+// Memory budget metrics and generic VRAM-band budgets (issue #582)
+// ---------------------------------------------------------------------------
+
+const char* VramBandName(VramBand band) noexcept {
+    switch (band) {
+        case VramBand::kUnder4GiB: return "under-4gib";
+        case VramBand::k4To6GiB: return "4to6gib";
+        case VramBand::k6To10GiB: return "6to10gib";
+        case VramBand::k10To16GiB: return "10to16gib";
+        case VramBand::k16GiBPlus: return "16gib-plus";
+    }
+    return "under-4gib";
+}
+
+VramBand ClassifyVramBand(uint64_t dedicated_vram_bytes) noexcept {
+    if (dedicated_vram_bytes >= kMemoryBudgetBand16GiB) {
+        return VramBand::k16GiBPlus;
+    }
+    if (dedicated_vram_bytes >= kMemoryBudgetBand10GiB) {
+        return VramBand::k10To16GiB;
+    }
+    if (dedicated_vram_bytes >= kMemoryBudgetBand6GiB) {
+        return VramBand::k6To10GiB;
+    }
+    if (dedicated_vram_bytes >= kMemoryBudgetBand4GiB) {
+        return VramBand::k4To6GiB;
+    }
+    return VramBand::kUnder4GiB;
+}
+
+const char* MemoryBudgetStatusName(MemoryBudgetStatus status) noexcept {
+    switch (status) {
+        case MemoryBudgetStatus::kPass: return "pass";
+        case MemoryBudgetStatus::kWarn: return "warn";
+        case MemoryBudgetStatus::kFail: return "fail";
+    }
+    return "fail";
+}
+
+MemoryBudgetPolicy MemoryBudgetPolicyForBand(VramBand band) noexcept {
+    MemoryBudgetPolicy policy;
+    policy.band = band;
+    policy.warn_permille = kMemoryBudgetWarnPermille;
+    switch (band) {
+        case VramBand::kUnder4GiB:
+            policy.limits = {2ull * kMemoryBudgetGiB, 3ull * kMemoryBudgetGiB,
+                             1ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k4To6GiB:
+            policy.limits = {3ull * kMemoryBudgetGiB, 4ull * kMemoryBudgetGiB,
+                             2ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k6To10GiB:
+            policy.limits = {4ull * kMemoryBudgetGiB, 6ull * kMemoryBudgetGiB,
+                             4ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k10To16GiB:
+            policy.limits = {6ull * kMemoryBudgetGiB, 8ull * kMemoryBudgetGiB,
+                             8ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k16GiBPlus:
+            policy.limits = {8ull * kMemoryBudgetGiB, 12ull * kMemoryBudgetGiB,
+                             12ull * kMemoryBudgetGiB};
+            break;
+    }
+    return policy;
+}
+
+MemoryBudgetPolicy MemoryBudgetPolicyForDevice(uint64_t dedicated_vram_bytes) noexcept {
+    return MemoryBudgetPolicyForBand(ClassifyVramBand(dedicated_vram_bytes));
+}
+
+MemoryBudgetStatus ClassifyMemoryBudget(uint64_t used_bytes, uint64_t limit_bytes,
+                                        uint32_t warn_permille) noexcept {
+    if (limit_bytes == 0) {
+        return used_bytes == 0 ? MemoryBudgetStatus::kPass : MemoryBudgetStatus::kFail;
+    }
+    if (warn_permille > 1000) {
+        warn_permille = 1000;
+    }
+    // Integer arithmetic that cannot overflow the product of two 64-bit values:
+    // the whole part and the remainder are scaled separately.
+    const uint64_t warn_limit = (limit_bytes / 1000ull) * warn_permille +
+                                ((limit_bytes % 1000ull) * warn_permille) / 1000ull;
+    if (used_bytes > limit_bytes) {
+        return MemoryBudgetStatus::kFail;
+    }
+    if (used_bytes > warn_limit) {
+        return MemoryBudgetStatus::kWarn;
+    }
+    return MemoryBudgetStatus::kPass;
+}
+
+MemoryBudgetMeasurement EvaluateMemoryBudget(const MemoryBudgetUsage& usage,
+                                             const MemoryBudgetPolicy& policy) noexcept {
+    MemoryBudgetMeasurement measurement;
+    measurement.band = policy.band;
+    measurement.limits = policy.limits;
+    measurement.rss_bytes = std::max(usage.rss_bytes, usage.peak_rss_bytes);
+    measurement.commit_bytes = std::max(usage.commit_bytes, usage.peak_commit_bytes);
+    measurement.tracked_gpu_bytes =
+        std::max(usage.tracked_gpu_bytes, usage.peak_tracked_gpu_bytes);
+    measurement.rss =
+        ClassifyMemoryBudget(measurement.rss_bytes, policy.limits.rss_bytes, policy.warn_permille);
+    measurement.commit = ClassifyMemoryBudget(measurement.commit_bytes, policy.limits.commit_bytes,
+                                              policy.warn_permille);
+    measurement.gpu = ClassifyMemoryBudget(measurement.tracked_gpu_bytes, policy.limits.gpu_bytes,
+                                           policy.warn_permille);
+    measurement.overall = std::max({measurement.rss, measurement.commit, measurement.gpu});
+    return measurement;
+}
+
 }  // namespace blackwall::gpu
