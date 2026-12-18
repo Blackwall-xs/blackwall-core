@@ -566,6 +566,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_INPUT_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IN_PROCESS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_INT3_SKIP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_KEPT_MIPS", WarmEnvCacheClass::kRuntimeOnly},
