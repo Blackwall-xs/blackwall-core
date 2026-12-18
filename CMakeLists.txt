@@ -174,6 +174,7 @@ add_library(blackwall_core STATIC
     src/gpu/warm_manifest.cpp
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
+    src/gpu/mip_residency_guard.cpp
     src/gpu/placed_shadow_slab_allocator.cpp
     src/gpu/texture_stream_pressure.cpp
     src/gpu/texture_pressure_wiring.cpp
@@ -1082,6 +1083,13 @@ blackwall_enable_warnings(test_f80_hierarchical_writewatch)
 blackwall_add_test(test_placed_shadow_slab_allocator tests/test_placed_shadow_slab_allocator.cpp)
 set_tests_properties(test_placed_shadow_slab_allocator PROPERTIES LABELS "win32;cpu")
 blackwall_enable_warnings(test_placed_shadow_slab_allocator)
+# Issue #686: the in-place mip-residency guard (two-phase promotion through an
+# injected allocator hook, rollback on VRAM OOM keeping the previous mip chain,
+# in-place demotion). Device-free and portable, so the test runs wherever the
+# library builds.
+blackwall_add_test(test_mip_residency_guard tests/test_mip_residency_guard.cpp)
+set_tests_properties(test_mip_residency_guard PROPERTIES LABELS "win32;cpu")
+blackwall_enable_warnings(test_mip_residency_guard)
 # Issue #404: the 3-level 64 KiB PageBits radix table, the 16-slot committed
 # region cache and its epoch invalidation, the 32-way sharded page registry, the
 # 16-way sharded counters and indices and the bounded background release queue.
@@ -1146,6 +1154,7 @@ blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
 # the in-place update guard and the stream pager are portable decisions over
 # plain values, warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/texture_stream_pressure.cpp)
+blackwall_enable_warnings_for_source(src/gpu/mip_residency_guard.cpp)
 blackwall_enable_warnings_for_source(src/gpu/placed_shadow_slab_allocator.cpp)
 blackwall_enable_warnings_for_source(src/gpu/texture_pressure_wiring.cpp)
 if(NOT WIN32)
