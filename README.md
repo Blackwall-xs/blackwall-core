@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (696 of 697 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `216/216` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (696 of 697 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `217/217` targets, `215` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -217,7 +217,11 @@ ctest --test-dir build --output-on-failure
 
 To run one CTest label set instead of the whole suite (`ctest --test-dir build
 -L cpu`, `-L gpu`, `-L vulkan`, `-L win32`, or the Linux host sets), see
-[docs/TESTING.md](docs/TESTING.md).
+[docs/TESTING.md](docs/TESTING.md). A live-GPU target that cannot run on the
+host (a WARP software adapter, no adapter, or no D3D12 debug layer) exits 77
+and prints one `[blackwall-skip]` line, so CTest lists it as Skipped, not
+Passed, and the suite still exits 0; `python tools/generate_status.py
+--build-dir build` counts the skipped targets.
 
 `./build/blackwall --version` prints the project version and licence. The
 version lives in one place, `project(Blackwall VERSION x.y.z ...)` in
