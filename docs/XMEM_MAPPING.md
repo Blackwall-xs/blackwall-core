@@ -417,17 +417,19 @@ fails with `OutOfMemory`.
   snapshot semantics per view rather than the shared memory of the exact
   Windows path. One PFN cannot be mapped twice, so there is no second view to
   keep in sync.
-- **The allocator destructor never copies a fallback page back to the store.**
+- **The allocator destructor copies bound fallback pages back to the store.**
   On a host without exact-host-VA the page contents live in a private page at
-  the identity address, and `CopyPageToStore` runs only inside `UnbindPage`, so
-  `Unmap`, `Decommit` and `Release` do keep what the title wrote. The
-  `XMemVirtualAllocator` destructor drops each remaining view through
-  `DropPageView`, which frees or decommits the page and calls no copy, so bytes
-  written to a fallback page that is still bound at teardown are lost. This is
-  a recorded behaviour of the engine, not a text bug in this page: a title that
-  needs those bytes has to unbind the page before the allocator is destroyed.
+  the identity address. Before the `XMemVirtualAllocator` destructor drops a
+  still-bound fallback view through `DropPageView`, it copies that page back to
+  the store through the same `CopyPageToStore` path `UnbindPage` uses and
+  records the copied bytes in `XMemMetrics`. A page already unbound is no longer
+  in the binding table, so it is not copied a second time. An exact-host-VA
+  view maps the store's own section, so the store already holds its bytes and
+  teardown makes no copy on that path. If the store refuses a teardown copy the
+  failure is recorded in `XMemMetrics` (`failed_copies_total`) and the view is
+  still dropped; the destructor cannot report or retry, so those bytes are lost.
   The engine is class B, opt-in behind `--xmem-mapping` and off by default, so
-  no current title path reaches this limit.
+  no current title path reaches this engine.
 - The dirty-page watch is a run-time option and costs a fault per host page
   per ask: the first write to a page after it was watched, or after its pages
   were reported, traps into the handler. It is off by default for that reason,
