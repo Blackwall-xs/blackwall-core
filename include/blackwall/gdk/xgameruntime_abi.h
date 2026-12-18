@@ -44,6 +44,9 @@ constexpr XGameResult XGR_E_GS_PROVIDED_BUFFER_TOO_SMALL = static_cast<XGameResu
 constexpr XGameResult XGR_E_GS_QUOTA_EXCEEDED = static_cast<XGameResult>(0x80830006u);
 constexpr XGameResult XGR_E_NOINTERFACE = static_cast<XGameResult>(0x80004002u);
 constexpr XGameResult XGR_E_NOTIMPL = static_cast<XGameResult>(0x80004001u);
+// Public GDK XPackage error code: the package named is not installed, so a
+// chunk request against it has nothing to answer for.
+constexpr XGameResult XGR_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER = static_cast<XGameResult>(0x89245208u);
 constexpr XGameResult XGR_RO_E_CLOSED = static_cast<XGameResult>(0x80000013u);
 constexpr XGameResult XGR_CLASS_E_CLASSNOTAVAILABLE = static_cast<XGameResult>(0x80040111u);
 

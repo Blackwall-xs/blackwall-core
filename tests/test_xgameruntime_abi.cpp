@@ -1093,8 +1093,16 @@ int main() {
     using FnPathSize = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t *);
     using FnPath = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t, char *, size_t *);
     using FnWriteStats = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, XPackageWriteStats *);
-    using FnUnimplemented = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uintptr_t, uintptr_t,
-                                                                  uintptr_t);
+    using FnInstall = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                            const XPackageChunkSelector *, uint32_t, bool,
+                                                            XTaskQueueHandle, uint64_t *);
+    using FnInstallAsync = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                                 const XPackageChunkSelector *, uint32_t,
+                                                                 bool, XAsyncBlock *);
+    using FnInstallResult = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, XAsyncBlock *, uint64_t *);
+    using FnUninstallChunks = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                                    const XPackageChunkSelector *);
+    using FnUninstallPackage = bool(BLACKWALL_GDK_CALLBACK *)(void *, const char *);
 
     // The earlier id answers its own table, the same object on every ask.
     void *earlier = nullptr;
@@ -1274,48 +1282,168 @@ int main() {
     CHECK(write_stats.bytesWritten == 0ull && write_stats.writeCount == 0u);
     CHECK(TableSlot<FnWriteStats>(earlier, 33)(earlier, nullptr) == XGR_E_POINTER);
 
-    // The install and uninstall chunk slots (18, 19, 20, 34, 35) have no
-    // offline answer: they return E_NOTIMPL and name themselves in the log.
-    // The capture file name carries the process id so concurrent runs do not
-    // share one path.
+    // The install-chunk and uninstall slots (issue #636) answer from the same
+    // offline package model on both tables and none of them reaches E_NOTIMPL:
+    // latest 17, 18, 19, 33, 34 and earlier 18, 19, 20, 34, 35. The capture file
+    // name carries the process id so concurrent runs do not share one path.
     const std::filesystem::path capture_path =
         std::filesystem::temp_directory_path() /
         ("blackwall_test_xgameruntime_abi_stderr_" + std::to_string(CurrentProcessId()) +
          ".txt");
-    const std::pair<int, const char *> unimplemented[] = {
-        {18, "XPackageInstallChunks"},     {19, "XPackageInstallChunksAsync"},
-        {20, "XPackageInstallChunksResult"}, {34, "XPackageUninstallChunks"},
-        {35, "XPackageUninstallPackage"},
+    constexpr XGameResult kNoPackageId = static_cast<XGameResult>(0x89245208u);
+    const XPackageChunkSelector tag_selector{XPackageChunkSelectorType_Tag, 0u, "BigMaps"};
+    const XPackageChunkSelector language_selector{XPackageChunkSelectorType_Language, 0u, nullptr};
+    const XPackageChunkSelector chunk_id_selector{XPackageChunkSelectorType_ChunkId, 6000u, nullptr};
+    const XPackageChunkSelector empty_tag_selector{XPackageChunkSelectorType_Tag, 0u, ""};
+    const char *other_package = "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe";
+    struct InstallTable {
+      void *table;
+      int install;
+      int install_async;
+      int install_result;
+      int uninstall_chunks;
+      int uninstall_package;
+      int progress;
+      int close_monitor;
     };
-    for (const auto &entry : unimplemented) {
+    const InstallTable install_tables[] = {
+        {latest, 17, 18, 19, 33, 34, 12, 15},
+        {earlier, 18, 19, 20, 34, 35, 13, 16},
+    };
+    {
       StderrCapture capture(capture_path.string().c_str());
-      CHECK(TableSlot<FnUnimplemented>(earlier, entry.first)(earlier, 0u, 0u, 0u) ==
-            static_cast<XGameResult>(0x80004001u));
+      for (const InstallTable &t : install_tables) {
+        // Synchronous install of the running package: its chunk set is already
+        // held, so the call succeeds and hands back a monitor whose first read
+        // is complete and launchable.
+        uint64_t install_monitor = 0;
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, package_id, 1, &tag_selector, 1000u,
+                                                       false, nullptr, &install_monitor) == XGR_S_OK);
+        CHECK(install_monitor != 0ull);
+        XPackageInstallationProgress installed{};
+        CHECK(TableSlot<FnProgress>(t.table, t.progress)(t.table, install_monitor, &installed) ==
+              XGR_S_OK);
+        CHECK(installed.launchable == 1u && installed.totalChunks > 0u &&
+              installed.installedChunks == installed.totalChunks);
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, package_id, 1, &tag_selector, 1000u,
+                                                       false, nullptr, nullptr) == XGR_E_POINTER);
+        uint64_t no_id_monitor = 0;
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, nullptr, 1, &tag_selector, 1000u,
+                                                       false, nullptr, &no_id_monitor) ==
+              XGR_E_INVALIDARG);
+        CHECK(no_id_monitor == 0ull);
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, package_id, 1, nullptr, 1000u, false,
+                                                       nullptr, &no_id_monitor) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, "", 1, &tag_selector, 1000u, false,
+                                                       nullptr, &no_id_monitor) == XGR_E_INVALIDARG);
+        // A package that is not installed and cannot be downloaded completes
+        // with the documented not-installed result and no monitor.
+        uint64_t missing_monitor = 7ull;
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, other_package, 1, &tag_selector,
+                                                       1000u, false, nullptr, &missing_monitor) ==
+              kNoPackageId);
+        CHECK(missing_monitor == 0ull);
+
+        // Async install of the running package: the begin call schedules
+        // (S_OK), the block completes S_OK with the monitor payload, and the
+        // result reads the monitor back, which the progress slot accepts.
+        XAsyncBlock install_async{};
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, package_id, 1,
+                                                                  &tag_selector, 1000u, false,
+                                                                  &install_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&install_async, true) == XGR_S_OK);
+        uint64_t async_monitor = 0;
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &install_async,
+                                                                    &async_monitor) == XGR_S_OK);
+        CHECK(async_monitor != 0ull);
+        XPackageInstallationProgress async_progress{};
+        CHECK(TableSlot<FnProgress>(t.table, t.progress)(t.table, async_monitor, &async_progress) ==
+              XGR_S_OK);
+        CHECK(async_progress.launchable == 1u &&
+              async_progress.installedChunks == async_progress.totalChunks);
+
+        // Async install of a package that is not installed: the begin call
+        // schedules, the completion carries the not-installed result, and the
+        // result reports it without a monitor.
+        XAsyncBlock missing_async{};
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, other_package, 1,
+                                                                  &tag_selector, 1000u, false,
+                                                                  &missing_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&missing_async, true) == kNoPackageId);
+        uint64_t missing_async_monitor = 7ull;
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &missing_async,
+                                                                    &missing_async_monitor) ==
+              kNoPackageId);
+        CHECK(missing_async_monitor == 0ull);
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, package_id, 1,
+                                                                  &tag_selector, 1000u, false,
+                                                                  nullptr) == XGR_E_INVALIDARG);
+        XAsyncBlock invalid_async{};
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, nullptr, 1, &tag_selector,
+                                                                  1000u, false, &invalid_async) ==
+              XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, nullptr,
+                                                                    &async_monitor) ==
+              XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &install_async,
+                                                                    nullptr) == XGR_E_INVALIDARG);
+
+        // Uninstall chunks: E_INVALIDARG is the documented refusal for a
+        // selector that names only the integer chunk id (and for a tag selector
+        // with no tag); an identifier that is not installed answers the
+        // not-installed result; a valid selector on the running package returns
+        // S_OK and removes nothing.
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &chunk_id_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &empty_tag_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, nullptr, 1, &tag_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, nullptr) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, other_package, 1, &tag_selector) == kNoPackageId);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &tag_selector) == XGR_S_OK);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &language_selector) == XGR_S_OK);
+
+        // Uninstall package: the documented false, because the running package
+        // is in use and no other package is installed to remove.
+        CHECK(!TableSlot<FnUninstallPackage>(t.table, t.uninstall_package)(t.table, package_id));
+        CHECK(!TableSlot<FnUninstallPackage>(t.table, t.uninstall_package)(t.table, other_package));
+        CHECK(!TableSlot<FnUninstallPackage>(t.table, t.uninstall_package)(t.table, nullptr));
+
+        CHECK(TableSlot<FnCloseMonitor>(t.table, t.close_monitor)(t.table, install_monitor));
+        CHECK(TableSlot<FnCloseMonitor>(t.table, t.close_monitor)(t.table, async_monitor));
+      }
       const std::string log = capture.Text();
-      // The stderr capture assertions are Windows-only: StderrCapture redirects
-      // the CRT descriptor on Windows and captures nothing elsewhere, so a
-      // non-Windows run checks only the E_NOTIMPL return above, not the log
-      // line.
-#if defined(_WIN32)
-      CHECK(log.find(entry.second) != std::string::npos);
-      CHECK(log.find("ApiImpl{0B9D556E} slot " + std::to_string(entry.first)) !=
-            std::string::npos);
-#else
-      (void)log;
-#endif
+      CHECK(log.find("E_NOTIMPL") == std::string::npos);
     }
     std::error_code capture_ec;
     std::filesystem::remove(capture_path, capture_ec);
 
-    // The latest table's answers are unchanged: identity, locale, enumeration,
-    // write stats, and its own install slot still on E_NOTIMPL.
+    // Nothing the uninstall calls touched the offline model: chunk availability
+    // is still Ready and the package still mounts and reports no add-on content.
+    uint32_t after_uninstall = 99u;
+    CHECK(TableSlot<FnFindChunk>(latest, 8)(latest, package_id, 0, nullptr, &after_uninstall) ==
+          XGR_S_OK);
+    CHECK(after_uninstall == XPackageChunkAvailability_Ready);
+    uint64_t after_mount = 0;
+    CHECK(TableSlot<FnMount>(latest, 23)(latest, package_id, &after_mount) == XGR_S_OK &&
+          after_mount != 0ull);
+    CHECK(TableSlot<FnCloseMount>(latest, 26)(latest, after_mount));
+    int after_calls = 0;
+    CHECK(TableSlot<FnEnumerate>(latest, 20)(latest, 1u, 1u, &after_calls, dummy_ptr) == XGR_S_OK);
+    CHECK(after_calls == 0);
+
+    // The latest table's other answers are unchanged: identity, locale,
+    // enumeration and write stats.
     CHECK(TableSlot<FnIsPackaged>(latest, 3)(latest, &packaged) == XGR_S_OK && packaged);
     CHECK(TableSlot<FnEnumerate>(latest, 20)(latest, 0u, 0u, nullptr, dummy_ptr) == XGR_S_OK);
     XPackageWriteStats latest_stats{};
     CHECK(TableSlot<FnWriteStats>(latest, 32)(latest, &latest_stats) == XGR_S_OK);
     CHECK(latest_stats.bytesWritten == 0ull && latest_stats.writeCount == 0u);
-    CHECK(TableSlot<FnUnimplemented>(latest, 17)(latest, 0u, 0u, 0u) ==
-          static_cast<XGameResult>(0x80004001u));
     // Ref counting still pairs AddRef with Release on both tables.
     using FnAddRef = uint32_t(BLACKWALL_GDK_CALLBACK *)(void *);
     const uint32_t earlier_refs = TableSlot<FnAddRef>(earlier, 1)(earlier);
