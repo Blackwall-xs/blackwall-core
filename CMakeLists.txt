@@ -1219,6 +1219,22 @@ if(NOT WIN32)
     blackwall_enable_warnings(test_xmem_mapping_host)
     add_test(NAME test_xmem_mapping_host COMMAND test_xmem_mapping_host)
     set_tests_properties(test_xmem_mapping_host PROPERTIES LABELS "linux-safe;cpu")
+    # Issue #715: the placed shadow slab allocator is portable bookkeeping, so
+    # its device-free test is built standalone and run directly by the Linux
+    # CPU job, without a CTest entry. Running it under libstdc++ exercises the
+    # vector move-assignment path a Windows host's standard library hides. It
+    # is not an add_test target, so the managed CTest target counts are
+    # unchanged.
+    add_executable(test_placed_shadow_slab_allocator_host EXCLUDE_FROM_ALL
+        tests/test_placed_shadow_slab_allocator.cpp
+        src/gpu/placed_shadow_slab_allocator.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_placed_shadow_slab_allocator_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_placed_shadow_slab_allocator_host)
     # Issue #454: the RDNA2 ISA smoke test runs as a host CPU build on Linux so
     # the opcode tables and the decoder are exercised without a GPU or a
     # Windows-only runner dependency.
