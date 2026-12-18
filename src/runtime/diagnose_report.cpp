@@ -721,6 +721,10 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
         if (Contains(line, "pipeline-cache records: ")) {
             report.pso_cache_summary = Trim(line);
         }
+        // Issue #616: one line per host compile the stall bound refused.
+        if (Contains(line, "[Blackwall][pipeline] compile_stalled ")) {
+            ++report.stalled_compiles;
+        }
         if (fault_seen.seen && i > fault_seen.line_index) {
             if (Contains(line, "[Blackwall][av-trace] stack[")) {
                 ParseStackLine(line, &fault);
@@ -841,6 +845,7 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     artifacts.Set("minidumps", Json::MakeNumber(static_cast<double>(report.artifacts.minidumps)));
     root.Set("artifacts", std::move(artifacts));
     root.Set("pso_cache_summary", Json::MakeString(report.pso_cache_summary));
+    root.Set("stalled_compiles", Json::MakeNumber(static_cast<double>(report.stalled_compiles)));
 
     Json fault = Json::MakeObject();
     fault.Set("present", Json::MakeBool(report.fault.present));
@@ -997,6 +1002,10 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
     out << "\n## Refusal classes\n\n";
     if (!report.pso_cache_summary.empty()) {
         out << "Run totals: `" << report.pso_cache_summary << "`\n\n";
+    }
+    if (report.stalled_compiles != 0) {
+        out << "Stalled host compiles (the stall bound refused them): "
+            << report.stalled_compiles << "\n\n";
     }
     if (report.refusals.empty()) {
         out << "No refusal class was recorded.\n";
