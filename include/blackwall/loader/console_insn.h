@@ -3,7 +3,7 @@
 
 #pragma once
 
-// Blackwall - Zen 2 console CPU instruction decoder & Windows VEH emulator.
+// Blackwall — Zen 2 console CPU instruction decoder & Windows VEH emulator.
 // Emulates AMD Zen 2 / SSE4a instructions missing on Intel or older CPUs:
 //   CLWB, CLZERO (and 12-byte CLZERO loops), RDPRU, MONITORX, MWAITX,
 //   RDPID, SSE4a EXTRQ, SSE4a INSERTQ.

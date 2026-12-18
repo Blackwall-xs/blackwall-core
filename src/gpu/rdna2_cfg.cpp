@@ -205,7 +205,7 @@ Status AnalyzeControlFlow(const IrProgram& program, ControlFlow& out_control_flo
     }
 
     // Reducibility, by Tarjan's characterisation: every strongly connected
-    // component of a reducible flow graph has exactly one entry - one block
+    // component of a reducible flow graph has exactly one entry — one block
     // that the program's entry, or a block outside the component, jumps into.
     // A component with two entries is a loop reached two ways, which the
     // dominance-based natural loops below cannot describe faithfully.

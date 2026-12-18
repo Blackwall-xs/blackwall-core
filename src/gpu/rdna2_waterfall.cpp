@@ -220,7 +220,7 @@ Status RecognizeWaterfallLoops(const IrProgram& program, const ControlFlow& cont
 
     // Every natural loop of the program, in the order the structuring lists
     // them: an inner loop follows the loop around it, and a body is claimed
-    // once - the outermost loop that holds it lifts it.
+    // once — the outermost loop that holds it lifts it.
     for (const auto& region : control_flow.loops) {
         if (region.header == kNoBlock || region.latches.empty()) continue;
 

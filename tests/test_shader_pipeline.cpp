@@ -345,7 +345,7 @@ int main() {
         //   0x0C: v_mov_b32 v0, v1 -> VOP1 op=1
         //   0x10: exp (2 words) -> EXP (0x3E << 26)
         //   0x18: s_endpgm -> SOPP op=1
-        //   0x1C: trailing constant data (0xDEADBEEF) - unreachable, must not be decoded.
+        //   0x1C: trailing constant data (0xDEADBEEF) — unreachable, must not be decoded.
         std::vector<uint8_t> code;
         push_u32(code, (0x17Du << 23) | (0u << 16) | (3u << 8) | 0xFFu);  // s_mov_b32 s0, lit
         push_u32(code, 0x12345678u);                                      // literal
