@@ -75,11 +75,13 @@ Status StreamedBufferRangePool::Allocate(uint64_t size_bytes,
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // First-fit over existing slabs.
+    // First-fit over existing slabs. Each extent base is aligned up to the
+    // requested alignment before the fit, so block.offset always lands aligned
+    // to the requested alignment and gpu_va = slab.gpu_va + offset is clean.
     for (Slab& slab : slabs_) {
         uint64_t offset = 0;
-        if (SlabFits(slab, aligned_size, config_.default_alignment, offset)) {
-            if (Carve(slab, offset, aligned_size, config_.default_alignment)) {
+        if (SlabFits(slab, aligned_size, alignment, offset)) {
+            if (Carve(slab, offset, aligned_size, alignment)) {
                 stats_.reuse_count++;
             }
             StreamedBufferRange range;
@@ -108,18 +110,30 @@ Status StreamedBufferRangePool::Allocate(uint64_t size_bytes,
         stats_.failed_allocations++;
         return Status::Error(StatusCode::OutOfMemory, "slab creation refused");
     }
+    // Validate the slab handle before trusting it: a non-null resource and a
+    // size that is at least the configured slab size. On error after
+    // create_slab succeeded, destroy the slab so nothing leaks.
+    if (slab.handle.resource == nullptr ||
+        slab.handle.size_bytes < config_.slab_size_bytes) {
+        if (config_.destroy_slab) {
+            config_.destroy_slab(slab.handle);
+        }
+        stats_.failed_allocations++;
+        return Status::Error(StatusCode::InvalidArgument,
+                             "slab handle refused");
+    }
     slab.handle.size_bytes = config_.slab_size_bytes;
     // A fresh slab holds one free extent spanning the whole slab.
     slab.free.push_back(Extent{0, config_.slab_size_bytes});
 
     uint64_t offset = 0;
-    if (!SlabFits(slab, aligned_size, config_.default_alignment, offset)) {
+    if (!SlabFits(slab, aligned_size, alignment, offset)) {
         // A fresh slab holds one extent spanning the whole slab; this cannot
         // fail unless alignment is degenerate, which we already ruled out.
         stats_.failed_allocations++;
         return Status::Error(StatusCode::OutOfMemory, "fresh slab cannot fit");
     }
-    Carve(slab, offset, aligned_size, config_.default_alignment);
+    Carve(slab, offset, aligned_size, alignment);
     slabs_.push_back(slab);
     stats_.slab_count++;
 
@@ -160,13 +174,13 @@ Status StreamedBufferRangePool::Free(const StreamedBufferRange& range,
         return Status::Error(StatusCode::InvalidArgument, "unknown slab id");
     }
 
-    // Must be a live allocation at this exact offset and size.
+    // Must be a live allocation at this exact offset and size: find first so
+    // the slot is validated before erase, and nothing touches it after erase.
     auto it = slab->live.find(range.offset);
     if (it == slab->live.end() || it->second != range.size_bytes) {
         return Status::Error(StatusCode::InvalidArgument,
                              "not a live allocation");
     }
-
     slab->live.erase(it);
     stats_.live_bytes -= range.size_bytes;
 
@@ -187,6 +201,8 @@ void StreamedBufferRangePool::RetireCompleted(uint64_t completed_fence) {
         completed_fence_ = completed_fence;
     }
 
+    // Rebuild retired_ in place so no entry is read after the vector is
+    // resized and a slab that no longer exists is never written to.
     size_t keep = 0;
     for (size_t i = 0; i < retired_.size(); i++) {
         const Retired& r = retired_[i];
@@ -197,7 +213,7 @@ void StreamedBufferRangePool::RetireCompleted(uint64_t completed_fence) {
                 stats_.retired_bytes -= r.bytes;
             }
         } else {
-            retired_[keep++] = retired_[i];
+            retired_[keep++] = r;
         }
     }
     retired_.resize(keep);
