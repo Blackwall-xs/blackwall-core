@@ -5,6 +5,7 @@
 #include "xma2_decoder.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -470,6 +471,85 @@ int32_t XAudio2CreateSubmixVoice(
     return kS_OK;
 }
 
+// ---- WAVE_FORMAT_EXTENSIBLE resolution ---------------------------------------
+
+// WAVEFORMATEXTENSIBLE adds ValidBitsPerSample (2 bytes), ChannelMask (4) and
+// the SubFormat GUID (16) behind CbSize, so its extra bytes are 22 at least.
+constexpr uint16_t kExtensibleMinExtraBytes = 22;
+// Speaker positions 0..17 are the defined channel-mask bits; bits above them
+// are reserved or SPEAKER_ALL and are not a channel assignment.
+constexpr uint32_t kChannelMaskDefinedBits = 0x0003FFFFu;
+// The console voices carry at most 8 channels.
+constexpr uint16_t kMaxExtensibleChannels = 8;
+
+// A WAVEFORMATEXTENSIBLE sub-format GUID built from a wave-format tag: the
+// tag in the low word of data1, zeros in the high word and data2, 0x0010 in
+// data3 and the fixed tail 80-00-00-AA-00-38-9B-71.
+bool SubFormatMatchesTag(const uint8_t guid[16], uint16_t tag) {
+    static constexpr uint8_t kTail[12] = {0x00, 0x00, 0x10, 0x00, 0x80, 0x00,
+                                          0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71};
+    return guid[0] == static_cast<uint8_t>(tag & 0xFFu) &&
+           guid[1] == static_cast<uint8_t>(tag >> 8) && guid[2] == 0 && guid[3] == 0 &&
+           std::memcmp(guid + 4, kTail, sizeof(kTail)) == 0;
+}
+
+enum class FormatRead {
+    kAccepted,     // descriptor read; out holds the normalised 12-byte form
+    kMalformed,    // extensible fields contradict the format: E_INVALIDARG
+    kUnresolvable, // extensible sub-format names no supported tag: E_NOTIMPL
+};
+
+// Reads a caller's format descriptor. A plain format is copied as it is and
+// the caller decides whether its tag is supported. An extensible one is
+// validated and resolved: its sub-format GUID must name PCM, IEEE float or
+// XMA2, and the resolved tag is fed to the same per-tag voice and buffer path
+// the non-extensible forms use. A sub-format with no resolvable tag keeps
+// answering E_NOTIMPL, the same refusal an unknown plain tag already gets.
+FormatRead ReadWaveFormat(const XAUDIO2_WAVE_FORMAT* format, XAUDIO2_WAVE_FORMAT& out) {
+    if (format->FormatTag != BLACKWALL_WAVE_FORMAT_EXTENSIBLE) {
+        out = *format;
+        return FormatRead::kAccepted;
+    }
+    const auto* ext = reinterpret_cast<const XAUDIO2_WAVE_FORMAT_EXTENSIBLE*>(format);
+    if (ext->CbSize < kExtensibleMinExtraBytes) return FormatRead::kMalformed;
+    if (ext->Channels == 0 || ext->Channels > kMaxExtensibleChannels) return FormatRead::kMalformed;
+    if (ext->SampleRate == 0) return FormatRead::kMalformed;
+    if (ext->BitsPerSample == 0 || (ext->BitsPerSample % 8) != 0) return FormatRead::kMalformed;
+    // Zero valid bits is the unspecified case and means the container width.
+    if (ext->ValidBitsPerSample > ext->BitsPerSample) return FormatRead::kMalformed;
+    if (ext->ChannelMask != 0) {
+        if ((ext->ChannelMask & ~kChannelMaskDefinedBits) != 0) return FormatRead::kMalformed;
+        if (std::popcount(ext->ChannelMask) != static_cast<int>(ext->Channels)) {
+            return FormatRead::kMalformed;
+        }
+    }
+
+    uint16_t resolved_tag = 0;
+    if (SubFormatMatchesTag(ext->SubFormat, BLACKWALL_WAVE_FORMAT_PCM)) {
+        resolved_tag = BLACKWALL_WAVE_FORMAT_PCM;
+    } else if (SubFormatMatchesTag(ext->SubFormat, BLACKWALL_WAVE_FORMAT_IEEE_FLOAT)) {
+        resolved_tag = BLACKWALL_WAVE_FORMAT_IEEE_FLOAT;
+    } else if (SubFormatMatchesTag(ext->SubFormat, BLACKWALL_WAVE_FORMAT_XMA2)) {
+        resolved_tag = BLACKWALL_WAVE_FORMAT_XMA2;
+    } else {
+        return FormatRead::kUnresolvable;
+    }
+    // An IEEE float sample is 32 bits wide. PCM keeps its container width:
+    // the existing per-tag path accepts the voice and plays the 16-bit form,
+    // like the non-extensible PCM voice it resolves to.
+    if (resolved_tag == BLACKWALL_WAVE_FORMAT_IEEE_FLOAT && ext->BitsPerSample != 32) {
+        return FormatRead::kMalformed;
+    }
+
+    out = XAUDIO2_WAVE_FORMAT{};
+    out.FormatTag = resolved_tag;
+    out.Channels = ext->Channels;
+    out.SampleRate = ext->SampleRate;
+    out.BitsPerSample = ext->BitsPerSample;
+    out.BlockAlign = ext->BlockAlign;
+    return FormatRead::kAccepted;
+}
+
 int32_t XAudio2CreateSourceVoice(
     uint64_t engine,
     const XAUDIO2_WAVE_FORMAT* format,
@@ -479,9 +559,13 @@ int32_t XAudio2CreateSourceVoice(
     if (!format || !out_voice || format->Channels == 0 || format->SampleRate == 0) {
         return kE_INVALIDARG;
     }
-    if (format->FormatTag != BLACKWALL_WAVE_FORMAT_PCM &&
-        format->FormatTag != BLACKWALL_WAVE_FORMAT_IEEE_FLOAT &&
-        format->FormatTag != BLACKWALL_WAVE_FORMAT_XMA2) {
+    XAUDIO2_WAVE_FORMAT resolved{};
+    const FormatRead read = ReadWaveFormat(format, resolved);
+    if (read == FormatRead::kMalformed) return kE_INVALIDARG;
+    if (read == FormatRead::kUnresolvable) return kE_NOTIMPL;
+    if (resolved.FormatTag != BLACKWALL_WAVE_FORMAT_PCM &&
+        resolved.FormatTag != BLACKWALL_WAVE_FORMAT_IEEE_FLOAT &&
+        resolved.FormatTag != BLACKWALL_WAVE_FORMAT_XMA2) {
         return kE_NOTIMPL;
     }
 
@@ -492,7 +576,7 @@ int32_t XAudio2CreateSourceVoice(
     auto v = std::make_shared<VoiceObject>();
     v->engine_handle = engine;
     v->kind = VoiceKind::kSource;
-    v->format = *format;
+    v->format = resolved;
     v->max_frequency_ratio = max_frequency_ratio > 0.0f ? max_frequency_ratio : 2.0f;
 
     const uint64_t vh = State().next_handle++;

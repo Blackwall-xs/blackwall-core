@@ -42,13 +42,13 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `d36205f9` is **208**:
-204 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `2d05fd98` is **209**:
+205 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
-`test_i621_package_drive` from issue #621 and `test_gameinput_readings` from
-issue #632. The contract audits **216** managed targets (208 `win32`, 8
-`linux-safe`, 46 `cpu`, 170 `gpu`, 9 `vulkan`). Issue #637 extends
+`test_gameinput_readings` from issue #632 and `test_xaudio2_extensible` from
+issue #641. The contract audits **217** managed targets (209 `win32`, 8
+`linux-safe`, 47 `cpu`, 170 `gpu`, 9 `vulkan`). Issue #637 extends
 `test_xmem_mapping` and adds no CTest target.
 
 Run the audit alone with:
