@@ -29,6 +29,8 @@
 #include <string_view>
 #include <vector>
 
+#include "blackwall/gpu/drawn_pso_hotset.h"
+
 namespace blackwall::gpu {
 
 // The manifest file name and the version line it opens with.
@@ -98,6 +100,20 @@ std::string DescribeWarmStartManifestLine(const WarmManifestVerify& summary);
 // manifest's own entries, so a missing or corrupt blob is counted and reported
 // but never aborts the computation. The schema is `blackwall.warm-cache-coverage/1`.
 
+// One recorded pipeline state's own validity, the judgement the coverage
+// counts are made from. `key` is the manifest's pipeline key, the same
+// identity a drawn hot set records.
+enum class WarmCacheStateStatus : uint8_t {
+    kHit,      // every named blob is present and valid and the pipeline digest holds
+    kMiss,     // at least one named blob is missing from the cache
+    kCorrupt,  // otherwise: a blob failed its check or the pipeline digest differs
+};
+
+struct WarmCacheStateCoverage {
+    uint64_t key = 0;
+    WarmCacheStateStatus status = WarmCacheStateStatus::kMiss;
+};
+
 struct WarmCacheCoverageReport {
     // The schema this report is written under, emitted by
     // FormatWarmCacheCoverageJson.
@@ -119,6 +135,10 @@ struct WarmCacheCoverageReport {
     double coverage_pct = 0.0;
     // The artifact names that are missing or corrupt, deduplicated.
     std::vector<std::string> missing_or_corrupt;
+    // Issue #654: one entry per pipeline record, in manifest order, carrying
+    // the per-state validity that hit_count, miss_count and corrupt_count are
+    // counted from. Duplicate keys keep each record's own line.
+    std::vector<WarmCacheStateCoverage> states;
 };
 
 // Walks `directory`'s warm manifest and returns its coverage. A missing,
@@ -126,9 +146,63 @@ struct WarmCacheCoverageReport {
 // missing and corrupt blobs are counted and named, never fatal.
 WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory);
 
+struct HotsetCoverageReport;
+
 // Renders `report` as one pretty-printed JSON document, one member per line,
-// suitable for embedding in a title report or writing beside the cache.
-std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report);
+// suitable for embedding in a title report or writing beside the cache. When
+// `hotset_coverage` is non-null the document carries one extra member,
+// `hotset_coverage`, an additive extension of the same schema; its absence
+// means no hot set was measured.
+std::string FormatWarmCacheCoverageJson(const WarmCacheCoverageReport& report,
+                                        const HotsetCoverageReport* hotset_coverage = nullptr);
+
+// ---------------------------------------------------------------------------
+// Issue #654 - drawn hot set coverage
+// ---------------------------------------------------------------------------
+
+// The bounded uncovered-hash list keeps at most this many hashes, the lowest
+// ones first, so a large hot set cannot grow the report without limit.
+inline constexpr size_t kMaxHotsetUncoveredHashes = 64;
+
+// The report answers the warm-start question the manifest coverage alone cannot:
+// are the states the last run actually drew with backed by valid blobs? Every
+// drawn hash is looked up against the per-state validity `report` already
+// computed. A hash absent from the manifest is uncovered. The schema is
+// `blackwall.warm-cache-hotset-coverage/1`.
+struct HotsetCoverageReport {
+    static constexpr std::string_view kSchema =
+        "blackwall.warm-cache-hotset-coverage/1";
+    std::string schema = std::string(kSchema);
+    // Distinct non-zero hashes in the hot set. Duplicate lines count once and a
+    // zero hash is not a state.
+    uint64_t drawn_states = 0;
+    // Drawn states backed by a recorded state whose validity is a hit.
+    uint64_t covered_drawn_states = 0;
+    // drawn_states - covered_drawn_states.
+    uint64_t uncovered_drawn_states = 0;
+    // The uncovered drawn states split by why they are uncovered: the hash is
+    // absent from the manifest, the recorded state is corrupt, or the recorded
+    // state is missing a blob. A hash with several manifest records is judged
+    // by its best record (hit over corrupt over miss).
+    uint64_t absent_drawn_states = 0;
+    uint64_t corrupt_drawn_states = 0;
+    uint64_t missing_drawn_states = 0;
+    // covered_drawn_states / drawn_states as a percentage, zero when no state
+    // was drawn.
+    double coverage_pct = 0.0;
+    // Up to kMaxHotsetUncoveredHashes uncovered hashes, ascending.
+    std::vector<uint64_t> uncovered_hashes;
+};
+
+// Pure: walks `hotset` against the per-state validity in `report` and answers
+// the drawn coverage. The hot set is a record, not a contract: duplicate
+// hashes collapse and a zero hash is ignored.
+HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report,
+                                           const std::vector<HotsetEntry>& hotset);
+
+// Renders the hot set coverage as one pretty-printed JSON document under its
+// own schema. uncovered_hashes entries are sixteen lower-case hex digits.
+std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report);
 
 // ---------------------------------------------------------------------------
 // Cache relevance of every runner switch

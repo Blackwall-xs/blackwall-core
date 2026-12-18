@@ -126,4 +126,11 @@ std::string HotsetLine(const HotsetEntry& entry);
 // or without the mark; a comment or a blank line is simply not a line.
 bool HotsetLineFromText(const std::string& line, HotsetEntry& out);
 
+// Issue #654: reads a `drawn-pipelines.txt` file into its entries, one per
+// unique hash, in file order. Comments and blank lines are skipped; a line
+// that does not parse is skipped and counted in `*unparsed_lines` when
+// non-null, never believed. False when the file could not be opened.
+bool LoadDrawnHotsetFile(const std::string& path, std::vector<HotsetEntry>* entries,
+                         std::uint64_t* unparsed_lines = nullptr);
+
 }  // namespace blackwall::gpu
