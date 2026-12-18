@@ -48,6 +48,27 @@ struct ArtifactSummary {
     uint64_t dxil_modules = 0;
     uint64_t pso_states = 0;
     uint64_t minidumps = 0;
+    // The text of the newest `blackwall.crash-evidence/1` record beside the
+    // dumps (issue #624), empty when the run left none.
+    std::string crash_evidence;
+};
+
+// The newest crash evidence record the fault path wrote, folded into the
+// diagnose document. `present` is true only when the text parsed as a
+// `blackwall.crash-evidence/1` object; a malformed or missing record folds
+// nothing and never fails the report.
+struct CrashEvidenceInfo {
+    bool present = false;
+    std::string schema;
+    std::string phase;
+    std::string exception_code;
+    std::string exception_name;
+    std::string address_class;
+    std::string module;
+    std::string module_offset;
+    bool dump_written = false;
+    std::vector<std::string> frames;
+    std::vector<std::string> switches;
 };
 
 // One stub thunk that ran, keyed by `dll!symbol`, with its highest hit count.
@@ -125,6 +146,7 @@ struct DiagnoseReport {
     // is one compile whose caller stopped waiting at `BLACKWALL_PIPELINE_STALL_MS`.
     uint64_t stalled_compiles = 0;
     FaultInfo fault;
+    CrashEvidenceInfo crash_evidence;
     std::vector<RefusalClass> refusals;  // ranked, most frequent first
     std::vector<SyncObject> unreleased;  // ranked, most waiters first
     std::vector<WaitGroup> wait_groups;  // ranked, most threads first

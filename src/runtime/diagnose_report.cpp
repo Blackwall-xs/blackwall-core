@@ -681,6 +681,88 @@ std::string Cell(const std::string& text) {
     return escaped;
 }
 
+// A single-line value for a Markdown line: a newline in a crash evidence
+// record would break the line it is printed on.
+std::string LineText(const std::string& text) {
+    std::string out = text;
+    for (char& c : out) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    return out;
+}
+
+// A value for a Markdown code span: a backtick in the record would close the
+// span early and a newline would break it, so both are folded to plain text.
+std::string CodeText(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (c == '`') out += '\'';
+        else if (c == '\n' || c == '\r') out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// The crash evidence record (issue #624)
+// ---------------------------------------------------------------------------
+
+std::string JsonStringMember(const blackwall::diag::Json& object, const char* key) {
+    const blackwall::diag::Json* member = object.Find(key);
+    if (member == nullptr || member->type != blackwall::diag::Json::Type::kString) {
+        return std::string();
+    }
+    return member->text;
+}
+
+// Folds one `blackwall.crash-evidence/1` document into the report. A record
+// that is missing, malformed or tagged with another schema folds nothing.
+CrashEvidenceInfo ParseCrashEvidence(const std::string& text) {
+    CrashEvidenceInfo info;
+    if (text.empty()) return info;
+    blackwall::diag::Json document;
+    std::string error;
+    if (!blackwall::diag::Json::Parse(text, &document, &error)) return info;
+    if (document.type != blackwall::diag::Json::Type::kObject) return info;
+    if (JsonStringMember(document, "schema") != kCrashEvidenceSchema) return info;
+    info.present = true;
+    info.schema = kCrashEvidenceSchema;
+    info.phase = JsonStringMember(document, "phase");
+    const blackwall::diag::Json* exception = document.Find("exception");
+    if (exception != nullptr && exception->type == blackwall::diag::Json::Type::kObject) {
+        info.exception_code = JsonStringMember(*exception, "code");
+        info.exception_name = JsonStringMember(*exception, "name");
+    }
+    const blackwall::diag::Json* fault = document.Find("fault");
+    if (fault != nullptr && fault->type == blackwall::diag::Json::Type::kObject) {
+        info.address_class = JsonStringMember(*fault, "address_class");
+        info.module = JsonStringMember(*fault, "module");
+        info.module_offset = JsonStringMember(*fault, "module_offset");
+    }
+    const blackwall::diag::Json* dump_written = document.Find("dump_written");
+    if (dump_written != nullptr && dump_written->type == blackwall::diag::Json::Type::kBool) {
+        info.dump_written = dump_written->boolean;
+    }
+    const blackwall::diag::Json* frames = document.Find("frames");
+    if (frames != nullptr && frames->type == blackwall::diag::Json::Type::kArray) {
+        for (const blackwall::diag::Json& frame : frames->array) {
+            if (frame.type == blackwall::diag::Json::Type::kString) {
+                info.frames.push_back(frame.text);
+            }
+        }
+    }
+    const blackwall::diag::Json* switches = document.Find("switches");
+    if (switches != nullptr && switches->type == blackwall::diag::Json::Type::kArray) {
+        for (const blackwall::diag::Json& name : switches->array) {
+            if (name.type == blackwall::diag::Json::Type::kString) {
+                info.switches.push_back(name.text);
+            }
+        }
+    }
+    return info;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -695,6 +777,7 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
     report.package = options.package;
     report.boot = outcome;
     report.artifacts = artifacts;
+    report.crash_evidence = ParseCrashEvidence(artifacts.crash_evidence);
 
     const std::vector<std::string> lines = SplitLines(log_text);
     std::map<std::string, uint64_t> stubs;
@@ -871,6 +954,28 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     fault.Set("boot_trace", Json::MakeString(report.fault.boot_trace));
     root.Set("fault", std::move(fault));
 
+    Json evidence = Json::MakeObject();
+    evidence.Set("present", Json::MakeBool(report.crash_evidence.present));
+    evidence.Set("schema", Json::MakeString(report.crash_evidence.schema));
+    evidence.Set("phase", Json::MakeString(report.crash_evidence.phase));
+    evidence.Set("exception_code", Json::MakeString(report.crash_evidence.exception_code));
+    evidence.Set("exception_name", Json::MakeString(report.crash_evidence.exception_name));
+    evidence.Set("address_class", Json::MakeString(report.crash_evidence.address_class));
+    evidence.Set("module", Json::MakeString(report.crash_evidence.module));
+    evidence.Set("module_offset", Json::MakeString(report.crash_evidence.module_offset));
+    evidence.Set("dump_written", Json::MakeBool(report.crash_evidence.dump_written));
+    Json evidence_frames = Json::MakeArray();
+    for (const std::string& frame : report.crash_evidence.frames) {
+        evidence_frames.Push(Json::MakeString(frame));
+    }
+    evidence.Set("frames", std::move(evidence_frames));
+    Json evidence_switches = Json::MakeArray();
+    for (const std::string& name : report.crash_evidence.switches) {
+        evidence_switches.Push(Json::MakeString(name));
+    }
+    evidence.Set("switches", std::move(evidence_switches));
+    root.Set("crash_evidence", std::move(evidence));
+
     Json refusals = Json::MakeArray();
     for (const RefusalClass& refusal : report.refusals) {
         Json row = Json::MakeObject();
@@ -996,6 +1101,34 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
         }
         if (!report.fault.boot_trace.empty()) {
             out << "\n**Start-up trace**\n\n```\n" << report.fault.boot_trace << "\n```\n";
+        }
+    }
+
+    out << "\n## Crash evidence record\n\n";
+    if (!report.crash_evidence.present) {
+        out << "No crash evidence record was found.\n";
+    } else {
+        // The record's strings come from a file outside this process, so every
+        // one printed here is folded to one line with no backtick.
+        out << "- Schema: `" << CodeText(report.crash_evidence.schema) << "`\n";
+        out << "- Phase: `" << CodeText(report.crash_evidence.phase) << "`\n";
+        out << "- Exception: " << LineText(report.crash_evidence.exception_name) << " ("
+            << LineText(report.crash_evidence.exception_code) << ")\n";
+        out << "- Address class: " << LineText(report.crash_evidence.address_class) << "\n";
+        if (!report.crash_evidence.module.empty()) {
+            out << "- Module: `" << CodeText(report.crash_evidence.module) << "`+"
+                << CodeText(report.crash_evidence.module_offset) << "\n";
+        }
+        out << "- Dump written: " << (report.crash_evidence.dump_written ? "yes" : "no") << "\n";
+        if (!report.crash_evidence.frames.empty()) {
+            out << "- Frames: " << report.crash_evidence.frames.size() << "\n";
+        }
+        if (!report.crash_evidence.switches.empty()) {
+            out << "- Switches:";
+            for (const std::string& name : report.crash_evidence.switches) {
+                out << " `" << CodeText(name) << "`";
+            }
+            out << "\n";
         }
     }
 

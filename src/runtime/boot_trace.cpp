@@ -90,6 +90,13 @@ void LockShared(SharedTrace& shared) {
     }
 }
 
+// The crash path's read of the page never spins: the faulting thread may be
+// inside a recorder call and holding this lock itself, so a busy lock is
+// reported rather than waited for (issue #624).
+bool TryLockShared(SharedTrace& shared) {
+    return InterlockedCompareExchange(&shared.lock, 1, 0) == 0;
+}
+
 void UnlockShared(SharedTrace& shared) { InterlockedExchange(&shared.lock, 0); }
 
 bool SharedArmed() { return SharedTracePage()->armed != 0; }
@@ -104,6 +111,7 @@ SharedTrace* SharedTracePage() {
 }
 
 void LockShared(SharedTrace&) {}
+bool TryLockShared(SharedTrace&) { return true; }
 void UnlockShared(SharedTrace&) {}
 
 bool SharedArmed() { return SharedTracePage()->armed != 0; }
@@ -115,6 +123,14 @@ void SetSharedArmed(bool armed) { SharedTracePage()->armed = armed ? 1 : 0; }
 void CopyInto(char* destination, size_t capacity, const std::string& value) {
     const size_t count = value.size() < capacity - 1 ? value.size() : capacity - 1;
     std::memcpy(destination, value.data(), count);
+    destination[count] = '\0';
+}
+
+void CopyInto(char* destination, size_t capacity, const char* value) {
+    if (capacity == 0) return;
+    size_t count = 0;
+    while (count + 1 < capacity && value[count] != '\0') ++count;
+    std::memcpy(destination, value, count);
     destination[count] = '\0';
 }
 
@@ -543,7 +559,13 @@ BootTraceSnapshot ReadBootTrace() {
     }
     {
         SharedTrace& shared = *SharedTracePage();
-        LockShared(shared);
+        if (!TryLockShared(shared)) {
+            // The faulting thread may hold the page lock inside a recorder
+            // call; never wait for it. The mutex-protected fields above are
+            // still valid, and the reader says the rest is untrustworthy.
+            snapshot.readable = false;
+            return snapshot;
+        }
         snapshot.shim_files_opened = shared.shim_files_opened;
         snapshot.delay_loads_resolved = shared.delay_loads_resolved;
         snapshot.last_shim_file_ms = shared.shim_file_ms;
@@ -559,6 +581,45 @@ BootTraceSnapshot ReadBootTrace() {
         UnlockShared(shared);
     }
     return snapshot;
+}
+
+void ReadBootTraceFixed(BootTraceFixedSnapshot* out) {
+    if (out == nullptr) return;
+    *out = BootTraceFixedSnapshot{};
+    out->enabled = BootTraceEnabled();
+    out->files_opened = g_files_opened.load(std::memory_order_relaxed);
+    out->imports_resolved = g_imports_resolved.load(std::memory_order_relaxed);
+    out->calls = CallCount();
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        out->readable = false;
+        return;
+    }
+    CopyInto(out->last_file, sizeof(out->last_file), g_last_file);
+    CopyInto(out->last_file_status, sizeof(out->last_file_status), g_last_file_status);
+    CopyInto(out->last_import, sizeof(out->last_import), g_last_import);
+    CopyInto(out->last_import_route, sizeof(out->last_import_route), g_last_import_route);
+    const uint32_t last_id = LastCallId();
+    if (last_id != 0 && static_cast<size_t>(last_id) <= g_call_names.size()) {
+        CopyInto(out->last_call, sizeof(out->last_call), g_call_names[last_id - 1]);
+    }
+    SharedTrace& shared = *SharedTracePage();
+    if (!TryLockShared(shared)) {
+        // A fault inside one of the recorder calls holds the page lock on the
+        // faulting thread itself; the read is skipped and the record reports
+        // `readable: false` instead of spinning here forever.
+        out->readable = false;
+        return;
+    }
+    out->shim_files_opened = shared.shim_files_opened;
+    out->delay_loads_resolved = shared.delay_loads_resolved;
+    CopyInto(out->last_shim_file, sizeof(out->last_shim_file), shared.shim_file);
+    CopyInto(out->last_shim_file_status, sizeof(out->last_shim_file_status),
+             shared.shim_file_status);
+    CopyInto(out->last_delay_load, sizeof(out->last_delay_load), shared.delay_load);
+    CopyInto(out->last_delay_load_status, sizeof(out->last_delay_load_status),
+             shared.delay_load_status);
+    UnlockShared(shared);
 }
 
 std::string FormatBootTrace() {

@@ -7,6 +7,8 @@
 #include "blackwall/runtime/crash_report.h"
 
 #include <csignal>
+#include <cstdarg>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,6 +37,13 @@ namespace {
 // time and the report is formatted into a stack buffer before it is written.
 constexpr size_t kContextCapacity = 160;
 constexpr size_t kReportCapacity = 8192;
+// Issue #624: the evidence record is serialized into this fixed stack buffer.
+// Every field goes in through snprintf or an append on a fixed array, nothing
+// is allocated, and `_environ` is read in place, so the first-chance path
+// never touches the heap that may be the reason it faulted.
+constexpr size_t kEvidenceCapacity = 16384;
+constexpr unsigned kEvidenceMaxSwitches = 64;
+constexpr size_t kEvidenceSwitchName = 48;
 
 char g_context[kContextCapacity] = {};
 LPTOP_LEVEL_EXCEPTION_FILTER g_previous = nullptr;
@@ -120,8 +129,526 @@ size_t CreateDumpDirectory(const char* path) {
     return std::strlen(path);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #624: the crash evidence record
+// ---------------------------------------------------------------------------
+
+// A bounded JSON sink over a fixed buffer. Nothing here allocates.
+struct FixedText {
+    char* data;
+    size_t capacity;
+    size_t used = 0;
+    bool truncated = false;
+
+    void Put(char c) {
+        if (used + 1 < capacity) {
+            data[used++] = c;
+            data[used] = '\0';
+        } else {
+            truncated = true;
+        }
+    }
+
+    void Raw(const char* text) {
+        if (text == nullptr) return;
+        while (*text != '\0') Put(*text++);
+    }
+
+    void Escaped(const char* text) {
+        Put('"');
+        if (text != nullptr) {
+            for (const char* p = text; *p != '\0'; ++p) {
+                const unsigned char c = static_cast<unsigned char>(*p);
+                if (c == '"' || c == '\\') {
+                    Put('\\');
+                    Put(static_cast<char>(c));
+                } else if (c == '\n') {
+                    Raw("\\n");
+                } else if (c == '\r') {
+                    Raw("\\r");
+                } else if (c == '\t') {
+                    Raw("\\t");
+                } else if (c < 0x20) {
+                    Put(' ');
+                } else {
+                    Put(static_cast<char>(c));
+                }
+            }
+        }
+        Put('"');
+    }
+
+    void Format(const char* format, ...) {
+        if (used >= capacity) {
+            truncated = true;
+            return;
+        }
+        va_list args;
+        va_start(args, format);
+        const int written =
+            std::vsnprintf(data + used, capacity - used, format, args);
+        va_end(args);
+        if (written < 0) {
+            truncated = true;
+            return;
+        }
+        const size_t count = static_cast<size_t>(written);
+        if (used + count >= capacity) {
+            used = capacity - 1;
+            truncated = true;
+        } else {
+            used += count;
+        }
+    }
+};
+
+// A field the trace recorded may be a path the title asked for or a host path
+// a hook saw. The evidence record keeps the file name alone (a colon or either
+// separator makes it a path), so no host user path reaches the record; any
+// other text, such as `module!symbol`, is copied as it is.
+void FieldText(const char* input, char* output, size_t capacity) {
+    if (capacity == 0) return;
+    output[0] = '\0';
+    if (input == nullptr) return;
+    bool looks_like_path = false;
+    for (const char* p = input; *p != '\0'; ++p) {
+        if (*p == ':' || *p == '\\' || *p == '/') {
+            looks_like_path = true;
+            break;
+        }
+    }
+    const char* base = input;
+    if (looks_like_path) {
+        for (const char* p = input; *p != '\0'; ++p) {
+            if (*p == '\\' || *p == '/') base = p + 1;
+        }
+    }
+    size_t count = 0;
+    while (base[count] != '\0' && count + 1 < capacity) ++count;
+    std::memcpy(output, base, count);
+    output[count] = '\0';
+}
+
+const char* ExceptionCodeName(unsigned long code) {
+    switch (code) {
+        case 0xC0000005ul: return "ACCESS_VIOLATION";
+        case 0xC0000409ul: return "FAST_FAIL";
+        case 0x80000003ul: return "BREAKPOINT";
+        case 0xC000001Dul: return "ILLEGAL_INSTRUCTION";
+        case 0xC0000094ul: return "INTEGER_DIVIDE_BY_ZERO";
+        case 0xC00000FDul: return "STACK_OVERFLOW";
+        case 0xE06D7363ul: return "CPP_EXCEPTION";
+        default: return "EXCEPTION";
+    }
+}
+
+// The module an address lives in, as a base name: the guest window answers
+// `guest-image`, a host address answers the module's own file name without its
+// folder. `base_out` receives the base the offset is measured from.
+bool ModuleForAddress(uintptr_t address, char* name_out, size_t name_capacity,
+                      uintptr_t* base_out) {
+    if (address >= kGuestBase && address < kGuestLimit) {
+        std::snprintf(name_out, name_capacity, "guest-image");
+        *base_out = kGuestBase;
+        return true;
+    }
+    MEMORY_BASIC_INFORMATION mbi = {};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.AllocationBase == nullptr) return false;
+    char full[MAX_PATH] = {};
+    if (GetModuleFileNameA(reinterpret_cast<HMODULE>(mbi.AllocationBase), full, MAX_PATH) == 0) {
+        return false;
+    }
+    FieldText(full, name_out, name_capacity);
+    if (name_out[0] == '\0') return false;
+    *base_out = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    return true;
+}
+
+// The `BLACKWALL_*` switches present at crash time: names only (a value may be
+// a path), sorted, de-duplicated and capped. Read straight off the CRT's own
+// environment table, because `GetEnvironmentStrings` would take the process
+// heap lock.
+struct SwitchNameList {
+    char names[kEvidenceMaxSwitches][kEvidenceSwitchName];
+    unsigned count = 0;
+
+    void Offer(const char* name, size_t length) {
+        if (length == 0 || length >= kEvidenceSwitchName) return;
+        char copy[kEvidenceSwitchName] = {};
+        std::memcpy(copy, name, length);
+        unsigned position = 0;
+        while (position < count && std::strcmp(names[position], copy) < 0) ++position;
+        if (position < count && std::strcmp(names[position], copy) == 0) return;
+        if (position >= kEvidenceMaxSwitches) return;
+        const unsigned new_count = count < kEvidenceMaxSwitches ? count + 1 : count;
+        for (unsigned i = new_count - 1; i > position; --i) {
+            std::memcpy(names[i], names[i - 1], kEvidenceSwitchName);
+        }
+        std::memcpy(names[position], copy, length + 1);
+        count = new_count;
+    }
+};
+
+void CollectSwitchNames(SwitchNameList* list) {
+#if defined(_MSC_VER)
+    const char* const prefix = "BLACKWALL_";
+    const size_t prefix_length = std::strlen(prefix);
+    for (char** entry = _environ; entry != nullptr && *entry != nullptr; ++entry) {
+        const char* text = *entry;
+        if (std::strncmp(text, prefix, prefix_length) != 0) continue;
+        const char* equals = std::strchr(text, '=');
+        const size_t length =
+            equals != nullptr ? static_cast<size_t>(equals - text) : std::strlen(text);
+        list->Offer(text, length);
+    }
+#else
+    (void)list;
+#endif
+}
+
+// Writes one `blackwall.crash-evidence/1` record beside the dump, through a
+// temporary name replaced in one move. Best-effort: a failure logs its own
+// `[Blackwall][crash-evidence] FAILED` line and never masks the text report.
+bool WriteCrashEvidence(EXCEPTION_POINTERS* info, const char* phase, const char* dir,
+                        unsigned long pid, unsigned long long tick, bool dump_written) {
+    char record[kEvidenceCapacity] = {};
+    FixedText out{record, sizeof(record)};
+    SYSTEMTIME now = {};
+    GetSystemTime(&now);
+    out.Raw("{\"schema\":\"");
+    out.Raw(kCrashEvidenceSchema);
+    out.Raw("\",\"phase\":");
+    out.Escaped(phase);
+    out.Format(",\"timestamp_utc\":\"%04u-%02u-%02uT%02u:%02u:%02uZ\",\"process_id\":%lu",
+               static_cast<unsigned>(now.wYear), static_cast<unsigned>(now.wMonth),
+               static_cast<unsigned>(now.wDay), static_cast<unsigned>(now.wHour),
+               static_cast<unsigned>(now.wMinute), static_cast<unsigned>(now.wSecond), pid);
+    const unsigned long code = info != nullptr && info->ExceptionRecord != nullptr
+                                   ? static_cast<unsigned long>(
+                                         info->ExceptionRecord->ExceptionCode)
+                                   : 0ul;
+    out.Format(",\"exception\":{\"code\":\"0x%08lx\",\"name\":", code);
+    out.Escaped(ExceptionCodeName(code));
+    out.Format(",\"thread_id\":%lu}", static_cast<unsigned long>(GetCurrentThreadId()));
+
+    const uintptr_t address =
+        info != nullptr && info->ExceptionRecord != nullptr
+            ? reinterpret_cast<uintptr_t>(info->ExceptionRecord->ExceptionAddress)
+            : 0;
+    char module[64] = {};
+    uintptr_t module_base = 0;
+    if (address != 0 && ModuleForAddress(address, module, sizeof(module), &module_base)) {
+        const bool guest_address = address >= kGuestBase && address < kGuestLimit;
+        out.Format(",\"fault\":{\"address\":\"0x%llx\",\"address_class\":",
+                   static_cast<unsigned long long>(address));
+        out.Escaped(guest_address ? "guest" : "host-module");
+        out.Raw(",\"module\":");
+        out.Escaped(module);
+        out.Format(",\"module_offset\":\"0x%llx\"}",
+                   static_cast<unsigned long long>(address - module_base));
+    } else {
+        out.Format(",\"fault\":{\"address\":\"0x%llx\",\"address_class\":\"unknown\","
+                   "\"module\":\"\",\"module_offset\":\"0x0\"}",
+                   static_cast<unsigned long long>(address));
+    }
+    out.Format(",\"dump_written\":%s", dump_written ? "true" : "false");
+
+    out.Raw(",\"frames\":[");
+    void* frames[kCrashEvidenceMaxFrames] = {};
+    const USHORT frame_count =
+        RtlCaptureStackBackTrace(0, kCrashEvidenceMaxFrames, frames, nullptr);
+    for (USHORT i = 0; i < frame_count; ++i) {
+        const uintptr_t frame = reinterpret_cast<uintptr_t>(frames[i]);
+        char frame_module[64] = {};
+        char frame_text[96] = {};
+        uintptr_t frame_base = 0;
+        if (frame != 0 &&
+            ModuleForAddress(frame, frame_module, sizeof(frame_module), &frame_base)) {
+            std::snprintf(frame_text, sizeof(frame_text), "%s+0x%llx", frame_module,
+                          static_cast<unsigned long long>(frame - frame_base));
+        } else {
+            std::snprintf(frame_text, sizeof(frame_text), "?+0x%llx",
+                          static_cast<unsigned long long>(frame));
+        }
+        if (i != 0) out.Raw(",");
+        out.Escaped(frame_text);
+    }
+    out.Raw("]");
+
+    BootTraceFixedSnapshot trace;
+    ReadBootTraceFixed(&trace);
+    char field[160] = {};
+    out.Format(",\"boot_trace\":{\"enabled\":%s,\"readable\":%s",
+               trace.enabled ? "true" : "false", trace.readable ? "true" : "false");
+    struct CountedField {
+        const char* count_key;
+        unsigned long long count;
+        const char* text_key;
+        const char* text;
+    };
+    const CountedField counted[] = {
+        {"files_opened", trace.files_opened, "last_file", trace.last_file},
+        {"shim_files_opened", trace.shim_files_opened, "last_shim_file", trace.last_shim_file},
+        {"delay_loads_resolved", trace.delay_loads_resolved, "last_delay_load",
+         trace.last_delay_load},
+        {"imports_resolved", trace.imports_resolved, "last_import", trace.last_import},
+        {"calls", trace.calls, "last_call", trace.last_call},
+    };
+    for (const CountedField& item : counted) {
+        out.Format(",\"%s\":%llu,\"%s\":", item.count_key, item.count, item.text_key);
+        FieldText(item.text, field, sizeof(field));
+        out.Escaped(field);
+    }
+    struct TextField {
+        const char* key;
+        const char* value;
+    };
+    const TextField plain[] = {
+        {"last_file_status", trace.last_file_status},
+        {"last_shim_file_status", trace.last_shim_file_status},
+        {"last_delay_load_status", trace.last_delay_load_status},
+        {"last_import_route", trace.last_import_route},
+    };
+    for (const TextField& item : plain) {
+        out.Format(",\"%s\":", item.key);
+        FieldText(item.value, field, sizeof(field));
+        out.Escaped(field);
+    }
+    out.Raw("}");
+
+    out.Raw(",\"switches\":[");
+    SwitchNameList switches;
+    CollectSwitchNames(&switches);
+    for (unsigned i = 0; i < switches.count; ++i) {
+        if (i != 0) out.Raw(",");
+        out.Escaped(switches.names[i]);
+    }
+    out.Raw("]}");
+
+    char path[MAX_PATH] = {};
+    char temp[MAX_PATH] = {};
+    char line[MAX_PATH + 96] = {};
+    const int path_length = std::snprintf(
+        path, sizeof(path), "%s\\blackwall-crash-evidence-%lu-%llu-%s.json", dir, pid, tick,
+        phase);
+    if (path_length <= 0 || static_cast<size_t>(path_length) >= sizeof(path)) {
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][crash-evidence] FAILED at %s (record path too long)\n", dir);
+        WriteReport(line);
+        return false;
+    }
+    const int temp_length = std::snprintf(temp, sizeof(temp), "%s.tmp", path);
+    if (temp_length <= 0 || static_cast<size_t>(temp_length) >= sizeof(temp)) {
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][crash-evidence] FAILED at %s (temporary path too long)\n", path);
+        WriteReport(line);
+        return false;
+    }
+    if (out.truncated) {
+        std::snprintf(line, sizeof(line), "[Blackwall][crash-evidence] FAILED at %s (truncated)\n",
+                      path);
+        WriteReport(line);
+        return false;
+    }
+    const HANDLE file =
+        CreateFileA(temp, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        std::snprintf(line, sizeof(line), "[Blackwall][crash-evidence] FAILED at %s (%lu)\n", path,
+                      static_cast<unsigned long>(GetLastError()));
+        WriteReport(line);
+        return false;
+    }
+    DWORD wrote = 0;
+    const BOOL write_ok =
+        WriteFile(file, record, static_cast<DWORD>(out.used), &wrote, nullptr);
+    const DWORD write_error = write_ok ? 0ul : GetLastError();
+    CloseHandle(file);
+    if (!write_ok || wrote != static_cast<DWORD>(out.used)) {
+        const DWORD error = write_error != 0 ? write_error : ERROR_WRITE_FAULT;
+        DeleteFileA(temp);
+        std::snprintf(line, sizeof(line), "[Blackwall][crash-evidence] FAILED at %s (%lu)\n", path,
+                      static_cast<unsigned long>(error));
+        WriteReport(line);
+        return false;
+    }
+    if (!MoveFileExA(temp, path, MOVEFILE_REPLACE_EXISTING)) {
+        const DWORD error = GetLastError();
+        DeleteFileA(temp);
+        std::snprintf(line, sizeof(line), "[Blackwall][crash-evidence] FAILED at %s (%lu)\n", path,
+                      static_cast<unsigned long>(error));
+        WriteReport(line);
+        return false;
+    }
+    std::snprintf(line, sizeof(line), "[Blackwall][crash-evidence] written at %s\n", path);
+    WriteReport(line);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #624: bounded retention of the runner's own crash artifacts
+// ---------------------------------------------------------------------------
+
+// One `<pid>-<tick>-<phase>` stamp shared by a dump and its evidence record.
+struct CrashArtifactKey {
+    unsigned long long tick = 0;
+    unsigned long pid = 0;
+    char phase[16] = {};
+};
+
+int CompareCrashKeys(const CrashArtifactKey& a, const CrashArtifactKey& b) {
+    if (a.tick != b.tick) return a.tick < b.tick ? -1 : 1;
+    if (a.pid != b.pid) return a.pid < b.pid ? -1 : 1;
+    return std::strcmp(a.phase, b.phase);
+}
+
+bool ParseCrashDigits(const char*& cursor, unsigned long long* out) {
+    unsigned long long value = 0;
+    unsigned digits = 0;
+    while (*cursor >= '0' && *cursor <= '9' && digits < 20) {
+        value = value * 10 + static_cast<unsigned long long>(*cursor - '0');
+        ++cursor;
+        ++digits;
+    }
+    if (digits == 0) return false;
+    *out = value;
+    return true;
+}
+
+// True only for the runner's own exact names:
+// `blackwall-minidump-<pid>-<tick>-<phase>.dmp`,
+// `blackwall-crash-evidence-<pid>-<tick>-<phase>.json` and the temporary name
+// a write that crashed mid-replacement can leave behind,
+// `blackwall-crash-evidence-<pid>-<tick>-<phase>.json.tmp`.
+bool ParseCrashArtifactName(const char* name, bool* evidence, CrashArtifactKey* key) {
+    const char* const dump_prefix = "blackwall-minidump-";
+    const char* const evidence_prefix = "blackwall-crash-evidence-";
+    const char* cursor = nullptr;
+    const char* suffix = nullptr;
+    if (std::strncmp(name, dump_prefix, std::strlen(dump_prefix)) == 0) {
+        cursor = name + std::strlen(dump_prefix);
+        *evidence = false;
+        suffix = ".dmp";
+    } else if (std::strncmp(name, evidence_prefix, std::strlen(evidence_prefix)) == 0) {
+        cursor = name + std::strlen(evidence_prefix);
+        *evidence = true;
+        suffix = ".json";
+    } else {
+        return false;
+    }
+    unsigned long long pid = 0;
+    unsigned long long tick = 0;
+    if (!ParseCrashDigits(cursor, &pid)) return false;
+    if (*cursor != '-') return false;
+    ++cursor;
+    if (!ParseCrashDigits(cursor, &tick)) return false;
+    if (*cursor != '-') return false;
+    ++cursor;
+    size_t phase_length = 0;
+    while ((*cursor >= 'a' && *cursor <= 'z') || (*cursor >= '0' && *cursor <= '9') ||
+           *cursor == '_') {
+        if (phase_length + 1 >= sizeof(key->phase)) return false;
+        key->phase[phase_length++] = *cursor++;
+    }
+    key->phase[phase_length] = '\0';
+    if (phase_length == 0) return false;
+    const bool exact_suffix = std::strcmp(cursor, suffix) == 0;
+    const bool evidence_temp = *evidence && std::strcmp(cursor, ".json.tmp") == 0;
+    if (!exact_suffix && !evidence_temp) return false;
+    key->pid = static_cast<unsigned long>(pid);
+    key->tick = tick;
+    return true;
+}
+
+// The newest `keep + 1` distinct stamps, sorted newest first. The extra slot is
+// the threshold: it and anything older are deleted.
+struct NewestCrashKeys {
+    CrashArtifactKey keys[kMaxMinidumpKeep + 2];
+    unsigned count = 0;
+    unsigned limit = 0;
+
+    explicit NewestCrashKeys(unsigned keep) : limit(keep + 1) {}
+
+    void Offer(const CrashArtifactKey& key) {
+        unsigned position = 0;
+        while (position < count && CompareCrashKeys(keys[position], key) > 0) ++position;
+        if (position < count && CompareCrashKeys(keys[position], key) == 0) return;
+        if (position >= limit) return;
+        const unsigned new_count = count < limit ? count + 1 : count;
+        for (unsigned i = new_count - 1; i > position; --i) {
+            keys[i] = keys[i - 1];
+        }
+        keys[position] = key;
+        count = new_count;
+    }
+};
+
+// Visits every runner-owned dump and evidence file in `directory`. Foreign
+// files, subdirectories and names of another shape are never visited.
+template <typename Visitor>
+void ForEachCrashArtifact(const char* directory, Visitor visit) {
+    char pattern[MAX_PATH] = {};
+    const int length = std::snprintf(pattern, sizeof(pattern), "%s\\*", directory);
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(pattern)) return;
+    WIN32_FIND_DATAA entry = {};
+    const HANDLE find = FindFirstFileA(pattern, &entry);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) continue;
+        bool evidence = false;
+        CrashArtifactKey key;
+        if (!ParseCrashArtifactName(entry.cFileName, &evidence, &key)) continue;
+        visit(entry.cFileName, evidence, key);
+    } while (FindNextFileA(find, &entry) != FALSE);
+    FindClose(find);
+}
+
+// Sweeps `directory` to `keep` groups. `protect`, when given, is the group this
+// call just wrote: it is never deleted and it occupies one of the `keep`
+// slots, so a pre-existing file whose stamp sorts above it (for example a
+// future-dated or synthetic name) cannot push the fresh dump and record out.
+CrashRetentionResult SweepCrashArtifacts(const char* directory, unsigned keep,
+                                         const CrashArtifactKey* protect) {
+    CrashRetentionResult result;
+    result.keep = keep;
+    NewestCrashKeys newest(keep + 1);
+    bool protected_seen = false;
+    ForEachCrashArtifact(directory,
+                         [&](const char*, bool, const CrashArtifactKey& key) {
+                             if (protect != nullptr && CompareCrashKeys(key, *protect) == 0) {
+                                 protected_seen = true;
+                                 return;
+                             }
+                             newest.Offer(key);
+                         });
+    // With a protected group present, `keep - 1` other groups are retained and
+    // the threshold is the `keep`-th newest of the rest; without one, the
+    // threshold is the `(keep + 1)`-th newest group, as before.
+    const unsigned slots = protected_seen ? keep - 1 : keep;
+    if (newest.count <= slots) {
+        result.kept_groups = newest.count + (protected_seen ? 1u : 0u);
+        return result;
+    }
+    result.kept_groups = slots + (protected_seen ? 1u : 0u);
+    // `newest.keys[slots]` is the first group of the rest to delete, and every
+    // unprotected group at or below it goes.
+    const CrashArtifactKey threshold = newest.keys[slots];
+    ForEachCrashArtifact(directory,
+                         [&](const char* name, bool evidence, const CrashArtifactKey& key) {
+                             if (protect != nullptr && CompareCrashKeys(key, *protect) == 0) return;
+                             if (CompareCrashKeys(key, threshold) > 0) return;
+                             char path[MAX_PATH] = {};
+                             const int length =
+                                 std::snprintf(path, sizeof(path), "%s\\%s", directory, name);
+                             if (length <= 0 || static_cast<size_t>(length) >= sizeof(path)) return;
+                             if (!DeleteFileA(path)) return;
+                             if (evidence) result.removed_evidence += 1;
+                             else result.removed_dumps += 1;
+                         });
+    return result;
+}
+
 void WriteSelfMinidump(EXCEPTION_POINTERS* info, const char* phase) {
-    if (g_mini_dump_write_dump == nullptr) return;
     if (InterlockedCompareExchange(&g_minidump_taken, 1, 0) != 0) return;
     char dir[MAX_PATH] = {};
     const char* env = std::getenv("BLACKWALL_MINIDUMP_DIR");
@@ -136,55 +663,102 @@ void WriteSelfMinidump(EXCEPTION_POINTERS* info, const char* phase) {
         if (local == nullptr || local[0] == '\0') local = ".";
         dir_length = static_cast<size_t>(
             std::snprintf(dir, sizeof(dir), "%s\\Blackwall\\minidumps", local));
-        if (dir_length >= sizeof(dir)) return;
+        if (dir_length >= sizeof(dir)) {
+            WriteReport("[Blackwall][minidump] FAILED at the default dump directory (path too long)\n");
+            return;
+        }
     }
-    if (CreateDumpDirectory(dir) == 0) return;
-    char path[MAX_PATH] = {};
-    const int written =
-        std::snprintf(path, sizeof(path), "%s\\blackwall-minidump-%lu-%llu-%s.dmp", dir,
-                      static_cast<unsigned long>(GetCurrentProcessId()),
-                      static_cast<unsigned long long>(GetTickCount64()), phase);
-    if (written <= 0 || static_cast<size_t>(written) >= sizeof(path)) return;
-    const HANDLE file =
-        CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) {
-        char line[256] = {};
+    if (CreateDumpDirectory(dir) == 0) {
+        char line[MAX_PATH + 96] = {};
         std::snprintf(line, sizeof(line),
-                      "[Blackwall][minidump] create failed (%lu): %s\n",
-                      static_cast<unsigned long>(GetLastError()), path);
+                      "[Blackwall][minidump] FAILED at %s (dump directory path too long)\n", dir);
         WriteReport(line);
         return;
     }
-    MINIDUMP_EXCEPTION_INFORMATION exception_param = {};
-    if (info != nullptr) {
-        exception_param.ThreadId = GetCurrentThreadId();
-        exception_param.ExceptionPointers = info;
-        exception_param.ClientPointers = FALSE;
+    // One stamp for the dump and its evidence record, so retention sweeps them
+    // as one group and the record sorts beside the dump it describes. The
+    // stamp is wall-clock time (a FILETIME tick, 100 ns units since 1601), not
+    // uptime: uptime resets at every boot, and an earlier session's file can
+    // carry a larger uptime value than a fresh write, which would sort the
+    // fresh pair below the sweep threshold and delete it in the same call.
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+    FILETIME now = {};
+    GetSystemTimeAsFileTime(&now);
+    const unsigned long long tick =
+        (static_cast<unsigned long long>(now.dwHighDateTime) << 32) |
+        static_cast<unsigned long long>(now.dwLowDateTime);
+    bool dump_written = false;
+    if (g_mini_dump_write_dump != nullptr) {
+        char path[MAX_PATH] = {};
+        const int written = std::snprintf(path, sizeof(path), "%s\\blackwall-minidump-%lu-%llu-%s.dmp",
+                                          dir, pid, tick, phase);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(path)) {
+            char line[256] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][minidump] FAILED at %s (dump path too long)\n", dir);
+            WriteReport(line);
+        } else {
+            const HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                            FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (file == INVALID_HANDLE_VALUE) {
+                char line[256] = {};
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][minidump] create failed (%lu): %s\n",
+                              static_cast<unsigned long>(GetLastError()), path);
+                WriteReport(line);
+            } else {
+                MINIDUMP_EXCEPTION_INFORMATION exception_param = {};
+                if (info != nullptr) {
+                    exception_param.ThreadId = GetCurrentThreadId();
+                    exception_param.ExceptionPointers = info;
+                    exception_param.ClientPointers = FALSE;
+                }
+                const MINIDUMP_TYPE dump_type = static_cast<MINIDUMP_TYPE>(
+                    MiniDumpWithProcessThreadData | MiniDumpWithThreadInfo |
+                    MiniDumpWithUnloadedModules | MiniDumpWithCodeSegs);
+                // The guest-breakpoint watcher's and the register-capture probe's 0xCC
+                // bytes must not be in the dump: the dump is evidence about the bytes the
+                // title shipped, and a run that dies at a guest fail-fast never reaches
+                // the watchers' own remove. Put the shipped bytes back for the write and
+                // arm again after; a run that survives this fault keeps counting (hits
+                // inside the write go uncounted, and a site with a step in flight can
+                // count one hit over).
+                runtime::QuiesceGuestBreakpointBytes();
+                runtime::QuiesceGuestRegProbeBytes();
+                const BOOL ok = g_mini_dump_write_dump(
+                    GetCurrentProcess(), GetCurrentProcessId(), file, dump_type,
+                    info != nullptr ? &exception_param : nullptr, nullptr, nullptr);
+                runtime::RearmGuestRegProbeBytes();
+                runtime::RearmGuestBreakpointBytes();
+                const DWORD error = ok ? 0u : GetLastError();
+                CloseHandle(file);
+                dump_written = ok != FALSE;
+                char line[MAX_PATH + 96] = {};
+                std::snprintf(line, sizeof(line),
+                              "[Blackwall][minidump] %s at %s (%lu)\n", ok ? "written" : "FAILED",
+                              path, static_cast<unsigned long>(error));
+                WriteReport(line);
+            }
+        }
     }
-    const MINIDUMP_TYPE dump_type = static_cast<MINIDUMP_TYPE>(
-        MiniDumpWithProcessThreadData | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules |
-        MiniDumpWithCodeSegs);
-    // The guest-breakpoint watcher's and the register-capture probe's 0xCC
-    // bytes must not be in the dump: the dump is evidence about the bytes the
-    // title shipped, and a run that dies at a guest fail-fast never reaches
-    // the watchers' own remove. Put the shipped bytes back for the write and
-    // arm again after; a run that survives this fault keeps counting (hits
-    // inside the write go uncounted, and a site with a step in flight can
-    // count one hit over).
-    runtime::QuiesceGuestBreakpointBytes();
-    runtime::QuiesceGuestRegProbeBytes();
-    const BOOL ok = g_mini_dump_write_dump(GetCurrentProcess(), GetCurrentProcessId(), file,
-                                           dump_type,
-                                           info != nullptr ? &exception_param : nullptr,
-                                           nullptr, nullptr);
-    runtime::RearmGuestRegProbeBytes();
-    runtime::RearmGuestBreakpointBytes();
-    const DWORD error = ok ? 0u : GetLastError();
-    CloseHandle(file);
-    char line[MAX_PATH + 96] = {};
+    // The evidence record goes beside the dump whether or not the dump itself
+    // could be written: a failed dump is the crash that most needs a record.
+    WriteCrashEvidence(info, phase, dir, pid, tick, dump_written);
+    // Retention runs last, once the dump and the record are closed, and deletes
+    // the runner's own names only. The group this call just wrote is exempt so
+    // a pre-existing file with a larger stamp never removes the fresh pair.
+    CrashArtifactKey fresh;
+    fresh.tick = tick;
+    fresh.pid = pid;
+    std::snprintf(fresh.phase, sizeof(fresh.phase), "%s", phase);
+    const CrashRetentionResult retention =
+        SweepCrashArtifacts(dir, MinidumpKeepFromEnvironment(), &fresh);
+    char line[192] = {};
     std::snprintf(line, sizeof(line),
-                  "[Blackwall][minidump] %s at %s (%lu)\n", ok ? "written" : "FAILED",
-                  path, static_cast<unsigned long>(error));
+                  "[Blackwall][minidump] retention keep=%u kept=%u removed=%u dump(s), %u "
+                  "evidence file(s)\n",
+                  retention.keep, retention.kept_groups, retention.removed_dumps,
+                  retention.removed_evidence);
     WriteReport(line);
 }
 
@@ -519,6 +1093,44 @@ bool CrashReporterInstalled() {
     return g_installed;
 #else
     return false;
+#endif
+}
+
+namespace {
+
+unsigned NormalizeMinidumpKeep(unsigned keep) {
+    if (keep == 0) return kDefaultMinidumpKeep;
+    return keep > kMaxMinidumpKeep ? kMaxMinidumpKeep : keep;
+}
+
+}  // namespace
+
+unsigned MinidumpKeepFromEnvironment() {
+    const char* raw = std::getenv("BLACKWALL_MINIDUMP_KEEP");
+    if (raw == nullptr || raw[0] == '\0') return kDefaultMinidumpKeep;
+    unsigned long value = 0;
+    for (const char* p = raw; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return kDefaultMinidumpKeep;
+        if (value <= 1000000ul) value = value * 10ul + static_cast<unsigned long>(*p - '0');
+    }
+    if (value == 0) return kDefaultMinidumpKeep;
+    if (value > kMaxMinidumpKeep) return kMaxMinidumpKeep;
+    return static_cast<unsigned>(value);
+}
+
+CrashRetentionResult PruneCrashArtifacts(const char* directory, unsigned keep) {
+    const unsigned applied = NormalizeMinidumpKeep(keep);
+    if (directory == nullptr || directory[0] == '\0') {
+        CrashRetentionResult result;
+        result.keep = applied;
+        return result;
+    }
+#if defined(_WIN32)
+    return SweepCrashArtifacts(directory, applied, nullptr);
+#else
+    CrashRetentionResult result;
+    result.keep = applied;
+    return result;
 #endif
 }
 
