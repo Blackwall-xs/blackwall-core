@@ -28,6 +28,7 @@
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/diagnose_report.h"
 #include "blackwall/runtime/matrix_report.h"
+#include "blackwall/runtime/virtual_drive.h"
 #include "blackwall/version.hpp"
 
 namespace {
@@ -87,6 +88,11 @@ void PrintUsage() {
               << "      the console shape (7 cores, 14 logical processors with SMT), off = the\n"
               << "      host's own topology answers, smt-off = 7 logical processors, or\n"
               << "      <cores>c<threads>t for an explicit shape.\n"
+              << "    --package-drive X applies BLACKWALL_PACKAGE_DRIVE: the package drive letter\n"
+              << "      the run prefers (default G). When the letter is occupied the runner\n"
+              << "      prints the named collision and maps the first free letter above it.\n"
+              << "    --require-drive refuses to boot with a named failure when the preferred\n"
+              << "      letter cannot be mapped to the package folder.\n"
     << "    --report path writes the boot report (blackwall.boot-report/1) of the run: exit\n"
     << "      class, frame counts, fault class, device-lost flag, warm-cache statistics,\n"
     << "      stage timings and the switches in effect, on every boot exit path. The boot\n"
@@ -106,7 +112,8 @@ void PrintUsage() {
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
     << "      frame_rate, hdr10, present_vsync, guest_cpu_topology, in_process,\n"
-    << "      import_routing, tls_slot0_redirect and headless. CLI flags and\n"
+    << "      import_routing, tls_slot0_redirect, headless, package_drive and\n"
+    << "      require_drive. CLI flags and\n"
     << "      environment\n"
     << "      variables take precedence over profile values.\n"
     << "  blackwall --diag-mcp\n"
@@ -776,6 +783,16 @@ int main(int argc, char** argv) {
                 cfg.reserved_cores = argv[++i];
             } else if (arg == "--cpu-topology" && i + 1 < argc) {
                 cfg.guest_cpu_topology = argv[++i];
+            } else if (arg == "--package-drive" && i + 1 < argc) {
+                const char letter = blackwall::vfs::ParsePackageDriveLetter(argv[++i]);
+                if (letter == 0) {
+                    std::cerr << "[boot] --package-drive needs one letter A-Z, got '"
+                              << argv[i] << "'\n";
+                    return 1;
+                }
+                cfg.package_drive = letter;
+            } else if (arg == "--require-drive") {
+                cfg.require_package_drive = true;
             } else if (arg == "--profile" && i + 1 < argc) {
                 cfg.profile_path = argv[++i];
             } else if (arg == "--report") {

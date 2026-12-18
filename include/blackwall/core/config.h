@@ -133,6 +133,13 @@ struct EmulatorConfig {
     // the default profiles/<title_id>.json lookup. Optional: absent means no
     // profile is applied.
     std::optional<std::string> profile_path;
+    // Issue #621: the package drive letter the run prefers (--package-drive,
+    // BLACKWALL_PACKAGE_DRIVE or a profile's package_drive key). 0 means none
+    // given: resolve from the environment, then the profile, then 'G'.
+    char package_drive = 0;
+    // Issue #621: --require-drive refuses to boot when the preferred letter
+    // cannot be mapped to the package folder instead of picking a free one.
+    bool require_package_drive = false;
 };
 
 }  // namespace blackwall

@@ -42,14 +42,15 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `6973bf2b` is **206**:
-202 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `18e8022f` is **207**:
+203 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
-`test_boot_rt_showcase`, `test_boot_default_interactive`). The merged tree of the
-issue #632 branch is **207** (203 `blackwall_add_test` names plus the four literal
-blocks), and the contract audits **215** managed targets there (207 `win32`, 8
-`linux-safe`, 46 `cpu`, 169 `gpu`, 9 `vulkan`); `main` at `6973bf2b` carries
-**214** (206 `win32` plus the eight `linux-safe` hosts).
+`test_boot_rt_showcase`, `test_boot_default_interactive`), including
+`test_i621_package_drive` from issue #621. The merged tree of the issue #632
+branch is **208** (204 `blackwall_add_test` names plus the four literal blocks),
+and the contract audits **216** managed targets there (208 `win32`, 8 `linux-safe`,
+46 `cpu`, 170 `gpu`, 9 `vulkan`); `main` at `18e8022f` carries **215** (207
+`win32` plus the eight `linux-safe` hosts).
 
 Run the audit alone with:
 
