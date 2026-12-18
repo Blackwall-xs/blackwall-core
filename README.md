@@ -159,7 +159,8 @@ repository is public, so no invitation is needed.
    you open the pull request, `.github/workflows/ci.yml` runs `gates` (display name
    `Gates G1-G4`, the required check context; G1-G6 checks on `ubuntu-latest`),
    `build-and-test` (the Release configure, build and full `ctest` run above on
-   `windows-latest`, `ctest -L cpu` then `ctest -L gpu`), `stage4-bench` (display
+   `windows-latest`, `ctest -L cpu` then `ctest -L gpu`, then the 120-frame
+   frame-log probe and baseline comparison of issue #652), `stage4-bench` (display
    name `Stage 4 bench report`, the warm, cold cache and 30 fps tier bench runs
    with their performance gate), `cpu-shader-linux` (the RDNA2 CPU host tests),
    `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and

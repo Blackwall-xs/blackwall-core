@@ -836,6 +836,161 @@ class TestGateG4CurrentStateFigures(unittest.TestCase):
                 )
 
 
+class TestFrameLogCiBaseline(unittest.TestCase):
+    """Issue #652: the checked-in frame-log baseline and the CI step that gates it."""
+
+    BASELINE = "tests/fixtures/frame-log-baseline.log"
+    WORKFLOW = ".github/workflows/ci.yml"
+    RECORD_KEYS = ("frame", "cpu_us", "gpu_wait_us", "present_mode", "pacing_target_us", "flags")
+    SESSION_KEYS = (
+        "frames",
+        "period_mean_us",
+        "period_p95_us",
+        "period_p99_us",
+        "period_low1_us",
+        "period_max_us",
+        "hitches",
+        "hitch_threshold_us",
+    )
+    PRESENT_MODES = ("unpaced", "software", "vblank")
+    FLAGS = ("none", "dropped", "timeout", "dropped+timeout")
+
+    @staticmethod
+    def _nearest_rank(values, numerator):
+        rank = (numerator * len(values) + 99) // 100
+        return values[max(rank, 1) - 1]
+
+    @classmethod
+    def _baseline_text(cls):
+        # git may check the fixture out with CRLF on Windows; the reader
+        # accepts both line endings, so the check normalizes them.
+        with open(os.path.join(REPO_ROOT, cls.BASELINE), "rb") as handle:
+            raw = handle.read()
+        normalized = raw.replace(b"\r\n", b"")
+        assert b"\r" not in normalized, "stray carriage return in baseline log"
+        return raw.decode("ascii").replace("\r\n", "\n")
+
+    def _parse_baseline(self, text):
+        """Parse a baseline log with the reader rules of docs/FRAME_LOG.md."""
+        lines = [line for line in text.split("\n") if line]
+        self.assertTrue(lines, "baseline log is empty")
+        self.assertEqual(lines[0], "blackwall-frame-log v2")
+        self.assertFalse(any(line.startswith("#") for line in lines[1:]),
+                         "baseline log carries a comment line")
+        samples = []
+        session = None
+        for line in lines[1:]:
+            if line.startswith("session "):
+                self.assertIsNone(session, "baseline log has two session summaries")
+                tokens = line.split(" ")
+                self.assertEqual(tokens[0], "session")
+                session = {}
+                for token in tokens[1:]:
+                    self.assertIn("=", token)
+                    key, value = token.split("=", 1)
+                    self.assertIn(key, self.SESSION_KEYS)
+                    self.assertNotIn(key, session)
+                    self.assertTrue(value.isdigit(), token)
+                    session[key] = int(value)
+                self.assertEqual(set(session), set(self.SESSION_KEYS))
+                continue
+            self.assertIsNone(session, "frame record follows the session summary")
+            fields = {}
+            for token in line.split(" "):
+                self.assertIn("=", token)
+                key, value = token.split("=", 1)
+                self.assertIn(key, self.RECORD_KEYS)
+                self.assertNotIn(key, fields)
+                fields[key] = value
+            self.assertEqual(set(fields), set(self.RECORD_KEYS))
+            for key in ("frame", "cpu_us", "gpu_wait_us", "pacing_target_us"):
+                self.assertTrue(fields[key].isdigit(), line)
+            self.assertIn(fields["present_mode"], self.PRESENT_MODES)
+            self.assertIn(fields["flags"], self.FLAGS)
+            frame = int(fields["frame"])
+            if samples:
+                self.assertGreater(frame, samples[-1]["frame"])
+            samples.append({
+                "frame": frame,
+                "cpu_us": int(fields["cpu_us"]),
+                "gpu_wait_us": int(fields["gpu_wait_us"]),
+                "pacing_target_us": int(fields["pacing_target_us"]),
+                "flags": fields["flags"],
+            })
+        self.assertIsNotNone(session, "baseline log has no session summary")
+        self.assertEqual(session["frames"], len(samples))
+        self.assertEqual(session["hitch_threshold_us"], 50000)
+        periods = sorted(s["cpu_us"] + s["gpu_wait_us"] for s in samples)
+        tail = max(1, (len(periods) + 99) // 100)
+        self.assertEqual(session["period_mean_us"], sum(periods) // len(periods))
+        self.assertEqual(session["period_p95_us"], self._nearest_rank(periods, 95))
+        self.assertEqual(session["period_p99_us"], self._nearest_rank(periods, 99))
+        self.assertEqual(session["period_low1_us"], sum(periods[-tail:]) // tail)
+        self.assertEqual(session["period_max_us"], periods[-1])
+        self.assertEqual(
+            session["hitches"],
+            sum(1 for p in periods if p > session["hitch_threshold_us"]),
+        )
+        return samples, session
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    def test_baseline_is_parseable_and_plain_text(self):
+        text = self._baseline_text()
+        samples, session = self._parse_baseline(text)
+        self.assertGreaterEqual(session["frames"], 100)
+        for forbidden in (
+            "Blackwall.Synthetic",
+            "default_boot_probe",
+            "TitleId",
+            "MicrosoftGame",
+            "5CA80006",
+            "blackwall-frame-log session",
+        ):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(check_gates.gate_g1_hits([self.BASELINE]), [])
+        self.assertEqual(check_gates.gate_g5_hits([self.BASELINE]), [])
+        self.assertTrue(samples)
+
+    def test_workflow_gates_the_baseline_after_ctest(self):
+        block = self._workflow_block("build-and-test")
+        for needle in (
+            "blackwall_frame_log_compare",
+            "--baseline " + self.BASELINE,
+            "--candidate frame-log-probe.log",
+            "--max-period-p95-delta-us",
+            "--max-hitch-delta",
+            "--json frame-log-report.json",
+            "--quiet",
+            "BLACKWALL_FRAME_LOG: \"1\"",
+            "BLACKWALL_FRAME_LOG_PATH",
+            "upload-artifact",
+            "name: frame-log-report",
+            "windows-latest",
+        ):
+            self.assertIn(needle, block)
+        ctest_at = block.index("Run CTest")
+        probe_at = block.index("blackwall_frame_log_compare")
+        self.assertLess(ctest_at, probe_at)
+        self.assertIn("runs-on: windows-latest", block)
+        match = re.search(r"--frames (\d+)", block)
+        self.assertIsNotNone(match, "workflow step names no fixed frame count")
+        frames = int(match.group(1))
+        _, session = self._parse_baseline(self._baseline_text())
+        self.assertEqual(session["frames"], frames)
+
+
 class TestPreflightDoctor(unittest.TestCase):
     def test_instantiation(self):
         doctor = preflight_doctor.PreflightDoctor()

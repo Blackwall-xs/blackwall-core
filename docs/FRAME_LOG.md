@@ -280,6 +280,39 @@ Both forms are deterministic: identical inputs give identical output, since the
 tool reads no clock, no environment and no host state.
 
 
+## Continuous integration (issue #652)
+
+CI exercises the frame log end to end in the `build-and-test` job on
+`windows-latest` (WARP, no hardware requirement), after the two CTest runs:
+
+- The synthetic `default_boot_probe` guest presents a bounded number of frames
+  through the default interactive boot path. Its frame loop reads
+  `BLACKWALL_MAX_FRAMES`, which `blackwall boot --frames N` publishes, and
+  defaults to one frame, so the earlier one-frame tests are unchanged. The step
+  boots the package with `BLACKWALL_FRAME_LOG=1`,
+  `BLACKWALL_FRAME_LOG_PATH=frame-log-probe.log` and `--frames 120`; each present
+  closes one pacer frame, so the log carries 120 records and the session summary.
+- The gate step runs
+  `blackwall_frame_log_compare --baseline tests/fixtures/frame-log-baseline.log
+  --candidate frame-log-probe.log --max-period-p95-delta-us 20000
+  --max-hitch-delta 3 --json frame-log-report.json --quiet`. A threshold
+  violation exits 1 and fails the job.
+- The `frame-log-report` artifact carries `frame-log-report.json` (JSON version
+  2) and the candidate log, and is uploaded even when the gate fails.
+
+The checked-in baseline `tests/fixtures/frame-log-baseline.log` is a plain-text
+v2 log of 120 records recorded from a WARP run of the probe, with no session
+metadata comment line, no title identifier and no user path. Because it omits
+session metadata, it stays comparable with candidate logs that carry the
+metadata line (issue #649) without `--allow-mismatch`. The budgets were chosen
+with a CI VM jitter allowance over the recorded baseline: up to 20 ms on the
+frame-period p95 and up to 3 extra hitches (periods over 50 ms per run). They
+are regression budgets, not a measurement-host claim. A unit test in
+`tests/test_tools_gates.py` checks that the baseline parses under the reader
+rules above (header, record keys, ascending frame ids, session summary matching
+the records) and that the workflow step names the compare tool, the baseline
+file and the same fixed frame count.
+
 ## Tests
 
 `tests/test_frame_log.cpp` (CTest target `test_frame_log`) covers the header and
@@ -300,3 +333,5 @@ exit codes, help exit, JSON-only stdout, the negative period delta budget and
 mixed v1/v2 inputs over synthetic log files. It also covers session metadata:
 identical sessions pass, each mismatch class exits 3, `--allow-mismatch`
 proceeds, and older logs without metadata match anything.
+`tests/test_tools_gates.py` covers the checked-in frame-log baseline and the CI
+gate step.
