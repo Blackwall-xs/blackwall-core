@@ -1,0 +1,199 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+// Issue #569: the boot-wide report, one JSON document per boot under the
+// `blackwall.boot-report/1` schema.
+//
+// docs/LAUNCHER_REQUIREMENTS.md section 4 names this document as the
+// runner-published record of one boot: exit class, frame counts, fault class
+// and device-lost fields, warm-cache statistics, stage timings and the
+// switches in effect. It is written whenever a boot asks for one
+// (`--report <path>`, `EmulatorConfig::report_path`), on every path a boot can
+// leave by: a clean exit, a guest fault, a host fault and an early error that
+// stops the boot before the guest is entered.
+//
+// Nothing here names a title, a package, a guest address or a user path: the
+// document is generic and safe to hand to a launcher, a support zip or a run
+// evidence verifier. A reader refuses any schema tag other than
+// `blackwall.boot-report/1` and tolerates members it does not know, so a newer
+// writer still opens on an older reader.
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "blackwall/core/config.h"
+#include "blackwall/core/status.h"
+#include "blackwall/runtime/crash_report.h"
+
+namespace blackwall::runtime {
+
+// The schema tag this build writes and the only tag its reader accepts.
+inline constexpr const char* kBootReportSchema = "blackwall.boot-report/1";
+
+// How the boot left. `Clean` is the only class the playability criteria of
+// docs/TITLE_BRINGUP.md section 9 count as a successful boot; every other
+// class names why the run ended early.
+enum class BootExitClass : uint8_t {
+    Clean = 0,      // the guest returned zero and the boot ran to its end
+    GuestFault,     // an unhandled exception inside the guest image
+    HostFault,      // an unhandled exception outside the guest image
+    GuestNonZero,   // the guest returned or exited with a non-zero code
+    Timeout,        // a child boot outlived its bounded wait and was stopped
+    BootError,      // the boot did not reach the guest (package, loader or init error)
+};
+
+const char* BootExitClassName(BootExitClass exit_class) noexcept;
+bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept;
+
+// The fault class of an exception code: "access-violation" for 0xC0000005,
+// "illegal-instruction", "breakpoint", "stack-overflow", "fast-fail", "other"
+// for any other NTSTATUS error code, and "none" when the code is zero or not
+// an exception code. The class is a name, never an address.
+const char* BootFaultClassName(uint32_t code) noexcept;
+
+// True for the NTSTATUS breakpoint code and the error-severity codes, so a
+// child-process exit code can be told apart from an ordinary non-zero exit.
+bool BootCodeNamesFault(uint32_t code) noexcept;
+
+// The device-lost reason of an HRESULT: "none" for S_OK, "removed", "hung",
+// "reset" or "driver-internal-error" for the four DXGI removal codes, and
+// "unknown" for any other value.
+const char* BootDeviceLostReasonName(uint32_t hresult) noexcept;
+
+// True for the four DXGI device-removal codes.
+bool BootCodeNamesDeviceLost(uint32_t hresult) noexcept;
+
+// The frame counts the boot observed. `presented`, `refused`, `missed` and
+// `late` come from the present schedule; a boot that presented nothing leaves
+// them zero.
+struct BootFrameCounts {
+    uint64_t presented = 0;
+    uint64_t refused = 0;
+    uint64_t missed = 0;
+    uint64_t late = 0;
+};
+
+// The warm pipeline book statistics the boot found, from
+// `ComputeWarmCacheCoverage`. `measured` is false when the boot had no book
+// directory to measure, in which case the counters are zero.
+struct BootWarmCacheStats {
+    bool measured = false;
+    uint64_t recorded_states = 0;
+    uint64_t hit_count = 0;
+    uint64_t miss_count = 0;
+    uint64_t corrupt_count = 0;
+    uint64_t blob_bytes = 0;
+    double coverage_pct = 0.0;
+};
+
+// One timed stage of the boot, in whole milliseconds.
+struct BootStageTiming {
+    std::string stage;  // "inspect", "prepare", "map", "guest", "spawn", "wait"
+    uint64_t ms = 0;
+};
+
+// The switches the boot actually ran with: the four resolved boot-mode
+// switches and the runner configuration fields that shape a run. Every value
+// is a switch name, a bool, a small number or a short token; no path is here.
+struct BootSwitches {
+    bool headless = false;
+    bool in_process = true;
+    bool import_routing = true;
+    bool tls_slot0_redirect = true;
+    bool prefer_warp = false;
+    std::string gpu_backend;  // "d3d12" or "vulkan"
+    bool trace = false;
+    bool boot_trace = false;
+    bool stats = false;
+    int32_t fps_cap = -1;
+    uint32_t max_frames = 0;
+    bool force_relocate = false;
+    bool xmem_mapping = false;
+    bool readiness_gate = false;
+    bool shader_heap_ceiling = false;
+    bool thread_placement = false;
+    std::string cores;
+    std::string reserved_cores;
+    std::string guest_cpu_topology;
+};
+
+// One boot, as the report carries it.
+struct BootReport {
+    std::string schema = kBootReportSchema;
+    std::string runner_version;  // blackwall::kVersionString
+    BootExitClass exit_class = BootExitClass::BootError;
+    BootFrameCounts frames;
+    std::string fault_class = "none";  // BootFaultClassName
+    // The first fault line, empty when no fault was recorded (written as null).
+    std::string fault;
+    // The exception code as 0x%08X, empty when no fault was recorded (null).
+    std::string fault_code;
+    bool device_lost = false;
+    std::string device_lost_reason = "none";  // BootDeviceLostReasonName
+    BootWarmCacheStats warm_cache;
+    std::vector<BootStageTiming> stages;
+    BootSwitches switches;
+};
+
+// The switches a boot runs with, from the runner configuration and the
+// resolved boot mode. The GPU backend is read from the switch the runner
+// publishes (`BLACKWALL_GPU_BACKEND`: "vulkan" or "vkd3d" selects Vulkan,
+// anything else D3D12).
+BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
+                                   const BootModeSettings& mode);
+
+// The report for a boot that has not finished yet: the schema tag, the runner
+// version, the effective switches, exit class BootError and the zeroed
+// counters. The runner fills the rest as it observes it.
+BootReport MakeBootReport(const EmulatorConfig& config,
+                          const BootModeSettings& mode);
+
+// Applies an unhandled exception to the report: the exit class becomes
+// GuestFault when `fault_address` lies in the guest window and HostFault
+// otherwise; the fault class, the fault code and the fault line come from the
+// exception code. The address is compared and never stored, so no guest
+// address reaches the document.
+void ApplyBootFault(BootReport* report, uint32_t code, uint64_t fault_address);
+
+// Applies an exception code a child-process guest left behind as its exit
+// code: the exit class becomes GuestFault and the fault fields are filled from
+// the code, exactly as the crash observer fills them for an in-process fault.
+void ApplyBootGuestExitFault(BootReport* report, uint32_t code);
+
+// Measures the warm pipeline book and cache coverage of `book_directory` for
+// the boot report. An empty directory, or one that does not exist, answers a
+// zeroed report with measured=false rather than failing.
+BootWarmCacheStats MeasureBootWarmCache(const std::string& book_directory);
+
+// The report as one pretty-printed JSON document, one member per line, with a
+// trailing newline. It carries the members named in the header comment and no
+// package name, guest address or path.
+std::string FormatBootReportJson(const BootReport& report);
+
+// Writes FormatBootReportJson(report) to `path`. Answers InvalidArgument for an
+// empty path and IoError when the file cannot be opened or written, so a
+// caller can fail loudly without hiding the boot result.
+Status WriteBootReportJson(const std::string& path, const BootReport& report);
+
+// Reads one boot report document. Refuses a document whose schema tag is not
+// blackwall.boot-report/1, a malformed document and a known member of the
+// wrong type; tolerates members it does not know, so a newer writer still
+// opens on an older reader. On refusal answers false and names the reason.
+bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* error);
+
+// Arms the report the last-chance crash filter writes when the process faults
+// while a boot is in flight. `pending` is the report as it stands; a fault
+// then fills the fault fields from the exception and writes the same document
+// to `path`. Disarm clears it; a second arm replaces the first.
+void ArmBootReportForFault(const std::string& path, const BootReport& pending);
+void DisarmBootReportForFault();
+bool BootReportArmedForFault() noexcept;
+
+// The crash reporter's fault observer: fills the armed report from the fault
+// and writes it once. A no-op when nothing is armed.
+void BootReportCrashObserver(const CrashFaultInfo& info);
+
+}  // namespace blackwall::runtime
