@@ -3,12 +3,15 @@
 
 #include "blackwall/runtime/emulator.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
 
+#include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/boot_trace.h"
@@ -48,6 +51,34 @@ std::string FindGameConfigInDir(const std::string& package_dir) {
     return {};
 }
 
+// Issue #569: set when the device-lost trap hears a removal message during a
+// boot. Cleared at the start of every BootPackage call.
+std::atomic<bool> g_device_lost_observed{false};
+
+#if defined(_WIN32)
+// Issue #569: the frame counts the present schedule holds. The shim is a DLL
+// with its own copy of the core library, so its counters are reachable only
+// through the query it exports; the runner asks the module already loaded
+// into this process. No module (the child path, or a guest that made no
+// device) leaves the counts zero.
+runtime::BootFrameCounts QueryShimFrameCounts() {
+    runtime::BootFrameCounts counts;
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (shim == nullptr) return counts;
+    using QueryPacingStatsFn = int32_t (*)(D3D12XBOX_PRESENT_PACING_STATS*);
+    const QueryPacingStatsFn query = reinterpret_cast<QueryPacingStatsFn>(
+        GetProcAddress(shim, "D3D12XboxGetPresentPacingStats"));
+    if (query == nullptr) return counts;
+    D3D12XBOX_PRESENT_PACING_STATS stats{};
+    if (query(&stats) != 0) return counts;
+    counts.presented = stats.FramesPresented;
+    counts.refused = stats.FramesRefused;
+    counts.missed = stats.MissedFrames;
+    counts.late = stats.LateFrames;
+    return counts;
+}
+#endif
+
 #if defined(_WIN32)
 // F73: the device-lost trap's consumer. Runs on the thread that printed the
 // debug message, inside the exception dispatch, so the only safe output is
@@ -58,6 +89,7 @@ void OnDeviceLostDebugMessage(const char* message, uint32_t thread_id,
                               unsigned frame_count, bool truncated,
                               void* /*user*/) {
     namespace rt = blackwall::runtime;
+    g_device_lost_observed.store(true, std::memory_order_release);
     char header[256];
     const int header_len =
         std::snprintf(header, sizeof(header),
@@ -138,16 +170,78 @@ Status Emulator::InspectPackage(const std::string& package_dir,
 }
 
 Status Emulator::BootPackage(const std::string& package_dir) {
-    last_boot_mode_ = BootModeSettings{};
     last_boot_tls_slot0_sites_ = 0;
     last_boot_routing_ = ImportRoutingSummary{};
     last_boot_package_drive_ = PackageDriveBootRecord{};
+    // Issue #569 (review B2): resolve the four boot-mode switches before the
+    // early boot-error returns below, so a boot that fails inspection, on a
+    // non-native package or in XMem init still reports the mode the caller
+    // asked for. The title profile is not loaded yet at this point, so this
+    // pass resolves the explicit overrides, the process environment and the
+    // default, the sources available before a package has been inspected; the
+    // full resolution runs again once the profile is loaded.
+    const BootModeSettings requested_mode =
+        ResolveBootModeSettings(config_, blackwall::TitleProfile{});
+    last_boot_mode_ = requested_mode;
+    // Issue #569: the boot-wide report. It starts as BootError so an early
+    // return leaves that class, and the guard below writes it once on every
+    // path that returns; a guest fault never returns and is written by the
+    // armed crash observer instead.
+    last_boot_report_ = runtime::MakeBootReport(config_, requested_mode);
+    last_boot_report_status_ = Status::Ok();
+    g_device_lost_observed.store(false, std::memory_order_release);
+
+    using BootClock = std::chrono::steady_clock;
+    struct StageTimer {
+        runtime::BootReport* report = nullptr;
+        const char* stage = nullptr;
+        BootClock::time_point started = BootClock::now();
+        bool stopped = false;
+        StageTimer(runtime::BootReport* r, const char* s)
+            : report(r), stage(s), started(BootClock::now()) {}
+        void Stop() {
+            if (stopped) return;
+            stopped = true;
+            if (report == nullptr || stage == nullptr) return;
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     BootClock::now() - started)
+                                     .count();
+            report->stages.push_back({stage, static_cast<uint64_t>(elapsed < 0 ? 0 : elapsed)});
+        }
+        ~StageTimer() { Stop(); }
+    };
+    struct BootReportGuard {
+        bool wanted = false;
+        std::string path;
+        runtime::BootReport* report = nullptr;
+        Status* status = nullptr;
+        ~BootReportGuard() {
+            if (!wanted || report == nullptr || status == nullptr) return;
+            runtime::DisarmBootReportForFault();
+            *status = runtime::WriteBootReportJson(path, *report);
+            if (!status->ok()) {
+                std::cerr << "[Blackwall][boot-report] Boot report not written: "
+                          << status->message << "\n";
+            }
+        }
+    };
+    BootReportGuard boot_report_guard;
+    boot_report_guard.wanted = !config_.report_path.empty() && config_.report_path != "-";
+    boot_report_guard.path = config_.report_path;
+    boot_report_guard.report = &last_boot_report_;
+    boot_report_guard.status = &last_boot_report_status_;
+
     PackageInspectionReport report;
-    Status st = InspectPackage(package_dir, report);
-    if (!st.ok()) {
-        return st;
+    Status st = Status::Ok();
+    {
+        StageTimer inspect_stage(&last_boot_report_, "inspect");
+        st = InspectPackage(package_dir, report);
+        if (!st.ok()) {
+            return st;
+        }
     }
 
+    StageTimer prepare_stage(&last_boot_report_, "prepare");
     if (!report.config.IsNativeScarlett()) {
         return Status::Error(StatusCode::UnsupportedFormat,
                              "Package is not a native XboxGen9/Scarlett Game Core target");
@@ -483,6 +577,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << blackwall::runtime::kDriverCacheTrimPeriodMs << std::endl;
         }
     }
+    prepare_stage.Stop();
+    // Issue #569: the effective switches and the warm-cache statistics of the
+    // boot, recorded once the mode is resolved and the profile is published.
+    // The warm-cache measurement reads and hashes the book, so it runs only
+    // when a report was asked for (review N2).
+    last_boot_report_.switches = runtime::EffectiveBootSwitches(config_, boot_mode);
+    if (boot_report_guard.wanted) {
+        const char* pipeline_book = std::getenv("BLACKWALL_PIPELINE_BOOK");
+        last_boot_report_.warm_cache =
+            runtime::MeasureBootWarmCache(pipeline_book != nullptr ? pipeline_book : "");
+    }
 
     // Issue #620: input evidence is opt-in by environment. With
     // BLACKWALL_INPUT_EVIDENCE set to a path, the run starts from cleared
@@ -508,6 +613,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     (void)input_evidence_guard;
 
     if (in_process) {
+        StageTimer map_stage(&last_boot_report_, "map");
         // N12: the start-up trace is armed before the image is mapped, so the
         // import resolutions and the package's own opens are part of what it
         // records. With the switch off it is never armed and the mapping binds
@@ -574,6 +680,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             std::cout << "[Blackwall][loader] Bound title __XMemAllocationHooks__"
                       << " allocation hooks" << std::endl;
         }
+        map_stage.Stop();
 
         int exit_code = 0;
         Status call_st = Status::Ok();
@@ -607,6 +714,14 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // answers only its own address, and passes every other exception
         // through to the watcher and the tracer in their own order.
         runtime::InstallGuestRegProbe(static_cast<uintptr_t>(image.MappedBase()));
+        // Issue #569: a fault that reaches the last-chance filter during the
+        // guest call fills the report and writes it here. The armed copy is the
+        // report as it stands: the stages so far, the switches, the warm cache.
+        SetCrashFaultObserver(&runtime::BootReportCrashObserver);
+        if (boot_report_guard.wanted) {
+            runtime::ArmBootReportForFault(boot_report_guard.path, last_boot_report_);
+        }
+        StageTimer guest_stage(&last_boot_report_, "guest");
         // The call into the guest sits in an SEH wrapper whose filter runs on
         // the second pass, after any handler the title itself owns has had its
         // turn: a fault the guest swallows and then dies from further on still
@@ -650,6 +765,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 call_st = Status::Error(StatusCode::NotFound, "PE image has no entry point");
             }
         }
+        guest_stage.Stop();
+        runtime::DisarmBootReportForFault();
+        SetCrashFaultObserver(nullptr);
         RemoveCrashReporter();
         runtime::RemoveGuestRegProbe();
         runtime::RemoveGuestBreakpoints();
@@ -657,9 +775,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // does not prints it beside the crash report instead.
         std::cout << FormatBootTrace();
         std::cout.flush();
-        if (import_routing && !config_.report_path.empty() &&
-            config_.report_path != "-") {
-            const Status report_st = WriteRunReportJson(config_.report_path,
+        // Issue #569: the import-routing journal the old --report wrote stays
+        // available as a separate switch, --run-report.
+        if (import_routing && !config_.run_report_path.empty() &&
+            config_.run_report_path != "-") {
+            const Status report_st = WriteRunReportJson(config_.run_report_path,
                                                         image.RoutingSummary(),
                                                         image.DelayLoadImportCount(),
                                                         image.Stubs().SnapshotRecords());
@@ -667,15 +787,24 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 std::cerr << "[Blackwall][loader] Run report not written: " << report_st.message
                           << "\n";
             } else {
-                std::cout << "[Blackwall][loader] Run report written to " << config_.report_path
-                          << "\n";
+                std::cout << "[Blackwall][loader] Run report written to "
+                          << config_.run_report_path << "\n";
             }
         }
+        // Issue #569: the frame counts the shim's present schedule holds and
+        // any device removal the trap heard during the run.
+        last_boot_report_.frames = QueryShimFrameCounts();
+        if (g_device_lost_observed.load(std::memory_order_acquire)) {
+            last_boot_report_.device_lost = true;
+            last_boot_report_.device_lost_reason = "removed";
+        }
         if (!call_st.ok()) {
+            last_boot_report_.exit_class = runtime::BootExitClass::BootError;
             publish_evidence_exit_class(kRunEvidenceExitBootError);
             return call_st;
         }
         if (exit_code != 0) {
+            last_boot_report_.exit_class = runtime::BootExitClass::GuestNonZero;
             // The runner states the guest's real exit class before the shim
             // module unloads, so the evidence record cannot claim a clean exit.
             publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
@@ -689,10 +818,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                                  "In-process guest exited with non-zero code: " +
                                      std::to_string(exit_code) + " (" + hex_buf + ")");
         }
+        last_boot_report_.exit_class = runtime::BootExitClass::Clean;
         publish_evidence_exit_class(kRunEvidenceExitClean);
         return Status::Ok();
     }
 
+    StageTimer spawn_stage(&last_boot_report_, "spawn");
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -712,12 +843,14 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         SetDllDirectoryA(nullptr);
     }
     SetErrorMode(previous_error_mode);
+    spawn_stage.Stop();
     if (!created) {
         publish_evidence_exit_class(kRunEvidenceExitBootError);
         return Status::Error(StatusCode::DeviceError,
                              "CreateProcessA failed for guest executable: " + report.executable_path);
     }
 
+    StageTimer wait_stage(&last_boot_report_, "wait");
     const bool timed_out = WaitForSingleObject(pi.hProcess, 60000) == WAIT_TIMEOUT;
     if (timed_out) {
         TerminateProcess(pi.hProcess, 1);
@@ -727,13 +860,28 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    wait_stage.Stop();
 
     if (timed_out) {
+        last_boot_report_.exit_class = runtime::BootExitClass::Timeout;
         publish_evidence_exit_class(kRunEvidenceExitGuestTimeout);
         return Status::Error(StatusCode::DeviceError, "Guest process did not exit within 60 seconds and was stopped");
     }
 
     if (exit_code != 0) {
+        // Issue #569: the child's exit code is the report's evidence on this
+        // path. A device-removal code names a lost device, an exception code a
+        // guest fault, any other non-zero code a plain non-zero exit.
+        const uint32_t code = static_cast<uint32_t>(exit_code);
+        if (runtime::BootCodeNamesDeviceLost(code)) {
+            last_boot_report_.device_lost = true;
+            last_boot_report_.device_lost_reason = runtime::BootDeviceLostReasonName(code);
+            last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
+        } else if (runtime::BootCodeNamesFault(code)) {
+            runtime::ApplyBootGuestExitFault(&last_boot_report_, code);
+        } else {
+            last_boot_report_.exit_class = runtime::BootExitClass::GuestNonZero;
+        }
         publish_evidence_exit_class(kRunEvidenceExitGuestNonZero);
         char hex_buf[32] = {};
         std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(exit_code));
@@ -741,6 +889,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                              "Guest process exited with non-zero code: " +
                                  std::to_string(exit_code) + " (" + hex_buf + ")");
     }
+    last_boot_report_.exit_class = runtime::BootExitClass::Clean;
     publish_evidence_exit_class(kRunEvidenceExitClean);
     return Status::Ok();
 #else

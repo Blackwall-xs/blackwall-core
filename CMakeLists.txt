@@ -175,6 +175,7 @@ add_library(blackwall_core STATIC
     src/gpu/pso_seh_guard.cpp
     src/gpu/pso_guard_policy.cpp
     src/gpu/device_class.cpp
+    src/gpu/lift_cache.cpp
     src/gpu/pso_signature_coverage.cpp
     src/gpu/fp_state_guard.cpp
     src/gpu/present_pacing.cpp
@@ -189,6 +190,7 @@ add_library(blackwall_core STATIC
     src/io/dstorage_scheduler.cpp
     src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
+    src/runtime/boot_report.cpp
     src/runtime/xmem_alloc_hooks.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
@@ -552,6 +554,7 @@ target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
+blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)
@@ -779,6 +782,19 @@ if(WIN32)
             "$<TARGET_FILE:xgameruntime>"
             "$<TARGET_FILE_DIR:default_boot_probe>"
     )
+    # Issue #569: the faulted synthetic guest. Its exported entry writes through
+    # a null pointer at once, so a boot with --report exercises the
+    # guest-fault path of the boot report end to end.
+    add_executable(fault_probe tests/synthetic_games/fault_probe/main.cpp)
+    target_include_directories(fault_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(fault_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/fault_probe"
+    )
+    add_custom_command(TARGET fault_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/fault_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:fault_probe>/MicrosoftGame.Config"
+    )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -831,6 +847,15 @@ blackwall_add_test(test_boot_mode_defaults tests/test_boot_mode_defaults.cpp)
 blackwall_enable_warnings(test_boot_mode_defaults)
 if(WIN32)
     add_dependencies(test_boot_mode_defaults default_boot_probe d3d12_xs xgameruntime)
+endif()
+# Issue #569: the boot report JSON (blackwall.boot-report/1). Covers the report
+# builder and reader, the armed guest-fault writer, a missing or unwritable
+# report path and the clean and faulted synthetic boots through the built runner
+# with --report.
+blackwall_add_test(test_boot_report tests/test_boot_report.cpp)
+blackwall_enable_warnings(test_boot_report)
+if(WIN32)
+    add_dependencies(test_boot_report default_boot_probe fault_probe blackwall d3d12_xs xgameruntime)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -1162,6 +1187,7 @@ if(NOT WIN32)
         src/gpu/rdna2_wave.cpp
         src/gpu/rdna2_waterfall.cpp
         src/gpu/rdna2_lifter.cpp
+        src/gpu/lift_cache.cpp
         src/gpu/dxil_bitcode.cpp
         src/gpu/dxil_validator.cpp
         src/gpu/descriptor_mirror.cpp
@@ -1604,6 +1630,10 @@ blackwall_enable_warnings(test_d3d12_descriptor_mirror)
 # indices and the limit field in the lift cache key.
 blackwall_add_test(test_i531_view_heap_clamp tests/test_i531_view_heap_clamp.cpp)
 blackwall_enable_warnings(test_i531_view_heap_clamp)
+# Issue #585: translator-identity cache retirement, device ownership and the
+# stale-entry sweep.
+blackwall_add_test(test_i585_translator_cache_retirement tests/test_i585_translator_cache_retirement.cpp)
+blackwall_enable_warnings(test_i585_translator_cache_retirement)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
 blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 # Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
@@ -1622,6 +1652,7 @@ blackwall_enable_warnings_for_source(src/gpu/drawn_pso_hotset.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_seh_guard.cpp)
 blackwall_enable_warnings_for_source(src/gpu/pso_guard_policy.cpp)
 blackwall_enable_warnings_for_source(src/gpu/device_class.cpp)
+blackwall_enable_warnings_for_source(src/gpu/lift_cache.cpp)
 # i345: the state shadow and resolve table are warning-clean on their own, so
 # they opt into the strict flags even though blackwall_core as a whole does not.
 blackwall_enable_warnings_for_source(src/gpu/gpu_state_shadow.cpp)
@@ -1876,6 +1907,7 @@ set_tests_properties(
     test_d3d12x_translate
     test_f57_scoped_cache_keys
     test_i531_view_heap_clamp
+    test_i585_translator_cache_retirement
     test_playability_verifier
     test_i564_unsupported_opcode_policy
     test_mesh_shader_emulate

@@ -15,6 +15,10 @@ namespace blackwall {
 
 struct XMemHeapPlan;
 
+namespace rdna2 {
+class LiftCache;
+}
+
 struct D3D12AdapterInfo {
     std::string description;
     bool is_warp = false;
@@ -73,6 +77,20 @@ public:
     void* NativeDevice() const noexcept;
     void* NativeDevice5() const noexcept;
 
+    // Issue #585: the device's own lifted-DXIL cache. The backend owns the
+    // cache, binds it to an opaque device token, and retires every entry in
+    // Shutdown() (which the destructor also runs) with the count kept in
+    // RetiredLiftEntriesOnTeardown(). The cache stores no pointer to the
+    // device, so device teardown leaves no dangling reference.
+    //
+    // Single-threaded contract: the lazy creation on first use is not locked
+    // (unlike the D3D12.X shim's cache accessor, which holds its own mutex).
+    // Call LiftCache() from one thread, or create the cache before any worker
+    // thread can reach it; the cache it returns is itself thread safe.
+    rdna2::LiftCache& LiftCache();
+    const rdna2::LiftCache* LiftCacheIfCreated() const noexcept;
+    uint64_t RetiredLiftEntriesOnTeardown() const noexcept { return retired_lift_entries_; }
+
     // Compiles HLSL shaders via D3DCompile, renders an RGB triangle on D3D12, and reads back RGBA8.
     Status RenderTestTriangle(uint32_t width, uint32_t height, FrameBufferRgba8& out_frame);
 
@@ -84,6 +102,9 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    std::unique_ptr<rdna2::LiftCache> lift_cache_;
+    uint64_t lift_device_token_ = 0;
+    uint64_t retired_lift_entries_ = 0;
     D3D12AdapterInfo adapter_info_{};
     blackwall::gpu::ConsoleProfilePlan profile_plan_{};
     bool low_vram_guard_armed_ = false;

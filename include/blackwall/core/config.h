@@ -94,9 +94,14 @@ struct EmulatorConfig {
     // values for both.
     gpu::ShaderHeapCeiling shader_heap;
     std::string shim_directory;
-    // Post-run route and stub report. Written only when asked for explicitly:
-    // empty means no report, "-" means none as well.
+    // Issue #569: the boot report path (--report). Empty or "-" means no
+    // report. When set, one blackwall.boot-report/1 document is written on
+    // every boot exit path; an unwritable path is reported without hiding the
+    // boot result.
     std::string report_path;
+    // Post-run route and stub report (--run-report). Written only when asked
+    // for explicitly: empty means no report, "-" means none as well.
+    std::string run_report_path;
     // Issue #618: the playability run evidence record writer (--evidence-out
     // PATH, off by default). With the path empty no session is armed, the
     // runner publishes none of the evidence switches and a run writes no

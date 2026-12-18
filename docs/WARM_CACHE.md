@@ -167,3 +167,74 @@ document `blackwall.warm-cache-coverage/1` names:
 `FormatWarmCacheCoverageJson` of the verified manifest coverage to `<path>`
 beside the manifest, and prints one coverage summary line
 (`coverage=NN% (hit/recorded states, missing, corrupt, blob bytes)`).
+
+## Translator identity, cache retirement and ownership
+
+Issue #585. A lifted entry is only safe to serve while the translator that
+produced it is the one this build carries and the device that asked for it
+still owns the cache.
+
+### Translator identity
+
+`TranslatorIdentity` (`include/blackwall/gpu/lift_cache.h`, `src/gpu/lift_cache.cpp`)
+is a value: the fixed translator name (`blackwall.rdna2.dxil.lifter`) and the
+core lowering version, folded into one digest. The per-pass versions stay
+scoped inside the options digest as before (issue #204), so a pass bump still
+retires only the programs that invoke it. The identity digest is part of every
+lift key (`LiftKey::translator_digest`) and of every entry header
+(`LiftCacheEntryHeader::translator_digest`), and the on-disk format is now
+format 4. A module lifted by another identity has another key and is never
+served for this one.
+
+### Retirement and its counters
+
+`LiftCache::Stats()` exposes what was retired beside the existing counters:
+
+- `retired_entries`: in-memory entries dropped by a retirement (translator
+  identity change, device teardown or an explicit `Clear`), plus stale entry
+  files deleted by an identity sweep.
+- `retired_disk_entries`: entry files deleted from the cache directory because
+  they carry another translator identity.
+- `identity_retirements`: retirement events caused by a translator identity
+  change.
+- `device_teardowns`: retirement events caused by a device teardown.
+
+`LiftCache::ReloadTranslator(identity)` is the translator reload path. A new
+identity retires every in-memory entry, replaces the identity, and sweeps the
+cache directory of entries whose header carries another identity (each deleted
+and counted; foreign files and entries of the current identity are untouched).
+A warm-up sweep (`WarmUpFromDisk`) retires an entry of another identity the
+same way instead of loading it. `ReloadTranslator` returns how many entries
+and files it retired.
+
+### Ownership rules
+
+1. One cache, one owner: the object that constructed the cache (`D3D12Backend`
+   owns its own cache, and the D3D12.X device proxy owns the cache it creates
+   on first use). The cache holds no pointer, reference or handle to the
+   device; its binding is an opaque counter token (`LiftDeviceBinding`).
+   `D3D12Backend::LiftCache()` creates its cache lazily on first call and that
+   creation is single-threaded: create the cache before any worker thread
+   reaches it (or call it from one thread). The cache itself is thread safe.
+2. Device teardown: the owner calls `RetireForDeviceTeardown()` before the
+   device is released. Every in-memory entry is dropped and counted, the
+   binding is released and the cache becomes detached: it answers no lookup
+   and accepts no lift until it is bound to a device again. A lift that was
+   already running when the teardown landed stores nothing, and a lift that
+   was already running when a translator reload landed stores nothing either
+   (neither in memory nor on disk), so no uncounted stale entry is left
+   behind. `D3D12Backend`
+   runs this in `Shutdown()` (also from the destructor) and reports the count
+   through `RetiredLiftEntriesOnTeardown()`. The shim device proxy owns its
+   cache through a `std::unique_ptr`, so destroying the device destroys the
+   cache and every entry with it.
+3. Translator reload: `ReloadTranslator` retires entries and sweeps stale disk
+   entries as described above. No translator state is held by pointer.
+4. Destruction order: the owner destroys the cache last, after teardown has
+   retired its entries. Because no device pointer is stored, device
+   destruction leaves no dangling reference.
+
+Verified in `tests/test_i585_translator_cache_retirement.cpp` (translator
+identity change, a core version change moving the key, the stale disk sweep,
+device binding and teardown, the backend owner path, and concurrent lookups
+and lifts beside a teardown). There is no environment switch for this stage.

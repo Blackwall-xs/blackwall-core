@@ -1,0 +1,535 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#define _CRT_SECURE_NO_WARNINGS
+
+// Issue #569 - the boot-wide report under the `blackwall.boot-report/1` schema.
+//
+// The report is pure data: the runner fills a BootReport as the boot runs and
+// this module formats, writes and reads it. The JSON reader reuses the small
+// parser the diagnostic tool already ships (`blackwall::diag::Json`), so a
+// malformed document is refused by the same rules as every other document the
+// runner reads, and a member this build does not know is ignored.
+
+#include "blackwall/runtime/boot_report.h"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string_view>
+
+#include "blackwall/core/atomic_write.h"
+#include "blackwall/gpu/warm_manifest.h"
+#include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/version.hpp"
+
+namespace blackwall::runtime {
+
+namespace {
+
+std::string JsonEscape(std::string_view text) {
+    std::string out;
+    out.reserve(text.size() + 8);
+    out.push_back('"');
+    for (unsigned char ch : text) {
+        switch (ch) {
+            case '\\': out += "\\\\"; break;
+            case '"':  out += "\\\""; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(ch));
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+std::string JsonStringOrNull(const std::string& value) {
+    return value.empty() ? std::string("null") : JsonEscape(value);
+}
+
+std::string JsonBool(bool value) {
+    return value ? "true" : "false";
+}
+
+std::string JsonCount(uint64_t value) {
+    return std::to_string(static_cast<unsigned long long>(value));
+}
+
+// The armed report the crash observer writes. The observer runs on whatever
+// thread faulted and at most once per fault: the exchange of the armed flag
+// makes the second caller a no-op even if two threads fault together.
+std::string g_fault_path;
+BootReport g_fault_report;
+std::atomic<bool> g_fault_armed{false};
+
+// Fills the exit class and the fault fields of one fault. `guest` names which
+// side faulted; the address itself is never part of what is stored.
+void FillFaultFields(BootReport* report, bool guest, uint32_t code) {
+    report->exit_class = guest ? BootExitClass::GuestFault : BootExitClass::HostFault;
+    if (code == 0) {
+        report->fault_class = "none";
+        report->fault.clear();
+        report->fault_code.clear();
+        return;
+    }
+    report->fault_class = BootFaultClassName(code);
+    char hex[16] = {};
+    std::snprintf(hex, sizeof(hex), "0x%08X", code);
+    report->fault_code = hex;
+    report->fault = std::string(guest ? "guest " : "host ") + report->fault_class + " (" +
+                    report->fault_code + ")";
+}
+
+constexpr uint32_t kDxgiDeviceRemoved = 0x887A0005u;
+constexpr uint32_t kDxgiDeviceHung = 0x887A0006u;
+constexpr uint32_t kDxgiDeviceReset = 0x887A0007u;
+constexpr uint32_t kDxgiDriverInternalError = 0x887A0020u;
+
+}  // namespace
+
+const char* BootExitClassName(BootExitClass exit_class) noexcept {
+    switch (exit_class) {
+        case BootExitClass::Clean: return "clean";
+        case BootExitClass::GuestFault: return "guest-fault";
+        case BootExitClass::HostFault: return "host-fault";
+        case BootExitClass::GuestNonZero: return "guest-exit-nonzero";
+        case BootExitClass::Timeout: return "timeout";
+        case BootExitClass::BootError: return "boot-error";
+    }
+    return "boot-error";
+}
+
+bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept {
+    if (out == nullptr) return false;
+    const BootExitClass classes[] = {
+        BootExitClass::Clean,   BootExitClass::GuestFault, BootExitClass::HostFault,
+        BootExitClass::GuestNonZero, BootExitClass::Timeout, BootExitClass::BootError,
+    };
+    for (BootExitClass candidate : classes) {
+        if (name == BootExitClassName(candidate)) {
+            *out = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char* BootFaultClassName(uint32_t code) noexcept {
+    if (code == 0) return "none";
+    switch (code) {
+        case 0x80000003u: return "breakpoint";
+        case 0xC0000005u: return "access-violation";
+        case 0xC000001Du: return "illegal-instruction";
+        case 0xC00000FDu: return "stack-overflow";
+        case 0xC0000409u: return "fast-fail";
+        default: break;
+    }
+    // Any other NTSTATUS error-severity code (0xC0000000) is still a fault,
+    // just not one this build names.
+    if ((code & 0xF0000000u) == 0xC0000000u) return "other";
+    return "none";
+}
+
+bool BootCodeNamesFault(uint32_t code) noexcept {
+    return code == 0x80000003u ||
+           std::strcmp(BootFaultClassName(code), "none") != 0;
+}
+
+const char* BootDeviceLostReasonName(uint32_t hresult) noexcept {
+    switch (hresult) {
+        case 0: return "none";
+        case kDxgiDeviceRemoved: return "removed";
+        case kDxgiDeviceHung: return "hung";
+        case kDxgiDeviceReset: return "reset";
+        case kDxgiDriverInternalError: return "driver-internal-error";
+        default: return "unknown";
+    }
+}
+
+bool BootCodeNamesDeviceLost(uint32_t hresult) noexcept {
+    return hresult == kDxgiDeviceRemoved || hresult == kDxgiDeviceHung ||
+           hresult == kDxgiDeviceReset || hresult == kDxgiDriverInternalError;
+}
+
+BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
+                                   const BootModeSettings& mode) {
+    BootSwitches switches;
+    switches.headless = mode.headless;
+    switches.in_process = mode.in_process;
+    switches.import_routing = mode.import_routing;
+    switches.tls_slot0_redirect = mode.tls_slot0_redirect;
+    switches.prefer_warp = config.prefer_warp;
+    const char* gpu_backend = std::getenv("BLACKWALL_GPU_BACKEND");
+    switches.gpu_backend =
+        (gpu_backend != nullptr &&
+         (std::strcmp(gpu_backend, "vulkan") == 0 || std::strcmp(gpu_backend, "vkd3d") == 0))
+            ? "vulkan"
+            : "d3d12";
+    switches.trace = config.trace;
+    switches.boot_trace = config.boot_trace;
+    switches.stats = config.stats;
+    switches.fps_cap = config.fps_cap;
+    switches.max_frames = config.max_frames;
+    switches.force_relocate = config.force_relocate;
+    switches.xmem_mapping = config.enable_xmem_mapping;
+    switches.readiness_gate = config.enable_readiness_gate;
+    switches.shader_heap_ceiling = config.enable_shader_heap_ceiling;
+    switches.thread_placement = config.enable_thread_placement;
+    switches.cores = config.core_selection;
+    switches.reserved_cores = config.reserved_cores;
+    switches.guest_cpu_topology = config.guest_cpu_topology;
+    return switches;
+}
+
+BootReport MakeBootReport(const EmulatorConfig& config, const BootModeSettings& mode) {
+    BootReport report;
+    report.schema = kBootReportSchema;
+    report.runner_version = kVersionString;
+    report.exit_class = BootExitClass::BootError;
+    report.switches = EffectiveBootSwitches(config, mode);
+    return report;
+}
+
+void ApplyBootFault(BootReport* report, uint32_t code, uint64_t fault_address) {
+    if (report == nullptr) return;
+    const bool guest = fault_address >= kGuestBase && fault_address < kGuestLimit;
+    FillFaultFields(report, guest, code);
+}
+
+void ApplyBootGuestExitFault(BootReport* report, uint32_t code) {
+    if (report == nullptr) return;
+    FillFaultFields(report, true, code);
+}
+
+BootWarmCacheStats MeasureBootWarmCache(const std::string& book_directory) {
+    BootWarmCacheStats stats;
+    if (book_directory.empty()) return stats;
+    std::error_code ec;
+    if (!std::filesystem::exists(book_directory, ec) || ec) return stats;
+    const gpu::WarmCacheCoverageReport coverage = gpu::ComputeWarmCacheCoverage(book_directory);
+    stats.measured = true;
+    stats.recorded_states = coverage.recorded_states;
+    stats.hit_count = coverage.hit_count;
+    stats.miss_count = coverage.miss_count;
+    stats.corrupt_count = coverage.corrupt_count;
+    stats.blob_bytes = coverage.blob_bytes;
+    stats.coverage_pct = coverage.coverage_pct;
+    return stats;
+}
+
+std::string FormatBootReportJson(const BootReport& report) {
+    std::string out;
+    out.reserve(1024);
+    out += "{\n";
+    out += "  \"schema\": " + JsonEscape(report.schema) + ",\n";
+    out += "  \"runner_version\": " + JsonEscape(report.runner_version) + ",\n";
+    out += "  \"exit_class\": " + JsonEscape(BootExitClassName(report.exit_class)) + ",\n";
+    out += "  \"frames_presented\": " + JsonCount(report.frames.presented) + ",\n";
+    out += "  \"frames_refused\": " + JsonCount(report.frames.refused) + ",\n";
+    out += "  \"frames_missed\": " + JsonCount(report.frames.missed) + ",\n";
+    out += "  \"frames_late\": " + JsonCount(report.frames.late) + ",\n";
+    out += "  \"fault_class\": " + JsonEscape(report.fault_class) + ",\n";
+    out += "  \"fault\": " + JsonStringOrNull(report.fault) + ",\n";
+    out += "  \"fault_code\": " + JsonStringOrNull(report.fault_code) + ",\n";
+    out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
+    out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
+
+    char pct[32] = {};
+    std::snprintf(pct, sizeof(pct), "%.3f", report.warm_cache.coverage_pct);
+    out += "  \"warm_cache\": {\n";
+    out += "    \"measured\": " + JsonBool(report.warm_cache.measured) + ",\n";
+    out += "    \"recorded_states\": " + JsonCount(report.warm_cache.recorded_states) + ",\n";
+    out += "    \"hit_count\": " + JsonCount(report.warm_cache.hit_count) + ",\n";
+    out += "    \"miss_count\": " + JsonCount(report.warm_cache.miss_count) + ",\n";
+    out += "    \"corrupt_count\": " + JsonCount(report.warm_cache.corrupt_count) + ",\n";
+    out += "    \"blob_bytes\": " + JsonCount(report.warm_cache.blob_bytes) + ",\n";
+    out += "    \"coverage_pct\": ";
+    out += pct;
+    out += "\n";
+    out += "  },\n";
+
+    out += "  \"stages\": [";
+    if (!report.stages.empty()) {
+        out += "\n";
+        for (size_t i = 0; i < report.stages.size(); ++i) {
+            out += "    {\n";
+            out += "      \"stage\": " + JsonEscape(report.stages[i].stage) + ",\n";
+            out += "      \"ms\": " + JsonCount(report.stages[i].ms) + "\n";
+            out += "    }";
+            out += (i + 1 < report.stages.size()) ? ",\n" : "\n";
+        }
+        out += "  ";
+    }
+    out += "],\n";
+
+    const BootSwitches& sw = report.switches;
+    out += "  \"switches\": {\n";
+    out += "    \"headless\": " + JsonBool(sw.headless) + ",\n";
+    out += "    \"in_process\": " + JsonBool(sw.in_process) + ",\n";
+    out += "    \"import_routing\": " + JsonBool(sw.import_routing) + ",\n";
+    out += "    \"tls_slot0_redirect\": " + JsonBool(sw.tls_slot0_redirect) + ",\n";
+    out += "    \"prefer_warp\": " + JsonBool(sw.prefer_warp) + ",\n";
+    out += "    \"gpu_backend\": " + JsonEscape(sw.gpu_backend) + ",\n";
+    out += "    \"trace\": " + JsonBool(sw.trace) + ",\n";
+    out += "    \"boot_trace\": " + JsonBool(sw.boot_trace) + ",\n";
+    out += "    \"stats\": " + JsonBool(sw.stats) + ",\n";
+    out += "    \"fps_cap\": " + std::to_string(sw.fps_cap) + ",\n";
+    out += "    \"max_frames\": " + std::to_string(sw.max_frames) + ",\n";
+    out += "    \"force_relocate\": " + JsonBool(sw.force_relocate) + ",\n";
+    out += "    \"xmem_mapping\": " + JsonBool(sw.xmem_mapping) + ",\n";
+    out += "    \"readiness_gate\": " + JsonBool(sw.readiness_gate) + ",\n";
+    out += "    \"shader_heap_ceiling\": " + JsonBool(sw.shader_heap_ceiling) + ",\n";
+    out += "    \"thread_placement\": " + JsonBool(sw.thread_placement) + ",\n";
+    out += "    \"cores\": " + JsonEscape(sw.cores) + ",\n";
+    out += "    \"reserved_cores\": " + JsonEscape(sw.reserved_cores) + ",\n";
+    out += "    \"guest_cpu_topology\": " + JsonEscape(sw.guest_cpu_topology) + "\n";
+    out += "  }\n";
+    out += "}\n";
+    return out;
+}
+
+Status WriteBootReportJson(const std::string& path, const BootReport& report) {
+    if (path.empty()) {
+        return Status::Error(StatusCode::InvalidArgument, "Boot report path is empty");
+    }
+    const std::string text = FormatBootReportJson(report);
+    // Review N1: written beside the target and replaced under the retry policy
+    // every other persisted document uses, so a reader racing the write sees
+    // the previous complete document or the new one, never a torn one.
+    const AtomicWriteOutcome outcome =
+        WriteFileAtomicWithRetry(path, text.data(), text.size());
+    if (!outcome.ok) {
+        if (outcome.attempts == 0) {
+            return Status::Error(StatusCode::IoError,
+                                 "Cannot open boot report for writing: " + path);
+        }
+        return Status::Error(StatusCode::IoError, "Failed while writing boot report: " + path);
+    }
+    return Status::Ok();
+}
+
+bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* error) {
+    std::string local_error;
+    std::string* err = error != nullptr ? error : &local_error;
+    err->clear();
+    if (out == nullptr) {
+        *err = "no destination for the boot report";
+        return false;
+    }
+    diag::Json doc;
+    if (!diag::Json::Parse(text, &doc, err)) return false;
+    if (doc.type != diag::Json::Type::kObject) {
+        *err = "boot report is not a JSON object";
+        return false;
+    }
+    const diag::Json* schema = doc.Find("schema");
+    if (schema == nullptr || schema->type != diag::Json::Type::kString) {
+        *err = std::string("unknown boot report schema tag: no string \"schema\" (expected \"") +
+               kBootReportSchema + "\")";
+        return false;
+    }
+    if (schema->text != kBootReportSchema) {
+        *err = "unknown boot report schema tag \"" + schema->text + "\" (expected \"" +
+               kBootReportSchema + "\")";
+        return false;
+    }
+
+    BootReport report;
+    report.schema = schema->text;
+
+    const diag::Json* exit_class = doc.Find("exit_class");
+    if (exit_class == nullptr || exit_class->type != diag::Json::Type::kString) {
+        *err = "boot report has no string \"exit_class\"";
+        return false;
+    }
+    if (!BootExitClassFromName(exit_class->text, &report.exit_class)) {
+        *err = "unknown boot report exit class \"" + exit_class->text + "\"";
+        return false;
+    }
+
+    auto read_string = [&](const diag::Json* object, const char* key,
+                           std::string* target) -> bool {
+        const diag::Json* value = object->Find(key);
+        if (value == nullptr || value->type == diag::Json::Type::kNull) return true;
+        if (value->type != diag::Json::Type::kString) {
+            *err = std::string("boot report member \"") + key + "\" is not a string";
+            return false;
+        }
+        *target = value->text;
+        return true;
+    };
+    auto read_bool = [&](const diag::Json* object, const char* key, bool* target) -> bool {
+        const diag::Json* value = object->Find(key);
+        if (value == nullptr) return true;
+        if (value->type != diag::Json::Type::kBool) {
+            *err = std::string("boot report member \"") + key + "\" is not a bool";
+            return false;
+        }
+        *target = value->boolean;
+        return true;
+    };
+    auto read_count = [&](const diag::Json* object, const char* key, uint64_t* target) -> bool {
+        const diag::Json* value = object->Find(key);
+        if (value == nullptr) return true;
+        if (value->type != diag::Json::Type::kNumber || !std::isfinite(value->number) ||
+            value->number < 0.0 || std::floor(value->number) != value->number) {
+            *err = std::string("boot report member \"") + key +
+                   "\" is not a whole non-negative number";
+            return false;
+        }
+        // Review N3: refuse a count outside the exact double-integer range
+        // instead of casting an out-of-range double to uint64_t.
+        if (value->number > 9007199254740991.0) {
+            *err = std::string("boot report member \"") + key + "\" is out of range";
+            return false;
+        }
+        *target = static_cast<uint64_t>(value->number);
+        return true;
+    };
+
+    if (!read_string(&doc, "runner_version", &report.runner_version)) return false;
+    if (!read_count(&doc, "frames_presented", &report.frames.presented)) return false;
+    if (!read_count(&doc, "frames_refused", &report.frames.refused)) return false;
+    if (!read_count(&doc, "frames_missed", &report.frames.missed)) return false;
+    if (!read_count(&doc, "frames_late", &report.frames.late)) return false;
+    if (!read_string(&doc, "fault_class", &report.fault_class)) return false;
+    if (!read_string(&doc, "fault", &report.fault)) return false;
+    if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
+    if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
+    if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
+
+    const diag::Json* warm = doc.Find("warm_cache");
+    if (warm != nullptr) {
+        if (warm->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"warm_cache\" is not an object";
+            return false;
+        }
+        if (!read_bool(warm, "measured", &report.warm_cache.measured)) return false;
+        if (!read_count(warm, "recorded_states", &report.warm_cache.recorded_states)) return false;
+        if (!read_count(warm, "hit_count", &report.warm_cache.hit_count)) return false;
+        if (!read_count(warm, "miss_count", &report.warm_cache.miss_count)) return false;
+        if (!read_count(warm, "corrupt_count", &report.warm_cache.corrupt_count)) return false;
+        if (!read_count(warm, "blob_bytes", &report.warm_cache.blob_bytes)) return false;
+        const diag::Json* pct = warm->Find("coverage_pct");
+        if (pct != nullptr) {
+            if (pct->type != diag::Json::Type::kNumber || !std::isfinite(pct->number)) {
+                *err = "boot report member \"coverage_pct\" is not a number";
+                return false;
+            }
+            report.warm_cache.coverage_pct = pct->number;
+        }
+    }
+
+    const diag::Json* stages = doc.Find("stages");
+    if (stages != nullptr) {
+        if (stages->type != diag::Json::Type::kArray) {
+            *err = "boot report member \"stages\" is not an array";
+            return false;
+        }
+        for (const diag::Json& entry : stages->array) {
+            if (entry.type != diag::Json::Type::kObject) {
+                *err = "a \"stages\" entry is not an object";
+                return false;
+            }
+            const diag::Json* name = entry.Find("stage");
+            if (name == nullptr || name->type != diag::Json::Type::kString) {
+                *err = "a \"stages\" entry has no string \"stage\"";
+                return false;
+            }
+            BootStageTiming timing;
+            timing.stage = name->text;
+            if (!read_count(&entry, "ms", &timing.ms)) return false;
+            report.stages.push_back(timing);
+        }
+    }
+
+    const diag::Json* switches = doc.Find("switches");
+    if (switches != nullptr) {
+        if (switches->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"switches\" is not an object";
+            return false;
+        }
+        BootSwitches& sw = report.switches;
+        if (!read_bool(switches, "headless", &sw.headless)) return false;
+        if (!read_bool(switches, "in_process", &sw.in_process)) return false;
+        if (!read_bool(switches, "import_routing", &sw.import_routing)) return false;
+        if (!read_bool(switches, "tls_slot0_redirect", &sw.tls_slot0_redirect)) return false;
+        if (!read_bool(switches, "prefer_warp", &sw.prefer_warp)) return false;
+        if (!read_string(switches, "gpu_backend", &sw.gpu_backend)) return false;
+        if (!read_bool(switches, "trace", &sw.trace)) return false;
+        if (!read_bool(switches, "boot_trace", &sw.boot_trace)) return false;
+        if (!read_bool(switches, "stats", &sw.stats)) return false;
+        if (!read_bool(switches, "force_relocate", &sw.force_relocate)) return false;
+        if (!read_bool(switches, "xmem_mapping", &sw.xmem_mapping)) return false;
+        if (!read_bool(switches, "readiness_gate", &sw.readiness_gate)) return false;
+        if (!read_bool(switches, "shader_heap_ceiling", &sw.shader_heap_ceiling)) return false;
+        if (!read_bool(switches, "thread_placement", &sw.thread_placement)) return false;
+        if (!read_string(switches, "cores", &sw.cores)) return false;
+        if (!read_string(switches, "reserved_cores", &sw.reserved_cores)) return false;
+        if (!read_string(switches, "guest_cpu_topology", &sw.guest_cpu_topology)) return false;
+
+        const diag::Json* fps = switches->Find("fps_cap");
+        if (fps != nullptr) {
+            if (fps->type != diag::Json::Type::kNumber || !std::isfinite(fps->number) ||
+                std::floor(fps->number) != fps->number || fps->number < -2147483648.0 ||
+                fps->number > 2147483647.0) {
+                *err = "boot report member \"fps_cap\" is not a whole 32-bit number";
+                return false;
+            }
+            sw.fps_cap = static_cast<int32_t>(fps->number);
+        }
+        uint64_t max_frames = sw.max_frames;
+        if (!read_count(switches, "max_frames", &max_frames)) return false;
+        if (max_frames > 4294967295ull) {
+            *err = "boot report member \"max_frames\" is out of range";
+            return false;
+        }
+        sw.max_frames = static_cast<uint32_t>(max_frames);
+    }
+
+    *out = report;
+    return true;
+}
+
+void ArmBootReportForFault(const std::string& path, const BootReport& pending) {
+    if (path.empty() || path == "-") {
+        DisarmBootReportForFault();
+        return;
+    }
+    g_fault_path = path;
+    g_fault_report = pending;
+    g_fault_armed.store(true, std::memory_order_release);
+}
+
+void DisarmBootReportForFault() {
+    g_fault_armed.store(false, std::memory_order_release);
+}
+
+bool BootReportArmedForFault() noexcept {
+    return g_fault_armed.load(std::memory_order_acquire);
+}
+
+void BootReportCrashObserver(const CrashFaultInfo& info) {
+    if (!g_fault_armed.exchange(false, std::memory_order_acq_rel)) return;
+    BootReport report = g_fault_report;
+    ApplyBootFault(&report, info.code, info.fault_address);
+    (void)WriteBootReportJson(g_fault_path, report);
+}
+
+}  // namespace blackwall::runtime
