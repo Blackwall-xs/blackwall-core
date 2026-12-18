@@ -8,6 +8,8 @@ A row marked "exact `1`" accepts only that spelling: an absent, empty or other v
 
 The default boot mode is the named `interactive` mode: in-process mapping, import routing, TLS slot-0 redirect and a visible window. `--mode child` selects the child-process path and fixes all four boot-mode switches to their child defaults; `--child-process` and `--no-in-process` turn off only in-process mapping, so import routing, the TLS slot-0 redirect and the window keep the interactive defaults unless their own flags or profile keys say otherwise. The four boot-mode profile keys are `in_process`, `import_routing`, `tls_slot0_redirect` and `headless`, and their precedence is explicit CLI flag > existing environment value > profile key > interactive default. Explicit CLI flags override both the mode and the profile.
 
+Title profiles are versioned (issue #588). The optional `version` key accepts `1` (current) and `0` (legacy unversioned, which is also the value when the key is absent); both accepted versions are validated against the version 1 key set, so an older accepted file takes the same key precedence as a version 1 file: explicit CLI flag > existing environment value > profile key > default. An unknown version, an unknown key or a duplicate key is refused with a clear error and the boot does not start. The safe-mode profile key is `safe_mode`.
+
 ## Runner switches
 
 | Name | Default | Effect | Where read |
@@ -119,6 +121,7 @@ The default boot mode is the named `interactive` mode: in-process mapping, impor
 | `BLACKWALL_RESIDENCY_HEARTBEAT_MS` | 50 (ceiling 1000) | Heartbeat slice length in milliseconds when `BLACKWALL_RESIDENCY_HEARTBEAT=1`; plain positive decimal only, invalid or zero keeps 50, above the ceiling capped at 1000. | `src/gpu/fence_wait.cpp` |
 | `BLACKWALL_ROOT_BINDING_PROMOTION` | on | Opt-out: only the exact value `0` turns root-binding promotion off; absent, empty or any other value leaves it on. | `src/gpu/root_binding.cpp` (question in `include/blackwall/gpu/root_binding.h`) |
 | `BLACKWALL_RT_DUMP` | unset (off) | Ray-tracing output path prefix published from `--rt-dump`; read by the rt_showcase and scarlett_arena synthetic titles. | published by `src/runtime/emulator.cpp`; read by `tests/synthetic_games/rt_showcase/main.cpp` and `tests/synthetic_games/scarlett_arena/main.cpp` |
+| `BLACKWALL_SAFE_MODE` | off | The runner safe-mode switch, read through the `safe_mode` title profile key, the `BLACKWALL_SAFE_MODE` environment value or the `--safe-mode`/`--no-safe-mode` flags. `1`, `true`, `on` or `yes` (case-insensitive) selects on; `0`, `false`, `off` or `no` selects off; an empty or unrecognised value falls through to the profile key and then the default (off). Precedence: explicit CLI flag > environment > profile key `safe_mode` > off. When on, the runner publishes `1` and writes `0` to every switch in the safe-mode set listed below before the shim or guest starts, so an inherited value cannot re-enable a disabled mechanism; when off only `0` is written and no mechanism switch is touched. | `src/runtime/safe_mode.cpp`, `src/runtime/title_profile.cpp`, `src/runtime/emulator.cpp`, `src/main.cpp` (name in `include/blackwall/runtime/safe_mode.h`) |
 | `BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS` | unset (off) | Test hook for the save crash-safety test: a plain positive decimal N stops an update after N blobs are staged, before any replace and with the staged files left beside their destinations, answering `E_ABORT`; unset, zero or an unparseable value runs the update to completion. | `src/shims/xgameruntime_shim.cpp` |
 | `BLACKWALL_SAVE_QUOTA_BYTES` | 268435456 (256 MiB) | Per-provider save quota in bytes, read when a provider opens; a plain positive decimal overrides the 256 MiB default, and unset, zero or an unparseable value keeps it. | `src/shims/xgameruntime_shim.cpp` |
 | `BLACKWALL_SAVE_ROOT` | `%LOCALAPPDATA%\Blackwall\saves\<user-id>\<configuration-id>` (saves), `%LOCALAPPDATA%\Blackwall\pls\<user-id>` (PLS) | Explicit root for save files. When set, saves go under `<root>\<configuration-id>` and persistent local storage under `<root>\pls`, and no legacy migration runs. When unset, saves go under `%LOCALAPPDATA%\Blackwall\saves\<user-id>\<configuration-id>` and persistent local storage under `%LOCALAPPDATA%\Blackwall\pls\<user-id>`, where `<user-id>` is the requesting user's XUID (the default signed-in user for PLS) as 16 lowercase hex digits. The first open copies the legacy `%TEMP%\blackwall_saves\<configuration-id>` (or `%TEMP%\blackwall_pls`) tree into the new root, copy only, leaving the old tree in place, and writes a `<root>.blackwall-migrated` marker beside the destination so later opens copy nothing. The save quota and the PLS space query read the filesystem and report real usage and free space. | `src/shims/xgameruntime_shim.cpp`, `src/shims/xgr_api_tables.cpp`, `src/runtime/save_roots.cpp` |
@@ -213,3 +216,33 @@ Cache-affecting runner switches:
 - `BLACKWALL_RDNA2_CLASS`
 - `BLACKWALL_SHADER_OVERRIDE_DIR`
 - `BLACKWALL_UNSUPPORTED_OPCODE_POLICY`
+
+## Safe-mode set
+
+With `BLACKWALL_SAFE_MODE` on (the `safe_mode` title profile key, the
+environment value or `--safe-mode`), the runner writes `0` to each of these
+risky class B mechanisms before the shim or the guest starts. The list is the
+single documented set: `tests/test_i588_safe_mode_profile` reads these bullets
+and `SafeModeDisabledSwitches()` in
+[`include/blackwall/runtime/safe_mode.h`](../include/blackwall/runtime/safe_mode.h)
+and fails when the two drift apart. With safe mode off no mechanism switch is
+touched.
+
+- `BLACKWALL_COMMIT_VALVE`
+- `BLACKWALL_CONSOLE_RESERVATION`
+- `BLACKWALL_D3D12X_FORMAT_PARITY`
+- `BLACKWALL_D3D12X_TRANSLATE`
+- `BLACKWALL_DESCRIPTOR_MIRROR`
+- `BLACKWALL_GPU_DIFF`
+- `BLACKWALL_GPU_UPLOAD`
+- `BLACKWALL_GPUVA_FAULTS`
+- `BLACKWALL_PSO_BLOB_CACHE`
+- `BLACKWALL_ROOT_BINDING_PROMOTION`
+- `BLACKWALL_SHADER_HEAP_CEILING`
+- `BLACKWALL_SHADOW_BUFFERS`
+- `BLACKWALL_SPILL_ARENA`
+- `BLACKWALL_SPLIT_SUBMISSIONS`
+- `BLACKWALL_TEXTURE_DETILE`
+- `BLACKWALL_UAV_WRITEBACK`
+- `BLACKWALL_VRAM_SLABS`
+- `BLACKWALL_XMEM_OPEN_HEAP`

@@ -55,7 +55,7 @@ void PrintUsage() {
               << "    BLACKWALL_XAUDIO2_SILENT=1, BLACKWALL_GPU_SKIP_DISPATCH=1) and writes a\n"
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
               << "    rendered, naming which toggle changes the failure mode.\n"
-              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--safe-mode|--no-safe-mode] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
               << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
               << "      slot-0 redirection and a visible window. Explicit flags override the\n"
               << "      profile; --mode child (or --child-process) selects the child-process path.\n"
@@ -112,10 +112,15 @@ void PrintUsage() {
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
     << "      frame_rate, hdr10, present_vsync, guest_cpu_topology, in_process,\n"
-    << "      import_routing, tls_slot0_redirect, headless, package_drive and\n"
-    << "      require_drive. CLI flags and\n"
-    << "      environment\n"
-    << "      variables take precedence over profile values.\n"
+    << "      import_routing, tls_slot0_redirect, headless, package_drive,\n"
+    << "      require_drive and safe_mode. The profile carries an optional schema\n"
+    << "      version key (1 current, 0 legacy unversioned, both accepted); an\n"
+    << "      unknown version, unknown key or duplicate key is refused. CLI flags\n"
+    << "      and environment variables take precedence over profile values.\n"
+    << "    --safe-mode turns off the enumerated risky class B mechanisms listed\n"
+    << "      in docs/ENV_SWITCHES.md (safe-mode set); --no-safe-mode turns the\n"
+    << "      switch back off. Precedence: explicit flag > BLACKWALL_SAFE_MODE >\n"
+    << "      profile key safe_mode > off.\n"
     << "  blackwall --diag-mcp\n"
               << "    serves the built-in diagnostic tool on stdin/stdout: JSON-RPC 2.0, one\n"
               << "    request per line, one response per line. Tools: boot_trace_scan, symbolize,\n"
@@ -792,6 +797,10 @@ int main(int argc, char** argv) {
                 cfg.package_drive = letter;
             } else if (arg == "--require-drive") {
                 cfg.require_package_drive = true;
+            } else if (arg == "--safe-mode") {
+                cfg.safe_mode = true;
+            } else if (arg == "--no-safe-mode") {
+                cfg.safe_mode = false;
             } else if (arg == "--profile" && i + 1 < argc) {
                 cfg.profile_path = argv[++i];
             } else if (arg == "--report") {
