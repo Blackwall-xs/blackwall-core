@@ -82,6 +82,10 @@ enable_testing()
 # per-function target attribute in xma2_avx2.cpp.
 if(MSVC)
     set_source_files_properties(src/shims/xma2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/gpu/coherence.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Clang with MSVC headers needs -mavx2
+    set_source_files_properties(src/gpu/coherence.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
 endif()
 
 # Core emulator static library
@@ -170,6 +174,7 @@ add_library(blackwall_core STATIC
     src/gpu/warm_manifest.cpp
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
+    src/gpu/placed_shadow_slab_allocator.cpp
     src/gpu/texture_stream_pressure.cpp
     src/gpu/texture_pressure_wiring.cpp
     src/gpu/drawn_pso_hotset.cpp
@@ -1097,6 +1102,13 @@ blackwall_enable_warnings(test_f55_copyqueue_async_alias_writewatch)
 # take no host call, so the whole test runs wherever the library builds.
 blackwall_add_test(test_f80_hierarchical_writewatch tests/test_f80_hierarchical_writewatch.cpp)
 blackwall_enable_warnings(test_f80_hierarchical_writewatch)
+# Issue #682: the placed shadow slab sub-allocator (16 MiB slabs, first-fit
+# free blocks with coalescing, the retention cap and the StandaloneCommit
+# fallback). Device-free and portable, so the test runs wherever the library
+# builds.
+blackwall_add_test(test_placed_shadow_slab_allocator tests/test_placed_shadow_slab_allocator.cpp)
+set_tests_properties(test_placed_shadow_slab_allocator PROPERTIES LABELS "win32;cpu")
+blackwall_enable_warnings(test_placed_shadow_slab_allocator)
 # Issue #404: the 3-level 64 KiB PageBits radix table, the 16-slot committed
 # region cache and its epoch invalidation, the 32-way sharded page registry, the
 # 16-way sharded counters and indices and the bounded background release queue.
@@ -1161,6 +1173,7 @@ blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
 # the in-place update guard and the stream pager are portable decisions over
 # plain values, warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/texture_stream_pressure.cpp)
+blackwall_enable_warnings_for_source(src/gpu/placed_shadow_slab_allocator.cpp)
 blackwall_enable_warnings_for_source(src/gpu/texture_pressure_wiring.cpp)
 if(NOT WIN32)
     # The runner target is Windows-only, but the mapping engine and its tests

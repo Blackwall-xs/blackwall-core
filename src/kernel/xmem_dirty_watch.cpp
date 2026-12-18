@@ -207,11 +207,21 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
     // Protected first, recorded second: a page that cannot be protected never
     // becomes an entry, and an entry is never left on an unprotected page. A
     // failure rolls the whole call back - the pages every shard already
-    // protected go back to the protection they had, and no entry is recorded.
+    // protected go back to the protection they had, and the entry is erased
+    // for every page this call inserted.
+    //
+    // An already-watched page keeps the entry it had: Watch does not replace
+    // its token, index, original_protection or dirty flag, so a successful
+    // Watch over a page watched earlier leaves that earlier watch intact and
+    // owns only the pages that had no entry yet. Rollback therefore erases
+    // only the entries this call inserted (DonePage::inserted); a pre-existing
+    // entry keeps its metadata and the page goes back to the protection it
+    // already had (read-only), so its earlier watch keeps working.
     struct DonePage {
         uint32_t shard_index;
         uintptr_t page;
         DWORD previous_protection;
+        bool inserted;
     };
     std::vector<DonePage> done;
     done.reserve((last - first) / kWatchPageBytes);
@@ -225,8 +235,16 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
             DWORD previous = 0;
             if (!VirtualProtect(reinterpret_cast<void*>(page), kWatchPageBytes, PAGE_READONLY, &previous)) {
                 // Roll back every page this call already protected: restore its
-                // protection and erase the WatchedPage entry each shard recorded,
-                // across shards 0..shard_index, taking each affected shard's lock.
+                // protection and erase the WatchedPage entry only when this call
+                // inserted it, across shards 0..shard_index, taking each affected
+                // shard's lock.
+                //
+                // Lock-order invariant: `done` is grouped by non-decreasing shard
+                // index because the outer loop walks the shards in order, so the
+                // failing shard's mutex (held above) is always the highest one
+                // and the earlier shards are taken one at a time in ascending
+                // order. No other path holds more than one shard mutex, so no two
+                // calls can wait on each other in opposite order.
                 uint32_t locked_shard = kWatchShardCount;
                 for (const auto& done_page : done) {
                     if (done_page.shard_index != locked_shard) {
@@ -240,9 +258,16 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                     }
                     WatchShard& done_shard = WatchShards()[done_page.shard_index];
                     DWORD ignored = 0;
-                    VirtualProtect(reinterpret_cast<void*>(done_page.page), kWatchPageBytes,
-                                   done_page.previous_protection, &ignored);
-                    done_shard.pages.erase(done_page.page);
+                    if (!VirtualProtect(reinterpret_cast<void*>(done_page.page), kWatchPageBytes,
+                                        done_page.previous_protection, &ignored)) {
+                        // A rollback that cannot restore a page is as visible as
+                        // the protection failure that started it.
+                        PageFailures().fetch_add(1, std::memory_order_relaxed);
+                    }
+                    if (done_page.inserted) {
+                        done_shard.pages.erase(done_page.page);
+                        done_shard.dirty.Clear(static_cast<uint64_t>(done_page.page));
+                    }
                 }
                 if (locked_shard != kWatchShardCount && locked_shard != shard_index) {
                     WatchShards()[locked_shard].mutex.unlock();
@@ -250,13 +275,18 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                 PageFailures().fetch_add(1, std::memory_order_relaxed);
                 return Status::Error(StatusCode::DeviceError, "A page of the watched range could not be protected");
             }
-            done.emplace_back(DonePage{shard_index, page, previous});
-            WatchedPage& entry = shard.pages[page];
-            entry.token = token;
-            entry.index = index;
-            entry.original_protection = previous;
-            entry.dirty = false;
-            shard.dirty.Clear(static_cast<uint64_t>(page));
+            bool inserted = false;
+            if (shard.pages.find(page) == shard.pages.end()) {
+                WatchedPage entry;
+                entry.token = token;
+                entry.index = index;
+                entry.original_protection = previous;
+                entry.dirty = false;
+                shard.pages.emplace(page, entry);
+                shard.dirty.Clear(static_cast<uint64_t>(page));
+                inserted = true;
+            }
+            done.emplace_back(DonePage{shard_index, page, previous, inserted});
         }
     }
     // The watched pages just went read-only under every thread's feet.
@@ -276,8 +306,18 @@ void XMemDirtyPageWatch::Unwatch(void* address, size_t bytes) noexcept {
     if (!address || bytes == 0) {
         return;
     }
-    const uintptr_t first = PageBase(reinterpret_cast<uintptr_t>(address));
-    const uintptr_t last = PageBase(reinterpret_cast<uintptr_t>(address) + bytes - 1) + kWatchPageBytes;
+    const uintptr_t address_value = reinterpret_cast<uintptr_t>(address);
+    // The same wraparound guards as Watch: a range whose last byte wraps past
+    // the top of the address space, or whose page span collapses past the top
+    // page, names no valid pages and is ignored.
+    if (bytes - 1 > UINTPTR_MAX - address_value) {
+        return;
+    }
+    const uintptr_t first = PageBase(address_value);
+    const uintptr_t last = PageBase(address_value + bytes - 1) + kWatchPageBytes;
+    if (last <= first) {
+        return;
+    }
     // The pages of the range are grouped by shard, so each shard's lock is
     // taken once and only over its own pages.
     std::array<std::vector<uintptr_t>, kWatchShardCount> per_shard;
