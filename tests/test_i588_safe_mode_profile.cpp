@@ -331,10 +331,20 @@ ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>&
 // ResolveSafeMode and PublishSafeModeEnvironment.
 void TestProfileClassBKeysYieldToSafeMode() {
     const std::string profile_path = TempPath("blackwall_i750_classb_profile.json");
+    // The class B switches outnumber kSafeModeNames, so clear every one of them
+    // before each phase; a value left by an earlier test would win over the
+    // profile publication and hide a broken override.
+    auto clear_class_b = []() {
+        for (const blackwall::ClassBProfileKey& key : blackwall::ClassBProfileKeys()) {
+            SetEnvironmentVariableA(key.env_switch, nullptr);
+            _putenv_s(key.env_switch, "");
+        }
+    };
 
     // Safe mode on: the profile arms the switches as 1, then safe mode writes
     // 0 to every switch in its disabled set.
     ClearEnvironment();
+    clear_class_b();
     WriteText(profile_path, R"({"version": 1, "safe_mode": true,
   "d3d12x_extended_slots": true, "d3d12x_format_parity": true,
   "d3d12x_translate": true, "descriptor_mirror": true,
@@ -368,6 +378,7 @@ void TestProfileClassBKeysYieldToSafeMode() {
     // Control: safe mode off writes only the state variable, so the profile
     // arming stands.
     ClearEnvironment();
+    clear_class_b();
     WriteText(profile_path, R"({"version": 1, "safe_mode": false,
   "d3d12x_translate": true, "descriptor_mirror": true})");
     blackwall::TitleProfile plain_profile;
