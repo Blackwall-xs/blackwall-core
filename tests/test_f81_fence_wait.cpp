@@ -233,8 +233,9 @@ int main() {
         FakeFence fence;
         fence.signal_on_slice = 5;
         struct FailsOnThird {
-            static FenceSliceResult Poll(void* context) {
+            static FenceSliceResult Poll(void* context, uint32_t slice_ms) {
                 auto* state = static_cast<FakeFence*>(context);
+                state->slice_requests.push_back(slice_ms);
                 return state->slice_requests.size() >= 2 ? FenceSliceResult::Failed
                                                          : FenceSliceResult::Timeout;
             }
