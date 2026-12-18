@@ -167,14 +167,23 @@ Status Emulator::InspectPackage(const std::string& package_dir,
 }
 
 Status Emulator::BootPackage(const std::string& package_dir) {
-    last_boot_mode_ = BootModeSettings{};
     last_boot_tls_slot0_sites_ = 0;
     last_boot_routing_ = ImportRoutingSummary{};
+    // Issue #569 (review B2): resolve the four boot-mode switches before the
+    // early boot-error returns below, so a boot that fails inspection, on a
+    // non-native package or in XMem init still reports the mode the caller
+    // asked for. The title profile is not loaded yet at this point, so this
+    // pass resolves the explicit overrides, the process environment and the
+    // default, the sources available before a package has been inspected; the
+    // full resolution runs again once the profile is loaded.
+    const BootModeSettings requested_mode =
+        ResolveBootModeSettings(config_, blackwall::TitleProfile{});
+    last_boot_mode_ = requested_mode;
     // Issue #569: the boot-wide report. It starts as BootError so an early
     // return leaves that class, and the guard below writes it once on every
     // path that returns; a guest fault never returns and is written by the
     // armed crash observer instead.
-    last_boot_report_ = runtime::MakeBootReport(config_, BootModeSettings{});
+    last_boot_report_ = runtime::MakeBootReport(config_, requested_mode);
     last_boot_report_status_ = Status::Ok();
     g_device_lost_observed.store(false, std::memory_order_release);
 
@@ -465,8 +474,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     prepare_stage.Stop();
     // Issue #569: the effective switches and the warm-cache statistics of the
     // boot, recorded once the mode is resolved and the profile is published.
+    // The warm-cache measurement reads and hashes the book, so it runs only
+    // when a report was asked for (review N2).
     last_boot_report_.switches = runtime::EffectiveBootSwitches(config_, boot_mode);
-    {
+    if (boot_report_guard.wanted) {
         const char* pipeline_book = std::getenv("BLACKWALL_PIPELINE_BOOK");
         last_boot_report_.warm_cache =
             runtime::MeasureBootWarmCache(pipeline_book != nullptr ? pipeline_book : "");

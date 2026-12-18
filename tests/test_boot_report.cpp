@@ -228,6 +228,13 @@ void TestReaderRefusesUnknownSchemaAndToleratesFutureMembers() {
         ReplaceOnce(json, "\"exit_class\": \"clean\"", "\"exit_class\": \"invented\"");
     SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(unknown_exit, &parsed, &error));
     SX_REQUIRE(Contains(error, "exit class"));
+
+    // A count outside the exact double-integer range is refused, not cast.
+    const std::string huge_count =
+        ReplaceOnce(json, "\"frames_presented\": 2", "\"frames_presented\": 1e300");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(huge_count, &parsed, &error));
+    SX_REQUIRE(Contains(error, "frames_presented"));
+    SX_REQUIRE(Contains(error, "out of range"));
 }
 
 void TestFaultedSyntheticGuest() {
@@ -356,6 +363,58 @@ ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>&
 }
 
 std::string RunnerExe() { return BuildPath("blackwall.exe"); }
+
+void TestBootErrorReportCarriesRequestedSwitches() {
+    // Review B2: a boot that fails before the mode is resolved still reports
+    // the switches the caller requested (--mode child: headless, child process,
+    // no import routing, no TLS slot-0 redirect), not the interactive defaults.
+    const std::string report_path = TempPath("blackwall_boot_report_runner_boot_error.json");
+    const std::string log_path = TempPath("blackwall_boot_report_runner_boot_error.log");
+    std::remove(report_path.c_str());
+    const std::string missing_package =
+        (std::filesystem::path(TempPath("blackwall_boot_report_no_such_package"))).string();
+    const ProcessResult failed = RunProcess(
+        RunnerExe(),
+        {"boot", missing_package, "--mode", "child", "--warp", "--report", report_path},
+        log_path);
+    SX_REQUIRE(failed.started);
+    SX_REQUIRE(failed.exit_code == 1);
+    const std::string text = ReadText(report_path);
+    BootReport report;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+    SX_REQUIRE(report.exit_class == BootExitClass::BootError);
+    SX_REQUIRE(report.switches.headless);
+    SX_REQUIRE(!report.switches.in_process);
+    SX_REQUIRE(!report.switches.import_routing);
+    SX_REQUIRE(!report.switches.tls_slot0_redirect);
+    SX_REQUIRE(report.switches.prefer_warp);
+    SX_REQUIRE(!Contains(text, "no_such_package"));
+    std::remove(report_path.c_str());
+    std::remove(log_path.c_str());
+
+    // In-process: explicit config overrides reach the report of a boot that
+    // fails at the earliest stage.
+    blackwall::EmulatorConfig config;
+    config.report_path = TempPath("blackwall_boot_report_inproc_boot_error.json");
+    config.headless = false;
+    config.in_process = false;
+    config.import_routing = false;
+    config.tls_slot0_redirect = false;
+    std::remove(config.report_path.c_str());
+    blackwall::Emulator emulator(config);
+    const blackwall::Status status = emulator.BootPackage(missing_package);
+    SX_REQUIRE(!status.ok());
+    SX_REQUIRE(emulator.LastBootReportStatus().ok());
+    const BootReport& inproc = emulator.LastBootReport();
+    SX_REQUIRE(inproc.exit_class == BootExitClass::BootError);
+    SX_REQUIRE(!inproc.switches.headless);
+    SX_REQUIRE(!inproc.switches.in_process);
+    SX_REQUIRE(!inproc.switches.import_routing);
+    SX_REQUIRE(!inproc.switches.tls_slot0_redirect);
+    SX_REQUIRE(std::filesystem::exists(config.report_path));
+    std::remove(config.report_path.c_str());
+}
 
 void TestUnwritablePathKeepsBootResult() {
     // In-process: a clean boot with an unwritable report path still returns the
@@ -508,6 +567,7 @@ int main() {
     TestFaultedSyntheticGuest();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();
+    TestBootErrorReportCarriesRequestedSwitches();
     TestCleanSyntheticBootThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
 #else

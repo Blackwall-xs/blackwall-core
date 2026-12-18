@@ -777,7 +777,7 @@ int main(int argc, char** argv) {
         auto st = emu.BootPackage(argv[2]);
         if (!st.ok()) {
             // The boot result is never hidden: its message and exit code stand
-            // even when the report could not be written; the emulator already
+            // even when the report could not be written; the runner already
             // printed the report failure on stderr.
             std::cerr << "[boot] Error: " << st.message << "\n";
             return 1;

@@ -22,6 +22,7 @@
 #include <fstream>
 #include <string_view>
 
+#include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/version.hpp"
@@ -308,13 +309,16 @@ Status WriteBootReportJson(const std::string& path, const BootReport& report) {
         return Status::Error(StatusCode::InvalidArgument, "Boot report path is empty");
     }
     const std::string text = FormatBootReportJson(report);
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        return Status::Error(StatusCode::IoError, "Cannot open boot report for writing: " + path);
-    }
-    out.write(text.data(), static_cast<std::streamsize>(text.size()));
-    out.flush();
-    if (!out) {
+    // Review N1: written beside the target and replaced under the retry policy
+    // every other persisted document uses, so a reader racing the write sees
+    // the previous complete document or the new one, never a torn one.
+    const AtomicWriteOutcome outcome =
+        WriteFileAtomicWithRetry(path, text.data(), text.size());
+    if (!outcome.ok) {
+        if (outcome.attempts == 0) {
+            return Status::Error(StatusCode::IoError,
+                                 "Cannot open boot report for writing: " + path);
+        }
         return Status::Error(StatusCode::IoError, "Failed while writing boot report: " + path);
     }
     return Status::Ok();
@@ -387,6 +391,12 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
             value->number < 0.0 || std::floor(value->number) != value->number) {
             *err = std::string("boot report member \"") + key +
                    "\" is not a whole non-negative number";
+            return false;
+        }
+        // Review N3: refuse a count outside the exact double-integer range
+        // instead of casting an out-of-range double to uint64_t.
+        if (value->number > 9007199254740991.0) {
+            *err = std::string("boot report member \"") + key + "\" is out of range";
             return false;
         }
         *target = static_cast<uint64_t>(value->number);
