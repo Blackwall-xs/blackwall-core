@@ -660,7 +660,7 @@ SX_HRESULT HCHttpCallPerformAsync(HCCallHandle call, XAsyncBlock* async_block) {
 #endif
             {
                 // Deterministic offline fallback so titles probing telemetry/auth don't hang
-                const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"Blackwall\"}";
+                const std::string fallback = "{\"status\":\"offline\",\"runner\":\"Blackwall\"}";
                 call->status_code = 503;
                 call->network_error = SX_S_OK;
                 call->platform_error = 0;
