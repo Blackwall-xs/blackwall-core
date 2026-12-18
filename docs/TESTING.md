@@ -36,40 +36,22 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
 - A `vulkan` target adds `vulkan` to its lane labels, for example
   `"win32;gpu;vulkan"`, `"win32;cpu;vulkan"` or
   `"linux-safe;cpu;vulkan"`.
-- The number of `win32` targets equals the CTest baseline that
-  [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) states, because that baseline is the
-  Windows target count. Adding a Windows target therefore updates the baseline
-  and the labels in the same pull request.
+- The number of `win32` targets equals the Windows target count in the
+  generated baseline block of [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), because
+  that count is recomputed from `CMakeLists.txt`. Adding a Windows target
+  updates the labels and then runs `python tools/generate_status.py`, which
+  rewrites the block; PRs do not hand-edit it.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on the merged base `origin/main` at
-`4fe96b88` is **215**: 211 `blackwall_add_test` names plus the four literal
+the Windows baseline. The Windows target count and the managed-target label
+counts are stated in the generated baseline block at the top of
+[`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), which counts the four literal
 `add_test` runner blocks (`test_boot_hello_scarlett`,
 `test_warm_pipeline_cache`, `test_boot_rt_showcase`,
-`test_boot_default_interactive`), including `test_i621_package_drive` from
-issue #621, `test_gameinput_readings` from issue #632,
-`test_xaudio2_extensible` from issue #641, `test_virtual_query_cache` from
-issue #683, `test_placed_shadow_slab_allocator` from issue #682,
-`test_streamed_buffer_range_pool` from issue #685,
-`test_x64_prologue_relocator` from issue #684, `test_mip_residency_guard`
-from issue #686 and `test_frame_stall_watchdog` from issue #617. The contract
-audits **223** managed targets (215 `win32`, 8 `linux-safe`, 52 `cpu`, 171
-`gpu`, 9 `vulkan`). Issue #637 extends `test_xmem_mapping` and adds no CTest
-target. Issue #653 extends gate G4 and adds no CTest target. Issue #677
-relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`, because it
-drives the runner and on Windows `blackwall --doctor --json` creates a D3D12
-device, and adds no CTest target. Issue #691 extends
-`test_f80_hierarchical_writewatch` and adds no CTest target.
-Issue #634 adds `test_skip_contract` (`win32;cpu`) as target 216, issue #697
-adds `test_i697_xmem_query_cache` (`win32;cpu`) as target 217, and issue #650
-adds `test_frame_log_report` (`win32;cpu`) as target 218, so this merged
-branch registers **218** Windows targets (214 `blackwall_add_test` names plus
-the four literal blocks) and the contract audits **226** managed targets
-(218 `win32`, 8 `linux-safe`, 55 `cpu`, 171 `gpu`, 9 `vulkan`).
-The earlier `main` at `d36205f9` carried **208** Windows targets (204
-`blackwall_add_test` names plus the four literal blocks) and **216** managed
-targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
-carried **207** Windows targets and **215** managed targets.
+`test_boot_default_interactive`) among the Windows targets; run
+`python tools/check_test_labels.py` for the current label counts, and PRs do
+not hand-edit that block. Per-branch notes from earlier bases are frozen in
+[`BASELINE_HISTORY.md`](BASELINE_HISTORY.md).
 
 Run the audit alone with:
 
@@ -86,12 +68,15 @@ without a CMake configure. The accounting rule is one target per unique
 line, indented or not, that does not carry the `linux-safe` label. The helper's own
 `add_test(NAME ${name} ...)` template line is not a target, and the eight
 `linux-safe` host targets are managed separately by the label contract above.
-When the count differs from the CTest baseline in
+When the count differs from the generated baseline block in
 [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), G4 fails with both numbers and names
-the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
+the count to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
-a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (218/218 on this merged branch over the `origin/main` at `1b4bc71e`).
+a build tree uses the figure the generated baseline block states, recomputed
+from `CMakeLists.txt`, so the generated artifacts and the shared baseline header
+agree. G4 also fails when a committed baseline block differs from a fresh render
+or a document adds a branch-specific `Base Branch:` or `Branch:` line (issue
+#670).
 
 ### The CTest skip contract (issue #634)
 
@@ -106,9 +91,9 @@ suite still exits 0. A skipped part inside a test whose live half ran is
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
 (`win32;cpu`) pins the line format and the exit code path. On the default
-`BLACKWALL_PREFER_WARP=1` run 214 of the 216 Windows targets pass and
-`test_bcpack_gpu` and `test_d3d12_pipeline_library` are Skipped on the WARP
-software adapter; with
+`BLACKWALL_PREFER_WARP=1` run the two skipped targets are `test_bcpack_gpu` and
+`test_d3d12_pipeline_library`, both Skipped on the WARP software adapter (the
+pass and skip figures are recorded in the tracker, not restated here); with
 `BLACKWALL_PREFER_WARP=0` the other five live-GPU targets run and pass on the
 hardware adapter while `test_bcpack_gpu` trips a pre-existing BC3 decode parity
 mismatch on the Radeon RX 6750 XT bring-up host, reproduced on the pre-change
