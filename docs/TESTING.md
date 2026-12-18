@@ -42,22 +42,24 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `cccd63e1` is **210**:
-206 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `971641f5` is **211**:
+207 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
 `test_i621_package_drive` from issue #621, `test_gameinput_readings` from
-issue #632 and `test_xaudio2_extensible` from issue #641. The contract audits
-**218** managed targets (210 `win32`, 8 `linux-safe`, 47 `cpu`, 171 `gpu`,
-9 `vulkan`). Issue #637 extends `test_xmem_mapping` and adds no CTest target.
-Issue #653 extends gate G4 and adds no CTest target.
+issue #632, `test_xaudio2_extensible` from issue #641, `test_virtual_query_cache`
+from issue #683 and `test_placed_shadow_slab_allocator` from issue #682. The
+contract audits **219** managed targets (211 `win32`, 8 `linux-safe`, 48 `cpu`,
+171 `gpu`, 9 `vulkan`). Issue #637 extends `test_xmem_mapping` and adds no CTest
+target. Issue #653 extends gate G4 and adds no CTest target.
 Issue #677 relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`,
 because it drives the runner and on Windows `blackwall --doctor --json` creates
-a D3D12 device, and adds no CTest target.
+a D3D12 device, and adds no CTest target. Issue #691 extends
+`test_f80_hierarchical_writewatch` and adds no CTest target.
 This branch adds `test_frame_stall_watchdog` from issue #617 as Windows
-target 211, so the merged tree registers **211** Windows targets (207
+target 212, so the merged tree registers **212** Windows targets (208
 `blackwall_add_test` names plus the four literal blocks) and the contract
-audits **219** managed targets (211 `win32`, 8 `linux-safe`, 48 `cpu`,
+audits **220** managed targets (212 `win32`, 8 `linux-safe`, 49 `cpu`,
 171 `gpu`, 9 `vulkan`).
 The earlier `main` at `d36205f9` carried **208** Windows targets (204
 `blackwall_add_test` names plus the four literal blocks) and **216** managed
@@ -84,7 +86,7 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (211/211 on this branch over `main` at `cccd63e1`).
+tracker baseline (212/212 on this branch over `main` at `971641f5`).
 
 ## 2. Running each label set locally
 
