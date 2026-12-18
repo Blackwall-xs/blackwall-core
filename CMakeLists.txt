@@ -181,6 +181,7 @@ add_library(blackwall_core STATIC
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
     src/gpu/pso_guard_policy.cpp
+    src/gpu/streamed_buffer_range_pool.cpp
     src/gpu/device_class.cpp
     src/gpu/lift_cache.cpp
     src/gpu/pso_signature_coverage.cpp
@@ -223,6 +224,7 @@ add_library(blackwall_core STATIC
     src/runtime/driver_cache_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
+    src/runtime/x64_prologue_relocator.cpp
     src/runtime/av_trace.cpp
     src/runtime/title_profile.cpp
     src/runtime/save_roots.cpp
@@ -847,6 +849,8 @@ endfunction()
 
 blackwall_add_test(test_version tests/test_version.cpp)
 blackwall_enable_warnings(test_version)
+blackwall_add_test(test_x64_prologue_relocator tests/test_x64_prologue_relocator.cpp)
+blackwall_enable_warnings(test_x64_prologue_relocator)
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
 # Issue #563: the named boot modes, the four profile keys, their precedence and
 # a default interactive boot of the synthetic probe guest.
@@ -1090,6 +1094,13 @@ blackwall_enable_warnings(test_placed_shadow_slab_allocator)
 blackwall_add_test(test_mip_residency_guard tests/test_mip_residency_guard.cpp)
 set_tests_properties(test_mip_residency_guard PROPERTIES LABELS "win32;cpu")
 blackwall_enable_warnings(test_mip_residency_guard)
+# Issue #685: the streamed buffer range pool over abstract slab handles, with
+# first-fit coalescing, fence-deferred retirement and fail-closed allocation.
+# Device-free and deterministic, so it runs in the cpu lane.
+blackwall_add_test(test_streamed_buffer_range_pool tests/test_streamed_buffer_range_pool.cpp)
+blackwall_enable_warnings(test_streamed_buffer_range_pool)
+blackwall_enable_warnings_for_source(src/gpu/streamed_buffer_range_pool.cpp)
+set_tests_properties(test_streamed_buffer_range_pool PROPERTIES LABELS "win32;cpu")
 # Issue #404: the 3-level 64 KiB PageBits radix table, the 16-slot committed
 # region cache and its epoch invalidation, the 32-way sharded page registry, the
 # 16-way sharded counters and indices and the bounded background release queue.
@@ -1119,6 +1130,7 @@ if(WIN32)
 endif()
 blackwall_enable_warnings_for_source(src/runtime/diag_mcp.cpp)
 blackwall_enable_warnings_for_source(src/runtime/diagnose_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/x64_prologue_relocator.cpp)
 # Issue #425: the bounded memory and coherence hotspot profiler is warning-clean
 # at the policy levels like the rest of the telemetry it feeds.
 blackwall_enable_warnings_for_source(src/core/memory_hotspots.cpp)
@@ -1931,7 +1943,7 @@ blackwall_enable_warnings(test_shader_cpu_units)
 # Rule for the "cpu" label: a labelled target runs and passes with no GPU, no
 # WARP device requirement and no dxil.dll, and is deterministic. A target that
 # hard-requires dxil.dll stays unlabelled, even when it is otherwise CPU-only.
-set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units test_guest_cpu_topology PROPERTIES LABELS "win32;cpu")
+set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg test_pe_loader test_shader_cpu_units test_guest_cpu_topology test_x64_prologue_relocator PROPERTIES LABELS "win32;cpu")
 # Issue #550: the deterministic pure-CPU shader, IR and validation targets.
 # Each one was audited against its source: it creates no D3D12 device, asks no
 # WARP and touches no host adapter. Where dxil.dll is consulted the test skips
