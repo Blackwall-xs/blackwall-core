@@ -172,10 +172,12 @@ struct XAUDIO2_EFFECT_STATS {
     uint64_t EffectsCrashed;
 };
 
-// Process-wide XMA2 decode counters (issue #627): blocks accepted and handed to
-// a host voice, blocks refused (bad input, overlap or ceiling), decoded frames,
-// jobs currently accepted and not yet completed to a host voice, the highest
-// that queue depth reached, and an FNV-1a 64 digest of the decoded PCM bytes in
+// Process-wide XMA2 decode counters (issue #627): blocks decoded and handed to
+// a host voice (a block the host later refuses is still counted as decoded),
+// blocks rejected (bad input, overlap, the block or byte ceiling, a worker
+// decode failure or a host refusal at completion), decoded frames, jobs
+// currently accepted and not yet completed to a host voice, the highest that
+// queue depth reached, and an FNV-1a 64 digest of the decoded PCM bytes in
 // submission order.
 struct XAUDIO2_XMA2_DECODE_STATS {
     uint32_t DecodedBlocks;

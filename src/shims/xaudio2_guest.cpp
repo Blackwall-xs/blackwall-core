@@ -81,6 +81,15 @@ uint32_t Xma2TestStallMs() {
     return value > 60000ul ? 60000u : static_cast<uint32_t>(value);
 }
 
+// Test-only hold between a decoded job's registration and its host submit, so
+// a test can race a flush or a voice destroy against an in-flight completion.
+uint32_t Xma2TestCompletionHoldMs() {
+    const char* v = std::getenv("BLACKWALL_XMA_TEST_COMPLETION_HOLD_MS");
+    if (!v || v[0] == '\0') return 0;
+    const unsigned long value = std::strtoul(v, nullptr, 10);
+    return value > 60000ul ? 60000u : static_cast<uint32_t>(value);
+}
+
 bool TraceEnabled() {
     static const bool on = [] {
         const char* v = std::getenv("BLACKWALL_TRACE");
@@ -246,9 +255,37 @@ struct Xma2DecodeState {
         void* guest_context = nullptr;
     };
 
+    // An accepted async buffer still waiting for its OnBufferEnd, in submit
+    // order. A host-submitted block carries its slot; a dropped block carries
+    // its guest context. The buffer end path consumes the head host entry and
+    // any dropped entries ahead of the next host entry, so a dropped buffer
+    // reports its end in its submission position.
+    struct EndEntry {
+        bool host = false;
+        size_t slot = 0;
+        void* guest_context = nullptr;
+    };
+
     uint16_t channels = 0;
     uint32_t sample_rate = 48000;
+    // Serializes this voice's host submission boundary. A decoded job holds it
+    // across registration and the host submit, and flush and destroy take it to
+    // wait for any in-flight completion before they snapshot pending jobs or
+    // tear the voice down. Lock order: host_mu, then mu. It is released before
+    // the host flush and host destroy calls: the silent output engine holds its
+    // engine lock across the pass callback that drains completions, so calling
+    // a host function that takes the engine lock while holding host_mu would
+    // invert that order and deadlock. Recursive because the host can run this
+    // voice's callback on the calling thread while a call holds it.
+    std::recursive_mutex host_mu;
     std::mutex mu;
+    // Serializes guest buffer end callback delivery, so the audio thread and
+    // the drain path never interleave callbacks out of submit order. Recursive
+    // because a title may re-enter the voice API from its own callback.
+    std::recursive_mutex end_cb_mu;
+    // Guards end_order; never held across a host call or a guest callback.
+    std::mutex end_mu;
+    std::deque<EndEntry> end_order;
     std::array<DecodedBlock, kMaxDecodedBlocks> slots{};
     std::array<std::atomic<uint64_t>, kDecodedSlotWords> active_bits{};
     std::deque<LiveBlock> live;
@@ -328,17 +365,23 @@ struct Xma2DecodeState {
     }
 
     // Called by the voice callback when the host voice reports a buffer ended.
-    // Runs on the host audio thread and takes no lock, so it cannot deadlock
-    // with a submitting thread that is waiting on the host engine. The title's
-    // context is read before the block is released, so a slot reused right
-    // after this call cannot change what the title receives.
-    void* CompleteHostBuffer(void* host_handle) {
+    // Runs on the host audio thread and takes no state.mu lock, so it cannot
+    // deadlock with a submitting thread that is waiting on the host engine. The
+    // title's context is read before the block is released, so a slot reused
+    // right after this call cannot change what the title receives. slot_out is
+    // kMaxDecodedBlocks when the handle is not one of this voice's slots.
+    bool CompleteHostBuffer(void* host_handle, void*& guest_context, size_t& slot_out) {
+        slot_out = kMaxDecodedBlocks;
         DecodedBlock* entry = BlockForHostHandle(host_handle);
-        if (!entry) return host_handle;
-        if (entry->host_done.load(std::memory_order_acquire)) return nullptr;
-        void* guest_context = entry->guest_context.load(std::memory_order_relaxed);
+        if (!entry) {
+            guest_context = host_handle;
+            return true;
+        }
+        if (entry->host_done.load(std::memory_order_acquire)) return false;
+        guest_context = entry->guest_context.load(std::memory_order_relaxed);
+        slot_out = static_cast<size_t>(entry - slots.data());
         entry->host_done.store(true, std::memory_order_release);
-        return guest_context;
+        return true;
     }
 
     // Frees every slot whose host buffer has been reported finished. Blocks the
@@ -360,6 +403,57 @@ struct Xma2DecodeState {
         }
     }
 
+    void AppendEndEntry(bool host, size_t slot, void* guest_context) {
+        std::lock_guard<std::mutex> lock(end_mu);
+        end_order.push_back(EndEntry{host, slot, guest_context});
+    }
+
+    // Replaces the host entry for `slot` with a dropped entry, after the host
+    // refused the buffer.
+    void ConvertHostEndToDropped(size_t slot, void* guest_context) {
+        std::lock_guard<std::mutex> lock(end_mu);
+        for (EndEntry& entry : end_order) {
+            if (entry.host && entry.slot == slot) {
+                entry.host = false;
+                entry.slot = 0;
+                entry.guest_context = guest_context;
+                return;
+            }
+        }
+        end_order.push_back(EndEntry{false, 0, guest_context});
+    }
+
+    // Pops every buffer end that is due now into `due`, in submit order: the
+    // leading dropped entries, and, when a host buffer ended, that host entry
+    // together with every dropped entry that precedes it in the queue. The
+    // caller holds end_cb_mu so the pop order is also the callback order.
+    void PopDueEnds(bool host_end, size_t host_slot, void* host_guest_context,
+                    std::vector<void*>& due) {
+        std::lock_guard<std::mutex> lock(end_mu);
+        if (host_end) {
+            bool found = false;
+            for (auto it = end_order.begin(); it != end_order.end();) {
+                if (it->host && it->slot == host_slot) {
+                    due.push_back(host_guest_context);
+                    end_order.erase(it);
+                    found = true;
+                    break;
+                }
+                if (!it->host) {
+                    due.push_back(it->guest_context);
+                    it = end_order.erase(it);
+                    continue;
+                }
+                break;  // a different host buffer is ahead: host FIFO holds its turn
+            }
+            if (!found) due.push_back(host_guest_context);
+        }
+        while (!end_order.empty() && !end_order.front().host) {
+            due.push_back(end_order.front().guest_context);
+            end_order.pop_front();
+        }
+    }
+
     bool OverlapsLive(const void* data, size_t bytes) const {
         for (const LiveBlock& entry : live) {
             if (RangesOverlap(data, bytes, entry.guest_data, entry.guest_bytes)) return true;
@@ -377,6 +471,10 @@ struct Xma2DecodeState {
     // The host voice is gone once this runs (after its destroy call returned),
     // so every block is safe to drop, reported finished or not.
     void Clear() {
+        {
+            std::lock_guard<std::mutex> end_lock(end_mu);
+            end_order.clear();
+        }
         std::lock_guard<std::mutex> lock(mu);
         for (const LiveBlock& entry : live) {
             DecodedBlock& block = slots[entry.slot];
@@ -417,11 +515,27 @@ void WINAPI VoiceCbBufferStart(CallbackBridge* b, void* ctx) {
     if (b->guest) VCall<void>(b->guest, 3, ctx);
 }
 void WINAPI VoiceCbBufferEnd(CallbackBridge* b, void* ctx) {
+    if (!b->xma2) {
+        XA2_TRACE(4, "voice callback %p: buffer end, context %p", b->guest, ctx);
+        if (b->guest) VCall<void>(b->guest, 4, ctx);
+        return;
+    }
     // On an XMA2 voice the host context is the decoded block's handle: reading
-    // it here is what lets the shim know the host is done with the PCM.
-    if (b->xma2) ctx = b->xma2->CompleteHostBuffer(ctx);
-    XA2_TRACE(4, "voice callback %p: buffer end, context %p", b->guest, ctx);
-    if (b->guest) VCall<void>(b->guest, 4, ctx);
+    // it here is what lets the shim know the host is done with the PCM. The
+    // ordered end queue then delivers this buffer's guest callback together
+    // with any dropped buffers ahead of it in submit order.
+    Xma2DecodeState& state = *b->xma2;
+    size_t slot = kMaxDecodedBlocks;
+    void* guest_context = nullptr;
+    if (!state.CompleteHostBuffer(ctx, guest_context, slot)) return;
+    if (!b->guest) return;
+    std::lock_guard<std::recursive_mutex> cb_lock(state.end_cb_mu);
+    std::vector<void*> due;
+    state.PopDueEnds(slot != kMaxDecodedBlocks, slot, guest_context, due);
+    for (void* c : due) {
+        XA2_TRACE(4, "voice callback %p: buffer end, context %p", b->guest, c);
+        VCall<void>(b->guest, 4, c);
+    }
 }
 void WINAPI VoiceCbLoopEnd(CallbackBridge* b, void* ctx) {
     if (b->xma2) ctx = b->xma2->ActiveGuestContext(ctx);
@@ -742,10 +856,20 @@ void WINAPI VoiceDestroy(VoiceProxy* v) {
     XA2_TRACE(16, "voice %p DestroyVoice", static_cast<void*>(v));
     if (v->xma2) {
         Xma2DecodeState& state = *v->xma2;
-        std::lock_guard<std::mutex> lock(state.mu);
-        state.closing = true;
-        state.pending.clear();
-        if (state.worker) state.worker->CancelVoice(&state);
+        // Take the host submission boundary first: this waits for an in-flight
+        // completion host submit to finish, so no pre-destroy submit is still
+        // running when the voice goes away. Closing and cancelling under the
+        // same lock stops any later completion from submitting. host_mu is
+        // released before the host destroy call: the host engine lock is held
+        // across the pass callback that drains completions, so calling into the
+        // host while holding host_mu would invert that order and deadlock.
+        {
+            std::lock_guard<std::recursive_mutex> host_lock(state.host_mu);
+            std::lock_guard<std::mutex> lock(state.mu);
+            state.closing = true;
+            state.pending.clear();
+            if (state.worker) state.worker->CancelVoice(&state);
+        }
     }
     VCall<void>(v->host, 18);  // returns once no callback of this voice is running
     if (v->xma2) v->xma2->Clear();  // the host voice is gone: no live block is read again
@@ -875,6 +999,7 @@ int32_t SubmitPreparedBlock(VoiceProxy* v, Xma2DecodeState& state, const SourceB
                 break;
             }
         }
+        RejectXma2Block(state);
         Xma2DecodeState::DecodedBlock& entry = state.slots[slot];
         entry.pcm.reset();
         entry.guest_context.store(nullptr, std::memory_order_relaxed);
@@ -892,29 +1017,82 @@ int32_t SubmitPreparedBlock(VoiceProxy* v, Xma2DecodeState& state, const SourceB
     return hr;
 }
 
+// Delivers any dropped buffer ends that are due at the head of the voice's
+// ordered end queue. Runs outside state.mu and host_mu: the guest callback may
+// re-enter the voice API. end_cb_mu serializes the pop and the callbacks so the
+// audio thread and the drain path never interleave callbacks out of order.
+void DeliverDueBufferEnds(VoiceProxy* v, Xma2DecodeState& state) {
+    if (!v->callback || !v->callback->guest) return;
+    std::lock_guard<std::recursive_mutex> cb_lock(state.end_cb_mu);
+    std::vector<void*> due;
+    state.PopDueEnds(false, 0, nullptr, due);
+    for (void* ctx : due) VCall<void, void*>(v->callback->guest, 4, ctx);
+}
+
 void CompleteDecodedJob(Xma2DecodeWorker::Job& job) {
     VoiceProxy* v = job.voice;
     Xma2DecodeState& state = *job.state;
     SourceBufferDesc host{};
     size_t slot = kMaxDecodedBlocks;
     std::shared_ptr<const std::vector<float>> block;
+    bool dropped = false;
+    // Hold the host submission boundary across registration and the host
+    // submit, so a flush or destroy either runs before this job or after its
+    // host submit, never between the two. The pending entry stays until the
+    // host takes the buffer or the job is dropped, so a flush that wins the
+    // lock snapshots this buffer and reports it during the flush.
+    std::unique_lock<std::recursive_mutex> host_lock(state.host_mu);
     {
         std::lock_guard<std::mutex> lock(state.mu);
         if (state.closing) return;
         auto pending_it = state.pending.begin();
         while (pending_it != state.pending.end() && pending_it->seq != job.seq) ++pending_it;
         if (pending_it == state.pending.end()) return;  // flushed or destroyed meanwhile
-        state.pending.erase(pending_it);
         if (!job.decoded || !job.pcm || job.pcm->empty() || job.frames == 0) {
+            state.pending.erase(pending_it);
             RejectXma2Block(state);
+            dropped = true;
             XA2_TRACE(8, "xma2 voice %p could not decode %u bytes", static_cast<void*>(v),
                       job.guest.audio_bytes);
-            return;
+        } else {
+            block = job.pcm;
+            if (!RegisterDecodedBlockLocked(state, job.guest, block, job.frames, slot, host)) {
+                // The completion ceiling refused the block; it is dropped below
+                // with its buffer end reported in submit order.
+                state.pending.erase(pending_it);
+                dropped = true;
+            }
         }
-        block = job.pcm;
-        if (!RegisterDecodedBlockLocked(state, job.guest, block, job.frames, slot, host)) return;
     }
-    SubmitPreparedBlock(v, state, job.guest, block, job.frames, slot, host);
+    if (dropped) {
+        state.AppendEndEntry(false, 0, job.guest.context);
+        host_lock.unlock();
+        DeliverDueBufferEnds(v, state);
+        return;
+    }
+    // Record this buffer's place in the end order before the host sees it, so a
+    // host callback that runs before the submit returns finds it.
+    state.AppendEndEntry(true, slot, nullptr);
+    // Test-only hold between registration and the host submit.
+    const uint32_t hold_ms = Xma2TestCompletionHoldMs();
+    if (hold_ms != 0) Sleep(hold_ms);
+    const int32_t hr = SubmitPreparedBlock(v, state, job.guest, block, job.frames, slot, host);
+    {
+        std::lock_guard<std::mutex> lock(state.mu);
+        auto pending_it = state.pending.begin();
+        while (pending_it != state.pending.end() && pending_it->seq != job.seq) ++pending_it;
+        if (pending_it != state.pending.end()) state.pending.erase(pending_it);
+    }
+    if (hr < 0) {
+        // The host refused the buffer after the submit had already accepted it:
+        // SubmitPreparedBlock counted the rejection; report the buffer end in
+        // its submission position.
+        state.ConvertHostEndToDropped(slot, job.guest.context);
+        host_lock.unlock();
+        DeliverDueBufferEnds(v, state);
+        return;
+    }
+    host_lock.unlock();
 }
 
 // Decodes the XMA2 packet stream of one guest buffer and hands the PCM it
@@ -970,10 +1148,14 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
     // runs with the lock released.
     //
     // The slot bit and the slot's shared_ptr keep the decoded block alive
-    // across that unlocked host call: only this submission owns the slot (no
-    // callback can have reported it finished before the host accepted it, and
+    // across that host call: only this submission owns the slot (no callback
+    // can have reported it finished before the host accepted it, and
     // ReclaimFinished only frees host_done slots), and the local shared_ptr
     // keeps the PCM live even if the host refuses it and the slot is cleared.
+    // The host submission boundary (host_mu) is taken before state.mu and held
+    // across registration and the host submit, so flush and destroy wait for
+    // this submission instead of interleaving with it.
+    std::unique_lock<std::recursive_mutex> host_lock(state.host_mu);
     size_t slot = kMaxDecodedBlocks;
     uint32_t frames = 0;
     std::shared_ptr<const std::vector<float>> block;
@@ -1014,8 +1196,11 @@ int32_t WINAPI SubmitXma2Buffer(VoiceProxy* v, const SourceBufferDesc& guest) {
     }
     // Host submit with state.mu released: the host may run this voice's
     // callback (a title that submits its next buffer from OnBufferEnd
-    // re-enters here) or wait on the lock a callback is holding.
-    return SubmitPreparedBlock(v, state, guest, block, frames, slot, host);
+    // re-enters here) or wait on the lock a callback is holding. host_mu stays
+    // held until the submit returns.
+    const int32_t hr = SubmitPreparedBlock(v, state, guest, block, frames, slot, host);
+    host_lock.unlock();
+    return hr;
 }
 
 void Xma2DecodeWorker::ReleaseCountedLocked(Job& job) {
@@ -1163,12 +1348,26 @@ int32_t WINAPI SourceFlushBuffers(VoiceProxy* v) {
     std::vector<void*> pending_contexts;
     if (v->xma2) {
         Xma2DecodeState& state = *v->xma2;
-        std::lock_guard<std::mutex> lock(state.mu);
-        for (const Xma2DecodeState::PendingBlock& entry : state.pending) {
-            pending_contexts.push_back(entry.guest_context);
+        {
+            // Take the host submission boundary before snapshotting pending
+            // jobs, so an in-flight completion host submit finishes first and
+            // any later completion finds its pending entry cleared and reports
+            // nothing. The lock is released before the host flush call: the
+            // host engine lock is held across the pass callback that drains
+            // completions, so calling into the host while holding host_mu
+            // would invert that order and deadlock.
+            std::lock_guard<std::recursive_mutex> host_lock(state.host_mu);
+            std::lock_guard<std::mutex> lock(state.mu);
+            for (const Xma2DecodeState::PendingBlock& entry : state.pending) {
+                pending_contexts.push_back(entry.guest_context);
+            }
+            state.pending.clear();
+            if (state.worker) state.worker->CancelVoice(&state);
         }
-        state.pending.clear();
-        if (state.worker) state.worker->CancelVoice(&state);
+        // Dropped buffers ahead of the host queue are due before the host
+        // flush callbacks; deliver them now so flush returns only after every
+        // pre-flush accepted buffer has been reported.
+        DeliverDueBufferEnds(v, state);
     }
     const int32_t hr = VCall<int32_t>(v->host, 22);
     if (hr >= 0 && v->xma2) {
@@ -1179,7 +1378,11 @@ int32_t WINAPI SourceFlushBuffers(VoiceProxy* v) {
         // the engine is reading it.
         v->xma2->ReclaimFinished();
     }
-    if (hr >= 0 && v->callback && v->callback->guest) {
+    if (hr >= 0 && !pending_contexts.empty() && v->xma2 && v->callback && v->callback->guest) {
+        // Serialize with any host buffer end callback still reporting on the
+        // audio thread; pending entries follow every host-queued buffer in
+        // submit order.
+        std::lock_guard<std::recursive_mutex> cb_lock(v->xma2->end_cb_mu);
         for (void* ctx : pending_contexts) VCall<void, void*>(v->callback->guest, 4, ctx);
     }
     return hr;
@@ -1310,6 +1513,9 @@ int32_t WINAPI EngineRegisterForCallbacks(EngineProxy* e, void* guest_callback) 
 }
 
 void WINAPI EngineUnregisterForCallbacks(EngineProxy* e, void* guest_callback) {
+    // The internal decode-drain bridge is registered with a null guest pointer;
+    // a null argument never refers to a title callback and must not remove it.
+    if (!guest_callback) return;
     CallbackBridge* bridge = nullptr;
     {
         std::lock_guard<std::mutex> lock(e->mu);
