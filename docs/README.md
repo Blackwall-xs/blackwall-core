@@ -17,6 +17,7 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [XMEM_MAPPING.md](XMEM_MAPPING.md) | Core & memory developers | N4 XMem identity mapping: 64 KiB PFNs, 2 MiB clusters, per-adapter D3D12 heap plan, and page-op metrics |
 | [TIER3_PROGRESS.md](TIER3_PROGRESS.md) | Contributors & AI agents | Living Tier 3 checklist, opcode/module parity counts, and next-step handoff |
 | [HANDOFF.md](HANDOFF.md) | Maintainers & AI agents | Current branch/CI status, exact MSVC + Ninja build commands, recent commit history, and active work queue |
+| [BASELINE_HISTORY.md](BASELINE_HISTORY.md) | Maintainers & AI agents | Frozen per-branch CTest baseline notes moved out of the shared header lines; the live figure is the generated baseline block in `TIER3_PROGRESS.md`, `HANDOFF.md` and `AAA_READINESS.md` |
 | [D3D12X_TRANSLATION.md](D3D12X_TRANSLATION.md) | D3D12.X layer developers | The console-to-PC call mapping: device, queues, present, descriptors and resources |
 | [FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md) | GPU developers, CI owners | F12: the whole-frame D3D12.X to Vulkan command bridge, the COM-boundary frame recorder, the offline replayer and `blackwall_frame_capture` |
 | [FRAME_LOG.md](FRAME_LOG.md) | Core & runtime developers, maintainers | Issues #529, #568 and #589: the versioned per-frame text log, its switches and schema (v2 session summary and period statistics), the optional session metadata comment line, and the offline comparison tool with timing windows, period thresholds and exit codes |
@@ -28,7 +29,7 @@ Central index for Blackwall's technical documentation (`Blackwall-xs/blackwall-c
 | [../include/blackwall/version.hpp](../include/blackwall/version.hpp) | Core developers | Project version and licence identity, generated from the `project(... VERSION ...)` line in `CMakeLists.txt` |
 
 Repository gates run with `python tools/check_gates.py` (`G1` hygiene, `G2` docs,
-`G3` scripts, `G4` status, `G5` asset policy); CI runs the same script on every
+`G3` scripts, `G4` status, `G5` asset policy, `G6` test labels); CI runs the same script on every
 push and pull request. [CONTRIBUTING.md](../CONTRIBUTING.md) section 10 states
 the G5 rules and how to add an allowlisted asset.
 

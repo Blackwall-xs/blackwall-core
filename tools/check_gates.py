@@ -12,11 +12,14 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
   G2 (docs)     : every relative markdown link resolves to a real file.
   G3 (scripts)  : every tools/*.py parses.
   G4 (status)   : the status artifacts are exactly what a fresh render of
-                  tools/generate_status.py produces, every document quotes
-                  the same opcode figure, CTest baseline and AAA readiness
-                  total as the Tier 3 tracker they are derived from, and the
-                  registered Windows CTest target count in CMakeLists.txt
-                  equals the tracker's CTest baseline (issue #653).
+                  tools/generate_status.py produces, the shared baseline header
+                  blocks in docs/AAA_READINESS.md, docs/HANDOFF.md and
+                  docs/TIER3_PROGRESS.md match a fresh render (a hand-edited or
+                  branch-specific header fails here, issue #670), every document
+                  quotes the same opcode figure, CTest baseline and AAA
+                  readiness total as the Tier 3 tracker they are derived from,
+                  and the registered Windows CTest target count in
+                  CMakeLists.txt equals the tracker's CTest baseline (issue #653).
   G5 (asset policy): no tracked file carries binary magic, a NUL byte or more
                   than the documented size cap, and no text file carries a
                   long encoded or compressed-looking run. The explicit
