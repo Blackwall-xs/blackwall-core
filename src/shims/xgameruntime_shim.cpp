@@ -2898,7 +2898,8 @@ void* XMemMapPhysicalPages(
                     all_ok = false;
                     break;
                 }
-                VirtualFree(target, run_bytes, MEM_RELEASE | kMemPreservePlaceholder);
+                const BOOL split = VirtualFree(target, run_bytes,
+                                               MEM_RELEASE | kMemPreservePlaceholder);
                 void* view = ext.map_view3(
                     first.section->handle,
                     GetCurrentProcess(),
@@ -2910,9 +2911,20 @@ void* XMemMapPhysicalPages(
                     nullptr,
                     0);
                 if (view != target) {
+                    // Issue #697: a split that succeeded reshaped the
+                    // placeholder even though the replacement failed, so the
+                    // permission epoch moves before this run gives up.
+                    if (split != 0) {
+                        blackwall::console_insn::InvalidatePermissionCache();
+                    }
                     all_ok = false;
                     break;
                 }
+                // Issue #697: this run's placeholder was released and replaced
+                // by a real view. Bump as soon as the host change lands, so a
+                // failure on a later run cannot skip the bump (mapped_placeholder
+                // ends false on that path and can no longer gate it).
+                blackwall::console_insn::InvalidatePermissionCache();
                 i += run;
             }
             mapped_placeholder = all_ok;
@@ -2965,10 +2977,15 @@ void* XMemMapPhysicalPages(
                             walk.AllocationBase == reinterpret_cast<void*>(cursor) &&
                             walk.RegionSize == commit_bytes) {
                             if (VirtualFree(walk.AllocationBase, 0, MEM_RELEASE) != 0) {
+                                // Issue #697: the release reshaped the range
+                                // even when the replacement below is refused,
+                                // so the epoch moves with the host release.
+                                blackwall::console_insn::InvalidatePermissionCache();
                                 void* replaced = VirtualAlloc(
                                     reinterpret_cast<void*>(cursor), commit_bytes,
                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                                 if (replaced != nullptr) {
+                                    blackwall::console_insn::InvalidatePermissionCache();
                                     committed_plain = true;
                                     cursor = stop;
                                     continue;
@@ -2993,6 +3010,11 @@ void* XMemMapPhysicalPages(
                         all_ok = false;
                         break;
                     }
+                    // Issue #697: the block just became committed. Bump here
+                    // rather than after the loop, so a later block's failure
+                    // and early return cannot leave the cache holding the
+                    // pre-commit region.
+                    blackwall::console_insn::InvalidatePermissionCache();
                     committed_plain = true;
                 } else if (walk.State != MEM_COMMIT) {
                     all_ok = false;
@@ -3011,11 +3033,8 @@ void* XMemMapPhysicalPages(
                 return nullptr;
             }
             // The pages just committed are new to the VEH emulator, so its
-            // cached permissions are stale: invalidate the cache like
-            // XMemVirtualAlloc does for the same reason.
-            if (committed_plain) {
-                blackwall::console_insn::InvalidatePermissionCache();
-            }
+            // cached permissions are stale. Each successful commit above
+            // already moved the permission epoch (Issue #697).
             if (committed_plain && TraceEnabled()) {
                 char line[160] = {};
                 std::snprintf(line, sizeof(line),
@@ -3029,11 +3048,8 @@ void* XMemMapPhysicalPages(
     }
 #endif
 
-    // Issue #697: the placeholder replacement path above changed the range
-    // from reserved to mapped and used to leave the permission epoch alone.
-    if (mapped_placeholder) {
-        blackwall::console_insn::InvalidatePermissionCache();
-    }
+    // Issue #697: each successful placeholder replacement above moved the
+    // permission epoch as soon as the host change landed.
 
     if (TraceEnabled()) {
         MEMORY_BASIC_INFORMATION probe{};
@@ -3105,6 +3121,10 @@ int32_t XMemVirtualQuery(
     lpBuffer->BaseAddress = reinterpret_cast<void*>(region.base_address);
     lpBuffer->AllocationBase = reinterpret_cast<void*>(region.allocation_base);
     lpBuffer->AllocationProtect = region.allocation_protect;
+    // The PartitionId comes from the host MBI the cached region was read from;
+    // Reserved0 is the host struct's padding, zero on a client host.
+    lpBuffer->PartitionId = region.partition_id;
+    lpBuffer->Reserved0 = 0;
     lpBuffer->RegionSize = static_cast<size_t>(region.region_size);
     lpBuffer->State = region.state;
     lpBuffer->Protect = region.protect;

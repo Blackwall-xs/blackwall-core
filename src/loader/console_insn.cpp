@@ -364,6 +364,7 @@ Status VehPermissionBackend(void* /*ctx*/, uintptr_t va, VirtualRegionInfo* out)
     out->type = mbi.Type;
     out->allocation_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
     out->allocation_protect = mbi.AllocationProtect;
+    out->partition_id = mbi.PartitionId;
     return Status::Ok();
 }
 

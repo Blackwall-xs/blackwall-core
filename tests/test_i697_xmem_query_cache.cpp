@@ -14,7 +14,9 @@
 //     and HLE hooks invalidates it before the next answer (the remap test);
 //  3. the A/B measurement: the direct host VirtualQueryEx call main's
 //     XMemVirtualQuery made against the cached XMemVirtualQuery on this branch,
-//     same process, same addresses, with hits, misses, backend calls and time.
+//     same process, same addresses, with hits, misses, backend calls and time;
+//  4. the partial-failure branches: a host change that lands before a later
+//     step fails still moves the epoch, so the next query misses.
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,11 +32,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "blackwall/kernel/guest_virtual_query.h"
 #include "blackwall/kernel/xmem_dirty_watch.h"
+#include "blackwall/runtime/low4g_cushion.h"
 #include "sx_check.h"
 
 #if defined(_WIN32)
@@ -50,6 +54,8 @@
 // so the invalidation under test is the one the hook runs.
 extern "C" BOOL WINAPI HleVirtualProtect(LPVOID address, SIZE_T size, DWORD new_prot,
                                          DWORD* old_prot);
+extern "C" LPVOID WINAPI HleVirtualAlloc(LPVOID address, SIZE_T size, DWORD alloc_type,
+                                         DWORD protect);
 #endif
 
 namespace {
@@ -242,6 +248,37 @@ void TestLockedCache() {
 // 128 KiB of 64 KiB-page placeholder shape, matching test_tier12_parity.
 constexpr uint32_t kReserve64kFlags = 0x00002000u | 0x20400000u;
 
+// Primes the process-wide guest address-space cache for one address (miss
+// then hit) and returns the counters right after the hit.
+GuestRegionQueryCounters PrimeGuestQuery(void* address, VirtualRegionInfo* out_info) {
+    bool hit = true;
+    SX_REQUIRE(blackwall::QueryGuestAddressSpace(
+                   GetCurrentProcess(), reinterpret_cast<uintptr_t>(address), out_info, &hit)
+                   .ok());
+    SX_REQUIRE(!hit);
+    SX_REQUIRE(blackwall::QueryGuestAddressSpace(
+                   GetCurrentProcess(), reinterpret_cast<uintptr_t>(address), out_info, &hit)
+                   .ok());
+    SX_REQUIRE(hit);
+    return blackwall::GuestAddressSpaceQueryCounters();
+}
+
+// The epoch must have moved past `epoch_before` and the next query for the
+// same address must miss and return the host's new answer.
+void RequireGuestCacheInvalidated(void* address, uint64_t epoch_before,
+                                  const GuestRegionQueryCounters& before,
+                                  VirtualRegionInfo* out_info) {
+    SX_REQUIRE(blackwall::GuestPermissionEpoch() > epoch_before);
+    bool hit = true;
+    SX_REQUIRE(blackwall::QueryGuestAddressSpace(
+                   GetCurrentProcess(), reinterpret_cast<uintptr_t>(address), out_info, &hit)
+                   .ok());
+    SX_REQUIRE(!hit);
+    const GuestRegionQueryCounters after = blackwall::GuestAddressSpaceQueryCounters();
+    SX_REQUIRE(after.misses == before.misses + 1);
+    SX_REQUIRE(after.backend_calls == before.backend_calls + 1);
+}
+
 void TestGuestMemoryInvalidation() {
     // Map through the XMem export: a fresh commit answers committed, the
     // repeat answer hits, and the HLE protection hook invalidates it.
@@ -399,7 +436,135 @@ void TestGuestMemoryInvalidation() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. A/B measurement: main's direct host call against the cached path
+// 3. Partial-failure branches: a host change that lands before a later step
+//    fails must still move the epoch and invalidate the cache
+// ---------------------------------------------------------------------------
+
+// Branch (a): the plain-commit loop of XMemMapPhysicalPages. A 64 KiB plain
+// reservation is followed by a free block and the call maps two pages, so the
+// first block commits (a host change) and the walk then fails on the second.
+// The call returns nullptr with the first block still committed; the epoch
+// must have moved with the successful commit.
+void TestPartialFailurePlainCommitBump() {
+    size_t count = 2;
+    size_t pages[2] = {0, 0};
+    SX_REQUIRE(XMemAllocatePhysicalPages(3ull, &count, pages) == 1);
+    SX_REQUIRE(count == 2 && pages[0] != 0 && pages[1] != 0);
+
+    void* plain = nullptr;
+    for (int attempt = 0; attempt < 8 && plain == nullptr; ++attempt) {
+        void* hole = VirtualAlloc(nullptr, 2u * 65536u, MEM_RESERVE, PAGE_READWRITE);
+        if (hole == nullptr) continue;
+        SX_REQUIRE(VirtualFree(hole, 0, MEM_RELEASE) != 0);
+        void* first = VirtualAlloc(hole, 65536u, MEM_RESERVE, PAGE_READWRITE);
+        if (first != hole) {
+            if (first != nullptr) SX_REQUIRE(VirtualFree(first, 0, MEM_RELEASE) != 0);
+            continue;
+        }
+        MEMORY_BASIC_INFORMATION next{};
+        if (VirtualQuery(reinterpret_cast<char*>(first) + 65536u, &next, sizeof(next)) != 0 &&
+            next.State == MEM_FREE) {
+            plain = first;
+        } else {
+            SX_REQUIRE(VirtualFree(first, 0, MEM_RELEASE) != 0);
+        }
+    }
+    SX_REQUIRE(plain != nullptr);
+
+    VirtualRegionInfo info;
+    const GuestRegionQueryCounters before = PrimeGuestQuery(plain, &info);
+    SX_REQUIRE(info.state == MEM_RESERVE);
+    const uint64_t epoch_before = blackwall::GuestPermissionEpoch();
+
+    SX_REQUIRE(XMemMapPhysicalPages(plain, 2, pages) == nullptr);
+
+    RequireGuestCacheInvalidated(plain, epoch_before, before, &info);
+    SX_REQUIRE(info.state == MEM_COMMIT);
+    MEMORY_BASIC_INFORMATION beyond{};
+    SX_REQUIRE(VirtualQuery(reinterpret_cast<char*>(plain) + 65536u, &beyond, sizeof(beyond)) != 0);
+    SX_REQUIRE(beyond.State == MEM_FREE);
+
+    SX_REQUIRE(VirtualFree(plain, 0, MEM_RELEASE) != 0);
+    SX_REQUIRE(XMemFreePhysicalPages(2, pages) == 1);
+}
+
+// Branch (b): placeholder replacement. A 128 KiB placeholder is mapped with
+// three pages from two allocations, so the work splits into two runs: run 1 is
+// one page from its own section and replaces the first 64 KiB placeholder with
+// a real view, run 2 is two consecutive pages from the other section and asks
+// for a 128 KiB view at the remaining 64 KiB placeholder, which the host
+// refuses. mapped_placeholder ends false, so the epoch must have moved with run
+// 1's replacement.
+void TestPartialFailurePlaceholderBump() {
+    size_t count_a = 1;
+    size_t page_a = 0;
+    SX_REQUIRE(XMemAllocatePhysicalPages(3ull, &count_a, &page_a) == 1);
+    SX_REQUIRE(count_a == 1 && page_a != 0);
+    size_t count_b = 2;
+    size_t pages_b[2] = {0, 0};
+    SX_REQUIRE(XMemAllocatePhysicalPages(3ull, &count_b, pages_b) == 1);
+    SX_REQUIRE(count_b == 2 && pages_b[0] != 0 && pages_b[1] != 0);
+
+    void* reserve = XMemVirtualAlloc(nullptr, 2u * 65536u, kReserve64kFlags, 3ull, 0x01u);
+    SX_REQUIRE(reserve != nullptr);
+
+    VirtualRegionInfo info;
+    const GuestRegionQueryCounters before = PrimeGuestQuery(reserve, &info);
+    SX_REQUIRE(info.state == MEM_RESERVE);
+    const uint64_t epoch_before = blackwall::GuestPermissionEpoch();
+
+    size_t plan[3] = {page_a, pages_b[0], pages_b[1]};
+    SX_REQUIRE(XMemMapPhysicalPages(reserve, 3, plan) == nullptr);
+
+    RequireGuestCacheInvalidated(reserve, epoch_before, before, &info);
+    SX_REQUIRE(info.state == MEM_COMMIT);
+
+    // Run 1 left a view over the first 64 KiB; the second 64 KiB is still a
+    // placeholder and is released on its own.
+    SX_REQUIRE(UnmapViewOfFile(reserve) != 0);
+    SX_REQUIRE(VirtualFree(reinterpret_cast<char*>(reserve) + 65536u, 0, MEM_RELEASE) != 0);
+    SX_REQUIRE(XMemFreePhysicalPages(1, &page_a) == 1);
+    SX_REQUIRE(XMemFreePhysicalPages(2, pages_b) == 1);
+}
+
+// Branch (c): HleVirtualAlloc releases the low-4 GiB cushion when a low
+// reservation finds no room, then retries the placement. The request here is
+// reserve-only and just under 4 GiB at a taken address, so the retry cannot
+// fit below the limit and the call returns nullptr after the cushion's host
+// reservation is already free; the epoch must have moved with the release.
+void TestPartialFailureCushionReleaseBump() {
+    char* previous = nullptr;
+    size_t previous_length = 0;
+    _dupenv_s(&previous, &previous_length, "BLACKWALL_LOW4G_CUSHION");
+    const bool had_previous = previous != nullptr;
+    const std::string saved(previous != nullptr ? previous : "");
+    std::free(previous);
+    _putenv_s("BLACKWALL_LOW4G_CUSHION", "");
+
+    SX_REQUIRE(blackwall::runtime::EnsureLow4gCushionBeforeDevice());
+    void* cushion = blackwall::runtime::ProcessLow4gCushionBase();
+    SX_REQUIRE(cushion != nullptr);
+
+    VirtualRegionInfo info;
+    const GuestRegionQueryCounters before = PrimeGuestQuery(cushion, &info);
+    SX_REQUIRE(info.state == MEM_RESERVE);
+    const uint64_t epoch_before = blackwall::GuestPermissionEpoch();
+
+    int stack_probe = 0;
+    const SIZE_T request_bytes =
+        static_cast<SIZE_T>(blackwall::runtime::kLow4gCushionLimitBytes - 0x10000ull);
+    SX_REQUIRE(HleVirtualAlloc(&stack_probe, request_bytes, MEM_RESERVE, PAGE_READWRITE) ==
+               nullptr);
+
+    SX_REQUIRE(blackwall::runtime::ProcessLow4gCushionBase() == nullptr);
+    RequireGuestCacheInvalidated(cushion, epoch_before, before, &info);
+    SX_REQUIRE(info.state == kMemFree);
+
+    _putenv_s("BLACKWALL_LOW4G_CUSHION", had_previous ? saved.c_str() : "");
+}
+
+// ---------------------------------------------------------------------------
+// 4. A/B measurement: main's direct host call against the cached path
 // ---------------------------------------------------------------------------
 
 void TestAbMeasurement() {
@@ -499,6 +664,9 @@ int main() {
     TestLockedCache();
 #if defined(_WIN32)
     TestGuestMemoryInvalidation();
+    TestPartialFailurePlainCommitBump();
+    TestPartialFailurePlaceholderBump();
+    TestPartialFailureCushionReleaseBump();
     TestAbMeasurement();
 #endif
     std::printf("[test_i697_xmem_query_cache] PASSED\n");

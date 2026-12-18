@@ -171,6 +171,7 @@ Status HostAddressSpaceBackend(void* ctx, uintptr_t address, VirtualRegionInfo* 
     out_info->type = mbi.Type;
     out_info->allocation_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
     out_info->allocation_protect = mbi.AllocationProtect;
+    out_info->partition_id = mbi.PartitionId;
     return Status::Ok();
 }
 
