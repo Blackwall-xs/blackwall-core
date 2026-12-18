@@ -17,6 +17,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "blackwall/core/config.h"
@@ -414,6 +415,51 @@ void TestBootErrorReportCarriesRequestedSwitches() {
     SX_REQUIRE(!inproc.switches.tls_slot0_redirect);
     SX_REQUIRE(std::filesystem::exists(config.report_path));
     std::remove(config.report_path.c_str());
+
+    // In-process: a package that inspects cleanly but targets a non-native
+    // device family exits on the early non-native return and still reports the
+    // switches the caller requested through EmulatorConfig.
+    const std::string nonnative_dir = TempPath("blackwall_boot_report_nonnative_package");
+    std::error_code ec;
+    std::filesystem::remove_all(nonnative_dir, ec);
+    std::filesystem::create_directories(nonnative_dir);
+    const std::filesystem::path source_package = PackagePath("default_boot_probe");
+    std::filesystem::copy_file(
+        source_package / "default_boot_probe.exe",
+        std::filesystem::path(nonnative_dir) / "default_boot_probe.exe",
+        std::filesystem::copy_options::overwrite_existing);
+    const std::string nonnative_config_text = ReplaceOnce(
+        ReadText((source_package / "MicrosoftGame.Config").string()),
+        "TargetDeviceFamilyForXboxOne=\"XboxGen9\"",
+        "TargetDeviceFamilyForXboxOne=\"XboxOneGen9Aware\"");
+    {
+        std::ofstream nonnative_config_file(
+            std::filesystem::path(nonnative_dir) / "MicrosoftGame.Config",
+            std::ios::binary);
+        nonnative_config_file << nonnative_config_text;
+        SX_REQUIRE(nonnative_config_file.good());
+    }
+    blackwall::EmulatorConfig nonnative_config;
+    nonnative_config.report_path = TempPath("blackwall_boot_report_inproc_nonnative.json");
+    nonnative_config.headless = true;
+    nonnative_config.in_process = true;
+    nonnative_config.import_routing = true;
+    nonnative_config.tls_slot0_redirect = true;
+    std::remove(nonnative_config.report_path.c_str());
+    blackwall::Emulator nonnative_emulator(nonnative_config);
+    const blackwall::Status nonnative_status = nonnative_emulator.BootPackage(nonnative_dir);
+    SX_REQUIRE(!nonnative_status.ok());
+    SX_REQUIRE(nonnative_status.code == blackwall::StatusCode::UnsupportedFormat);
+    SX_REQUIRE(nonnative_emulator.LastBootReportStatus().ok());
+    const BootReport& nonnative = nonnative_emulator.LastBootReport();
+    SX_REQUIRE(nonnative.exit_class == BootExitClass::BootError);
+    SX_REQUIRE(nonnative.switches.headless);
+    SX_REQUIRE(nonnative.switches.in_process);
+    SX_REQUIRE(nonnative.switches.import_routing);
+    SX_REQUIRE(nonnative.switches.tls_slot0_redirect);
+    SX_REQUIRE(std::filesystem::exists(nonnative_config.report_path));
+    std::remove(nonnative_config.report_path.c_str());
+    std::filesystem::remove_all(nonnative_dir, ec);
 }
 
 void TestUnwritablePathKeepsBootResult() {

@@ -1,0 +1,166 @@
+# Testing: the CTest label contract and the CI lanes
+
+This page states the CTest label contract that issue #570 introduced, the local
+command for each label set, and the CI lanes that run them. The build steps are
+in [Building & Running Tests](../README.md#building--running-tests) in the
+README; the contributing rules are in [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+## 1. The label contract
+
+Every managed CTest target in [`CMakeLists.txt`](../CMakeLists.txt) carries
+labels from one fixed vocabulary:
+
+| Label | Meaning |
+| :--- | :--- |
+| `win32` | The target is built and runs on Windows only. `blackwall_core` is a Windows library, so every `blackwall_add_test` target and every runner `add_test` target is `win32`. A non-Windows configure still lists the CTest entry, but only the `linux-safe` host targets are buildable there. |
+| `linux-safe` | The target is defined on a non-Windows host and passes there with no display and no GPU. |
+| `cpu` | Audited to run and pass with no graphics adapter, no WARP device requirement and no `dxil.dll` dependency, and deterministic. |
+| `gpu` | The GPU-capable lane: may create a D3D12 or Vulkan device, need a graphics adapter or WARP, or drive the Windows runner. |
+| `vulkan` | Exercises the Vulkan backend, bridge, translation, quirk table, descriptor-heap gate or udmabuf path. |
+
+The rules, checked by `python tools/check_gates.py` (G6) and by
+`python tools/check_test_labels.py`:
+
+- A managed target is one registered by `blackwall_add_test(<name> ...)` or by
+  a literal `add_test(NAME <name> ...)` block.
+- Every managed target carries exactly one platform label (`win32` or
+  `linux-safe`) and exactly one lane label (`cpu` or `gpu`). `cpu` and `gpu`
+  are never both on one target, and an unknown label fails the gate.
+- `blackwall_add_test` applies the default labels `win32;gpu`. A target joins
+  the `cpu` lane only when it is audited to the `cpu` rule above, and then the
+  default is replaced explicitly, for example
+  `set_tests_properties(test_name PROPERTIES LABELS "win32;cpu")`.
+- A literal `add_test` block sets its labels with
+  `set_tests_properties(<name> PROPERTIES LABELS "...")`; with none it fails
+  G6.
+- A `vulkan` target adds `vulkan` to its lane labels, for example
+  `"win32;gpu;vulkan"`, `"win32;cpu;vulkan"` or
+  `"linux-safe;cpu;vulkan"`.
+- The number of `win32` targets equals the CTest baseline that
+  [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) states, because that baseline is the
+  Windows target count. Adding a Windows target therefore updates the baseline
+  and the labels in the same pull request.
+
+Adding a non-Windows host target adds a `linux-safe` target and does not change
+the Windows baseline. The Windows baseline on `main` at `7cefb242` is **204**:
+200 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+(`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
+`test_boot_rt_showcase`, `test_boot_default_interactive`). With the eight
+non-Windows host targets (four CPU hosts and the four portable Vulkan and
+udmabuf hosts) the contract audits **212** managed targets on `main` at
+`7cefb242`, and **213** on the merged tree of this branch, which adds
+`test_boot_report` from issue #569 as the 205th Windows target.
+
+Run the audit alone with:
+
+```sh
+python tools/check_gates.py G6
+python tools/check_test_labels.py
+```
+
+## 2. Running each label set locally
+
+### Windows (the full suite family)
+
+Configure and build once from the repository root, with the same flags CI uses
+(see [Fresh clone](../README.md#fresh-clone) for the `vcvars64.bat` step):
+
+```bat
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+cmake --build build
+```
+
+List a set before running it; the counts move as targets are added, so ask the
+build tree instead of assuming a number:
+
+```bat
+ctest --test-dir build -N -L cpu
+ctest --test-dir build -N -L gpu
+ctest --test-dir build -N -L vulkan
+ctest --test-dir build -N -L win32
+```
+
+Run each set:
+
+```bat
+ctest --test-dir build -L cpu --output-on-failure
+ctest --test-dir build -L gpu --output-on-failure
+ctest --test-dir build -L vulkan --output-on-failure
+ctest --test-dir build -L win32 --output-on-failure
+```
+
+- `cpu` is the audited no-GPU set. It must pass on a host with no graphics
+  adapter reaching the process.
+- `gpu` is every other Windows target: the complement of `cpu` by the `gpu`
+  rule, which is what the `build-and-test` CI job runs after the `cpu` set.
+- `vulkan` is the Vulkan-focused Windows targets: `test_vulkan_backend`,
+  `test_vulkan_bridge`, `test_vulkan_quirks`, `test_vulkan_descriptor_heap` and
+  `test_udmabuf`.
+- `win32` is the whole Windows suite.
+
+The known host driver fault in `test_d3d12_spill_arena` is outside this
+contract; the suite history for it is at the top of
+[`TIER3_PROGRESS.md`](TIER3_PROGRESS.md).
+
+### Linux host targets
+
+The runner and `blackwall_core` are Windows-only, so a Linux configure builds
+only the standalone host targets: the eight targets below are excluded from the
+default build and built by name. (CMake still writes a CTest entry for every
+target the file registers, so select the host ones by name or with
+`-R '_host$'`.) They carry `linux-safe`; the four CPU host tests also carry
+`cpu` and the four Vulkan host tests also carry `vulkan`.
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+# The four pre-existing host targets (xmem mapping and the RDNA2 CPU hosts)
+cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host
+ctest --test-dir build -L linux-safe -R '_host$' --output-on-failure
+
+# The four portable Vulkan host targets
+cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host
+ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
+```
+
+Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
+was never built fails CTest as a missing executable. `DISPLAY` and
+`WAYLAND_DISPLAY` may be empty: none of the eight needs a display. The quirks
+table, the descriptor-heap gate, the udmabuf plan and the bridge translation
+half pass with no Vulkan device; the live half of `test_vulkan_bridge_host`
+prints `[SKIP] translated frame on the device (<reason>)` in the log when the
+host has no loadable Vulkan device, and `--verbose` keeps that line visible on
+a passing run.
+
+## 3. CI lanes
+
+`.github/workflows/ci.yml` runs these jobs on every push to `main` and every
+pull request:
+
+| Job | Runner | What it runs |
+| :--- | :--- | :--- |
+| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
+| `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
+| `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
+| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux. |
+| `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
+| `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
+
+### Optional hardware GPU lanes
+
+Two hardware lanes are defined as manual `workflow_dispatch` jobs. They never
+run on a push or a pull request. Trigger one by hand with
+`gh workflow run CI --ref <branch> -f live_gpu_windows=true` or
+`-f live_gpu_linux_vulkan=true`.
+
+| Job | Runner requirements | What it runs | Evidence artifact |
+| :--- | :--- | :--- | :--- |
+| `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and build, `blackwall --doctor --json`, then `ctest -L gpu --output-on-failure`. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`. |
+| `live-vulkan-linux` (display name `Live Vulkan lane (Linux, manual)`) | A self-hosted Linux x64 runner with a Vulkan device and loader (`libvulkan.so.1`) and the labels `self-hosted`, `linux`, `x64`, `vulkan`. | Configure, build the four portable Vulkan host targets, then `ctest -L vulkan -R '_host$' --output-on-failure --verbose`. | `live-vulkan-linux-evidence`: `live-vulkan-ctest.log`, `live-vulkan-ctest.xml`. |
+
+No runner with those labels is registered today, so a manual dispatch waits in
+the queue until one exists. The evidence artifacts are uploaded with
+`if: always()`, so a failed hardware run still leaves its log and JUnit report
+for diagnosis. On the Linux Vulkan lane a device turns the bridge skip into the
+live half, whose log line is `[PASS] translated frame: 256 dispatch elements
+and ... drawn texels verified on the device`.
