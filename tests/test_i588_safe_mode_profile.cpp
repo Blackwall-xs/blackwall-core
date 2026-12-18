@@ -325,6 +325,63 @@ ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>&
     return result;
 }
 
+// Issue #750: a title profile key that arms a class B switch in the safe-mode
+// disabled set is overridden when safe mode is on. The call order is the one
+// Emulator::BootPackage uses: PublishProfileEnvironment first, then
+// ResolveSafeMode and PublishSafeModeEnvironment.
+void TestProfileClassBKeysYieldToSafeMode() {
+    const std::string profile_path = TempPath("blackwall_i750_classb_profile.json");
+
+    // Safe mode on: the profile arms the switches as 1, then safe mode writes
+    // 0 to every switch in its disabled set.
+    ClearEnvironment();
+    WriteText(profile_path, R"({"version": 1, "safe_mode": true,
+  "d3d12x_extended_slots": true, "d3d12x_format_parity": true,
+  "d3d12x_translate": true, "descriptor_mirror": true,
+  "gpu_state_shadow": true, "pso_evict": true,
+  "shader_heap_ceiling": true, "spill_arena": true,
+  "split_submissions": true, "thread_placement": true,
+  "vram_slabs": true, "xmem_open_heap": true})");
+    blackwall::TitleProfile safe_profile;
+    SX_REQUIRE(blackwall::LoadTitleProfile(profile_path, safe_profile).ok());
+    blackwall::PublishProfileEnvironment(safe_profile);
+    SX_REQUIRE(GetEnvironment("BLACKWALL_D3D12X_TRANSLATE") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_DESCRIPTOR_MIRROR") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_SHADER_HEAP_CEILING") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_VRAM_SLABS") == "1");
+    const bool safe_mode = blackwall::ResolveSafeMode(blackwall::EmulatorConfig{}, safe_profile);
+    SX_REQUIRE(safe_mode);
+    blackwall::PublishSafeModeEnvironment(safe_mode);
+    for (const char* name : blackwall::SafeModeDisabledSwitches()) {
+        if (GetEnvironment(name) != "0") {
+            std::fprintf(stderr, "[test_i588] profile-armed switch not overridden: %s=%s\n",
+                         name, GetEnvironment(name).c_str());
+        }
+        SX_REQUIRE(GetEnvironment(name) == "0");
+    }
+    // A class B key outside the safe-mode set keeps the value the profile gave it.
+    SX_REQUIRE(GetEnvironment("BLACKWALL_GPU_STATE_SHADOW") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_PSO_EVICT") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_D3D12X_EXTENDED_SLOTS") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_THREAD_PLACEMENT") == "1");
+
+    // Control: safe mode off writes only the state variable, so the profile
+    // arming stands.
+    ClearEnvironment();
+    WriteText(profile_path, R"({"version": 1, "safe_mode": false,
+  "d3d12x_translate": true, "descriptor_mirror": true})");
+    blackwall::TitleProfile plain_profile;
+    SX_REQUIRE(blackwall::LoadTitleProfile(profile_path, plain_profile).ok());
+    blackwall::PublishProfileEnvironment(plain_profile);
+    SX_REQUIRE(!blackwall::ResolveSafeMode(blackwall::EmulatorConfig{}, plain_profile));
+    blackwall::PublishSafeModeEnvironment(false);
+    SX_REQUIRE(GetEnvironment("BLACKWALL_D3D12X_TRANSLATE") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_DESCRIPTOR_MIRROR") == "1");
+
+    std::remove(profile_path.c_str());
+    ClearEnvironment();
+}
+
 void TestSyntheticBootReachesPresentWithSafeModeOn() {
     // In-process: safe mode on still boots the synthetic probe to a present.
     ClearEnvironment();
@@ -537,6 +594,7 @@ int main() {
     TestSafeModeSetMatchesDocumentation();
     TestResolveAndPublish();
 #if defined(_WIN32)
+    TestProfileClassBKeysYieldToSafeMode();
     TestSyntheticBootReachesPresentWithSafeModeOn();
     TestSafeModeConsoleReservationEntry();
     TestExplicitCliFlagsAndProfilePrecedence();
