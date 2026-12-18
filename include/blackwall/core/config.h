@@ -97,6 +97,14 @@ struct EmulatorConfig {
     // Post-run route and stub report. Written only when asked for explicitly:
     // empty means no report, "-" means none as well.
     std::string report_path;
+    // Issue #618: the playability run evidence record writer (--evidence-out
+    // PATH, off by default). With the path empty no session is armed, the
+    // runner publishes none of the evidence switches and a run writes no
+    // record. The tier (--evidence-tier 30fps|60fps) and the optional memory
+    // budget (--evidence-memory-budget-bytes N) travel beside it.
+    std::string evidence_out_path;
+    std::string evidence_tier;
+    std::string evidence_memory_budget_bytes;
     std::string in_process_entry = "ScarlettGuestMain";
     std::string rt_dump_path;
     std::string raster_dump_path;
