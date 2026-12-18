@@ -432,7 +432,7 @@ target_link_libraries(XCurl PRIVATE blackwall_core $<$<PLATFORM_ID:Windows>:winh
 target_compile_definitions(XCurl PRIVATE BLACKWALL_BUILDING_XCURL=1)
 
 # ---------------------------------------------------------------------------
-# Blackwall CLI Emulator Runner
+# Blackwall CLI Title Runner
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # D3D12 Agility SDK
