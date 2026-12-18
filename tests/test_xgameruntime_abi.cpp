@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -10,7 +11,12 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#endif
 
 #include "blackwall/gdk/xgameruntime_abi.h"
 
@@ -122,6 +128,78 @@ void BLACKWALL_GDK_CALLBACK CustomFree(void *ptr, uint64_t attr) {
   g_custom_frees.fetch_add(1);
   XMemFreeDefault(ptr, attr);
 }
+
+// A vtable slot of a QueryApiImpl table object, at its zero-based index.
+template <typename Fn> Fn TableSlot(void *obj, int index) {
+  void **vtbl = *reinterpret_cast<void ***>(obj);
+  return reinterpret_cast<Fn>(vtbl[index]);
+}
+
+// Captures what a call writes to stderr, so a test can check the slot name an
+// unimplemented table slot logs. Windows CRT descriptor only; the non-Windows
+// build captures nothing.
+class StderrCapture {
+public:
+  explicit StderrCapture(const char *path) {
+#if defined(_WIN32)
+    path_ = path;
+    saved_fd_ = _dup(_fileno(stderr));
+    if (fopen_s(&file_, path_.c_str(), "w+") != 0) {
+      file_ = nullptr;
+    }
+    if (file_ != nullptr) {
+      _dup2(_fileno(file_), _fileno(stderr));
+    }
+#else
+    (void)path;
+#endif
+  }
+
+  ~StderrCapture() {
+#if defined(_WIN32)
+    if (saved_fd_ >= 0) {
+      std::fflush(stderr);
+      _dup2(saved_fd_, _fileno(stderr));
+      _close(saved_fd_);
+    }
+    if (file_ != nullptr) {
+      std::fclose(file_);
+    }
+#endif
+  }
+
+  StderrCapture(const StderrCapture &) = delete;
+  StderrCapture &operator=(const StderrCapture &) = delete;
+
+  std::string Text() {
+#if defined(_WIN32)
+    std::fflush(stderr);
+    if (file_ == nullptr) {
+      return {};
+    }
+    std::fflush(file_);
+    if (std::fseek(file_, 0, SEEK_SET) != 0) {
+      return {};
+    }
+    std::string out;
+    char buffer[256];
+    size_t got = 0;
+    while ((got = std::fread(buffer, 1, sizeof(buffer), file_)) > 0) {
+      out.append(buffer, got);
+    }
+    return out;
+#else
+    return {};
+#endif
+  }
+
+private:
+#if defined(_WIN32)
+  std::string path_;
+  std::FILE *file_ = nullptr;
+  int saved_fd_ = -1;
+#endif
+};
 
 } // namespace
 
@@ -939,6 +1017,290 @@ int main() {
 
     XGameSaveCloseContainer(gs_c);
     XGameSaveCloseProvider(gs_p);
+  }
+
+  // 11. The earlier XPackage interface table (issue #631): forty slots, the
+  // earlier header's slot order, and the slots a title reaches answered from
+  // the same offline package model as the latest table.
+  {
+    struct TestGuid {
+      uint32_t d1;
+      uint16_t d2;
+      uint16_t d3;
+      uint8_t d4[8];
+    };
+    constexpr TestGuid kApiPackage = {
+        0xAF406016u, 0xE850u, 0x4AA8u, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E}};
+    constexpr TestGuid kIidPackageLater = {
+        0xF92D8712u, 0x2B27u, 0x4D8Au, {0xBF, 0x01, 0x11, 0xA6, 0xF8, 0xE3, 0xEB, 0x42}};
+    constexpr TestGuid kIidPackageEarlier = {
+        0x0B9D556Eu, 0xAB70u, 0x43F4u, {0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40}};
+    constexpr TestGuid kIidIUnknown = {
+        0x00000000u, 0x0000u, 0x0000u, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
+    // An interface id no XPackage table answers.
+    constexpr TestGuid kIidNoInterface = {
+        0x0BADF00Du, 0x1111u, 0x2222u, {0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA}};
+    constexpr XGameResult kTooSmall = static_cast<XGameResult>(0x8007007Au);
+
+    using FnQuery = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const void *, void **);
+    using FnRelease = uint32_t(BLACKWALL_GDK_CALLBACK *)(void *);
+    using FnPackageId = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, size_t, char *);
+    using FnIsPackaged = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, bool *);
+    using FnPackageKind = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t *);
+    using FnEnumFeatures = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, void *, void *);
+    using FnEnumChunks = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                              const void *, void *, void *);
+    using FnFindChunk = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                              const void *, uint32_t *);
+    using FnEstimate = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                             const void *, uint64_t *, void *);
+    using FnInstallOrder = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                                 const void *);
+    using FnLocale = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, size_t, char *);
+    using FnProgress = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t,
+                                                             XPackageInstallationProgress *);
+    using FnCreateMonitor = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                                  const void *, uint32_t,
+                                                                  XTaskQueueHandle, uint64_t *);
+    using FnUpdateMonitor = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t);
+    using FnCloseMonitor = bool(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t);
+    using FnRegProgress = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t,
+                                                               XTaskQueueHandle, void *, void *,
+                                                               XTaskQueueRegistrationToken *);
+    using FnUnregProgress = bool(BLACKWALL_GDK_CALLBACK *)(void *, XTaskQueueRegistrationToken, bool);
+    using FnEnumerate = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint32_t, uint32_t, void *,
+                                                              void *);
+    using FnRegister = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, XTaskQueueHandle, void *,
+                                                             void *, XTaskQueueRegistrationToken *);
+    using FnPkgUnregister = bool(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, bool);
+    using FnMount = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint64_t *);
+    using FnMountAsync = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, XAsyncBlock *);
+    using FnMountResult = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, XAsyncBlock *, uint64_t *);
+    using FnCloseMount = bool(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t);
+    using FnPathSize = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t *);
+    using FnPath = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t, char *, size_t *);
+    using FnWriteStats = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, XPackageWriteStats *);
+    using FnUnimplemented = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uintptr_t, uintptr_t,
+                                                                  uintptr_t);
+
+    // The earlier id answers its own table, the same object on every ask.
+    void *earlier = nullptr;
+    CHECK(QueryApiImpl(&kApiPackage, &kIidPackageEarlier, &earlier) == XGR_S_OK &&
+          earlier != nullptr);
+    void *earlier_again = nullptr;
+    CHECK(QueryApiImpl(&kApiPackage, &kIidPackageEarlier, &earlier_again) == XGR_S_OK &&
+          earlier_again == earlier);
+    void *latest = nullptr;
+    CHECK(QueryApiImpl(&kApiPackage, &kIidPackageLater, &latest) == XGR_S_OK &&
+          latest != nullptr && latest != earlier);
+
+    // QueryInterface from the earlier table returns the earlier table itself
+    // for its own id and for IUnknown, with pointer identity, and the latest
+    // table for the later id. Slot 4 is the earlier header's re-query method
+    // and answers the same way.
+    for (const TestGuid &iid : {kIidPackageEarlier, kIidIUnknown}) {
+      void *out = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
+      CHECK(TableSlot<FnQuery>(earlier, 0)(earlier, &iid, &out) == XGR_S_OK && out == earlier);
+      out = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
+      CHECK(TableSlot<FnQuery>(earlier, 4)(earlier, &iid, &out) == XGR_S_OK && out == earlier);
+    }
+    void *out = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
+    CHECK(TableSlot<FnQuery>(earlier, 0)(earlier, &kIidPackageLater, &out) == XGR_S_OK &&
+          out == latest);
+    out = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
+    CHECK(TableSlot<FnQuery>(earlier, 4)(earlier, &kIidPackageLater, &out) == XGR_S_OK &&
+          out == latest);
+    out = reinterpret_cast<void *>(static_cast<uintptr_t>(1));
+    CHECK(TableSlot<FnQuery>(earlier, 0)(earlier, &kIidNoInterface, &out) ==
+          static_cast<XGameResult>(0x80004002u));
+
+    // Identity and features (slots 3, 5, 6, 7), the same answers the latest
+    // table gives from its own slots.
+    char package_id[128] = {};
+    CHECK(TableSlot<FnPackageId>(earlier, 3)(earlier, sizeof(package_id), package_id) == XGR_S_OK);
+    CHECK(std::strlen(package_id) > 0u);
+    char latest_id[128] = {};
+    CHECK(TableSlot<FnPackageId>(latest, 4)(latest, sizeof(latest_id), latest_id) == XGR_S_OK);
+    CHECK(std::strcmp(package_id, latest_id) == 0);
+    char too_small[4] = {};
+    CHECK(TableSlot<FnPackageId>(earlier, 3)(earlier, sizeof(too_small), too_small) == kTooSmall);
+
+    bool packaged = false;
+    CHECK(TableSlot<FnIsPackaged>(earlier, 5)(earlier, &packaged) == XGR_S_OK && packaged);
+    CHECK(TableSlot<FnIsPackaged>(earlier, 5)(earlier, nullptr) == XGR_E_POINTER);
+
+    uint32_t package_kind = 99u;
+    CHECK(TableSlot<FnPackageKind>(earlier, 6)(earlier, package_id, &package_kind) == XGR_S_OK &&
+          package_kind == 0u);
+    CHECK(TableSlot<FnPackageKind>(earlier, 6)(earlier, "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe",
+                                              &package_kind) == XGR_E_INVALIDARG);
+
+    int dummy = 0;
+    void *dummy_ptr = reinterpret_cast<void *>(&dummy);
+    CHECK(TableSlot<FnEnumFeatures>(earlier, 7)(earlier, package_id, dummy_ptr, dummy_ptr) ==
+          XGR_S_OK);
+    CHECK(TableSlot<FnEnumFeatures>(earlier, 7)(earlier, package_id, nullptr, nullptr) ==
+          XGR_E_INVALIDARG);
+
+    // Chunks (slots 8 to 11): the running package is installed and Ready, any
+    // other is Unavailable, and nothing is left to download.
+    CHECK(TableSlot<FnEnumChunks>(earlier, 8)(earlier, package_id, 0, nullptr, nullptr, dummy_ptr) ==
+          XGR_S_OK);
+    CHECK(TableSlot<FnEnumChunks>(earlier, 8)(earlier, package_id, 0, nullptr, nullptr, nullptr) ==
+          XGR_E_INVALIDARG);
+    uint32_t availability = 99u;
+    CHECK(TableSlot<FnFindChunk>(earlier, 9)(earlier, package_id, 0, nullptr, &availability) ==
+          XGR_S_OK);
+    CHECK(availability == XPackageChunkAvailability_Ready);
+    CHECK(TableSlot<FnFindChunk>(earlier, 9)(earlier, "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe",
+                                            0, nullptr, &availability) == XGR_S_OK);
+    CHECK(availability == XPackageChunkAvailability_Unavailable);
+    uint64_t download_size = 7ull;
+    CHECK(TableSlot<FnEstimate>(earlier, 10)(earlier, package_id, 0, nullptr, &download_size,
+                                             nullptr) == XGR_S_OK);
+    CHECK(download_size == 0ull);
+    CHECK(TableSlot<FnInstallOrder>(earlier, 11)(earlier, package_id, 0, nullptr) == XGR_S_OK);
+
+    // User locale (slot 12): the BLACKWALL_LOCALE override, as on the latest
+    // table's slot 11.
+    const char *saved_locale = std::getenv("BLACKWALL_LOCALE");
+    const std::string previous_locale = saved_locale ? saved_locale : "";
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_LOCALE", "pt-BR");
+#else
+    setenv("BLACKWALL_LOCALE", "pt-BR", 1);
+#endif
+    char locale[32] = {};
+    CHECK(TableSlot<FnLocale>(earlier, 12)(earlier, sizeof(locale), locale) == XGR_S_OK);
+    CHECK(std::strcmp(locale, "pt-BR") == 0);
+    char latest_locale[32] = {};
+    CHECK(TableSlot<FnLocale>(latest, 11)(latest, sizeof(latest_locale), latest_locale) == XGR_S_OK);
+    CHECK(std::strcmp(latest_locale, locale) == 0);
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_LOCALE", previous_locale.c_str());
+#else
+    setenv("BLACKWALL_LOCALE", previous_locale.c_str(), 1);
+#endif
+
+    // Installation monitor and progress registration (slots 13 to 17, 36).
+    uint64_t monitor = 0;
+    CHECK(TableSlot<FnCreateMonitor>(earlier, 14)(earlier, package_id, 0, nullptr, 250u, nullptr,
+                                                  &monitor) == XGR_S_OK);
+    CHECK(monitor != 0ull);
+    XPackageInstallationProgress progress{};
+    CHECK(TableSlot<FnProgress>(earlier, 13)(earlier, monitor, &progress) == XGR_S_OK);
+    CHECK(progress.launchable == 1u && progress.totalChunks > 0u &&
+          progress.installedChunks == progress.totalChunks);
+    CHECK(TableSlot<FnUpdateMonitor>(earlier, 15)(earlier, monitor) == XGR_S_OK);
+    CHECK(TableSlot<FnUpdateMonitor>(earlier, 15)(earlier, 0ull) == XGR_E_HANDLE);
+    XTaskQueueRegistrationToken progress_token{};
+    CHECK(TableSlot<FnRegProgress>(earlier, 17)(earlier, monitor, nullptr, nullptr, dummy_ptr,
+                                                &progress_token) == XGR_S_OK);
+    CHECK(progress_token.token != 0ull);
+    CHECK(TableSlot<FnUnregProgress>(earlier, 36)(earlier, progress_token, false));
+    CHECK(TableSlot<FnCloseMonitor>(earlier, 16)(earlier, monitor));
+    CHECK(!TableSlot<FnCloseMonitor>(earlier, 16)(earlier, monitor));
+
+    // Package enumeration and install notifications (slots 21, 22, 23, 29, 30,
+    // 31, 37, 38, 39).
+    int enum_calls = 0;
+    for (int slot : {21, 29, 39}) {
+      CHECK(TableSlot<FnEnumerate>(earlier, slot)(earlier, 1u, 1u, &enum_calls, dummy_ptr) ==
+            XGR_S_OK);
+      CHECK(TableSlot<FnEnumerate>(earlier, slot)(earlier, 1u, 1u, &enum_calls, nullptr) ==
+            XGR_E_INVALIDARG);
+    }
+    CHECK(enum_calls == 0);
+    XTaskQueueRegistrationToken installed_token{};
+    for (int slot : {22, 30, 37}) {
+      installed_token = {};
+      CHECK(TableSlot<FnRegister>(earlier, slot)(earlier, nullptr, nullptr, dummy_ptr,
+                                                 &installed_token) == XGR_S_OK);
+      CHECK(installed_token.token != 0ull);
+      CHECK(TableSlot<FnRegister>(earlier, slot)(earlier, nullptr, nullptr, nullptr,
+                                                 &installed_token) == XGR_E_INVALIDARG);
+    }
+    CHECK(TableSlot<FnPkgUnregister>(earlier, 38)(earlier, installed_token.token, true));
+    CHECK(!TableSlot<FnPkgUnregister>(earlier, 38)(earlier, 0ull, true));
+    CHECK(TableSlot<FnPkgUnregister>(earlier, 23)(earlier, installed_token.token, true));
+    CHECK(TableSlot<FnPkgUnregister>(earlier, 31)(earlier, installed_token.token, true));
+
+    // Mount, the three mount shapes and the mount path (slots 24 to 28, 32),
+    // then the write stats (slot 33).
+    uint64_t mount = 0;
+    CHECK(TableSlot<FnMount>(earlier, 24)(earlier, package_id, &mount) == XGR_S_OK &&
+          mount != 0ull);
+    size_t path_size = 0;
+    CHECK(TableSlot<FnPathSize>(earlier, 28)(earlier, mount, &path_size) == XGR_S_OK &&
+          path_size > 1u);
+    std::string mount_path(path_size, '\0');
+    size_t path_used = 0;
+    CHECK(TableSlot<FnPath>(earlier, 32)(earlier, mount, mount_path.size(), mount_path.data(),
+                                         &path_used) == XGR_S_OK);
+    CHECK(path_used == path_size && mount_path.back() == '\0');
+    char short_path[2] = {};
+    CHECK(TableSlot<FnPath>(earlier, 32)(earlier, mount, sizeof(short_path), short_path, nullptr) ==
+          kTooSmall);
+    CHECK(TableSlot<FnCloseMount>(earlier, 27)(earlier, mount));
+    CHECK(!TableSlot<FnCloseMount>(earlier, 27)(earlier, mount));
+    CHECK(TableSlot<FnPathSize>(earlier, 28)(earlier, mount, &path_size) == XGR_E_HANDLE);
+
+    XAsyncBlock mount_async{};
+    uint64_t async_mount = 0;
+    CHECK(TableSlot<FnMountAsync>(earlier, 25)(earlier, package_id, &mount_async) == XGR_S_OK);
+    CHECK(XAsyncGetStatus(&mount_async, true) == XGR_S_OK);
+    CHECK(TableSlot<FnMountResult>(earlier, 26)(earlier, &mount_async, &async_mount) == XGR_S_OK);
+    CHECK(async_mount != 0ull);
+    CHECK(TableSlot<FnCloseMount>(earlier, 27)(earlier, async_mount));
+    CHECK(TableSlot<FnMount>(earlier, 24)(earlier, nullptr, &mount) == XGR_E_INVALIDARG);
+
+    XPackageWriteStats write_stats{};
+    write_stats.bytesWritten = 7ull;
+    write_stats.writeCount = 3u;
+    CHECK(TableSlot<FnWriteStats>(earlier, 33)(earlier, &write_stats) == XGR_S_OK);
+    CHECK(write_stats.bytesWritten == 0ull && write_stats.writeCount == 0u);
+    CHECK(TableSlot<FnWriteStats>(earlier, 33)(earlier, nullptr) == XGR_E_POINTER);
+
+    // The install and uninstall chunk slots (18, 19, 20, 34, 35) have no
+    // offline answer: they return E_NOTIMPL and name themselves in the log.
+    const std::filesystem::path capture_path =
+        std::filesystem::temp_directory_path() / "blackwall_test_xgameruntime_abi_stderr.txt";
+    const std::pair<int, const char *> unimplemented[] = {
+        {18, "XPackageInstallChunks"},     {19, "XPackageInstallChunksAsync"},
+        {20, "XPackageInstallChunksResult"}, {34, "XPackageUninstallChunks"},
+        {35, "XPackageUninstallPackage"},
+    };
+    for (const auto &entry : unimplemented) {
+      StderrCapture capture(capture_path.string().c_str());
+      CHECK(TableSlot<FnUnimplemented>(earlier, entry.first)(earlier, 0u, 0u, 0u) ==
+            static_cast<XGameResult>(0x80004001u));
+      const std::string log = capture.Text();
+#if defined(_WIN32)
+      CHECK(log.find(entry.second) != std::string::npos);
+      CHECK(log.find("ApiImpl{0B9D556E} slot " + std::to_string(entry.first)) !=
+            std::string::npos);
+#else
+      (void)log;
+#endif
+    }
+    std::error_code capture_ec;
+    std::filesystem::remove(capture_path, capture_ec);
+
+    // The latest table's answers are unchanged: identity, locale, enumeration,
+    // write stats, and its own install slot still on E_NOTIMPL.
+    CHECK(TableSlot<FnIsPackaged>(latest, 3)(latest, &packaged) == XGR_S_OK && packaged);
+    CHECK(TableSlot<FnEnumerate>(latest, 20)(latest, 0u, 0u, nullptr, dummy_ptr) == XGR_S_OK);
+    XPackageWriteStats latest_stats{};
+    CHECK(TableSlot<FnWriteStats>(latest, 32)(latest, &latest_stats) == XGR_S_OK);
+    CHECK(latest_stats.bytesWritten == 0ull && latest_stats.writeCount == 0u);
+    CHECK(TableSlot<FnUnimplemented>(latest, 17)(latest, 0u, 0u, 0u) ==
+          static_cast<XGameResult>(0x80004001u));
+    // Ref counting still pairs AddRef with Release on both tables.
+    using FnAddRef = uint32_t(BLACKWALL_GDK_CALLBACK *)(void *);
+    const uint32_t earlier_refs = TableSlot<FnAddRef>(earlier, 1)(earlier);
+    CHECK(TableSlot<FnRelease>(earlier, 2)(earlier) == earlier_refs - 1u);
+    const uint32_t latest_refs = TableSlot<FnAddRef>(latest, 1)(latest);
+    CHECK(TableSlot<FnRelease>(latest, 2)(latest) == latest_refs - 1u);
   }
 
   // Cleanup
