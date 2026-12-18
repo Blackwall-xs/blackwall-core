@@ -161,14 +161,12 @@ void PushDs(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vdst, uint8_t a
                        (static_cast<uint32_t>(data0) << 8) | addr);
 }
 
-// MIMG `image_<op> vaddr, vdata, srsrc`: the two-word shape the multi-element
-// image forms are encoded in.
-void PushMimg(std::vector<uint8_t>& code, uint32_t opcode, uint8_t vaddr, uint8_t vdata,
-              uint8_t srsrc) {
-    PushWord(code, (0x3Cu << 26) | ((opcode >> 7) & 1u) | ((opcode & 0x7Fu) << 18) |
-                       (1u << 3) | (1u << 8));
-    PushWord(code, static_cast<uint32_t>(vaddr) | (static_cast<uint32_t>(vdata) << 8) |
-                       ((static_cast<uint32_t>(srsrc >> 2) & 0x1Fu) << 16));
+// SMEM `s_atc_probe`/`s_atc_probe_buffer`: encoding 0x3D in bits 31:26, the
+// opcode in bits 25:18, the cache mask literal in bits 12:6, the resource base
+// in 5:0; no register is read or written, so the second word is zero.
+void PushSmemProbe(std::vector<uint8_t>& code, uint32_t opcode) {
+    PushWord(code, (0x3Du << 26) | ((opcode & 0xFFu) << 18) | (30u << 6) | 4u);
+    PushWord(code, 0u);
 }
 
 // The spill arena's store: the observable sink every lifted program ends with.
@@ -800,13 +798,13 @@ int main() {
 
     // 11. The unsupported-opcode report: a form no branch lowers is named, and
     //     the strict policy refuses the program with its name in the message.
-    //     `image_load_by2` is one of the multi-element image forms this lifter
-    //     still has no DXIL lowering for, so it is the honest example (the six
-    //     scalar forms issue #571 lifted are no longer gaps).
+    //     `s_atc_probe` is a named cache-probe form with no DXIL lowering, so
+    //     it is the honest example (the six scalar forms issue #571 lifted and
+    //     the multi-element image forms issue #630 lifted are no longer gaps).
     {
         std::vector<uint8_t> gap;
-        PushMimg(gap, 0x042u, 0u, 4u, 8u);
-        SX_CHECK(DecodedName(gap) == "image_load_by2");
+        PushSmemProbe(gap, 0x026u);
+        SX_CHECK(DecodedName(gap) == "s_atc_probe");
 
         const NativeProgram prog = MakeCompute(gap);
         std::vector<uint8_t> dxbc;
@@ -817,7 +815,7 @@ int main() {
         SX_CHECK(!report.unsupported_opcodes.empty());
         bool named = false;
         for (const auto& op : report.unsupported_opcodes) {
-            if (op == "image_load_by2") named = true;
+            if (op == "s_atc_probe") named = true;
         }
         SX_CHECK(named);
         // A program that lowers whole reports nothing.
@@ -840,7 +838,7 @@ int main() {
             blackwall::rdna2::LiftRdna2ToDxil(prog, rejected_dxbc, strict);
         SX_CHECK(!refused.ok());
         SX_CHECK(refused.code == StatusCode::UnsupportedFormat);
-        SX_CHECK(refused.message.find("image_load_by2") != std::string::npos);
+        SX_CHECK(refused.message.find("s_atc_probe") != std::string::npos);
         // The strict policy leaves a properly lowered program alone.
         std::vector<uint8_t> strict_ok_dxbc;
         SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(clean_prog, strict_ok_dxbc, strict).ok());
