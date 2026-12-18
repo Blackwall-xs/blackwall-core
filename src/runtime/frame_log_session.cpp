@@ -23,10 +23,19 @@ namespace {
 // '_', collapse runs of '_' into one, so a value keeps its identity while
 // staying encodable.
 std::string SanitizeValueChars(const std::string& value) {
+    // Trim leading/trailing ASCII whitespace (space and tab) so " Gen9 "
+    // becomes "Gen9" instead of "_Gen9_". Interior invalid bytes (space,
+    // control < 0x20, DEL 0x7f, non-ASCII >= 0x80) are replaced with '_'
+    // and runs are collapsed.
+    size_t first = 0;
+    while (first < value.size() && (value[first] == ' ' || value[first] == '\t')) ++first;
+    size_t last = value.size();
+    while (last > first && (value[last - 1] == ' ' || value[last - 1] == '\t')) --last;
     std::string out;
-    out.reserve(value.size());
+    out.reserve(last - first);
     bool prev_underscore = false;
-    for (const char c : value) {
+    for (size_t i = first; i < last; ++i) {
+        const char c = value[i];
         const bool invalid = c == ' ' || c < 0x20 || c == 0x7f || static_cast<unsigned char>(c) >= 0x80;
         if (invalid) {
             if (!prev_underscore && !out.empty()) {
