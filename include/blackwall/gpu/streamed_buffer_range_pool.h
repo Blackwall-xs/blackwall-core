@@ -30,10 +30,15 @@ struct StreamedBufferSlabHandle {
     uint64_t size_bytes = 0;
 };
 
-// Configuration for the pool. slab_size_bytes is the size of every slab the
-// pool creates; max_slabs of 0 means unlimited. create_slab is invoked with a
-// fresh slab id and must fill the handle or return false to refuse. destroy_slab
-// is invoked for every slab the pool created when the pool is destroyed.
+// Configuration for the pool. slab_size_bytes is the minimum slab size the
+// pool accepts; max_slabs of 0 means unlimited. create_slab is invoked with a
+// fresh slab id and must fill the handle or return false to refuse. The
+// returned handle is kept as given: its resource must be non-null and its
+// size_bytes at least slab_size_bytes, and both Free bounds and the fresh free
+// extent use that size_bytes. A null resource or undersized handle is refused
+// and destroy_slab is called once with the handle as returned, so nothing
+// leaks and no slab is retained. destroy_slab is invoked for every slab the
+// pool kept when the pool is destroyed, with the size_bytes the creator gave.
 //
 // create_slab and destroy_slab must not re-enter the pool (directly or
 // indirectly) while the pool holds its internal mutex; re-entrancy deadlocks.
@@ -78,16 +83,19 @@ public:
     StreamedBufferRangePool(const StreamedBufferRangePool&) = delete;
     StreamedBufferRangePool& operator=(const StreamedBufferRangePool&) = delete;
 
-    // Sub-allocates size_bytes at `alignment` from a slab. Fails closed on a
-    // zero size, a non-power-of-two alignment, an alignment overflow, a request
-    // larger than a slab, or slab exhaustion. On success out holds slab_id,
-    // resource, gpu_va = slab.gpu_va + offset, offset and size_bytes.
+    // Sub-allocates size_bytes at `alignment` from a slab. The carved size is
+    // size_bytes rounded up to `alignment`, and the range's size_bytes is that
+    // rounded size. Fails closed on a zero size, a non-power-of-two alignment,
+    // an alignment overflow, a request larger than a slab, or slab exhaustion.
+    // On success out holds slab_id, resource, gpu_va = slab.gpu_va + offset,
+    // offset and the rounded size_bytes.
     Status Allocate(uint64_t size_bytes, uint64_t alignment,
                     StreamedBufferRange& out);
 
     // Gives a range back. Validates the slab id, size_bytes > 0, and an
-    // overflow-safe offset + size_bytes <= slab size, and rejects a range that
-    // is not currently live (double-free or never allocated). When fence_value
+    // overflow-safe offset + size_bytes <= the handle size the creator
+    // returned, and rejects a range that is not currently live (double-free or
+    // never allocated). When fence_value
     // is at or below the completed fence the bytes return to the free list and
     // coalesce at once; otherwise they are queued for fence retirement.
     Status Free(const StreamedBufferRange& range, uint64_t fence_value = 0);
@@ -127,7 +135,9 @@ private:
     // uint64 overflow.
     bool SlabFits(const Slab& slab, uint64_t size, uint64_t alignment,
                   uint64_t& out_offset) const;
-    // Carves `[offset, offset + size)` out of `slab` at the given `alignment`.
+    // Carves `[offset, offset + size)` out of `slab`. The caller passes an
+    // offset already aligned to the request alignment by SlabFits; the
+    // alignment parameter is accepted for symmetry and not consulted here.
     // Returns true when the piece came from a previously released extent, i.e.
     // a reuse rather than a fresh slab fill.
     bool Carve(Slab& slab, uint64_t offset, uint64_t size,
