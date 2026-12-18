@@ -181,7 +181,11 @@ ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 
 Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
 was never built fails CTest as a missing executable. `DISPLAY` and
-`WAYLAND_DISPLAY` may be empty: none of the eight needs a display. The quirks
+`WAYLAND_DISPLAY` may be empty: none of the eight CTest targets needs a display.
+The `cpu-shader-linux` job also builds
+`test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly,
+without a CTest entry, so the libstdc++ vector move-assignment path is
+exercised while the managed CTest target counts stay unchanged. The quirks
 table, the descriptor-heap gate, the udmabuf plan and the bridge translation
 half pass with no Vulkan device; the live half of `test_vulkan_bridge_host`
 prints `[SKIP] translated frame on the device (<reason>)` in the log when the
@@ -198,7 +202,7 @@ pull request:
 | `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the G4 registered-target count and the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
-| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux. |
+| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
 | `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 
