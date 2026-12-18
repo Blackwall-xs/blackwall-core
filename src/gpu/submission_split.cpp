@@ -4,6 +4,7 @@
 #include "blackwall/gpu/submission_split.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 
@@ -60,7 +61,8 @@ SubmissionSplitPlan PlanSubmissionGroups(const std::vector<SplitListInfo>& lists
                                          uint32_t max_groups,
                                          uint32_t min_group_size) {
     SubmissionSplitPlan plan;
-    const uint32_t n = static_cast<uint32_t>(lists.size());
+    if (lists.size() > UINT32_MAX) return plan;  // groups index uint32_t boundaries
+    const size_t n = lists.size();
     if (max_groups == 0 || max_groups > kDefaultSplitMaxGroups) max_groups = kDefaultSplitMaxGroups;
     if (min_group_size < kDefaultSplitMinGroupSize) min_group_size = kDefaultSplitMinGroupSize;
     if (min_group_size == 0) min_group_size = 1;
@@ -68,8 +70,8 @@ SubmissionSplitPlan PlanSubmissionGroups(const std::vector<SplitListInfo>& lists
 
     plan.closed_boundaries = 0;
     plan.refused_boundaries = 0;
-    for (uint32_t i = 1; i < n; ++i) {
-        if (BoundaryIsClosed(lists, i)) {
+    for (size_t i = 1; i < n; ++i) {
+        if (BoundaryIsClosed(lists, static_cast<uint32_t>(i))) {
             ++plan.closed_boundaries;
         } else {
             ++plan.refused_boundaries;
@@ -79,27 +81,30 @@ SubmissionSplitPlan PlanSubmissionGroups(const std::vector<SplitListInfo>& lists
     // One group covering the batch is the answer whenever the batch is too
     // small to pay for two submissions or the caller asked for one group.
     if (max_groups < 2 || n < 2 * min_group_size) {
-        plan.groups.push_back(SubmissionSplitPlan::Group{0, n});
+        plan.groups.push_back(SubmissionSplitPlan::Group{0, static_cast<uint32_t>(n)});
         return plan;
     }
 
     // Every closed interior boundary is a candidate, an F28 split point
     // included: the queue already cuts the submission there, so a group
-    // boundary there costs nothing extra.
+    // boundary there costs nothing extra. A list that splits on its own wait
+    // is still only a candidate where the boundary is dependency-closed, so a
+    // splits_on_wait list never cuts across an unclosed write/wait boundary
+    // and closed.size() never exceeds plan.closed_boundaries.
     std::vector<uint32_t> closed;
     closed.reserve(plan.closed_boundaries);
-    for (uint32_t i = 1; i < n; ++i) {
-        if (lists[i].splits_on_wait || BoundaryIsClosed(lists, i)) {
-            closed.push_back(i);
+    for (size_t i = 1; i < n; ++i) {
+        if (BoundaryIsClosed(lists, static_cast<uint32_t>(i))) {
+            closed.push_back(static_cast<uint32_t>(i));
         }
     }
     if (closed.empty()) {
-        plan.groups.push_back(SubmissionSplitPlan::Group{0, n});
+        plan.groups.push_back(SubmissionSplitPlan::Group{0, static_cast<uint32_t>(n)});
         return plan;
     }
 
-    const uint32_t target = TargetGroupCount(n, min_group_size) <= max_groups
-                                ? TargetGroupCount(n, min_group_size)
+    const uint32_t target = TargetGroupCount(static_cast<uint32_t>(n), min_group_size) <= max_groups
+                                ? TargetGroupCount(static_cast<uint32_t>(n), min_group_size)
                                 : max_groups;
     if (target >= 3 && closed.size() >= 2) {
         // Two boundaries, each segment at least the minimum, the largest
@@ -115,7 +120,7 @@ SubmissionSplitPlan PlanSubmissionGroups(const std::vector<SplitListInfo>& lists
                 const uint32_t j = closed[b];
                 const uint32_t first = i;
                 const uint32_t second = j - i;
-                const uint32_t third = n - j;
+                const uint32_t third = static_cast<uint32_t>(n - j);
                 if (first < min_group_size || second < min_group_size ||
                     third < min_group_size) {
                     continue;
@@ -132,7 +137,7 @@ SubmissionSplitPlan PlanSubmissionGroups(const std::vector<SplitListInfo>& lists
         if (found) {
             plan.groups.push_back(SubmissionSplitPlan::Group{0, best_i});
             plan.groups.push_back(SubmissionSplitPlan::Group{best_i, best_j});
-            plan.groups.push_back(SubmissionSplitPlan::Group{best_j, n});
+            plan.groups.push_back(SubmissionSplitPlan::Group{best_j, static_cast<uint32_t>(n)});
             return plan;
         }
     }
@@ -144,7 +149,7 @@ SubmissionSplitPlan PlanSubmissionGroups(const std::vector<SplitListInfo>& lists
     bool found = false;
     for (const uint32_t i : closed) {
         const uint32_t first = i;
-        const uint32_t second = n - i;
+        const uint32_t second = static_cast<uint32_t>(n - i);
         if (first < min_group_size || second < min_group_size) continue;
         const uint32_t largest = std::max(first, second);
         if (!found || largest < best_largest) {
@@ -154,12 +159,13 @@ SubmissionSplitPlan PlanSubmissionGroups(const std::vector<SplitListInfo>& lists
         }
     }
     if (!found) {
-        plan.groups.push_back(SubmissionSplitPlan::Group{0, n});
+        plan.groups.push_back(SubmissionSplitPlan::Group{0, static_cast<uint32_t>(n)});
         return plan;
     }
     plan.groups.push_back(SubmissionSplitPlan::Group{0, best_i});
-    plan.groups.push_back(SubmissionSplitPlan::Group{best_i, n});
+    plan.groups.push_back(SubmissionSplitPlan::Group{best_i, static_cast<uint32_t>(n)});
     return plan;
 }
+
 
 }  // namespace blackwall::gpu
