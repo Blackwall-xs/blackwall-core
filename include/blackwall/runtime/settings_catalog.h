@@ -13,7 +13,7 @@ namespace blackwall {
 struct SettingsCatalogRow {
     // The switch name, e.g. "BLACKWALL_ASYNC_SUBMIT".
     std::string name;
-    // The value type: bool, enum, uint, bytes, path, hex, string.
+    // The value type: bool, enum, int, uint, bytes, path, hex, string.
     std::string type;
     // The effective default when the variable is unset, as spelled in the doc.
     std::string default_value;
@@ -44,6 +44,6 @@ public:
 
 // Renders the catalog as one pretty-printed JSON document under schema
 // blackwall.settings-catalog/1, one member per line.
-std::string FormatSettingsCatalogJson(const SettingsCatalog& catalog);
+std::string FormatSettingsCatalogJson();
 
 }  // namespace blackwall
