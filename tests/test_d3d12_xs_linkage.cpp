@@ -52,6 +52,7 @@
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "skip_report.h"
 
 // The always-on checks this file's own shape wants: they carry the condition
 // and, for the equality form, the values seen, and they end the run instead of
@@ -807,7 +808,12 @@ PSOut main(PSIn input) {
     SX_CHECK(check.coverage_complete);
 
     uint64_t device = 0;
-    SX_CHECK(CreateWarpTestDevice(&device));
+    if (!CreateWarpTestDevice(&device)) {
+        blackwall::test::ReportSkippedPart(
+            "test_d3d12_xs_linkage", "live half",
+            "no D3D12 WARP device could be created on this host");
+        return blackwall::test::kSkipReturnCode;
+    }
     void* native_device = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
     SX_REQUIRE(native_device != nullptr);
@@ -941,7 +947,12 @@ int TestLiftLevelLinkageLiveOnWarp() {
     SX_CHECK_EQ(report.missing_rows[0].semantic_index, 1u);
 
     uint64_t device = 0;
-    SX_CHECK(CreateWarpTestDevice(&device));
+    if (!CreateWarpTestDevice(&device)) {
+        blackwall::test::ReportSkippedPart(
+            "test_d3d12_xs_linkage", "live half",
+            "no D3D12 WARP device could be created on this host");
+        return blackwall::test::kSkipReturnCode;
+    }
     void* native_device = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
     SX_REQUIRE(native_device != nullptr);
@@ -1036,7 +1047,12 @@ int TestModuleRepairLiveOnWarp() {
     }
 
     uint64_t device = 0;
-    SX_CHECK(CreateWarpTestDevice(&device));
+    if (!CreateWarpTestDevice(&device)) {
+        blackwall::test::ReportSkippedPart(
+            "test_d3d12_xs_linkage", "live half",
+            "no D3D12 WARP device could be created on this host");
+        return blackwall::test::kSkipReturnCode;
+    }
     void* native_device = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
     SX_REQUIRE(native_device != nullptr);
@@ -1105,14 +1121,24 @@ int main() {
     TestModuleRepairRefusesBrokenModule();
     TestModuleRepairKeepsContainerShape();
 #if defined(_WIN32)
-    const int live = TestLinkedPairLiveOnWarp();
+    const auto live_result = [](int rc) -> int {
+        if (rc == 0) return 0;
+        if (rc == blackwall::test::kSkipReturnCode) {
+            return blackwall::test::ReportSkip(
+                "test_d3d12_xs_linkage",
+                "no D3D12 WARP device on this host: the live half is skipped");
+        }
+        return rc;
+    };
+    const int live = live_result(TestLinkedPairLiveOnWarp());
     if (live != 0) return live;
-    const int lift_live = TestLiftLevelLinkageLiveOnWarp();
+    const int lift_live = live_result(TestLiftLevelLinkageLiveOnWarp());
     if (lift_live != 0) return lift_live;
-    const int module_live = TestModuleRepairLiveOnWarp();
+    const int module_live = live_result(TestModuleRepairLiveOnWarp());
     if (module_live != 0) return module_live;
 #else
-    std::cout << "[test_d3d12_xs_linkage] no D3D12 on this host, the live half is skipped\n";
+    return blackwall::test::ReportSkip("test_d3d12_xs_linkage",
+                                       "no D3D12 on this host, the live half is skipped");
 #endif
     std::cout << "[test_d3d12_xs_linkage] all checks passed\n";
     return 0;
