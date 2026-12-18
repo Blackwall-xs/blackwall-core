@@ -248,7 +248,7 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
             if (insn_len > src_len - insn_start) {
                 return fail(StatusCode::InvalidArgument, "truncated ModRM");
             }
-            const uint8_t modrm = src_code[cursor];
+            const uint8_t modrm = src_code[modrm_abs];
             const uint8_t mod = (modrm >> 6) & 0x3;
             const uint8_t rm = modrm & 0x7;
 
@@ -281,7 +281,7 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
             } else if (op == 0x83) {
                 imm_size = 1;
                 insn_len += imm_size;
-            } else if (op == 0x81 || op == 0xFF) {
+            } else if (op == 0x81) {
                 imm_size = 4;
                 insn_len += imm_size;
             }
@@ -336,6 +336,12 @@ Status RelocateX64Prologue(const uint8_t* src_code, size_t src_len,
                                    src_code + insn_start + insn_len);
             size_t tramp_disp_field = out_trampoline->size() - insn_len +
                                       (disp_field - insn_start);
+            if ((disp_field - insn_start) + 4 > insn_len ||
+                tramp_disp_field + 4 > out_trampoline->size()) {
+                out_trampoline->clear();
+                return fail(StatusCode::InvalidArgument,
+                            "displacement field out of bounds");
+            }
             WriteDisp32(&(*out_trampoline)[tramp_disp_field],
                         static_cast<int32_t>(new_disp64));
         } else {

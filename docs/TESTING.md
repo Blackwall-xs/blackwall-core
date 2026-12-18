@@ -42,29 +42,32 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `6d56b89d` is **209**:
-205 `blackwall_add_test` names plus the four literal `add_test` runner blocks
-(`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
-`test_boot_rt_showcase`, `test_boot_default_interactive`), including
-`test_i621_package_drive` from issue #621, `test_gameinput_readings` from
-issue #632 and `test_xaudio2_extensible` from issue #641. The contract audits
-**217** managed targets (209 `win32`, 8 `linux-safe`, 46 `cpu`, 171 `gpu`,
-9 `vulkan`). Issue #637 extends `test_xmem_mapping` and adds no CTest target.
-Issue #653 extends gate G4 and adds no CTest target.
-Issue #677 relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`,
-because it drives the runner and on Windows `blackwall --doctor --json` creates
-a D3D12 device, and adds no CTest target.
+the Windows baseline. The Windows baseline on the merged base `origin/main` at
+`4fe96b88` is **215**: 211 `blackwall_add_test` names plus the four literal
+`add_test` runner blocks (`test_boot_hello_scarlett`,
+`test_warm_pipeline_cache`, `test_boot_rt_showcase`,
+`test_boot_default_interactive`), including `test_i621_package_drive` from
+issue #621, `test_gameinput_readings` from issue #632,
+`test_xaudio2_extensible` from issue #641, `test_virtual_query_cache` from
+issue #683, `test_placed_shadow_slab_allocator` from issue #682,
+`test_streamed_buffer_range_pool` from issue #685,
+`test_x64_prologue_relocator` from issue #684, `test_mip_residency_guard`
+from issue #686 and `test_frame_stall_watchdog` from issue #617. The contract
+audits **223** managed targets (215 `win32`, 8 `linux-safe`, 52 `cpu`, 171
+`gpu`, 9 `vulkan`). Issue #637 extends `test_xmem_mapping` and adds no CTest
+target. Issue #653 extends gate G4 and adds no CTest target. Issue #677
+relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`, because it
+drives the runner and on Windows `blackwall --doctor --json` creates a D3D12
+device, and adds no CTest target. Issue #691 extends
+`test_f80_hierarchical_writewatch` and adds no CTest target.
+Issue #634 adds `test_skip_contract` (`win32;cpu`) as target 216, so this
+merged branch registers **216** Windows targets (212 `blackwall_add_test`
+names plus the four literal blocks) and the contract audits **224** managed
+targets (216 `win32`, 8 `linux-safe`, 53 `cpu`, 171 `gpu`, 9 `vulkan`).
 The earlier `main` at `d36205f9` carried **208** Windows targets (204
 `blackwall_add_test` names plus the four literal blocks) and **216** managed
 targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
 carried **207** Windows targets and **215** managed targets.
-The current merged tree over `origin/main` at `19eb0098` carries **214**
-Windows targets (210 `blackwall_add_test` names plus the four literal
-blocks) and **222** managed targets (214 `win32`, 8 `linux-safe`, 51
-`cpu`, 171 `gpu`, 9 `vulkan`); issue #634 adds `test_skip_contract`
-(`win32;cpu`) as target 215 for **215/215** Windows targets and **223**
-managed targets (215 `win32`, 8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9
-`vulkan`).
 
 Run the audit alone with:
 
@@ -86,7 +89,7 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (209/209 on `main` at `6d56b89d`).
+tracker baseline (216/216 on this merged branch over `origin/main` at `4fe96b88`).
 
 ### The CTest skip contract (issue #634)
 
@@ -101,7 +104,7 @@ suite still exits 0. A skipped part inside a test whose live half ran is
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
 (`win32;cpu`) pins the line format and the exit code path. On the default
-`BLACKWALL_PREFER_WARP=1` run 213 of the 215 Windows targets pass and
+`BLACKWALL_PREFER_WARP=1` run 214 of the 216 Windows targets pass and
 `test_bcpack_gpu` and `test_d3d12_pipeline_library` are Skipped on the WARP
 software adapter; with
 `BLACKWALL_PREFER_WARP=0` the other five live-GPU targets run and pass on the

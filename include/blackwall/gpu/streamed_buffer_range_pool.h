@@ -34,6 +34,9 @@ struct StreamedBufferSlabHandle {
 // pool creates; max_slabs of 0 means unlimited. create_slab is invoked with a
 // fresh slab id and must fill the handle or return false to refuse. destroy_slab
 // is invoked for every slab the pool created when the pool is destroyed.
+//
+// create_slab and destroy_slab must not re-enter the pool (directly or
+// indirectly) while the pool holds its internal mutex; re-entrancy deadlocks.
 struct StreamedBufferPoolConfig {
     uint64_t slab_size_bytes = 4ull * 1024ull * 1024ull;
     uint64_t default_alignment = 256;
@@ -98,7 +101,10 @@ public:
 
     // The pool's completed fence, advanced by RetireCompleted and consulted by
     // Free to decide immediate release versus fence retirement.
-    uint64_t completed_fence() const noexcept { return completed_fence_; }
+    uint64_t completed_fence() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return completed_fence_;
+    }
 
 private:
     struct Extent {
@@ -116,11 +122,14 @@ private:
         std::unordered_map<uint64_t, uint64_t> live;  // offset -> size
     };
 
+    // SlabFits uses `alignment` (the effective alignment of the request, not
+    // the pool default) to align the extent base and to bound the fit without
+    // uint64 overflow.
     bool SlabFits(const Slab& slab, uint64_t size, uint64_t alignment,
                   uint64_t& out_offset) const;
-    // Carves `[offset, offset + size)` out of `slab`. Returns true when the
-    // piece came from a previously released extent, i.e. a reuse rather than a
-    // fresh slab fill.
+    // Carves `[offset, offset + size)` out of `slab` at the given `alignment`.
+    // Returns true when the piece came from a previously released extent, i.e.
+    // a reuse rather than a fresh slab fill.
     bool Carve(Slab& slab, uint64_t offset, uint64_t size,
                uint64_t alignment);
     void ReturnToFreeList(Slab& slab, uint64_t offset, uint64_t bytes);
@@ -128,10 +137,13 @@ private:
     const Slab* FindSlab(uint64_t id) const;
 
     StreamedBufferPoolConfig config_;
+    // Guard for slabs_, retired_, stats_, completed_fence_. create_slab and
+    // destroy_slab callbacks run while it is held and must not re-enter.
     mutable std::mutex mutex_;
     uint64_t completed_fence_ = 0;
     uint64_t next_slab_id_ = 1;
     std::vector<Slab> slabs_;
+    // Guarded by mutex_.
     // Retired ranges awaiting a fence, in release order.
     struct Retired {
         uint64_t slab_id = 0;
@@ -141,6 +153,7 @@ private:
     };
     std::vector<Retired> retired_;
     StreamedBufferRangePoolStats stats_;
+    // Guarded by mutex_.
 };
 
 }  // namespace blackwall::gpu

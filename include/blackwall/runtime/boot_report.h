@@ -43,10 +43,24 @@ enum class BootExitClass : uint8_t {
     GuestNonZero,   // the guest returned or exited with a non-zero code
     Timeout,        // a child boot outlived its bounded wait and was stopped
     BootError,      // the boot did not reach the guest (package, loader or init error)
+    Stall,          // the frame-stall watchdog ended the run (issue #617)
 };
 
 const char* BootExitClassName(BootExitClass exit_class) noexcept;
 bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept;
+
+// Issue #617: the exit class of a child-process exit code. `timed_out` names
+// the bounded wait, a DXGI removal code HostFault, an exception code
+// GuestFault, 0 Clean and any other non-zero code GuestNonZero. The frame-stall
+// exit code (86) names Stall only when `frame_stall_armed` is true (the
+// BLACKWALL_FRAME_STALL_MS switch that arms the watchdog is set): without the
+// switch a guest's own exit 86 keeps the pre-#617 GuestNonZero class. The
+// watchdog's own in-process exit path states Stall directly.
+BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code,
+                                          bool frame_stall_armed = false) noexcept;
+
+// True for the frame-stall watchdog exit code (issue #617).
+bool BootCodeNamesFrameStall(uint32_t code) noexcept;
 
 // The fault class of an exception code: "access-violation" for 0xC0000005,
 // "illegal-instruction", "breakpoint", "stack-overflow", "fast-fail", "other"

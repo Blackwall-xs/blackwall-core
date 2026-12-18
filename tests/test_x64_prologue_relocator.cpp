@@ -259,6 +259,188 @@ int main() {
                         .ok()); // src_len < min_patch_bytes
     }
 
+    // ------------------------------------------------------------------
+    // Exact-length decode vectors (Finding 1: ModRM cursor past opcode).
+    // ------------------------------------------------------------------
+    {
+        // mov rbp, rsp  (48 89 E5)
+        {
+            const uint8_t code[] = {0x48, 0x89, 0xE5};
+            std::vector<uint8_t> o; size_t s = 0;
+            SX_REQUIRE(RelocateX64Prologue(code, 3, kSrcVa, kTrampolineVa, 3,
+                                           &o, &s).ok());
+            SX_REQUIRE(s == 3 && o.size() == 3 + 6 + 8);
+        }
+        // sub rsp, 0x20  (48 83 EC 20)
+        {
+            const uint8_t code[] = {0x48, 0x83, 0xEC, 0x20};
+            std::vector<uint8_t> o; size_t s = 0;
+            SX_REQUIRE(RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 4,
+                                           &o, &s).ok());
+            SX_REQUIRE(s == 4 && o.size() == 4 + 6 + 8);
+        }
+        // sub rsp, imm32  (48 81 EC 78 56 34 12)
+        {
+            const uint8_t code[] = {0x48, 0x81, 0xEC, 0x78, 0x56, 0x34, 0x12};
+            std::vector<uint8_t> o; size_t s = 0;
+            SX_REQUIRE(RelocateX64Prologue(code, 7, kSrcVa, kTrampolineVa, 7,
+                                           &o, &s).ok());
+            SX_REQUIRE(s == 7 && o.size() == 7 + 6 + 8);
+        }
+        // mov [rsp+8], rbx  (48 89 5C 24 08)
+        {
+            const uint8_t code[] = {0x48, 0x89, 0x5C, 0x24, 0x08};
+            std::vector<uint8_t> o; size_t s = 0;
+            SX_REQUIRE(RelocateX64Prologue(code, 5, kSrcVa, kTrampolineVa, 5,
+                                           &o, &s).ok());
+            SX_REQUIRE(s == 5 && o.size() == 5 + 6 + 8);
+        }
+        // test rax, rax  (48 85 C0)
+        {
+            const uint8_t code[] = {0x48, 0x85, 0xC0};
+            std::vector<uint8_t> o; size_t s = 0;
+            SX_REQUIRE(RelocateX64Prologue(code, 3, kSrcVa, kTrampolineVa, 3,
+                                           &o, &s).ok());
+            SX_REQUIRE(s == 3 && o.size() == 3 + 6 + 8);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // push/pop/nop/ret.
+    // ------------------------------------------------------------------
+    {
+        const uint8_t push[] = {0x50};   // push rax
+        const uint8_t pop[] = {0x58};    // pop rax
+        const uint8_t nop[] = {0x90};    // nop
+        const uint8_t ret[] = {0xC3};    // ret
+        for (const uint8_t* code : {push, pop, nop, ret}) {
+            std::vector<uint8_t> o; size_t s = 0;
+            SX_REQUIRE(RelocateX64Prologue(code, 1, kSrcVa, kTrampolineVa, 1,
+                                           &o, &s).ok());
+            SX_REQUIRE(s == 1 && o.size() == 1 + 6 + 8 && o[0] == code[0]);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // SIB: mov rax, [rsp + rax*1]  (48 8B 04 24)
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0x48, 0x8B, 0x04, 0x24};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 4,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 4 && o.size() == 4 + 6 + 8);
+        SX_REQUIRE(o[0] == 0x48 && o[1] == 0x8B && o[2] == 0x04 && o[3] == 0x24);
+    }
+
+    // ------------------------------------------------------------------
+    // C7: mov dword [rip+disp32], imm32  (C7 05 <disp32> <imm32>)
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0xC7, 0x05, 0x04, 0x00, 0x00, 0x00,
+                                0x78, 0x56, 0x34, 0x12};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 10, kSrcVa, kTrampolineVa, 10,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 10);
+        SX_REQUIRE(o.size() == 10 + 6 + 8);
+    }
+
+    // ------------------------------------------------------------------
+    // 0F 1F multi-byte NOP with ModRM (0F 1F 00 = nop [rax])
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0x0F, 0x1F, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 3, kSrcVa, kTrampolineVa, 3,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 3 && o.size() == 3 + 6 + 8);
+    }
+
+    // ------------------------------------------------------------------
+    // endbr64 (F3 0F 1E FB) -> NotImplemented (no decoder entry)
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0xF3, 0x0F, 0x1E, 0xFB};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(!RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 4,
+                                        &o, &s).ok());
+    }
+
+    // ------------------------------------------------------------------
+    // REX.W B8 + imm64: mov rax, imm64  (48 B8 <imm64>)
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0x48, 0xB8, 0x78, 0x56, 0x34, 0x12,
+                                0x00, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 10, kSrcVa, kTrampolineVa, 6,
+                                       &o, &s).ok());
+        // B8 is decoded as mov r32, imm32; REX.W imm64 is not modeled here.
+        SX_REQUIRE(s == 6 && o.size() == 6 + 6 + 8);
+    }
+
+    // ------------------------------------------------------------------
+    // FF group (Finding 3): FF C0 is 2 bytes; FF 25 disp32 is 6 bytes.
+    // ------------------------------------------------------------------
+    {
+        const uint8_t ff_c0[] = {0xFF, 0xC0};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(ff_c0, 2, kSrcVa, kTrampolineVa, 2,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 2 && o.size() == 2 + 6 + 8);
+        SX_REQUIRE(o[0] == 0xFF && o[1] == 0xC0);
+    }
+    {
+        const uint8_t code[] = {0xFF, 0x25, 0x10, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 6, kSrcVa, kTrampolineVa, 6,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 6 && o.size() == 6 + 6 + 8);
+    }
+
+    // ------------------------------------------------------------------
+    // RIP-relative vectors (Finding 2): tight bounds on the disp field.
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0x48, 0x01, 0x05, 0x10, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 7, kSrcVa, kTrampolineVa, 7,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 7);
+        // target = 0x1000 + 7 + 0x10 = 0x1017; relocated = 0x1017 - (0x2000 + 7).
+        SX_REQUIRE(ReadU32(&o[3]) == 0xFFFFF010u);
+    }
+    {
+        const uint8_t code[] = {0x0F, 0xB6, 0x05, 0x10, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 7, kSrcVa, kTrampolineVa, 7,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 7);
+    }
+
+    // ------------------------------------------------------------------
+    // Failure leaves out_trampoline cleared and out_stolen_bytes unwritten.
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0xCC}; // int3, unsupported
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code, 1, kSrcVa, kTrampolineVa, 1,
+                                              &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(o.empty());
+    }
+    {
+        const uint8_t code[] = {0x48, 0x8D, 0x05, 0xF9}; // truncated lea
+        std::vector<uint8_t> o; size_t s = 0;
+        const Status st = RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 7,
+                                              &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(o.empty());
+    }
+
     std::cout << "[test_x64_prologue_relocator] PASSED\n";
     return 0;
 }
