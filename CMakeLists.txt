@@ -134,6 +134,7 @@ add_library(blackwall_core STATIC
     src/gpu/root_binding.cpp
     src/gpu/coherence.cpp
     src/gpu/async_submit.cpp
+    src/gpu/deferred_cmdlist.cpp
     src/gpu/dirty_diff.cpp
     src/gpu/bcpack_gpu.cpp
     src/gpu/vulkan_backend.cpp
@@ -1521,7 +1522,12 @@ target_link_libraries(test_d3d12_tiled_texture_sync PRIVATE d3d12_xs)
 # jobs run in the order they were handed over and that a caller's ticket only
 # completes once its job has; the second half plans the diff pass and runs it on a
 # live device, so a buffer written through a compute dispatch reports exactly the
-# pages that changed; the third half drives the writeback tracker's elision.
+# pages that changed; the third half drives the writeback tracker's elision. The
+# deferred command-list translation pool (issue #648) runs device-free in the
+# same target: a synthetic list translated on the workers records the same
+# commands in the same order as inline translation, a non-deferrable call is a
+# barrier, a refused or failed call falls back inline and counts, and the switch
+# off leaves the inline path unchanged.
 blackwall_add_test(test_d3d12_async_submit tests/test_d3d12_async_submit.cpp)
 # F81: dependency-closed submission splitting, sliced GPU fence waits with
 # early device-removed detection, and the idle driver-cache working-set
@@ -1945,12 +1951,18 @@ blackwall_enable_warnings(test_i351_dxil_refusals)
 blackwall_add_test(test_i356_offline_validation tests/test_i356_offline_validation.cpp)
 blackwall_enable_warnings(test_i356_offline_validation)
 # #347: table-driven structural validators for DXIL bitcode/metadata tables and
-# the DXBC plus pipeline-cache record blocks. Library code exercised by the unit
-# test; no runtime path calls them yet. Pure data walks: no device, no validator
-# and no host API behind them.
+# the DXBC plus pipeline-cache record blocks. Pure data walks: no device, no
+# validator and no host API behind them.
 blackwall_add_test(test_i347_structural_validators tests/test_i347_structural_validators.cpp)
 blackwall_enable_warnings(test_i347_structural_validators)
 blackwall_enable_warnings_for_source(src/gpu/structural_validators.cpp)
+# #622: the structural validators run ahead of the driver pipeline compile on
+# translated modules, DXBC containers entering the translator and the
+# pipeline-cache record decoders, under BLACKWALL_STRUCTURAL_POLICY
+# (diagnose by default, reject refuses with StatusCode::ShaderError). Pure data
+# walks: no device and no dxil.dll required behind the checks.
+blackwall_add_test(test_i622_structural_validators_policy tests/test_i622_structural_validators_policy.cpp)
+blackwall_enable_warnings(test_i622_structural_validators_policy)
 blackwall_add_test(test_i355_declared_by_use tests/test_i355_declared_by_use.cpp)
 blackwall_enable_warnings(test_i355_declared_by_use)
 # #403: early depth recovery, s_buffer_load coalescing, failed-translation
@@ -2032,6 +2044,7 @@ set_tests_properties(
     test_mesh_shader_emulate
     test_i356_offline_validation
     test_i347_structural_validators
+    test_i622_structural_validators_policy
     test_rdna2_f64_softops
     test_rdna2_dxil_opt_mesh
     test_rdna2_as_mesh_flat

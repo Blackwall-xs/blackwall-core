@@ -35,9 +35,19 @@
 // end of the buffer (whose copy is shorter than a page) is reported with its
 // shorter size. `ID3D12InfoQueue` is drained and asserted empty, so a barrier or a
 // copy the debug layer refuses fails the run.
+//
+// The fifth part is the deferred command-list translation pool (issue #648),
+// device-free: a synthetic list of deferrable calls translated on the workers
+// records the same commands in the same order as inline translation, a
+// non-deferrable call drains the list before it (a barrier), a bounded per-list
+// queue refuses a call and translates it inline, a worker failure falls back
+// inline in its own slot, and with the switch off every call stays inline and
+// nothing is deferred.
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <cstring>
@@ -48,6 +58,7 @@
 
 #include "blackwall/gpu/async_submit.h"
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/deferred_cmdlist.h"
 
 #if defined(_WIN32)
 #include <d3d12.h>
@@ -328,6 +339,404 @@ int TestWritebackTracker() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// The deferred command-list translation pool
+// ---------------------------------------------------------------------------
+bool TranslateCall(const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+    out.kind = call.kind;
+    out.object_id = call.object_id;
+    out.arg0 = call.arg0 * 3 + 1;
+    out.arg1 = call.arg1 ^ 0x9E3779B97F4A7C15ull;
+    return true;
+}
+
+gpu::DeferredCall MakeCall(gpu::DeferredCallKind kind, uint64_t object_id, uint64_t arg = 0) {
+    gpu::DeferredCall call;
+    call.kind = kind;
+    call.object_id = object_id;
+    call.arg0 = arg;
+    call.arg1 = arg + 7;
+    return call;
+}
+
+gpu::RecordedCommand ExpectedCommand(const gpu::DeferredCall& call, uint32_t list_id,
+                                     uint32_t index) {
+    gpu::RecordedCommand expected;
+    TranslateCall(call, expected);
+    expected.list_id = list_id;
+    expected.index = index;
+    return expected;
+}
+
+bool SameCommand(const gpu::RecordedCommand& a, const gpu::RecordedCommand& b) {
+    return a.kind == b.kind && a.object_id == b.object_id && a.arg0 == b.arg0 &&
+           a.arg1 == b.arg1 && a.list_id == b.list_id && a.index == b.index;
+}
+
+int TestDeferredCmdListSwitchAndLimits() {
+    // main pinned BLACKWALL_DEFERRED_CMD_LISTS off before the first read, so the
+    // environment-derived switch is off and the parser is checked on its own.
+    CHECK(!gpu::DeferredCmdListEnabled());
+    CHECK(gpu::DeferredCmdListSwitchIsOn("1"));
+    CHECK(!gpu::DeferredCmdListSwitchIsOn(nullptr));
+    CHECK(!gpu::DeferredCmdListSwitchIsOn(""));
+    CHECK(!gpu::DeferredCmdListSwitchIsOn("0"));
+    CHECK(!gpu::DeferredCmdListSwitchIsOn("off"));
+    CHECK(!gpu::DeferredCmdListSwitchIsOn("true"));
+    CHECK(!gpu::DeferredCmdListSwitchIsOn(" 1"));
+    CHECK(!gpu::DeferredCmdListSwitchIsOn("1 "));
+
+    CHECK(gpu::IsDeferrableCallKind(gpu::DeferredCallKind::kDraw));
+    CHECK(gpu::IsDeferrableCallKind(gpu::DeferredCallKind::kDispatch));
+    CHECK(!gpu::IsDeferrableCallKind(gpu::DeferredCallKind::kBarrier));
+    CHECK(!gpu::IsDeferrableCallKind(gpu::DeferredCallKind::kCopy));
+    CHECK(!gpu::IsDeferrableCallKind(gpu::DeferredCallKind::kOther));
+
+    // The default pool takes the switch: off, and no worker exists until Start.
+    gpu::DeferredCmdListPool default_pool;
+    CHECK(!default_pool.armed());
+    CHECK(!default_pool.started());
+    CHECK_EQ(default_pool.workers(), gpu::kDefaultDeferredWorkers);
+    CHECK_EQ(default_pool.queue_depth(), gpu::kDefaultDeferredListDepth);
+    // Zero workers becomes one and the ceiling caps the count; a zero depth
+    // takes the default.
+    gpu::DeferredCmdListPool one_pool(0, 0, true);
+    CHECK(one_pool.armed());
+    CHECK_EQ(one_pool.workers(), 1u);
+    CHECK_EQ(one_pool.queue_depth(), gpu::kDefaultDeferredListDepth);
+    gpu::DeferredCmdListPool capped_pool(99, 4, true);
+    CHECK_EQ(capped_pool.workers(), gpu::kMaxDeferredWorkers);
+    CHECK_EQ(capped_pool.queue_depth(), 4u);
+
+    // An empty list is nothing to do; a null translator with calls is refused.
+    gpu::DeferredCmdListPool pool(2, 8, true);
+    const gpu::DeferredCmdListPool::Applier noop_applier = [](const gpu::RecordedCommand&) {};
+    CHECK(pool.TranslateList(0, nullptr, 0, TranslateCall, noop_applier));
+    const gpu::DeferredCall call = MakeCall(gpu::DeferredCallKind::kDraw, 1);
+    CHECK(!pool.TranslateList(0, &call, 1, gpu::DeferredCmdListPool::Translator{}, noop_applier));
+    CHECK_EQ(pool.GetStats().calls_seen, uint64_t{0});
+    std::cout << "[test_d3d12_async_submit] deferred pool: switch, classification and limits hold\n";
+    return 0;
+}
+
+int TestDeferredCmdListOrder() {
+    constexpr size_t kCount = 12;
+    std::vector<gpu::DeferredCall> calls;
+    for (size_t i = 0; i < kCount; ++i) {
+        const gpu::DeferredCallKind kind = (i % 2 == 0) ? gpu::DeferredCallKind::kDraw
+                                                        : gpu::DeferredCallKind::kDispatch;
+        calls.push_back(MakeCall(kind, 100 + i, i * 5));
+    }
+    const uint32_t list_id = 3;
+
+    // Inline translation is the reference: what a run with the switch off
+    // records, one command per call in list order.
+    std::vector<gpu::RecordedCommand> expected;
+    for (size_t i = 0; i < kCount; ++i) {
+        expected.push_back(ExpectedCommand(calls[i], list_id, static_cast<uint32_t>(i)));
+    }
+
+    std::thread::id caller = std::this_thread::get_id();
+
+    // Switch off: the pool is unarmed, so every call is translated inline on
+    // this thread, in order, and nothing is deferred or refused.
+    gpu::DeferredCmdListPool off_pool(2, 32, false);
+    CHECK(off_pool.Start());
+    std::vector<gpu::RecordedCommand> off_applied;
+    std::vector<std::thread::id> off_threads;
+    std::mutex off_mutex;
+    auto off_translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        {
+            std::lock_guard<std::mutex> lock(off_mutex);
+            off_threads.push_back(std::this_thread::get_id());
+        }
+        return TranslateCall(call, out);
+    };
+    CHECK(off_pool.TranslateList(list_id, calls.data(), calls.size(), off_translator,
+                                 [&](const gpu::RecordedCommand& command) {
+                                     off_applied.push_back(command);
+                                 }));
+    off_pool.Stop();
+    CHECK_EQ(off_applied.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK(SameCommand(off_applied[i], expected[i]));
+    }
+    CHECK_EQ(off_threads.size(), kCount);
+    for (const std::thread::id& id : off_threads) {
+        CHECK(id == caller);
+    }
+    const gpu::DeferredCmdListStats off_stats = off_pool.GetStats();
+    CHECK_EQ(off_stats.calls_seen, uint64_t{kCount});
+    CHECK_EQ(off_stats.calls_deferred, uint64_t{0});
+    CHECK_EQ(off_stats.calls_applied, uint64_t{kCount});
+    CHECK_EQ(off_stats.barriers, uint64_t{0});
+    CHECK_EQ(off_stats.refused, uint64_t{0});
+    CHECK_EQ(off_stats.worker_failures, uint64_t{0});
+    CHECK_EQ(off_stats.inline_fallbacks, uint64_t{kCount});
+    CHECK_EQ(off_stats.max_queue_depth, uint64_t{0});
+
+    // Switch on: the same list through the workers records the same commands
+    // in the same order, and none of the translations ran on the caller. The
+    // queue depth covers the whole list so no refusal can take part.
+    gpu::DeferredCmdListPool pool(2, 32, true);
+    CHECK(pool.Start());
+    std::vector<gpu::RecordedCommand> applied;
+    std::mutex mutex;
+    std::vector<std::thread::id> threads;
+    auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            threads.push_back(std::this_thread::get_id());
+        }
+        return TranslateCall(call, out);
+    };
+    CHECK(pool.TranslateList(list_id, calls.data(), calls.size(), translator,
+                             [&](const gpu::RecordedCommand& command) {
+                                 applied.push_back(command);
+                             }));
+    pool.Stop();
+    CHECK_EQ(applied.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK(SameCommand(applied[i], expected[i]));
+    }
+    CHECK_EQ(threads.size(), kCount);
+    for (const std::thread::id& id : threads) {
+        CHECK(id != caller);
+    }
+    const gpu::DeferredCmdListStats stats = pool.GetStats();
+    CHECK_EQ(stats.calls_seen, uint64_t{kCount});
+    CHECK_EQ(stats.calls_deferred, uint64_t{kCount});
+    CHECK_EQ(stats.calls_applied, uint64_t{kCount});
+    CHECK_EQ(stats.barriers, uint64_t{0});
+    CHECK_EQ(stats.refused, uint64_t{0});
+    CHECK_EQ(stats.worker_failures, uint64_t{0});
+    CHECK_EQ(stats.inline_fallbacks, uint64_t{0});
+    CHECK(stats.max_queue_depth >= 1);
+    CHECK(stats.max_queue_depth <= pool.queue_depth());
+
+    // A stopped pool translates inline again, keeping list order.
+    std::vector<gpu::RecordedCommand> after_stop;
+    CHECK(pool.TranslateList(list_id, calls.data(), calls.size(), translator,
+                             [&](const gpu::RecordedCommand& command) {
+                                 after_stop.push_back(command);
+                             }));
+    CHECK_EQ(after_stop.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK(SameCommand(after_stop[i], expected[i]));
+    }
+    CHECK_EQ(pool.GetStats().calls_deferred, uint64_t{kCount});
+    CHECK_EQ(pool.GetStats().calls_applied, uint64_t{2 * kCount});
+    CHECK_EQ(pool.GetStats().inline_fallbacks, uint64_t{kCount});
+    std::cout << "[test_d3d12_async_submit] deferred pool: 12 calls record as inline, on the "
+                 "workers, in order\n";
+    return 0;
+}
+
+int TestDeferredCmdListBarrier() {
+    std::thread::id caller = std::this_thread::get_id();
+    const gpu::DeferredCall calls[] = {
+        MakeCall(gpu::DeferredCallKind::kDraw, 1, 10),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 2, 20),
+        MakeCall(gpu::DeferredCallKind::kDraw, 3, 30),
+        MakeCall(gpu::DeferredCallKind::kBarrier, 100, 40),
+        MakeCall(gpu::DeferredCallKind::kDraw, 4, 50),
+        MakeCall(gpu::DeferredCallKind::kCopy, 101, 60),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 5, 70),
+    };
+    constexpr size_t kCount = sizeof(calls) / sizeof(calls[0]);
+
+    gpu::DeferredCmdListPool pool(2, 32, true);
+    CHECK(pool.Start());
+    std::mutex mutex;
+    std::vector<uint64_t> applied_objects;
+    std::vector<size_t> barrier_apply_counts;
+    std::vector<bool> barrier_on_caller;
+    auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        if (!gpu::IsDeferrableCallKind(call.kind)) {
+            std::lock_guard<std::mutex> lock(mutex);
+            barrier_apply_counts.push_back(applied_objects.size());
+            barrier_on_caller.push_back(std::this_thread::get_id() == caller);
+        }
+        return TranslateCall(call, out);
+    };
+    auto applier = [&](const gpu::RecordedCommand& command) {
+        std::lock_guard<std::mutex> lock(mutex);
+        applied_objects.push_back(command.object_id);
+    };
+    CHECK(pool.TranslateList(9, calls, kCount, translator, applier));
+    pool.Stop();
+
+    const uint64_t expected_order[] = {1, 2, 3, 100, 4, 101, 5};
+    CHECK_EQ(applied_objects.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK_EQ(applied_objects[i], expected_order[i]);
+    }
+    // Each barrier saw every call before it already applied: it drained the
+    // deferred calls before being translated inline on the caller thread.
+    CHECK_EQ(barrier_apply_counts.size(), size_t{2});
+    CHECK_EQ(barrier_apply_counts[0], size_t{3});
+    CHECK_EQ(barrier_apply_counts[1], size_t{5});
+    CHECK(barrier_on_caller[0]);
+    CHECK(barrier_on_caller[1]);
+    const gpu::DeferredCmdListStats stats = pool.GetStats();
+    CHECK_EQ(stats.calls_seen, uint64_t{kCount});
+    CHECK_EQ(stats.calls_deferred, uint64_t{5});
+    CHECK_EQ(stats.calls_applied, uint64_t{kCount});
+    CHECK_EQ(stats.barriers, uint64_t{2});
+    CHECK_EQ(stats.refused, uint64_t{0});
+    CHECK_EQ(stats.worker_failures, uint64_t{0});
+    CHECK_EQ(stats.inline_fallbacks, uint64_t{0});
+    std::cout << "[test_d3d12_async_submit] deferred pool: 2 non-deferrable calls drained the "
+                 "list before them\n";
+    return 0;
+}
+
+int TestDeferredCmdListWorkerFailure() {
+    const gpu::DeferredCall calls[] = {
+        MakeCall(gpu::DeferredCallKind::kDraw, 1, 1),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 2, 2),
+        MakeCall(gpu::DeferredCallKind::kDraw, 3, 3),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 4, 4),
+        MakeCall(gpu::DeferredCallKind::kDraw, 5, 5),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 6, 6),
+    };
+    constexpr size_t kCount = sizeof(calls) / sizeof(calls[0]);
+    const uint32_t list_id = 5;
+    std::thread::id caller = std::this_thread::get_id();
+    std::vector<gpu::RecordedCommand> expected;
+    for (size_t i = 0; i < kCount; ++i) {
+        expected.push_back(ExpectedCommand(calls[i], list_id, static_cast<uint32_t>(i)));
+    }
+
+    gpu::DeferredCmdListPool pool(2, 32, true);
+    CHECK(pool.Start());
+    std::mutex mutex;
+    std::vector<std::thread::id> fallback_threads;
+    auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        if (call.object_id == 4 && std::this_thread::get_id() != caller) {
+            return false;  // the worker cannot translate this one
+        }
+        if (call.object_id == 4) {
+            std::lock_guard<std::mutex> lock(mutex);
+            fallback_threads.push_back(std::this_thread::get_id());
+        }
+        return TranslateCall(call, out);
+    };
+    std::vector<gpu::RecordedCommand> applied;
+    CHECK(pool.TranslateList(list_id, calls, kCount, translator,
+                             [&](const gpu::RecordedCommand& command) {
+                                 applied.push_back(command);
+                             }));
+    pool.Stop();
+    CHECK_EQ(applied.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK(SameCommand(applied[i], expected[i]));
+    }
+    // The failed call's fallback ran on the caller thread, in its own slot.
+    CHECK_EQ(fallback_threads.size(), size_t{1});
+    CHECK(fallback_threads[0] == caller);
+    const gpu::DeferredCmdListStats stats = pool.GetStats();
+    CHECK_EQ(stats.calls_deferred, uint64_t{kCount});
+    CHECK_EQ(stats.worker_failures, uint64_t{1});
+    CHECK_EQ(stats.inline_fallbacks, uint64_t{1});
+    CHECK_EQ(stats.calls_applied, uint64_t{kCount});
+    CHECK_EQ(stats.refused, uint64_t{0});
+
+    // A translator that also fails inline stops the list and says so: the one
+    // call already applied stays applied, no worker outlives the call, and the
+    // failed worker translations are counted.
+    gpu::DeferredCmdListPool failing(2, 32, true);
+    CHECK(failing.Start());
+    auto only_first = [](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        if (call.object_id != 1) {
+            return false;
+        }
+        out = gpu::RecordedCommand{};
+        out.kind = call.kind;
+        out.object_id = call.object_id;
+        return true;
+    };
+    std::vector<gpu::RecordedCommand> partial;
+    CHECK(!failing.TranslateList(6, calls, 3, only_first,
+                                 [&](const gpu::RecordedCommand& command) {
+                                     partial.push_back(command);
+                                 }));
+    failing.Stop();
+    CHECK_EQ(partial.size(), size_t{1});
+    CHECK_EQ(partial[0].object_id, uint64_t{1});
+    CHECK_EQ(failing.GetStats().calls_deferred, uint64_t{3});
+    CHECK_EQ(failing.GetStats().worker_failures, uint64_t{2});
+    CHECK_EQ(failing.GetStats().inline_fallbacks, uint64_t{0});
+    CHECK_EQ(failing.GetStats().calls_applied, uint64_t{1});
+    std::cout << "[test_d3d12_async_submit] deferred pool: a worker failure falls back inline "
+                 "and counts\n";
+    return 0;
+}
+
+int TestDeferredCmdListRefusal() {
+    std::thread::id caller = std::this_thread::get_id();
+    const gpu::DeferredCall calls[] = {
+        MakeCall(gpu::DeferredCallKind::kDraw, 0, 1),
+        MakeCall(gpu::DeferredCallKind::kDraw, 1, 2),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 2, 3),
+        MakeCall(gpu::DeferredCallKind::kDraw, 3, 4),
+    };
+    constexpr size_t kCount = sizeof(calls) / sizeof(calls[0]);
+    const uint32_t list_id = 11;
+
+    // The queue depth is 2, so the third call is refused while the two before
+    // it are waiting. The worker translations wait on `inline_seen`, which only
+    // the refused call's inline translation on the caller thread sets, so the
+    // refusal is forced without relying on thread timing.
+    gpu::DeferredCmdListPool pool(1, 2, true);
+    CHECK(pool.Start());
+    std::mutex mutex;
+    std::condition_variable gate;
+    bool inline_seen = false;
+    bool gate_timed_out = false;
+    auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        const bool on_caller = std::this_thread::get_id() == caller;
+        if (call.object_id <= 1 && !on_caller) {
+            std::unique_lock<std::mutex> lock(mutex);
+            if (!gate.wait_for(lock, std::chrono::seconds(10), [&] { return inline_seen; })) {
+                gate_timed_out = true;
+            }
+        }
+        if (call.object_id == 2 && on_caller) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                inline_seen = true;
+            }
+            gate.notify_all();
+        }
+        return TranslateCall(call, out);
+    };
+    std::vector<uint64_t> applied_objects;
+    CHECK(pool.TranslateList(list_id, calls, kCount, translator,
+                             [&](const gpu::RecordedCommand& command) {
+                                 applied_objects.push_back(command.object_id);
+                             }));
+    pool.Stop();
+    CHECK(!gate_timed_out);
+    const uint64_t expected_order[] = {0, 1, 2, 3};
+    CHECK_EQ(applied_objects.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK_EQ(applied_objects[i], expected_order[i]);
+    }
+    const gpu::DeferredCmdListStats stats = pool.GetStats();
+    CHECK_EQ(stats.calls_seen, uint64_t{kCount});
+    CHECK_EQ(stats.calls_deferred, uint64_t{3});
+    CHECK_EQ(stats.refused, uint64_t{1});
+    CHECK_EQ(stats.inline_fallbacks, uint64_t{1});
+    CHECK_EQ(stats.calls_applied, uint64_t{kCount});
+    CHECK_EQ(stats.worker_failures, uint64_t{0});
+    CHECK_EQ(stats.barriers, uint64_t{0});
+    CHECK_EQ(stats.max_queue_depth, uint64_t{2});
+    std::cout << "[test_d3d12_async_submit] deferred pool: queue depth 2 refused the third call "
+                 "inline in order\n";
+    return 0;
+}
+
 #if defined(_WIN32)
 // ---------------------------------------------------------------------------
 // The diff pass, live
@@ -592,16 +1001,23 @@ int TestLive(bool use_warp, const char* adapter_name) {
 }  // namespace
 
 int main() {
-    // The switch is read once, at the first call, so the test sets it before
-    // anything asks.
+    // Both switches are read once, at the first call, so the test sets them
+    // before anything asks: async submission on, the deferred pool off.
 #if defined(_WIN32)
     _putenv_s("BLACKWALL_ASYNC_SUBMIT", "1");
+    _putenv_s("BLACKWALL_DEFERRED_CMD_LISTS", "0");
 #else
     setenv("BLACKWALL_ASYNC_SUBMIT", "1", 1);
+    setenv("BLACKWALL_DEFERRED_CMD_LISTS", "0", 1);
 #endif
     if (TestAsyncQueue() != 0) return 1;
     if (TestDirtyDiffPlan() != 0) return 1;
     if (TestWritebackTracker() != 0) return 1;
+    if (TestDeferredCmdListSwitchAndLimits() != 0) return 1;
+    if (TestDeferredCmdListOrder() != 0) return 1;
+    if (TestDeferredCmdListBarrier() != 0) return 1;
+    if (TestDeferredCmdListWorkerFailure() != 0) return 1;
+    if (TestDeferredCmdListRefusal() != 0) return 1;
 #if defined(_WIN32)
     const char* prefer = std::getenv("BLACKWALL_PREFER_WARP");
     const bool prefer_warp = !(prefer != nullptr && std::strcmp(prefer, "0") == 0);
