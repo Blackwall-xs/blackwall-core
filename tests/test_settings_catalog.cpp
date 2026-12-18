@@ -426,6 +426,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_SPILL_ARENA_BYTES", "bytes"},
     {"BLACKWALL_SPLIT_SUBMISSIONS", "bool"},
     {"BLACKWALL_STATS", "bool"},
+    {"BLACKWALL_STRUCTURAL_POLICY", "enum"},
     {"BLACKWALL_SYNC_TRACE", "bool"},
     {"BLACKWALL_TEXTURE_DETILE", "bool"},
     {"BLACKWALL_TEXTURE_STREAM_PRESSURE", "bool"},

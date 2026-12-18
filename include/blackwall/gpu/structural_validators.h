@@ -17,8 +17,10 @@ namespace blackwall::gpu {
 // the structures this tree emits and parses - DXIL bitcode records and metadata
 // tables, DXBC container parts, and the pipeline-cache record blocks the shader
 // decode chain reads - against small rule tables, so a defect is reported with
-// the rule that fired.  They are library code plus unit tests: no runtime path
-// calls them yet, so nothing is validated ahead of dxil.dll today.
+// the rule that fired.  Issue #622 calls them ahead of the driver pipeline
+// compile: every translated module, console DXBC container and pipeline-cache
+// record is walked before the driver sees it, under
+// BLACKWALL_STRUCTURAL_POLICY=diagnose (the default) or reject.
 //
 // A validator never mutates its input and never throws.  An empty findings
 // list means every listed invariant held; it does not mean dxil.dll will accept

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Issue #347: table-driven structural validators for DXIL bitcode/metadata
-// tables and the DXBC plus pipeline-cache record blocks.  The validators are
-// library code with these unit tests; no runtime path calls them yet, so no
-// check here stands in front of dxil.dll.
+// tables and the DXBC plus pipeline-cache record blocks.  Issue #622 now calls
+// these validators ahead of the driver pipeline compile; this suite stays the
+// rule-by-rule unit coverage of the library itself.
 //
 // Every fixture here is synthetic: modules are built with BitcodeModule or a
 // raw bitstream writer in this file (for abbreviated records, BLOCKINFO and

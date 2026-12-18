@@ -1903,12 +1903,18 @@ blackwall_enable_warnings(test_i351_dxil_refusals)
 blackwall_add_test(test_i356_offline_validation tests/test_i356_offline_validation.cpp)
 blackwall_enable_warnings(test_i356_offline_validation)
 # #347: table-driven structural validators for DXIL bitcode/metadata tables and
-# the DXBC plus pipeline-cache record blocks. Library code exercised by the unit
-# test; no runtime path calls them yet. Pure data walks: no device, no validator
-# and no host API behind them.
+# the DXBC plus pipeline-cache record blocks. Pure data walks: no device, no
+# validator and no host API behind them.
 blackwall_add_test(test_i347_structural_validators tests/test_i347_structural_validators.cpp)
 blackwall_enable_warnings(test_i347_structural_validators)
 blackwall_enable_warnings_for_source(src/gpu/structural_validators.cpp)
+# #622: the structural validators run ahead of the driver pipeline compile on
+# translated modules, DXBC containers entering the translator and the
+# pipeline-cache record decoders, under BLACKWALL_STRUCTURAL_POLICY
+# (diagnose by default, reject refuses with StatusCode::ShaderError). Pure data
+# walks: no device and no dxil.dll required behind the checks.
+blackwall_add_test(test_i622_structural_validators_policy tests/test_i622_structural_validators_policy.cpp)
+blackwall_enable_warnings(test_i622_structural_validators_policy)
 blackwall_add_test(test_i355_declared_by_use tests/test_i355_declared_by_use.cpp)
 blackwall_enable_warnings(test_i355_declared_by_use)
 # #403: early depth recovery, s_buffer_load coalescing, failed-translation
@@ -1990,6 +1996,7 @@ set_tests_properties(
     test_mesh_shader_emulate
     test_i356_offline_validation
     test_i347_structural_validators
+    test_i622_structural_validators_policy
     test_rdna2_f64_softops
     test_rdna2_dxil_opt_mesh
     test_rdna2_as_mesh_flat
