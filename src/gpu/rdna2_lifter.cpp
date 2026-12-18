@@ -13193,10 +13193,14 @@ namespace {
 // Three folded digests into the one the entry is named by.  The finalizer spreads
 // the result, which is what stops a change in one part from cancelling a change
 // in another the way a plain exclusive-or of the three would.
-uint64_t CombineLiftKey(uint64_t code_digest, uint64_t options_digest, uint64_t contract_digest) {
+uint64_t CombineLiftKey(uint64_t code_digest, uint64_t options_digest, uint64_t contract_digest,
+                        uint64_t translator_digest) {
     uint64_t h = code_digest;
     h ^= options_digest + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
     h ^= contract_digest + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    // Issue #585: the translator identity is one of the parts, so a module
+    // lifted by another identity never shares an entry name with this one.
+    h ^= translator_digest + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
     h ^= h >> 33;
     h *= 0xFF51AFD7ED558CCDull;
     h ^= h >> 33;
@@ -13253,19 +13257,42 @@ uint64_t LiftCacheChecksum(const void* data, size_t size) {
     return h;
 }
 
-LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
-                    uint64_t contract_digest) {
+gpu::TranslatorIdentity CurrentTranslatorIdentity() {
+    return gpu::MakeTranslatorIdentity(std::string(gpu::kLiftTranslatorName),
+                                       static_cast<uint32_t>(kLifterAbiVersion));
+}
+
+LiftKey MakeLiftKeyForIdentity(const NativeProgram& program, const LiftOptions& options,
+                               uint64_t contract_digest, const gpu::TranslatorIdentity& identity) {
     LiftKey key;
     key.code_digest = program.code.empty()
                           ? kLiftCacheFnvOffsetBasis
                           : LiftCacheChecksum(program.code.data(), program.code.size());
     key.options_digest = LiftOptionsDigest(program, options, kLiftPassAbiVersion);
     key.contract_digest = contract_digest;
-    key.combined = CombineLiftKey(key.code_digest, key.options_digest, key.contract_digest);
+    key.translator_digest = identity.digest;
+    key.combined = CombineLiftKey(key.code_digest, key.options_digest, key.contract_digest,
+                                  key.translator_digest);
     return key;
 }
 
-LiftCache::LiftCache(std::string directory) : directory_(std::move(directory)) {}
+LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
+                    uint64_t contract_digest) {
+    return MakeLiftKeyForIdentity(program, options, contract_digest, CurrentTranslatorIdentity());
+}
+
+LiftCache::LiftCache() : identity_(CurrentTranslatorIdentity()) {}
+
+LiftCache::LiftCache(std::string directory)
+    : directory_(std::move(directory)), identity_(CurrentTranslatorIdentity()) {}
+
+LiftCache::LiftCache(std::string directory, gpu::TranslatorIdentity identity)
+    : directory_(std::move(directory)), identity_(std::move(identity)) {}
+
+gpu::TranslatorIdentity LiftCache::Identity() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return identity_;
+}
 
 void LiftCache::SetDirectory(std::string directory) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -13322,10 +13349,12 @@ bool LiftCache::ReadEntry(const std::string& path, const LiftKey* expected, Lift
     key.code_digest = header.code_digest;
     key.options_digest = header.options_digest;
     key.contract_digest = header.contract_digest;
+    key.translator_digest = header.translator_digest;
     key.combined = header.key;
     // The key is repeated in the entry, so a file that was written for another
     // lift is refused even when it is intact.
-    ok = key.combined == CombineLiftKey(key.code_digest, key.options_digest, key.contract_digest);
+    ok = key.combined == CombineLiftKey(key.code_digest, key.options_digest, key.contract_digest,
+                                       key.translator_digest);
     ok = ok && (expected == nullptr || key == *expected);
     if (!ok) {
         std::fclose(file);
@@ -13364,6 +13393,7 @@ bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc)
     header.code_digest = key.code_digest;
     header.options_digest = key.options_digest;
     header.contract_digest = key.contract_digest;
+    header.translator_digest = key.translator_digest;
     header.payload_bytes = static_cast<uint64_t>(dxbc.size());
     header.payload_checksum = LiftCacheChecksum(dxbc.data(), dxbc.size());
     header.header_checksum = 0;
@@ -13387,6 +13417,10 @@ bool LiftCache::WriteEntry(const LiftKey& key, const std::vector<uint8_t>& dxbc)
 
 bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // A cache detached by device teardown answers nothing, and a key of another
+    // translator identity is not this cache's entry. Both are plain misses.
+    if (detached_) return false;
+    if (key.translator_digest != identity_.digest) return false;
     const auto memory_it = memory_.find(key.combined);
     if (memory_it != memory_.end()) {
         out_dxbc = memory_it->second;
@@ -13420,7 +13454,15 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
     // caller that reuses its output across shaders on one worker.
     out_dxbc.clear();
     if (report != nullptr) *report = LiftReport{};
-    const LiftKey key = MakeLiftKey(program, options, contract_digest);
+    {
+        // Issue #585: a cache detached by device teardown accepts no lift.
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (detached_) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "lift cache is detached after device teardown");
+        }
+    }
+    const LiftKey key = MakeLiftKeyForIdentity(program, options, contract_digest, Identity());
     if (Lookup(key, out_dxbc)) {
         // A cached module is the module a lift emits, so what it needs at run time
         // is read back out of it: an entry written before a report existed, or by
@@ -13446,42 +13488,67 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         out_dxbc.clear();
         return st;
     }
+    bool stored = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        memory_[key.combined] = lifted;
+        // A device teardown that landed while the lift ran wins: the entry is
+        // not kept in memory and not written to disk, so it cannot outlive the
+        // device that asked for it. A translator reload that landed the same way
+        // also wins: an entry keyed under an identity the cache no longer holds
+        // would be an uncounted stale entry, so it is not stored either.
+        if (!detached_ && key.translator_digest == identity_.digest) {
+            memory_[key.combined] = lifted;
+            stored = true;
+        }
     }
     out_dxbc = std::move(lifted);
     // Issue #403: the lifted module is already in memory and in the caller's
     // output.  A disk write that fails, is locked or throws, and a book record
     // that cannot be written, are diagnostics rather than translation failures:
     // the bytecode stays usable and the next lookup is answered from memory.
-    try {
-        if (WriteEntry(key, out_dxbc)) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++stats_.writes;
+    if (stored) {
+        try {
+            if (WriteEntry(key, out_dxbc)) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                ++stats_.writes;
+            }
+            RecordLiftInBook(key, static_cast<uint64_t>(out_dxbc.size()));
+        } catch (...) {
         }
-        RecordLiftInBook(key, static_cast<uint64_t>(out_dxbc.size()));
-    } catch (...) {
     }
     return Status::Ok();
 }
 
 uint32_t LiftCache::WarmUpFromDisk() {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (detached_) return 0;
     if (directory_.empty()) return 0;
     std::error_code ec;
     if (!std::filesystem::is_directory(directory_, ec)) return 0;
     uint32_t loaded = 0;
     for (const auto& entry : std::filesystem::directory_iterator(directory_, ec)) {
         if (ec) break;
-        if (!entry.is_regular_file(ec)) continue;
+        // A per-entry error code: one failed stat or delete must not end the
+        // warm-up with the rest of the directory unread.
+        std::error_code entry_ec;
+        if (!entry.is_regular_file(entry_ec)) continue;
         const std::string name = entry.path().filename().string();
         if (!HasEntrySuffix(name)) continue;
         LiftKey key;
         std::vector<uint8_t> payload;
         if (!ReadEntry(entry.path().string(), nullptr, &key, payload)) {
             ++stats_.corrupt_rejections;
-            std::filesystem::remove(entry.path(), ec);
+            std::error_code remove_ec;
+            std::filesystem::remove(entry.path(), remove_ec);
+            continue;
+        }
+        // Issue #585: an entry of another translator identity is retired, not
+        // served: delete it and count it, and keep sweeping the directory.
+        if (key.translator_digest != identity_.digest) {
+            std::error_code remove_ec;
+            std::filesystem::remove(entry.path(), remove_ec);
+            ++stats_.retired_entries;
+            ++stats_.retired_disk_entries;
             continue;
         }
         memory_[key.combined] = std::move(payload);
@@ -13512,7 +13579,100 @@ size_t LiftCache::MemoryEntries() const {
 
 void LiftCache::Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    stats_.retired_entries += memory_.size();
     memory_.clear();
+}
+
+uint64_t LiftCache::SweepStaleDiskEntriesLocked() {
+    if (directory_.empty()) return 0;
+    std::error_code ec;
+    if (!std::filesystem::is_directory(directory_, ec)) return 0;
+    uint64_t retired = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(directory_, ec)) {
+        if (ec) break;
+        // One error must not poison the rest of the sweep: every entry gets its
+        // own error code for the stat and the delete.
+        std::error_code entry_ec;
+        if (!entry.is_regular_file(entry_ec)) continue;
+        const std::string name = entry.path().filename().string();
+        if (!HasEntrySuffix(name)) continue;
+        // Read just the fixed header. Only an entry whose header validates as
+        // this format is judged on its identity; anything else is left for the
+        // existing corrupt-entry path, and a foreign file is never opened.
+        std::FILE* file = std::fopen(entry.path().string().c_str(), "rb");
+        if (!file) continue;
+        LiftCacheEntryHeader header{};
+        const size_t got = std::fread(&header, 1, sizeof(header), file);
+        std::fclose(file);
+        if (got != sizeof(header)) continue;
+        if (std::memcmp(header.magic, kEntryMagic, sizeof(kEntryMagic)) != 0) continue;
+        if (header.format_version != kFormatVersion) continue;
+        if (header.header_bytes != sizeof(LiftCacheEntryHeader)) continue;
+        LiftCacheEntryHeader checksummed = header;
+        checksummed.header_checksum = 0;
+        if (LiftCacheChecksum(&checksummed, sizeof(checksummed)) != header.header_checksum) {
+            continue;
+        }
+        if (header.translator_digest == identity_.digest) continue;
+        std::error_code remove_ec;
+        std::filesystem::remove(entry.path(), remove_ec);
+        if (!remove_ec) ++retired;
+    }
+    return retired;
+}
+
+uint64_t LiftCache::ReloadTranslator(const gpu::TranslatorIdentity& identity) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (identity == identity_) return 0;
+    uint64_t retired = memory_.size();
+    memory_.clear();
+    ++stats_.identity_retirements;
+    stats_.retired_entries += retired;
+    identity_ = identity;
+    const uint64_t disk = SweepStaleDiskEntriesLocked();
+    stats_.retired_entries += disk;
+    stats_.retired_disk_entries += disk;
+    return retired + disk;
+}
+
+uint64_t LiftCache::RetireStaleDiskEntries() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const uint64_t disk = SweepStaleDiskEntriesLocked();
+    stats_.retired_entries += disk;
+    stats_.retired_disk_entries += disk;
+    return disk;
+}
+
+bool LiftCache::BindDevice(uint64_t device_token) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!device_.Bind(device_token)) return false;
+    detached_ = false;
+    return true;
+}
+
+void LiftCache::RetireForDeviceTeardown() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (detached_ && !device_.bound()) return;
+    stats_.retired_entries += memory_.size();
+    memory_.clear();
+    ++stats_.device_teardowns;
+    device_.ForceRelease();
+    detached_ = true;
+}
+
+bool LiftCache::IsDetached() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return detached_;
+}
+
+bool LiftCache::HasBoundDevice() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return device_.bound();
+}
+
+uint64_t LiftCache::BoundDeviceToken() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return device_.token();
 }
 
 }  // namespace blackwall::rdna2
