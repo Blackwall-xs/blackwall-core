@@ -12,15 +12,25 @@
 //    for digest-broken blobs, and coverage_pct below 100;
 //  * corrupt and missing artifact names are deduplicated in
 //    missing_or_corrupt;
-//  * the JSON form carries the schema, all counters and the name list.
+//  * the JSON form carries the schema, all counters and the name list;
+//  * issue #654: the drawn hot set coverage over the checked-in fixture cache
+//    matches its hand-computed floor (4 drawn, 3 covered, 75%), a corrupt blob
+//    and a missing blob lower the drawn coverage, a hash absent from the
+//    manifest counts as uncovered, duplicates collapse, a zero hash is not a
+//    state, the uncovered list is bounded and ascending, a damaged or absent
+//    manifest leaves every drawn state uncovered, records are judged by their
+//    best status, and the hot set reader counts unparsed lines without
+//    believing them.
 
 #include "sx_check.h"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <set>
 #include <string>
 #include <vector>
@@ -195,6 +205,306 @@ void JsonFormCarriesSchemaAndCounters() {
     SX_REQUIRE(json.find("\"coverage_pct\": 100.0") != std::string::npos);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #654 - drawn hot set coverage against the fixture cache
+// ---------------------------------------------------------------------------
+
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::string();
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path FixtureDirectory() {
+    return std::filesystem::path(BLACKWALL_SOURCE_DIR) / "tests" / "fixtures" /
+           "warm-cache";
+}
+
+// Materialises the checked-in fixture cache into `dir`: the blob table becomes
+// the shader blob files the manifest names, and the manifest and hot set are
+// copied beside them. The blobs are text in the fixture and only take their
+// .bin names here, so no binary file is tracked.
+void MaterializeFixture(const TempDirectory& temp) {
+    const std::filesystem::path root(temp.path());
+    const std::filesystem::path fixture = FixtureDirectory();
+    const std::string blobs = ReadText(fixture / "blobs.txt");
+    SX_REQUIRE(!blobs.empty());
+    size_t start = 0;
+    while (start < blobs.size()) {
+        const size_t newline = blobs.find('\n', start);
+        std::string line = newline == std::string::npos ? blobs.substr(start)
+                                                        : blobs.substr(start, newline - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) {
+            const size_t space = line.find(' ');
+            SX_REQUIRE(space != std::string::npos);
+            const std::string name = line.substr(0, space);
+            const std::string content = line.substr(space + 1);
+            SX_REQUIRE(WriteBytes((root / name).string(), content));
+        }
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    SX_REQUIRE(WriteBytes((root / std::string(kWarmManifestFileName)).string(),
+                          ReadText(fixture / "warm-manifest.txt")));
+    SX_REQUIRE(WriteBytes((root / std::string(kDrawnPipelinesFileName)).string(),
+                          ReadText(fixture / "drawn-pipelines.txt")));
+}
+
+void FixtureCacheMatchesManifestAndHotsetFloor() {
+    TempDirectory temp("bw-hotset-fixture");
+    MaterializeFixture(temp);
+    const std::string root = temp.path();
+    const WarmManifestVerify verify = VerifyWarmManifest(root);
+    SX_REQUIRE(verify.present);
+    SX_REQUIRE(!verify.damaged);
+    SX_REQUIRE(verify.expected == 8u);  // 4 artifacts + 4 pipelines
+    SX_REQUIRE(verify.loaded == 8u);
+    SX_REQUIRE(verify.mismatched == 0u);
+    SX_REQUIRE(verify.skipped == 0u);
+
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(root);
+    SX_REQUIRE(coverage.recorded_states == 4u);
+    SX_REQUIRE(coverage.hit_count == 4u);
+    SX_REQUIRE(coverage.miss_count == 0u);
+    SX_REQUIRE(coverage.corrupt_count == 0u);
+    SX_REQUIRE(coverage.coverage_pct == 100.0);
+    SX_REQUIRE(coverage.states.size() == 4u);
+    std::set<uint64_t> keys;
+    for (const WarmCacheStateCoverage& state : coverage.states) {
+        SX_REQUIRE(state.status == WarmCacheStateStatus::kHit);
+        keys.insert(state.key);
+    }
+    SX_REQUIRE(keys.size() == 4u);
+    SX_REQUIRE(keys.count(0xa001ull) == 1u);
+    SX_REQUIRE(keys.count(0xa004ull) == 1u);
+
+    std::vector<HotsetEntry> hotset;
+    uint64_t unparsed = 99;
+    SX_REQUIRE(LoadDrawnHotsetFile(
+        (std::filesystem::path(root) / std::string(kDrawnPipelinesFileName)).string(),
+        &hotset, &unparsed));
+    SX_REQUIRE(unparsed == 0u);
+    SX_REQUIRE(hotset.size() == 4u);
+    bool dropped_seen = false;
+    for (const HotsetEntry& entry : hotset) {
+        if (entry.hash == 0xa003ull) {
+            SX_REQUIRE(entry.dropped_once);
+            dropped_seen = true;
+        } else {
+            SX_REQUIRE(!entry.dropped_once);
+        }
+    }
+    SX_REQUIRE(dropped_seen);
+
+    // The CI floor: a regression in manifest parsing moves these numbers.
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(hotset_coverage.drawn_states == 4u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 3u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.corrupt_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.missing_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.coverage_pct == 75.0);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 1u);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0xb001ull);
+
+    const std::string standalone = FormatHotsetCoverageJson(hotset_coverage);
+    SX_REQUIRE(standalone.find("\"schema\": \"blackwall.warm-cache-hotset-coverage/1\"") !=
+               std::string::npos);
+    SX_REQUIRE(standalone.find("\"drawn_states\": 4") != std::string::npos);
+    SX_REQUIRE(standalone.find("\"covered_drawn_states\": 3") != std::string::npos);
+    SX_REQUIRE(standalone.find("\"uncovered_drawn_states\": 1") != std::string::npos);
+    SX_REQUIRE(standalone.find("\"coverage_pct\": 75.0") != std::string::npos);
+    SX_REQUIRE(standalone.find("\"000000000000b001\"") != std::string::npos);
+
+    const std::string plain = FormatWarmCacheCoverageJson(coverage);
+    SX_REQUIRE(plain.find("hotset_coverage") == std::string::npos);
+    const std::string extended = FormatWarmCacheCoverageJson(coverage, &hotset_coverage);
+    SX_REQUIRE(extended.find("\"schema\": \"blackwall.warm-cache-coverage/1\"") !=
+               std::string::npos);
+    SX_REQUIRE(extended.find("\"hotset_coverage\": {") != std::string::npos);
+    SX_REQUIRE(extended.find("\"schema\": \"blackwall.warm-cache-hotset-coverage/1\"") !=
+               std::string::npos);
+    SX_REQUIRE(extended.find("\"coverage_pct\": 75.0") != std::string::npos);
+}
+
+void CorruptBlobLowersDrawnCoverage() {
+    TempDirectory temp("bw-hotset-corrupt");
+    MaterializeFixture(temp);
+    const std::string root = temp.path();
+    SX_REQUIRE(WriteBytes((std::filesystem::path(root) / ShaderBlobName(0xa001ull)).string(),
+                          "corrupted bytes"));
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(root);
+    SX_REQUIRE(coverage.recorded_states == 4u);
+    SX_REQUIRE(coverage.hit_count == 3u);
+    SX_REQUIRE(coverage.corrupt_count == 1u);
+    SX_REQUIRE(coverage.coverage_pct == 75.0);
+    bool corrupt_state_seen = false;
+    for (const WarmCacheStateCoverage& state : coverage.states) {
+        if (state.key == 0xa001ull) {
+            SX_REQUIRE(state.status == WarmCacheStateStatus::kCorrupt);
+            corrupt_state_seen = true;
+        }
+    }
+    SX_REQUIRE(corrupt_state_seen);
+
+    std::vector<HotsetEntry> hotset;
+    SX_REQUIRE(LoadDrawnHotsetFile(
+        (std::filesystem::path(root) / std::string(kDrawnPipelinesFileName)).string(),
+        &hotset, nullptr));
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(hotset_coverage.drawn_states == 4u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.corrupt_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.missing_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.coverage_pct == 50.0);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 2u);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0xa001ull);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[1] == 0xb001ull);
+}
+
+void MissingBlobLowersDrawnCoverage() {
+    TempDirectory temp("bw-hotset-missing");
+    MaterializeFixture(temp);
+    const std::string root = temp.path();
+    SX_REQUIRE(std::filesystem::remove(
+        std::filesystem::path(root) / ShaderBlobName(0xa002ull)));
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(root);
+    SX_REQUIRE(coverage.recorded_states == 4u);
+    SX_REQUIRE(coverage.hit_count == 3u);
+    SX_REQUIRE(coverage.miss_count == 1u);
+    for (const WarmCacheStateCoverage& state : coverage.states) {
+        if (state.key == 0xa002ull) SX_REQUIRE(state.status == WarmCacheStateStatus::kMiss);
+    }
+    std::vector<HotsetEntry> hotset;
+    SX_REQUIRE(LoadDrawnHotsetFile(
+        (std::filesystem::path(root) / std::string(kDrawnPipelinesFileName)).string(),
+        &hotset, nullptr));
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(hotset_coverage.drawn_states == 4u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.missing_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.coverage_pct == 50.0);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 2u);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0xa002ull);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[1] == 0xb001ull);
+}
+
+void AbsentHashAndDuplicatesCountAsUncoveredOnce() {
+    WarmCacheCoverageReport report;
+    report.recorded_states = 1u;
+    report.hit_count = 1u;
+    report.states.push_back(WarmCacheStateCoverage{0x1111ull, WarmCacheStateStatus::kHit});
+    const std::vector<HotsetEntry> hotset = {
+        HotsetEntry{0x1111ull, false}, HotsetEntry{0x2222ull, false},
+        HotsetEntry{0x2222ull, true},  HotsetEntry{0x0ull, false}};
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(report, hotset);
+    SX_REQUIRE(hotset_coverage.drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.coverage_pct == 50.0);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 1u);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0x2222ull);
+
+    const HotsetCoverageReport empty = ComputeHotsetCoverage(report, {});
+    SX_REQUIRE(empty.drawn_states == 0u);
+    SX_REQUIRE(empty.covered_drawn_states == 0u);
+    SX_REQUIRE(empty.uncovered_drawn_states == 0u);
+    SX_REQUIRE(empty.coverage_pct == 0.0);
+    SX_REQUIRE(empty.uncovered_hashes.empty());
+}
+
+void AbsentManifestLeavesDrawnUncovered() {
+    TempDirectory temp("bw-hotset-no-manifest");
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(temp.path());
+    const std::vector<HotsetEntry> hotset = {HotsetEntry{0x1111ull, false},
+                                             HotsetEntry{0x2222ull, false}};
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(hotset_coverage.drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.coverage_pct == 0.0);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 2u);
+}
+
+void UncoveredHashListIsBounded() {
+    WarmCacheCoverageReport report;
+    std::vector<HotsetEntry> hotset;
+    for (uint64_t hash = 0; hash < 72u; ++hash) {
+        hotset.push_back(HotsetEntry{hash == 0 ? 0xdeadull : hash, false});
+    }
+    // 0xdead (57005) sorts after 1..71, so the lowest 64 are 1..64.
+    hotset.push_back(HotsetEntry{0x0ull, false});
+    const HotsetCoverageReport bounded = ComputeHotsetCoverage(report, hotset);
+    SX_REQUIRE(bounded.drawn_states == 72u);
+    SX_REQUIRE(bounded.covered_drawn_states == 0u);
+    SX_REQUIRE(bounded.uncovered_drawn_states == 72u);
+    SX_REQUIRE(bounded.absent_drawn_states == 72u);
+    SX_REQUIRE(bounded.coverage_pct == 0.0);
+    SX_REQUIRE(bounded.uncovered_hashes.size() == kMaxHotsetUncoveredHashes);
+    SX_REQUIRE(bounded.uncovered_hashes.front() == 1u);
+    SX_REQUIRE(bounded.uncovered_hashes.back() == 64u);
+    for (size_t i = 1; i < bounded.uncovered_hashes.size(); ++i) {
+        SX_REQUIRE(bounded.uncovered_hashes[i - 1] < bounded.uncovered_hashes[i]);
+    }
+}
+
+void DuplicateRecordsAreJudgedByBestStatus() {
+    WarmCacheCoverageReport report;
+    report.recorded_states = 5u;
+    report.states.push_back(WarmCacheStateCoverage{0x10ull, WarmCacheStateStatus::kMiss});
+    report.states.push_back(WarmCacheStateCoverage{0x10ull, WarmCacheStateStatus::kCorrupt});
+    report.states.push_back(WarmCacheStateCoverage{0x20ull, WarmCacheStateStatus::kCorrupt});
+    report.states.push_back(WarmCacheStateCoverage{0x20ull, WarmCacheStateStatus::kHit});
+    report.states.push_back(WarmCacheStateCoverage{0x30ull, WarmCacheStateStatus::kHit});
+    const std::vector<HotsetEntry> hotset = {HotsetEntry{0x10ull, false},
+                                             HotsetEntry{0x20ull, false},
+                                             HotsetEntry{0x30ull, false}};
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(report, hotset);
+    SX_REQUIRE(hotset_coverage.drawn_states == 3u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.corrupt_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.missing_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 0u);
+    SX_REQUIRE(std::fabs(hotset_coverage.coverage_pct - 66.6666666667) < 1e-6);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 1u);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0x10ull);
+}
+
+void HotsetFileReaderCountsUnparsedLines() {
+    TempDirectory temp("bw-hotset-reader");
+    const std::string path =
+        (std::filesystem::path(temp.path()) / "drawn-pipelines.txt").string();
+    SX_REQUIRE(!LoadDrawnHotsetFile(path, nullptr, nullptr));
+    SX_REQUIRE(WriteBytes(path,
+                          "# comment\n"
+                          "\n"
+                          "0000000000001234\n"
+                          "0000000000005678 dropped\n"
+                          "0000000000001234\n"
+                          "not-a-hash\n"
+                          "0000000000000000\n"));
+    std::vector<HotsetEntry> entries;
+    uint64_t unparsed = 0;
+    SX_REQUIRE(LoadDrawnHotsetFile(path, &entries, &unparsed));
+    SX_REQUIRE(entries.size() == 2u);
+    SX_REQUIRE(entries[0].hash == 0x1234ull);
+    SX_REQUIRE(!entries[0].dropped_once);
+    SX_REQUIRE(entries[1].hash == 0x5678ull);
+    SX_REQUIRE(entries[1].dropped_once);
+    SX_REQUIRE(unparsed == 2u);
+    SX_REQUIRE(!LoadDrawnHotsetFile(std::string(), &entries, &unparsed));
+}
+
 }  // namespace
 
 int main() {
@@ -203,6 +513,14 @@ int main() {
     PartialCoverageCountsMissAndCorrupt();
     EmptyCoverage();
     JsonFormCarriesSchemaAndCounters();
+    FixtureCacheMatchesManifestAndHotsetFloor();
+    CorruptBlobLowersDrawnCoverage();
+    MissingBlobLowersDrawnCoverage();
+    AbsentHashAndDuplicatesCountAsUncoveredOnce();
+    AbsentManifestLeavesDrawnUncovered();
+    UncoveredHashListIsBounded();
+    DuplicateRecordsAreJudgedByBestStatus();
+    HotsetFileReaderCountsUnparsedLines();
     std::cout << "[test_warm_cache_coverage] all checks passed\n";
     return 0;
 }

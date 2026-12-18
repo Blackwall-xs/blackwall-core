@@ -804,8 +804,10 @@ const Slot kGameEventVtbl[] = {
 // that is fully installed, is not enumerated because a title enumerates to find
 // add-on content and there is none, and can be mounted. Nothing can be
 // downloaded, so every chunk of any other package answers Unavailable rather
-// than Installable, and the install-chunk methods stay unimplemented instead of
-// promising an install that will never start.
+// than Installable. The install-chunk slots answer against that same model:
+// the running package's chunk set is already held, so the request completes
+// with a finished installation monitor, and any other package is not installed,
+// so it answers the documented not-installed code (issue #636).
 constexpr int kPackageSlots = 39;
 
 namespace fs = std::filesystem;
@@ -993,14 +995,10 @@ void FillInstallationProgress(XPackageInstallationProgress* progress) {
     progress->launchable = 1;
 }
 
-XGameResult BLACKWALL_GDK_CALLBACK PackageCreateInstallationMonitor(void* /*self*/, const char* identifier,
-                                                                    uint32_t /*selector_count*/,
-                                                                    const void* /*selectors*/,
-                                                                    uint32_t /*minimum_update_interval_ms*/,
-                                                                    XTaskQueueHandle /*queue*/,
-                                                                    uint64_t* monitor) {
-    if (!monitor) return XGR_E_POINTER;
-    *monitor = 0;
+// One monitor record per handle, shared by the monitor creation slot and the
+// install-chunk slots so an install hands back a handle the progress, update,
+// registration and close slots all accept.
+XGameResult RegisterInstallationMonitor(const char* identifier, uint64_t* monitor) {
     if (!identifier || !*identifier) return XGR_E_INVALIDARG;
     const uint64_t handle = g_next_package_monitor.fetch_add(1, std::memory_order_relaxed);
     {
@@ -1009,6 +1007,17 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageCreateInstallationMonitor(void* /*self
     }
     *monitor = handle;
     return XGR_S_OK;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageCreateInstallationMonitor(void* /*self*/, const char* identifier,
+                                                                    uint32_t /*selector_count*/,
+                                                                    const void* /*selectors*/,
+                                                                    uint32_t /*minimum_update_interval_ms*/,
+                                                                    XTaskQueueHandle /*queue*/,
+                                                                    uint64_t* monitor) {
+    if (!monitor) return XGR_E_POINTER;
+    *monitor = 0;
+    return RegisterInstallationMonitor(identifier, monitor);
 }
 
 bool MonitorExists(uint64_t monitor) {
@@ -1051,6 +1060,64 @@ bool BLACKWALL_GDK_CALLBACK PackageUnregisterInstallationProgressChanged(void* /
                                                                         XTaskQueueRegistrationToken token,
                                                                         bool /*wait*/) {
     return token.token != 0 && token.token <= g_package_progress_tokens.load(std::memory_order_relaxed);
+}
+
+// Slots 17 to 19: install chunks, its async pair and the result that reads the
+// async back. The offline model holds one chunk set, the running package's,
+// and it is already installed, so an install against it completes at once with
+// a monitor whose first read is complete and launchable; nothing is downloaded
+// and no other package exists, so an install for any other identifier completes
+// with the documented not-installed result and hands back no monitor.
+XGameResult InstallOfflineChunks(const char* identifier, uint64_t* monitor) {
+    *monitor = 0;
+    if (!IsCurrentPackage(identifier)) return XGR_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;
+    return RegisterInstallationMonitor(identifier, monitor);
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageInstallChunks(void* /*self*/, const char* identifier,
+                                                         uint32_t selector_count,
+                                                         const XPackageChunkSelector* selectors,
+                                                         uint32_t /*minimum_update_interval_ms*/,
+                                                         bool /*suppress_user_confirmation*/,
+                                                         XTaskQueueHandle /*queue*/, uint64_t* monitor) {
+    if (!monitor) return XGR_E_POINTER;
+    *monitor = 0;
+    if (!identifier || !*identifier || (selector_count > 0 && !selectors)) return XGR_E_INVALIDARG;
+    const XGameResult hr = InstallOfflineChunks(identifier, monitor);
+    if (Trace()) {
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime] XPackageInstallChunks(%s, %u selector(s)) -> 0x%08X "
+                     "(handle=%llu)\n",
+                     identifier, static_cast<unsigned>(selector_count), static_cast<unsigned>(hr),
+                     static_cast<unsigned long long>(*monitor));
+    }
+    return hr;
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageInstallChunksAsync(void* /*self*/, const char* identifier,
+                                                              uint32_t selector_count,
+                                                              const XPackageChunkSelector* selectors,
+                                                              uint32_t /*minimum_update_interval_ms*/,
+                                                              bool /*suppress_user_confirmation*/,
+                                                              XAsyncBlock* async) {
+    if (!async) return XGR_E_INVALIDARG;
+    if (!identifier || !*identifier || (selector_count > 0 && !selectors)) return XGR_E_INVALIDARG;
+    const std::string package(identifier);
+    return ::xgr::BeginHleAsync(async, [package](::xgr::HleAsyncState* st) {
+        uint64_t monitor = 0;
+        const XGameResult hr = InstallOfflineChunks(package.c_str(), &monitor);
+        st->result_payload.resize(hr == XGR_S_OK ? sizeof(monitor) : 0);
+        if (hr == XGR_S_OK) std::memcpy(st->result_payload.data(), &monitor, sizeof(monitor));
+        ::xgr::CompleteHleAsync(st, hr, st->result_payload.size());
+    });
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageInstallChunksResult(void* /*self*/, XAsyncBlock* async,
+                                                               uint64_t* monitor) {
+    if (!async || !monitor) return XGR_E_INVALIDARG;
+    *monitor = 0;
+    size_t used = 0;
+    return CopyHleAsyncResult(async, sizeof(*monitor), monitor, &used);
 }
 
 // Slots 23 to 27 and 31: mount. Mounting an installation that is already on
@@ -1144,6 +1211,54 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageGetWriteStats(void* /*self*/, XPackage
     return XGR_S_OK;
 }
 
+// Slots 33 and 34: uninstall chunks and uninstall package. The only installation
+// on disk is the running title package, and every chunk it holds is needed for
+// it to function, so neither call removes anything. A chunk selector that names
+// only the integer chunk id is refused with E_INVALIDARG, as the public XPackage
+// documentation states; a tag, language or feature selector needs its name
+// string, which sits at the same offset as the tag in the selector layout this
+// shim models; any other identifier is a package that is not installed.
+// Uninstalling the running package itself answers the documented false,
+// because the package is in use.
+bool ValidUninstallSelector(const XPackageChunkSelector& selector) {
+    switch (selector.type) {
+        case XPackageChunkSelectorType_Language:
+        case XPackageChunkSelectorType_Feature:
+        case XPackageChunkSelectorType_Tag:
+            return selector.tag && *selector.tag;
+        case XPackageChunkSelectorType_ChunkId:
+        default:
+            return false;
+    }
+}
+
+XGameResult BLACKWALL_GDK_CALLBACK PackageUninstallChunks(void* /*self*/, const char* identifier,
+                                                           uint32_t selector_count,
+                                                           const XPackageChunkSelector* selectors) {
+    if (!identifier || !*identifier || (selector_count > 0 && !selectors)) return XGR_E_INVALIDARG;
+    for (uint32_t i = 0; i < selector_count; ++i) {
+        if (!ValidUninstallSelector(selectors[i])) return XGR_E_INVALIDARG;
+    }
+    if (!IsCurrentPackage(identifier)) return XGR_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;
+    if (Trace()) {
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime] XPackageUninstallChunks(%s, %u selector(s)) -> 0x%08X "
+                     "(running package: nothing removed)\n",
+                     identifier, static_cast<unsigned>(selector_count), 0u);
+    }
+    return XGR_S_OK;
+}
+
+bool BLACKWALL_GDK_CALLBACK PackageUninstallPackage(void* /*self*/, const char* identifier) {
+    if (Trace()) {
+        std::fprintf(stderr,
+                     "[Blackwall][xgameruntime] XPackageUninstallPackage(%s) -> false "
+                     "(the running package is in use)\n",
+                     identifier ? identifier : "<null>");
+    }
+    return false;
+}
+
 XGameResult BLACKWALL_GDK_CALLBACK PackageGetUserLocale(void* /*self*/, size_t size, char* locale) {
     const XGameResult hr = XPackageGetUserLocale(size, locale);
     if (Trace()) {
@@ -1201,6 +1316,9 @@ std::array<Slot, kPackageSlots> MakePackageVtbl(std::index_sequence<I...>) {
     vtbl[14] = reinterpret_cast<Slot>(&PackageUpdateInstallationMonitor);
     vtbl[15] = reinterpret_cast<Slot>(&PackageCloseInstallationMonitorHandle);
     vtbl[16] = reinterpret_cast<Slot>(&PackageRegisterInstallationProgressChanged);
+    vtbl[17] = reinterpret_cast<Slot>(&PackageInstallChunks);
+    vtbl[18] = reinterpret_cast<Slot>(&PackageInstallChunksAsync);
+    vtbl[19] = reinterpret_cast<Slot>(&PackageInstallChunksResult);
     for (int slot : {20, 28, 35}) vtbl[slot] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
     for (int slot : {21, 29, 36}) vtbl[slot] = reinterpret_cast<Slot>(&PackageRegisterPackageInstalled);
     for (int slot : {22, 30, 37}) vtbl[slot] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
@@ -1211,6 +1329,8 @@ std::array<Slot, kPackageSlots> MakePackageVtbl(std::index_sequence<I...>) {
     vtbl[27] = reinterpret_cast<Slot>(&PackageGetMountPathSize);
     vtbl[31] = reinterpret_cast<Slot>(&PackageGetMountPath);
     vtbl[32] = reinterpret_cast<Slot>(&PackageGetWriteStats);
+    vtbl[33] = reinterpret_cast<Slot>(&PackageUninstallChunks);
+    vtbl[34] = reinterpret_cast<Slot>(&PackageUninstallPackage);
     vtbl[38] = reinterpret_cast<Slot>(&PackageUnregisterInstallationProgressChanged);
     return vtbl;
 }
@@ -1252,14 +1372,11 @@ const std::array<Slot, kPackageSlots> kPackageVtbl = MakePackageVtbl(std::make_i
 // that handler, so both tables serve one offline package model: the identity
 // queries, features, chunk availability, the download estimate and install
 // order, the user locale, the installation monitor and its progress
-// registration, package enumeration and install notifications, the mount
-// shapes, the mount path, the write stats and the progress-changed
-// unregistration. The install and uninstall chunk slots stay on the logged
-// E_NOTIMPL, as the latest table answers them: nothing can be downloaded or
-// installed here, so promising an install would leave a title waiting on
-// work this shim cannot start. An unmapped slot names itself in the trace, in
-// this interface's own slot numbering, instead of corrupting the caller's
-// stack.
+// registration, the install-chunk slots, package enumeration and install
+// notifications, the mount shapes, the mount path, the write stats, the
+// uninstall slots and the progress-changed unregistration. An unmapped slot
+// names itself in the trace, in this interface's own slot numbering, instead
+// of corrupting the caller's stack.
 constexpr int kPackageEarlierSlots = 40;
 
 constexpr const char* kPackageEarlierSlotNames[kPackageEarlierSlots] = {
@@ -1281,8 +1398,8 @@ constexpr const char* kPackageEarlierSlotNames[kPackageEarlierSlots] = {
     "XPackageUpdateInstallationMonitor",             // 15
     "XPackageCloseInstallationMonitorHandle",        // 16 (reached)
     "XPackageRegisterInstallationProgressChanged",   // 17 (reached)
-    "XPackageInstallChunks",                         // 18 (reached, no offline answer)
-    "XPackageInstallChunksAsync",                    // 19 (reached, no offline answer)
+    "XPackageInstallChunks",                         // 18 (reached)
+    "XPackageInstallChunksAsync",                    // 19 (reached)
     "XPackageInstallChunksResult",                   // 20
     "XPackageEnumeratePackages",                     // 21
     "XPackageRegisterPackageInstalled",              // 22
@@ -1297,7 +1414,7 @@ constexpr const char* kPackageEarlierSlotNames[kPackageEarlierSlots] = {
     "XPackageUnregisterPackageInstalled",            // 31
     "XPackageGetMountPath",                          // 32
     "XPackageGetWriteStats",                         // 33
-    "XPackageUninstallChunks",                       // 34 (reached, no offline answer)
+    "XPackageUninstallChunks",                       // 34 (reached)
     "XPackageUninstallPackage",                      // 35
     "XPackageUnregisterInstallationProgressChanged", // 36 (tail rearrangement: shifted rule put it at 39)
     "XPackageRegisterPackageInstalled",              // 37 (reached)
@@ -1336,8 +1453,11 @@ std::array<Slot, kPackageEarlierSlots> MakePackageEarlierVtbl(std::index_sequenc
     vtbl[15] = reinterpret_cast<Slot>(&PackageUpdateInstallationMonitor);
     vtbl[16] = reinterpret_cast<Slot>(&PackageCloseInstallationMonitorHandle);
     vtbl[17] = reinterpret_cast<Slot>(&PackageRegisterInstallationProgressChanged);
-    // 18 to 20: install chunks, left on the logged E_NOTIMPL: nothing can be
-    // downloaded here, so a title is not promised an install that cannot start.
+    // 18 to 20: install chunks, its async pair and the result that reads it
+    // back, answered from the same offline package model as the latest table.
+    vtbl[18] = reinterpret_cast<Slot>(&PackageInstallChunks);
+    vtbl[19] = reinterpret_cast<Slot>(&PackageInstallChunksAsync);
+    vtbl[20] = reinterpret_cast<Slot>(&PackageInstallChunksResult);
     vtbl[21] = reinterpret_cast<Slot>(&PackageEnumeratePackages);
     vtbl[22] = reinterpret_cast<Slot>(&PackageRegisterPackageInstalled);
     vtbl[23] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
@@ -1351,8 +1471,10 @@ std::array<Slot, kPackageEarlierSlots> MakePackageEarlierVtbl(std::index_sequenc
     vtbl[31] = reinterpret_cast<Slot>(&PackageUnregisterPackageInstalled);
     vtbl[32] = reinterpret_cast<Slot>(&PackageGetMountPath);
     vtbl[33] = reinterpret_cast<Slot>(&PackageGetWriteStats);
-    // 34 and 35: uninstalling chunks or the package, left on the logged
-    // E_NOTIMPL: offline there is nothing to uninstall.
+    // 34 and 35: uninstalling chunks or the package, answered the same way as
+    // the latest table: nothing is removed and the running package is in use.
+    vtbl[34] = reinterpret_cast<Slot>(&PackageUninstallChunks);
+    vtbl[35] = reinterpret_cast<Slot>(&PackageUninstallPackage);
     vtbl[36] = reinterpret_cast<Slot>(&PackageUnregisterInstallationProgressChanged);
     // The title's slot-39 call carries (kind, scope, context, callback), the
     // XPackageEnumeratePackages shape. E_NOTIMPL here left the title's package
