@@ -125,9 +125,12 @@ struct BLACKWALL_FX_EQUALIZER_PARAMETERS {
 };
 
 // What the silent output's XAPO chain execution did so far (issue #626):
-// every Process call that returned, every slot call refused (a LockForProcess
-// failure, or a chain wider than the console's 8 slots), and every call that
-// faulted or threw and was caught. The fallback on any failure is passthrough.
+// every Process call that returned, every slot refused at process time (a
+// LockForProcess failure, or an output channel count above the console's 8
+// channels), and every call that faulted or threw and was caught. A chain
+// wider than the console's 8 slots is refused at SetEffectChain with
+// E_INVALIDARG and moves none of these counters. The fallback on any failure
+// is passthrough.
 struct XAUDIO2_EFFECT_STATS {
     uint64_t EffectsRun;
     uint64_t EffectsRefused;
