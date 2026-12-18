@@ -144,7 +144,10 @@ FenceWaitReport WaitFenceSlicedWithInterval(void* context, FenceWaitSliceFn wait
         }
         if (slice_result == FenceSliceResult::Failed) {
             // Fail fast: a slice the host could not serve ends the wait at
-            // once without burning the rest of the bound.
+            // once without burning the rest of the bound. The slice was still
+            // served, so its time counts like the Signalled and Timeout ones.
+            report.waited_ms += slice;
+            report.slices += 1;
             report.outcome = FenceWaitOutcome::WaitFailed;
             return report;
         }
