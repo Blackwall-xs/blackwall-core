@@ -1,4 +1,4 @@
-// Blackwall - Xbox texture memory layout (swizzled texel addressing).
+// Blackwall — Xbox texture memory layout (swizzled texel addressing).
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Titles can write cooked texel data directly into a texture's memory, so the

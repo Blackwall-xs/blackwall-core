@@ -209,7 +209,7 @@ struct SCARLETT_RAY_HIT {
 };
 
 // ---------------------------------------------------------------------------
-// d3d12_xs.dll - Verified Xbox Series X|S entry points (from EmbeddedXvd)
+// d3d12_xs.dll — Verified Xbox Series X|S entry points (from EmbeddedXvd)
 // ---------------------------------------------------------------------------
 BLACKWALL_D3D12_API int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     void* pAdapter,
