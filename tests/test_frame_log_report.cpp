@@ -5,7 +5,8 @@
 // (`Stage4ReportFromFrameLog` and `blackwall_bench --from-frame-log`).
 //
 // Device-free and offline. The cases cover: hand-built logs against
-// hand-computed mean, p95, p99 and the two rates; the record count keeping a
+// hand-computed mean, min, max, p50, p95, p99, the population deviation and the
+// two rates; the frame-time row in both writers; the record count keeping a
 // gap in the frame ids and a dropped flag; a truncated v1 and v2 log
 // recomputing the statistics; every metric listed in section 6.1 order with the
 // unmeasured rows carrying a frame-log reason and failing the measured-per-
@@ -40,6 +41,7 @@ using blackwall::FramePresentMode;
 using blackwall::ParseFrameLogText;
 using blackwall::bench::AdapterMeasurement;
 using blackwall::bench::DefaultStage4Targets;
+using blackwall::bench::FrameTimeReport;
 using blackwall::bench::Stage4BudgetTier;
 using blackwall::bench::Stage4BudgetTierTargets;
 using blackwall::bench::Stage4Metric;
@@ -172,6 +174,58 @@ int RunToolCapture(const std::string& exe, const std::vector<std::string>& args,
 #endif
 }
 
+// Splits one readable table line on runs of spaces, so a row compares cell by
+// cell whatever the column widths of the report are.
+std::vector<std::string> SplitCells(const std::string& line) {
+    std::vector<std::string> cells;
+    std::string cell;
+    for (const char ch : line) {
+        if (ch == ' ') {
+            if (!cell.empty()) {
+                cells.push_back(cell);
+                cell.clear();
+            }
+        } else {
+            cell += ch;
+        }
+    }
+    if (!cell.empty()) {
+        cells.push_back(cell);
+    }
+    return cells;
+}
+
+// The first data row of the readable frame-time table: the row under the
+// header that names the frames, min, max and percentile columns. The cells are
+// adapter, frames, mean_ms, min_ms, max_ms, p50_ms, p95_ms, p99_ms, fps.
+std::vector<std::string> ReadableFrameTimeRow(const std::string& text) {
+    std::vector<std::string> row;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t end = text.find('\n', pos);
+        const std::string line =
+            text.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+        if (Contains(line, "frames") && Contains(line, "min_ms") && Contains(line, "p50_ms") &&
+            Contains(line, "p99_ms")) {
+            // The header is followed by its dashed rule and then the rows.
+            size_t row_pos = end == std::string::npos ? text.size() : end + 1;
+            const size_t rule_end = text.find('\n', row_pos);
+            row_pos = rule_end == std::string::npos ? text.size() : rule_end + 1;
+            const size_t row_end = text.find('\n', row_pos);
+            row = SplitCells(text.substr(
+                row_pos,
+                row_end == std::string::npos ? std::string::npos : row_end - row_pos));
+            break;
+        }
+        if (end == std::string::npos) {
+            break;
+        }
+        pos = end + 1;
+    }
+    SX_REQUIRE(!row.empty());
+    return row;
+}
+
 // A steady log: `count` records that each last `period_us`, with the period
 // split between the slot work and the schedule wait so the sum is exercised.
 std::vector<FrameLogSample> SteadyLog(uint64_t count, uint64_t period_us) {
@@ -197,8 +251,14 @@ void TestSteadyLogYieldsHandComputedNumbers() {
     SX_REQUIRE(adapter.source == "frame_log");
     SX_REQUIRE(adapter.frame_time.frames == 100);
     SX_REQUIRE(Near(adapter.frame_time.mean_ms, 10.0));
+    // Every period is 10 ms: the smallest, the largest, the median and the
+    // mean are 10.0 ms and the series does not deviate at all (review B1).
+    SX_REQUIRE(Near(adapter.frame_time.min_ms, 10.0));
+    SX_REQUIRE(Near(adapter.frame_time.max_ms, 10.0));
+    SX_REQUIRE(Near(adapter.frame_time.p50_ms, 10.0));
     SX_REQUIRE(Near(adapter.frame_time.p95_ms, 10.0));
     SX_REQUIRE(Near(adapter.frame_time.p99_ms, 10.0));
+    SX_REQUIRE(Near(adapter.frame_time.stddev_ms, 0.0));
     SX_REQUIRE(adapter.rendered.frames == 100);
     SX_REQUIRE(Near(adapter.rendered.fps, 100.0));
     SX_REQUIRE(adapter.presented.frames == 100);
@@ -261,6 +321,13 @@ void TestVariablePeriodsPercentilesAndRates() {
     // 99th smallest (99000 us).
     SX_REQUIRE(adapter.frame_time.frames == 100);
     SX_REQUIRE(Near(adapter.frame_time.mean_ms, 50.5));
+    // Periods of 1..100 ms: the smallest is 1 ms, the largest 100 ms and the
+    // nearest-rank median (the 50th smallest) 50 ms. The population deviation
+    // about the mean is sqrt(833.25) ms (review B1).
+    SX_REQUIRE(Near(adapter.frame_time.min_ms, 1.0));
+    SX_REQUIRE(Near(adapter.frame_time.max_ms, 100.0));
+    SX_REQUIRE(Near(adapter.frame_time.p50_ms, 50.0));
+    SX_REQUIRE(Near(adapter.frame_time.stddev_ms, 28.86607004772212, 1e-9));
     SX_REQUIRE(Near(adapter.frame_time.p95_ms, 95.0));
     SX_REQUIRE(Near(adapter.frame_time.p99_ms, 99.0));
     // Span 5.05 s: 100 records over it is 19.80198 fps, 97 over it is
@@ -277,6 +344,86 @@ void TestVariablePeriodsPercentilesAndRates() {
     SX_REQUIRE(Near(FindMetric(verdict, Stage4Metric::FrameTimeP99Ms)->value, 99.0));
     SX_REQUIRE(Near(FindMetric(verdict, Stage4Metric::RenderedFps)->value, 100.0 / 5.05));
     SX_REQUIRE(Near(FindMetric(verdict, Stage4Metric::PresentedFps)->value, 97.0 / 5.05));
+}
+
+// Review B1: the frame-time row of a frame-log report carries the whole series
+// (min, max, median and population deviation), not the zeros a missing reading
+// leaves, in the JSON and in the readable form.
+void TestFrameTimeDetailRowThroughBothWriters() {
+    // Steady 100 x 10 ms.
+    const std::vector<FrameLogSample> steady = SteadyLog(100, 10000);
+    const TitleMeasurement steady_measurement =
+        Stage4ReportFromFrameLog(steady, "steady-title", DefaultStage4Targets("steady-title"),
+                                 false);
+    const FrameTimeReport& steady_report = steady_measurement.adapters[0].frame_time;
+    SX_REQUIRE(Near(steady_report.min_ms, 10.0));
+    SX_REQUIRE(Near(steady_report.max_ms, 10.0));
+    SX_REQUIRE(Near(steady_report.p50_ms, 10.0));
+    SX_REQUIRE(Near(steady_report.stddev_ms, 0.0));
+
+    std::string steady_json;
+    SX_REQUIRE(WriteTitleJson(steady_measurement, steady_json).ok());
+    SX_REQUIRE(Contains(steady_json, "\"min_ms\": 10.000"));
+    SX_REQUIRE(Contains(steady_json, "\"max_ms\": 10.000"));
+    SX_REQUIRE(Contains(steady_json, "\"p50_ms\": 10.000"));
+    SX_REQUIRE(Contains(steady_json, "\"stddev_ms\": 0.000"));
+
+    std::string steady_text;
+    SX_REQUIRE(WriteTitleText(steady_measurement, steady_text).ok());
+    const std::vector<std::string> steady_row = ReadableFrameTimeRow(steady_text);
+    SX_REQUIRE(steady_row.size() == 9);
+    SX_REQUIRE(steady_row[0] == "frame log");
+    SX_REQUIRE(steady_row[1] == "100");
+    // Columns 2..7 are mean_ms, min_ms, max_ms, p50_ms, p95_ms and p99_ms.
+    for (size_t column = 2; column <= 7; ++column) {
+        SX_REQUIRE(steady_row[column] == "10.000");
+    }
+    SX_REQUIRE(steady_row[8] == "100.0");
+
+    // Variable periods of 1, 2, ..., 100 ms.
+    std::vector<FrameLogSample> variable;
+    for (uint64_t index = 1; index <= 100; ++index) {
+        const uint64_t period_us = 1000 * index;
+        if (index % 10 == 0) {
+            variable.push_back(Sample(index - 1, period_us / 2, period_us - period_us / 2));
+        } else {
+            variable.push_back(Sample(index - 1, period_us, 0));
+        }
+    }
+    const TitleMeasurement variable_measurement =
+        Stage4ReportFromFrameLog(variable, "variable-title",
+                                 DefaultStage4Targets("variable-title"), false);
+    const FrameTimeReport& variable_report = variable_measurement.adapters[0].frame_time;
+    SX_REQUIRE(Near(variable_report.min_ms, 1.0));
+    SX_REQUIRE(Near(variable_report.max_ms, 100.0));
+    SX_REQUIRE(Near(variable_report.p50_ms, 50.0));
+    SX_REQUIRE(Near(variable_report.stddev_ms, 28.86607004772212, 1e-9));
+
+    std::string variable_json;
+    SX_REQUIRE(WriteTitleJson(variable_measurement, variable_json).ok());
+    SX_REQUIRE(Contains(variable_json, "\"min_ms\": 1.000"));
+    SX_REQUIRE(Contains(variable_json, "\"max_ms\": 100.000"));
+    SX_REQUIRE(Contains(variable_json, "\"p50_ms\": 50.000"));
+    SX_REQUIRE(Contains(variable_json, "\"stddev_ms\": 28.866"));
+
+    std::string variable_text;
+    SX_REQUIRE(WriteTitleText(variable_measurement, variable_text).ok());
+    const std::vector<std::string> variable_row = ReadableFrameTimeRow(variable_text);
+    SX_REQUIRE(variable_row.size() == 9);
+    SX_REQUIRE(variable_row[0] == "frame log");
+    SX_REQUIRE(variable_row[1] == "100");
+    SX_REQUIRE(variable_row[2] == "50.500");
+    SX_REQUIRE(variable_row[3] == "1.000");
+    SX_REQUIRE(variable_row[4] == "100.000");
+    SX_REQUIRE(variable_row[5] == "50.000");
+    SX_REQUIRE(variable_row[6] == "95.000");
+    SX_REQUIRE(variable_row[7] == "99.000");
+    SX_REQUIRE(variable_row[8] == "19.8");
+
+    // The readable table names the same columns the row fills.
+    SX_REQUIRE(Contains(steady_text, "min_ms"));
+    SX_REQUIRE(Contains(steady_text, "max_ms"));
+    SX_REQUIRE(Contains(steady_text, "p50_ms"));
 }
 
 void TestGapAndDroppedRecordStillCount() {
@@ -515,6 +662,16 @@ void TestCliWritesJsonAndReadableForm() {
     SX_REQUIRE(Contains(json, "\"metric\": \"frame_time_mean_ms\""));
     SX_REQUIRE(Contains(json, "\"measured_per_title\": false"));
     SX_REQUIRE(Contains(json, "\"measured\": false"));
+    // The steady fixture's frame-time row carries 10 ms throughout, not the
+    // zeros an unassigned field leaves (review B1).
+    SX_REQUIRE(Contains(json, "\"min_ms\": 10.000"));
+    SX_REQUIRE(Contains(json, "\"max_ms\": 10.000"));
+    SX_REQUIRE(Contains(json, "\"p50_ms\": 10.000"));
+    SX_REQUIRE(Contains(json, "\"stddev_ms\": 0.000"));
+    const std::vector<std::string> readable_row = ReadableFrameTimeRow(readable);
+    SX_REQUIRE(readable_row.size() == 9);
+    SX_REQUIRE(readable_row[3] == "10.000" && readable_row[4] == "10.000" &&
+               readable_row[5] == "10.000");
     std::string titled;
     RunToolCapture(exe, {"--from-frame-log", log_path, "--title", "cli-title"}, &titled);
     SX_REQUIRE(Contains(titled, "blackwall bench: cli-title"));
@@ -548,8 +705,11 @@ void TestCliWritesJsonAndReadableForm() {
     WriteFile(bad_path, "blackwall-frame-log v9\nframe=0 cpu_us=1 gpu_wait_us=0\n");
     SX_REQUIRE(RunTool(exe, {"--from-frame-log", bad_path}) == 1);
     std::remove(bad_path.c_str());
-    // A flag with no value is a usage failure, also exit 1.
+    // A flag with no value is a usage failure, also exit 1, and so is an empty
+    // path: the flag was given, so the run must not fall through to the
+    // synthetic workload.
     SX_REQUIRE(RunTool(exe, {"--from-frame-log"}) == 1);
+    SX_REQUIRE(RunTool(exe, {"--from-frame-log", ""}) == 1);
 
     std::remove(log_path.c_str());
 }
@@ -559,6 +719,7 @@ void TestCliWritesJsonAndReadableForm() {
 int main() {
     TestSteadyLogYieldsHandComputedNumbers();
     TestVariablePeriodsPercentilesAndRates();
+    TestFrameTimeDetailRowThroughBothWriters();
     TestGapAndDroppedRecordStillCount();
     TestTruncatedV1AndV2RecomputeStatistics();
     TestMissingMetricsReportUnmeasuredAndFailTheGate();

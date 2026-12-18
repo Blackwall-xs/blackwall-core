@@ -8,12 +8,14 @@
 
 #include "blackwall/bench/targets.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
 
 #include "blackwall/bench/benchmark.h"
+#include "blackwall/bench/statistics.h"
 #include "report_internal.h"
 
 namespace blackwall::bench {
@@ -526,14 +528,32 @@ TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogS
     const FramePeriodStatistics period = SummarizeFramePeriods(samples);
     uint64_t span_us = 0;
     size_t presented_records = 0;
+    std::vector<double> periods_ms;
+    periods_ms.reserve(samples.size());
     for (const blackwall::FrameLogSample& sample : samples) {
-        span_us += sample.cpu_us + sample.gpu_wait_us;
+        const uint64_t period_us = sample.cpu_us + sample.gpu_wait_us;
+        span_us += period_us;
+        periods_ms.push_back(static_cast<double>(period_us) / 1000.0);
         if (!sample.dropped) {
             ++presented_records;
         }
     }
     const double mean_ms = static_cast<double>(period.mean_us) / 1000.0;
     const double p99_ms = static_cast<double>(period.p99_us) / 1000.0;
+    // The frame-time row carries the whole series, not only the summary's
+    // percentiles: the smallest period, the nearest-rank median and the
+    // population deviation about the reported mean are the same rules
+    // ComputeFrameTimeReport applies to a harness row, so a frame-log report
+    // leaves no frame-time field at zero for a log that has records.
+    double min_ms = 0.0;
+    double p50_ms = 0.0;
+    double stddev_ms = 0.0;
+    if (!periods_ms.empty()) {
+        std::sort(periods_ms.begin(), periods_ms.end());
+        min_ms = periods_ms.front();
+        p50_ms = NearestRank(periods_ms, 0.50);
+        stddev_ms = PopulationStddev(periods_ms, mean_ms);
+    }
     const double span_seconds = static_cast<double>(span_us) / 1000000.0;
     const double rendered_fps =
         span_us > 0 && period.frames > 0
@@ -553,9 +573,14 @@ TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogS
     adapter.frame_time.frames = period.frames;
     adapter.frame_time.total_ms = static_cast<double>(span_us) / 1000.0;
     adapter.frame_time.mean_ms = mean_ms;
+    adapter.frame_time.min_ms = min_ms;
+    // The largest period the summary measured, which is the last of the sorted
+    // series the minimum came from.
     adapter.frame_time.max_ms = static_cast<double>(period.max_us) / 1000.0;
+    adapter.frame_time.p50_ms = p50_ms;
     adapter.frame_time.p95_ms = static_cast<double>(period.p95_us) / 1000.0;
     adapter.frame_time.p99_ms = p99_ms;
+    adapter.frame_time.stddev_ms = stddev_ms;
     adapter.frame_time.fps = rendered_fps;
     // The two throughput counters share the period statistics: the log has one
     // frame period per record, and what separates the counters is whether the

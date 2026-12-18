@@ -381,7 +381,7 @@ host: <host>
 arms: <arm> <arm> ...
 
 adapters
-adapter  class  heap_plan  staging  dedicated_mib  shared_mib
+adapter  class  heap_plan  staging  dedicated_mib  shared_mib  source
 --------
 frame time (ms)
 adapter  frames  mean_ms  min_ms  max_ms  p50_ms  p95_ms  p99_ms  fps
@@ -767,7 +767,11 @@ enforce_targets)` in `targets.h` is the programmatic entry point:
 
 - The frame periods (`cpu_us + gpu_wait_us`) give `frame_time_mean_ms`,
   `frame_time_p95_ms` and `frame_time_p99_ms` through `SummarizeFramePeriods`,
-  the same rule the log's own session summary uses, so the two agree.
+  the same rule the log's own session summary uses, so the two agree. The
+  frame-time row also carries the smallest period (`min_ms`), the
+  nearest-rank median (`p50_ms`) and the population deviation about the mean
+  (`stddev_ms`), the same rules a harness row uses, so no frame-time field is
+  left at zero for a log that has records.
 - A record carries durations and no wall-clock timestamp, so the log's time
   span is the sum of those periods: `rendered_fps` is the record count over
   that span and `presented_fps` the records without the `dropped` flag over

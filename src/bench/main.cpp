@@ -53,7 +53,11 @@ struct CliOptions {
     bool has_title = false;
     std::string json_path;
     // A frame log to judge instead of the synthetic workload (issue #650).
+    // `has_frame_log` is the flag's presence, not the path: an empty path from
+    // `--from-frame-log ""` is a usage error and must not fall through to the
+    // synthetic workload.
     std::string frame_log_path;
+    bool has_frame_log = false;
     // M3: whether the run is judged by the Stage 4 gate, and whether the title's
     // thresholds count. The measured-per-title gate is always enforced; only the
     // thresholds are the caller's decision.
@@ -237,6 +241,7 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
             options.json_path = argv[++index];
         } else if (flag == "--from-frame-log" && has_value) {
             options.frame_log_path = argv[++index];
+            options.has_frame_log = true;
         } else if (flag == "--output-resolution" && has_value) {
             if (!ParseResolution(argv[++index], options.bench.output_resolution)) return false;
         } else if (flag == "--internal-resolutions" && has_value) {
@@ -410,7 +415,7 @@ int main(int argc, char** argv) {
     // Issue #650: a frame log is the whole measurement, so no adapter is
     // enumerated and no workload runs. The title id is an argument, or the
     // generic frame-log id judged against the generic profile or a tier.
-    if (!options.frame_log_path.empty()) {
+    if (options.has_frame_log) {
         std::vector<blackwall::FrameLogSample> samples;
         std::string read_error;
         if (!blackwall::ReadFrameLogFile(options.frame_log_path, &samples, &read_error)) {

@@ -273,7 +273,10 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
 // comparison tool reads (docs/FRAME_LOG.md). The frame periods
 // (`cpu_us + gpu_wait_us`) give the mean, p95 and p99 frame times through
 // `SummarizeFramePeriods`, the same rule the log's own session summary uses, so
-// the two cannot disagree. A record carries durations and no wall-clock
+// the two cannot disagree; the report's frame-time row also carries the
+// smallest period, the nearest-rank median (`p50_ms`) and the population
+// deviation about the mean (`stddev_ms`), the same rules a harness row uses. A
+// record carries durations and no wall-clock
 // timestamp, so the log's time span is the sum of those periods: `rendered_fps`
 // is the record count over that span and `presented_fps` the records without
 // the `dropped` flag (a dropped present is a refused present) over the same
