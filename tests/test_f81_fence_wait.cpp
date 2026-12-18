@@ -214,14 +214,15 @@ int main() {
     }
 
     // A slice callback that fails on slice 1 ends the wait at once: WaitFailed,
-    // no slice counted and no timeout burned.
+    // the served slice is still counted as time spent, but no further timeout
+    // is burned.
     {
         FakeFence fence;
         const FenceWaitReport report =
             WaitFenceSliced(&fence, &WaitSliceFails, &RemovedReason, 30000);
         SX_REQUIRE(report.outcome == FenceWaitOutcome::WaitFailed);
-        SX_REQUIRE(report.slices == 0);
-        SX_REQUIRE(report.waited_ms == 0);
+        SX_REQUIRE(report.slices == 1);
+        SX_REQUIRE(report.waited_ms == kFenceWaitSliceMs);
         SX_REQUIRE(fence.slice_requests.size() == 1);
         SX_REQUIRE(fence.slice_requests[0] == kFenceWaitSliceMs);
         SX_REQUIRE(fence.reason_polls == 1);
