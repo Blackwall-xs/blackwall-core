@@ -148,12 +148,15 @@ repository is public, so no invitation is needed.
    registered Windows CTest target count in `CMakeLists.txt` equals that baseline),
    `G5` asset
    policy (no tracked file above 2 MiB, none with binary magic or a NUL byte, and no
-   long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10) and
+   long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10),
    `G6` test labels (every managed CTest target carries contract labels from `cpu`,
    `gpu`, `win32`, `linux-safe` and `vulkan`, and the Windows target count matches
-   the baseline; see [docs/TESTING.md](docs/TESTING.md)). After
+   the baseline; see [docs/TESTING.md](docs/TESTING.md)) and `G7` wording (no
+   user-facing string or document labels Blackwall as an emulator, and every runner
+   switch row in `docs/ENV_SWITCHES.md` names a reader site that exists; see
+   [CONTRIBUTING.md](CONTRIBUTING.md) section 10). After
    you open the pull request, `.github/workflows/ci.yml` runs `gates` (display name
-   `Gates G1-G4`, the required check context; G1-G6 checks on `ubuntu-latest`),
+   `Gates G1-G4`, the required check context; G1-G7 checks on `ubuntu-latest`),
    `build-and-test` (the Release configure, build and full `ctest` run above on
    `windows-latest`, `ctest -L cpu` then `ctest -L gpu`), `stage4-bench` (display
    name `Stage 4 bench report`), `cpu-shader-linux` (the RDNA2 CPU host tests),
@@ -252,7 +255,11 @@ the 2 MiB size cap, files with binary magic or a NUL byte, and long encoded runs
 in text, with an explicit allowlist in `tools/check_gates.py` for documented
 fixtures and generated assets ([CONTRIBUTING.md](CONTRIBUTING.md) section 10), and
 `G6 (test labels)` checks the CTest label contract in `CMakeLists.txt`
-([docs/TESTING.md](docs/TESTING.md)). CI runs the same script on every push and
+([docs/TESTING.md](docs/TESTING.md)), and `G7 (wording)` rejects a user-facing
+string or document that labels Blackwall as an emulator, with an explicit
+allowlist for the files that state the rule, and fails when a runner switch row
+in `docs/ENV_SWITCHES.md` names a reader-site path that does not exist
+([CONTRIBUTING.md](CONTRIBUTING.md) section 10). CI runs the same script on every push and
 pull request.
 
 ## Running the Synthetic Test Titles

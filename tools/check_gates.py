@@ -26,6 +26,11 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
                   contract labels (cpu, gpu, win32, linux-safe, vulkan), and
                   the win32 target count matches the CTest baseline. The rules
                   and the local label-set commands are in docs/TESTING.md.
+  G7 (wording)  : no user-facing string or document labels Blackwall as an
+                  emulator (ADR 0003, CONTRIBUTING.md), with a documented
+                  allowlist for the files that state the rule themselves, and
+                  every runner switch in docs/ENV_SWITCHES.md names a reader
+                  site path that exists in the tree (issue #629).
 
 G2 here drops the plan repository's task-front-matter check: this repository
 holds runner code, not task files.
@@ -33,7 +38,7 @@ holds runner code, not task files.
 Run from anywhere inside the repository, optionally naming the gates to run:
 
     python tools/check_gates.py
-    python tools/check_gates.py G1 G2 G3 G4
+    python tools/check_gates.py G1 G2 G3 G4 G7
 
 Exit status is 0 when every selected gate passes and 1 otherwise.
 """
@@ -330,9 +335,229 @@ def gate_g6_hits(cmake_path="CMakeLists.txt"):
     return ["G6: %s" % finding for finding in findings], counts
 
 
+# G7 (wording). ADR 0003 and CONTRIBUTING.md decide that Blackwall is a title
+# runner, not an emulator. The patterns match that label applied to the product
+# itself, never a mechanism name (an instruction decoder, a VEH handler, an API
+# layer) and never the historical module path `blackwall/runtime/emulator.h`.
+WORDING_FORBIDDEN = (
+    re.compile(r"(?i)\bHLE\s+emulator\b"),
+    re.compile(r"(?i)\bBlackwall\b[^\n]{0,60}?\bemulator\b"),
+    re.compile(r"(?i)\bemulator\b[^\n]{0,60}?\bBlackwall\b"),
+    re.compile(r"(?i)\bxbox\b[^\n]{0,60}?\bemulator\b"),
+)
+
+# Files that state or define the wording rule and therefore quote the forbidden
+# label. Each entry carries its one-line reason; add a path here only for that.
+WORDING_ALLOWLIST = {
+    "CONTRIBUTING.md": "states the contribution rule that forbids the emulator label",
+    "README.md": "public statement of the title-runner identity rule",
+    "docs/plan/adr/0003-native-runner-no-published-build.md": "the ADR that decides the title-runner wording",
+    "docs/plan/GLOSSARY.md": "defines why the emulator term does not describe Blackwall",
+    "docs/plan/PLAN.md": "answers the identity question in the plan rule table",
+    "tools/check_gates.py": "this gate, its docstring and its pattern table",
+}
+
+# C++ sources are scanned on their string literals only: comments and
+# identifiers carry mechanism names and the historical emulator module path.
+CODE_STRING_EXTENSIONS = {".cpp", ".cc", ".cxx", ".h", ".hpp", ".hxx", ".inl"}
+MARKDOWN_INLINE_CODE = re.compile(r"`[^`]*`")
+WORDING_MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+PATH_TOKEN = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
+
+# G7 reader-site check: the runner switch table in docs/ENV_SWITCHES.md and the
+# heading of the table that follows it.
+ENV_SWITCHES_DOC = "docs/ENV_SWITCHES.md"
+RUNNER_SWITCH_HEADING = "## Runner switches"
+TEST_SWITCH_HEADING = "## Test and synthetic-title switches"
+
+
+def path_allowlisted(rel, allowlist):
+    """True when the file's exact path is an explicit allowlist entry."""
+    return rel in allowlist or rel.replace("\\", "/") in allowlist
+
+
 def asset_allowlisted(rel, allowlist):
     """True when the file's exact path is an explicit G5 allowlist entry."""
-    return rel in allowlist or rel.replace("\\", "/") in allowlist
+    return path_allowlisted(rel, allowlist)
+
+
+def code_string_literals(text):
+    """(line number, literal text) for every string literal in C++ text.
+
+    Comments, character literals (a quoted double quote is not a string
+    opener) are skipped, raw string literals are read as one literal, and so
+    is any literal on a preprocessor line (the quoted include path of
+    `#include "..."`).
+    """
+    literals = []
+    index = 0
+    length = len(text)
+    line = 1
+    while index < length:
+        char = text[index]
+        if char == "\n":
+            line += 1
+            index += 1
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "/":
+            newline = text.find("\n", index)
+            index = length if newline < 0 else newline
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "*":
+            end = text.find("*/", index + 2)
+            segment = text[index : end + 2] if end >= 0 else text[index:]
+            line += segment.count("\n")
+            index = length if end < 0 else end + 2
+            continue
+        if char == "'":
+            cursor = index + 1
+            while cursor < length:
+                if text[cursor] == "\\" and cursor + 1 < length:
+                    cursor += 2
+                    continue
+                if text[cursor] == "'" or text[cursor] == "\n":
+                    break
+                cursor += 1
+            index = cursor + 1
+            continue
+        if char == "R" and index + 1 < length and text[index + 1] == '"':
+            previous = text[index - 1] if index > 0 else " "
+            open_paren = text.find("(", index + 2)
+            newline = text.find("\n", index + 2)
+            if (
+                not (previous.isalnum() or previous == "_")
+                and open_paren > 0
+                and (newline < 0 or open_paren < newline)
+            ):
+                delimiter = text[index + 2 : open_paren]
+                terminator = ")" + delimiter + '"'
+                end = text.find(terminator, open_paren + 1)
+                literal_line = line
+                segment = text[index:] if end < 0 else text[index : end + len(terminator)]
+                line += segment.count("\n")
+                prefix = text[text.rfind("\n", 0, index) + 1 : index]
+                if end >= 0 and not prefix.lstrip().startswith("#"):
+                    literals.append((literal_line, text[open_paren + 1 : end]))
+                index = length if end < 0 else end + len(terminator)
+                continue
+        if char == '"':
+            literal_line = line
+            prefix = text[text.rfind("\n", 0, index) + 1 : index]
+            cursor = index + 1
+            content = []
+            while cursor < length:
+                if text[cursor] == "\\" and cursor + 1 < length:
+                    content.append(text[cursor : cursor + 2])
+                    cursor += 2
+                    continue
+                if text[cursor] == '"':
+                    break
+                if text[cursor] == "\n":
+                    line += 1
+                content.append(text[cursor])
+                cursor += 1
+            if not prefix.lstrip().startswith("#"):
+                literals.append((literal_line, "".join(content)))
+            index = cursor + 1
+            continue
+        index += 1
+    return literals
+
+
+def markdown_prose_lines(text):
+    """(line number, line) for markdown with inline code, links and paths removed."""
+    for number, line in enumerate(text.splitlines(), start=1):
+        clean = WORDING_MARKDOWN_LINK.sub(r"\1", line)
+        clean = MARKDOWN_INLINE_CODE.sub("", clean)
+        yield number, PATH_TOKEN.sub("", clean)
+
+
+def plain_text_lines(text):
+    """(line number, line) for other text files with path tokens removed."""
+    for number, line in enumerate(text.splitlines(), start=1):
+        yield number, PATH_TOKEN.sub("", line)
+
+
+def wording_snippets(rel, text):
+    """The user-facing snippets of one file the G7 wording patterns read."""
+    extension = os.path.splitext(rel)[1].lower()
+    if extension in CODE_STRING_EXTENSIONS:
+        # A literal that names a module path (for example the switch reader
+        # sites in the settings catalog) is a path, not a product label.
+        return [
+            (number, PATH_TOKEN.sub("", literal))
+            for number, literal in code_string_literals(text)
+        ]
+    if extension in (".md", ".markdown"):
+        return list(markdown_prose_lines(text))
+    return list(plain_text_lines(text))
+
+
+def gate_g7_hits(files, allowlist=None):
+    """Wording findings: the forbidden product label applied to Blackwall."""
+    if allowlist is None:
+        allowlist = WORDING_ALLOWLIST
+    failures = []
+    for rel in files:
+        if path_allowlisted(rel, allowlist):
+            continue
+        if not os.path.isfile(rel):
+            continue
+        text = read_text(rel)
+        if text is None:
+            continue
+        for number, snippet in wording_snippets(rel, text):
+            for pattern in WORDING_FORBIDDEN:
+                match = pattern.search(snippet)
+                if match is None:
+                    continue
+                failures.append(
+                    "G7: product-identity wording '%s' in '%s:%d'"
+                    % (match.group(0), rel, number)
+                )
+    return failures
+
+
+def runner_switch_reader_sites(doc_text):
+    """(switch name, reader path) pairs from the runner switch table, or None."""
+    start = doc_text.find(RUNNER_SWITCH_HEADING)
+    end = doc_text.find(TEST_SWITCH_HEADING)
+    if start < 0 or end < 0 or end <= start:
+        return None
+    pairs = []
+    for line in doc_text[start:end].splitlines():
+        if not line.startswith("| `BLACKWALL_"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        name = cells[0].strip("`")
+        for path in re.findall(r"`([^`]+)`", cells[-1]):
+            pairs.append((name, path))
+    return pairs
+
+
+def gate_g7_reader_sites(doc_path=ENV_SWITCHES_DOC):
+    """Every runner switch reader site named in docs/ENV_SWITCHES.md exists."""
+    if not os.path.isfile(doc_path):
+        return ["G7: '%s' is missing" % doc_path], 0
+    text = read_text(doc_path)
+    if text is None:
+        return ["G7: cannot read '%s'" % doc_path], 0
+    pairs = runner_switch_reader_sites(text)
+    if pairs is None:
+        return (
+            ["G7: '%s' no longer carries the runner switch table headings" % doc_path],
+            0,
+        )
+    failures = []
+    for name, path in pairs:
+        if not os.path.exists(path):
+            failures.append(
+                "G7: runner switch %s names reader site '%s' that does not exist"
+                % (name, path)
+            )
+    return failures, len(pairs)
 
 
 def gate_g5_hits(files, allowlist=None, size_cap=None):
@@ -402,7 +627,7 @@ def report(name, failures, passed_note):
     return True
 
 
-GATE_IDS = ("G1", "G2", "G3", "G4", "G5", "G6")
+GATE_IDS = ("G1", "G2", "G3", "G4", "G5", "G6", "G7")
 
 
 def main(argv=None):
@@ -441,6 +666,16 @@ def main(argv=None):
         g6, g6_counts = gate_g6_hits()
         ok = report(
             "G6 (test labels)", g6, check_test_labels.format_counts(g6_counts)
+        ) and ok
+    if "G7" in selected:
+        g7 = gate_g7_hits(files)
+        reader_failures, reader_sites = gate_g7_reader_sites()
+        g7.extend(reader_failures)
+        ok = report(
+            "G7 (wording)",
+            g7,
+            "%d tracked file(s), %d runner switch reader site(s)"
+            % (len(files), reader_sites),
         ) and ok
     return 0 if ok else 1
 

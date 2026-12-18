@@ -291,7 +291,8 @@ python -m unittest tests/test_test_labels.py
 `tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
 script syntax, G4 status artifacts and quoted current-state figures (including
 the CMake-registered CTest target count against the tracker baseline), G5 asset
-policy and G6 CTest labels, and exits 0 only when all of them pass. It also accepts gate IDs as arguments to run a selection, for
+policy, G6 CTest labels and G7 product-identity wording and switch reader
+sites, and exits 0 only when all of them pass. It also accepts gate IDs as arguments to run a selection, for
 example `python tools/check_gates.py G1 G2 G3 G4`. The unit tests cover the gate
 scripts themselves, use only the standard library and mutate no tracked file.
 On a Linux host where the interpreter is named `python3`, use `python3` in the
@@ -361,6 +362,22 @@ Run the audit alone with `python tools/check_gates.py G6` or
 registered Windows CTest target count in `CMakeLists.txt` against the same
 baseline (issue #653), with the accounting rule stated in
 [`docs/TESTING.md`](docs/TESTING.md).
+
+### Product-identity wording and switch reader sites (G7)
+
+G7 fails when a user-facing string or a document labels Blackwall as an
+emulator ([ADR 0003](docs/plan/adr/0003-native-runner-no-published-build.md)).
+It reads the string literals of the tracked C++ sources (comments, identifiers
+and quoted include paths are not read), the prose of the tracked markdown files
+(inline code, link targets and path tokens are removed first) and the other
+tracked text files. Files that state the rule themselves are listed in
+`WORDING_ALLOWLIST` in `tools/check_gates.py`, each with a one-line reason;
+add a path there only for that. Mechanism names (an instruction decoder, a VEH
+handler, an API layer) and the historical `blackwall/runtime/emulator.h`
+module path are not product labels. The same gate checks that every runner
+switch row in [`docs/ENV_SWITCHES.md`](docs/ENV_SWITCHES.md) names reader-site
+paths that exist in the tree, so a renamed file leaves no stale reader row.
+The unit tests are in `tests/test_tools_gates.py`.
 
 ### Linux host targets
 

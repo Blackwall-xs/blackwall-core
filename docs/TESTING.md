@@ -172,7 +172,7 @@ pull request:
 
 | Job | Runner | What it runs |
 | :--- | :--- | :--- |
-| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the G4 registered-target count and the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
+| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G7, including the G4 registered-target count, the label audit and the G7 wording and switch reader-site check) and the Python unit tests, including `tests/test_test_labels.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
 | `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux. |
