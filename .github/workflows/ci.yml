@@ -41,6 +41,7 @@ jobs:
           python3 -m unittest tests/test_gates_asset_policy.py
           python3 -m unittest tests/test_stage4_perf_gate.py
           python3 -m unittest tests/test_test_labels.py
+          python3 -m unittest tests/test_compatibility_matrix.py
 
   build-and-test:
     runs-on: windows-latest

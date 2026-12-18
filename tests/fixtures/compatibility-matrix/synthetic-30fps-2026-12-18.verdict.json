@@ -1,0 +1,60 @@
+{
+  "schema": "blackwall.playability.verdict/1",
+  "passed": false,
+  "status": "fail",
+  "title_id": "synthetic-beta",
+  "tier": "30fps",
+  "tier_floor_fps": 30.0,
+  "criteria": [
+    {
+      "name": "boot",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "first_frame",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "sustained_frame_rate",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "no_fatal_fault",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "input_present",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "audio_present",
+      "passed": false,
+      "detail": "synthetic fixture criterion failed",
+      "missing_fields": []
+    },
+    {
+      "name": "memory_headroom",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "evidence_completeness",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    }
+  ],
+  "missing_fields": [],
+  "summary": "synthetic fixture verdict fail"
+}

@@ -103,10 +103,53 @@ reader code itself is neither parsed nor executed by the test.
 
 ---
 
-## 3. Related Versioned Schemas
+## 3. `blackwall.compatibility-matrix/1` (`tools/compatibility_matrix.py`)
+
+Emitted by [`tools/compatibility_matrix.py`](../tools/compatibility_matrix.py)
+(issue #760), an offline standard-library tool that merges a folder of paired
+`blackwall.playability.evidence/1` records and `blackwall.playability.verdict/1`
+verdicts and renders the same document as Markdown. Validated via
+`validate_matrix`. This tag is not the subsystem isolation matrix tag
+`blackwall.matrix/1` of `blackwall matrix`, and the tool accepts neither as the
+other. The full contract, input folder convention and Markdown fixture are in
+[`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md).
+
+`"schema": "blackwall.compatibility-matrix/1"` is always the first top-level
+member. Every top-level member follows:
+
+| Top-level member | Type | Members |
+| :--- | :--- | :--- |
+| `schema` | string | Always `"blackwall.compatibility-matrix/1"`. |
+| `criteria` | array of strings | The criterion columns in order: the eight Stage 4 criteria `boot`, `first_frame`, `sustained_frame_rate`, `no_fatal_fault`, `input_present`, `audio_present`, `memory_headroom`, `evidence_completeness`, then any extra criteria that verdicts carried, sorted by name. |
+| `matrix` | object | Keyed by `title_id`, then `host_class`, then `adapter`, then `tier` (`30fps` or `60fps`), then `memory_band`. Each leaf cell holds `verdict`, `criteria`, `evidence`, `runner_version` and `date`. |
+| `conflicts` | array of objects | One entry per losing record of a duplicated cell: `key` (`title_id`, `host_class`, `adapter`, `tier`, `memory_band`), `kept` (winning evidence stem), `replaced` (losing evidence stem), `reason`, and `row` (the losing cell row kept whole). |
+
+Each cell row:
+
+| Cell member | Type | Contract |
+| :--- | :--- | :--- |
+| `verdict` | string | `pass` or `fail`. The cell verdict rule: `pass` only when every criterion column the verdict carries is `pass`, one failed criterion makes the cell `fail`; the verdict's own `status` and `passed` must agree with its criteria or the record is refused. |
+| `criteria` | object | Criterion name to `pass` or `fail`, from the verdict rows. All eight required criteria are present; an extra criterion column is present on cells whose verdict carried it (older records render `n/a` in Markdown). |
+| `evidence` | string | The evidence file stem. |
+| `runner_version` | string | The runner version the evidence record states, or `unknown`. |
+| `date` | string | The record date as `YYYY-MM-DD`. |
+
+The update rule: two records that share one cell key resolve by newest `date`
+(a greater evidence stem breaks a same-date tie), and the losing row is kept in
+`conflicts` with its `kept`, `replaced`, `reason` and `row`. A folder missing a
+required verdict, missing one of the eight required criteria, carrying another
+schema tag, an unknown tier, an inconsistent verdict, a missing key member or a
+path-like identifier is refused with exit status `1`. No title name, personal
+path or guest offset is read or written. `tests/test_compatibility_matrix.py`
+covers the rules with standard library `unittest` only.
+
+---
+
+## 4. Related Versioned Schemas
 
 | Schema tag | Producer | Reference |
 | :--- | :--- | :--- |
+| `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py` | [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) |
 | `blackwall.boot-report/1` | `blackwall boot --report <path>` | [`include/blackwall/runtime/boot_report.h`](../include/blackwall/runtime/boot_report.h) |
 | `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/run_evidence.h`](../include/blackwall/runtime/run_evidence.h) |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) |
