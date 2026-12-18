@@ -1,0 +1,4 @@
+shader-000000000000a001.bin blackwall-fixture-blob-a
+shader-000000000000a002.bin blackwall-fixture-blob-b
+shader-000000000000a003.bin blackwall-fixture-blob-c
+shader-000000000000a004.bin blackwall-fixture-blob-d

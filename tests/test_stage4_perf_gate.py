@@ -62,15 +62,61 @@ def adapter(description, mean_ms, p99_ms):
     }
 
 
+def cache_adapter(description, mode, hits, misses, entries=1, mean_ms=10.0, p99_ms=10.0):
+    row = adapter(description, mean_ms, p99_ms)
+    if mode is not None:
+        row["cache_mode"] = mode
+    cache = {"hits": hits, "misses": misses}
+    if entries is not None:
+        cache["entries"] = entries
+    row["cache"] = cache
+    return row
+
+
+def cache_baseline(warm_hits_floor=1, cold_misses_floor=1,
+                   host_class="windows-latest / Microsoft Basic Render Driver"):
+    content = baseline()
+    content["host_class"] = host_class
+    content["cache"] = {
+        host_class: {
+            "warm_hits_floor": warm_hits_floor,
+            "cold_misses_floor": cold_misses_floor,
+        }
+    }
+    return content
+
+
+def stage4_rows(overrides=None):
+    rows = []
+    for name in stage4_perf_gate.STAGE4_METRICS:
+        row = {"metric": name, "measured": True, "value": 1.0}
+        if overrides and name in overrides:
+            row.update(overrides[name])
+        rows.append(row)
+    return rows
+
+
+def tier_report(adapters, tier="30fps", measured_per_title=True, metrics=None):
+    content = report(adapters)
+    content["stage4"] = {
+        "budget_tier": tier,
+        "measured_per_title": measured_per_title,
+        "metrics": stage4_rows() if metrics is None else metrics,
+    }
+    return content
+
+
 class TestStage4PerfGate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
 
-    def run_cli(self, report_path, baseline_path=None):
+    def run_cli(self, report_path, baseline_path=None, extra=None):
         args = [sys.executable, os.path.join(TOOLS_DIR, "stage4_perf_gate.py"),
                 "--report", report_path]
         if baseline_path is not None:
             args += ["--baseline", baseline_path]
+        if extra:
+            args += list(extra)
         return subprocess.run(args, capture_output=True, text=True, cwd=REPO_ROOT)
 
     def test_improvement_passes(self):
@@ -531,6 +577,349 @@ class TestStage4PerfGate(unittest.TestCase):
         with open(rep_path, "w", encoding="utf-8") as handle:
             json.dump(content, handle)
         self.assertGateError(read_json(rep_path), base)
+
+    # --- Translation cache verdicts (issue #656) ---
+
+    def _evaluate_rows(self, rows, baseline_path=None):
+        base = baseline_path or write_json(self.tmp, "baseline.json", baseline())
+        return stage4_perf_gate.evaluate(read_json(rows), stage4_perf_gate.load_baseline(base))
+
+    def _report_rows(self, rows):
+        return write_json(self.tmp, "report.json", report(rows))
+
+    def test_warm_cache_with_more_hits_than_misses_passes(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "warm", 60, 0),
+        ]))
+        self.assertTrue(passed)
+        self.assertTrue(any("cache: mode=warm" in line and "status=ok" in line for line in lines))
+
+    def test_cold_cache_with_at_least_one_miss_passes(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "cold", 59, 1),
+        ]))
+        self.assertTrue(passed)
+        self.assertTrue(any("cache: mode=cold" in line and "status=ok" in line for line in lines))
+
+    def test_warm_report_with_zero_cache_hits_fails(self):
+        for misses in (0, 60):
+            with self.subTest(misses=misses):
+                passed, lines = self._evaluate_rows(self._report_rows([
+                    cache_adapter("WARP", "warm", 0, misses),
+                ]))
+                self.assertFalse(passed)
+                cache_lines = [line for line in lines if "cache:" in line]
+                self.assertTrue(any("status=FAILED" in line for line in cache_lines))
+                self.assertTrue(any("warm_hits_floor" in line for line in cache_lines))
+
+    def test_warm_report_with_hits_not_exceeding_misses_fails(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "warm", 2, 5),
+        ]))
+        self.assertFalse(passed)
+        self.assertTrue(any("hits 2 must exceed misses 5" in line for line in lines))
+
+    def test_cold_report_with_zero_misses_fails(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "cold", 60, 0),
+        ]))
+        self.assertFalse(passed)
+        self.assertTrue(any("cold_misses_floor" in line for line in lines))
+
+    def test_declared_cache_mode_disagreeing_with_counts_fails(self):
+        # A report that says warm while its counts hold no reuse, and one that
+        # says cold while its counts hold no translation at all.
+        warm_disagrees = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "warm", 1, 9),
+        ]))
+        self.assertFalse(warm_disagrees[0])
+        cold_disagrees = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "cold", 60, 0),
+        ]))
+        self.assertFalse(cold_disagrees[0])
+
+    def test_missing_cache_block_is_tolerated(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        self.assertTrue(passed)
+        self.assertTrue(any("cache: not reported (skipped)" in line for line in lines))
+
+    def test_cache_mode_without_counts_is_tolerated(self):
+        row = adapter("WARP", 10.0, 10.0)
+        row["cache_mode"] = "warm"
+        passed, lines = self._evaluate_rows(self._report_rows([row]))
+        self.assertTrue(passed)
+        self.assertTrue(any("cache: not reported (skipped)" in line for line in lines))
+
+    def test_cache_counts_without_declared_mode_are_inferred(self):
+        warm, _ = self._evaluate_rows(self._report_rows([cache_adapter("WARP", None, 60, 0)]))
+        self.assertTrue(warm)
+        cold, _ = self._evaluate_rows(self._report_rows([cache_adapter("WARP", None, 59, 1)]))
+        self.assertTrue(cold)
+        idle, lines = self._evaluate_rows(self._report_rows([cache_adapter("WARP", None, 0, 0)]))
+        self.assertFalse(idle)
+        self.assertTrue(any("mode=warm" in line and "FAILED" in line for line in lines))
+
+    def test_missing_entries_is_tolerated_in_cache_line(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "warm", 60, 0, entries=None),
+        ]))
+        self.assertTrue(passed)
+        self.assertTrue(any("entries=?" in line for line in lines))
+
+    def test_malformed_cache_blocks_fail(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        cases = {
+            "cache_not_object": lambda row: row.__setitem__("cache", [1, 2]),
+            "missing_hits": lambda row: row["cache"].pop("hits"),
+            "missing_misses": lambda row: row["cache"].pop("misses"),
+            "negative_hits": lambda row: row["cache"].__setitem__("hits", -1),
+            "string_misses": lambda row: row["cache"].__setitem__("misses", "1"),
+            "bool_hits": lambda row: row["cache"].__setitem__("hits", True),
+            "float_hits": lambda row: row["cache"].__setitem__("hits", 1.5),
+            "negative_entries": lambda row: row["cache"].__setitem__("entries", -1),
+            "string_entries": lambda row: row["cache"].__setitem__("entries", "1"),
+            "unknown_mode": lambda row: row.__setitem__("cache_mode", "lukewarm"),
+            "empty_mode": lambda row: row.__setitem__("cache_mode", ""),
+            "number_mode": lambda row: row.__setitem__("cache_mode", 3),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                row = cache_adapter("WARP", "warm", 60, 0)
+                mutate(row)
+                rep = write_json(self.tmp, "report-%s.json" % name, report([row]))
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+
+    def test_cli_fails_on_warm_report_with_zero_cache_hits(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = self._report_rows([cache_adapter("WARP", "warm", 0, 0)])
+        result = self.run_cli(rep, base)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL", result.stdout)
+        self.assertIn("warm_hits_floor", result.stdout)
+
+    def test_cli_passes_on_warm_and_cold_cache_reports(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        for name, row in (("warm", cache_adapter("WARP", "warm", 60, 0)),
+                          ("cold", cache_adapter("WARP", "cold", 59, 1))):
+            with self.subTest(mode=name):
+                rep = write_json(self.tmp, "report-%s.json" % name, report([row]))
+                result = self.run_cli(rep, base)
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("PASS", result.stdout)
+
+    # --- Baseline cache floors (issue #656) ---
+
+    def test_baseline_cache_block_keyed_by_host_class_loads_floors(self):
+        base = write_json(self.tmp, "baseline.json",
+                          cache_baseline(warm_hits_floor=3, cold_misses_floor=2))
+        targets = stage4_perf_gate.load_baseline(base)
+        self.assertEqual(targets["cache"], {"warm_hits_floor": 3, "cold_misses_floor": 2})
+
+    def test_baseline_without_cache_block_uses_default_floors(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        targets = stage4_perf_gate.load_baseline(base)
+        self.assertEqual(targets["cache"],
+                         {"warm_hits_floor": 1, "cold_misses_floor": 1})
+
+    def test_baseline_cache_floors_bite(self):
+        base = write_json(self.tmp, "baseline.json",
+                          cache_baseline(warm_hits_floor=3, cold_misses_floor=2))
+        targets = stage4_perf_gate.load_baseline(base)
+        below_warm = self._evaluate_rows(
+            self._report_rows([cache_adapter("WARP", "warm", 1, 0)]), base)
+        self.assertFalse(below_warm[0])
+        self.assertTrue(any("below warm_hits_floor 3" in line for line in below_warm[1]))
+        below_cold = self._evaluate_rows(
+            self._report_rows([cache_adapter("WARP", "cold", 59, 1)]), base)
+        self.assertFalse(below_cold[0])
+        self.assertTrue(any("below cold_misses_floor 2" in line for line in below_cold[1]))
+        at_floors = self._evaluate_rows(
+            self._report_rows([cache_adapter("WARP", "warm", 3, 0)]), base)
+        self.assertTrue(at_floors[0])
+        self.assertIsNotNone(targets)
+
+    def test_baseline_cache_block_missing_host_class_entry_fails(self):
+        content = baseline()
+        content["host_class"] = "windows-latest / Microsoft Basic Render Driver"
+        content["cache"] = {"some other host": {"warm_hits_floor": 1, "cold_misses_floor": 1}}
+        base = write_json(self.tmp, "baseline.json", content)
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base)
+
+    def test_baseline_cache_block_without_host_class_fails(self):
+        content = baseline()
+        content["cache"] = {"any host": {"warm_hits_floor": 1, "cold_misses_floor": 1}}
+        base = write_json(self.tmp, "baseline.json", content)
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base)
+
+    def test_baseline_cache_block_malformed_fails(self):
+        cases = {
+            "not_object": [1, 2],
+            "missing_warm_floor": {"windows-latest / Microsoft Basic Render Driver":
+                                    {"cold_misses_floor": 1}},
+            "missing_cold_floor": {"windows-latest / Microsoft Basic Render Driver":
+                                    {"warm_hits_floor": 1}},
+            "negative_floor": {"windows-latest / Microsoft Basic Render Driver":
+                                {"warm_hits_floor": -1, "cold_misses_floor": 1}},
+            "string_floor": {"windows-latest / Microsoft Basic Render Driver":
+                              {"warm_hits_floor": "1", "cold_misses_floor": 1}},
+            "bool_floor": {"windows-latest / Microsoft Basic Render Driver":
+                            {"warm_hits_floor": True, "cold_misses_floor": 1}},
+        }
+        for name, cache in cases.items():
+            with self.subTest(case=name):
+                content = baseline()
+                content["host_class"] = "windows-latest / Microsoft Basic Render Driver"
+                content["cache"] = cache
+                base = write_json(self.tmp, "baseline-%s.json" % name, content)
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.load_baseline(base)
+
+    def test_shipped_baseline_has_cache_floors_for_its_host_class(self):
+        path = stage4_perf_gate.baseline_path()
+        baseline_content = read_json(path)
+        self.assertIn("cache", baseline_content)
+        self.assertIn(baseline_content["host_class"], baseline_content["cache"])
+        targets = stage4_perf_gate.load_baseline(path)
+        self.assertEqual(targets["cache"],
+                         {"warm_hits_floor": 1, "cold_misses_floor": 1})
+
+    def test_shipped_baseline_rejects_warm_report_with_zero_hits(self):
+        targets = stage4_perf_gate.load_baseline(stage4_perf_gate.baseline_path())
+        rep = self._report_rows([cache_adapter("WARP", "warm", 0, 0)])
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), targets)
+        self.assertFalse(passed)
+        self.assertTrue(any("status=FAILED" in line for line in lines))
+
+    # --- 30 fps budget tier assertion (issue #656) ---
+
+    def test_budget_tier_matching_and_every_metric_reported_passes(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", tier_report([
+            cache_adapter("WARP", "warm", 60, 0),
+        ]))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+        self.assertTrue(passed)
+        self.assertTrue(any("expected=30fps declared='30fps' status=ok" in line for line in lines))
+        self.assertTrue(any("stage4 metrics:" in line and "status=ok" in line for line in lines))
+
+    def test_budget_tier_check_is_optional(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        passed, _ = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+
+    def test_budget_tier_missing_stage4_fails_with_gate_error(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("WARP", 10.0, 10.0),
+        ]))
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.evaluate(
+                read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+
+    def test_budget_tier_mismatch_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", tier_report([
+            adapter("WARP", 10.0, 10.0),
+        ], tier="60fps"))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+        self.assertFalse(passed)
+        self.assertTrue(any("status=MISMATCH" in line for line in lines))
+
+    def test_budget_tier_missing_metric_row_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        metrics = [row for row in stage4_rows() if row["metric"] != "rendered_fps"]
+        rep = write_json(self.tmp, "report.json", tier_report([
+            adapter("WARP", 10.0, 10.0),
+        ], metrics=metrics))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+        self.assertFalse(passed)
+        self.assertTrue(any("missing metrics: rendered_fps" in line for line in lines))
+
+    def test_budget_tier_unmeasured_metric_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rows = stage4_rows({"peak_rss_bytes": {"measured": False}})
+        del rows[6]["value"]
+        rep = write_json(self.tmp, "report.json", tier_report([
+            adapter("WARP", 10.0, 10.0),
+        ], metrics=rows))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+        self.assertFalse(passed)
+        self.assertTrue(any("unmeasured metrics: peak_rss_bytes" in line for line in lines))
+
+    def test_budget_tier_measured_metric_without_value_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rows = stage4_rows()
+        del rows[0]["value"]
+        rep = write_json(self.tmp, "report.json", tier_report([
+            adapter("WARP", 10.0, 10.0),
+        ], metrics=rows))
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.evaluate(
+                read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+
+    def test_budget_tier_measured_per_title_false_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", tier_report([
+            adapter("WARP", 10.0, 10.0),
+        ], measured_per_title=False))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+        self.assertFalse(passed)
+        self.assertTrue(any("measured_per_title: False status=FAILED" in line for line in lines))
+
+    def test_budget_tier_malformed_metrics_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        cases = {
+            "metrics_not_array": "none",
+            "row_not_object": [1],
+            "metric_name_missing": [{"measured": True, "value": 1.0}],
+            "metric_name_number": [{"metric": 5, "measured": True, "value": 1.0}],
+            "measured_not_bool": [{"metric": "frame_time_mean_ms", "measured": "yes"}],
+            "value_string": [{"metric": "frame_time_mean_ms", "measured": True,
+                             "value": "fast"}],
+        }
+        for name, metrics in cases.items():
+            with self.subTest(case=name):
+                content = tier_report([adapter("WARP", 10.0, 10.0)])
+                content["stage4"]["metrics"] = metrics
+                rep = write_json(self.tmp, "report-%s.json" % name, content)
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.evaluate(
+                        read_json(rep), stage4_perf_gate.load_baseline(base), "30fps")
+
+    def test_budget_tier_cli_asserts_matching_tier(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", tier_report([
+            cache_adapter("WARP", "warm", 60, 0),
+        ]))
+        result = self.run_cli(rep, base, ["--expect-budget-tier", "30fps"])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("PASS", result.stdout)
+        self.assertIn("expected=30fps", result.stdout)
+
+    def test_budget_tier_cli_fails_for_mismatched_tier(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", tier_report([
+            adapter("WARP", 10.0, 10.0),
+        ], tier="60fps"))
+        result = self.run_cli(rep, base, ["--expect-budget-tier", "30fps"])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL", result.stdout)
+        self.assertIn("MISMATCH", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

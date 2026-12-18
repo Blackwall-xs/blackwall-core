@@ -178,7 +178,6 @@ int main() {
     //     state instead of E_NOTIMPL.
     {
         using FnRelease = uint32_t(BLACKWALL_GDK_CALLBACK*)(void*);
-        constexpr XGameResult kNotImpl = static_cast<XGameResult>(0x80004001u);
 
         // -- XPackage {AF406016}, asked for by the later interface id a title
         //    built against a newer GDK uses.
@@ -204,7 +203,10 @@ int main() {
         using FnMountPathSize = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, size_t*);
         using FnMountPath = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uint64_t, size_t, char*, size_t*);
         using FnWriteStats = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, XPackageWriteStats*);
-        using FnUnimplemented = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
+        using FnInstall = XGameResult(BLACKWALL_GDK_CALLBACK*)(void*, const char*, uint32_t,
+                                                              const XPackageChunkSelector*, uint32_t, bool,
+                                                              XTaskQueueHandle, uint64_t*);
+        using FnUninstallPackage = bool(BLACKWALL_GDK_CALLBACK*)(void*, const char*);
 
         bool packaged = false;
         CHECK(Slot<FnIsPackaged>(package, 3)(package, &packaged) == XGR_S_OK && packaged);
@@ -289,8 +291,20 @@ int main() {
         CHECK(write_stats.bytesWritten == 0ull && write_stats.writeCount == 0u);
         CHECK(Slot<FnWriteStats>(package, 32)(package, nullptr) == XGR_E_POINTER);
 
-        // A slot the shim still does not model keeps the pre-existing answer.
-        CHECK(Slot<FnUnimplemented>(package, 17)(package, 0u, 0u, 0u) == kNotImpl);
+        // The install and uninstall slots (issue #636) answer from the same
+        // offline model: the running package's chunks are already held, so the
+        // install succeeds with a complete monitor, and uninstalling the running
+        // package answers the documented false.
+        const XPackageChunkSelector tag_selector{XPackageChunkSelectorType_Tag, 0u, "BigMaps"};
+        uint64_t install_monitor = 0;
+        CHECK(Slot<FnInstall>(package, 17)(package, package_id, 1, &tag_selector, 1000u, false,
+                                           nullptr, &install_monitor) == XGR_S_OK);
+        CHECK(install_monitor != 0ull);
+        XPackageInstallationProgress installed{};
+        CHECK(Slot<FnProgress>(package, 12)(package, install_monitor, &installed) == XGR_S_OK);
+        CHECK(installed.launchable == 1u && installed.installedChunks == installed.totalChunks);
+        CHECK(Slot<FnCloseMonitor>(package, 15)(package, install_monitor));
+        CHECK(!Slot<FnUninstallPackage>(package, 34)(package, package_id));
         CHECK(Slot<FnRelease>(package, 2)(package) == 0u);
 
         // -- XNetworking {37E56907}: a network that is up and unrestricted.

@@ -1224,6 +1224,7 @@ if(NOT WIN32)
         src/kernel/xmem_dirty_watch.cpp
         src/kernel/xmem_release_queue.cpp
         src/kernel/xmem_section_promotion.cpp
+        src/kernel/xmem_existing_heaps.cpp
         src/core/memory_hotspots.cpp
         src/core/status.cpp
     )

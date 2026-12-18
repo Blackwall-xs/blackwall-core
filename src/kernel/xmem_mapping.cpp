@@ -2093,11 +2093,166 @@ XMemRangeServed XMemRangePolicy::Apply(const XMemRangeDescriptor& range) {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #638 - routing guest XMem allocations through the range policy
+// ---------------------------------------------------------------------------
+
+bool XMemOpenHeapSwitchIsOn(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') {
+        return false;
+    }
+    return !(value[0] == '0' && value[1] == '\0');
+}
+
+const char* XMemGuestRouteActionName(XMemGuestRouteAction action) noexcept {
+    switch (action) {
+        case XMemGuestRouteAction::Unchanged: return "unchanged";
+        case XMemGuestRouteAction::OpenedHeap: return "opened-heap";
+        case XMemGuestRouteAction::CustomUmaHeap: return "custom-uma-heap";
+        case XMemGuestRouteAction::StagingCopy: return "staging-copy";
+        case XMemGuestRouteAction::Refused: return "refused";
+        case XMemGuestRouteAction::FellThrough: return "fell-through";
+    }
+    return "unknown";
+}
+
+XMemGuestAllocationRouter::XMemGuestAllocationRouter(XMemRangePolicy& policy)
+    : policy_(policy) {}
+
+void XMemGuestAllocationRouter::SetEnabled(bool enabled) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    enabled_ = enabled;
+}
+
+bool XMemGuestAllocationRouter::IsEnabled() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return enabled_;
+}
+
+void XMemGuestAllocationRouter::SetHeapOpener(XMemGuestHeapOpenFn opener) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    opener_ = std::move(opener);
+}
+
+bool XMemGuestAllocationRouter::HasHeapOpener() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<bool>(opener_);
+}
+
+XMemGuestAllocationRoute XMemGuestAllocationRouter::Route(XMemRangeDescriptor range) {
+    XMemGuestAllocationRoute route;
+    XMemGuestHeapOpenFn opener;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_) {
+            // With the switch off nothing is observed, counted or called.
+            return route;
+        }
+        opener = opener_;
+    }
+
+    // A guest allocation is one whole allocation of its own; a caller that
+    // leaves both allocation fields zero states exactly that.
+    if (range.allocation_base == 0 && range.allocation_size == 0) {
+        range.allocation_base = range.base;
+        range.allocation_size = range.size;
+    }
+
+    route.observed = true;
+    route.served = policy_.Apply(range);
+    route.reason = route.served.reason;
+
+    Stats delta;
+    delta.observed = 1;
+    switch (route.served.rung) {
+        case XMemRung::OpenedHeap: {
+            route.placement.base = range.base;
+            route.placement.size = range.size;
+            route.placement.heap = nullptr;
+            if (opener) {
+                route.probe_outcome = opener(range, route.placement);
+            } else {
+                route.probe_outcome = XMemProbeOutcome::Skipped;
+            }
+            switch (route.probe_outcome) {
+                case XMemProbeOutcome::Ok:
+                    ++delta.probe_ok;
+                    route.action = XMemGuestRouteAction::OpenedHeap;
+                    ++delta.opened_heap;
+                    delta.opened_heap_bytes = range.size;
+                    break;
+                case XMemProbeOutcome::Refused:
+                    ++delta.probe_refused;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += " probe=refused";
+                    break;
+                case XMemProbeOutcome::Unsupported:
+                    ++delta.probe_unsupported;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += " probe=unsupported";
+                    break;
+                case XMemProbeOutcome::Skipped:
+                    ++delta.probe_skipped;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += opener ? " probe=skipped" : " probe=missing";
+                    break;
+                case XMemProbeOutcome::Failed:
+                    ++delta.probe_failed;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += " probe=failed";
+                    break;
+            }
+            break;
+        }
+        case XMemRung::CustomUmaHeap:
+            route.action = XMemGuestRouteAction::CustomUmaHeap;
+            ++delta.custom_uma_heap;
+            break;
+        case XMemRung::StagingCopy:
+            route.action = XMemGuestRouteAction::StagingCopy;
+            ++delta.staging_copy;
+            break;
+        case XMemRung::Refused:
+            route.action = XMemGuestRouteAction::Refused;
+            ++delta.refused;
+            break;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.observed += delta.observed;
+        stats_.opened_heap += delta.opened_heap;
+        stats_.custom_uma_heap += delta.custom_uma_heap;
+        stats_.staging_copy += delta.staging_copy;
+        stats_.refused += delta.refused;
+        stats_.fell_through += delta.fell_through;
+        stats_.opened_heap_bytes += delta.opened_heap_bytes;
+        stats_.probe_ok += delta.probe_ok;
+        stats_.probe_refused += delta.probe_refused;
+        stats_.probe_unsupported += delta.probe_unsupported;
+        stats_.probe_skipped += delta.probe_skipped;
+        stats_.probe_failed += delta.probe_failed;
+    }
+    return route;
+}
+
+XMemGuestAllocationRouter::Stats XMemGuestAllocationRouter::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
 // Runtime
 // ---------------------------------------------------------------------------
 
 XMemRuntime::XMemRuntime(uint64_t store_capacity_bytes)
-    : store_(store_capacity_bytes), allocator_(store_, metrics_), policy_(metrics_) {}
+    : store_(store_capacity_bytes),
+      allocator_(store_, metrics_),
+      policy_(metrics_),
+      guest_router_(policy_) {}
 
 Status XMemRuntime::Initialize(const XMemAdapterMemoryInfo& adapter) {
     adapter_ = adapter;
