@@ -80,6 +80,62 @@ bool InfoEquals(const blackwall::VirtualRegionInfo& a,
            a.allocation_protect == b.allocation_protect;
 }
 
+// Configurable mock region for the keying and boundary tests. The same ctx is
+// reused across queries so the test can assert exactly how many times the
+// backend ran.
+struct RegionConfig {
+    uintptr_t base = 0;
+    size_t size = 0;
+    uint32_t protect = 0x4;
+    int calls = 0;
+    uintptr_t last_address = 0;
+};
+
+blackwall::Status FillFromConfig(RegionConfig* cfg, uintptr_t address,
+                                 blackwall::VirtualRegionInfo* out_info) {
+    ++cfg->calls;
+    cfg->last_address = address;
+    if (out_info == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::InvalidArgument,
+                                        "config mock: out_info is null");
+    }
+    out_info->base_address = cfg->base;
+    out_info->region_size = cfg->size;
+    out_info->state = 0x1000;
+    out_info->protect = cfg->protect;
+    out_info->type = 0x20000;
+    out_info->allocation_base = cfg->base;
+    out_info->allocation_protect = cfg->protect;
+    return blackwall::Status::Ok();
+}
+
+blackwall::Status ConfigBackend(void* ctx, uintptr_t address,
+                                blackwall::VirtualRegionInfo* out_info) {
+    return FillFromConfig(static_cast<RegionConfig*>(ctx), address, out_info);
+}
+
+// A second, distinct backend function: its machine code and its answer differ
+// from ConfigBackend (type is MEM_MAPPED) so the two pointers can never
+// collapse to one address under identical-code folding.
+blackwall::Status AlternateBackend(void* ctx, uintptr_t address,
+                                   blackwall::VirtualRegionInfo* out_info) {
+    RegionConfig* cfg = static_cast<RegionConfig*>(ctx);
+    ++cfg->calls;
+    cfg->last_address = address;
+    if (out_info == nullptr) {
+        return blackwall::Status::Error(blackwall::StatusCode::InvalidArgument,
+                                        "alternate mock: out_info is null");
+    }
+    out_info->base_address = cfg->base;
+    out_info->region_size = cfg->size;
+    out_info->state = 0x1000;
+    out_info->protect = cfg->protect;
+    out_info->type = 0x40000;
+    out_info->allocation_base = cfg->base;
+    out_info->allocation_protect = cfg->protect;
+    return blackwall::Status::Ok();
+}
+
 }  // namespace
 
 int main() {
@@ -249,6 +305,291 @@ int main() {
         constexpr uintptr_t kNearTop = UINTPTR_MAX - 4096;
         cache.InvalidateRange(kNearTop, UINTPTR_MAX);  // would wrap
         SX_REQUIRE(cache.Stats().invalidations == 1);
+    }
+
+    // ------------------------------------------------------------------
+    // A hit requires the same backend. A second backend on the same address
+    // must miss and call its own function, not answer the first backend's
+    // cached region.
+    // ------------------------------------------------------------------
+    {
+        RegionConfig cfg_a{};
+        cfg_a.base = kBase;
+        cfg_a.size = kRegionSize;
+        cfg_a.protect = 0x4;
+        RegionConfig cfg_b{};
+        cfg_b.base = kBase;
+        cfg_b.size = 0x8000;
+        cfg_b.protect = 0x2;
+
+        blackwall::VirtualQueryRegionCache cache;
+        blackwall::VirtualRegionInfo info{};
+        bool hit = true;
+
+        SX_REQUIRE(cache.Query(kBase, ConfigBackend, &cfg_a, &info, &hit).ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(cfg_a.calls == 1);
+        SX_REQUIRE(info.type == 0x20000);
+        SX_REQUIRE(info.protect == 0x4);
+        SX_REQUIRE(info.region_size == kRegionSize);
+
+        // Same address, different backend and ctx: must be a miss answered by
+        // AlternateBackend with its own region.
+        SX_REQUIRE(
+            cache.Query(kBase, AlternateBackend, &cfg_b, &info, &hit).ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(cfg_a.calls == 1);
+        SX_REQUIRE(cfg_b.calls == 1);
+        SX_REQUIRE(cfg_b.last_address == kBase);
+        SX_REQUIRE(info.type == 0x40000);
+        SX_REQUIRE(info.protect == 0x2);
+        SX_REQUIRE(info.region_size == 0x8000);
+
+        // Both slots are live and each backend still answers with its own
+        // region on a hit.
+        SX_REQUIRE(cache.Query(kBase, ConfigBackend, &cfg_a, &info, &hit).ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(cfg_a.calls == 1);
+        SX_REQUIRE(info.type == 0x20000);
+        SX_REQUIRE(info.protect == 0x4);
+        SX_REQUIRE(info.region_size == kRegionSize);
+
+        SX_REQUIRE(
+            cache.Query(kBase, AlternateBackend, &cfg_b, &info, &hit).ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(cfg_b.calls == 1);
+        SX_REQUIRE(info.type == 0x40000);
+        SX_REQUIRE(info.protect == 0x2);
+        SX_REQUIRE(info.region_size == 0x8000);
+
+        const blackwall::VirtualQueryCacheStats s = cache.Stats();
+        SX_REQUIRE(s.hits == 2);
+        SX_REQUIRE(s.misses == 2);
+        SX_REQUIRE(s.evictions == 0);
+        SX_REQUIRE(s.invalidations == 0);
+    }
+
+    // ------------------------------------------------------------------
+    // A hit requires the same ctx: the same backend function with two ctx
+    // pointers keeps two independent slots and never crosses answers.
+    // ------------------------------------------------------------------
+    {
+        RegionConfig ctx_a{};
+        ctx_a.base = kBase;
+        ctx_a.size = kRegionSize;
+        ctx_a.protect = 0x4;
+        RegionConfig ctx_b{};
+        ctx_b.base = kBase;
+        ctx_b.size = 0x8000;
+        ctx_b.protect = 0x20;
+
+        blackwall::VirtualQueryRegionCache cache;
+        blackwall::VirtualRegionInfo info{};
+        bool hit = true;
+
+        SX_REQUIRE(cache.Query(kBase, ConfigBackend, &ctx_a, &info, &hit).ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(ctx_a.calls == 1);
+        SX_REQUIRE(info.protect == 0x4);
+
+        SX_REQUIRE(cache.Query(kBase, ConfigBackend, &ctx_b, &info, &hit).ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(ctx_a.calls == 1);
+        SX_REQUIRE(ctx_b.calls == 1);
+        SX_REQUIRE(ctx_b.last_address == kBase);
+        SX_REQUIRE(info.protect == 0x20);
+        SX_REQUIRE(info.region_size == 0x8000);
+
+        SX_REQUIRE(cache.Query(kBase, ConfigBackend, &ctx_a, &info, &hit).ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(ctx_a.calls == 1);
+        SX_REQUIRE(info.protect == 0x4);
+        SX_REQUIRE(info.region_size == kRegionSize);
+
+        SX_REQUIRE(cache.Query(kBase, ConfigBackend, &ctx_b, &info, &hit).ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(ctx_b.calls == 1);
+        SX_REQUIRE(info.protect == 0x20);
+        SX_REQUIRE(info.region_size == 0x8000);
+
+        const blackwall::VirtualQueryCacheStats s = cache.Stats();
+        SX_REQUIRE(s.hits == 2);
+        SX_REQUIRE(s.misses == 2);
+    }
+
+    // ------------------------------------------------------------------
+    // A slot at UINTPTR_MAX (a one-byte region in the last byte of the address
+    // space) is cached, hits, and is invalidated by InvalidateRange at the top.
+    // ------------------------------------------------------------------
+    {
+        RegionConfig top{};
+        top.base = UINTPTR_MAX;
+        top.size = 1;
+        top.protect = 0x4;
+
+        blackwall::VirtualQueryRegionCache cache;
+        blackwall::VirtualRegionInfo info{};
+        bool hit = true;
+
+        SX_REQUIRE(cache.Query(UINTPTR_MAX, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(top.calls == 1);
+        SX_REQUIRE(info.base_address == UINTPTR_MAX);
+        SX_REQUIRE(info.region_size == 1);
+
+        SX_REQUIRE(cache.Query(UINTPTR_MAX, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(top.calls == 1);
+
+        // A non-overlapping range just below the slot leaves it cached.
+        cache.InvalidateRange(UINTPTR_MAX - 1, 1);
+        SX_REQUIRE(cache.Query(UINTPTR_MAX, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(top.calls == 1);
+
+        // A one-byte range at UINTPTR_MAX invalidates the slot.
+        cache.InvalidateRange(UINTPTR_MAX, 1);
+        SX_REQUIRE(cache.Query(UINTPTR_MAX, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(top.calls == 2);
+
+        const blackwall::VirtualQueryCacheStats s = cache.Stats();
+        SX_REQUIRE(s.hits == 2);
+        SX_REQUIRE(s.misses == 2);
+        SX_REQUIRE(s.invalidations == 2);
+    }
+
+    // ------------------------------------------------------------------
+    // A cached region ending exactly at 2^64, and ranges ending at 2^64.
+    // ------------------------------------------------------------------
+    {
+        constexpr uintptr_t kTopPage = UINTPTR_MAX - 0xFFF;  // ends at 2^64
+        RegionConfig top{};
+        top.base = kTopPage;
+        top.size = 0x1000;
+        top.protect = 0x4;
+
+        blackwall::VirtualQueryRegionCache cache;
+        blackwall::VirtualRegionInfo info{};
+        bool hit = true;
+
+        // Cache the region whose last byte is UINTPTR_MAX.
+        SX_REQUIRE(cache.Query(kTopPage, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(top.calls == 1);
+        SX_REQUIRE(info.base_address == kTopPage);
+        SX_REQUIRE(info.region_size == 0x1000);
+
+        // Its last byte is contained.
+        SX_REQUIRE(cache.Query(UINTPTR_MAX, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(top.calls == 1);
+
+        // Control: a range immediately below the region leaves it cached.
+        cache.InvalidateRange(kTopPage - 0x1000, 0x1000);
+        SX_REQUIRE(cache.Query(kTopPage, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(top.calls == 1);
+
+        // A range ending exactly at 2^64 invalidates the slot ending at 2^64.
+        cache.InvalidateRange(kTopPage, 0x1000);
+        SX_REQUIRE(cache.Query(UINTPTR_MAX, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(top.calls == 2);
+
+        // The miss above re-cached the region, so this one hits.
+        SX_REQUIRE(cache.Query(kTopPage, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(top.calls == 2);
+
+        // A range whose inclusive end clamps at UINTPTR_MAX invalidates it.
+        cache.InvalidateRange(kTopPage, UINTPTR_MAX);  // would wrap 2^64
+        SX_REQUIRE(cache.Query(kTopPage, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(top.calls == 3);
+
+        // A range that ends one byte below the top still covers the whole
+        // region below UINTPTR_MAX and invalidates it.
+        cache.InvalidateRange(0, UINTPTR_MAX);
+        SX_REQUIRE(cache.Query(kTopPage, ConfigBackend, &top, &info, &hit)
+                          .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(top.calls == 4);
+    }
+
+    // ------------------------------------------------------------------
+    // A hit refreshes LRU order: touching the oldest slot spares it from the
+    // next eviction, which takes the slot behind it.
+    // ------------------------------------------------------------------
+    {
+        constexpr uintptr_t kRegion1 = 0x100000000ULL;
+        constexpr uintptr_t kStride = 0x100000000ULL;  // 4 GiB apart
+        RegionTable table{};
+        blackwall::VirtualQueryRegionCache cache;
+        blackwall::VirtualRegionInfo info{};
+        bool hit = true;
+
+        // Fill all 16 slots with regions 0..15.
+        for (int i = 0; i < 16; ++i) {
+            const uintptr_t base =
+                kRegion1 + static_cast<uintptr_t>(i) * kStride;
+            SX_REQUIRE(cache.Query(base, RegionBackend, &table, &info, &hit)
+                              .ok());
+            SX_REQUIRE(!hit);
+        }
+
+        // Hit region 0 (the oldest slot): this must make it most-recently-used.
+        table.called = false;
+        SX_REQUIRE(cache.Query(kRegion1, RegionBackend, &table, &info, &hit)
+                          .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(!table.called);
+        SX_REQUIRE(cache.Stats().hits == 1);
+        SX_REQUIRE(cache.Stats().evictions == 0);
+
+        // Insert region 16: the eviction takes region 1 (now the LRU), not 0.
+        SX_REQUIRE(cache
+                       .Query(kRegion1 + 16ULL * kStride, RegionBackend,
+                              &table, &info, &hit)
+                       .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(cache.Stats().evictions == 1);
+
+        // Region 0 survived the eviction and still hits.
+        table.called = false;
+        SX_REQUIRE(cache.Query(kRegion1, RegionBackend, &table, &info, &hit)
+                          .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(!table.called);
+
+        // Region 1 was the LRU after the refresh and is now a miss.
+        table.called = false;
+        SX_REQUIRE(cache
+                       .Query(kRegion1 + 1ULL * kStride, RegionBackend,
+                              &table, &info, &hit)
+                       .ok());
+        SX_REQUIRE(!hit);
+        SX_REQUIRE(table.called);
+        SX_REQUIRE(table.last_address == kRegion1 + 1ULL * kStride);
+
+        // Region 16 is cached.
+        table.called = false;
+        SX_REQUIRE(cache
+                       .Query(kRegion1 + 16ULL * kStride, RegionBackend,
+                              &table, &info, &hit)
+                       .ok());
+        SX_REQUIRE(hit);
+        SX_REQUIRE(!table.called);
     }
 
     // ------------------------------------------------------------------
