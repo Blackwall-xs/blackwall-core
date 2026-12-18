@@ -768,7 +768,12 @@ std::string FormatPreflightDoctorReportText(const PreflightDoctorReport&) {
 }
 
 std::string FormatPreflightDoctorReportJson(const PreflightDoctorReport&) {
-    return "{\"schema\": \"blackwall.doctor/1\", \"error\": \"Preflight doctor only available on Windows\"}\n";
+    std::ostringstream out;
+    out << "{\n";
+    out << "  \"schema\": \"" << kPreflightDoctorSchema << "\",\n";
+    out << "  \"error\": \"Preflight doctor only available on Windows\"\n";
+    out << "}\n";
+    return out.str();
 }
 
 #endif
