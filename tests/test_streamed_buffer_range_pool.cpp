@@ -436,19 +436,25 @@ void TestCreateSlabRefusal() {
         return fab.Create(id, out);
     };
 
-    StreamedBufferRangePool pool(c);
-    StreamedBufferRange first;
-    SX_REQUIRE(pool.Allocate(4096, 256, first).ok());  // slab 1, full
+    {
+        StreamedBufferRangePool pool(c);
+        StreamedBufferRange first;
+        SX_REQUIRE(pool.Allocate(4096, 256, first).ok());  // slab 1, full
 
-    // Second slab: factory refuses (slab 1 is full, so a new slab is needed).
-    StreamedBufferRange second;
-    SX_REQUIRE(!pool.Allocate(256, 256, second).ok());
-    SX_REQUIRE(!second.valid());
-    SX_REQUIRE(refused);
-    // One successful creation (slab 1) plus one refused attempt (slab 2).
-    SX_REQUIRE(creations == 2);
-    SX_REQUIRE(pool.Stats().slab_count == 1);
-    SX_REQUIRE(pool.Stats().failed_allocations == 1);
+        // Second slab: factory refuses (slab 1 is full, so a new slab is needed).
+        StreamedBufferRange second;
+        SX_REQUIRE(!pool.Allocate(256, 256, second).ok());
+        SX_REQUIRE(!second.valid());
+        SX_REQUIRE(refused);
+        // One successful creation (slab 1) plus one refused attempt (slab 2).
+        SX_REQUIRE(creations == 2);
+        SX_REQUIRE(pool.Stats().slab_count == 1);
+        SX_REQUIRE(pool.Stats().failed_allocations == 1);
+        // Factory refusal returns no handle, so nothing is destroyed yet.
+        SX_REQUIRE(fab.destructions == 0);
+    }
+    // Teardown destroys the one slab that was kept, exactly once.
+    SX_REQUIRE(fab.destructions == 1);
 }
 
 // Boundary: a range whose offset + size_bytes == slab_size is valid; one byte
@@ -482,6 +488,244 @@ void TestBoundaryAndOverflow() {
     StreamedBufferRange zer = a;
     zer.size_bytes = 0;
     SX_REQUIRE(!pool.Free(zer).ok());
+}
+
+// Carve head/tail regression (Issue #717): freeing two ranges leaves a hole
+// and a tail, and a 512-aligned carve inside the hole must split it into a
+// head and a tail built from the copied extent. A stale reference used after
+// erase lost the head [256, 512) and handed out [1536, 1792) twice.
+void TestCarveOverlapRegression() {
+    FakeFabric fab;
+    fab.slab_size = 4096;
+    StreamedBufferRangePool pool(MakeConfig(fab, 1));
+
+    StreamedBufferRange a, b, c, d;
+    SX_REQUIRE(pool.Allocate(256, 256, a).ok());   // [0, 256)
+    SX_REQUIRE(pool.Allocate(1024, 256, b).ok());  // [256, 1280)
+    SX_REQUIRE(pool.Allocate(256, 256, c).ok());   // [1280, 1536)
+    SX_REQUIRE(pool.Allocate(2560, 256, d).ok());  // [1536, 4096)
+    SX_REQUIRE(a.offset == 0);
+    SX_REQUIRE(b.offset == 256);
+    SX_REQUIRE(c.offset == 1280);
+    SX_REQUIRE(d.offset == 1536);
+
+    SX_REQUIRE(pool.Free(b).ok());
+    SX_REQUIRE(pool.Free(d).ok());
+
+    // The carve starts at 512 inside the freed hole [256, 1280) and its size
+    // is rounded up to 512, so [512, 1024) is carved and both the head
+    // [256, 512) and the tail [1024, 1280) stay free.
+    StreamedBufferRange e;
+    SX_REQUIRE(pool.Allocate(256, 512, e).ok());
+    SX_REQUIRE(e.valid());
+    SX_REQUIRE(e.offset == 512);
+    SX_REQUIRE(e.size_bytes == 512);
+
+    // The head extent [256, 512) must still be there and be handed out first.
+    StreamedBufferRange f;
+    SX_REQUIRE(pool.Allocate(256, 256, f).ok());
+    SX_REQUIRE(f.offset == 256);
+    SX_REQUIRE(f.size_bytes == 256);
+
+    // Fill the rest of the slab: every live range must be distinct and
+    // non-overlapping, and the free bytes must end at zero.
+    std::vector<StreamedBufferRange> live = {a, c, e, f};
+    auto overlaps = [](const StreamedBufferRange& x,
+                       const StreamedBufferRange& y) {
+        return !(x.offset + x.size_bytes <= y.offset ||
+                 y.offset + y.size_bytes <= x.offset);
+    };
+    int extra = 0;
+    for (;;) {
+        StreamedBufferRange r;
+        if (!pool.Allocate(256, 256, r).ok()) {
+            break;
+        }
+        for (const StreamedBufferRange& l : live) {
+            SX_REQUIRE(!overlaps(l, r));
+        }
+        live.push_back(r);
+        extra++;
+        SX_REQUIRE(extra <= 16);
+    }
+    // a(256) + c(256) + e(512) + f(256) = 1280 live, 2816 free = 11 * 256.
+    SX_REQUIRE(extra == 11);
+    uint64_t live_total = 0;
+    for (const StreamedBufferRange& l : live) {
+        live_total += l.size_bytes;
+    }
+    SX_REQUIRE(live_total == 4096);
+    auto s = pool.Stats();
+    SX_REQUIRE(s.slab_count == 1);
+    SX_REQUIRE(s.live_bytes == 4096);
+    SX_REQUIRE(s.free_bytes == 0);
+    SX_REQUIRE(s.failed_allocations == 1);
+}
+
+// Oversized handle: create_slab returns an 8192-byte handle while the config
+// says 4096. The handle is kept as given: the fresh extent spans 8192, Free
+// accepts a range past the config size but inside the handle, and destroy_slab
+// receives the original 8192.
+void TestSlabHandleOversized() {
+    StreamedBufferPoolConfig c;
+    c.slab_size_bytes = 4096;
+    c.default_alignment = 256;
+    std::vector<uint64_t> destroyed_sizes;
+    uint64_t creations = 0;
+    c.create_slab = [&creations](uint64_t id, StreamedBufferSlabHandle& out) {
+        creations++;
+        out.resource =
+            reinterpret_cast<void*>(static_cast<uintptr_t>(0x200000000ull));
+        out.gpu_va = 0x200000000ull + (id - 1) * 8192;
+        out.size_bytes = 8192;
+        return true;
+    };
+    c.destroy_slab = [&destroyed_sizes](const StreamedBufferSlabHandle& h) {
+        destroyed_sizes.push_back(h.size_bytes);
+    };
+    {
+        StreamedBufferRangePool pool(c);
+        std::vector<StreamedBufferRange> ranges;
+        for (int i = 0; i < 32; i++) {
+            StreamedBufferRange r;
+            SX_REQUIRE(pool.Allocate(256, 256, r).ok());
+            SX_REQUIRE(r.slab_id == 1);
+            SX_REQUIRE(r.offset == static_cast<uint64_t>(i) * 256);
+            ranges.push_back(r);
+        }
+        SX_REQUIRE(creations == 1);
+        auto s = pool.Stats();
+        SX_REQUIRE(s.slab_count == 1);
+        SX_REQUIRE(s.live_bytes == 8192);
+        SX_REQUIRE(s.free_bytes == 0);
+        // Range at [4096, 4352): past the config size, inside the handle.
+        SX_REQUIRE(pool.Free(ranges[16]).ok());
+        SX_REQUIRE(pool.Stats().live_bytes == 8192 - 256);
+        SX_REQUIRE(destroyed_sizes.empty());
+    }
+    SX_REQUIRE(destroyed_sizes.size() == 1);
+    SX_REQUIRE(destroyed_sizes[0] == 8192);
+}
+
+// Handle refusal: a null resource and an undersized handle are refused, each
+// destroys the returned handle exactly once, and no slab is retained.
+void TestSlabHandleRefusal() {
+    // Null resource handle.
+    {
+        StreamedBufferPoolConfig c;
+        c.slab_size_bytes = 4096;
+        c.default_alignment = 256;
+        std::vector<uint64_t> destroyed_sizes;
+        uint64_t creations = 0;
+        c.create_slab = [&creations](uint64_t, StreamedBufferSlabHandle& out) {
+            creations++;
+            out.resource = nullptr;
+            out.gpu_va = 0x300000000ull;
+            out.size_bytes = 4096;
+            return true;
+        };
+        c.destroy_slab = [&destroyed_sizes](const StreamedBufferSlabHandle& h) {
+            destroyed_sizes.push_back(h.size_bytes);
+        };
+        {
+            StreamedBufferRangePool pool(c);
+            StreamedBufferRange r;
+            auto st = pool.Allocate(256, 256, r);
+            SX_REQUIRE(!st.ok());
+            SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+            SX_REQUIRE(!r.valid());
+            SX_REQUIRE(creations == 1);
+            SX_REQUIRE(destroyed_sizes.size() == 1);
+            SX_REQUIRE(destroyed_sizes[0] == 4096);
+            auto s = pool.Stats();
+            SX_REQUIRE(s.slab_count == 0);
+            SX_REQUIRE(s.failed_allocations == 1);
+        }
+        // Teardown must not destroy the refused slab a second time.
+        SX_REQUIRE(destroyed_sizes.size() == 1);
+    }
+    // Undersized handle: refused and destroyed once; the next valid slab works.
+    {
+        StreamedBufferPoolConfig c;
+        c.slab_size_bytes = 4096;
+        c.default_alignment = 256;
+        std::vector<uint64_t> destroyed_sizes;
+        uint64_t creations = 0;
+        c.create_slab = [&creations](uint64_t id, StreamedBufferSlabHandle& out) {
+            creations++;
+            out.resource =
+                reinterpret_cast<void*>(static_cast<uintptr_t>(0x300000000ull));
+            out.gpu_va = 0x300000000ull + id * 4096;
+            out.size_bytes = (creations == 1) ? 2048 : 4096;
+            return true;
+        };
+        c.destroy_slab = [&destroyed_sizes](const StreamedBufferSlabHandle& h) {
+            destroyed_sizes.push_back(h.size_bytes);
+        };
+        {
+            StreamedBufferRangePool pool(c);
+            StreamedBufferRange first;
+            auto st = pool.Allocate(256, 256, first);
+            SX_REQUIRE(!st.ok());
+            SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+            SX_REQUIRE(!first.valid());
+            SX_REQUIRE(creations == 1);
+            SX_REQUIRE(destroyed_sizes.size() == 1);
+            SX_REQUIRE(destroyed_sizes[0] == 2048);
+            SX_REQUIRE(pool.Stats().slab_count == 0);
+
+            // No slab from the refused handle was retained: the next
+            // allocation creates a fresh slab and succeeds.
+            StreamedBufferRange second;
+            SX_REQUIRE(pool.Allocate(256, 256, second).ok());
+            SX_REQUIRE(second.valid());
+            SX_REQUIRE(second.slab_id == 2);
+            SX_REQUIRE(creations == 2);
+            SX_REQUIRE(destroyed_sizes.size() == 1);
+            SX_REQUIRE(pool.Stats().slab_count == 1);
+            SX_REQUIRE(pool.Stats().failed_allocations == 1);
+        }
+        SX_REQUIRE(destroyed_sizes.size() == 2);
+        SX_REQUIRE(destroyed_sizes[0] == 2048);
+        SX_REQUIRE(destroyed_sizes[1] == 4096);
+    }
+}
+
+// SlabFits overflow: with a slab at 0xFFFFFFFFFFFFF000, two 2^63 requests
+// must not wrap aligned_base + size to 0 and overlap a live range.
+void TestSlabFitsOverflow() {
+    const uint64_t slab = UINT64_C(0xFFFFFFFFFFFFF000);
+    FakeFabric fab;
+    fab.slab_size = slab;
+    fab.base = 0x100000000ull;
+    StreamedBufferRangePool pool(MakeConfig(fab, 1));
+
+    const uint64_t half = UINT64_C(1) << 63;
+    StreamedBufferRange a;
+    SX_REQUIRE(pool.Allocate(half, half, a).ok());
+    SX_REQUIRE(a.valid());
+    SX_REQUIRE(a.offset == 0);
+    SX_REQUIRE(a.size_bytes == half);
+
+    // The remaining tail is slab - 2^63 bytes, short of another 2^63 request.
+    StreamedBufferRange b;
+    SX_REQUIRE(!pool.Allocate(half, half, b).ok());
+    SX_REQUIRE(!b.valid());
+
+    // A small request starts at the tail base (2^63), never at 0 over the
+    // first live range.
+    StreamedBufferRange c;
+    SX_REQUIRE(pool.Allocate(256, 256, c).ok());
+    SX_REQUIRE(c.valid());
+    SX_REQUIRE(c.offset == half);
+    SX_REQUIRE(c.size_bytes == 256);
+    SX_REQUIRE(a.offset + a.size_bytes == c.offset);
+
+    auto s = pool.Stats();
+    SX_REQUIRE(s.slab_count == 1);
+    SX_REQUIRE(s.live_bytes == half + 256);
+    SX_REQUIRE(s.free_bytes == slab - half - 256);
+    SX_REQUIRE(s.failed_allocations == 1);
 }
 
 // Exhaustion fail-closed: with max_slabs = 1 and a full slab, every further
@@ -525,6 +769,10 @@ int main() {
     TestMultiSlabPerSlabGpuVa();
     TestCreateSlabRefusal();
     TestBoundaryAndOverflow();
+    TestCarveOverlapRegression();
+    TestSlabHandleOversized();
+    TestSlabHandleRefusal();
+    TestSlabFitsOverflow();
     TestExhaustionFailClosed();
     std::printf("test_streamed_buffer_range_pool: ok\n");
     return 0;
