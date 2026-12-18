@@ -42,17 +42,16 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `18e8022f` is **207**:
-203 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `d36205f9` is **208**:
+204 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
-`test_boot_rt_showcase`, `test_boot_default_interactive`). With the eight
-non-Windows host targets (four CPU hosts and the four portable Vulkan and
-udmabuf hosts) the contract audits **215** managed targets on `main` at
-`18e8022f`, and **216** on the merged tree of this branch, which adds
-`test_xaudio2_extensible` from issue #641 as the 208th Windows target
-(PR #667 on main added `test_i621_package_drive` as the 207th, PR #655 added
-`test_i585_translator_cache_retirement` as the 206th, and PR #658 added
-`test_boot_report` as the 205th).
+`test_boot_rt_showcase`, `test_boot_default_interactive`), including
+`test_gameinput_readings` from issue #632. The merged tree of this branch is
+**209** (205 `blackwall_add_test` names plus the four literal blocks), adding
+`test_xaudio2_extensible` from issue #641 as the 209th Windows target, and the
+contract audits **217** managed targets there (209 `win32`, 8 `linux-safe`,
+47 `cpu`, 170 `gpu`, 9 `vulkan`); `main` at `d36205f9` carries **216** (208
+`win32` plus the eight `linux-safe` hosts).
 
 Run the audit alone with:
 

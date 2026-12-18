@@ -97,9 +97,14 @@ void TranslateKeyboardMouse(const KbmConfig& config, const KbmState& state, GAME
 // ---------------------------------------------------------------------------
 
 // True when a supported HID pad is connected and its newest report decoded into
-// `out`. `out_vendor_id` / `out_product_id` report which pad answered. Returns
-// false on hosts without HID support.
-bool PollHidPad(GAMEINPUT_GAMEPAD_STATE* out, uint16_t* out_vendor_id, uint16_t* out_product_id);
+// `out`. `out_vendor_id` / `out_product_id` report which pad answered. When
+// `out_raw_report` is non-null it receives the complete input report bytes read
+// from the pad, report id byte first. Returns false on hosts without HID support.
+bool PollHidPad(
+    GAMEINPUT_GAMEPAD_STATE* out,
+    uint16_t* out_vendor_id,
+    uint16_t* out_product_id,
+    std::vector<uint8_t>* out_raw_report = nullptr);
 
 // ---------------------------------------------------------------------------
 // HID haptics
