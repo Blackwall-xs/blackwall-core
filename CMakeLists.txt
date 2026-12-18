@@ -1750,6 +1750,12 @@ blackwall_add_test(test_gameinput_hid tests/test_gameinput_hid.cpp)
 target_link_libraries(test_gameinput_hid PRIVATE GameInput)
 blackwall_add_test(test_gameinput_haptics tests/test_gameinput_haptics.cpp)
 target_link_libraries(test_gameinput_haptics PRIVATE GameInput)
+# Issue #632: the reading getters, the raw HID report snapshot and the device
+# vtable answers. Device-free: pure synthetic reports through the COM vtable.
+blackwall_add_test(test_gameinput_readings tests/test_gameinput_readings.cpp)
+target_link_libraries(test_gameinput_readings PRIVATE GameInput)
+blackwall_enable_warnings(test_gameinput_readings)
+set_tests_properties(test_gameinput_readings PROPERTIES LABELS "win32;cpu")
 # Issue #620: the input evidence record, its GameInput shim counters and the
 # `blackwall.input-evidence/1` document the playability verifier's
 # `input_present` criterion reads.
