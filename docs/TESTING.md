@@ -42,14 +42,14 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `7cefb242` is **204**:
-200 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `7db83a21` is **205**:
+201 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`). With the eight
 non-Windows host targets (four CPU hosts and the four portable Vulkan and
-udmabuf hosts) the contract audits **212** managed targets on `main` at
-`7cefb242`, and **213** on the merged tree of this branch, which adds
-`test_boot_report` from issue #569 as the 205th Windows target.
+udmabuf hosts) the contract audits **213** managed targets on `main` at
+`7db83a21`, and **214** on the merged tree of this branch, which adds
+`test_xaudio2_extensible` from issue #641 as the 206th Windows target.
 
 Run the audit alone with:
 
