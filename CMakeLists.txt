@@ -108,6 +108,7 @@ add_library(blackwall_core STATIC
     src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
     src/kernel/virtual_query_cache.cpp
+    src/kernel/guest_virtual_query.cpp
     src/kernel/xmem_mapping.cpp
     src/kernel/xmem_sections.cpp
     src/kernel/xmem_dirty_watch.cpp
@@ -1050,6 +1051,14 @@ blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
 blackwall_add_test(test_virtual_query_cache tests/test_virtual_query_cache.cpp)
 blackwall_enable_warnings(test_virtual_query_cache)
 set_tests_properties(test_virtual_query_cache PROPERTIES LABELS "win32;cpu")
+# Issue #697: the call-site wiring of VirtualQueryRegionCache into the guest
+# memory and VEH query paths, with epoch invalidation on map/unmap/protect, a
+# remap-invalidation test and the A/B measurement against the direct host call.
+# No device and no WARP, so it runs in the cpu lane.
+blackwall_add_test(test_i697_xmem_query_cache tests/test_i697_xmem_query_cache.cpp)
+target_link_libraries(test_i697_xmem_query_cache PRIVATE xgameruntime)
+blackwall_enable_warnings(test_i697_xmem_query_cache)
+set_tests_properties(test_i697_xmem_query_cache PROPERTIES LABELS "win32;cpu")
 # F76: the GPU fault-logging UAV (u253), the host readback that backfills the
 # 40-bit directory from it, and the pre-dispatch speculative page preparation.
 # The first three parts need no device; the live half drives a synthetic device
@@ -1188,6 +1197,7 @@ blackwall_enable_warnings_for_source(src/kernel/xmem_release_queue.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
 blackwall_enable_warnings_for_source(src/kernel/virtual_query_cache.cpp)
+blackwall_enable_warnings_for_source(src/kernel/guest_virtual_query.cpp)
 # F77: the content-addressed mip upload deduplication store is portable too -
 # no device and no host API behind it - and warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
@@ -1225,6 +1235,22 @@ if(NOT WIN32)
     blackwall_enable_warnings(test_xmem_mapping_host)
     add_test(NAME test_xmem_mapping_host COMMAND test_xmem_mapping_host)
     set_tests_properties(test_xmem_mapping_host PROPERTIES LABELS "linux-safe;cpu")
+    # Issue #715: the placed shadow slab allocator is portable bookkeeping, so
+    # its device-free test is built standalone and run directly by the Linux
+    # CPU job, without a CTest entry. Running it under libstdc++ exercises the
+    # vector move-assignment path a Windows host's standard library hides. It
+    # is not an add_test target, so the managed CTest target counts are
+    # unchanged.
+    add_executable(test_placed_shadow_slab_allocator_host EXCLUDE_FROM_ALL
+        tests/test_placed_shadow_slab_allocator.cpp
+        src/gpu/placed_shadow_slab_allocator.cpp
+        src/core/status.cpp
+    )
+    target_include_directories(test_placed_shadow_slab_allocator_host PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    blackwall_enable_warnings(test_placed_shadow_slab_allocator_host)
     # Issue #454: the RDNA2 ISA smoke test runs as a host CPU build on Linux so
     # the opcode tables and the decoder are exercised without a GPU or a
     # Windows-only runner dependency.

@@ -949,7 +949,13 @@ BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) 
             std::fputs(line, stderr);
             std::fflush(stderr);
         }
-        return real(lpAddress, dwSize, host_type);
+        const BOOL freed = real(lpAddress, dwSize, host_type);
+        // Issue #697: a plain release or decommit reshapes the range a region
+        // query reports; it used to return before the permission epoch moved.
+        if (freed) {
+            blackwall::console_insn::InvalidatePermissionCache();
+        }
+        return freed;
     }
     const BOOL decommitted = real(lpAddress, dwSize, MEM_DECOMMIT);
     {
