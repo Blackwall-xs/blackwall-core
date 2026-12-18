@@ -1650,6 +1650,11 @@ blackwall_enable_warnings(test_i524_residency_heartbeat)
 blackwall_add_test(test_i580_commit_valve tests/test_i580_commit_valve.cpp)
 blackwall_enable_warnings(test_i580_commit_valve)
 set_tests_properties(test_i580_commit_valve PROPERTIES LABELS "win32;cpu")
+# Issue #582: memory budget metrics, the generic VRAM-band budgets and the
+# long-run growth check. Pure math and report serialization, device-free.
+blackwall_add_test(test_memory_budget tests/test_memory_budget.cpp)
+blackwall_enable_warnings(test_memory_budget)
+set_tests_properties(test_memory_budget PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.

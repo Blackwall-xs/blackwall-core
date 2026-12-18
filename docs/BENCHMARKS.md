@@ -102,6 +102,18 @@ platform without `GetProcessMemoryInfo` the reader falls back to
 `/proc/self/status` and reports `measured: false` when even that is absent, so a
 zero is never read as a reading.
 
+`tracked_gpu_bytes` is the GPU allocation bytes the runner's shared XMem page
+registry holds for GPU-visible ranges at the sample
+(`SharedXMemPageRegistry().Snapshot().gpu_bytes`), and `peak_tracked_gpu_bytes`
+is the maximum the sampler saw. It is the runner's own tracked accounting, not a
+DXGI query, so a resource allocated behind the registry is not in it.
+
+Every `memory` object also carries the generic VRAM-band budget of section 1.5:
+`band`, the three ceilings (`rss_limit_bytes`, `commit_limit_bytes`,
+`gpu_limit_bytes`), and, when `measured` is true, `rss_status`, `commit_status`,
+`gpu_status` and the worst-case `budget_status`. A report that was not measured
+omits the statuses rather than claiming a pass.
+
 ### 1.3 Internal render resolutions
 
 A run steps through a ladder of internal render resolutions and presents every
@@ -151,6 +163,78 @@ counts and the report's `cache_mode` says which run it was. A cold and a warm
 run of one workload are separate results, because a warmed translation changes
 both the frame time and the commit; a comparison against a third party should
 use the warm run, which is the steady state.
+
+### 1.5 Generic VRAM-band memory budgets and long-run growth
+
+Added 2026-12-19 (issue #582). The policy lives in
+`include/blackwall/gpu/coherence.h` (`VramBand`, `MemoryBudgetPolicy`,
+`MemoryBudgetStatus`, `ClassifyMemoryBudget`, `EvaluateMemoryBudget`), and it is
+generic: it classifies the adapter's dedicated VRAM into five bands and applies
+one fixed ceiling per band. A device that reports zero dedicated VRAM (unknown,
+integrated or software) falls to the lowest band, so an absent figure never
+selects the largest budget.
+
+| Band | Dedicated VRAM | RSS ceiling | Commit ceiling | Tracked GPU ceiling |
+| :--- | :--- | ---: | ---: | ---: |
+| `under-4gib` | below 4 GiB, including 0 or unknown | 2 GiB | 3 GiB | 1 GiB |
+| `4to6gib` | 4 GiB to below 6 GiB | 3 GiB | 4 GiB | 2 GiB |
+| `6to10gib` | 6 GiB to below 10 GiB | 4 GiB | 6 GiB | 4 GiB |
+| `10to16gib` | 10 GiB to below 16 GiB | 6 GiB | 8 GiB | 8 GiB |
+| `16gib-plus` | 16 GiB and above | 8 GiB | 12 GiB | 12 GiB |
+
+Each metric has three outcomes. `pass` is usage at or below 80 percent of the
+ceiling (`warn_permille` 800). `warn` is usage above 80 percent and at or below
+the ceiling. `fail` is usage above the ceiling. A zero ceiling is an unset
+budget: zero usage passes and any usage fails. A `warn_permille` above 1000 is
+clamped to 1000. A measurement is evaluated at the larger of its current and
+peak reading, so a peak that has already come down still counts for the run, and
+the overall status is the worst of the three metrics.
+
+The same table backs four surfaces:
+
+- the adapter and rung `memory` objects in `blackwall.bench.title/1`
+  (`band`, `rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`, and when
+  measured the four statuses);
+- the `stage4.memory_budget` object in that report, which carries the
+  current-or-peak readings (`rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`),
+  the three ceilings, the three per-metric statuses and the overall `status`;
+- the readable report's `process memory` table (`tracked_gpu_mib`,
+  `peak_gpu_mib`, `band`, `budget_status`) and the
+  `memory_budget: band=... status=... rss=... commit=... gpu=...` line under
+  the Stage 4 targets;
+- the `memory` object of a `blackwall.playability.evidence/1` record
+  ([TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10), which adds the current and
+  peak RSS, commit and tracked GPU bytes, the band, the three ceilings and the
+  statuses beside the existing `peak_commit_bytes` and `budget_bytes` that the
+  `memory_headroom` criterion reads.
+
+**Long-run growth.** The check is `DetectMonotonicGrowth` and
+`MemoryGrowthTracker` in `include/blackwall/runtime/memory_telemetry.h`. It
+tracks three series (RSS, commit, tracked GPU) in constant memory: first, last
+and peak bytes, whether the series has only risen, and whether it rose at all.
+A series shows monotonic growth when it has at least 3 samples
+(`kMemoryGrowthMinSamples`), never fell between consecutive samples, rose at
+least once, and its last reading exceeds its first by more than the tolerance
+(`kMemoryGrowthToleranceBytes`, 16 MiB by default). A fall clears the monotonic
+flag for that metric for the rest of the tracker's run, so freeing allocations
+clears the growth verdict. A session record with at least two memory samples
+carries the result as its `memory.growth` object:
+
+```json
+"growth": {
+  "samples": 120,
+  "growth_detected": true,
+  "rss_drift_bytes": 0,
+  "commit_drift_bytes": 0,
+  "gpu_drift_bytes": 0
+}
+```
+
+`growth_detected` is true when any of the three series is flagged. Drift is the
+last minus first byte count, and the flags are per series inside the tracker
+report. `SampleMemoryTelemetry` and `SampleTrackedGpuAllocationBytes` supply the
+samples; the frame-level process memory report records the readings and the
+budget status but does not run the long-run tracker.
 
 ## 2. The synthetic workload
 
@@ -284,7 +368,7 @@ Each `adapters[]` entry:
 | `output_resolution` | object | `width`, `height`: the one output resolution every rung presents onto |
 | `cache_mode` | string | `cold` or `warm` |
 | `cache` | object | `hits`, `misses`, `entries` |
-| `memory` | object | `measured`, `samples`, `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `peak_commit_bytes`, `observed_peak_rss_bytes`, `observed_peak_commit_bytes`, `page_faults` |
+| `memory` | object | `measured`, `samples`, `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `peak_commit_bytes`, `observed_peak_rss_bytes`, `observed_peak_commit_bytes`, `page_faults`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `band`, `rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`, and when `measured` is true `rss_status`, `commit_status`, `gpu_status`, `budget_status` (section 1.5) |
 | `rendered_*` | numbers | `rendered_frames`, `rendered_fps`, `rendered_frame_ms_mean`, `rendered_frame_ms_p99`, `rendered_one_percent_low_fps`, `rendered_dropped_presents`, `rendered_coalesced_presents`, `rendered_paced_presents` |
 | `presented_*` | numbers | The same eight fields, measured from the presents instead of the rendered frames |
 | `rungs` | array of object | One entry per internal render resolution, in ladder order |
@@ -301,7 +385,7 @@ Each `rungs[]` entry:
 | `page_ops` | object | The same `page_ops` shape as the adapter row |
 | `copies` | object | The same `copies` shape as the adapter row |
 | `rendered_*`, `presented_*` | numbers | The same throughput fields as the adapter row |
-| `memory` | object | The same `memory` shape as the adapter row, for this rung |
+| `memory` | object | The same `memory` shape as the adapter row, for this rung, including its band and budget status |
 | `cache` | object | `hits`, `misses`, `entries` for this rung |
 | `gpu` | object | The D3D12 work the rung executed, below |
 
@@ -389,7 +473,7 @@ rendered vs presented fps
 adapter  rendered_fps  rendered_mean_ms  rendered_p99_ms  rendered_1pct_low  presented_fps  presented_mean_ms  presented_p99_ms  presented_1pct_low  dropped  paced
 --------
 process memory
-adapter  rss_mib  peak_rss_mib  commit_mib  peak_commit_mib  commit_minus_rss_mib  page_faults  measured
+adapter  rss_mib  peak_rss_mib  commit_mib  peak_commit_mib  tracked_gpu_mib  peak_gpu_mib  commit_minus_rss_mib  page_faults  band  budget_status  measured
 --------
 page ops (us)
 adapter  page_ops  total_ms  average_us  max_us
@@ -639,6 +723,7 @@ The `stage4` object:
 | `targets_enforced` | bool | Whether the second gate counted on this run |
 | `summary` | string | What the two gates concluded, in one sentence |
 | `metrics` | array of object | One entry per metric, in the order of section 6.1 |
+| `memory_budget` | object | The generic VRAM-band budget of section 1.5: `band`, evaluated current-or-peak `rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, the three ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), `rss_status`, `commit_status`, `gpu_status` and overall `status`. Present when any adapter's memory was measured |
 
 Each `metrics[]` entry carries `metric`, `unit`, `measured`, `value` (only when
 measured, because a zero would read as a reading of zero), `has_target`,
@@ -753,7 +838,11 @@ budget tiers, `30fps` or `60fps`, defined in section 6.3.1 (issue #567, merged a
 PR #596). The criteria reference the tier ids and their nominal rates and do not
 restate the tier thresholds. The run evidence verifier `blackwall_playability_verify`
 and the `blackwall.playability.evidence/1` record it reads are documented in
-[TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.
+[TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10. The record's `memory` object can
+carry the generic VRAM-band budget fields of section 1.5, the current and peak
+RSS, commit and tracked GPU bytes, and the long-run growth object; the
+`memory_headroom` criterion keeps reading `peak_commit_bytes` against the run's
+explicit `budget_bytes`.
 
 ## 7. What this does not prove
 

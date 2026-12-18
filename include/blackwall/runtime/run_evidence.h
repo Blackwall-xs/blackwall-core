@@ -130,6 +130,9 @@ struct RunEvidenceConfig {
     double window_seconds = kRunEvidenceWindowSeconds;
     // 0 leaves `memory.budget_bytes` out of the record rather than inventing one.
     uint64_t memory_budget_bytes = 0;
+    // Issue #582: the adapter's dedicated VRAM, used to classify the generic
+    // VRAM band. Zero (unknown or UMA) selects the lowest band.
+    uint64_t dedicated_video_memory_bytes = 0;
     size_t max_window_samples = kRunEvidenceMaxWindowSamples;
 };
 
@@ -172,6 +175,35 @@ struct RunEvidenceRecord {
     uint64_t peak_commit_bytes = 0;
     bool has_budget = false;
     uint64_t budget_bytes = 0;
+
+    // Issue #582: current and peak process memory and tracked GPU allocation
+    // bytes, the generic VRAM-band budget status and the long-run drift.
+    bool has_rss = false;
+    uint64_t rss_bytes = 0;
+    bool has_peak_rss = false;
+    uint64_t peak_rss_bytes = 0;
+    bool has_commit = false;
+    uint64_t commit_bytes = 0;
+    bool has_tracked_gpu = false;
+    uint64_t tracked_gpu_bytes = 0;
+    bool has_peak_tracked_gpu = false;
+    uint64_t peak_tracked_gpu_bytes = 0;
+    bool has_band = false;
+    std::string band;
+    bool has_budget_status = false;
+    std::string budget_status;
+    std::string rss_status;
+    std::string commit_status;
+    std::string gpu_status;
+    uint64_t rss_budget_bytes = 0;
+    uint64_t commit_budget_bytes = 0;
+    uint64_t gpu_budget_bytes = 0;
+    bool has_growth = false;
+    uint64_t growth_samples = 0;
+    bool growth_detected = false;
+    int64_t rss_drift_bytes = 0;
+    int64_t commit_drift_bytes = 0;
+    int64_t gpu_drift_bytes = 0;
 };
 
 // The record as one `blackwall.playability.evidence/1` JSON document, without
@@ -188,6 +220,9 @@ public:
     // every sample taken, so the peak is monotone and never below a sample.
     void SampleMemory(const MemoryTelemetry& telemetry);
     void SampleMemoryBytes(uint64_t working_set_bytes, uint64_t private_commit_bytes);
+    void SampleMemoryBytes(uint64_t working_set_bytes, uint64_t private_commit_bytes,
+                           uint64_t tracked_gpu_bytes);
+    void SampleTrackedGpuBytes(uint64_t bytes);
 
     // One frame the present pacer closed, with its timestamp on the pacer's
     // own clock. A refused present is counted and leaves the window alone.
@@ -215,6 +250,11 @@ public:
     bool memory_measured() const noexcept { return memory_measured_; }
     uint64_t peak_private_commit_bytes() const noexcept { return peak_private_commit_bytes_; }
     uint64_t peak_working_set_bytes() const noexcept { return peak_working_set_bytes_; }
+    uint64_t rss_bytes() const noexcept { return rss_bytes_; }
+    uint64_t commit_bytes() const noexcept { return commit_bytes_; }
+    uint64_t tracked_gpu_bytes() const noexcept { return tracked_gpu_bytes_; }
+    uint64_t peak_tracked_gpu_bytes() const noexcept { return peak_tracked_gpu_bytes_; }
+    MemoryGrowthReport MemoryGrowth() const noexcept { return growth_.Report(); }
     size_t window_sample_count() const noexcept { return window_.size(); }
     bool first_frame_seen() const noexcept { return first_frame_seen_; }
     // Milliseconds from the run start to the first presented frame; 0 when
@@ -249,8 +289,14 @@ private:
     int64_t first_frame_us_ = 0;
     uint64_t memory_samples_ = 0;
     bool memory_measured_ = false;
+    uint64_t rss_bytes_ = 0;
     uint64_t peak_private_commit_bytes_ = 0;
     uint64_t peak_working_set_bytes_ = 0;
+    uint64_t peak_rss_bytes_ = 0;
+    uint64_t commit_bytes_ = 0;
+    uint64_t tracked_gpu_bytes_ = 0;
+    uint64_t peak_tracked_gpu_bytes_ = 0;
+    MemoryGrowthTracker growth_;
     std::string exit_class_;
     bool device_lost_ = false;
     std::string fault_;

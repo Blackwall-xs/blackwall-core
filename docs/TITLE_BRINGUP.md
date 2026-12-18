@@ -418,7 +418,7 @@ One JSON object per title run, on one host:
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded |
-| `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run |
+| `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the three per-metric statuses (`rss_status`, `commit_status`, `gpu_status`) and the overall `budget_status`; and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; `memory_headroom` keeps reading `peak_commit_bytes` against `budget_bytes` |
 
 The passing fixture is an example record; it holds generic values only. Unknown
 members are ignored, so a newer writer still opens on an older tool. A field of
@@ -466,10 +466,19 @@ share one emitter (`RunEvidenceRecordJson`):
 **The live accumulator.** `RunEvidenceAccumulator` holds what a run measures as
 it goes: the peak private commit and working set are the maxima over every host
 memory telemetry sample taken, so the peak is monotone and never below a sampled
-point; the sustained window is a sliding window over the last 60 s of presented
-frames fed from the present pacer's own clock (a refused present is counted and
-stays out of the window); and the first presented frame is timed from the run
-start, the first present slot the pacer opens. Memory stays bounded at any
+point; the tracked GPU allocation bytes are sampled from the shared XMem page
+registry's GPU-visible ranges beside RSS and commit, and every sample feeds the
+constant-memory growth tracker (`MemoryGrowthTracker`, 16 MiB tolerance and at
+least 3 samples), which reports `growth_detected` when any series never fell and
+rose by more than the tolerance; a record with at least two samples carries the
+`growth` object, and a sample that frees allocations clears the flag; the
+measured record's band comes from `dedicated_video_memory_bytes` (zero or
+unknown selects `under-4gib`), and its budget statuses are evaluated at the
+larger of current and peak for each metric; the sustained window is a sliding
+window over the last 60 s of presented frames fed from the present pacer's own
+clock (a refused present is counted and stays out of the window); and the first
+presented frame is timed from the run start, the first present slot the pacer
+opens. Memory stays bounded at any
 frame rate: the retained timestamp buffer holds at most
 `kRunEvidenceMaxWindowSamples` timestamps (16,384, which covers 60 s at 273
 presented frames per second; 128 KiB), and the frames the cap evicts while they
@@ -513,7 +522,7 @@ zero-filled or invented:
 | `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) |
 | `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
-| `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`) | `memory_headroom` |
+| `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
 
 A `memory.json` with `measured: false` carries neither a peak nor a budget, and
 the verifier then names both missing fields. The produced document carries the
@@ -550,6 +559,11 @@ first-frame measurement (first present slot to first presented frame); it is
 not a record member, because the record's `first_frame` criterion reads
 `boot_report.frames_presented`. The offline builder's `input.json` reads the `blackwall.input-evidence/1`
 document the input evidence producer of issue #620 writes; the live session
-does not fold it into the record yet. The memory budget is the value the run or
-the builder states;
-the VRAM-band budget policy of issue #582 is still open.
+does not fold it into the record yet. The explicit memory budget is the value
+the run or the builder states; the generic VRAM-band policy of issue #582
+derives the band and the three ceilings from the adapter's dedicated VRAM
+(`dedicated_video_memory_bytes` in a live config or in `memory.json`, absent or
+zero meaning the lowest band) and attaches the statuses to every measured
+record. The offline builder computes the band and statuses from the optional
+byte fields when present; a growth object exists only in a live session, because
+the directory builder reads one memory artifact and not a series.
