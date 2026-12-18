@@ -36,8 +36,10 @@
 // The live writer is behind `BLACKWALL_EVIDENCE_OUT` (path, off by default;
 // PR class B: with the switch unset no session exists and every path a run
 // took before is unchanged). It is armed by `blackwall boot --evidence-out
-// PATH`, which also publishes the tier (`BLACKWALL_EVIDENCE_TIER`) and the
-// optional memory budget (`BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES`). The
+// PATH`, which also publishes the tier (`BLACKWALL_EVIDENCE_TIER`), the
+// optional memory budget (`BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES`) and the
+// selected adapter's dedicated VRAM
+// (`BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`, issue #582). The
 // offline builder is the `blackwall run-evidence` verb.
 
 #include <cstddef>
@@ -66,6 +68,11 @@ inline constexpr const char* kRunEvidenceDirectorySchema = "blackwall.run-eviden
 inline constexpr char kRunEvidenceOutSwitchName[] = "BLACKWALL_EVIDENCE_OUT";
 inline constexpr char kRunEvidenceTierSwitchName[] = "BLACKWALL_EVIDENCE_TIER";
 inline constexpr char kRunEvidenceBudgetSwitchName[] = "BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES";
+// Issue #582: the selected adapter's dedicated VRAM in bytes, used to
+// classify the generic VRAM band of the live record. Absent, empty or
+// non-decimal leaves the device unknown and the lowest band.
+inline constexpr char kRunEvidenceDedicatedVramSwitchName[] =
+    "BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES";
 inline constexpr char kRunEvidenceTitleIdSwitchName[] = "BLACKWALL_TITLE_ID";
 
 // The artifact names inside one run evidence directory (section 10.3 of
@@ -130,6 +137,9 @@ struct RunEvidenceConfig {
     double window_seconds = kRunEvidenceWindowSeconds;
     // 0 leaves `memory.budget_bytes` out of the record rather than inventing one.
     uint64_t memory_budget_bytes = 0;
+    // Issue #582: the adapter's dedicated VRAM, used to classify the generic
+    // VRAM band. Zero (unknown or UMA) selects the lowest band.
+    uint64_t dedicated_video_memory_bytes = 0;
     size_t max_window_samples = kRunEvidenceMaxWindowSamples;
 };
 
@@ -172,6 +182,39 @@ struct RunEvidenceRecord {
     uint64_t peak_commit_bytes = 0;
     bool has_budget = false;
     uint64_t budget_bytes = 0;
+
+    // Issue #582: current and peak process memory and tracked GPU allocation
+    // bytes, the generic VRAM-band budget status and the long-run drift.
+    bool has_rss = false;
+    uint64_t rss_bytes = 0;
+    bool has_peak_rss = false;
+    uint64_t peak_rss_bytes = 0;
+    bool has_commit = false;
+    uint64_t commit_bytes = 0;
+    bool has_tracked_gpu = false;
+    uint64_t tracked_gpu_bytes = 0;
+    bool has_peak_tracked_gpu = false;
+    uint64_t peak_tracked_gpu_bytes = 0;
+    bool has_band = false;
+    std::string band;
+    bool has_budget_status = false;
+    std::string budget_status;
+    // A metric's status is emitted only when that metric has a reading: an
+    // absent metric is never reported as a pass.
+    bool has_rss_status = false;
+    std::string rss_status;
+    std::string commit_status;
+    bool has_gpu_status = false;
+    std::string gpu_status;
+    uint64_t rss_budget_bytes = 0;
+    uint64_t commit_budget_bytes = 0;
+    uint64_t gpu_budget_bytes = 0;
+    bool has_growth = false;
+    uint64_t growth_samples = 0;
+    bool growth_detected = false;
+    int64_t rss_drift_bytes = 0;
+    int64_t commit_drift_bytes = 0;
+    int64_t gpu_drift_bytes = 0;
 };
 
 // The record as one `blackwall.playability.evidence/1` JSON document, without
@@ -188,6 +231,8 @@ public:
     // every sample taken, so the peak is monotone and never below a sample.
     void SampleMemory(const MemoryTelemetry& telemetry);
     void SampleMemoryBytes(uint64_t working_set_bytes, uint64_t private_commit_bytes);
+    void SampleMemoryBytes(uint64_t working_set_bytes, uint64_t private_commit_bytes,
+                           uint64_t tracked_gpu_bytes);
 
     // One frame the present pacer closed, with its timestamp on the pacer's
     // own clock. A refused present is counted and leaves the window alone.
@@ -207,6 +252,9 @@ public:
     // record's `audio` member.
     void SetAudioEvidenceJson(std::string json);
     void SetMemoryBudgetBytes(uint64_t bytes);
+    // Issue #582: the adapter's dedicated VRAM, which selects the generic
+    // VRAM-band budget. Zero (unknown or software) keeps the lowest band.
+    void SetDedicatedVideoMemoryBytes(uint64_t bytes);
 
     const RunEvidenceConfig& config() const noexcept { return config_; }
     uint64_t frames_presented() const noexcept { return frames_presented_; }
@@ -215,6 +263,11 @@ public:
     bool memory_measured() const noexcept { return memory_measured_; }
     uint64_t peak_private_commit_bytes() const noexcept { return peak_private_commit_bytes_; }
     uint64_t peak_working_set_bytes() const noexcept { return peak_working_set_bytes_; }
+    uint64_t rss_bytes() const noexcept { return rss_bytes_; }
+    uint64_t commit_bytes() const noexcept { return commit_bytes_; }
+    uint64_t tracked_gpu_bytes() const noexcept { return tracked_gpu_bytes_; }
+    uint64_t peak_tracked_gpu_bytes() const noexcept { return peak_tracked_gpu_bytes_; }
+    MemoryGrowthReport MemoryGrowth() const noexcept { return growth_.Report(); }
     size_t window_sample_count() const noexcept { return window_.size(); }
     bool first_frame_seen() const noexcept { return first_frame_seen_; }
     // Milliseconds from the run start to the first presented frame; 0 when
@@ -249,8 +302,14 @@ private:
     int64_t first_frame_us_ = 0;
     uint64_t memory_samples_ = 0;
     bool memory_measured_ = false;
+    uint64_t rss_bytes_ = 0;
     uint64_t peak_private_commit_bytes_ = 0;
     uint64_t peak_working_set_bytes_ = 0;
+    uint64_t peak_rss_bytes_ = 0;
+    uint64_t commit_bytes_ = 0;
+    uint64_t tracked_gpu_bytes_ = 0;
+    uint64_t peak_tracked_gpu_bytes_ = 0;
+    MemoryGrowthTracker growth_;
     std::string exit_class_;
     bool device_lost_ = false;
     std::string fault_;
@@ -259,6 +318,12 @@ private:
     bool audio_present_ = false;
     std::string audio_json_;
 };
+
+// Issue #582: publish the selected adapter's dedicated VRAM in bytes into the
+// process environment (`BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`) so
+// the live session's band reflects the adapter the device was created on. A
+// no-op while `BLACKWALL_EVIDENCE_OUT` is unset.
+void PublishRunEvidenceDedicatedVideoMemoryBytes(uint64_t bytes);
 
 // The process-wide live writer the present pacer feeds. `FromEnvironment`
 // answers nullptr while `BLACKWALL_EVIDENCE_OUT` is unset, so a run that did
@@ -284,6 +349,9 @@ public:
     // The first present slot the pacer opens on its clock: the run start the
     // first-frame timing is measured from. Later calls are ignored.
     void MarkRunStart(int64_t timestamp_us);
+    // Issue #582: the adapter's dedicated VRAM in bytes for this session, which
+    // selects the generic VRAM-band budget of the written record.
+    void SetDedicatedVideoMemoryBytes(uint64_t bytes);
     // One frame the pacer closed on its clock.
     void OnPresent(int64_t timestamp_us, bool presented);
     // Samples host memory telemetry when at least

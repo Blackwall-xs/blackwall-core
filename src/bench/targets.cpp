@@ -8,6 +8,7 @@
 
 #include "blackwall/bench/targets.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <string>
@@ -442,6 +443,49 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
 
     verdict.measured_per_title = unmeasured.empty() && !measurement.adapters.empty();
     verdict.targets_met = !targets.targets.empty() && outside.empty() && verdict.measured_per_title;
+
+    // Issue #582: evaluate every measured adapter against the generic
+    // VRAM-band policy of its own dedicated VRAM and keep the worst reading.
+    for (const AdapterMeasurement& adapter : measurement.adapters) {
+        if (!adapter.memory.measured) {
+            continue;
+        }
+        gpu::MemoryBudgetUsage usage;
+        usage.rss_bytes = adapter.memory.rss_bytes;
+        usage.peak_rss_bytes = adapter.memory.peak_rss_bytes;
+        usage.commit_bytes = adapter.memory.commit_bytes;
+        usage.peak_commit_bytes = adapter.memory.peak_commit_bytes;
+        usage.tracked_gpu_bytes = adapter.memory.tracked_gpu_bytes;
+        usage.peak_tracked_gpu_bytes = adapter.memory.peak_tracked_gpu_bytes;
+        const gpu::MemoryBudgetPolicy policy =
+            gpu::MemoryBudgetPolicyForDevice(adapter.dedicated_video_memory);
+        const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
+        if (!verdict.has_memory_budget ||
+            static_cast<uint32_t>(measured.overall) >
+                static_cast<uint32_t>(verdict.memory_budget.overall)) {
+            const gpu::MemoryBudgetStatus rss =
+                verdict.has_memory_budget ? std::max(verdict.memory_budget.rss, measured.rss)
+                                          : measured.rss;
+            const gpu::MemoryBudgetStatus commit =
+                verdict.has_memory_budget ? std::max(verdict.memory_budget.commit, measured.commit)
+                                          : measured.commit;
+            const gpu::MemoryBudgetStatus gpu_status =
+                verdict.has_memory_budget ? std::max(verdict.memory_budget.gpu, measured.gpu)
+                                          : measured.gpu;
+            verdict.memory_budget = measured;
+            verdict.memory_budget.rss = rss;
+            verdict.memory_budget.commit = commit;
+            verdict.memory_budget.gpu = gpu_status;
+            verdict.has_memory_budget = true;
+        } else {
+            verdict.memory_budget.rss = std::max(verdict.memory_budget.rss, measured.rss);
+            verdict.memory_budget.commit =
+                std::max(verdict.memory_budget.commit, measured.commit);
+            verdict.memory_budget.gpu = std::max(verdict.memory_budget.gpu, measured.gpu);
+            verdict.memory_budget.overall =
+                std::max(verdict.memory_budget.overall, measured.overall);
+        }
+    }
 
     std::string summary;
     if (!verdict.measured_per_title) {

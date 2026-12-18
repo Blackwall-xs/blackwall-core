@@ -540,6 +540,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_DXIL_PASSTHROUGH", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_VALIDATE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EMULATE_MESH_SHADERS", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EVIDENCE_EXIT_CLASS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},

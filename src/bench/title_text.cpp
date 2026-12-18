@@ -192,18 +192,32 @@ std::string RenderFramerate(const std::vector<AdapterMeasurement>& adapters) {
 }
 
 std::string RenderMemory(const std::vector<AdapterMeasurement>& adapters) {
-    Table table({false, true, true, true, true, true, true, false});
+    Table table({false, true, true, true, true, true, true, true, true, false, false, false});
     table.AddRow({"adapter", "rss_mib", "peak_rss_mib", "commit_mib", "peak_commit_mib",
-                  "commit_minus_rss_mib", "page_faults", "measured"});
+                  "tracked_gpu_mib", "peak_gpu_mib", "commit_minus_rss_mib", "page_faults",
+                  "band", "budget_status", "measured"});
     for (const AdapterMeasurement& adapter : adapters) {
         const ProcessMemoryReport& memory = adapter.memory;
         const uint64_t backing = memory.peak_commit_bytes > memory.peak_rss_bytes
                                      ? memory.peak_commit_bytes - memory.peak_rss_bytes
                                      : 0;
+        const gpu::MemoryBudgetPolicy policy =
+            gpu::MemoryBudgetPolicyForDevice(adapter.dedicated_video_memory);
+        gpu::MemoryBudgetUsage usage;
+        usage.rss_bytes = memory.rss_bytes;
+        usage.peak_rss_bytes = memory.peak_rss_bytes;
+        usage.commit_bytes = memory.commit_bytes;
+        usage.peak_commit_bytes = memory.peak_commit_bytes;
+        usage.tracked_gpu_bytes = memory.tracked_gpu_bytes;
+        usage.peak_tracked_gpu_bytes = memory.peak_tracked_gpu_bytes;
+        const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
         table.AddRow({adapter.description, Mebibytes(memory.rss_bytes),
                       Mebibytes(memory.peak_rss_bytes), Mebibytes(memory.commit_bytes),
-                      Mebibytes(memory.peak_commit_bytes), Mebibytes(backing),
-                      std::to_string(memory.page_faults), memory.measured ? "yes" : "no"});
+                      Mebibytes(memory.peak_commit_bytes), Mebibytes(memory.tracked_gpu_bytes),
+                      Mebibytes(memory.peak_tracked_gpu_bytes), Mebibytes(backing),
+                      std::to_string(memory.page_faults), gpu::VramBandName(policy.band),
+                      memory.measured ? gpu::MemoryBudgetStatusName(measured.overall) : "unknown",
+                      memory.measured ? "yes" : "no"});
     }
     return table.Render();
 }
@@ -381,6 +395,14 @@ std::string RenderStage4(const Stage4Verdict& verdict) {
                       status});
     }
     body += table.Render();
+    if (verdict.has_memory_budget) {
+        body += "memory_budget: band=" +
+                std::string(gpu::VramBandName(verdict.memory_budget.band)) +
+                " status=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.overall) +
+                " rss=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.rss) +
+                " commit=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.commit) +
+                " gpu=" + gpu::MemoryBudgetStatusName(verdict.memory_budget.gpu) + "\n";
+    }
     for (const Stage4MetricResult& row : verdict.metrics) {
         if (!row.note.empty()) {
             body += "- " + row.name + ": " + row.note + "\n";
