@@ -256,6 +256,17 @@ An empty template is sent back.
 - **A measured result** goes into [`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md)
   or [`docs/AAA_READINESS.md`](docs/AAA_READINESS.md), then the status artifacts
   are regenerated with `python tools/generate_status.py`.
+- **The shared baseline header lines are generated, never hand-edited.** The
+  CTest baseline block in [`docs/AAA_READINESS.md`](docs/AAA_READINESS.md),
+  [`docs/HANDOFF.md`](docs/HANDOFF.md) and
+  [`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md) is written by
+  `python tools/generate_status.py` from `CMakeLists.txt` and the G6 label
+  contract. A pull request adds only its own checklist, progress and session-log
+  entries; it does not rewrite the header lines, a branch SHA or a per-branch
+  target count. Gate G4 fails locally and in CI when a committed block differs
+  from a fresh render or a document carries a branch-specific `Base Branch:` or
+  `Branch:` line. Earlier per-branch figures are frozen in
+  [`docs/BASELINE_HISTORY.md`](docs/BASELINE_HISTORY.md).
 - **A reverse-engineering finding** goes into [`docs/plan/re/`](docs/plan/re/README.md)
   and carries an evidence level: **A** proven and reproduced, **B** several
   independent observations agree, **C** a single observation. A finding without
@@ -289,8 +300,10 @@ python -m unittest tests/test_test_labels.py
 ```
 
 `tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
-script syntax, G4 status artifacts and quoted current-state figures (including
-the CMake-registered CTest target count against the tracker baseline), G5 asset
+script syntax, G4 status artifacts, the generated shared baseline header blocks
+and quoted current-state figures (including the CMake-registered CTest target
+count against the tracker baseline and a hand-edit failure on the header,
+issue #670), G5 asset
 policy and G6 CTest labels, and exits 0 only when all of them pass. It also accepts gate IDs as arguments to run a selection, for
 example `python tools/check_gates.py G1 G2 G3 G4`. The unit tests cover the gate
 scripts themselves, use only the standard library and mutate no tracked file.
