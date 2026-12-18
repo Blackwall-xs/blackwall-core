@@ -8,6 +8,7 @@ Standard library only: unittest + tempfile. No tracked files are mutated.
 
 import json
 import os
+import pathlib
 import subprocess
 import sys
 import tempfile
@@ -237,6 +238,81 @@ class TestGenerateStatus(unittest.TestCase):
         self.assertIsInstance(facts.tests_total, int)
         self.assertGreaterEqual(facts.tests_total, facts.tests_passed)
         self.assertIsInstance(facts.stages, dict)
+
+
+class TestRegisteredTargetCount(unittest.TestCase):
+    FIXTURE = (
+        "function(blackwall_add_test name src)\n"
+        "    add_test(NAME ${name} COMMAND ${name})\n"
+        '    set_tests_properties(${name} PROPERTIES LABELS "win32;gpu")\n'
+        "endfunction()\n"
+        "blackwall_add_test(test_alpha tests/test_alpha.cpp)\n"
+        "blackwall_add_test(test_beta tests/test_beta.cpp)\n"
+        "    add_test(NAME test_literal COMMAND test_literal)\n"
+    )
+
+    def test_two_helper_tests_and_one_indented_literal_count_three(self):
+        self.assertEqual(
+            generate_status.count_registered_test_targets(self.FIXTURE), 3
+        )
+
+    def test_linux_safe_literal_is_excluded(self):
+        text = self.FIXTURE + (
+            "add_test(NAME test_host COMMAND test_host)\n"
+            'set_tests_properties(test_host PROPERTIES LABELS "linux-safe;cpu")\n'
+        )
+        self.assertEqual(generate_status.count_registered_test_targets(text), 3)
+
+    def test_current_tree_count_matches_tracker(self):
+        path = os.path.join(REPO_ROOT, "CMakeLists.txt")
+        with open(path, "r", encoding="utf-8") as handle:
+            text = handle.read()
+        facts = generate_status.read_tracker()
+        self.assertEqual(
+            generate_status.count_registered_test_targets(text), facts.tests_total
+        )
+
+
+def tracker_document(total):
+    return (
+        "468 of the 468 GFX10 opcodes the tracker counts\n"
+        "CTest baseline: **%d/%d**\n" % (total, total)
+    )
+
+
+class TestGateG4RegisteredTargets(unittest.TestCase):
+    def test_stale_tracker_total_fails_with_both_numbers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(
+                directory, "TIER3_PROGRESS.md", tracker_document(4)
+            )
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+            failures = check_gates.gate_g4_registered_targets(
+                TestRegisteredTargetCount.FIXTURE, facts.tests_total
+            )
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(
+            failures[0],
+            "G4: CMakeLists.txt registers 3 Windows CTest targets, the tracker quotes 4; "
+            "update 'CTest baseline: **3/3**' in docs/TIER3_PROGRESS.md "
+            "(and the win32 target labels) in the same change",
+        )
+        self.assertIn("registers 3 Windows CTest targets", failures[0])
+        self.assertIn("the tracker quotes 4", failures[0])
+        self.assertIn("CTest baseline: **3/3**", failures[0])
+        self.assertNotIn("CTest baseline: **4/4**", failures[0])
+        self.assertIn("docs/TIER3_PROGRESS.md", failures[0])
+
+    def test_matching_totals_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(
+                directory, "TIER3_PROGRESS.md", tracker_document(3)
+            )
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+            failures = check_gates.gate_g4_registered_targets(
+                TestRegisteredTargetCount.FIXTURE, facts.tests_total
+            )
+        self.assertEqual(failures, [])
 
 
 class TestPreflightDoctor(unittest.TestCase):

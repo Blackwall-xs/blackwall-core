@@ -393,6 +393,30 @@ def count_def_exports(def_path: pathlib.Path) -> int:
     return count
 
 
+# Accounting rule for the registered CTest target count (issue #653): a Windows
+# configure registers one target per unique `blackwall_add_test(<name> ...)` call
+# plus every literal `add_test(NAME <name> ...)` line, indented or not, that does
+# not carry the `linux-safe` label. The helper's own `add_test(NAME ${name} ...)`
+# body line is a template for the name it was given, not a target of its own.
+# The eight `linux-safe` host targets are registered only under `if(NOT WIN32)`
+# and are managed separately by the #657 label contract (gate G6).
+HELPER_TEST_CALL = re.compile(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)")
+LITERAL_ADD_TEST = re.compile(
+    r"^[ \t]*add_test\(\s*NAME\s+([A-Za-z0-9_]+)", re.MULTILINE
+)
+LINUX_SAFE_LABEL = re.compile(
+    r'set_tests_properties\(\s*([A-Za-z0-9_]+)\s+PROPERTIES\s+LABELS\s+"[^"]*\blinux-safe\b'
+)
+
+
+def count_registered_test_targets(cmake_text: str) -> int:
+    """Count the CTest targets a Windows configure registers (rule above)."""
+    helper_names = set(HELPER_TEST_CALL.findall(cmake_text))
+    literal_names = set(LITERAL_ADD_TEST.findall(cmake_text))
+    linux_safe = set(LINUX_SAFE_LABEL.findall(cmake_text))
+    return len(helper_names | (literal_names - linux_safe))
+
+
 def collect_metrics() -> tuple[list[Subsystem], int, int]:
     xgr_hdr = ROOT / "include/blackwall/gdk/xgameruntime_abi.h"
     d3d_hdr = ROOT / "include/blackwall/gpu/d3d12_xs_abi.h"
@@ -412,12 +436,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
     xvd_hdr = ROOT / "include/blackwall/loader/xvd_container.h"
     cmake_txt = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")
 
-    # Test targets the build registers: one per `blackwall_add_test(<name> ...)` call plus
-    # the literal `add_test(NAME <name> ...)` blocks. The helper's own body registers the
-    # name it was given, so its `${name}` line is not a target of its own.
-    test_count = len(set(re.findall(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)", cmake_txt))) + len(
-        set(re.findall(r"^add_test\(\s*NAME\s+([A-Za-z0-9_]+)", cmake_txt, re.MULTILINE))
-    )
+    test_count = count_registered_test_targets(cmake_txt)
 
     xruntime_cnt = (
         count_exported_symbols(xgr_hdr, "BLACKWALL_XGR_API", "XGameRuntime")
