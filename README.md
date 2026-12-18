@@ -144,16 +144,23 @@ repository is public, so no invitation is needed.
    relative markdown link resolves), `G3` scripts (every `tools/*.py` parses) and `G4`
    status (the committed status artifacts are exactly what `python
    tools/generate_status.py` produces, and every document quotes the opcode figure,
-   CTest baseline and AAA readiness total the Tier 3 tracker carries) and `G5` asset
+   CTest baseline and AAA readiness total the Tier 3 tracker carries), `G5` asset
    policy (no tracked file above 2 MiB, none with binary magic or a NUL byte, and no
-   long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10). After
+   long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10) and
+   `G6` test labels (every managed CTest target carries contract labels from `cpu`,
+   `gpu`, `win32`, `linux-safe` and `vulkan`, and the Windows target count matches
+   the baseline; see [docs/TESTING.md](docs/TESTING.md)). After
    you open the pull request, `.github/workflows/ci.yml` runs `gates` (display name
-   `Gates G1-G4`, the required check context; G1-G5 checks on `ubuntu-latest`),
-   `build-and-test` (the Release configure, build
-   and full `ctest` run above on `windows-latest`), `stage4-bench` (display name
-   `Stage 4 bench report`), `cpu-shader-linux` (the RDNA2 CPU host tests) and
-   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`). The
-   `protect-main` ruleset requires four checks, by their display names: `Gates
+   `Gates G1-G4`, the required check context; G1-G6 checks on `ubuntu-latest`),
+   `build-and-test` (the Release configure, build and full `ctest` run above on
+   `windows-latest`, `ctest -L cpu` then `ctest -L gpu`), `stage4-bench` (display
+   name `Stage 4 bench report`), `cpu-shader-linux` (the RDNA2 CPU host tests),
+   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and
+   `vulkan-portable-linux` (the portable Vulkan host tests with no display). Two
+   optional hardware GPU lanes, `live-gpu-windows` and `live-vulkan-linux`, run
+   only on manual `workflow_dispatch` on self-hosted runners; their runner
+   requirements and evidence artifacts are in [docs/TESTING.md](docs/TESTING.md).
+   The `protect-main` ruleset requires four checks, by their display names: `Gates
    G1-G4`, `build-and-test`, `Stage 4 bench report` and `xmem-mapping-linux`.
 
 ## Architecture Overview
@@ -206,6 +213,10 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
+To run one CTest label set instead of the whole suite (`ctest --test-dir build
+-L cpu`, `-L gpu`, `-L vulkan`, `-L win32`, or the Linux host sets), see
+[docs/TESTING.md](docs/TESTING.md).
+
 `./build/blackwall --version` prints the project version and licence. The
 version lives in one place, `project(Blackwall VERSION x.y.z ...)` in
 [`CMakeLists.txt`](CMakeLists.txt); the build passes it to
@@ -233,11 +244,13 @@ files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
 `docs/status.svg`, `docs/status.html` and the status block below are exactly what
 `python tools/generate_status.py` renders, and that every document quotes the same
 opcode figure, CTest baseline and AAA readiness total as `docs/TIER3_PROGRESS.md`
-and `docs/AAA_READINESS.md`, and `G5 (asset policy)` rejects tracked files above
+and `docs/AAA_READINESS.md`, `G5 (asset policy)` rejects tracked files above
 the 2 MiB size cap, files with binary magic or a NUL byte, and long encoded runs
 in text, with an explicit allowlist in `tools/check_gates.py` for documented
-fixtures and generated assets ([CONTRIBUTING.md](CONTRIBUTING.md) section 10). CI
-runs the same script on every push and pull request.
+fixtures and generated assets ([CONTRIBUTING.md](CONTRIBUTING.md) section 10), and
+`G6 (test labels)` checks the CTest label contract in `CMakeLists.txt`
+([docs/TESTING.md](docs/TESTING.md)). CI runs the same script on every push and
+pull request.
 
 ## Running the Synthetic Test Titles
 

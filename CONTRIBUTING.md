@@ -285,11 +285,12 @@ they are plain Python, so they run the same way on Windows, Linux and macOS:
 python tools/check_gates.py
 python -m unittest tests/test_tools_gates.py
 python -m unittest tests/test_gates_asset_policy.py
+python -m unittest tests/test_test_labels.py
 ```
 
 `tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
-script syntax, G4 status artifacts and G5 asset policy, and exits 0 only when
-all of them pass. It also accepts gate IDs as arguments to run a selection, for
+script syntax, G4 status artifacts, G5 asset policy and G6 CTest labels, and
+exits 0 only when all of them pass. It also accepts gate IDs as arguments to run a selection, for
 example `python tools/check_gates.py G1 G2 G3 G4`. The unit tests cover the gate
 scripts themselves, use only the standard library and mutate no tracked file.
 On a Linux host where the interpreter is named `python3`, use `python3` in the
@@ -323,43 +324,64 @@ PR body. The allowlist covers fixtures this repository builds and generated
 assets only: never game data, retail keys, executables, captures or shader
 blobs. Remove the entry when the asset leaves the tree.
 
-### CPU-labelled CTest targets
+### The CTest label contract and label sets (G6)
 
-`ctest -L cpu` selects only the tests that `CMakeLists.txt` tags with the `cpu`
-label. The `build-and-test` job runs that selection first and the rest of the
-suite after it. The labelled set changes as targets are added to it, so list it
-from your build tree instead of assuming a count:
+Every managed CTest target in `CMakeLists.txt` carries contract labels from the
+vocabulary `cpu`, `gpu`, `win32`, `linux-safe` and `vulkan`. G6 fails when a
+managed target carries no valid label, when a target carries both lanes (`cpu`
+and `gpu`) or both platforms (`win32` and `linux-safe`), or when the `win32`
+target count drifts from the CTest baseline in
+[`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md). `blackwall_add_test`
+defaults a target to `win32;gpu`; it joins the `cpu` lane only after an audit
+to the no-GPU, no-WARP, no-`dxil.dll` rule, and the default labels are then
+replaced explicitly with `set_tests_properties`. The full contract, the meaning
+of each label and the CI lanes are in [`docs/TESTING.md`](docs/TESTING.md).
+
+Run each set from a configured Windows build tree (the Release configure and
+build from [Building & Running Tests](README.md#building--running-tests), which
+CI configures with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`). List a set before
+running it instead of assuming a count:
 
 ```sh
 ctest --test-dir build -N -L cpu
 ctest --test-dir build -L cpu --output-on-failure
+ctest --test-dir build -L gpu --output-on-failure
+ctest --test-dir build -L vulkan --output-on-failure
+ctest --test-dir build -L win32 --output-on-failure
 ```
 
-Both lines need a configured build tree. On Windows that is the Release configure
-and build from [Building & Running Tests](README.md#building--running-tests) in
-the README, which CI configures with `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`. The CI
-`windows-latest` job runs the `cpu` selection first; a test that carries the
-label is expected to pass on a machine with no graphics adapter. The remaining
-tests (`ctest --test-dir build -LE cpu --output-on-failure`, the second CTest
-line in CI) are outside the CPU-only set.
+`cpu` is the audited no-GPU set and must pass on a machine with no graphics
+adapter. `gpu` is the complement: every Windows target outside the `cpu` lane,
+which is what the `build-and-test` job runs after `ctest -L cpu`. `vulkan` is
+the Vulkan-focused Windows targets and `win32` is the whole Windows suite.
+
+Run the audit alone with `python tools/check_gates.py G6` or
+`python tools/check_test_labels.py`.
 
 ### Linux host targets
 
-Two test targets are defined only when CMake configures on a non-Windows host:
-`test_xmem_mapping_host` (the mapping engine) and `test_rdna2_cpu_host` (the
-RDNA2 ISA smoke test). Both are excluded from the default build and carry no
-`cpu` label, so build them by name and select them with `-R`:
+Eight test targets are defined only when CMake configures on a non-Windows host:
+`test_xmem_mapping_host` (the mapping engine), `test_rdna2_cpu_host`,
+`test_rdna2_cfg_host` and `test_rdna2_isa_coverage_host`, and the four portable
+Vulkan targets `test_vulkan_quirks_host`, `test_vulkan_descriptor_heap_host`,
+`test_udmabuf_host` and `test_vulkan_bridge_host`. All eight are excluded from
+the default build and carry `linux-safe`; the four CPU tests also carry `cpu`
+and the four Vulkan tests also carry `vulkan`. Build them by name before
+selecting them:
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
-cmake --build build --target test_xmem_mapping_host
-ctest --test-dir build -R test_xmem_mapping_host --output-on-failure
-cmake --build build --target test_rdna2_cpu_host
-ctest --test-dir build -R test_rdna2_cpu_host --output-on-failure
+cmake --build build --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host
+ctest --test-dir build -L linux-safe -R '_host$' --output-on-failure
+cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host
+ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 ```
 
-The `cpu-shader-linux` and `xmem-mapping-linux` jobs in
+The `cpu-shader-linux`, `xmem-mapping-linux` and `vulkan-portable-linux` jobs in
 `.github/workflows/ci.yml` run these build and test steps; `xmem-mapping-linux`
-configures with `-DCMAKE_BUILD_TYPE=Release` alone. Neither target exists on a
-Windows checkout, so on Windows they run only in CI. The gates in [§9](#9-records-where-a-decision-a-number-and-a-finding-go)
+configures with `-DCMAKE_BUILD_TYPE=Release` alone. The portable Vulkan tests
+pass with no display and no Vulkan device; `test_vulkan_bridge_host` prints a
+named `[SKIP]` reason in the log for its live half when no device is present.
+None of these targets exists on a Windows checkout, so on Windows they run only
+in CI. The gates in [§9](#9-records-where-a-decision-a-number-and-a-finding-go)
 run before every pull request whatever hardware you have.

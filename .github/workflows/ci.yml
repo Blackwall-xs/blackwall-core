@@ -5,6 +5,19 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The hardware GPU lanes (issue #570) run only when a maintainer dispatches
+  # this workflow by hand on a runner that has the hardware. Normal push and
+  # pull request runs never queue them.
+  workflow_dispatch:
+    inputs:
+      live_gpu_windows:
+        description: "Run the hardware D3D12 lane on a self-hosted Windows GPU runner"
+        type: boolean
+        default: false
+      live_gpu_linux_vulkan:
+        description: "Run the hardware Vulkan lane on a self-hosted Linux Vulkan runner"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -27,6 +40,7 @@ jobs:
           python3 -m unittest tests/test_tools_gates.py
           python3 -m unittest tests/test_gates_asset_policy.py
           python3 -m unittest tests/test_stage4_perf_gate.py
+          python3 -m unittest tests/test_test_labels.py
 
   build-and-test:
     runs-on: windows-latest
@@ -46,11 +60,13 @@ jobs:
 
       # bash runs the block with -e, so a failing first ctest line fails the step;
       # the Windows default PowerShell shell only reports the last command's code.
+      # The two label sets are complementary by the G6 label contract: cpu is
+      # the audited no-GPU set and gpu is every remaining target.
       - name: Run CTest
         shell: bash
         run: |
           ctest --test-dir build -L cpu --output-on-failure
-          ctest --test-dir build -LE cpu --output-on-failure
+          ctest --test-dir build -L gpu --output-on-failure
 
       - name: Runner reports its version
         run: ./build/blackwall.exe --version
@@ -127,3 +143,116 @@ jobs:
 
       - name: Run the mapping engine tests
         run: ctest --test-dir build -R test_xmem_mapping_host --output-on-failure
+
+  # Issue #570: the portable Vulkan tests built standalone on a non-Windows
+  # host with no display and no GPU. The quirks table, the descriptor-heap gate
+  # and the udmabuf plan pass with no device; the bridge translation half runs
+  # with no device and its live half records a named skip reason in the log
+  # ("[SKIP] translated frame on the device (...) ") when the host has no
+  # Vulkan device. --verbose keeps that line in the log on a passing run.
+  vulkan-portable-linux:
+    name: Vulkan portable (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build the portable Vulkan host tests
+        run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host
+
+      - name: Run the portable Vulkan tests without a display
+        env:
+          DISPLAY: ""
+          WAYLAND_DISPLAY: ""
+        run: |
+          ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose --output-junit vulkan-portable-ctest.xml | tee vulkan-portable-ctest.log
+
+      - name: Keep the Vulkan portable log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vulkan-portable-linux-log
+          path: |
+            vulkan-portable-ctest.log
+            vulkan-portable-ctest.xml
+          if-no-files-found: warn
+
+  # Hardware GPU lane 1 of 2 (issue #570): manual trigger only. Runner
+  # requirements: a self-hosted Windows x64 host with a D3D12-capable hardware
+  # adapter, the D3D12 Agility SDK runtime where the image needs it, and the
+  # runner labels [self-hosted, windows, x64, gpu]. No such runner is
+  # registered today, so a manual dispatch waits in the queue until one is.
+  # Evidence: the doctor JSON adapter report and the CTest JUnit XML of the gpu
+  # label set, uploaded as artifacts even when the run fails.
+  live-gpu-windows:
+    name: Live GPU lane (Windows D3D12, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.live_gpu_windows
+    runs-on: [self-hosted, windows, x64, gpu]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure CMake
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Record the host adapter report
+        run: ./build/blackwall.exe --doctor --json > live-gpu-adapter.json
+
+      - name: Run the gpu label set
+        shell: bash
+        run: |
+          ctest --test-dir build -L gpu --output-on-failure --output-junit live-gpu-ctest.xml | tee live-gpu-ctest.log
+
+      - name: Keep the Windows GPU evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-gpu-windows-evidence
+          path: |
+            live-gpu-adapter.json
+            live-gpu-ctest.xml
+            live-gpu-ctest.log
+          if-no-files-found: warn
+
+  # Hardware GPU lane 2 of 2 (issue #570): manual trigger only. Runner
+  # requirements: a self-hosted Linux x64 host with a Vulkan device and its
+  # loader (libvulkan.so.1), and the runner labels
+  # [self-hosted, linux, x64, vulkan]. No such runner is registered today. The
+  # bridge test runs its live half on the device and prints "[PASS] translated
+  # frame: ... verified on the device"; the verbose log and the JUnit XML are
+  # the evidence, uploaded even when the run fails.
+  live-vulkan-linux:
+    name: Live Vulkan lane (Linux, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.live_gpu_linux_vulkan
+    runs-on: [self-hosted, linux, x64, vulkan]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+
+      - name: Build the portable Vulkan host tests
+        run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host
+
+      - name: Run the Vulkan label set on the host device
+        run: |
+          ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose --output-junit live-vulkan-ctest.xml | tee live-vulkan-ctest.log
+
+      - name: Keep the Linux Vulkan evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-vulkan-linux-evidence
+          path: |
+            live-vulkan-ctest.log
+            live-vulkan-ctest.xml
+          if-no-files-found: warn

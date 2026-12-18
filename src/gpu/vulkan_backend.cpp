@@ -4204,7 +4204,9 @@ Status VulkanBackend::CreateSwapchain(const SwapchainDesc& desc, Swapchain& out)
     }
     if (impl.create_xlib_surface) {
         // Open the default X11 display without linking libX11 at compile time.
-        using PFN_XOpenDisplay = void*(VKAPI_PTR*)();
+        // XOpenDisplay(nullptr) opens the default display; the explicit
+        // signature avoids the empty-parameter alias GCC rejects on a call.
+        using PFN_XOpenDisplay = void* (*)(const char*);
         auto* xlib = dlopen("libX11.so.6", RTLD_NOW | RTLD_LOCAL);
         if (xlib) {
             auto xopen_display = reinterpret_cast<PFN_XOpenDisplay>(
