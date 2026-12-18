@@ -4,6 +4,7 @@
 #define _CRT_SECURE_NO_WARNINGS
 
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -669,7 +670,10 @@ FrameLogWriter* FrameLogWriter::FromEnvironment() {
         if (!FrameLogSwitchOn(std::getenv(kFrameLogSwitchName))) return nullptr;
         const char* path = std::getenv(kFrameLogPathName);
         if (!path || !path[0]) return nullptr;
-        auto opened = std::make_unique<FrameLogWriter>(path);
+        // One-time metadata handed in at boot: it lands before the header, so
+        // the writer consumes it here and never sees it again.
+        FrameLogSessionMetadata metadata = TakePendingSessionMetadata();
+        auto opened = std::make_unique<FrameLogWriter>(path, metadata);
         if (!opened->ok()) return nullptr;
         return opened;
     }();
