@@ -175,6 +175,7 @@ struct XMemMetricsSnapshot {
     uint64_t page_op_total_ns = 0;
     uint64_t page_op_max_ns = 0;
     uint64_t bytes_copied_total = 0;
+    uint64_t failed_copies_total = 0;
     uint64_t bytes_copied_frame = 0;
     uint64_t frames = 0;
     uint64_t mapped_pages = 0;
@@ -193,6 +194,9 @@ class XMemMetrics {
 public:
     void Record(XMemPageOp op, uint64_t elapsed_ns);
     void RecordCopiedBytes(uint64_t bytes);
+    // Records one page copy that was refused or threw (for example a teardown
+    // copy the store would not take). Counted apart from the copied bytes.
+    void RecordFailedCopy();
     // Records one range decision: which rung it took and, for rung 2, which
     // class paid for the copy. A refusal increments refused_ranges.
     void RecordRungServed(XMemRung rung, XMemRangeClass range_class);
@@ -210,6 +214,7 @@ private:
     mutable std::mutex mutex_;
     XMemPageOpStats ops_[static_cast<size_t>(XMemPageOp::Count)]{};
     uint64_t bytes_copied_total_ = 0;
+    uint64_t failed_copies_total_ = 0;
     uint64_t bytes_copied_frame_ = 0;
     uint64_t frames_ = 0;
     uint64_t ranges_by_rung_[4][static_cast<size_t>(XMemRangeClass::Count)]{};
@@ -261,6 +266,11 @@ public:
 
     Status CopyPageFromStore(XMemPfn pfn, void* dst, size_t bytes);
     Status CopyPageToStore(XMemPfn pfn, const void* src, size_t bytes);
+
+    // Test hook: when set, a copy from a view into the store answers an error
+    // instead of writing, so the refused teardown copy path can be exercised
+    // on any host. The default is false and no production caller sets it.
+    void SetRefuseCopiesToStoreForTest(bool refuse);
 
     // Drops whatever view stands at `address` and maps the page store's view
     // of `pfn` back into its placeholder. The section promotion's rollback
@@ -332,6 +342,7 @@ private:
     size_t used_pages_ = 0;
     std::vector<Cluster> clusters_;
     XMemSectionOptions options_;
+    bool refuse_copies_to_store_for_test_ = false;
     // The token this store's pages are watched under, unique per store.
     uint64_t watch_token_ = 0;
 };

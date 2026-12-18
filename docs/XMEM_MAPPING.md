@@ -426,10 +426,10 @@ fails with `OutOfMemory`.
   in the binding table, so it is not copied a second time. An exact-host-VA
   view maps the store's own section, so the store already holds its bytes and
   teardown makes no copy on that path. If the store refuses a teardown copy the
-  failure is counted and the view is still dropped; the destructor cannot report
-  or retry, so those bytes are lost. The engine is class B, opt-in behind
-  `--xmem-mapping` and off by default, so no current title path reaches this
-  engine.
+  failure is recorded in `XMemMetrics` (`failed_copies_total`) and the view is
+  still dropped; the destructor cannot report or retry, so those bytes are lost.
+  The engine is class B, opt-in behind `--xmem-mapping` and off by default, so
+  no current title path reaches this engine.
 - The dirty-page watch is a run-time option and costs a fault per host page
   per ask: the first write to a page after it was watched, or after its pages
   were reported, traps into the handler. It is off by default for that reason,

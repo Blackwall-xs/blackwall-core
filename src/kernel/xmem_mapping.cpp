@@ -194,6 +194,11 @@ void XMemMetrics::RecordCopiedBytes(uint64_t bytes) {
     bytes_copied_frame_ += bytes;
 }
 
+void XMemMetrics::RecordFailedCopy() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++failed_copies_total_;
+}
+
 void XMemMetrics::RecordRungServed(XMemRung rung, XMemRangeClass range_class) {
     const size_t rung_index = static_cast<size_t>(rung);
     const size_t class_index = static_cast<size_t>(range_class);
@@ -256,6 +261,7 @@ XMemMetricsSnapshot XMemMetrics::Snapshot(uint64_t mapped_pages, uint64_t used_p
     out.page_op_total_ns = total_ns;
     out.page_op_max_ns = max_ns;
     out.bytes_copied_total = bytes_copied_total_;
+    out.failed_copies_total = failed_copies_total_;
     out.bytes_copied_frame = bytes_copied_frame_;
     out.frames = frames_;
     out.mapped_pages = mapped_pages;
@@ -279,6 +285,7 @@ void XMemMetrics::Reset() {
         stats = XMemPageOpStats{};
     }
     bytes_copied_total_ = 0;
+    failed_copies_total_ = 0;
     bytes_copied_frame_ = 0;
     frames_ = 0;
     for (auto& rung : ranges_by_rung_) {
@@ -552,6 +559,10 @@ Status XMemPhysicalPageStore::CopyToFromStore(bool to_store, XMemPfn pfn, void* 
     // concurrent FreePages of the last page of the cluster waits until the
     // copy is done.
     std::lock_guard<std::mutex> lock(mutex_);
+    if (to_store && refuse_copies_to_store_for_test_) {
+        return Status::Error(StatusCode::DeviceError,
+                            "Page copy into the store is refused by the test hook");
+    }
     if (pfn == kXMemInvalidPfn || pfn >= capacity_pages_) {
         return Status::Error(StatusCode::InvalidArgument, "PFN is outside the page store");
     }
@@ -600,6 +611,11 @@ Status XMemPhysicalPageStore::CopyPageFromStore(XMemPfn pfn, void* dst, size_t b
 
 Status XMemPhysicalPageStore::CopyPageToStore(XMemPfn pfn, const void* src, size_t bytes) {
     return CopyToFromStore(true, pfn, const_cast<void*>(src), bytes);
+}
+
+void XMemPhysicalPageStore::SetRefuseCopiesToStoreForTest(bool refuse) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    refuse_copies_to_store_for_test_ = refuse;
 }
 
 Status XMemPhysicalPageStore::RemapPageAtIdentity(XMemPfn pfn, void* address) {
@@ -791,15 +807,13 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
     // the frame's bytes, so it is copied back through the same CopyPageToStore
     // path UnbindPage uses. An exact view maps the store's own section, so the
     // store already holds its bytes and no copy is made. A page already unbound
-    // is not in pages_ and is never copied twice. The counters are local because
-    // a destructor cannot report; a refused copy is counted, the view is still
-    // dropped, and nothing retries the copy. store_ outlives this body on the
-    // runtime's member order, and a store without usable backing answers an
-    // error status rather than crashing the teardown.
+    // is not in pages_ and is never copied twice. A refused copy is recorded in
+    // XMemMetrics, the view is still dropped, and nothing retries the copy. The
+    // destructor adds no new lifetime requirement: it assumes the store outlives
+    // the allocator, the same requirement DropPageView and FreePages already
+    // have.
     std::vector<detail::XMemFrameOutcome> outcomes;
     outcomes.reserve(pages_.size());
-    size_t copied_pages = 0;
-    size_t failed_copies = 0;
     for (const auto& page : pages_) {
         const uintptr_t address = page.first;
         const Binding binding = page.second;
@@ -814,12 +828,11 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
                     binding.pfn, reinterpret_cast<const void*>(address), kXMemPageBytes);
                 if (copied.ok()) {
                     metrics_.RecordCopiedBytes(kXMemPageBytes);
-                    ++copied_pages;
                 } else {
-                    ++failed_copies;
+                    metrics_.RecordFailedCopy();
                 }
             } catch (...) {
-                ++failed_copies;
+                metrics_.RecordFailedCopy();
             }
         }
         detail::XMemFrameOutcome outcome;
@@ -829,8 +842,6 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         outcome.unbound = DropPageView(address, binding.exact_view);
         outcomes.push_back(outcome);
     }
-    (void)copied_pages;
-    (void)failed_copies;
 
     for (const auto& entry : regions_) {
         const uintptr_t base = entry.second.base;
@@ -875,8 +886,9 @@ bool XMemVirtualAllocator::DropPageView(uintptr_t address, bool exact_view) noex
     }
     return VirtualFree(reinterpret_cast<void*>(address), kXMemPageBytes, MEM_DECOMMIT) != 0;
 #else
-    // The copy fallback puts a private page at the identity address. A teardown
-    // has nothing to copy back, so the page is only dropped.
+    // The copy fallback puts a private page at the identity address. The
+    // callers that copy a fallback page back to the store (UnbindPage and the
+    // destructor) do so before dropping the view, so this only drops the page.
     (void)exact_view;
     return mmap(reinterpret_cast<void*>(address), kXMemPageBytes, PROT_NONE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED;
