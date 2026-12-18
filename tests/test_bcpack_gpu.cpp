@@ -714,7 +714,7 @@ int main() {
     // variants and both element widths the shim places, at sizes that cut
     // across a block and a block row.
     // On a software adapter (WARP) there is no real hardware to run the
-    // untile path against, so skip the parity comparison - BC untile needs
+    // untile path against, so skip the parity comparison — BC untile needs
     // real hardware, the same way BC decode does.
     const uint32_t swizzles[] = {XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D,
                                  XG_SWIZZLE_MODE_4KB_S,  XG_SWIZZLE_MODE_4KB_D,

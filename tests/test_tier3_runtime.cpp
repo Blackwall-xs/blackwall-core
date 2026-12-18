@@ -1,4 +1,4 @@
-// Blackwall - Tier 3 runtime unit tests.
+// Blackwall — Tier 3 runtime unit tests.
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Covers: Track 2 (WriteWatch, ShadowBuffers), Track 3 (DecodeConsoleDescriptor,
 // DecodeConsoleSampler), Track 5 (BCPack block reconstruction & DStorageDecompressBcPack),
