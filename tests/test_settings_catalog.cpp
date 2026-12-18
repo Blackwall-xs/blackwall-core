@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <set>
 #include <string>
 #include <string_view>
@@ -110,9 +111,12 @@ std::string StripBackticks(std::string_view s) {
 }
 
 // Minimal strict JSON syntax validator so formatted output is guaranteed parseable.
+// It also records the member names of every object it parses, keyed by object path
+// ("" for the root object, "gpu" for a nested one), in emitted order.
 struct JsonValidator {
     std::string_view s;
     size_t i = 0;
+    std::map<std::string, std::vector<std::string>> object_keys;
 
     void SkipWs() {
         while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n')) {
@@ -120,12 +124,16 @@ struct JsonValidator {
         }
     }
 
-    bool ParseString() {
+    bool ParseString(std::string* out = nullptr) {
         if (i >= s.size() || s[i] != '"') return false;
+        const size_t start = i + 1;
         ++i;
         while (i < s.size()) {
             unsigned char ch = static_cast<unsigned char>(s[i++]);
-            if (ch == '"') return true;
+            if (ch == '"') {
+                if (out) *out = std::string(s.substr(start, i - 1 - start));
+                return true;
+            }
             if (ch < 0x20) return false;
             if (ch == '\\') {
                 if (i >= s.size()) return false;
@@ -175,13 +183,13 @@ struct JsonValidator {
         return true;
     }
 
-    bool ParseValue() {
+    bool ParseValue(const std::string& path) {
         SkipWs();
         if (i >= s.size()) return false;
         char ch = s[i];
         if (ch == '"') return ParseString();
-        if (ch == '{') return ParseObject();
-        if (ch == '[') return ParseArray();
+        if (ch == '{') return ParseObject(path);
+        if (ch == '[') return ParseArray(path);
         if (ch == 't') return ParseLiteral("true");
         if (ch == 'f') return ParseLiteral("false");
         if (ch == 'n') return ParseLiteral("null");
@@ -189,7 +197,7 @@ struct JsonValidator {
         return false;
     }
 
-    bool ParseArray() {
+    bool ParseArray(const std::string& path) {
         if (i >= s.size() || s[i] != '[') return false;
         ++i;
         SkipWs();
@@ -198,7 +206,7 @@ struct JsonValidator {
             return true;
         }
         while (true) {
-            if (!ParseValue()) return false;
+            if (!ParseValue(path + "[]")) return false;
             SkipWs();
             if (i < s.size() && s[i] == ',') {
                 ++i;
@@ -212,7 +220,7 @@ struct JsonValidator {
         }
     }
 
-    bool ParseObject() {
+    bool ParseObject(const std::string& path) {
         if (i >= s.size() || s[i] != '{') return false;
         ++i;
         SkipWs();
@@ -222,11 +230,13 @@ struct JsonValidator {
         }
         while (true) {
             SkipWs();
-            if (!ParseString()) return false;
+            std::string key;
+            if (!ParseString(&key)) return false;
+            object_keys[path].push_back(key);
             SkipWs();
             if (i >= s.size() || s[i] != ':') return false;
             ++i;
-            if (!ParseValue()) return false;
+            if (!ParseValue(path.empty() ? key : path + "." + key)) return false;
             SkipWs();
             if (i < s.size() && s[i] == ',') {
                 ++i;
@@ -241,7 +251,7 @@ struct JsonValidator {
     }
 
     bool Validate() {
-        if (!ParseValue()) return false;
+        if (!ParseValue(std::string())) return false;
         SkipWs();
         return i == s.size();
     }
@@ -260,6 +270,463 @@ bool HasBacktick(std::string_view s) {
 bool IsValidBoolDefault(std::string_view dflt) {
     return dflt.rfind("on", 0) == 0 || dflt.rfind("off", 0) == 0 ||
            dflt.rfind("unset", 0) == 0 || dflt.rfind("0", 0) == 0;
+}
+
+// ---------------------------------------------------------------------------
+// Reader-semantics drift gate (issue #677, follow-up to issue #611).
+//
+// The catalog's `type` and `clamp` columns describe how the switch's reader
+// parses and bounds the value. Checking that a type is merely one of the eight
+// allowed words could not catch the issue #611 defect class (an on/off switch
+// marked path, decimal milliseconds marked hex), because every wrong word was
+// allowed. Three checks now run against every row:
+//   1. kExpectedTypes and kExpectedClamps, derived by reading the reader source
+//      named in each row and audited row by row in the PR #676 review, pin each
+//      switch's type and its non-"none" clamp text.
+//   2. Per-type syntax invariants tie the row's default, accepted and clamp
+//      wording to the parser class the type names: a bool default is a boolean
+//      wording, a hex row has hex/0x wording and a 0x literal or unset default,
+//      a numeric row has a decimal default (never 0x) and a bounded clamp, a
+//      _MS row default is decimal, a path row names a path/file/directory/
+//      prefix/root in its accepted text, only documented rows carry a clamp.
+//   3. Mutation fixtures flip known rows to other allowed type words and to
+//      other clamp text and require ValidateCatalogSemantics to reject each.
+// The C++ readers themselves are not executed here: this is the reader-derived
+// contract held in the test beside docs/ENV_SWITCHES.md.
+// ---------------------------------------------------------------------------
+
+// Reader-derived expected type for every runner switch, in docs/ENV_SWITCHES.md
+// order. Each entry records the type the switch's reader parses (bool for an on/off
+// switch, hex for a 0x/rva-hex parser, uint/int/bytes for a decimal number, path for
+// a filesystem path, enum for a keyword selection, string for free text). A catalog
+// row whose type is swapped for another allowed word fails ValidateCatalogSemantics.
+struct ExpectedType {
+    const char* name;
+    const char* type;
+};
+
+const ExpectedType kExpectedTypes[] = {
+    {"BLACKWALL_ASYNC_SUBMIT", "bool"},
+    {"BLACKWALL_AUDIO_RATE_STRETCH", "bool"},
+    {"BLACKWALL_AV_TRACE", "bool"},
+    {"BLACKWALL_BCPACK_CACHE_DIR", "path"},
+    {"BLACKWALL_BOOT_TRACE", "bool"},
+    {"BLACKWALL_CACHE_DUMP_DIR", "path"},
+    {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", "bytes"},
+    {"BLACKWALL_COMMIT_VALVE", "bool"},
+    {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", "bytes"},
+    {"BLACKWALL_CONSOLE_RESERVATION", "bool"},
+    {"BLACKWALL_CORES", "enum"},
+    {"BLACKWALL_D3D_DEBUG_ECHO", "bool"},
+    {"BLACKWALL_D3D_LOST_TRAP", "bool"},
+    {"BLACKWALL_D3D12_DEBUG", "bool"},
+    {"BLACKWALL_D3D12X_EXTENDED_SLOTS", "bool"},
+    {"BLACKWALL_D3D12X_FORMAT_PARITY", "bool"},
+    {"BLACKWALL_D3D12X_TRANSLATE", "bool"},
+    {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", "uint"},
+    {"BLACKWALL_DESCRIPTOR_MIRROR", "bool"},
+    {"BLACKWALL_DEVPROXY_WATCH", "bool"},
+    {"BLACKWALL_DISABLE_ECOQOS", "bool"},
+    {"BLACKWALL_DRED", "bool"},
+    {"BLACKWALL_DUMP_FRAME", "path"},
+    {"BLACKWALL_DUMP_FRAME_AT", "string"},
+    {"BLACKWALL_DXIL", "path"},
+    {"BLACKWALL_DXIL_DUMP_DIR", "path"},
+    {"BLACKWALL_DXIL_PASSTHROUGH", "enum"},
+    {"BLACKWALL_DXIL_VALIDATE", "bool"},
+    {"BLACKWALL_EMULATE_MESH_SHADERS", "enum"},
+    {"BLACKWALL_EVIDENCE_EXIT_CLASS", "enum"},
+    {"BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES", "bytes"},
+    {"BLACKWALL_EVIDENCE_OUT", "path"},
+    {"BLACKWALL_EVIDENCE_TIER", "enum"},
+    {"BLACKWALL_FCAP", "int"},
+    {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", "uint"},
+    {"BLACKWALL_FRAME_LOG", "bool"},
+    {"BLACKWALL_FRAME_LOG_PATH", "path"},
+    {"BLACKWALL_GBV", "bool"},
+    {"BLACKWALL_GPU_BACKEND", "enum"},
+    {"BLACKWALL_GPU_BARRIER_SCOPE", "bool"},
+    {"BLACKWALL_GPU_BCPACK", "bool"},
+    {"BLACKWALL_GPU_DIFF", "bool"},
+    {"BLACKWALL_GPU_DUMP", "string"},
+    {"BLACKWALL_GPU_PROBE", "bool"},
+    {"BLACKWALL_GPU_SKIP_DISPATCH", "string"},
+    {"BLACKWALL_GPU_STATE_SHADOW", "bool"},
+    {"BLACKWALL_GPU_UPLOAD", "bool"},
+    {"BLACKWALL_GPUVA_FAULTS", "bool"},
+    {"BLACKWALL_GUEST_BP", "hex"},
+    {"BLACKWALL_GUEST_CPU_TOPOLOGY", "enum"},
+    {"BLACKWALL_GUEST_REGPROBE", "hex"},
+    {"BLACKWALL_HDR10", "bool"},
+    {"BLACKWALL_HEADLESS", "bool"},
+    {"BLACKWALL_HOST_WAVE", "enum"},
+    {"BLACKWALL_IMPACT_STATS", "bool"},
+    {"BLACKWALL_IMPORT_ROUTING", "bool"},
+    {"BLACKWALL_INPUT_EVIDENCE", "path"},
+    {"BLACKWALL_IN_PROCESS", "bool"},
+    {"BLACKWALL_INT3_SKIP", "bool"},
+    {"BLACKWALL_KEPT_MIPS", "bool"},
+    {"BLACKWALL_KEPT_MIPS_MB", "uint"},
+    {"BLACKWALL_LDS_WAVE_FENCES", "enum"},
+    {"BLACKWALL_LEARNED_FALLBACK", "path"},
+    {"BLACKWALL_LOCALE", "string"},
+    {"BLACKWALL_LOOP_COUNTER_CAP", "uint"},
+    {"BLACKWALL_LOOP_PHI_WIRING", "bool"},
+    {"BLACKWALL_LOOP_REPORT", "bool"},
+    {"BLACKWALL_LOOP_SHAPE", "bool"},
+    {"BLACKWALL_LOW4G_CUSHION", "bool"},
+    {"BLACKWALL_MAX_FRAMES", "uint"},
+    {"BLACKWALL_MINIDUMP_DIR", "path"},
+    {"BLACKWALL_MINIDUMP_KEEP", "uint"},
+    {"BLACKWALL_NET_HOST_SOCKETS", "bool"},
+    {"BLACKWALL_PACKAGE_DRIVE", "string"},
+    {"BLACKWALL_PACKAGE_ROOT", "path"},
+    {"BLACKWALL_PIPELINE_BOOK", "path"},
+    {"BLACKWALL_PIPELINE_COMPILE_JOBS", "uint"},
+    {"BLACKWALL_PIPELINE_STALL_MS", "uint"},
+    {"BLACKWALL_PIPELINE_WAIT_MS", "uint"},
+    {"BLACKWALL_PIPELINE_WARMUP", "string"},
+    {"BLACKWALL_PIPELINE_WORKERS", "uint"},
+    {"BLACKWALL_PIX3_EVENTS", "bool"},
+    {"BLACKWALL_PIX3_TIMING", "bool"},
+    {"BLACKWALL_PIXEL_LANE", "enum"},
+    {"BLACKWALL_PREFER_WARP", "bool"},
+    {"BLACKWALL_PRELOAD_CARD_TENTHS", "uint"},
+    {"BLACKWALL_PRELOAD_RAM_FLOOR_MB", "uint"},
+    {"BLACKWALL_PRESENT_VSYNC", "bool"},
+    {"BLACKWALL_PRESENT_PACE", "enum"},
+    {"BLACKWALL_PSO_BLOB_CACHE", "bool"},
+    {"BLACKWALL_PSO_COMPILER_GUARD", "enum"},
+    {"BLACKWALL_PSO_DUMP_DIR", "path"},
+    {"BLACKWALL_PSO_EVICT", "bool"},
+    {"BLACKWALL_PSO_HOTSET_DIR", "path"},
+    {"BLACKWALL_PSO_OOM_GUARD", "bool"},
+    {"BLACKWALL_PSO_RESIDENT_MAX", "uint"},
+    {"BLACKWALL_RASTER_DUMP", "path"},
+    {"BLACKWALL_RDNA2_CLASS", "enum"},
+    {"BLACKWALL_REAL_TITLE", "bool"},
+    {"BLACKWALL_RESERVED_CORES", "uint"},
+    {"BLACKWALL_RESIDENCY_HEARTBEAT", "bool"},
+    {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", "uint"},
+    {"BLACKWALL_ROOT_BINDING_PROMOTION", "bool"},
+    {"BLACKWALL_RT_DUMP", "path"},
+    {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", "uint"},
+    {"BLACKWALL_SAVE_QUOTA_BYTES", "bytes"},
+    {"BLACKWALL_SAVE_ROOT", "path"},
+    {"BLACKWALL_SHADER_HEAP_CEILING", "bool"},
+    {"BLACKWALL_SHADER_HEAP_LIMIT_BYTES", "bytes"},
+    {"BLACKWALL_SHADER_OVERRIDE_DIR", "path"},
+    {"BLACKWALL_SHADOW_BUFFERS", "bool"},
+    {"BLACKWALL_SKIP_BINK", "bool"},
+    {"BLACKWALL_SMART_ADAPTER", "bool"},
+    {"BLACKWALL_SPILL_ARENA", "bool"},
+    {"BLACKWALL_SPILL_ARENA_BYTES", "bytes"},
+    {"BLACKWALL_SPLIT_SUBMISSIONS", "bool"},
+    {"BLACKWALL_STATS", "bool"},
+    {"BLACKWALL_SYNC_TRACE", "bool"},
+    {"BLACKWALL_TEXTURE_DETILE", "bool"},
+    {"BLACKWALL_TEXTURE_STREAM_PRESSURE", "bool"},
+    {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", "uint"},
+    {"BLACKWALL_THREAD_PLACEMENT", "bool"},
+    {"BLACKWALL_THREAD_PRIORITY", "enum"},
+    {"BLACKWALL_THREAD_SAMPLE_MS", "uint"},
+    {"BLACKWALL_TITLE_ID", "hex"},
+    {"BLACKWALL_TLS_SLOT0_REDIRECT", "bool"},
+    {"BLACKWALL_TRACE", "bool"},
+    {"BLACKWALL_TRACE_AV", "bool"},
+    {"BLACKWALL_TRIM_DRIVER_CACHE", "bool"},
+    {"BLACKWALL_UAV_WRITEBACK", "bool"},
+    {"BLACKWALL_UNSUPPORTED_OPCODE_POLICY", "enum"},
+    {"BLACKWALL_USER_XUID", "hex"},
+    {"BLACKWALL_VRAM_SLABS", "bool"},
+    {"BLACKWALL_WATCHDOG", "bool"},
+    {"BLACKWALL_WATCHDOG_POLL_MS", "uint"},
+    {"BLACKWALL_WATCHDOG_THRESHOLD_MS", "uint"},
+    {"BLACKWALL_XAUDIO2_SILENT", "bool"},
+    {"BLACKWALL_XGR_DISCOVER", "bool"},
+    {"BLACKWALL_XMA_NO_AVX2", "bool"},
+    {"BLACKWALL_XMEM_FILEBACKED", "bool"},
+    {"BLACKWALL_XMEM_OPEN_HEAP", "bool"},
+    {"BLACKWALL_XMEM_PROMOTION", "bool"},
+    {"BLACKWALL_XMEM_SECTION_DIR", "path"},
+    {"BLACKWALL_XMEM_VEH_WATCH", "bool"},
+};
+
+// Reader-derived expected clamp for every switch whose clamp is not "none".
+struct ExpectedClamp {
+    const char* name;
+    const char* clamp;
+};
+
+const ExpectedClamp kExpectedClamps[] = {
+    {"BLACKWALL_CACHE_DUMP_DIR", "cap 64 files per boot"},
+    {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", "host commit limit when unset, zero or invalid"},
+    {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", "floor 64"},
+    {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", "ceiling 300000 ms"},
+    {"BLACKWALL_GUEST_CPU_TOPOLOGY", "max 64 logical processors"},
+    {"BLACKWALL_LOOP_COUNTER_CAP", "ceiling 16777216 (1 << 24)"},
+    {"BLACKWALL_MINIDUMP_KEEP", "[1, 64]"},
+    {"BLACKWALL_PIPELINE_COMPILE_JOBS", "[1, 8]"},
+    {"BLACKWALL_PIPELINE_STALL_MS", "[1, 60000] ms"},
+    {"BLACKWALL_PIPELINE_WAIT_MS", "ceiling 60000 ms"},
+    {"BLACKWALL_PIPELINE_WORKERS", "[1, 24]"},
+    {"BLACKWALL_PRELOAD_CARD_TENTHS", "[1, 10]"},
+    {"BLACKWALL_PRELOAD_RAM_FLOOR_MB", "[1, 1048576] MiB"},
+    {"BLACKWALL_PSO_DUMP_DIR", "cap 512 states per boot"},
+    {"BLACKWALL_PSO_RESIDENT_MAX", "[1, 1000000]"},
+    {"BLACKWALL_RESERVED_CORES", "clamped to host physical cores"},
+    {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", "ceiling 1000 ms"},
+    {"BLACKWALL_SPILL_ARENA_BYTES", "floor 4096 bytes"},
+};
+
+
+std::string LowerAscii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char ch : s) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
+}
+
+bool IsNumericType(std::string_view type) {
+    return type == "int" || type == "uint" || type == "bytes";
+}
+
+// A leading integer token: optional sign, then one or more decimal digits, not
+// followed directly by a decimal point (the catalog states whole numbers).
+bool LeadingTokenIsDecimal(std::string_view s) {
+    size_t i = 0;
+    if (i < s.size() && (s[i] == '-' || s[i] == '+')) ++i;
+    const size_t digits_start = i;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) ++i;
+    if (i == digits_start) return false;
+    if (i < s.size() && s[i] == '.') return false;
+    return true;
+}
+
+// Parse a plain decimal literal (whole number) the way the decimal readers do.
+bool ParseDecimalLiteral(std::string_view s, long long* value) {
+    size_t i = 0;
+    bool negative = false;
+    if (i < s.size() && (s[i] == '-' || s[i] == '+')) {
+        negative = s[i] == '-';
+        ++i;
+    }
+    if (i >= s.size()) return false;
+    long long v = 0;
+    size_t digits = 0;
+    while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+        v = v * 10 + (s[i] - '0');
+        ++i;
+        ++digits;
+    }
+    if (digits == 0) return false;
+    if (i != s.size()) return false;
+    if (value) *value = negative ? -v : v;
+    return true;
+}
+
+// A leading 0x literal token: "0x" then at least one hex digit, ending the
+// string or followed by a separator such as a space, '(' or ','.
+bool StartsWithHexToken(std::string_view s) {
+    if (s.size() < 3 || s[0] != '0' || (s[1] != 'x' && s[1] != 'X')) return false;
+    size_t i = 2;
+    while (i < s.size() && std::isxdigit(static_cast<unsigned char>(s[i]))) ++i;
+    if (i == 2) return false;
+    return i == s.size() || s[i] == ' ' || s[i] == '(' || s[i] == ',';
+}
+
+// Parse a leading 0x literal the way the hex readers do (plain hex digits).
+bool ParseHexLiteral(std::string_view s, unsigned long long* value) {
+    if (!StartsWithHexToken(s)) return false;
+    size_t i = 2;
+    unsigned long long v = 0;
+    while (i < s.size()) {
+        const char ch = s[i];
+        unsigned digit = 0;
+        if (ch >= '0' && ch <= '9') digit = static_cast<unsigned>(ch - '0');
+        else if (ch >= 'a' && ch <= 'f') digit = static_cast<unsigned>(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F') digit = static_cast<unsigned>(ch - 'A' + 10);
+        else break;
+        v = (v << 4) | digit;
+        ++i;
+    }
+    if (i == 2) return false;
+    if (i != s.size() && s[i] != ' ' && s[i] != '(' && s[i] != ',') return false;
+    if (value) *value = v;
+    return true;
+}
+
+const char* ExpectedClampFor(const std::string& name) {
+    for (const auto& e : kExpectedClamps) {
+        if (name == e.name) return e.clamp;
+    }
+    return "none";
+}
+
+bool ContainsCaseInsensitive(std::string_view haystack, std::string_view word) {
+    return LowerAscii(haystack).find(word) != std::string::npos;
+}
+
+// Per-type syntax invariants that follow from the parser class the type names.
+bool ValidateRowSemantics(const blackwall::SettingsCatalogRow& row, std::string* error) {
+    auto fail = [&](const std::string& message) {
+        if (error) *error = row.name + ": " + message;
+        return false;
+    };
+    if (row.clamp.empty() || row.clamp == "clamped") {
+        return fail("missing or bare clamp");
+    }
+    if (row.type == "bool") {
+        if (row.clamp != "none") return fail("bool row carries a clamp");
+        if (!IsValidBoolDefault(row.default_value)) {
+            return fail("bool row default does not start with on, off, unset, 0 or 1");
+        }
+        bool token_ok = false;
+        for (const char* word : {"on", "off", "unset", "0", "1"}) {
+            const std::string_view w(word);
+            if (row.default_value.compare(0, w.size(), w) == 0) {
+                const size_t after = w.size();
+                if (after == row.default_value.size() ||
+                    !(std::isalnum(static_cast<unsigned char>(row.default_value[after])) ||
+                      row.default_value[after] == '_')) {
+                    token_ok = true;
+                    break;
+                }
+            }
+        }
+        if (!token_ok) return fail("bool row default is not a boolean wording");
+    } else if (row.type == "hex") {
+        if (row.clamp != "none") return fail("hex row carries a clamp");
+        const bool hex_wording = ContainsCaseInsensitive(row.accepted, "hex") ||
+                                 row.accepted.find("0x") != std::string::npos ||
+                                 row.default_value.find("0x") != std::string::npos;
+        if (!hex_wording) return fail("hex row has no hex or 0x wording");
+        if (!(row.default_value.rfind("unset", 0) == 0 || StartsWithHexToken(row.default_value))) {
+            return fail("hex row default is neither unset nor a 0x hex literal");
+        }
+        unsigned long long parsed = 0;
+        if (StartsWithHexToken(row.default_value) && !ParseHexLiteral(row.default_value, &parsed)) {
+            return fail("hex row default does not parse as a hex literal");
+        }
+    } else if (IsNumericType(row.type)) {
+        const bool named_default = row.default_value.rfind("unset", 0) == 0 ||
+                                   row.default_value.rfind("empty", 0) == 0 ||
+                                   row.default_value.rfind("host", 0) == 0 ||
+                                   row.default_value.rfind("machine", 0) == 0;
+        if (!named_default && !LeadingTokenIsDecimal(row.default_value)) {
+            return fail("numeric row default is neither a decimal number nor a named default");
+        }
+        if (row.default_value.size() > 2 && row.default_value[0] == '0' &&
+            (row.default_value[1] == 'x' || row.default_value[1] == 'X')) {
+            return fail("numeric row default is a hex literal");
+        }
+        if (LeadingTokenIsDecimal(row.default_value)) {
+            const size_t token_end = row.default_value.find_first_of(" ,(");
+            const std::string token = row.default_value.substr(0, token_end);
+            long long parsed = 0;
+            if (!ParseDecimalLiteral(token, &parsed)) {
+                return fail("numeric row default does not parse as a decimal number");
+            }
+        }
+        if (row.clamp != "none") {
+            const bool bound_shape = row.clamp.rfind("[", 0) == 0 ||
+                                     row.clamp.rfind("ceiling", 0) == 0 ||
+                                     row.clamp.rfind("floor", 0) == 0 ||
+                                     row.clamp.rfind("cap", 0) == 0 ||
+                                     row.clamp.rfind("max", 0) == 0 ||
+                                     row.clamp.rfind("clamped", 0) == 0 ||
+                                     row.clamp.rfind("host", 0) == 0;
+            if (!bound_shape) return fail("numeric clamp without a bound description");
+            const bool has_digit = row.clamp.find_first_of("0123456789") != std::string::npos;
+            const bool named_bound = row.clamp.rfind("clamped to host", 0) == 0 ||
+                                     row.clamp.rfind("host commit limit", 0) == 0;
+            if (!has_digit && !named_bound) {
+                return fail("numeric clamp without a numeric or host bound");
+            }
+        }
+        if (row.name.size() > 3 && row.name.compare(row.name.size() - 3, 3, "_MS") == 0) {
+            if (!LeadingTokenIsDecimal(row.default_value)) {
+                return fail("milliseconds row default is not a decimal number");
+            }
+        }
+    } else if (row.type == "path") {
+        if (row.clamp != "none" && row.clamp.rfind("cap ", 0) != 0) {
+            return fail("path row clamp is neither none nor a cap");
+        }
+        const bool path_wording = ContainsCaseInsensitive(row.accepted, "path") ||
+                                  ContainsCaseInsensitive(row.accepted, "file") ||
+                                  ContainsCaseInsensitive(row.accepted, "directory") ||
+                                  ContainsCaseInsensitive(row.accepted, "prefix") ||
+                                  ContainsCaseInsensitive(row.accepted, "root");
+        if (!path_wording) {
+            return fail("path row accepted text names no path, file, directory, prefix or root");
+        }
+    } else if (row.type == "enum") {
+        if (row.clamp != "none" && row.clamp.rfind("max ", 0) != 0) {
+            return fail("enum row clamp is neither none nor a max");
+        }
+    } else if (row.type == "string") {
+        if (row.clamp != "none") return fail("string row carries a clamp");
+    }
+    return true;
+}
+
+// Full reader-semantics check: every catalog row must match the expected type
+// and clamp tables in order and pass the per-type syntax invariants.
+bool ValidateCatalogSemantics(
+    const std::vector<blackwall::SettingsCatalogRow>& rows,
+    std::string* error) {
+    const size_t expected_count = sizeof(kExpectedTypes) / sizeof(kExpectedTypes[0]);
+    if (rows.size() != expected_count) {
+        if (error) {
+            *error = "row count " + std::to_string(rows.size()) +
+                     " differs from expected table count " + std::to_string(expected_count);
+        }
+        return false;
+    }
+    for (size_t i = 0; i < rows.size(); ++i) {
+        const auto& row = rows[i];
+        const auto& expected = kExpectedTypes[i];
+        if (row.name != expected.name) {
+            if (error) {
+                *error = "expected table order mismatch at index " + std::to_string(i) +
+                         ": catalog has " + row.name + ", expected " + expected.name;
+            }
+            return false;
+        }
+        if (row.type != expected.type) {
+            if (error) {
+                *error = "type regression for " + row.name + ": catalog says '" + row.type +
+                         "', reader semantics is '" + expected.type + "'";
+            }
+            return false;
+        }
+        const char* expected_clamp = ExpectedClampFor(row.name);
+        if (row.clamp != expected_clamp) {
+            if (error) {
+                *error = "clamp regression for " + row.name + ": catalog says '" + row.clamp +
+                         "', reader semantics is '" + expected_clamp + "'";
+            }
+            return false;
+        }
+        if (!ValidateRowSemantics(row, error)) return false;
+    }
+    for (const auto& e : kExpectedClamps) {
+        bool found = false;
+        for (const auto& row : rows) {
+            if (row.name == e.name) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            if (error) *error = std::string("expected clamp table names unknown switch ") + e.name;
+            return false;
+        }
+    }
+    return true;
 }
 
 bool ValidateCatalogAgainstDoc(
@@ -350,10 +817,114 @@ void TestTypeAndClampConsistency() {
         SX_REQUIRE(!HasBacktick(r.default_value));
         SX_REQUIRE(!HasBacktick(r.accepted));
         SX_REQUIRE(!HasBacktick(r.reader));
-        if (r.type == "bool") {
-            SX_REQUIRE(IsValidBoolDefault(r.default_value));
-        }
     }
+    std::string error;
+    const bool ok = ValidateCatalogSemantics(rows, &error);
+    if (!ok) {
+        std::fprintf(stderr, "Reader semantics validation failed: %s\n", error.c_str());
+    }
+    SX_REQUIRE(ok);
+}
+
+void TestTypeAndClampRegressionFixturesFail() {
+    const std::vector<blackwall::SettingsCatalogRow>& catalog_rows =
+        blackwall::SettingsCatalog::Rows();
+    std::string error;
+    SX_REQUIRE(ValidateCatalogSemantics(catalog_rows, &error));
+
+    auto mutate_type = [&](const std::string& name, const std::string& wrong_type) {
+        auto mutated = catalog_rows;
+        bool found = false;
+        for (auto& row : mutated) {
+            if (row.name == name) {
+                row.type = wrong_type;
+                found = true;
+            }
+        }
+        SX_REQUIRE(found);
+        SX_REQUIRE(IsValidType(wrong_type));
+        error.clear();
+        const bool ok = ValidateCatalogSemantics(mutated, &error);
+        SX_REQUIRE(!ok);
+        SX_REQUIRE(error.find("type regression for " + name) != std::string::npos);
+    };
+    auto mutate_clamp = [&](const std::string& name, const std::string& wrong_clamp) {
+        auto mutated = catalog_rows;
+        bool found = false;
+        for (auto& row : mutated) {
+            if (row.name == name) {
+                row.clamp = wrong_clamp;
+                found = true;
+            }
+        }
+        SX_REQUIRE(found);
+        error.clear();
+        const bool ok = ValidateCatalogSemantics(mutated, &error);
+        SX_REQUIRE(!ok);
+        SX_REQUIRE(error.find("clamp regression for " + name) != std::string::npos);
+    };
+
+    // Issue #611 defect class: an on/off switch marked path; decimal
+    // milliseconds marked hex. Each wrong word is one of the eight allowed.
+    mutate_type("BLACKWALL_WATCHDOG", "path");
+    mutate_type("BLACKWALL_ASYNC_SUBMIT", "hex");
+    mutate_type("BLACKWALL_WATCHDOG_POLL_MS", "hex");
+    mutate_type("BLACKWALL_PIPELINE_WAIT_MS", "string");
+    // A path switch marked bool and a hex switch marked string.
+    mutate_type("BLACKWALL_DUMP_FRAME", "bool");
+    mutate_type("BLACKWALL_TITLE_ID", "string");
+    // Clamps that are still bound words but the wrong bound, and a clamp
+    // dropped onto a switch whose reader has none.
+    mutate_clamp("BLACKWALL_MINIDUMP_KEEP", "[1, 65]");
+    mutate_clamp("BLACKWALL_FENCE_WAIT_TIMEOUT_MS", "ceiling 1000 ms");
+    mutate_clamp("BLACKWALL_WATCHDOG_POLL_MS", "floor 64");
+    mutate_clamp("BLACKWALL_WATCHDOG", "floor 64");
+
+    // The per-type syntax invariants reject a wrong row on their own, without
+    // the expected table: a milliseconds row marked hex, a bool switch marked
+    // path, and a numeric row with a clamp that states no bound.
+    {
+        blackwall::SettingsCatalogRow row = catalog_rows.front();
+        row.name = "BLACKWALL_WATCHDOG_POLL_MS";
+        row.type = "hex";
+        row.default_value = "1000";
+        row.accepted = "milliseconds";
+        row.clamp = "none";
+        error.clear();
+        SX_REQUIRE(!ValidateRowSemantics(row, &error));
+    }
+    {
+        blackwall::SettingsCatalogRow row = catalog_rows.front();
+        row.name = "BLACKWALL_WATCHDOG";
+        row.type = "path";
+        row.default_value = "off";
+        row.accepted = "Exact 1 starts the bring-up deadlock watchdog.";
+        row.clamp = "none";
+        error.clear();
+        SX_REQUIRE(!ValidateRowSemantics(row, &error));
+    }
+    {
+        blackwall::SettingsCatalogRow row = catalog_rows.front();
+        row.name = "BLACKWALL_MINIDUMP_KEEP";
+        row.type = "uint";
+        row.default_value = "8";
+        row.accepted = "plain decimal in [1, 64]";
+        row.clamp = "bounded";
+        error.clear();
+        SX_REQUIRE(!ValidateRowSemantics(row, &error));
+    }
+
+    // The parser-class checks the semantics rules rely on: a 0x literal is
+    // parsed as hex, a plain decimal is parsed as decimal, and neither parser
+    // accepts the other's form.
+    unsigned long long hex_value = 0;
+    SX_REQUIRE(ParseHexLiteral("0x5CA00001 (shim fallback)", &hex_value));
+    SX_REQUIRE(hex_value == 0x5CA00001ULL);
+    SX_REQUIRE(!ParseHexLiteral("1000", &hex_value));
+    long long decimal_value = 0;
+    SX_REQUIRE(ParseDecimalLiteral("30000", &decimal_value));
+    SX_REQUIRE(decimal_value == 30000);
+    SX_REQUIRE(!ParseDecimalLiteral("0x10", &decimal_value));
 }
 
 void TestSettingsCatalogJsonFormat() {
@@ -484,7 +1055,129 @@ void TestCliDispatchOutputs() {
     SX_REQUIRE(doctor_validator.Validate());
     const size_t schema_pos = doctor_proc.stdout_text.find("\"schema\": \"blackwall.doctor/1\"");
     SX_REQUIRE(schema_pos != std::string::npos);
-    SX_REQUIRE(schema_pos < doctor_proc.stdout_text.find("\"gpu\""));
+#ifdef _WIN32
+    const size_t gpu_pos = doctor_proc.stdout_text.find("\"gpu\"");
+    SX_REQUIRE(gpu_pos != std::string::npos);
+    SX_REQUIRE(schema_pos < gpu_pos);
+#else
+    SX_REQUIRE(doctor_proc.stdout_text.find("\"error\"") != std::string::npos);
+#endif
+}
+
+struct SchemaMemberRow {
+    std::string member;
+    std::string type;
+    std::vector<std::string> contents;
+};
+
+std::vector<std::string> BacktickTokens(std::string_view text) {
+    std::vector<std::string> tokens;
+    std::string current;
+    bool in_token = false;
+    for (char ch : text) {
+        if (ch == '`') {
+            if (in_token) {
+                tokens.push_back(current);
+                current.clear();
+            }
+            in_token = !in_token;
+        } else if (in_token) {
+            current.push_back(ch);
+        }
+    }
+    return tokens;
+}
+
+// Parse the first Markdown table after `marker` in docs/SCHEMAS.md. The member
+// column (col 0) names the top-level member; an object row's contents cell is
+// the comma-separated list of its backticked member names in emitted order.
+std::vector<SchemaMemberRow> ParseDoctorSchemaTable(
+    const std::string& doc,
+    const std::string& marker) {
+    const size_t marker_at = doc.find(marker);
+    SX_REQUIRE(marker_at != std::string::npos);
+    std::vector<SchemaMemberRow> rows;
+    size_t pos = doc.find('\n', marker_at);
+    SX_REQUIRE(pos != std::string::npos);
+    ++pos;
+    bool in_table = false;
+    while (pos < doc.size()) {
+        const size_t nl = doc.find('\n', pos);
+        const std::string line =
+            (nl == std::string::npos) ? doc.substr(pos) : doc.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? doc.size() : nl + 1;
+        const std::string trimmed = Trim(line);
+        if (!trimmed.empty() && trimmed.front() == '|') {
+            in_table = true;
+            const auto cols = SplitMarkdownRow(trimmed);
+            if (cols.size() < 3) continue;
+            const std::string member = StripBackticks(cols[0]);
+            if (member == "Top-level member") continue;
+            if (member.find_first_not_of(":- ") == std::string::npos) continue;
+            rows.push_back(SchemaMemberRow{
+                member, StripBackticks(cols[1]), BacktickTokens(cols[2])});
+            continue;
+        }
+        if (in_table) break;
+    }
+    return rows;
+}
+
+// Issue #677 B1: every member name docs/SCHEMAS.md section 1 documents must be
+// a member the doctor emitter actually writes, in the emitted order. The
+// emitter output is produced in process from FormatPreflightDoctorReportJson,
+// so no D3D12 device and no host hardware are touched.
+void TestDoctorSchemaDocMatchesEmitter() {
+    const std::filesystem::path doc_path =
+        std::filesystem::path(BLACKWALL_SOURCE_DIR) / "docs" / "SCHEMAS.md";
+    const std::string doc = ReadFileText(doc_path);
+    SX_REQUIRE(!doc.empty());
+
+    blackwall::PreflightDoctorReport report{};
+    const std::string json = blackwall::FormatPreflightDoctorReportJson(report);
+    JsonValidator validator{json};
+    SX_REQUIRE(validator.Validate());
+
+    const auto top_it = validator.object_keys.find("");
+    SX_REQUIRE(top_it != validator.object_keys.end());
+    const std::vector<std::string>& emitted_top = top_it->second;
+
+    const std::vector<SchemaMemberRow> windows_rows =
+        ParseDoctorSchemaTable(doc, "### Windows output");
+    const std::vector<SchemaMemberRow> nonwindows_rows =
+        ParseDoctorSchemaTable(doc, "### Non-Windows output");
+
+    // The non-Windows shape is documented as exactly schema plus error.
+    SX_REQUIRE(nonwindows_rows.size() == 2);
+    SX_REQUIRE(nonwindows_rows[0].member == "schema");
+    SX_REQUIRE(nonwindows_rows[1].member == "error");
+    SX_REQUIRE(nonwindows_rows[1].type == "string");
+
+#ifdef _WIN32
+    std::vector<std::string> documented_top;
+    for (const auto& row : windows_rows) documented_top.push_back(row.member);
+    SX_REQUIRE(documented_top == emitted_top);
+    SX_REQUIRE(windows_rows[0].member == "schema");
+    SX_REQUIRE(windows_rows[0].type == "string");
+    for (const auto& row : windows_rows) {
+        if (row.type != "object") continue;
+        const auto it = validator.object_keys.find(row.member);
+        SX_REQUIRE(it != validator.object_keys.end());
+        if (it->second != row.contents) {
+            std::fprintf(stderr, "SCHEMAS.md member drift in '%s'\n", row.member.c_str());
+        }
+        SX_REQUIRE(it->second == row.contents);
+    }
+    for (const auto& name : emitted_top) {
+        SX_REQUIRE(name != "error");
+    }
+#else
+    // On a non-Windows host the emitter itself produces the non-Windows shape.
+    std::vector<std::string> documented_top;
+    for (const auto& row : nonwindows_rows) documented_top.push_back(row.member);
+    SX_REQUIRE(documented_top == emitted_top);
+    (void)windows_rows;
+#endif
 }
 
 }  // namespace
@@ -492,9 +1185,11 @@ void TestCliDispatchOutputs() {
 int main() {
     TestCatalogMatchesEnvSwitchesDoc();
     TestTypeAndClampConsistency();
+    TestTypeAndClampRegressionFixturesFail();
     TestCatalogDriftFailsWhenMismatched();
     TestSettingsCatalogJsonFormat();
     TestDoctorSchemaAndTagValidation();
+    TestDoctorSchemaDocMatchesEmitter();
     TestCliDispatchOutputs();
     return 0;
 }

@@ -107,6 +107,7 @@ add_library(blackwall_core STATIC
     src/loader/xvd_container.cpp
     src/loader/console_insn.cpp
     src/kernel/xmemory.cpp
+    src/kernel/virtual_query_cache.cpp
     src/kernel/xmem_mapping.cpp
     src/kernel/xmem_sections.cpp
     src/kernel/xmem_dirty_watch.cpp
@@ -1032,6 +1033,11 @@ blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
 blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
+# Issue #683: a bounded 16-slot cache of host VirtualQuery answers; device-free
+# and deterministic, so it runs in the cpu lane.
+blackwall_add_test(test_virtual_query_cache tests/test_virtual_query_cache.cpp)
+blackwall_enable_warnings(test_virtual_query_cache)
+set_tests_properties(test_virtual_query_cache PROPERTIES LABELS "win32;cpu")
 # F76: the GPU fault-logging UAV (u253), the host readback that backfills the
 # 40-bit directory from it, and the pre-dispatch speculative page preparation.
 # The first three parts need no device; the live half drives a synthetic device
@@ -1147,6 +1153,7 @@ blackwall_enable_warnings_for_source(src/kernel/xmem_dirty_watch.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_release_queue.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmem_section_promotion.cpp)
 blackwall_enable_warnings_for_source(src/kernel/xmemory.cpp)
+blackwall_enable_warnings_for_source(src/kernel/virtual_query_cache.cpp)
 # F77: the content-addressed mip upload deduplication store is portable too -
 # no device and no host API behind it - and warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
@@ -1359,7 +1366,7 @@ blackwall_add_test(test_settings_catalog tests/test_settings_catalog.cpp)
 blackwall_enable_warnings(test_settings_catalog)
 add_dependencies(test_settings_catalog blackwall)
 target_compile_definitions(test_settings_catalog PRIVATE BLACKWALL_CLI_PATH="$<TARGET_FILE:blackwall>")
-set_tests_properties(test_settings_catalog PROPERTIES LABELS "win32;cpu")
+set_tests_properties(test_settings_catalog PROPERTIES LABELS "win32;gpu")
 blackwall_add_test(test_thread_placement tests/test_thread_placement.cpp)
 blackwall_enable_warnings(test_thread_placement)
 blackwall_add_test(test_guest_cpu_topology tests/test_guest_cpu_topology.cpp)
