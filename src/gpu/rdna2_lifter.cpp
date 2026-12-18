@@ -180,7 +180,7 @@ uint32_t TessFactorSysValue(uint32_t domain, bool inside) {
 // channel widths from the lowest bits up, and how the channels convert.
 // Formats are numbered in families (`8`, `16`, `8_8`, ...: AMD names list
 // channels from the highest bits), each with its numeric formats in the order
-// unorm, snorm, uscaled, sscaled, uint, sint, float — the order the RDNA 2
+// unorm, snorm, uscaled, sscaled, uint, sint, float - the order the RDNA 2
 // ISA reference lists them in.
 // ---------------------------------------------------------------------------
 
@@ -1848,7 +1848,7 @@ Status LiftRdna2ToDxil(
     // index: dx.op.createHandleFromHeap(op, index, samplerHeap,
     // nonUniformIndex).  `samplerHeap` chooses SamplerDescriptorHeap over
     // ResourceDescriptorHeap, and `nonUniformIndex` states that the index may
-    // differ from lane to lane — which is what a waterfall loop's peeled index
+    // differ from lane to lane - which is what a waterfall loop's peeled index
     // becomes once the loop is collapsed.
     const dxil::Ty create_handle_from_heap_ty =
         mod.FuncTy(handle_ty, {i32_t, i32_t, i1_t, i1_t});
@@ -3014,8 +3014,8 @@ Status LiftRdna2ToDxil(
     // A 6.6 module states what a handle is: its resource kind, whether it is a
     // UAV, and the shape an access may ask of it (a constant buffer's size, a
     // structured buffer's stride, a typed view's element type and component
-    // count).  An access that needs the properties — a buffer read or write, a
-    // ray traversal — only takes an annotated handle.
+    // count).  An access that needs the properties - a buffer read or write, a
+    // ray traversal - only takes an annotated handle.
     //
     // Stage F23: a resource the program's FSSM used table accounts for states
     // the shape that table records, which is what the console compiled
@@ -4150,8 +4150,8 @@ Status LiftRdna2ToDxil(
     // A mask register's dwords as one predicate: true while a bit of them is
     // set, i.e. while a lane is active somewhere in the wave.  The value is the
     // one the instruction reads, so the mask a branch tests is the one that
-    // reaches it — through a saved copy, a restore and a loop's back edge
-    // alike — rather than one mask kept for the whole program.
+    // reaches it - through a saved copy, a restore and a loop's back edge
+    // alike - rather than one mask kept for the whole program.
     auto mask_active = [&](size_t b, const IrInst& inst, uint8_t first, uint8_t dwords)
         -> std::optional<dxil::V> {
         std::optional<dxil::V> any;
@@ -9942,7 +9942,7 @@ Status LiftRdna2ToDxil(
                     if (peels) {
                         // F4: a collapsed waterfall loop runs its body once with
                         // every lane on its own descriptor, so the index it peels
-                        // is the lane's own — no cross-lane read is left to do,
+                        // is the lane's own - no cross-lane read is left to do,
                         // and a wave64 program needs none either.
                         assign_first_write(inst, get_val(ring->lane_index, i32_t));
                     } else if (emulate_wave64 && !paired_wave64) {
@@ -11433,8 +11433,8 @@ Status LiftRdna2ToDxil(
         } else if (ring != nullptr && ring->latch == b) {
             // F4: a collapsed waterfall loop does its whole job in one pass, so
             // the `s_cbranch_execnz` that would come back for the next index
-            // never comes back.  The edge stays in the graph — the loop's phis
-            // still have an entry for it — but it is never taken.
+            // never comes back.  The edge stays in the graph - the loop's phis
+            // still have an entry for it - but it is never taken.
             mod.Terminate(cur, dxil::Term::CondBr(mod.Bool(false),
                                                  dxil_blocks[block.exit.taken],
                                                  dxil_blocks[block.exit.not_taken]));
