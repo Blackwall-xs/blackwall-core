@@ -76,7 +76,16 @@ a build tree uses the figure the generated baseline block states, recomputed
 from `CMakeLists.txt`, so the generated artifacts and the shared baseline header
 agree. G4 also fails when a committed baseline block differs from a fresh render
 or a document adds a branch-specific `Base Branch:` or `Branch:` line (issue
-#670).
+#670). The other current-state wordings that state the same figure without the
+generated block are checked too (issue #709): the `Test Baseline` line of
+[`AAA_READINESS.md`](AAA_READINESS.md), the snapshot line of
+[`HANDOFF.md`](HANDOFF.md), the branch line of
+[`TIER3_PROGRESS.md`](TIER3_PROGRESS.md) and a bare target count in any other
+markdown file (README, CONTRIBUTING, ARCHITECTURE and TESTING included). The
+merged-tree baseline and its Windows and managed profile must match the tracker
+and `CMakeLists.txt`; the tracker, handoff and readiness changelog entries keep
+the count that was true at their own base, and the frozen figures in
+[`BASELINE_HISTORY.md`](BASELINE_HISTORY.md) are never checked as current.
 
 ### The CTest skip contract (issue #634)
 
