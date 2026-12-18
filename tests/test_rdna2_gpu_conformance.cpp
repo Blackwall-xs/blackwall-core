@@ -50,13 +50,19 @@
 // reason: an adapter without ShaderFloat64 refuses the f64 case's pipeline, a
 // host without a discrete adapter skips the hardware pass. What the runner
 // never does is fail a clean skip silently or let a skipped case count as a
-// pass.
+// pass. Each skipped part is also recorded with the `ReportSkippedPart` line of
+// the CTest skip contract (`tests/skip_report.h`), the run closes with the
+// machine-readable count summary, and a host where no adapter ran a live
+// dispatch (or dxil.dll is missing) returns exit code 77 so CTest lists the
+// target as Skipped.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -81,6 +87,20 @@ using blackwall::rdna2::LiftReport;
 using blackwall::rdna2::NativeProgram;
 using blackwall::rdna2::RootKind;
 using blackwall::rdna2::TrigPreopF64Bits;
+
+using blackwall::test::ReportSkippedPart;
+using blackwall::test::ReportSkipSummary;
+
+constexpr const char* kTestName = "test_rdna2_gpu_conformance";
+
+// The adapter name an identity line and a skip record both use.
+std::string AdapterPart(const std::string& description) {
+    return "adapter=\"" + description + "\"";
+}
+
+std::string CasePart(const std::string& description, const char* case_name) {
+    return "adapter=\"" + description + "\" case=" + case_name;
+}
 
 // --- GFX10 encoding ---------------------------------------------------------
 //
@@ -881,7 +901,8 @@ struct Adapter {
         is_warp = warp;
         IDXGIFactory4* factory = nullptr;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
-            std::cout << "[skip] adapter pass: CreateDXGIFactory1 failed\n";
+            ReportSkippedPart(kTestName, warp ? "adapter=WARP" : "adapter=hardware",
+                              "CreateDXGIFactory1 failed");
             return false;
         }
         IDXGIAdapter1* adapter = nullptr;
@@ -902,8 +923,9 @@ struct Adapter {
         }
         if (adapter == nullptr) {
             factory->Release();
-            std::cout << "[skip] adapter pass: no " << (warp ? "WARP" : "hardware")
-                      << " adapter\n";
+            ReportSkippedPart(kTestName, warp ? "adapter=WARP" : "adapter=hardware",
+                              std::string("no ") + (warp ? "WARP" : "hardware") +
+                                  " adapter on this host");
             return false;
         }
         DXGI_ADAPTER_DESC1 desc{};
@@ -928,8 +950,8 @@ struct Adapter {
         adapter->Release();
         factory->Release();
         if (FAILED(created) || device == nullptr) {
-            std::cout << "[skip] adapter pass: D3D12CreateDevice failed for \""
-                      << description << "\"\n";
+            ReportSkippedPart(kTestName, AdapterPart(description),
+                              "D3D12CreateDevice failed");
             return false;
         }
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&info_queue)))) info_queue = nullptr;
@@ -942,20 +964,20 @@ struct Adapter {
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator,
                                              nullptr, IID_PPV_ARGS(&list))) ||
             FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
-            std::cout << "[skip] adapter pass: the command objects failed for \""
-                      << description << "\"\n";
+            ReportSkippedPart(kTestName, AdapterPart(description),
+                              "the command objects could not be created");
             Destroy();
             return false;
         }
         wait_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (wait_event == nullptr) {
-            std::cout << "[skip] adapter pass: CreateEvent failed\n";
+            ReportSkippedPart(kTestName, AdapterPart(description), "CreateEvent failed");
             Destroy();
             return false;
         }
         if (!MakeResources()) {
-            std::cout << "[skip] adapter pass: the case buffers failed for \""
-                      << description << "\"\n";
+            ReportSkippedPart(kTestName, AdapterPart(description),
+                              "the case buffers could not be created");
             Destroy();
             return false;
         }
@@ -1264,8 +1286,7 @@ struct Adapter {
         ID3D12RootSignature* signature = nullptr;
         std::string why;
         if (!MakeRootSignature(metadata, &signature, why)) {
-            std::cout << "[skip] adapter=\"" << description << "\" case=" << info.name
-                      << ": " << why << "\n";
+            ReportSkippedPart(kTestName, CasePart(description, info.name), why);
             return Outcome::kSkip;
         }
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
@@ -1293,10 +1314,11 @@ struct Adapter {
                     fclose(f);
                 }
             }
-            std::cout << "[skip] adapter=\"" << description << "\" case=" << info.name
-                      << ": CreateComputePipelineState refused the lifted module (0x" << std::hex
-                      << static_cast<uint32_t>(compiled) << std::dec
-                      << "); the adapter cannot run this case\n";
+            std::ostringstream refused;
+            refused << "CreateComputePipelineState refused the lifted module (0x" << std::hex
+                    << static_cast<uint32_t>(compiled) << std::dec
+                    << "); the adapter cannot run this case";
+            ReportSkippedPart(kTestName, CasePart(description, info.name), refused.str());
             signature->Release();
             return Outcome::kSkip;
         }
@@ -1415,8 +1437,9 @@ Outcome LiftCase(const Case& info, std::vector<uint8_t>& out_dxbc, bool& validat
         blackwall::dxil::ValidateDxbcContainer(out_dxbc);
     if (!vr.available) {
         if (!validator_warned) {
-            std::cout << "[skip] dxil.dll not found (" << vr.error
-                      << "): the lift half is checked by inspection only\n";
+            ReportSkippedPart(kTestName, "lift half",
+                              "dxil.dll not found (" + vr.error +
+                                  "): the lift half is checked by inspection only");
             validator_warned = true;
         }
         validator_available = false;
@@ -1444,10 +1467,11 @@ Outcome CheckCapabilities(Adapter& adapter, const Case& info,
         const uint32_t device_model = static_cast<uint32_t>(model.HighestShaderModel);
         const uint32_t want = module.shader_model_major * 16u + module.shader_model_minor;
         if (device_model < want) {
-            std::cout << "[skip] adapter=\"" << adapter.description << "\" case=" << info.name
-                      << ": the adapter runs shader model " << device_model / 16u << "."
-                      << device_model % 16u << ", the lifted module asks for "
-                      << module.shader_model_major << "." << module.shader_model_minor << "\n";
+            std::ostringstream reason;
+            reason << "the adapter runs shader model " << device_model / 16u << "."
+                   << device_model % 16u << ", the lifted module asks for "
+                   << module.shader_model_major << "." << module.shader_model_minor;
+            ReportSkippedPart(kTestName, CasePart(adapter.description, info.name), reason.str());
             return Outcome::kSkip;
         }
     }
@@ -1455,10 +1479,11 @@ Outcome CheckCapabilities(Adapter& adapter, const Case& info,
     if (SUCCEEDED(adapter.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1,
                                                       sizeof(options1)))) {
         if (options1.WaveLaneCountMin > 32u) {
-            std::cout << "[skip] adapter=\"" << adapter.description << "\" case=" << info.name
-                      << ": the adapter's waves hold at least "
-                      << static_cast<uint32_t>(options1.WaveLaneCountMin)
-                      << " lanes, the module runs 32\n";
+            std::ostringstream reason;
+            reason << "the adapter's waves hold at least "
+                   << static_cast<uint32_t>(options1.WaveLaneCountMin)
+                   << " lanes, the module runs 32";
+            ReportSkippedPart(kTestName, CasePart(adapter.description, info.name), reason.str());
             return Outcome::kSkip;
         }
         // A driver without 64-bit float support answers the f64 case's
@@ -1516,8 +1541,8 @@ int main() {
         }
         adapter.PrintIdentity();
         if (adapter.info_queue == nullptr) {
-            std::cout << "[skip] adapter=\"" << adapter.description
-                      << "\": no debug layer on the device, the runs report the outputs only\n";
+            ReportSkippedPart(kTestName, AdapterPart(adapter.description),
+                              "no debug layer on the device, the runs report the outputs only");
         }
         for (const Case& info : kCases) {
             std::vector<uint8_t> dxbc;
@@ -1537,9 +1562,9 @@ int main() {
                 continue;
             }
             if (!info.live) {
-                std::cout << "[skip] adapter=\"" << adapter.description << "\" case="
-                          << info.name << ": the live dispatch of this case faults the "
-                          << "process inside this host's driver; the lift half covers it\n";
+                ReportSkippedPart(kTestName, CasePart(adapter.description, info.name),
+                                  "the live dispatch of this case faults the process inside "
+                                  "this host's driver; the lift half covers it");
                 ++skips;
                 continue;
             }
@@ -1568,6 +1593,7 @@ int main() {
 
     std::cout << "[test_rdna2_gpu_conformance] live half: " << runs << " ran, " << skips
               << " skipped, " << findings << " findings, " << failures << " failed\n";
+    ReportSkipSummary(kTestName, runs, skips);
     // A live mismatch is a finding the run reports in full (the adapter, the
     // case, the pattern and every differing dword), not a silent pass and not
     // a skipped case. The exit stays 0 so the suite keeps measuring every
@@ -1583,9 +1609,17 @@ int main() {
         free(strict_env);
     }
     if (failures != 0u || (strict && findings != 0u)) return 1;
+    if (!validator_available) {
+        return blackwall::test::ReportSkip(
+            kTestName, "dxil.dll not found: the lifted modules were not validated");
+    }
     if (runs == 0u) {
-        std::cout << "[test_rdna2_gpu_conformance] no adapter ran a dispatch; the lift half "
-                     "is all this host could conformance-check\n";
+        // No adapter ran a live dispatch (no device, or every adapter refused
+        // the lifted modules), so the live half did not run at all.
+        return blackwall::test::ReportSkip(
+            kTestName,
+            "no adapter ran a live dispatch: the lift half is all this host could "
+            "conformance-check");
     }
     return 0;
 }
@@ -1593,8 +1627,7 @@ int main() {
 #else
 
 int main() {
-    std::printf("[test_rdna2_gpu_conformance] SKIPPED: not a Windows host\n");
-    return 0;
+    return blackwall::test::ReportSkip("test_rdna2_gpu_conformance", "not a Windows host");
 }
 
 #endif  // _WIN32

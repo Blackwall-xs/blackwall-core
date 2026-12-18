@@ -30,9 +30,13 @@
 // one and a blob handed straight to the library are each driven as well, and each
 // has to leave a working empty library rather than a failed boot. What the D3D12
 // debug layer stored is drained from ID3D12InfoQueue on both devices and asserted
-// empty.
+// empty. A live half this host cannot run (no D3D12 device, or a device whose
+// widest wave cannot compile a lifted 32-lane module) reports a skip through the
+// CTest skip contract (`tests/skip_report.h`, exit 77) and CTest lists the test
+// as Skipped.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -93,6 +97,22 @@ using blackwall::rdna2::LiftKey;
 using blackwall::rdna2::LiftOptions;
 using blackwall::rdna2::MakeLiftKey;
 using blackwall::rdna2::NativeProgram;
+
+// The reason the last skipped live half gave, so main prints one whole-test
+// skip line that names the reason the part lines named.
+std::string g_last_skip_reason;
+
+// A live half that cannot create its device skips instead of failing.
+#define SX_REQUIRE_DEVICE(call, part)                                              \
+    do {                                                                           \
+        if (!(call)) {                                                             \
+            g_last_skip_reason = "no D3D12 device could be created for the " part  \
+                                 " half on this host";                             \
+            blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", part,\
+                                                g_last_skip_reason);               \
+            return blackwall::test::kSkipReturnCode;                               \
+        }                                                                          \
+    } while (0)
 
 // ---------------------------------------------------------------------------
 // A temporary directory that removes itself, so a run leaves nothing behind.
@@ -1596,7 +1616,7 @@ int TestLivePipelineLibrary() {
 
     // ---- The round trip: one device fills a library, another reloads it ----
     uint64_t device_a = 0;
-    SX_CHECK(CreateLiveDevice(&device_a));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device_a), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device_a, temp.path().c_str()), 0);
     {
         char reported[512] = {};
@@ -1670,7 +1690,7 @@ int TestLivePipelineLibrary() {
 
     // ---- A second device reads the file and gets both states back ----
     uint64_t device_b = 0;
-    SX_CHECK(CreateLiveDevice(&device_b));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device_b), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device_b, temp.path().c_str()), 0);
 
     void* library_b = nullptr;
@@ -1793,7 +1813,7 @@ int TestLivePipelineLibrary() {
     // These are deliberately broken inputs, so the device they run on is a third
     // one whose queue is reported rather than asserted.
     uint64_t device_c = 0;
-    SX_CHECK(CreateLiveDevice(&device_c));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device_c), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device_c, temp.path().c_str()), 0);
     {
         std::vector<uint8_t> file_bytes;
@@ -2067,7 +2087,7 @@ int TestLivePsoBlobCache() {
     // ---- The first run: two states compiled, two blobs written ----
     {
         uint64_t device = 0;
-        SX_CHECK(CreateLiveDevice(&device));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
         uint64_t graphics_root = 0;
         uint64_t compute_root = 0;
@@ -2095,7 +2115,7 @@ int TestLivePsoBlobCache() {
     // ---- The second run: the same two states, answered by their blobs ----
     {
         uint64_t device = 0;
-        SX_CHECK(CreateLiveDevice(&device));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
         uint64_t graphics_root = 0;
         uint64_t compute_root = 0;
@@ -2164,7 +2184,7 @@ int TestLivePsoBlobCache() {
             }
         }
         uint64_t device = 0;
-        SX_CHECK(CreateLiveDevice(&device));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
         uint64_t graphics_root = 0;
         uint64_t compute_root = 0;
@@ -2224,7 +2244,7 @@ int TestLivePsoEviction() {
                                     DXGI_FORMAT_R16G16B16A16_UNORM,
                                     DXGI_FORMAT_R32G32B32A32_FLOAT};
     uint64_t device = 0;
-    SX_CHECK(CreateLiveDevice(&device));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
     uint64_t graphics_root = 0;
     uint64_t compute_root = 0;
@@ -2271,7 +2291,7 @@ int TestLivePsoEviction() {
     // ---- A second run rebuilds from the blobs the first one left behind ----
     {
         uint64_t again = 0;
-        SX_CHECK(CreateLiveDevice(&again));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&again), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(again, temp.path().c_str()), 0);
         // The signature handles belong to the device that made them, but the state a
         // blob names is keyed by the signature's bytes, so the second device finds
@@ -2383,7 +2403,7 @@ int TestComPipelineStateFromXdat() {
     SX_CHECK(!blackwall::TranslateXboxShaderToPc(refused_container, refused).ok());
 
     uint64_t device = 0;
-    SX_CHECK(CreateComTestDevice(&device));
+    SX_REQUIRE_DEVICE(CreateComTestDevice(&device), "COM");
     const bool can_compile_lifted = CompilesLiftedModules(device);
     void* guest_device = nullptr;
     const int32_t guest_ok = D3D12XboxCreateGuestDevice(device, &guest_device);
@@ -2442,11 +2462,15 @@ int TestComPipelineStateFromXdat() {
     //    compute state is built from is one the host could not take directly, so a
     //    state built at all is a state built from a lifted module.
     if (!can_compile_lifted) {
-        std::cout << "[test_d3d12_pipeline_library] SKIP the lifted COM state creation: this "
-                     "device answers no 32-lane wave, so it refuses to compile one\n";
+        // The device answers no 32-lane wave, so the lifted COM state creation
+        // is skipped on this host; the rest of the live halves still run.
         CallComObject(guest_device, kGuestRelease);
         SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
-        return 0;
+        g_last_skip_reason =
+            "the lifted COM state creation needs a 32-lane wave this device does not answer";
+        blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "lifted COM state",
+                                           g_last_skip_reason);
+        return blackwall::test::kSkipReturnCode;
     }
 
     // The graphics state a title builds from its own DXBC stages still builds: the
@@ -2608,7 +2632,7 @@ uint4 main(float4 p : SV_Position) : SV_Target0 { return Tex.Load(int3(0, 0, 0))
     // under the guest's own signature are refused before anything compiles,
     // which is the refusal the title saw on every state it asked for.
     uint64_t device = 0;
-    SX_CHECK(CreateComTestDevice(&device));
+    SX_REQUIRE_DEVICE(CreateComTestDevice(&device), "COM");
     void* native_device = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
     SX_REQUIRE(native_device != nullptr);
@@ -2727,19 +2751,25 @@ uint4 main(float4 p : SV_Position) : SV_Target0 { return Tex.Load(int3(0, 0, 0))
 #else
 
 int TestComPipelineStateFromXdat() {
-    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the COM half is skipped\n";
-    return 0;
+    g_last_skip_reason = "no D3D12 on this host, the COM half is skipped";
+    blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "COM half",
+                                       g_last_skip_reason);
+    return blackwall::test::kSkipReturnCode;
 }
 
 int TestGraphicsStateConsoleRuntimeCoverage() {
-    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the console runtime "
-                 "coverage half is skipped\n";
-    return 0;
+    g_last_skip_reason =
+        "no D3D12 on this host, the console runtime coverage half is skipped";
+    blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "console runtime coverage",
+                                       g_last_skip_reason);
+    return blackwall::test::kSkipReturnCode;
 }
 
 int TestLivePipelineLibrary() {
-    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the live half is skipped\n";
-    return 0;
+    g_last_skip_reason = "no D3D12 on this host, the live half is skipped";
+    blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "live half",
+                                       g_last_skip_reason);
+    return blackwall::test::kSkipReturnCode;
 }
 
 #endif  // defined(_WIN32)
@@ -2747,16 +2777,31 @@ int TestLivePipelineLibrary() {
 }  // namespace
 
 int main() {
+    bool skipped = false;
+    const auto note = [&skipped](int rc) -> int {
+        if (rc == blackwall::test::kSkipReturnCode) {
+            skipped = true;
+            return 0;
+        }
+        return rc;
+    };
     if (TestLiftCache() != 0) return 1;
     if (TestF64SoftOpsAndNarrowRmw() != 0) return 1;
     if (TestPerPsoBlobCache() != 0) return 1;
     if (TestPsoResidency() != 0) return 1;
     if (TestPsoCompilerGuard() != 0) return 1;
-    if (TestComPipelineStateFromXdat() != 0) return 1;
-    if (TestGraphicsStateConsoleRuntimeCoverage() != 0) return 1;
-    if (TestLivePipelineLibrary() != 0) return 1;
-    if (TestLivePsoBlobCache() != 0) return 1;
-    if (TestLivePsoEviction() != 0) return 1;
+    if (note(TestComPipelineStateFromXdat()) != 0) return 1;
+    if (note(TestGraphicsStateConsoleRuntimeCoverage()) != 0) return 1;
+    if (note(TestLivePipelineLibrary()) != 0) return 1;
+    if (note(TestLivePsoBlobCache()) != 0) return 1;
+    if (note(TestLivePsoEviction()) != 0) return 1;
+    if (skipped) {
+        return blackwall::test::ReportSkip(
+            "test_d3d12_pipeline_library",
+            g_last_skip_reason.empty()
+                ? "a live half was skipped on this host"
+                : g_last_skip_reason);
+    }
     std::cout << "[test_d3d12_pipeline_library] PASSED\n";
     return 0;
 }

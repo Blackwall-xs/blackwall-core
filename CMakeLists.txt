@@ -867,6 +867,12 @@ blackwall_add_test(test_version tests/test_version.cpp)
 blackwall_enable_warnings(test_version)
 blackwall_add_test(test_x64_prologue_relocator tests/test_x64_prologue_relocator.cpp)
 blackwall_enable_warnings(test_x64_prologue_relocator)
+# Issue #634: the CTest skip contract helper. Device-free: checks the
+# machine-readable skip line, the skipped-part and summary records, and the
+# return code path by re-running itself in a child process.
+blackwall_add_test(test_skip_contract tests/test_skip_contract.cpp)
+blackwall_enable_warnings(test_skip_contract)
+set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
 # Issue #563: the named boot modes, the four profile keys, their precedence and
 # a default interactive boot of the synthetic probe guest.
@@ -2019,6 +2025,19 @@ blackwall_enable_warnings(test_f70_torture_harness)
 # switch. The debug-layer modes skip on a host without Graphics Tools.
 blackwall_add_test(test_f70_validation_matrix tests/test_f70_validation_matrix.cpp)
 target_link_libraries(test_f70_validation_matrix PRIVATE d3d12_xs)
+# Issue #634: the CTest skip contract. Every test that can skip returns exit
+# code 77 from the shared tests/skip_report.h helper and prints one
+# machine-readable skip line; CTest lists those targets as Skipped, not
+# Passed, and the suite still exits 0.
+set_tests_properties(
+    test_bcpack_gpu
+    test_f70_validation_matrix
+    test_f70_torture_harness
+    test_rdna2_gpu_conformance
+    test_d3d12_pipeline_library
+    test_d3d12_xs_linkage
+    PROPERTIES SKIP_RETURN_CODE 77
+)
 # F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the
 # codecs a DirectStorage or audio request decodes. Device-free: structured
 # programs lifted and validated by dxil.dll with the re-lift required to be
