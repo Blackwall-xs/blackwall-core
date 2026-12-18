@@ -26,6 +26,7 @@
 #include "blackwall/runtime/xmem_alloc_hooks.h"
 #include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/ecoqos.h"
+#include "blackwall/input/input_evidence.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -444,6 +445,29 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << blackwall::runtime::kDriverCacheTrimPeriodMs << std::endl;
         }
     }
+
+    // Issue #620: input evidence is opt-in by environment. With
+    // BLACKWALL_INPUT_EVIDENCE set to a path, the run starts from cleared
+    // counters and writes one `blackwall.input-evidence/1` document there when
+    // it returns, with one stats line; unset, the shims record nothing and no
+    // file is written. The child-process boot runs the guest in its own
+    // process, so the counters this process holds stay empty and the document
+    // reports no input there.
+    blackwall::input::InputEvidenceBeginRun();
+    struct InputEvidenceGuard {
+        ~InputEvidenceGuard() {
+            const char* path = std::getenv(blackwall::input::kInputEvidenceSwitchName);
+            if (path == nullptr || path[0] == '\0') return;
+            const blackwall::input::InputEvidenceSnapshot snapshot =
+                blackwall::input::SnapshotInputEvidence();
+            std::string error;
+            if (!blackwall::input::WriteInputEvidenceDocument(path, snapshot, &error)) {
+                std::cerr << "[Blackwall][input-evidence] document not written: " << error << "\n";
+            }
+            std::cout << blackwall::input::FormatInputEvidenceStatsLine(snapshot, path) << std::endl;
+        }
+    } input_evidence_guard;
+    (void)input_evidence_guard;
 
     if (in_process) {
         // N12: the start-up trace is armed before the image is mapped, so the

@@ -347,6 +347,29 @@ The `audio` object may be the `blackwall.av-sync.evidence/1` document of
 and overrun counters against their budgets, and the failures with the clock and
 sample they name; the verifier ignores its extra members.
 
+The `input` object may be the `blackwall.input-evidence/1` document the
+GameInput shim and the runner produce when `BLACKWALL_INPUT_EVIDENCE` names a
+path (issue [#620](https://github.com/Blackwall-xs/blackwall-core/issues/620),
+`include/blackwall/input/input_evidence.h`, `src/runtime/input_evidence.cpp`;
+switch in [ENV_SWITCHES.md](ENV_SWITCHES.md)). It carries `present` (true when
+any of the shim's three virtual devices was connected during the run, so a
+title that read nothing still reports input evidence when its device layer
+existed, and a run with no device reports false), `counts` per input kind
+(`devices_connected`, `polls`, `readings`, `changes`, `disconnects`) and their
+`totals`, a bounded ring of the most recent state-change events
+(`change_events`: `kind`, `sequence`, `detail`, and the presented frame index
+at the read and at the first poll after it, `read_frame` and `consumer_frame`,
+the latter `null` until observed), the change-to-consumer latency samples in
+presented frames (`latency_samples` and `latency_sample_count`, an empty array
+and zero when no change occurred), and `high_water` marks (`presented_frames`,
+`changes_recorded`, `events_in_ring`, `ring_capacity`, `max_latency_frames`).
+The frame index is the shared present counter the present path publishes, so a
+run that presented no frame stamps its change events at frame 0. The verifier
+ignores the document's extra members, so the document works as the record's
+`input` member. The record is produced on the in-process boot path; in the
+child-process boot the guest runs in its own process, so the document reports
+no input there.
+
 **The performance budget tiers.** `tier` names one of the two generic
 performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
 rung thresholds are defined by issue
@@ -393,7 +416,7 @@ One JSON object per title run, on one host:
 | `tier` | string | The selected generic budget tier: `30fps` or `60fps`; an unknown tier id is refused |
 | `boot_report` | object | The boot report under `blackwall.boot-report/1`, carrying `schema`, `exit_class`, `frames_presented`, `device_lost` and `fault` (`null`, an empty string or absent when no fault was recorded) |
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
-| `input` | object | `present`: whether input evidence was recorded |
+| `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded |
 | `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run |
 
