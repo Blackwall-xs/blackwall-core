@@ -212,9 +212,24 @@ std::vector<std::string> ReadableFrameTimeRow(const std::string& text) {
             const size_t rule_end = text.find('\n', row_pos);
             row_pos = rule_end == std::string::npos ? text.size() : rule_end + 1;
             const size_t row_end = text.find('\n', row_pos);
-            row = SplitCells(text.substr(
+            const std::vector<std::string> cells = SplitCells(text.substr(
                 row_pos,
                 row_end == std::string::npos ? std::string::npos : row_end - row_pos));
+            // The adapter cell can hold a space ("frame log"): everything
+            // before the eight numeric columns is the adapter name.
+            if (cells.size() >= 9) {
+                std::string adapter;
+                for (size_t index = 0; index + 8 < cells.size(); ++index) {
+                    if (!adapter.empty()) {
+                        adapter += ' ';
+                    }
+                    adapter += cells[index];
+                }
+                row.push_back(adapter);
+                for (size_t index = cells.size() - 8; index < cells.size(); ++index) {
+                    row.push_back(cells[index]);
+                }
+            }
             break;
         }
         if (end == std::string::npos) {
