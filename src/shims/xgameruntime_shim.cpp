@@ -3,6 +3,7 @@
 
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/gdk/xgameruntime_abi.h"
+#include "blackwall/kernel/guest_virtual_query.h"
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/runtime/av_trace.h"
@@ -2321,13 +2322,17 @@ void* XMemVirtualAlloc(
                               MEM_RESERVE | kMemReservePlaceholder, PAGE_NOACCESS, nullptr, 0);
                 if (p) {
                     // Issue #310: this reservation is the per-thread allocator
-                    // window the diagnostic tracks.
+                    // window the diagnostic tracks. Issue #697: the reservation
+                    // changed the region a query reports, so the permission
+                    // epoch moves with it.
+                    blackwall::console_insn::InvalidatePermissionCache();
                     RegisterAllocatorWindow(p, size64k);
                     return p;
                 }
             }
             void* p = VirtualAlloc(nullptr, size64k, MEM_RESERVE, PAGE_NOACCESS);
             if (p) {
+                blackwall::console_insn::InvalidatePermissionCache();
                 RecordConsoleReservation(p, size64k);
                 RegisterAllocatorWindow(p, size64k);
                 return p;
@@ -2364,6 +2369,11 @@ void* XMemVirtualAlloc(
         if (result != nullptr && console_placeholder_split) {
             RecordConsoleReservation(result, size);
         }
+        if (result != nullptr) {
+            // Issue #697: a fresh commit or a protection change reshapes the
+            // region a query reports, so the permission epoch moves with it.
+            blackwall::console_insn::InvalidatePermissionCache();
+        }
         if (!result) {
             const DWORD err = GetLastError();
             char line[256];
@@ -2393,7 +2403,10 @@ void* XMemVirtualAlloc(
         }
         VirtualFree(probe, 0, MEM_RELEASE);
         const uintptr_t aligned = (reinterpret_cast<uintptr_t>(probe) + page - 1) & ~(page - 1);
-        if (void* p = VirtualAlloc(reinterpret_cast<void*>(aligned), size, flAlloc, protect)) return p;
+        if (void* p = VirtualAlloc(reinterpret_cast<void*>(aligned), size, flAlloc, protect)) {
+            blackwall::console_insn::InvalidatePermissionCache();
+            return p;
+        }
         last_err = GetLastError();
     }
     {
@@ -2430,7 +2443,12 @@ bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
     if (flFree & MEM_RELEASE) {
         ReleaseAllocatorWindow(address);
     }
-    return VirtualFree(address, flFree == MEM_RELEASE ? 0 : size, flFree) != 0;
+    const bool freed = VirtualFree(address, flFree == MEM_RELEASE ? 0 : size, flFree) != 0;
+    if (freed) {
+        // Issue #697: the unmap or decommit reshaped the range a query reports.
+        blackwall::console_insn::InvalidatePermissionCache();
+    }
+    return freed;
 #else
     (void)size;
     (void)freeType;
@@ -2789,21 +2807,31 @@ void* XMemMapPhysicalPages(
 
     if (!pPageArray) {
         // Unmap requested range
-        std::lock_guard<std::mutex> lock(tbl.mutex);
-        auto it = tbl.mapped_views.find(base);
-        if (it != tbl.mapped_views.end()) {
+        bool unmapped = false;
+        {
+            std::lock_guard<std::mutex> lock(tbl.mutex);
+            auto it = tbl.mapped_views.find(base);
+            if (it != tbl.mapped_views.end()) {
 #if defined(_WIN32)
-            if (it->second.placeholder_view && GetXMemWin32Ext().unmap_view2) {
-                constexpr ULONG kMemPreservePlaceholder = 0x00000002u;
-                GetXMemWin32Ext().unmap_view2(GetCurrentProcess(), lpAddress, kMemPreservePlaceholder);
-            } else if (it->second.plain_commit) {
-                // The range was committed piece by piece by this module (a
-                // console page-pool reservation); return the commit charge to
-                // the host now that the title has unmapped the pages.
-                VirtualFree(lpAddress, it->second.pages * kXMemPageSize, MEM_DECOMMIT);
-            }
+                if (it->second.placeholder_view && GetXMemWin32Ext().unmap_view2) {
+                    constexpr ULONG kMemPreservePlaceholder = 0x00000002u;
+                    GetXMemWin32Ext().unmap_view2(GetCurrentProcess(), lpAddress,
+                                                  kMemPreservePlaceholder);
+                } else if (it->second.plain_commit) {
+                    // The range was committed piece by piece by this module (a
+                    // console page-pool reservation); return the commit charge to
+                    // the host now that the title has unmapped the pages.
+                    VirtualFree(lpAddress, it->second.pages * kXMemPageSize, MEM_DECOMMIT);
+                }
 #endif
-            tbl.mapped_views.erase(it);
+                tbl.mapped_views.erase(it);
+                unmapped = true;
+            }
+        }
+        // Issue #697: the unmap put the range back to reserved (or decommitted)
+        // inside the host, so the permission epoch moves with it.
+        if (unmapped) {
+            blackwall::console_insn::InvalidatePermissionCache();
         }
         return lpAddress;
     }
@@ -2870,7 +2898,8 @@ void* XMemMapPhysicalPages(
                     all_ok = false;
                     break;
                 }
-                VirtualFree(target, run_bytes, MEM_RELEASE | kMemPreservePlaceholder);
+                const BOOL split = VirtualFree(target, run_bytes,
+                                               MEM_RELEASE | kMemPreservePlaceholder);
                 void* view = ext.map_view3(
                     first.section->handle,
                     GetCurrentProcess(),
@@ -2882,9 +2911,20 @@ void* XMemMapPhysicalPages(
                     nullptr,
                     0);
                 if (view != target) {
+                    // Issue #697: a split that succeeded reshaped the
+                    // placeholder even though the replacement failed, so the
+                    // permission epoch moves before this run gives up.
+                    if (split != 0) {
+                        blackwall::console_insn::InvalidatePermissionCache();
+                    }
                     all_ok = false;
                     break;
                 }
+                // Issue #697: this run's placeholder was released and replaced
+                // by a real view. Bump as soon as the host change lands, so a
+                // failure on a later run cannot skip the bump (mapped_placeholder
+                // ends false on that path and can no longer gate it).
+                blackwall::console_insn::InvalidatePermissionCache();
                 i += run;
             }
             mapped_placeholder = all_ok;
@@ -2937,10 +2977,15 @@ void* XMemMapPhysicalPages(
                             walk.AllocationBase == reinterpret_cast<void*>(cursor) &&
                             walk.RegionSize == commit_bytes) {
                             if (VirtualFree(walk.AllocationBase, 0, MEM_RELEASE) != 0) {
+                                // Issue #697: the release reshaped the range
+                                // even when the replacement below is refused,
+                                // so the epoch moves with the host release.
+                                blackwall::console_insn::InvalidatePermissionCache();
                                 void* replaced = VirtualAlloc(
                                     reinterpret_cast<void*>(cursor), commit_bytes,
                                     MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
                                 if (replaced != nullptr) {
+                                    blackwall::console_insn::InvalidatePermissionCache();
                                     committed_plain = true;
                                     cursor = stop;
                                     continue;
@@ -2965,6 +3010,11 @@ void* XMemMapPhysicalPages(
                         all_ok = false;
                         break;
                     }
+                    // Issue #697: the block just became committed. Bump here
+                    // rather than after the loop, so a later block's failure
+                    // and early return cannot leave the cache holding the
+                    // pre-commit region.
+                    blackwall::console_insn::InvalidatePermissionCache();
                     committed_plain = true;
                 } else if (walk.State != MEM_COMMIT) {
                     all_ok = false;
@@ -2983,11 +3033,8 @@ void* XMemMapPhysicalPages(
                 return nullptr;
             }
             // The pages just committed are new to the VEH emulator, so its
-            // cached permissions are stale: invalidate the cache like
-            // XMemVirtualAlloc does for the same reason.
-            if (committed_plain) {
-                blackwall::console_insn::InvalidatePermissionCache();
-            }
+            // cached permissions are stale. Each successful commit above
+            // already moved the permission epoch (Issue #697).
             if (committed_plain && TraceEnabled()) {
                 char line[160] = {};
                 std::snprintf(line, sizeof(line),
@@ -3000,6 +3047,9 @@ void* XMemMapPhysicalPages(
         }
     }
 #endif
+
+    // Issue #697: each successful placeholder replacement above moved the
+    // permission epoch as soon as the host change landed.
 
     if (TraceEnabled()) {
         MEMORY_BASIC_INFORMATION probe{};
@@ -3056,14 +3106,31 @@ int32_t XMemVirtualQuery(
     std::memset(lpBuffer, 0, sizeof(*lpBuffer));
 #if defined(_WIN32)
     HANDLE proc = hProcess ? static_cast<HANDLE>(hProcess) : GetCurrentProcess();
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQueryEx(proc, lpAddress, &mbi, sizeof(mbi)) == 0) {
+    // Issue #697: the guest memory query runs in front of the process region
+    // cache, with the address space handle as the cache ctx so one cache never
+    // answers one address space with another's region. The cache drops every
+    // slot when the permission epoch moves, so a map, unmap or protection
+    // change invalidates it before the next answer.
+    blackwall::VirtualRegionInfo region;
+    if (!blackwall::QueryGuestAddressSpace(proc, reinterpret_cast<uintptr_t>(lpAddress),
+                                           &region)
+             .ok()) {
         return 0;
     }
     static_assert(sizeof(MEMORY_BASIC_INFORMATION) == 48, "x64 MEMORY_BASIC_INFORMATION is 48 bytes");
-    std::memcpy(lpBuffer, &mbi, sizeof(mbi));
+    lpBuffer->BaseAddress = reinterpret_cast<void*>(region.base_address);
+    lpBuffer->AllocationBase = reinterpret_cast<void*>(region.allocation_base);
+    lpBuffer->AllocationProtect = region.allocation_protect;
+    // The PartitionId comes from the host MBI the cached region was read from;
+    // Reserved0 is the host struct's padding, zero on a client host.
+    lpBuffer->PartitionId = region.partition_id;
+    lpBuffer->Reserved0 = 0;
+    lpBuffer->RegionSize = static_cast<size_t>(region.region_size);
+    lpBuffer->State = region.state;
+    lpBuffer->Protect = region.protect;
+    lpBuffer->Type = region.type;
     constexpr uint64_t kXMemFlagsGraphics = 3ull;
-    lpBuffer->XMemFlags = (mbi.State == MEM_COMMIT) ? kXMemFlagsGraphics : 0ull;
+    lpBuffer->XMemFlags = (region.state == MEM_COMMIT) ? kXMemFlagsGraphics : 0ull;
     lpBuffer->TagCode = 0;
     return 1;
 #else
@@ -3135,7 +3202,12 @@ int32_t XMemUnmapPhysicalPages(void* lpVirtualAddress, size_t numberOfPages) {
         return 0;
     }
 #if defined(_WIN32)
-    return VirtualFree(lpVirtualAddress, 0, MEM_RELEASE) ? 1 : 0;
+    const bool freed = VirtualFree(lpVirtualAddress, 0, MEM_RELEASE) != 0;
+    if (freed) {
+        // Issue #697: the released range no longer answers as committed.
+        blackwall::console_insn::InvalidatePermissionCache();
+    }
+    return freed ? 1 : 0;
 #else
     return 0;
 #endif

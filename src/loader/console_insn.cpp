@@ -3,7 +3,7 @@
 
 #include "blackwall/loader/console_insn.h"
 #include "blackwall/core/memory_hotspots.h"
-#include "blackwall/kernel/xmem_region_cache.h"
+#include "blackwall/kernel/guest_virtual_query.h"
 
 #include <algorithm>
 #include <atomic>
@@ -66,12 +66,12 @@ constexpr size_t kClzeroBatchDefault = 2u * 1024u * 1024u;
 constexpr size_t kClzeroBatchCeiling = 2u * 1024u * 1024u * 1024u;
 std::atomic<size_t> g_clzero_batch_limit{kClzeroBatchDefault};
 
-// F75 (#221): the generation the thread-local permission caches were filled
-// at. Every VirtualAlloc/VirtualProtect/VirtualFree the title routes through
-// the HLE hooks - and every protection change the kernel memory manager makes
-// itself - bumps it, so a cached "writable" answer cannot outlive the
-// protection that backed it.
-std::atomic<uint64_t> g_permission_epoch{1};
+// F75 (#221): the permission epoch every VirtualAlloc/VirtualProtect/VirtualFree
+// the title routes through the HLE hooks - and every protection change the
+// kernel memory manager makes itself - bumps lives in
+// kernel/guest_virtual_query.h, so the VEH cache and the guest memory query
+// cache observe one counter across every module of the process. These two
+// counters record how the VEH cache answered its permission questions.
 std::atomic<uint64_t> g_permission_cache_hits{0};
 std::atomic<uint64_t> g_permission_cache_misses{0};
 
@@ -332,42 +332,64 @@ std::optional<uint64_t> FlushTarget(const uint8_t* code, size_t avail,
 
 // F75 (#221): one region's commit/protection answer, as VirtualQuery reports
 // it, kept per thread so a tight CLZERO loop stopped by the VEH emulator does
-// not pay a kernel round-trip per 64-byte line. Issue #404 widens the single
-// slot to the bounded 16-slot XMemCommittedRegionCache: a thread that alternates
-// between several regions hits one of the 16 cached answers instead of querying
-// every line. The cached answers are used only while the permission epoch is
-// unchanged; the HLE VirtualAlloc / VirtualProtect / VirtualFree hooks and the
-// kernel memory manager bump the epoch whenever a page's protection or mapping
-// moves under it, and a lookup in the new epoch drops every slot.
-using PermissionRegion = XMemRegionInfo;
-thread_local XMemCommittedRegionCache t_permission_cache{};
+// not pay a kernel round-trip per 64-byte line. Issue #697 wires the bounded
+// 16-slot VirtualQueryRegionCache in front of the query: a thread that
+// alternates between several regions hits one of the 16 cached answers instead
+// of querying every line, and the least-recently-used slot is evicted past 16.
+// The cache is thread-local, so it is also its own lock scope: no other thread
+// reaches it, and the cache's caller-locked contract is met by construction.
+// LockedVirtualQueryCache compares the process-wide permission epoch under its
+// lock before every query and drops every slot when the epoch moved, so a
+// cached answer cannot outlive a map, unmap or protection change.
+struct PermissionRegion {
+    uintptr_t base = 0;
+    uintptr_t end = 0;  // exclusive
+    bool committed = false;
+    bool readable = false;
+    bool writable = false;
+};
 
-bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
-    const uint64_t epoch = g_permission_epoch.load(std::memory_order_acquire);
-    PermissionRegion region;
-    if (t_permission_cache.Lookup(va, epoch, region)) {
-        g_permission_cache_hits.fetch_add(1, std::memory_order_relaxed);
-        *out = region;
-        return true;
-    }
+Status VehPermissionBackend(void* /*ctx*/, uintptr_t va, VirtualRegionInfo* out) {
     MEMORY_BASIC_INFORMATION mbi{};
-    SIZE_T queried = 0;
     {
         MemoryStallTimer timer(MemoryStallKind::VirtualQuery);
-        queried = VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi));
+        if (VirtualQuery(reinterpret_cast<const void*>(va), &mbi, sizeof(mbi)) == 0) {
+            return Status::Error(StatusCode::NotFound, "VirtualQuery found no region");
+        }
     }
-    if (queried == 0) {
+    out->base_address = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    out->region_size = static_cast<size_t>(mbi.RegionSize);
+    out->state = mbi.State;
+    out->protect = mbi.Protect;
+    out->type = mbi.Type;
+    out->allocation_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    out->allocation_protect = mbi.AllocationProtect;
+    out->partition_id = mbi.PartitionId;
+    return Status::Ok();
+}
+
+// One backend and one address space (the current process, ctx null) per thread.
+thread_local LockedVirtualQueryCache t_permission_cache(&VehPermissionBackend);
+
+bool QueryRegionPermissions(uintptr_t va, PermissionRegion* out) {
+    VirtualRegionInfo info;
+    bool hit = false;
+    if (!t_permission_cache.Query(nullptr, va, &info, &hit).ok()) {
         return false;
     }
-    region.base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-    region.end = region.base + mbi.RegionSize;
-    region.committed = (mbi.State == MEM_COMMIT);
-    const bool guarded = (mbi.Protect & PAGE_GUARD) != 0;
-    region.readable = region.committed && !guarded && (mbi.Protect & PAGE_NOACCESS) == 0;
+    if (hit) {
+        g_permission_cache_hits.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_permission_cache_misses.fetch_add(1, std::memory_order_relaxed);
+    }
+    PermissionRegion region;
+    region.base = info.base_address;
+    region.end = info.base_address + info.region_size;
+    region.committed = (info.state == MEM_COMMIT);
+    const bool guarded = (info.protect & PAGE_GUARD) != 0;
+    region.readable = region.committed && !guarded && (info.protect & PAGE_NOACCESS) == 0;
     region.writable = region.committed && !guarded &&
-                      (mbi.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
-    t_permission_cache.Store(epoch, region);
-    g_permission_cache_misses.fetch_add(1, std::memory_order_relaxed);
+                      (info.protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) != 0;
     *out = region;
     return true;
 }
@@ -939,11 +961,11 @@ size_t ClzeroBatchLimit() {
 }
 
 void InvalidatePermissionCache() {
-#if defined(_WIN32)
-    g_permission_epoch.fetch_add(1, std::memory_order_acq_rel);
-#else
-    // Nothing is cached where there is no VirtualQuery to answer it.
-#endif
+    // The epoch is process-wide, so one bump is seen by the VEH cache of every
+    // thread and by the guest memory query cache in every shim module. On a
+    // host with no VirtualQuery to answer it nothing holds a slot, and the
+    // bump costs one atomic increment.
+    BumpGuestPermissionEpoch();
 }
 
 uint64_t PermissionCacheHits() {
