@@ -334,6 +334,33 @@ int main() {
     }
 
     // ------------------------------------------------------------------
+    // SIB with no base: mod=0, rm=4, SIB base=5 carries a disp32.
+    // mov rax, [0x10]  (48 8B 04 25 10 00 00 00) is 8 bytes, absolute form,
+    // so the disp32 is copied unchanged and not relocated.
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0x48, 0x8B, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 8, kSrcVa, kTrampolineVa, 8,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 8 && o.size() == 8 + 6 + 8);
+        for (size_t i = 0; i < 8; ++i) {
+            SX_REQUIRE(o[i] == code[i]);
+        }
+    }
+    {
+        // jmp [0x10]  (FF 24 25 10 00 00 00) is 7 bytes.
+        const uint8_t code[] = {0xFF, 0x24, 0x25, 0x10, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 7, kSrcVa, kTrampolineVa, 7,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 7 && o.size() == 7 + 6 + 8);
+        for (size_t i = 0; i < 7; ++i) {
+            SX_REQUIRE(o[i] == code[i]);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // C7: mov dword [rip+disp32], imm32  (C7 05 <disp32> <imm32>)
     // ------------------------------------------------------------------
     {
@@ -347,7 +374,8 @@ int main() {
     }
 
     // ------------------------------------------------------------------
-    // 0F 1F multi-byte NOP with ModRM (0F 1F 00 = nop [rax])
+    // 0F 1F multi-byte NOP with ModRM: 0F 1F 00 = nop [rax] (3 bytes) and
+    // 0F 1F 44 00 00 = nop [rax+rax*1+0] (5 bytes, ModRM + SIB + disp8).
     // ------------------------------------------------------------------
     {
         const uint8_t code[] = {0x0F, 0x1F, 0x00};
@@ -356,28 +384,116 @@ int main() {
                                        &o, &s).ok());
         SX_REQUIRE(s == 3 && o.size() == 3 + 6 + 8);
     }
+    {
+        const uint8_t code[] = {0x0F, 0x1F, 0x44, 0x00, 0x00};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 5, kSrcVa, kTrampolineVa, 5,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 5 && o.size() == 5 + 6 + 8);
+        for (size_t i = 0; i < 5; ++i) {
+            SX_REQUIRE(o[i] == code[i]);
+        }
+    }
 
     // ------------------------------------------------------------------
-    // endbr64 (F3 0F 1E FB) -> NotImplemented (no decoder entry)
+    // endbr32 (F3 0F 1E FB) and endbr64 (F3 0F 1E FA) -> NotImplemented.
     // ------------------------------------------------------------------
     {
-        const uint8_t code[] = {0xF3, 0x0F, 0x1E, 0xFB};
+        const uint8_t endbr32[] = {0xF3, 0x0F, 0x1E, 0xFB};
         std::vector<uint8_t> o; size_t s = 0;
-        SX_REQUIRE(!RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 4,
+        SX_REQUIRE(!RelocateX64Prologue(endbr32, 4, kSrcVa, kTrampolineVa, 4,
+                                        &o, &s).ok());
+    }
+    {
+        const uint8_t endbr64[] = {0xF3, 0x0F, 0x1E, 0xFA};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(!RelocateX64Prologue(endbr64, 4, kSrcVa, kTrampolineVa, 4,
                                         &o, &s).ok());
     }
 
     // ------------------------------------------------------------------
-    // REX.W B8 + imm64: mov rax, imm64  (48 B8 <imm64>)
+    // mov imm forms: B8 imm32 (5 bytes), REX.B B8 imm32 (6 bytes), and the
+    // 0x66-prefixed imm16 form (66 B8 imm16, 4 bytes).
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0xB8, 0x78, 0x56, 0x34, 0x12};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 5, kSrcVa, kTrampolineVa, 5,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 5 && o.size() == 5 + 6 + 8);
+    }
+    {
+        const uint8_t code[] = {0x41, 0xB8, 0x78, 0x56, 0x34, 0x12};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 6, kSrcVa, kTrampolineVa, 6,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 6 && o.size() == 6 + 6 + 8);
+    }
+    {
+        const uint8_t code[] = {0x66, 0xB8, 0x34, 0x12};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 4,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 4 && o.size() == 4 + 6 + 8);
+    }
+
+    // ------------------------------------------------------------------
+    // REX.W B8 + imm64: mov rax, imm64 (48 B8 <imm64>) fails closed with
+    // NotImplemented and leaves both output parameters untouched.
     // ------------------------------------------------------------------
     {
         const uint8_t code[] = {0x48, 0xB8, 0x78, 0x56, 0x34, 0x12,
                                 0x00, 0x00, 0x00, 0x00};
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code, 10, kSrcVa, kTrampolineVa, 6,
+                                              &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.code == StatusCode::NotImplemented);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
+    }
+
+    // ------------------------------------------------------------------
+    // 0x66 operand-size prefix narrows the 32-bit immediates to 16 bits:
+    // 66 81 /5 imm16 (5 bytes), 66 C7 /0 disp32 imm16 (9 bytes, disp32
+    // relocated), and 48 66 81 /5 imm32 (8 bytes: REX.W overrides 0x66).
+    // ------------------------------------------------------------------
+    {
+        const uint8_t code[] = {0x66, 0x81, 0xEC, 0x34, 0x12};
         std::vector<uint8_t> o; size_t s = 0;
-        SX_REQUIRE(RelocateX64Prologue(code, 10, kSrcVa, kTrampolineVa, 6,
+        SX_REQUIRE(RelocateX64Prologue(code, 5, kSrcVa, kTrampolineVa, 5,
                                        &o, &s).ok());
-        // B8 is decoded as mov r32, imm32; REX.W imm64 is not modeled here.
-        SX_REQUIRE(s == 6 && o.size() == 6 + 6 + 8);
+        SX_REQUIRE(s == 5 && o.size() == 5 + 6 + 8);
+    }
+    {
+        // The trailing 0x90 is the next instruction and must not be swallowed.
+        const uint8_t code[] = {0x66, 0x81, 0xEC, 0x34, 0x12, 0x90};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 6, kSrcVa, kTrampolineVa, 5,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 5 && o.size() == 5 + 6 + 8);
+    }
+    {
+        const uint8_t code[] = {0x66, 0xC7, 0x05, 0x04, 0x00, 0x00, 0x00,
+                                0x78, 0x56};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 9, kSrcVa, kTrampolineVa, 9,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 9 && o.size() == 9 + 6 + 8);
+        SX_REQUIRE(o[0] == 0x66 && o[1] == 0xC7 && o[2] == 0x05);
+        // target = 0x1000 + 9 + 4 = 0x100D; relocated = 0x100D - (0x2000 + 9)
+        // = -0xFFC.
+        SX_REQUIRE(ReadU32(&o[3]) == 0xFFFFF004u);
+        SX_REQUIRE(o[7] == 0x78 && o[8] == 0x56);
+    }
+    {
+        const uint8_t code[] = {0x66, 0x48, 0x81, 0xEC, 0x78, 0x56, 0x34, 0x12};
+        std::vector<uint8_t> o; size_t s = 0;
+        SX_REQUIRE(RelocateX64Prologue(code, 8, kSrcVa, kTrampolineVa, 8,
+                                       &o, &s).ok());
+        SX_REQUIRE(s == 8 && o.size() == 8 + 6 + 8);
     }
 
     // ------------------------------------------------------------------
@@ -420,7 +536,50 @@ int main() {
     }
 
     // ------------------------------------------------------------------
-    // Failure leaves out_trampoline cleared and out_stolen_bytes unwritten.
+    // Truncated ModRM at the exact end of the buffer: the decoder must not
+    // read the ModRM byte past src_len (issue #716 regression, ASan vector).
+    // ------------------------------------------------------------------
+    {
+        std::vector<uint8_t> code = {0x48, 0x89}; // mov, ModRM byte absent
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code.data(), code.size(), kSrcVa,
+                                              kTrampolineVa, 2, &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
+    }
+    {
+        std::vector<uint8_t> code = {0x0F, 0xB6}; // movzx, ModRM byte absent
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code.data(), code.size(), kSrcVa,
+                                              kTrampolineVa, 2, &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
+    }
+    {
+        // SIB byte absent after a ModRM that asks for one: 48 8B 04 (len 3).
+        std::vector<uint8_t> code = {0x48, 0x8B, 0x04};
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code.data(), code.size(), kSrcVa,
+                                              kTrampolineVa, 3, &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
+    }
+
+    // ------------------------------------------------------------------
+    // Failure contract: out_trampoline and out_stolen_bytes keep their
+    // pre-call values on every failure path, single and multi-instruction.
     // ------------------------------------------------------------------
     {
         const uint8_t code[] = {0xCC}; // int3, unsupported
@@ -430,15 +589,48 @@ int main() {
         const Status st = RelocateX64Prologue(code, 1, kSrcVa, kTrampolineVa, 1,
                                               &o, &s);
         SX_REQUIRE(!st.ok());
-        SX_REQUIRE(o.empty());
+        SX_REQUIRE(st.code == StatusCode::NotImplemented);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
     }
     {
         const uint8_t code[] = {0x48, 0x8D, 0x05, 0xF9}; // truncated lea
-        std::vector<uint8_t> o; size_t s = 0;
-        const Status st = RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 7,
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code, 4, kSrcVa, kTrampolineVa, 4,
                                               &o, &s);
         SX_REQUIRE(!st.ok());
-        SX_REQUIRE(o.empty());
+        SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
+    }
+    {
+        // 55 CC: push rbp decodes, then int3 fails; the caller vector keeps
+        // its pre-call bytes instead of holding the 0x55 from the first insn.
+        const uint8_t code[] = {0x55, 0xCC, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code, 8, kSrcVa, kTrampolineVa, 8,
+                                              &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.code == StatusCode::NotImplemented);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
+    }
+    {
+        // 55 EB 04: push rbp decodes, then a short branch fails.
+        const uint8_t code[] = {0x55, 0xEB, 0x04, 0x90, 0x90, 0x90, 0x90, 0x90};
+        std::vector<uint8_t> pre = {0xAA, 0xBB};
+        std::vector<uint8_t> o = pre;
+        size_t s = 0x55;
+        const Status st = RelocateX64Prologue(code, 8, kSrcVa, kTrampolineVa, 8,
+                                              &o, &s);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.code == StatusCode::InvalidArgument);
+        SX_REQUIRE(o == pre);
+        SX_REQUIRE(s == 0x55);
     }
 
     std::cout << "[test_x64_prologue_relocator] PASSED\n";
