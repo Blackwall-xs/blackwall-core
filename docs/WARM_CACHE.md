@@ -73,6 +73,7 @@ Each warm start logs one summary line before any translation:
 
 ```
 blackwall prepare-shaders <book_dir> [--verify] [--workers N] [--wait-ms N] [--dry-run]
+                          [--coverage-json PATH] [--hotset PATH]
 ```
 
 The subcommand is the pre-run stage a future launcher can call without
@@ -167,6 +168,61 @@ document `blackwall.warm-cache-coverage/1` names:
 `FormatWarmCacheCoverageJson` of the verified manifest coverage to `<path>`
 beside the manifest, and prints one coverage summary line
 (`coverage=NN% (hit/recorded states, missing, corrupt, blob bytes)`).
+
+### Drawn hot set coverage
+
+Issue #654. Manifest coverage alone can report a high hit rate while the states
+the last run actually drew with are missing or corrupt. `ComputeHotsetCoverage`
+(declared in `include/blackwall/gpu/warm_manifest.h`) is pure: it takes the
+`WarmCacheCoverageReport` and the `HotsetEntry` list read from
+`drawn-pipelines.txt` (`LoadDrawnHotsetFile` in
+`include/blackwall/gpu/drawn_pso_hotset.h`) and answers which drawn states are
+backed by a hit. The report carries its own per-state validity
+(`WarmCacheCoverageReport::states`, one key and `WarmCacheStateStatus` per
+manifest pipeline record) so the coverage counts and the hot set intersection
+are made from the same judgement.
+
+`HotsetCoverageReport` carries the schema
+`blackwall.warm-cache-hotset-coverage/1`:
+
+- `drawn_states` - distinct non-zero hashes in the hot set. A repeated line is
+  one state and a zero hash is not a state.
+- `covered_drawn_states` - drawn states whose recorded state is a hit.
+- `uncovered_drawn_states` - `drawn_states - covered_drawn_states`.
+- `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states` - the
+  uncovered drawn states split by why: the hash is absent from the manifest,
+  the recorded state is corrupt, or the recorded state is missing a blob. A
+  hash with several manifest records is judged by its best record (hit over
+  corrupt over miss).
+- `coverage_pct` - `covered_drawn_states / drawn_states` as a percentage, zero
+  when nothing was drawn.
+- `uncovered_hashes` - up to 64 uncovered hashes, ascending, as sixteen
+  lower-case hex digits. The list is bounded so a large hot set cannot grow the
+  report without limit; the counts still cover every drawn state.
+
+`FormatHotsetCoverageJson` renders the standalone document. The coverage
+document carries the same fields as an additive `hotset_coverage` member when
+`FormatWarmCacheCoverageJson` is given a hot set report, and omits the member
+when no hot set was measured.
+
+`prepare-shaders` measures the hot set coverage over
+`<book_dir>/drawn-pipelines.txt` when that file is present, and `--hotset
+<path>` names a hot set path explicitly (a named path that cannot be read is
+an error, exit 1). When a hot set is measured the command prints one extra line:
+
+```
+[prepare-shaders] hotset-coverage=NN% (covered/drawn drawn states, uncovered, unparsed lines)
+```
+
+A fixture cache, manifest, blob table and hot set live under
+`tests/fixtures/warm-cache/`. `tests/test_warm_cache_coverage.cpp`
+materialises the fixture (the blob table becomes the `.bin` files the manifest
+names, so no binary file is tracked) and asserts the hand-computed floor: 4
+recorded states, 4 hits, 4 drawn states, 3 covered, 75%, with the one absent
+hash uncovered. One corrupt blob lowers the drawn coverage to 50% and names
+the corrupt hash, and a missing blob does the same through the missing count.
+The same unit test runs in CI, so a regression in manifest parsing fails the
+build.
 
 ## Translator identity, cache retirement and ownership
 
