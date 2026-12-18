@@ -214,6 +214,7 @@ add_library(blackwall_core STATIC
     src/runtime/boot_trace.cpp
     src/runtime/av_trace.cpp
     src/runtime/title_profile.cpp
+    src/runtime/save_roots.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
@@ -1047,6 +1048,7 @@ blackwall_enable_warnings_for_source(src/runtime/diagnose_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/settings_catalog.cpp)
+blackwall_enable_warnings_for_source(src/runtime/save_roots.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and
@@ -1175,6 +1177,11 @@ target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
 blackwall_add_test(test_xgamesave_persistence tests/test_xgamesave_persistence.cpp)
 target_link_libraries(test_xgamesave_persistence PRIVATE xgameruntime)
 blackwall_enable_warnings(test_xgamesave_persistence)
+# Issue #623: durable per-user save and PLS roots, one-time legacy migration
+# and filesystem-backed space figures. Device-free.
+blackwall_add_test(test_save_roots tests/test_save_roots.cpp)
+target_link_libraries(test_save_roots PRIVATE xgameruntime)
+blackwall_enable_warnings(test_save_roots)
 # The console reservation shape is Win32 page management; the Linux CI job
 # exercises the mapping engine host build instead.
 if(WIN32)
@@ -1739,7 +1746,7 @@ set_tests_properties(test_rdna2_cpu_smoke test_rdna2_isa_coverage test_rdna2_cfg
 # unlabelled.
 # Issue #566: the XGameSave persistence test touches only the filesystem, so it
 # carries the cpu label as well.
-set_tests_properties(test_xgamesave_persistence PROPERTIES LABELS "cpu")
+set_tests_properties(test_xgamesave_persistence test_save_roots PROPERTIES LABELS "cpu")
 set_tests_properties(
     test_dxil_lifted_dump
     test_pso_signature_coverage
