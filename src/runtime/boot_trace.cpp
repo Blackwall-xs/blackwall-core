@@ -118,6 +118,14 @@ void CopyInto(char* destination, size_t capacity, const std::string& value) {
     destination[count] = '\0';
 }
 
+void CopyInto(char* destination, size_t capacity, const char* value) {
+    if (capacity == 0) return;
+    size_t count = 0;
+    while (count + 1 < capacity && value[count] != '\0') ++count;
+    std::memcpy(destination, value, count);
+    destination[count] = '\0';
+}
+
 std::string CopyOut(const char* source, size_t capacity) {
     size_t length = 0;
     while (length < capacity && source[length] != '\0') {
@@ -559,6 +567,39 @@ BootTraceSnapshot ReadBootTrace() {
         UnlockShared(shared);
     }
     return snapshot;
+}
+
+void ReadBootTraceFixed(BootTraceFixedSnapshot* out) {
+    if (out == nullptr) return;
+    *out = BootTraceFixedSnapshot{};
+    out->enabled = BootTraceEnabled();
+    out->files_opened = g_files_opened.load(std::memory_order_relaxed);
+    out->imports_resolved = g_imports_resolved.load(std::memory_order_relaxed);
+    out->calls = CallCount();
+    std::unique_lock<std::mutex> lock(g_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        out->readable = false;
+        return;
+    }
+    CopyInto(out->last_file, sizeof(out->last_file), g_last_file);
+    CopyInto(out->last_file_status, sizeof(out->last_file_status), g_last_file_status);
+    CopyInto(out->last_import, sizeof(out->last_import), g_last_import);
+    CopyInto(out->last_import_route, sizeof(out->last_import_route), g_last_import_route);
+    const uint32_t last_id = LastCallId();
+    if (last_id != 0 && static_cast<size_t>(last_id) <= g_call_names.size()) {
+        CopyInto(out->last_call, sizeof(out->last_call), g_call_names[last_id - 1]);
+    }
+    SharedTrace& shared = *SharedTracePage();
+    LockShared(shared);
+    out->shim_files_opened = shared.shim_files_opened;
+    out->delay_loads_resolved = shared.delay_loads_resolved;
+    CopyInto(out->last_shim_file, sizeof(out->last_shim_file), shared.shim_file);
+    CopyInto(out->last_shim_file_status, sizeof(out->last_shim_file_status),
+             shared.shim_file_status);
+    CopyInto(out->last_delay_load, sizeof(out->last_delay_load), shared.delay_load);
+    CopyInto(out->last_delay_load_status, sizeof(out->last_delay_load_status),
+             shared.delay_load_status);
+    UnlockShared(shared);
 }
 
 std::string FormatBootTrace() {

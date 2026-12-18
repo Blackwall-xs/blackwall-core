@@ -122,6 +122,32 @@ void RecordBootDelayLoad(const std::string& module,
 
 BootTraceSnapshot ReadBootTrace();
 
+// The same fields copied into fixed buffers, for the crash evidence record the
+// fault path writes (issue #624). `ReadBootTraceFixed` allocates nothing and
+// never waits on the recorder's mutex (try_lock, as `ReadBootTrace` does), so
+// a thread that faulted can call it; a mutex the faulting thread holds leaves
+// `readable` false and the counts alone trustworthy.
+struct BootTraceFixedSnapshot {
+    bool enabled = false;
+    bool readable = true;
+    uint64_t files_opened = 0;
+    uint64_t imports_resolved = 0;
+    uint64_t calls = 0;
+    uint64_t shim_files_opened = 0;
+    uint64_t delay_loads_resolved = 0;
+    char last_file[160] = {};
+    char last_file_status[48] = {};
+    char last_import[160] = {};
+    char last_import_route[24] = {};
+    char last_call[160] = {};
+    char last_shim_file[160] = {};
+    char last_shim_file_status[48] = {};
+    char last_delay_load[160] = {};
+    char last_delay_load_status[16] = {};
+};
+
+void ReadBootTraceFixed(BootTraceFixedSnapshot* out);
+
 // The trace as one block of text, for the crash report and for a run that
 // returns. Empty when the trace is off or has recorded nothing.
 std::string FormatBootTrace();

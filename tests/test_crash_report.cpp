@@ -14,6 +14,16 @@
 //     the module the faulting address is in (the child's own image, with its
 //     offset);
 //   * the child dies of the exception rather than swallowing it.
+//
+// Issue #624 adds the crash evidence record and bounded retention:
+//
+//   * the child fault leaves both the minidump and a parseable
+//     `blackwall.crash-evidence/1` record beside it, naming the exception and
+//     the faulting module, with no host path in the record;
+//   * a dump folder the runner cannot write to still prints the text report;
+//   * the retention sweep keeps the newest N synthetic `blackwall-minidump-*`
+//     groups by the stamp in their names and never deletes a foreign file;
+//   * the cap switch reads the documented bounds.
 
 // std::fopen on a fixed temporary path is what this test wants; the "safe"
 // variants would add a second name for the same file and no safety.
@@ -24,7 +34,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <vector>
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -37,6 +49,7 @@
 #endif
 
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/diag_mcp.h"
 
 namespace {
 
@@ -90,10 +103,49 @@ std::string ReadFileText(const std::string& path) {
     return text;
 }
 
+// A fresh directory under the temp folder for one test, named after it and the
+// process so two runs on one host never share files.
+std::string TempDirectory(const char* name) {
+    char base[MAX_PATH] = {};
+    const DWORD len = GetTempPathA(MAX_PATH, base);
+    if (len == 0 || len >= MAX_PATH) {
+        return {};
+    }
+    const std::string dir = std::string(base) + name + "-" + std::to_string(GetCurrentProcessId());
+    CreateDirectoryA(dir.c_str(), nullptr);
+    return dir;
+}
+
+std::vector<std::string> ListFiles(const std::string& dir) {
+    std::vector<std::string> names;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(std::filesystem::path(dir), error), end;
+         !error && it != end; it.increment(error)) {
+        if (it->is_regular_file(error)) {
+            names.push_back(it->path().filename().string());
+        }
+    }
+    return names;
+}
+
+bool WriteSyntheticFile(const std::string& dir, const std::string& name, const char* content) {
+    std::FILE* file = std::fopen((dir + "\\" + name).c_str(), "wb");
+    if (!file) {
+        return false;
+    }
+    std::fputs(content, file);
+    std::fclose(file);
+    return true;
+}
+
 // The child: install the reporter and fault on purpose. The context names the
-// module the faulting address is in so the parent can look for it.
-int RunCrashChild() {
+// module the faulting address is in so the parent can look for it. The dump
+// folder comes from the parent so the artifacts land where it can read them.
+int RunCrashChild(int argc, char** argv) {
     const std::string context = "test child";
+    if (argc > 2) {
+        _putenv_s("BLACKWALL_MINIDUMP_DIR", argv[2]);
+    }
     blackwall::InstallCrashReporter(context);
     if (!blackwall::CrashReporterInstalled()) {
         std::fprintf(stderr, "[crash-report] child could not install the reporter\n");
@@ -131,10 +183,10 @@ void TestInstallIsIdempotent() {
 
 #if defined(_WIN32)
 
-// Runs this executable as a child with `--crash-child`, its stderr on a file,
-// and answers the text the child wrote plus its exit code.
-bool RunChild(const std::string& exe, const std::string& stderr_path, std::string* out_text,
-              DWORD* out_exit_code) {
+// Runs this executable as a child with `--crash-child <dump_dir>`, its stderr on
+// a file, and answers the text the child wrote plus its exit code.
+bool RunChild(const std::string& exe, const std::string& dump_dir, const std::string& stderr_path,
+              std::string* out_text, DWORD* out_exit_code) {
     SECURITY_ATTRIBUTES inheritable = {};
     inheritable.nLength = sizeof(inheritable);
     inheritable.bInheritHandle = TRUE;
@@ -150,7 +202,7 @@ bool RunChild(const std::string& exe, const std::string& stderr_path, std::strin
     si.hStdError = file;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
     PROCESS_INFORMATION pi = {};
-    std::string cmd = "\"" + exe + "\" --crash-child";
+    std::string cmd = "\"" + exe + "\" --crash-child \"" + dump_dir + "\"";
     const BOOL created = CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr,
                                         nullptr, &si, &pi);
     CloseHandle(file);
@@ -172,10 +224,12 @@ void TestChildReport() {
     CHECK(GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0);
     const std::string stderr_path = TempPath("blackwall_crash_report_test.txt");
     CHECK(!stderr_path.empty());
+    const std::string dump_dir = TempDirectory("blackwall_crash_report_test");
+    CHECK(!dump_dir.empty());
 
     std::string text;
     DWORD exit_code = 0;
-    CHECK(RunChild(exe, stderr_path, &text, &exit_code));
+    CHECK(RunChild(exe, dump_dir, stderr_path, &text, &exit_code));
 
     // The exception the child raised is the one this build names.
     CHECK_CONTAINS(text, "[Blackwall][crash] test child");
@@ -194,6 +248,217 @@ void TestChildReport() {
     // access violation it raised.
     CHECK(exit_code == 0xC0000005u);
     std::remove(stderr_path.c_str());
+
+    // Issue #624: the fault path leaves the minidump and a parseable evidence
+    // record beside it, and nothing else.
+    const std::vector<std::string> files = ListFiles(dump_dir);
+    std::string dump_name;
+    std::string evidence_name;
+    for (const std::string& name : files) {
+        if (name.rfind("blackwall-minidump-", 0) == 0 && name.size() > 4 &&
+            name.compare(name.size() - 4, 4, ".dmp") == 0) {
+            dump_name = name;
+        }
+        if (name.rfind("blackwall-crash-evidence-", 0) == 0 && name.size() > 5 &&
+            name.compare(name.size() - 5, 5, ".json") == 0) {
+            evidence_name = name;
+        }
+    }
+    CHECK(files.size() == 2);
+    CHECK(!dump_name.empty());
+    CHECK(!evidence_name.empty());
+    const std::string dump_bytes = ReadFileText(dump_dir + "\\" + dump_name);
+    CHECK(dump_bytes.size() > 32);
+    CHECK(dump_bytes.compare(0, 4, "MDMP") == 0);
+
+    const std::string evidence = ReadFileText(dump_dir + "\\" + evidence_name);
+    CHECK(!evidence.empty());
+    blackwall::diag::Json doc;
+    std::string parse_error;
+    const bool parsed = blackwall::diag::Json::Parse(evidence, &doc, &parse_error);
+    if (!parsed) {
+        std::fprintf(stderr, "[crash-report] evidence record did not parse: %s\n  %s\n",
+                     parse_error.c_str(), evidence.c_str());
+    }
+    CHECK(parsed);
+    const auto object_of = [](const blackwall::diag::Json& object,
+                              const char* key) -> const blackwall::diag::Json* {
+        const blackwall::diag::Json* member = object.Find(key);
+        return member != nullptr && member->type == blackwall::diag::Json::Type::kObject ? member
+                                                                                        : nullptr;
+    };
+    const auto* schema = doc.Find("schema");
+    CHECK(schema != nullptr && schema->type == blackwall::diag::Json::Type::kString &&
+          schema->text == "blackwall.crash-evidence/1");
+    const auto* phase = doc.Find("phase");
+    CHECK(phase != nullptr && phase->text == "unhandled");
+    const auto* exception = object_of(doc, "exception");
+    CHECK(exception != nullptr);
+    if (exception != nullptr) {
+        const auto* code = exception->Find("code");
+        const auto* name = exception->Find("name");
+        CHECK(code != nullptr && code->text == "0xc0000005");
+        CHECK(name != nullptr && name->text == "ACCESS_VIOLATION");
+    }
+    const auto* fault = object_of(doc, "fault");
+    CHECK(fault != nullptr);
+    if (fault != nullptr) {
+        const auto* address_class = fault->Find("address_class");
+        const auto* module = fault->Find("module");
+        const auto* offset = fault->Find("module_offset");
+        CHECK(address_class != nullptr && address_class->text == "host-module");
+        CHECK(module != nullptr && module->text == "test_crash_report.exe");
+        CHECK(offset != nullptr && offset->text.rfind("0x", 0) == 0);
+    }
+    const auto* dump_written = doc.Find("dump_written");
+    CHECK(dump_written != nullptr && dump_written->type == blackwall::diag::Json::Type::kBool &&
+          dump_written->boolean);
+    const auto* frames = doc.Find("frames");
+    CHECK(frames != nullptr && frames->type == blackwall::diag::Json::Type::kArray &&
+          !frames->array.empty());
+    const auto* switches = doc.Find("switches");
+    bool names_the_dump_switch = false;
+    if (switches != nullptr && switches->type == blackwall::diag::Json::Type::kArray) {
+        for (const blackwall::diag::Json& name : switches->array) {
+            if (name.type == blackwall::diag::Json::Type::kString &&
+                name.text == "BLACKWALL_MINIDUMP_DIR") {
+                names_the_dump_switch = true;
+            }
+        }
+    }
+    CHECK(names_the_dump_switch);
+    // No host user path reaches the record: not the dump folder, and no
+    // backslash at all (a JSON string would escape one).
+    CHECK(evidence.find(dump_dir) == std::string::npos);
+    CHECK(evidence.find("Users") == std::string::npos);
+    CHECK(evidence.find("\\\\") == std::string::npos);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(dump_dir, cleanup_error);
+}
+
+// The write-failure path: with BLACKWALL_MINIDUMP_DIR naming a regular file no
+// dump and no record can be created, and the text report still prints.
+void TestChildWriteFailureStillPrintsReport() {
+    char exe[MAX_PATH] = {};
+    CHECK(GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0);
+    const std::string blocked_dir = TempDirectory("blackwall_crash_blocked_test");
+    CHECK(!blocked_dir.empty());
+    const std::string blocker = blocked_dir + "\\blocked";
+    {
+        std::FILE* file = std::fopen(blocker.c_str(), "wb");
+        CHECK(file != nullptr);
+        if (file) {
+            std::fclose(file);
+        }
+    }
+    const std::string stderr_path = TempPath("blackwall_crash_report_blocked.txt");
+    CHECK(!stderr_path.empty());
+    std::string text;
+    DWORD exit_code = 0;
+    CHECK(RunChild(exe, blocker, stderr_path, &text, &exit_code));
+    CHECK_CONTAINS(text, "[Blackwall][crash] test child");
+    CHECK_CONTAINS(text, "ACCESS_VIOLATION");
+    CHECK_CONTAINS(text, "[Blackwall][minidump] create failed");
+    CHECK_CONTAINS(text, "[Blackwall][crash-evidence] FAILED");
+    CHECK(exit_code == 0xC0000005u);
+    std::remove(stderr_path.c_str());
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(blocked_dir, cleanup_error);
+}
+
+// Issue #624: the retention sweep keeps exactly the newest N runner-owned
+// dump/evidence groups by the stamp in their names and never touches a file
+// the runner did not write.
+void TestRetentionKeepsNewestAndSparesForeign() {
+    const std::string dir = TempDirectory("blackwall_crash_retention_test");
+    CHECK(!dir.empty());
+    for (int i = 1; i <= 10; ++i) {
+        const std::string stamp = "100-" + std::to_string(1000 * i) + "-guest";
+        CHECK(WriteSyntheticFile(dir, "blackwall-minidump-" + stamp + ".dmp", "MDMP"));
+        CHECK(WriteSyntheticFile(dir, "blackwall-crash-evidence-" + stamp + ".json", "{}"));
+    }
+    // Foreign files: a plain name, a name sharing the dump prefix but not the
+    // runner's shape, and another file a title or user might keep here.
+    CHECK(WriteSyntheticFile(dir, "user-notes.txt", "keep me"));
+    CHECK(WriteSyntheticFile(dir, "blackwall-minidump-notours.dmp", "keep me"));
+    CHECK(WriteSyntheticFile(dir, "game-save.bin", "keep me"));
+
+    const blackwall::CrashRetentionResult first = blackwall::PruneCrashArtifacts(dir.c_str(), 3);
+    CHECK(first.keep == 3u);
+    CHECK(first.kept_groups == 3u);
+    CHECK(first.removed_dumps == 7u);
+    CHECK(first.removed_evidence == 7u);
+
+    const std::vector<std::string> remaining = ListFiles(dir);
+    CHECK(remaining.size() == 9);  // 3 dumps + 3 records + 3 foreign
+    const auto has = [&remaining](const std::string& name) {
+        for (const std::string& present : remaining) {
+            if (present == name) return true;
+        }
+        return false;
+    };
+    for (int i = 8; i <= 10; ++i) {
+        const std::string stamp = "100-" + std::to_string(1000 * i) + "-guest";
+        CHECK(has("blackwall-minidump-" + stamp + ".dmp"));
+        CHECK(has("blackwall-crash-evidence-" + stamp + ".json"));
+    }
+    for (int i = 1; i <= 7; ++i) {
+        const std::string stamp = "100-" + std::to_string(1000 * i) + "-guest";
+        CHECK(!has("blackwall-minidump-" + stamp + ".dmp"));
+        CHECK(!has("blackwall-crash-evidence-" + stamp + ".json"));
+    }
+    CHECK(has("user-notes.txt"));
+    CHECK(has("blackwall-minidump-notours.dmp"));
+    CHECK(has("game-save.bin"));
+
+    // A second sweep with the same cap removes nothing.
+    const blackwall::CrashRetentionResult second = blackwall::PruneCrashArtifacts(dir.c_str(), 3);
+    CHECK(second.removed_dumps == 0u);
+    CHECK(second.removed_evidence == 0u);
+    CHECK(second.kept_groups == 3u);
+    CHECK(ListFiles(dir).size() == 9);
+
+    // 0 means the default 8; a larger number is capped at 64.
+    CHECK(blackwall::PruneCrashArtifacts(dir.c_str(), 0).keep == blackwall::kDefaultMinidumpKeep);
+    CHECK(blackwall::PruneCrashArtifacts(dir.c_str(), 1000).keep == blackwall::kMaxMinidumpKeep);
+
+    // The switch reads the same bounds the sweep applies.
+    _putenv_s("BLACKWALL_MINIDUMP_KEEP", "3");
+    CHECK(blackwall::MinidumpKeepFromEnvironment() == 3u);
+    _putenv_s("BLACKWALL_MINIDUMP_KEEP", "0");
+    CHECK(blackwall::MinidumpKeepFromEnvironment() == blackwall::kDefaultMinidumpKeep);
+    _putenv_s("BLACKWALL_MINIDUMP_KEEP", "12x");
+    CHECK(blackwall::MinidumpKeepFromEnvironment() == blackwall::kDefaultMinidumpKeep);
+    _putenv_s("BLACKWALL_MINIDUMP_KEEP", "999");
+    CHECK(blackwall::MinidumpKeepFromEnvironment() == blackwall::kMaxMinidumpKeep);
+    _putenv_s("BLACKWALL_MINIDUMP_KEEP", "");
+    CHECK(blackwall::MinidumpKeepFromEnvironment() == blackwall::kDefaultMinidumpKeep);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(dir, cleanup_error);
+}
+
+// A dump without its record and a record without its dump each count as one
+// own group, ordered by the stamp in the name.
+void TestRetentionCountsBothFileKinds() {
+    const std::string dir = TempDirectory("blackwall_crash_retention_kinds_test");
+    CHECK(!dir.empty());
+    CHECK(WriteSyntheticFile(dir, "blackwall-minidump-200-500-guest.dmp", "MDMP"));
+    CHECK(WriteSyntheticFile(dir, "blackwall-minidump-200-3000-guest.dmp", "MDMP"));
+    CHECK(WriteSyntheticFile(dir, "blackwall-crash-evidence-200-3000-guest.json", "{}"));
+    CHECK(WriteSyntheticFile(dir, "blackwall-crash-evidence-200-9000-unhandled.json", "{}"));
+
+    const blackwall::CrashRetentionResult result = blackwall::PruneCrashArtifacts(dir.c_str(), 2);
+    CHECK(result.keep == 2u);
+    CHECK(result.kept_groups == 2u);
+    CHECK(result.removed_dumps == 1u);
+    CHECK(result.removed_evidence == 0u);
+    const std::vector<std::string> remaining = ListFiles(dir);
+    CHECK(remaining.size() == 3);
+
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(dir, cleanup_error);
 }
 
 #endif  // _WIN32
@@ -203,7 +468,7 @@ void TestChildReport() {
 int main(int argc, char** argv) {
 #if defined(_WIN32)
     if (argc > 1 && std::strcmp(argv[1], "--crash-child") == 0) {
-        return RunCrashChild();
+        return RunCrashChild(argc, argv);
     }
 #else
     (void)argc;
@@ -214,6 +479,9 @@ int main(int argc, char** argv) {
     TestInstallIsIdempotent();
 #if defined(_WIN32)
     TestChildReport();
+    TestChildWriteFailureStillPrintsReport();
+    TestRetentionKeepsNewestAndSparesForeign();
+    TestRetentionCountsBothFileKinds();
 #else
     std::printf("[crash-report] Windows-only child report skipped on this host\n");
 #endif
