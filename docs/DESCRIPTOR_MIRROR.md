@@ -204,21 +204,32 @@ slots of the same pool:
   (`WriteTarget::read_slot`), while `HostSlot` and `EnsureWindow` keep naming
   the read slot, which is what a submitted list and a root table see. A write
   never changes the read slot, so a list that holds it reads the descriptor it
-  was submitted with.
+  was submitted with. One qualification for the COM proxy: its root descriptor
+  table call passes the title's descriptor handle through without translation,
+  and with twins the host pool's upper half is write twins, so a title handle
+  computed in that half names a write twin while the lower-half read slot is
+  the one named here (see the limits below).
 - **Generation bump on write.** Each pair keeps a write generation, bumped by
-  every `CommitWrite` and reset when the pair is recycled. A slot is stale
-  while its generation is ahead of the generation last copied into its read
-  view (`SlotStale`, `SlotGeneration`, `LastSyncedGeneration`).
+  every `CommitWrite` and reset when the pair is recycled, and a life epoch
+  bumped on every recycle. A slot is stale while its generation is ahead of the
+  generation last copied into its read view (`SlotStale`, `SlotGeneration`,
+  `LastSyncedGeneration`).
 - **One sync before an execute, producing the minimal set.** The shim's
   execute call site (`QueueProxyExecuteCommandLists`) calls
   `SyncMirroredHeapsBeforeExecute` once per submission, before any list of it
-  is submitted. For each mirrored heap `SyncBeforeExecute` drains the dirty
-  bitset once and keeps only the slots whose write generation differs from the
-  generation last synced, answering `DescriptorMirrorSync` entries (console
-  slot, read slot, twin slot, generation). The shim copies each entry's twin
-  into its read slot with one `CopyDescriptorsSimple`. A slot nobody wrote
-  since the last sync is not copied, and a mirror nobody wrote emits no sync
-  at all.
+  is submitted. For each twinned mirrored heap `SyncBeforeExecute` drains the
+  dirty bitset once and keeps only the slots whose write generation differs
+  from the generation last synced, answering `DescriptorMirrorSync` entries
+  (console slot, read slot, twin slot, generation, life epoch). The generation
+  compare, the entry and the synced mark are taken under the owning shard's
+  mutex, the mutex a recycle runs under, so a pair recycled by a concurrent
+  `BeginWrite` cannot receive a synced mark from its previous life. The shim
+  copies each entry's twin into its read slot with one `CopyDescriptorsSimple`
+  through `CopySyncedSlot`, which holds the shard's mutex across the copy and
+  refuses an entry whose pair no longer belongs to its console slot, has a new
+  life epoch, or no longer holds the entry's generation, leaving that slot
+  stale for the next sync. A slot nobody wrote since the last sync is not
+  copied, and a mirror nobody wrote emits no sync at all.
 - **One at a time.** `TryBeginSync`/`EndSync` gate the sync. A call that
   arrives while another sync is running is refused whole and counted in
   `refused_double_sync`, and `SyncBeforeExecute` answers `refused` with an
@@ -226,16 +237,29 @@ slots of the same pool:
 - **Stale on resource destroy.** A view that names a resource records its
   opaque token with `NoteBinding`, and `MarkResourceStale(token)` marks every
   resident slot holding that token stale by bumping its generation and marking
-  it dirty, so the next sync copies it again. The shim calls it from the
-  resource proxy's release path; with no token held anywhere the call answers
-  0 without scanning the pool.
+  it dirty, so the next sync copies it again. A write that names no resource (a
+  CBV, a sampler, a null SRV or UAV) still records the null token, clearing the
+  token the slot held before. The shim calls `MarkResourceStale` from the
+  resource proxy's release path only when a twinned mirror exists (one atomic
+  count checked before the registry mutex); with no token held anywhere the
+  call answers 0 without scanning the pool. A stale mark re-copies the twin's
+  bytes; when the title did not rewrite the twin, the read view still names
+  the released resource.
 - **Counters.** `DescriptorMirrorStats::synced_slots`, `refused_double_sync`
   and `stale_marks` are exported as `SyncedSlots`, `RefusedDoubleSync` and
   `StaleMarks` in `D3D12XBOX_DESCRIPTOR_MIRROR_STATS`.
 
-The switch is the existing mirror switch, so twins are a class B change: with
-`BLACKWALL_DESCRIPTOR_MIRROR` unset the shim builds its mirror untwinned and
-every slot is its own twin, exactly as before. A pool of fewer than two host
+The switch is the existing mirror switch, so twins are a class B change. With
+`BLACKWALL_DESCRIPTOR_MIRROR` unset the shim builds its mirror untwinned, and
+an untwinned mirror is the shared baseline plus four no-ops: the pair arrays
+(generation, synced mark, life epoch) are not allocated at all, the generation,
+stale and sync accessors answer the untwinned value, `MarkResourceStale`
+answers 0 at once, and `SyncBeforeExecute` returns an empty pass without
+draining, counting or taking the gate. The shim gates the resource-token
+`NoteBinding` call on `twin_slots()`, leaves the resource release path on one
+atomic load when no twinned mirror exists, and the execute call site answers
+the same atomic load when no twinned mirror exists, so an unarmed run does no
+lock, token or release work beyond `origin/main`. A pool of fewer than two host
 slots cannot form a pair and stays untwinned too. The typed-UAV probe and
 handoff to the translator is a separate follow-up and is not part of this
 slice.
@@ -348,7 +372,12 @@ that owns the device (stage C3).
   refused and counted without draining the bitset, the pristine path emitting
   no sync, and two threads writing different shards with a concurrent sync
   completing with every resident slot inside its own shard's read and twin
-  range.
+  range. Fix2 adds the switch-off case (no pair arrays allocated, no generation,
+  no stale scan, no sync drain and no copy), the recycled-pair case (a hook
+  recycles the pair between the drain and the shard-locked re-read and the new
+  owner's first commit is returned by the next sync), and the copy protection
+  (an entry whose pair was rewritten or recycled is refused without calling the
+  copy, and a null callback is refused).
 - `tests/test_d3d12_pipeline_worker_pool.cpp` — a worker compile answered
   without the caller compiling, the bounded wait-once (a 60 ms compile timed out
   after 5 ms, and the second wait did not wait), a bad state never submitted or
@@ -394,4 +423,10 @@ that owns the device (stage C3).
   matches the resource proxy pointer recorded on the shim's COM view writes,
   and the execute-time descriptor copy needs a live device, so the suite
   exercises the mirror calls device-free and the shim wiring is built and read,
-  not driven through a submitted command list, by the tests.
+  not driven through a submitted command list, by the tests. A title GPU handle
+  computed in the pool's upper half is not translated by the COM heap proxy, so
+  a root table naming such a handle names a write twin; translating those
+  handles is a follow-up. `EnsureWindow` on a twinned mirror carries the slot
+  kind but not the generation or synced state, and no current caller builds a
+  twinned mirror it moves; that is a follow-up too. The shim's released-resource
+  list has no drain in the COM mirror path yet.

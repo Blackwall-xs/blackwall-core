@@ -2386,6 +2386,11 @@ bool TranslateTitleMemoryHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle) {
 // registry's lock, so a title with no heap at all pays one atomic load per
 // descriptor rather than a lock.
 std::atomic<uint32_t> g_heap_proxy_count{0};
+// Issue #647: how many registered heap proxies own a twinned mirror. The release
+// path and the execute-time sync read it before the registry's lock, so a run
+// whose mirrors are untwinned (the default off switch) does no lock or loop
+// work there.
+std::atomic<uint32_t> g_twinned_mirror_count{0};
 // F44: the bulk descriptor copies that were staged one descriptor at a time and
 // those that were refused, so a run can say the staging path was really taken
 // and a refused copy is not a silent no-op.
@@ -2409,9 +2414,16 @@ D3D12_CPU_DESCRIPTOR_HANDLE AllocateVirtualDescriptorBase(uint32_t console_slots
     return base;
 }
 
+bool HeapProxyMirrorIsTwinned(const XboxD3D12DescriptorHeapProxy* heap) {
+    return heap != nullptr && heap->mirror != nullptr && heap->mirror->twin_slots();
+}
+
 void RegisterHeapProxy(XboxD3D12DescriptorHeapProxy* heap) {
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     g_heap_proxies.push_back(heap);
+    if (HeapProxyMirrorIsTwinned(heap)) {
+        g_twinned_mirror_count.fetch_add(1, std::memory_order_release);
+    }
     g_heap_proxy_count.fetch_add(1, std::memory_order_release);
 }
 
@@ -2419,6 +2431,9 @@ void UnregisterHeapProxy(XboxD3D12DescriptorHeapProxy* heap) {
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (auto it = g_heap_proxies.begin(); it != g_heap_proxies.end(); ++it) {
         if (*it == heap) {
+            if (HeapProxyMirrorIsTwinned(heap)) {
+                g_twinned_mirror_count.fetch_sub(1, std::memory_order_release);
+            }
             g_heap_proxies.erase(it);
             g_heap_proxy_count.fetch_sub(1, std::memory_order_release);
             return;
@@ -2639,50 +2654,78 @@ void NoteMirroredSlotWrite(XboxD3D12DescriptorHeapProxy* heap, uint32_t console_
     }
     heap->mirror->CommitWrite(console_slot);
     heap->mirror->NoteSlotKind(console_slot, kind);
-    if (resource_token != blackwall::gpu::kNoKeptDescriptorResource) {
+    // Issue #647: the resource token is recorded only for a twinned mirror; the
+    // untwinned mirror the off switch builds keeps no token for this path. A
+    // write that names no resource still records the null token, which clears
+    // the token an overwritten view left behind (a CBV, a sampler or a null
+    // view over a slot that used to name a resource).
+    if (heap->mirror->twin_slots()) {
         heap->mirror->NoteBinding(console_slot, resource_token,
                                   blackwall::gpu::DescriptorUavKindOfSlotKind(kind));
     }
 }
 
 // Issue #647: a resource was released, so every mirrored slot that still named
-// it is marked stale and the next execute-time sync copies it again.
+// it is marked stale and the next execute-time sync copies it again. Only a
+// twinned mirror has a read view to refresh, so a run with no twinned mirror
+// answers on one atomic load, before the registry's lock.
 void MarkMirroredResourceStale(uint64_t resource_token) {
     if (resource_token == blackwall::gpu::kNoKeptDescriptorResource) return;
-    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return;
+    if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
-        if (heap != nullptr && heap->mirror != nullptr) {
+        if (HeapProxyMirrorIsTwinned(heap)) {
             heap->mirror->MarkResourceStale(resource_token);
         }
     }
 }
 
+// Issue #647: the one copy of a sync pass runs for one entry, with the entry's
+// pair protected by the mirror (the shard's mutex is held across the copy).
+struct MirrorSyncCopyContext {
+    ID3D12Device* device = nullptr;
+    D3D12_CPU_DESCRIPTOR_HANDLE cpu_start{};
+    uint32_t increment = 0;
+    D3D12_DESCRIPTOR_HEAP_TYPE heap_type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+};
+
+void CopySyncedMirrorDescriptor(void* context, const blackwall::gpu::DescriptorMirrorSync& entry) {
+    auto* copy = static_cast<MirrorSyncCopyContext*>(context);
+    if (copy == nullptr || copy->device == nullptr) return;
+    D3D12_CPU_DESCRIPTOR_HANDLE dst = copy->cpu_start;
+    dst.ptr += static_cast<SIZE_T>(entry.read_slot) * copy->increment;
+    D3D12_CPU_DESCRIPTOR_HANDLE src = copy->cpu_start;
+    src.ptr += static_cast<SIZE_T>(entry.twin_slot) * copy->increment;
+    copy->device->CopyDescriptorsSimple(1, dst, src, copy->heap_type);
+}
+
 // Issue #647: the one re-sync an execute call runs, before any list of the
-// submission is executed. Each mirrored heap drains its dirty bitset once and
-// the slots whose generation changed since the last sync are copied from their
-// write twin into their read view, one descriptor at a time. A heap whose
-// mirror is not built with twins is skipped, so an unarmed run behaves as it
-// did before, and a sync refused because another was already in progress is
-// counted by the mirror.
+// submission is executed. Each twinned mirrored heap drains its dirty bitset
+// once and the slots whose generation changed since the last sync are copied
+// from their write twin into their read view, one descriptor at a time. A heap
+// whose mirror is not built with twins is skipped and a run with no twinned
+// mirror answers on one atomic load, so an unarmed run behaves as it did
+// before; a sync refused because another was already in progress is counted by
+// the mirror. Each copy runs through the mirror with the pair protected, so a
+// pair recycled between the pass and its copy is refused and stays stale for
+// the next sync rather than copying into another owner's slot.
 void SyncMirroredHeapsBeforeExecute() {
-    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return;
+    if (g_twinned_mirror_count.load(std::memory_order_acquire) == 0) return;
     std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
     for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
-        if (heap == nullptr || heap->mirror == nullptr || !heap->mirror->twin_slots() ||
-            heap->native_device == nullptr || heap->increment == 0) {
+        if (!HeapProxyMirrorIsTwinned(heap) || heap->native_device == nullptr ||
+            heap->increment == 0) {
             continue;
         }
         const blackwall::gpu::DescriptorMirrorSyncPass pass = heap->mirror->SyncBeforeExecute();
         if (pass.refused || pass.slots.empty()) continue;
-        const auto heap_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap->orig_desc.Type);
+        MirrorSyncCopyContext copy;
+        copy.device = heap->native_device;
+        copy.cpu_start = heap->cpu_start;
+        copy.increment = heap->increment;
+        copy.heap_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap->orig_desc.Type);
         for (const blackwall::gpu::DescriptorMirrorSync& entry : pass.slots) {
-            if (entry.read_slot == entry.twin_slot) continue;
-            D3D12_CPU_DESCRIPTOR_HANDLE dst = heap->cpu_start;
-            dst.ptr += static_cast<SIZE_T>(entry.read_slot) * heap->increment;
-            D3D12_CPU_DESCRIPTOR_HANDLE src = heap->cpu_start;
-            src.ptr += static_cast<SIZE_T>(entry.twin_slot) * heap->increment;
-            heap->native_device->CopyDescriptorsSimple(1, dst, src, heap_type);
+            heap->mirror->CopySyncedSlot(entry, &CopySyncedMirrorDescriptor, &copy);
         }
     }
 }
