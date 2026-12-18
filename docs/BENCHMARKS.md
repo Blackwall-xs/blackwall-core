@@ -283,6 +283,7 @@ Each `adapters[]` entry:
 | `copies` | object | `frames`, `bytes_total`, `bytes_per_frame_mean`, `bytes_per_frame_p95`, `bytes_per_frame_peak`, `mebibytes_per_frame` |
 | `output_resolution` | object | `width`, `height`: the one output resolution every rung presents onto |
 | `cache_mode` | string | `cold` or `warm` |
+| `source` | string | Where the row's numbers came from: `workload` for a harness run, `frame_log` for a report built from a frame log (issue #650) |
 | `cache` | object | `hits`, `misses`, `entries` |
 | `memory` | object | `measured`, `samples`, `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `peak_commit_bytes`, `observed_peak_rss_bytes`, `observed_peak_commit_bytes`, `page_faults` |
 | `rendered_*` | numbers | `rendered_frames`, `rendered_fps`, `rendered_frame_ms_mean`, `rendered_frame_ms_p99`, `rendered_one_percent_low_fps`, `rendered_dropped_presents`, `rendered_coalesced_presents`, `rendered_paced_presents` |
@@ -468,6 +469,7 @@ build/blackwall_bench --title my-title --budget-tier 30fps --require-targets
 | `--no-stage4` | off | Skip the Stage 4 verdict: the report carries no `stage4` block and no gate runs |
 | `--require-targets` | off | Count the title's thresholds as a gate: the run fails when a measured metric is outside its target |
 | `--budget-tier ID` | none | Judge the run against the generic `30fps` or `60fps` performance budget tier instead of the title-id profile; an unknown or malformed id is refused with a named error |
+| `--from-frame-log PATH` | none | Judge a run's frame log instead of running the synthetic workload (section 6.8): no adapter is opened, the log's frame periods give the frame times and both rates, and the copy, memory and ladder rows are reported unmeasured |
 
 The exit status is `0` when the run and the gates it counted passed, `1` when the
 run failed and `2` when the Stage 4 gate failed (section 6.4).
@@ -754,6 +756,39 @@ PR #596). The criteria reference the tier ids and their nominal rates and do not
 restate the tier thresholds. The run evidence verifier `blackwall_playability_verify`
 and the `blackwall.playability.evidence/1` record it reads are documented in
 [TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.
+
+### 6.8 Judging a run frame log
+
+A real run's only frame telemetry is its frame log (docs/FRAME_LOG.md), so
+`blackwall_bench --from-frame-log PATH` skips the synthetic workload and
+adapter enumeration and builds the same report from the log's records
+(issue #650). `Stage4ReportFromFrameLog(samples, title_id, targets,
+enforce_targets)` in `targets.h` is the programmatic entry point:
+
+- The frame periods (`cpu_us + gpu_wait_us`) give `frame_time_mean_ms`,
+  `frame_time_p95_ms` and `frame_time_p99_ms` through `SummarizeFramePeriods`,
+  the same rule the log's own session summary uses, so the two agree.
+- A record carries durations and no wall-clock timestamp, so the log's time
+  span is the sum of those periods: `rendered_fps` is the record count over
+  that span and `presented_fps` the records without the `dropped` flag over
+  it. A gap in the frame ids and a dropped flag both still count their record.
+- The log carries no copy traffic, no process memory and no resolution ladder,
+  so `bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`,
+  `ladder_rungs` and `ladder_scaled_rungs` are reported unmeasured with a
+  reason naming the frame log, and the measured-per-title gate fails on them.
+- The adapter row is marked `source = frame_log` (JSON, beside `cache_mode`)
+  and a harness run is marked `workload`, so a stored report says where its
+  numbers came from.
+
+The verdict is the same `stage4` block: `--title ID` files the report under a
+title id (else the generic `frame-log` id), `--budget-tier 30fps|60fps`
+judges against that tier (section 6.3.1) and `--require-targets` enforces its
+thresholds (section 6.2). Because the unmeasured rows always fail the
+measured-per-title gate, a frame-log run without `--no-stage4` exits `2`, a
+missing or malformed log or a usage error exits `1`, and `--no-stage4` writes
+the report without a verdict and exits `0`. The JSON and readable forms are
+the ones of sections 2 and 4. `test_frame_log_report` covers the derived
+numbers, the unmeasured reasons, both tiers and the CLI.
 
 ## 7. What this does not prove
 

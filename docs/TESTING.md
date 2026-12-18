@@ -59,11 +59,11 @@ Issue #677 relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`,
 because it drives the runner and on Windows `blackwall --doctor --json` creates
 a D3D12 device, and adds no CTest target. Issue #691 extends
 `test_f80_hierarchical_writewatch` and adds no CTest target.
-This branch adds `test_frame_stall_watchdog` from issue #617 as Windows
-target 215, so the merged tree registers **215** Windows targets (211
-`blackwall_add_test` names plus the four literal blocks) and the contract
-audits **223** managed targets (215 `win32`, 8 `linux-safe`, 52 `cpu`,
-171 `gpu`, 9 `vulkan`).
+Issue #617 added `test_frame_stall_watchdog` as Windows target 215. Issue
+#650 adds `test_frame_log_report` as Windows target 216, so the merged tree
+registers **216** Windows targets (212 `blackwall_add_test` names plus the
+four literal blocks) and the contract audits **224** managed targets (216
+`win32`, 8 `linux-safe`, 53 `cpu`, 171 `gpu`, 9 `vulkan`).
 The earlier `main` at `d36205f9` carried **208** Windows targets (204
 `blackwall_add_test` names plus the four literal blocks) and **216** managed
 targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
@@ -89,7 +89,7 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (215/215 on this branch over `main` at `19eb0098`).
+tracker baseline (216/216 on this branch over `main` at `56d289fd`).
 
 ## 2. Running each label set locally
 

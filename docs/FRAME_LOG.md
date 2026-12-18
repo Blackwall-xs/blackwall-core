@@ -300,3 +300,11 @@ exit codes, help exit, JSON-only stdout, the negative period delta budget and
 mixed v1/v2 inputs over synthetic log files. It also covers session metadata:
 identical sessions pass, each mismatch class exits 3, `--allow-mismatch`
 proceeds, and older logs without metadata match anything.
+
+## Judging a log as a Stage 4 report
+
+`blackwall_bench --from-frame-log PATH` reads the same records and judges them
+as a Stage 4 report (issue #650): the frame periods give the frame times, the
+period sum gives the rendered and presented rates, and the rows a log cannot
+carry are reported unmeasured. The report, the tier selection and the exit
+codes are documented in [BENCHMARKS.md](BENCHMARKS.md) section 6.8.

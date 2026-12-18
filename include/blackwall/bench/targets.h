@@ -35,12 +35,23 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/runtime/frame_log.h"
 
 namespace blackwall::bench {
 
 // The per-title report the gate reads. Declared here so this header does not
 // depend on the whole harness header; `benchmark.h` includes this one.
 struct TitleMeasurement;
+
+// Where a report row's numbers came from, written in the report beside its
+// cache mode so a stored report says where its numbers came from (issue #650).
+// `workload` is the harness's own synthetic frame loop; `frame_log` is a run's
+// frame log read offline by `Stage4ReportFromFrameLog`.
+inline constexpr char kReportSourceWorkload[] = "workload";
+inline constexpr char kReportSourceFrameLog[] = "frame_log";
+
+// The title id a frame-log report is filed under when the caller names none.
+inline constexpr char kFrameLogReportTitleId[] = "frame-log";
 
 // The quantities Stage 4 measures for a title. The order is the order a report
 // lists them in, and the names are stable across releases because a stored
@@ -255,6 +266,33 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
 // what turns the decision into a pass or a failure.
 Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Targets& targets,
                              bool enforce_targets);
+
+// The Stage 4 report of one run, derived from its frame log alone (issue #650).
+//
+// A real run's only frame telemetry is its frame log, and the same records the
+// comparison tool reads (docs/FRAME_LOG.md). The frame periods
+// (`cpu_us + gpu_wait_us`) give the mean, p95 and p99 frame times through
+// `SummarizeFramePeriods`, the same rule the log's own session summary uses, so
+// the two cannot disagree. A record carries durations and no wall-clock
+// timestamp, so the log's time span is the sum of those periods: `rendered_fps`
+// is the record count over that span and `presented_fps` the records without
+// the `dropped` flag (a dropped present is a refused present) over the same
+// span. A gap in the frame ids and a dropped flag both still count their
+// record. A log with no record has nothing to divide by: every metric is then
+// unmeasured.
+//
+// The log carries no copy traffic, no process memory and no resolution ladder,
+// so `bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes` and both
+// ladder rows are left unmeasured with a reason naming the frame log, and the
+// measured-per-title gate fails on them exactly as it does on any other missing
+// reading. The adapter row is marked `source = frame_log` (the report writes it
+// beside `cache_mode`), and the report is judged against `targets` and
+// `enforce_targets` with the same verdict, writers and exit codes as a
+// synthetic run. An empty `title_id` files the report under
+// `kFrameLogReportTitleId`.
+TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogSample>& samples,
+                                          const std::string& title_id,
+                                          const Stage4Targets& targets, bool enforce_targets);
 
 // Whether the verdict passes the gates that counted: the measured-per-title gate
 // always, and the targets gate only when `targets_enforced` is set.

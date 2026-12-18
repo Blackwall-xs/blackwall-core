@@ -484,6 +484,11 @@ struct AdapterMeasurement {
     // mode the run started in.
     Resolution output_resolution;
     std::string cache_mode;
+    // Where this row's numbers came from, written in the report beside
+    // `cache_mode`: `workload` (kReportSourceWorkload) for a harness run and
+    // `frame_log` (kReportSourceFrameLog) for a report derived from a frame log
+    // (issue #650). Empty on a row a caller built by hand and did not mark.
+    std::string source;
     CacheStats cache;
     // The adapter row's own memory reading: the peak and faults of the run that
     // produced `frame_time`, which is the rung that matches the output

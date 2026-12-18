@@ -52,6 +52,14 @@ bool Positive(double value) noexcept {
     return std::isfinite(value) && value > 0.0;
 }
 
+// A row a frame log produced carries its own missing-reading reasons: the host
+// could have measured copies, memory or a ladder, but the log does not carry
+// them, and a note that says "this host does not report" would name the wrong
+// cause.
+bool FromFrameLog(const AdapterMeasurement& adapter) noexcept {
+    return adapter.source == kReportSourceFrameLog;
+}
+
 // The output resolution a rung was upscaled onto: the rung's own copy of it, or
 // the adapter row's when the rung does not carry one.
 Resolution RungOutput(const ResolutionRungMeasurement& rung, const AdapterMeasurement& adapter) {
@@ -62,14 +70,17 @@ AdapterReading ReadFrameTime(const AdapterMeasurement& adapter, Stage4Metric met
     AdapterReading reading;
     const FrameTimeReport& report = adapter.frame_time;
     if (report.frames == 0) {
-        reading.note = "the frame loop recorded no frame interval";
+        reading.note = FromFrameLog(adapter) ? "the frame log carries no frame record"
+                                             : "the frame loop recorded no frame interval";
         return reading;
     }
     const double value = metric == Stage4Metric::FrameTimeMeanMs     ? report.mean_ms
                          : metric == Stage4Metric::FrameTimeP95Ms    ? report.p95_ms
                                                                      : report.p99_ms;
     if (!Positive(value)) {
-        reading.note = "the frame-time report carries no positive interval";
+        reading.note = FromFrameLog(adapter)
+                           ? "the frame log carries no positive frame period"
+                           : "the frame-time report carries no positive interval";
         return reading;
     }
     reading.measured = true;
@@ -82,13 +93,20 @@ AdapterReading ReadFramerate(const AdapterMeasurement& adapter, Stage4Metric met
     const FramerateReport& report =
         metric == Stage4Metric::RenderedFps ? adapter.rendered : adapter.presented;
     if (report.frames == 0) {
-        reading.note = metric == Stage4Metric::RenderedFps
-                           ? "no rendered frame was recorded"
-                           : "no present was recorded";
+        if (FromFrameLog(adapter)) {
+            reading.note = metric == Stage4Metric::RenderedFps
+                               ? "the frame log carries no frame record"
+                               : "the frame log carries no presented frame";
+        } else {
+            reading.note = metric == Stage4Metric::RenderedFps
+                               ? "no rendered frame was recorded"
+                               : "no present was recorded";
+        }
         return reading;
     }
     if (!Positive(report.fps)) {
-        reading.note = "the framerate report carries no positive rate";
+        reading.note = FromFrameLog(adapter) ? "the frame log carries no positive time span"
+                                             : "the framerate report carries no positive rate";
         return reading;
     }
     reading.measured = true;
@@ -98,6 +116,10 @@ AdapterReading ReadFramerate(const AdapterMeasurement& adapter, Stage4Metric met
 
 AdapterReading ReadCopies(const AdapterMeasurement& adapter) {
     AdapterReading reading;
+    if (FromFrameLog(adapter)) {
+        reading.note = "the frame log records no copy traffic";
+        return reading;
+    }
     if (adapter.copies.frames == 0) {
         reading.note = "no copy sample was taken";
         return reading;
@@ -113,6 +135,10 @@ AdapterReading ReadCopies(const AdapterMeasurement& adapter) {
 AdapterReading ReadMemory(const AdapterMeasurement& adapter, Stage4Metric metric) {
     AdapterReading reading;
     const ProcessMemoryReport& memory = adapter.memory;
+    if (FromFrameLog(adapter)) {
+        reading.note = "the frame log carries no process memory reading";
+        return reading;
+    }
     if (!memory.measured) {
         reading.note = "this host does not report its own process memory";
         return reading;
@@ -130,6 +156,10 @@ AdapterReading ReadMemory(const AdapterMeasurement& adapter, Stage4Metric metric
 
 AdapterReading ReadLadder(const AdapterMeasurement& adapter, Stage4Metric metric) {
     AdapterReading reading;
+    if (FromFrameLog(adapter)) {
+        reading.note = "the frame log carries no resolution ladder";
+        return reading;
+    }
     if (adapter.rungs.empty()) {
         reading.note = "no resolution ladder ran";
         return reading;
@@ -486,6 +516,77 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
     }
     verdict.summary = summary;
     return verdict;
+}
+
+TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogSample>& samples,
+                                          const std::string& title_id,
+                                          const Stage4Targets& targets, bool enforce_targets) {
+    // The one frame-period rule the frame log's own session summary uses, so
+    // the report and the log cannot disagree about the same records.
+    const FramePeriodStatistics period = SummarizeFramePeriods(samples);
+    uint64_t span_us = 0;
+    size_t presented_records = 0;
+    for (const blackwall::FrameLogSample& sample : samples) {
+        span_us += sample.cpu_us + sample.gpu_wait_us;
+        if (!sample.dropped) {
+            ++presented_records;
+        }
+    }
+    const double mean_ms = static_cast<double>(period.mean_us) / 1000.0;
+    const double p99_ms = static_cast<double>(period.p99_us) / 1000.0;
+    const double span_seconds = static_cast<double>(span_us) / 1000000.0;
+    const double rendered_fps =
+        span_us > 0 && period.frames > 0
+            ? static_cast<double>(period.frames) / span_seconds
+            : 0.0;
+    const double presented_fps =
+        span_us > 0 && presented_records > 0
+            ? static_cast<double>(presented_records) / span_seconds
+            : 0.0;
+    const double one_percent_low_fps = p99_ms > 0.0 ? 1000.0 / p99_ms : 0.0;
+
+    AdapterMeasurement adapter{};
+    adapter.description = "frame log";
+    // Nothing was staged and no heap was opened: the row describes a log.
+    adapter.needs_staging_copy = false;
+    adapter.source = kReportSourceFrameLog;
+    adapter.frame_time.frames = period.frames;
+    adapter.frame_time.total_ms = static_cast<double>(span_us) / 1000.0;
+    adapter.frame_time.mean_ms = mean_ms;
+    adapter.frame_time.max_ms = static_cast<double>(period.max_us) / 1000.0;
+    adapter.frame_time.p95_ms = static_cast<double>(period.p95_us) / 1000.0;
+    adapter.frame_time.p99_ms = p99_ms;
+    adapter.frame_time.fps = rendered_fps;
+    // The two throughput counters share the period statistics: the log has one
+    // frame period per record, and what separates the counters is whether the
+    // present was refused (the record's `dropped` flag).
+    adapter.rendered.frames = period.frames;
+    adapter.rendered.fps = rendered_fps;
+    adapter.rendered.frame_ms_mean = mean_ms;
+    adapter.rendered.frame_ms_p99 = p99_ms;
+    adapter.rendered.one_percent_low_fps = one_percent_low_fps;
+    adapter.rendered.dropped_presents = period.frames - presented_records;
+    adapter.presented.frames = presented_records;
+    adapter.presented.fps = presented_fps;
+    adapter.presented.frame_ms_mean = mean_ms;
+    adapter.presented.frame_ms_p99 = p99_ms;
+    adapter.presented.one_percent_low_fps = one_percent_low_fps;
+
+    TitleMeasurement measurement{};
+    measurement.title_id = title_id.empty() ? kFrameLogReportTitleId : title_id;
+    measurement.host = "frame log (offline)";
+    measurement.arms = {"frame-log"};
+    measurement.adapters.push_back(adapter);
+    measurement.notes.push_back(
+        "This report was derived from a frame log offline: the frame times are the frame periods "
+        "(cpu_us + gpu_wait_us) of its records, the two rates are the record count and the "
+        "non-dropped record count over the total period span, and no workload ran and no adapter "
+        "was opened.");
+    measurement.notes.push_back(
+        "A frame log carries no copy traffic, no process memory and no resolution ladder, so "
+        "those Stage 4 metrics are reported unmeasured and fail the measured-per-title gate.");
+    measurement.stage4 = EvaluateStage4(measurement, targets, enforce_targets);
+    return measurement;
 }
 
 bool Stage4Passed(const Stage4Verdict& verdict) noexcept {

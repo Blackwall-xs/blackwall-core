@@ -1012,6 +1012,15 @@ blackwall_add_test(test_frame_log tests/test_frame_log.cpp)
 add_dependencies(test_frame_log blackwall_frame_log_compare)
 blackwall_enable_warnings(test_frame_log)
 
+# Issue #650: the Stage 4 report built from a run's frame log
+# (`blackwall_bench --from-frame-log`). Device-free: the report reads the log
+# offline, and the CLI test spawns the built benchmark in its log mode, which
+# opens no adapter and runs no workload.
+blackwall_add_test(test_frame_log_report tests/test_frame_log_report.cpp)
+add_dependencies(test_frame_log_report blackwall_bench)
+blackwall_enable_warnings(test_frame_log_report)
+set_tests_properties(test_frame_log_report PROPERTIES LABELS "win32;cpu")
+
 # Issue #617: the frame-stall watchdog state machine with an injected present
 # counter and clock, the wait-slot registry, the report formatter and the
 # stall exit-class classification. Device-free, no sleep and no exit.
