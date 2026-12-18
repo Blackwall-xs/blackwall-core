@@ -82,6 +82,10 @@ enable_testing()
 # per-function target attribute in xma2_avx2.cpp.
 if(MSVC)
     set_source_files_properties(src/shims/xma2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(src/gpu/coherence.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    # Clang with MSVC headers needs -mavx2
+    set_source_files_properties(src/gpu/coherence.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
 endif()
 
 # Core emulator static library
