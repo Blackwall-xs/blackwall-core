@@ -256,12 +256,15 @@ struct Xma2DecodeState {
     };
 
     // An accepted async buffer still waiting for its OnBufferEnd, in submit
-    // order. A host-submitted block carries its slot; a dropped block carries
-    // its guest context. The buffer end path consumes the head host entry and
-    // any dropped entries ahead of the next host entry, so a dropped buffer
-    // reports its end in its submission position.
+    // order. A host-submitted block carries its slot and its guest context is
+    // filled in when the host reports the buffer ended; a dropped block
+    // carries its guest context from the start. A host entry is due once
+    // host_ended is set, and it holds every entry behind it until then. Voices
+    // without a guest callback queue no entries at all, so the queue of an
+    // unreported voice cannot grow.
     struct EndEntry {
         bool host = false;
+        bool host_ended = false;
         size_t slot = 0;
         void* guest_context = nullptr;
     };
@@ -279,12 +282,25 @@ struct Xma2DecodeState {
     // voice's callback on the calling thread while a call holds it.
     std::recursive_mutex host_mu;
     std::mutex mu;
-    // Serializes guest buffer end callback delivery, so the audio thread and
-    // the drain path never interleave callbacks out of submit order. Recursive
-    // because a title may re-enter the voice API from its own callback.
-    std::recursive_mutex end_cb_mu;
-    // Guards end_order; never held across a host call or a guest callback.
+    // ---- ordered guest buffer end delivery ----
+    //
+    // One thread at a time owns delivery of this voice's guest buffer end
+    // callbacks (the host audio thread, a decode drain, or a flush).
+    // Ownership is a token guarded by end_mu, never a mutex held across the
+    // callbacks: the host audio thread must not block on anything a non-audio
+    // thread holds while it calls the title, because the title's callback may
+    // call back into a host voice, which takes the host engine lock the audio
+    // thread is already holding there. So a thread that cannot take ownership
+    // records its ends and returns, and the owner drains them in submit order
+    // before it releases ownership. end_mu is never held across a host call or
+    // a guest callback.
     std::mutex end_mu;
+    std::condition_variable end_cv;
+    bool delivery_owned = false;
+    std::thread::id delivery_owner{};
+    // Nesting depth of the owning thread, so a title that re-enters the voice
+    // API from its own buffer end callback keeps the callback order intact.
+    uint32_t delivery_depth = 0;
     std::deque<EndEntry> end_order;
     std::array<DecodedBlock, kMaxDecodedBlocks> slots{};
     std::array<std::atomic<uint64_t>, kDecodedSlotWords> active_bits{};
@@ -403,9 +419,14 @@ struct Xma2DecodeState {
         }
     }
 
+    // How a delivery attempt ended: the caller owns delivery and must deliver
+    // the popped `due` ends, or another thread owns delivery and the ends the
+    // caller recorded stay queued for that owner.
+    enum class Delivery { kOwned, kDeferred };
+
     void AppendEndEntry(bool host, size_t slot, void* guest_context) {
         std::lock_guard<std::mutex> lock(end_mu);
-        end_order.push_back(EndEntry{host, slot, guest_context});
+        end_order.push_back(EndEntry{host, false, slot, guest_context});
     }
 
     // Replaces the host entry for `slot` with a dropped entry, after the host
@@ -415,43 +436,122 @@ struct Xma2DecodeState {
         for (EndEntry& entry : end_order) {
             if (entry.host && entry.slot == slot) {
                 entry.host = false;
+                entry.host_ended = false;
                 entry.slot = 0;
                 entry.guest_context = guest_context;
                 return;
             }
         }
-        end_order.push_back(EndEntry{false, 0, guest_context});
+        end_order.push_back(EndEntry{false, false, 0, guest_context});
     }
 
-    // Pops every buffer end that is due now into `due`, in submit order: the
-    // leading dropped entries, and, when a host buffer ended, that host entry
-    // together with every dropped entry that precedes it in the queue. The
-    // caller holds end_cb_mu so the pop order is also the callback order.
-    void PopDueEnds(bool host_end, size_t host_slot, void* host_guest_context,
-                    std::vector<void*>& due) {
-        std::lock_guard<std::mutex> lock(end_mu);
-        if (host_end) {
-            bool found = false;
-            for (auto it = end_order.begin(); it != end_order.end();) {
-                if (it->host && it->slot == host_slot) {
-                    due.push_back(host_guest_context);
-                    end_order.erase(it);
-                    found = true;
-                    break;
-                }
-                if (!it->host) {
-                    due.push_back(it->guest_context);
-                    it = end_order.erase(it);
-                    continue;
-                }
-                break;  // a different host buffer is ahead: host FIFO holds its turn
-            }
-            if (!found) due.push_back(host_guest_context);
-        }
-        while (!end_order.empty() && !end_order.front().host) {
-            due.push_back(end_order.front().guest_context);
+    // Pops every buffer end that is due now into `due`, in submit order: every
+    // leading dropped entry and every leading host entry the host has reported
+    // ended. A host entry still waiting on the host holds the entries behind
+    // it (host FIFO holds its turn). Caller holds end_mu.
+    void PopDueEndsLocked(std::vector<void*>& due) {
+        while (!end_order.empty()) {
+            const EndEntry& front = end_order.front();
+            if (front.host && !front.host_ended) break;
+            due.push_back(front.guest_context);
             end_order.pop_front();
         }
+    }
+
+    // Records a host-reported buffer end. The queued host entry for `slot`
+    // (async decode) takes the end and becomes due; without one (synchronous
+    // decode, or a handle that is not one of this voice's slots) a host-ended
+    // entry is appended in queue order. Caller holds end_mu.
+    void RecordHostEndLocked(bool have_slot, size_t slot, void* guest_context) {
+        if (have_slot) {
+            for (EndEntry& entry : end_order) {
+                if (entry.host && entry.slot == slot && !entry.host_ended) {
+                    entry.host_ended = true;
+                    entry.guest_context = guest_context;
+                    return;
+                }
+            }
+        }
+        end_order.push_back(EndEntry{true, true, have_slot ? slot : 0, guest_context});
+    }
+
+    // Host audio thread: records the buffer end and, when no other thread owns
+    // delivery, takes ownership and pops the due ends. Never waits: when
+    // another thread owns delivery the end stays queued and false is returned,
+    // and that owner delivers it before it releases ownership.
+    bool AudioHostEnd(bool have_slot, size_t slot, void* guest_context, std::vector<void*>& due) {
+        std::lock_guard<std::mutex> lock(end_mu);
+        RecordHostEndLocked(have_slot, slot, guest_context);
+        const std::thread::id self = std::this_thread::get_id();
+        if (delivery_owned && delivery_owner != self) return false;
+        if (delivery_owned) {
+            ++delivery_depth;  // re-entered on the owning thread from a callback
+        } else {
+            delivery_owned = true;
+            delivery_owner = self;
+            delivery_depth = 1;
+        }
+        due.clear();
+        PopDueEndsLocked(due);
+        return true;
+    }
+
+    // Takes delivery ownership and pops every due end into `due`. With `wait`
+    // false it never blocks and returns kDeferred when another thread owns
+    // delivery. With `wait` true it waits for the owner to finish its batch;
+    // the owner only ever waits when it is not the audio thread, and the audio
+    // thread never waits, so this cannot cycle. Re-entering on the owning
+    // thread is a nested batch that keeps the callback order.
+    Delivery BeginDelivery(bool wait, std::vector<void*>& due) {
+        std::unique_lock<std::mutex> lock(end_mu);
+        const std::thread::id self = std::this_thread::get_id();
+        if (delivery_owned && delivery_owner != self) {
+            if (!wait) return Delivery::kDeferred;
+            end_cv.wait(lock, [this] { return !delivery_owned; });
+            delivery_owned = true;
+            delivery_owner = self;
+            delivery_depth = 1;
+        } else if (delivery_owned) {
+            ++delivery_depth;
+        } else {
+            delivery_owned = true;
+            delivery_owner = self;
+            delivery_depth = 1;
+        }
+        due.clear();
+        PopDueEndsLocked(due);
+        return Delivery::kOwned;
+    }
+
+    // Pops every due end into `due` while this thread owns delivery, keeping
+    // ownership. Returns false when nothing is due.
+    bool PopDueEndsOwned(std::vector<void*>& due) {
+        std::lock_guard<std::mutex> lock(end_mu);
+        due.clear();
+        PopDueEndsLocked(due);
+        return !due.empty();
+    }
+
+    // Owner drain step: pops every due end into `due`. When nothing is due the
+    // batch ends: a nested batch drops one nest level, and the owning batch
+    // releases ownership and wakes a thread waiting to take it, so an end
+    // another thread recorded during the callbacks is never stranded.
+    // Returns true when the batch ended, false when `due` must be delivered
+    // and the owner calls again.
+    bool DrainOwned(std::vector<void*>& due) {
+        std::lock_guard<std::mutex> lock(end_mu);
+        due.clear();
+        PopDueEndsLocked(due);
+        if (!due.empty()) return false;
+        if (delivery_depth > 1) {
+            --delivery_depth;
+            return true;
+        }
+        delivery_owned = false;
+        delivery_owner = std::thread::id{};
+        delivery_depth = 0;
+        end_cv.notify_all();
+        return true;
     }
 
     bool OverlapsLive(const void* data, size_t bytes) const {
@@ -514,6 +614,29 @@ void WINAPI VoiceCbBufferStart(CallbackBridge* b, void* ctx) {
     XA2_TRACE(4, "voice callback %p: buffer start, context %p", b->guest, ctx);
     if (b->guest) VCall<void>(b->guest, 3, ctx);
 }
+// Calls the title's OnBufferEnd (slot 4) for each context, in order. The
+// caller owns delivery, so no other thread calls the title's buffer end
+// callback for this voice at the same time.
+void DeliverBufferEnds(void* guest, const std::vector<void*>& contexts) {
+    for (void* c : contexts) {
+        XA2_TRACE(4, "voice callback %p: buffer end, context %p", guest, c);
+        VCall<void, void*>(guest, 4, c);
+    }
+}
+
+// Delivers every due end while the caller owns delivery and keeps ownership.
+void DrainOwnedEnds(void* guest, Xma2DecodeState& state) {
+    std::vector<void*> due;
+    while (state.PopDueEndsOwned(due)) DeliverBufferEnds(guest, due);
+}
+
+// Ends an owned delivery batch: delivers any end another thread recorded while
+// the last callbacks ran, then releases ownership (or drops one nest level).
+void ReleaseDelivery(void* guest, Xma2DecodeState& state) {
+    std::vector<void*> due;
+    while (!state.DrainOwned(due)) DeliverBufferEnds(guest, due);
+}
+
 void WINAPI VoiceCbBufferEnd(CallbackBridge* b, void* ctx) {
     if (!b->xma2) {
         XA2_TRACE(4, "voice callback %p: buffer end, context %p", b->guest, ctx);
@@ -528,14 +651,16 @@ void WINAPI VoiceCbBufferEnd(CallbackBridge* b, void* ctx) {
     size_t slot = kMaxDecodedBlocks;
     void* guest_context = nullptr;
     if (!state.CompleteHostBuffer(ctx, guest_context, slot)) return;
+    // Voices without a guest callback queue no end entries (see CompleteDecodedJob).
     if (!b->guest) return;
-    std::lock_guard<std::recursive_mutex> cb_lock(state.end_cb_mu);
+    // The host calls this on its audio thread with the engine lock held, so it
+    // must not wait on a thread that is calling the title's callbacks: when a
+    // flush or drain thread owns delivery, the end is recorded on its ordered
+    // entry and that owner delivers it before the flush returns.
     std::vector<void*> due;
-    state.PopDueEnds(slot != kMaxDecodedBlocks, slot, guest_context, due);
-    for (void* c : due) {
-        XA2_TRACE(4, "voice callback %p: buffer end, context %p", b->guest, c);
-        VCall<void>(b->guest, 4, c);
-    }
+    if (!state.AudioHostEnd(slot != kMaxDecodedBlocks, slot, guest_context, due)) return;
+    DeliverBufferEnds(b->guest, due);
+    ReleaseDelivery(b->guest, state);
 }
 void WINAPI VoiceCbLoopEnd(CallbackBridge* b, void* ctx) {
     if (b->xma2) ctx = b->xma2->ActiveGuestContext(ctx);
@@ -1017,21 +1142,26 @@ int32_t SubmitPreparedBlock(VoiceProxy* v, Xma2DecodeState& state, const SourceB
     return hr;
 }
 
-// Delivers any dropped buffer ends that are due at the head of the voice's
-// ordered end queue. Runs outside state.mu and host_mu: the guest callback may
-// re-enter the voice API. end_cb_mu serializes the pop and the callbacks so the
-// audio thread and the drain path never interleave callbacks out of order.
+// Delivers any buffer ends that are due at the head of the voice's ordered
+// end queue. Runs outside state.mu and host_mu: the guest callback may re-enter
+// the voice API. When a flush thread already owns delivery (it is delivering
+// callbacks and will drain the queue before it releases ownership), this
+// returns without waiting and the dropped ends stay queued for that owner.
 void DeliverDueBufferEnds(VoiceProxy* v, Xma2DecodeState& state) {
     if (!v->callback || !v->callback->guest) return;
-    std::lock_guard<std::recursive_mutex> cb_lock(state.end_cb_mu);
+    void* guest = v->callback->guest;
     std::vector<void*> due;
-    state.PopDueEnds(false, 0, nullptr, due);
-    for (void* ctx : due) VCall<void, void*>(v->callback->guest, 4, ctx);
+    if (state.BeginDelivery(/*wait=*/false, due) == Xma2DecodeState::Delivery::kDeferred) return;
+    DeliverBufferEnds(guest, due);
+    ReleaseDelivery(guest, state);
 }
 
 void CompleteDecodedJob(Xma2DecodeWorker::Job& job) {
     VoiceProxy* v = job.voice;
     Xma2DecodeState& state = *job.state;
+    // A voice the title gave no callback object has nobody to report to, so it
+    // queues no end entries and its ordered end queue stays empty.
+    const bool has_guest = v->callback && v->callback->guest;
     SourceBufferDesc host{};
     size_t slot = kMaxDecodedBlocks;
     std::shared_ptr<const std::vector<float>> block;
@@ -1065,14 +1195,14 @@ void CompleteDecodedJob(Xma2DecodeWorker::Job& job) {
         }
     }
     if (dropped) {
-        state.AppendEndEntry(false, 0, job.guest.context);
+        if (has_guest) state.AppendEndEntry(false, 0, job.guest.context);
         host_lock.unlock();
         DeliverDueBufferEnds(v, state);
         return;
     }
     // Record this buffer's place in the end order before the host sees it, so a
     // host callback that runs before the submit returns finds it.
-    state.AppendEndEntry(true, slot, nullptr);
+    if (has_guest) state.AppendEndEntry(true, slot, nullptr);
     // Test-only hold between registration and the host submit.
     const uint32_t hold_ms = Xma2TestCompletionHoldMs();
     if (hold_ms != 0) Sleep(hold_ms);
@@ -1087,7 +1217,7 @@ void CompleteDecodedJob(Xma2DecodeWorker::Job& job) {
         // The host refused the buffer after the submit had already accepted it:
         // SubmitPreparedBlock counted the rejection; report the buffer end in
         // its submission position.
-        state.ConvertHostEndToDropped(slot, job.guest.context);
+        if (has_guest) state.ConvertHostEndToDropped(slot, job.guest.context);
         host_lock.unlock();
         DeliverDueBufferEnds(v, state);
         return;
@@ -1345,7 +1475,8 @@ void Xma2DecodeWorker::Drain() {
 }
 
 int32_t WINAPI SourceFlushBuffers(VoiceProxy* v) {
-    std::vector<void*> pending_contexts;
+    void* guest = v->callback ? v->callback->guest : nullptr;
+    bool owns_delivery = false;
     if (v->xma2) {
         Xma2DecodeState& state = *v->xma2;
         {
@@ -1357,17 +1488,41 @@ int32_t WINAPI SourceFlushBuffers(VoiceProxy* v) {
             // completions, so calling into the host while holding host_mu
             // would invert that order and deadlock.
             std::lock_guard<std::recursive_mutex> host_lock(state.host_mu);
-            std::lock_guard<std::mutex> lock(state.mu);
-            for (const Xma2DecodeState::PendingBlock& entry : state.pending) {
-                pending_contexts.push_back(entry.guest_context);
+            std::vector<void*> pending_contexts;
+            {
+                std::lock_guard<std::mutex> lock(state.mu);
+                for (const Xma2DecodeState::PendingBlock& entry : state.pending) {
+                    pending_contexts.push_back(entry.guest_context);
+                }
+                state.pending.clear();
+                if (state.worker) state.worker->CancelVoice(&state);
             }
-            state.pending.clear();
-            if (state.worker) state.worker->CancelVoice(&state);
+            // The flush drops the pending buffers without submitting them, so
+            // their ends are due at once. Queue them while host_mu is still
+            // held: they take their place after every host-submitted buffer and
+            // ahead of anything the title submits from here on (a buffer handed
+            // to the voice from a flush-time callback, for instance), and they
+            // report in submit order with everything else.
+            if (guest) {
+                for (void* ctx : pending_contexts) state.AppendEndEntry(false, 0, ctx);
+            }
         }
-        // Dropped buffers ahead of the host queue are due before the host
-        // flush callbacks; deliver them now so flush returns only after every
-        // pre-flush accepted buffer has been reported.
-        DeliverDueBufferEnds(v, state);
+        if (guest) {
+            // Take delivery ownership and keep it until the host flush call has
+            // returned and every due end has been delivered, so a host end the
+            // audio thread reports during the flush is delivered on this thread
+            // in submit order before the flush returns. Ownership is a token
+            // guarded by end_mu, never a lock held across the callbacks: the
+            // audio thread records its end and returns instead of waiting on
+            // this thread, so the delivery order cannot invert against the host
+            // engine lock when the title's callback calls back into a host
+            // voice (SubmitSourceBuffer or Start on another voice).
+            std::vector<void*> due;
+            state.BeginDelivery(/*wait=*/true, due);
+            owns_delivery = true;
+            DeliverBufferEnds(guest, due);
+            DrainOwnedEnds(guest, state);
+        }
     }
     const int32_t hr = VCall<int32_t>(v->host, 22);
     if (hr >= 0 && v->xma2) {
@@ -1378,12 +1533,15 @@ int32_t WINAPI SourceFlushBuffers(VoiceProxy* v) {
         // the engine is reading it.
         v->xma2->ReclaimFinished();
     }
-    if (hr >= 0 && !pending_contexts.empty() && v->xma2 && v->callback && v->callback->guest) {
-        // Serialize with any host buffer end callback still reporting on the
-        // audio thread; pending entries follow every host-queued buffer in
-        // submit order.
-        std::lock_guard<std::recursive_mutex> cb_lock(v->xma2->end_cb_mu);
-        for (void* ctx : pending_contexts) VCall<void, void*>(v->callback->guest, 4, ctx);
+    if (owns_delivery) {
+        Xma2DecodeState& state = *v->xma2;
+        // Host ends reported during the flush call are delivered on this thread
+        // as they arrive; ends the audio thread recorded meanwhile are drained
+        // here in the same submit order, pending contexts included.
+        DrainOwnedEnds(guest, state);
+        // Re-checks the queue once more before releasing ownership, so an end
+        // recorded during the last callbacks is delivered in order too.
+        ReleaseDelivery(guest, state);
     }
     return hr;
 }

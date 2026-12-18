@@ -1501,6 +1501,171 @@ int RunXma2HostRefusalOrder() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// #627 review B1: the title's OnBufferEnd calls back into the host (it starts
+// and submits to a second PCM voice and hands the XMA2 voice its next packet)
+// while the XMA2 voice is started and playing and a flush runs. The host audio
+// thread holds the engine lock while it reports buffer ends, so end delivery
+// must never leave the audio thread waiting on a lock a flushing thread holds
+// across the title's callbacks: that inverts against the host engine lock and
+// deadlocks. Runs under a watchdog timeout.
+// ---------------------------------------------------------------------------
+constexpr int kReentrantEnds = 16;
+struct ReentrantCallback {
+    void* const* vtbl;
+    void* pcm_voice = nullptr;  // a second, non-XMA2 voice the title drives
+    Buffer pcm_buffer{};
+    void* xma2_voice = nullptr;
+    const Buffer* next_xma2 = nullptr;
+    std::atomic<int> ends{0};
+    std::atomic<int> host_calls{0};
+    std::atomic<int> host_failures{0};
+    std::atomic<int> next_submits{0};
+    std::atomic<int32_t> next_result{1};
+    std::atomic<uintptr_t> order[kReentrantEnds]{};
+};
+void WINAPI ReentrantPassStart(ReentrantCallback*, uint32_t) {}
+void WINAPI ReentrantPassEnd(ReentrantCallback*) {}
+void WINAPI ReentrantStreamEnd(ReentrantCallback*) {}
+void WINAPI ReentrantBufferStart(ReentrantCallback*, void*) {}
+void WINAPI ReentrantBufferEnd(ReentrantCallback* c, void* ctx) {
+    const int i = c->ends.fetch_add(1);
+    if (i < kReentrantEnds) c->order[i].store(reinterpret_cast<uintptr_t>(ctx));
+    // A streaming title hands the XMA2 voice its next packet from its callback
+    // once, then calls host voice methods that take the engine lock.
+    if (c->next_xma2 && c->next_submits.load() == 0) {
+        c->next_submits.store(1);
+        c->next_result.store(VCall<int32_t, const Buffer*, const void*>(c->xma2_voice, 21, c->next_xma2, nullptr));
+    }
+    c->host_calls.fetch_add(1);
+    // Start, submit to and stop the second voice while this thread is inside
+    // the buffer end delivery; let engine passes run in between.
+    if (VCall<int32_t, uint32_t, uint32_t>(c->pcm_voice, 19, 0u, 0u) < 0) c->host_failures.fetch_add(1);
+    if (VCall<int32_t, const Buffer*, const void*>(c->pcm_voice, 21, &c->pcm_buffer, nullptr) < 0) {
+        c->host_failures.fetch_add(1);
+    }
+    Sleep(25);
+    if (VCall<int32_t, uint32_t, uint32_t>(c->pcm_voice, 20, 0u, 0u) < 0) c->host_failures.fetch_add(1);
+    if (VCall<int32_t, uint32_t, uint32_t>(c->pcm_voice, 19, 0u, 0u) < 0) c->host_failures.fetch_add(1);
+}
+void WINAPI ReentrantLoopEnd(ReentrantCallback*, void*) {}
+void WINAPI ReentrantVoiceError(ReentrantCallback*, void*, int32_t) {}
+void* const kReentrantCallbackVtbl[] = {
+    reinterpret_cast<void*>(&ReentrantPassStart), reinterpret_cast<void*>(&ReentrantPassEnd),
+    reinterpret_cast<void*>(&ReentrantStreamEnd), reinterpret_cast<void*>(&ReentrantBufferStart),
+    reinterpret_cast<void*>(&ReentrantBufferEnd), reinterpret_cast<void*>(&ReentrantLoopEnd),
+    reinterpret_cast<void*>(&ReentrantVoiceError),
+};
+
+int RunXma2FlushCallbackHostCallBody() {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
+    _putenv_s("BLACKWALL_XMA_SYNC_DECODE", "0");
+    _putenv_s("BLACKWALL_XMA_TEST_STALL_MS", "");
+    _putenv_s("BLACKWALL_XMA_TEST_COMPLETION_HOLD_MS", "150");
+    void* engine = nullptr;
+    SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+    void* mastering = nullptr;
+    SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                 engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+
+    // The second voice the title drives from its own buffer end callback.
+    WaveFormat pcm_format = {1, 2, 48000, 48000 * 4, 4, 16, 0};
+    void* pcm_voice = nullptr;
+    SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                 engine, 5, &pcm_voice, &pcm_format, 0u, 2.0f, nullptr, nullptr, nullptr) == 0);
+    std::vector<uint8_t> pcm_bytes(480 * 4, 0);
+
+    WaveFormat xma2{};
+    xma2.tag = 0x0166;
+    xma2.channels = 2;
+    xma2.rate = 48000;
+    xma2.bytes_per_second = 48000 * 4;
+    xma2.block_align = 4;
+    xma2.bits = 16;
+    ReentrantCallback cb{};
+    cb.vtbl = kReentrantCallbackVtbl;
+    cb.pcm_voice = pcm_voice;
+    cb.pcm_buffer.audio_bytes = static_cast<uint32_t>(pcm_bytes.size());
+    cb.pcm_buffer.audio_data = pcm_bytes.data();
+    cb.pcm_buffer.context = reinterpret_cast<void*>(uintptr_t{0x7f00});
+    void* voice = nullptr;
+    SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                 engine, 5, &voice, &xma2, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+    cb.xma2_voice = voice;
+
+    constexpr int kPending = 8;
+    std::vector<std::vector<uint8_t>> packets(kPending + 1);
+    Buffer buffers[kPending + 1]{};
+    for (int i = 0; i <= kPending; ++i) {
+        packets[i] = Xma2Packet(1);
+        buffers[i].audio_bytes = static_cast<uint32_t>(packets[i].size());
+        buffers[i].audio_data = packets[i].data();
+        buffers[i].context = reinterpret_cast<void*>(uintptr_t{0x7e00} + static_cast<uintptr_t>(i));
+    }
+    cb.next_xma2 = &buffers[kPending];
+
+    // The XMA2 voice is started and playing before the flush: the first
+    // buffer reaches the host while the flush waits on the completion hold,
+    // the rest are still pending and the flush reports them.
+    SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(voice, 19, 0u, 0u) == 0);  // Start
+    XAUDIO2_XMA2_DECODE_STATS before{};
+    SX_CHECK(BlackwallXAudio2Xma2Stats(&before) == 0);
+    SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffers[0], nullptr) == 0);
+    SX_CHECK(WaitForStatsDelta(before, 1, 0));
+    for (int i = 1; i < kPending; ++i) {
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(voice, 21, &buffers[i], nullptr) == 0);
+    }
+    SX_CHECK(VCall<int32_t>(voice, 22) == 0);  // FlushSourceBuffers
+
+    // Because the voice is playing, the host flush keeps the buffer it is in
+    // the middle of, and the pending contexts queue behind it in submit order,
+    // so the ends can trail the flush call itself. Every accepted buffer still
+    // reports exactly one end, in submit order: the host buffers, the pending
+    // contexts, and the buffer the callback submitted.
+    SX_CHECK(WaitFor([&] { return cb.ends.load() >= kPending + 1; }, 15000));
+    SX_CHECK(cb.ends.load() == kPending + 1);
+    SX_CHECK(cb.host_calls.load() == kPending + 1);
+    SX_CHECK(cb.host_failures.load() == 0);
+    SX_CHECK(cb.next_submits.load() == 1);
+    SX_CHECK(cb.next_result.load() == 0);
+    for (int i = 0; i <= kPending; ++i) {
+        SX_CHECK(cb.order[i].load() == 0x7e00u + static_cast<uintptr_t>(i));
+    }
+    VoiceState st{};
+    VCall<void, VoiceState*, uint32_t>(voice, 25, &st, 0u);
+    SX_CHECK(st.queued == 0u);
+
+    VCall<int32_t, uint32_t, uint32_t>(voice, 20, 0u, 0u);  // Stop
+    VCall<void>(voice, 18);
+    VCall<void>(pcm_voice, 18);
+    VCall<void>(mastering, 18);
+    SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+    _putenv_s("BLACKWALL_XMA_TEST_COMPLETION_HOLD_MS", "");
+    return 0;
+}
+
+int RunXma2FlushCallbackHostCall() {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
+    std::atomic<int> outcome{-1};
+    HANDLE finished = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    SX_CHECK(finished != nullptr);
+    std::thread worker([&] {
+        outcome.store(RunXma2FlushCallbackHostCallBody());
+        SetEvent(finished);
+    });
+    const DWORD waited = WaitForSingleObject(finished, 15000);
+    if (waited != WAIT_OBJECT_0) {
+        std::cerr << "[test_xaudio2_guest] FAILED: XMA2 flush callback host call deadlocked (timeout)\n";
+        std::cerr.flush();
+        ExitProcess(1);
+    }
+    worker.join();
+    CloseHandle(finished);
+    SX_CHECK(outcome.load() == 0);
+    _putenv_s("BLACKWALL_XMA_TEST_COMPLETION_HOLD_MS", "");
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1514,6 +1679,7 @@ int main() {
     if (RunXma2DecodeFailureOrder() != 0) return 1;
     if (RunXma2CompletionCeilingOrder() != 0) return 1;
     if (RunXma2HostRefusalOrder() != 0) return 1;
+    if (RunXma2FlushCallbackHostCall() != 0) return 1;
     if (RunEngine(false) != 0) return 1;  // host output if there is a device, else the fallback
     if (RunEngine(true) != 0) return 1;   // silent output
     if (RunSpatialFallback() != 0) return 1;
