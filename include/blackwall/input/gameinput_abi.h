@@ -25,7 +25,11 @@ enum GAMEINPUT_KIND : uint32_t {
     GAMEINPUT_KIND_CONTROLLER_SWITCH = 0x00000008,
     GAMEINPUT_KIND_KEYBOARD = 0x00000010,
     GAMEINPUT_KIND_MOUSE = 0x00000020,
+    GAMEINPUT_KIND_ARCADE_STICK = 0x00010000,
+    GAMEINPUT_KIND_FLIGHT_STICK = 0x00020000,
     GAMEINPUT_KIND_GAMEPAD = 0x00040000,
+    GAMEINPUT_KIND_RACING_WHEEL = 0x00080000,
+    GAMEINPUT_KIND_UI_NAVIGATION = 0x01000000,
 };
 
 enum GAMEINPUT_GAMEPAD_BUTTONS : uint32_t {
@@ -102,6 +106,58 @@ struct GAMEINPUT_RUMBLE_PARAMS {
     float HighFrequency;
     float LeftTrigger;
     float RightTrigger;
+};
+
+// The virtual controller exposes these counts from a gamepad reading: six
+// axes in GAMEINPUT_GAMEPAD_STATE field order, the fourteen public button
+// bits, and one switch (the d-pad hat) as a GameInputSwitchPosition value.
+#define GAMEINPUT_CONTROLLER_AXIS_COUNT 6u
+#define GAMEINPUT_CONTROLLER_BUTTON_COUNT 14u
+#define GAMEINPUT_CONTROLLER_SWITCH_COUNT 1u
+
+// GameInputSwitchPosition values, in the public enum order. The one switch a
+// gamepad reading carries is the d-pad hat.
+enum GAMEINPUT_SWITCH_POSITION : int32_t {
+    GAMEINPUT_SWITCH_CENTER = 0,
+    GAMEINPUT_SWITCH_UP = 1,
+    GAMEINPUT_SWITCH_UP_RIGHT = 2,
+    GAMEINPUT_SWITCH_RIGHT = 3,
+    GAMEINPUT_SWITCH_DOWN_RIGHT = 4,
+    GAMEINPUT_SWITCH_DOWN = 5,
+    GAMEINPUT_SWITCH_DOWN_LEFT = 6,
+    GAMEINPUT_SWITCH_LEFT = 7,
+    GAMEINPUT_SWITCH_UP_LEFT = 8,
+};
+
+// The per-kind state structures the reading getters fill when the reading
+// carries that kind. Flight, racing and UI navigation layouts match the public
+// GameInput structs; a reading whose input kind does not include the kind
+// answers false for its state getter.
+struct GAMEINPUT_ARCADE_STICK_STATE {
+    uint32_t Buttons;
+};
+
+struct GAMEINPUT_FLIGHT_STICK_STATE {
+    uint32_t Buttons;
+    int32_t HatSwitch;
+    float Roll;
+    float Pitch;
+    float Yaw;
+    float Throttle;
+};
+
+struct GAMEINPUT_RACING_WHEEL_STATE {
+    uint32_t Buttons;
+    int32_t PatternShifterGear;
+    float Wheel;
+    float Throttle;
+    float Brake;
+    float Clutch;
+    float Handbrake;
+};
+
+struct GAMEINPUT_UI_NAVIGATION_STATE {
+    uint32_t Buttons;
 };
 
 BLACKWALL_GAMEINPUT_API int32_t GameInputCreate(uint64_t* out_game_input);
@@ -311,5 +367,16 @@ BLACKWALL_GAMEINPUT_API int32_t GameInputInjectMouseState(
     uint64_t game_input,
     uint64_t device_id,
     const GAMEINPUT_MOUSE_STATE* state);
+// Issue #632: injects one raw HID report as a gamepad reading. The report is
+// classified and decoded with the same decoder as GameInputDecodeHidReport; the
+// decoded state becomes the reading's gamepad state and the raw bytes are kept
+// on the snapshot as [ReportId, Data...], so IGameInputReading::GetRawReport
+// answers the same bytes. S_OK when decoded, S_FALSE for an unsupported or
+// short report (no reading is created), E_INVALIDARG for a null or oversized
+// report (over 4096 bytes).
+BLACKWALL_GAMEINPUT_API int32_t GameInputInjectHidReport(
+    uint64_t game_input,
+    uint64_t device_id,
+    const GAMEINPUT_HID_REPORT* report);
 
 }  // extern "C"

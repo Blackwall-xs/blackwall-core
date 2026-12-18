@@ -68,6 +68,7 @@ struct ReadingEntry {
     GAMEINPUT_GAMEPAD_STATE gamepad{};
     std::vector<GAMEINPUT_KEY_STATE> keys;
     GAMEINPUT_MOUSE_STATE mouse{};
+    std::vector<uint8_t> raw_report;
 };
 
 struct GameInputObject {
@@ -87,6 +88,9 @@ struct GameInputObject {
     // State behind the guest-facing readings (IGameInput::GetCurrentReading).
     bool gamepad_injected = false;
     GAMEINPUT_GAMEPAD_STATE injected_gamepad{};
+    // Issue #632: the raw HID bytes behind an injected gamepad state, empty
+    // when the state came from the scripted injection or the keyboard map.
+    std::vector<uint8_t> injected_raw_report;
     GAMEINPUT_GAMEPAD_STATE last_gamepad{};
     uint64_t gamepad_sequence = 1;
 
@@ -203,6 +207,7 @@ constexpr GiGuid kIidIUnknown = {0x00000000u, 0x0000u, 0x0000u, {0xC0, 0, 0, 0, 
 constexpr GiGuid kIidIAgileObject = {0x94EA2B94u, 0xE9CCu, 0x49E0u, {0xC0, 0xFF, 0xEE, 0x64, 0xCA, 0x8F, 0x5B, 0x90}};
 constexpr GiGuid kIidIGameInputDevice = {0x31DD86FBu, 0x4C1Bu, 0x408Au, {0x86, 0x8F, 0x43, 0x9B, 0x3C, 0xD4, 0x71, 0x25}};
 constexpr GiGuid kIidIGameInputReading = {0x2156947Au, 0xE1FAu, 0x4DE0u, {0xA3, 0x0B, 0xD8, 0x12, 0x93, 0x1D, 0xBD, 0x8D}};
+constexpr GiGuid kIidIGameInputRawDeviceReport = {0x61F08CF1u, 0x1FFCu, 0x40CAu, {0xA2, 0xB8, 0xE1, 0xAB, 0x8B, 0xC5, 0xB6, 0xDC}};
 
 bool GiGuidIs(uintptr_t riid, const GiGuid& guid) {
     return riid && std::memcmp(reinterpret_cast<const void*>(riid), &guid, sizeof(guid)) == 0;
@@ -229,6 +234,7 @@ struct GiString {
 struct GiDeviceProxy {
     const GiComFn* lpVtbl = nullptr;
     std::atomic<uint32_t> ref_count{1};
+    std::atomic<bool> input_synchronized{false};
     GiString name{};
     alignas(8) uint8_t info[kDeviceInfoSize] = {};
 };
@@ -243,6 +249,25 @@ struct GiReadingProxy {
     GAMEINPUT_GAMEPAD_STATE gamepad{};
     std::vector<GAMEINPUT_KEY_STATE> keys;
     GAMEINPUT_MOUSE_STATE mouse{};
+    // Issue #632: the raw input report bytes ([report id, payload...]) the
+    // snapshot was built from, empty for a reading with no raw report.
+    std::vector<uint8_t> raw_report;
+};
+
+// One COM raw-report view over a reading snapshot. GetRawReport returns a new
+// object each call, so two calls answer the same bytes and release separately.
+struct GiRawReportProxy {
+    const GiComFn* lpVtbl = nullptr;
+    std::atomic<uint32_t> ref_count{1};
+    uint64_t device_id = 0;
+    // GameInputRawDeviceReportInfo layout from the public header: kind, id,
+    // size, item count, items pointer. No parsed items are kept.
+    int32_t kind = 0;  // GameInputRawInputReport
+    uint32_t report_id = 0;
+    uint32_t size = 0;
+    uint32_t item_count = 0;
+    const void* items = nullptr;
+    std::vector<uint8_t> data;
 };
 
 static_assert(sizeof(GAMEINPUT_GAMEPAD_STATE) == 0x1c, "the console copies 28 bytes of gamepad state");
@@ -251,6 +276,7 @@ static_assert(sizeof(GAMEINPUT_MOUSE_STATE) == 40, "the console copies 40 bytes 
 GiDeviceProxy& VirtualGamepad();
 GiDeviceProxy& VirtualKeyboard();
 GiDeviceProxy& VirtualMouse();
+GiDeviceProxy& VirtualDeviceFor(uint64_t device_id);
 
 intptr_t BLACKWALL_GI_CALL DevQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
@@ -335,13 +361,82 @@ intptr_t BLACKWALL_GI_CALL DevSetRumbleState(void*, uintptr_t params, uintptr_t,
     return 0;
 }
 
+// The public IGameInputDevice slot names for the 21-slot table this shim
+// installs. An unsupported method answers the named E_NOTIMPL refusal and bumps
+// the process-wide refusal counter so a run can say how often it was asked.
+constexpr const char* kDeviceSlotNames[] = {
+    "GetDeviceInfo",
+    "GetDeviceStatus",
+    "GetBatteryState",
+    "CreateForceFeedbackEffect",
+    "IsForceFeedbackMotorPoweredOn",
+    "SetForceFeedbackMotorGain",
+    "SetHapticMotorState",
+    "SetRumbleState",
+    "SetInputSynchronizationState",
+    "SendInputSynchronizationHint",
+    "PowerOff",
+    "CreateRawDeviceReport",
+    "GetRawDeviceFeature",
+    "SetRawDeviceFeature",
+    "SendRawDeviceOutput",
+    "SendRawDeviceOutputWithResponse",
+    "ExecuteRawDeviceIoControl",
+    "AcquireExclusiveRawDeviceAccess",
+};
+
+const char* DeviceSlotName(int slot) {
+    return slot >= 3 && slot <= 20 ? kDeviceSlotNames[slot - 3] : "unknown";
+}
+
+std::atomic<uint64_t> g_device_refusals{0};
+
 template <int Slot>
 intptr_t BLACKWALL_GI_CALL DevTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    const uint64_t count = g_device_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
     if (GameInputTraceEnabled()) {
-        std::cerr << "[Blackwall][GameInput] device::vtable[" << Slot << "](a1=0x" << std::hex << a1 << ", a2=0x"
-                  << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
+        std::cerr << "[Blackwall][GameInput] IGameInputDevice::" << DeviceSlotName(Slot) << " (slot " << Slot
+                  << ", a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec
+                  << ") -> E_NOTIMPL (#" << count << ")\n";
     }
     return kE_NOTIMPL;
+}
+
+// The virtual controller advertises no force feedback motors, so a motor is
+// never powered and a gain write has nothing to change.
+intptr_t BLACKWALL_GI_CALL DevIsForceFeedbackMotorPoweredOn(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL DevSetForceFeedbackMotorGain(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 0;
+}
+
+// Input synchronization is a void call whose state the device keeps.
+intptr_t BLACKWALL_GI_CALL DevSetInputSynchronizationState(void* self, uintptr_t enabled, uintptr_t, uintptr_t) {
+    static_cast<GiDeviceProxy*>(self)->input_synchronized.store(enabled != 0, std::memory_order_relaxed);
+    return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL DevSendInputSynchronizationHint(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 0;
+}
+
+// The virtual devices are process-lifetime handles; a power-off request is
+// accepted and leaves them available.
+intptr_t BLACKWALL_GI_CALL DevPowerOff(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 0;
+}
+
+// Raw device access is not supported by the virtual devices: the refusal is a
+// bool, logged and counted when traced.
+intptr_t BLACKWALL_GI_CALL DevAcquireExclusiveRawDeviceAccess(void*, uintptr_t, uintptr_t, uintptr_t) {
+    const uint64_t count = g_device_refusals.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInputDevice::AcquireExclusiveRawDeviceAccess (slot 20) -> false (#"
+                  << count << ")\n";
+    }
+    return 0;
 }
 
 template <size_t... Is>
@@ -354,7 +449,13 @@ std::array<GiComFn, 21> BuildDeviceVtable() {
     vtbl[3] = &DevGetDeviceInfo;
     vtbl[4] = &DevGetDeviceStatus;
     vtbl[5] = &DevGetBatteryState;
+    vtbl[7] = &DevIsForceFeedbackMotorPoweredOn;
+    vtbl[8] = &DevSetForceFeedbackMotorGain;
     vtbl[10] = &DevSetRumbleState;
+    vtbl[11] = &DevSetInputSynchronizationState;
+    vtbl[12] = &DevSendInputSynchronizationHint;
+    vtbl[13] = &DevPowerOff;
+    vtbl[20] = &DevAcquireExclusiveRawDeviceAccess;
     return vtbl;
 }
 
@@ -410,6 +511,103 @@ GiDeviceProxy& VirtualDeviceFor(uint64_t device_id) {
     return VirtualGamepad();
 }
 
+// ---------------------------------------------------------------------------
+// IGameInputRawDeviceReport over a reading's raw HID bytes.
+// ---------------------------------------------------------------------------
+
+intptr_t BLACKWALL_GI_CALL ReadRawQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
+    auto** out = reinterpret_cast<void**>(ppv);
+    if (!out) return kE_POINTER;
+    *out = nullptr;
+    if (!GiGuidIs(riid, kIidIUnknown) && !GiGuidIs(riid, kIidIAgileObject) &&
+        !GiGuidIs(riid, kIidIGameInputRawDeviceReport)) {
+        return kE_NOINTERFACE;
+    }
+    static_cast<GiRawReportProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *out = self;
+    return kS_OK;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawAddRef(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return static_cast<intptr_t>(
+        static_cast<GiRawReportProxy*>(self)->ref_count.fetch_add(1, std::memory_order_relaxed) + 1);
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    auto* report = static_cast<GiRawReportProxy*>(self);
+    const uint32_t remaining = report->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (remaining == 0) delete report;
+    return static_cast<intptr_t>(remaining);
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawGetDevice(void* self, uintptr_t out_device, uintptr_t, uintptr_t) {
+    if (out_device) {
+        GiDeviceProxy& device = VirtualDeviceFor(static_cast<GiRawReportProxy*>(self)->device_id);
+        device.ref_count.fetch_add(1, std::memory_order_relaxed);
+        *reinterpret_cast<void**>(out_device) = &device;
+    }
+    return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawGetReportInfo(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    auto* report = static_cast<GiRawReportProxy*>(self);
+    return reinterpret_cast<intptr_t>(&report->kind);
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawGetRawDataSize(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return static_cast<intptr_t>(static_cast<GiRawReportProxy*>(self)->data.size());
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawGetRawData(void* self, uintptr_t buffer_size, uintptr_t buffer, uintptr_t) {
+    auto* report = static_cast<GiRawReportProxy*>(self);
+    if (!buffer || buffer_size == 0) return 0;
+    const size_t n = std::min<size_t>(buffer_size, report->data.size());
+    if (n > 0) std::memcpy(reinterpret_cast<void*>(buffer), report->data.data(), n);
+    return static_cast<intptr_t>(n);
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawSetRawData(void* self, uintptr_t buffer_size, uintptr_t buffer, uintptr_t) {
+    auto* report = static_cast<GiRawReportProxy*>(self);
+    if (!buffer || buffer_size != report->data.size()) return 0;
+    if (buffer_size > 0) std::memcpy(report->data.data(), reinterpret_cast<const void*>(buffer), buffer_size);
+    return 1;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawGetItemValue(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawSetItemValue(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawResetItemValue(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadRawResetAllItems(void*, uintptr_t, uintptr_t, uintptr_t) {
+    return 1;
+}
+
+constexpr std::array<GiComFn, 12> BuildRawReportVtable() {
+    return {
+        &ReadRawQueryInterface,
+        &ReadRawAddRef,
+        &ReadRawRelease,
+        &ReadRawGetDevice,
+        &ReadRawGetReportInfo,
+        &ReadRawGetRawDataSize,
+        &ReadRawGetRawData,
+        &ReadRawSetRawData,
+        &ReadRawGetItemValue,
+        &ReadRawSetItemValue,
+        &ReadRawResetItemValue,
+        &ReadRawResetAllItems,
+    };
+}
+
+const std::array<GiComFn, 12> kGiRawReportVtbl = BuildRawReportVtable();
+
 intptr_t BLACKWALL_GI_CALL ReadQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
     if (!out) return kE_POINTER;
@@ -457,6 +655,111 @@ intptr_t BLACKWALL_GI_CALL ReadGetDevice(void* self, uintptr_t out_device, uintp
     return 0;
 }
 
+// Issue #632: the reading getters answer from the same snapshot in the
+// public IGameInputReading declaration order. A kind the reading does not carry
+// answers 0 or false rather than inventing a value.
+
+constexpr uint32_t kGamepadButtonBits[GAMEINPUT_CONTROLLER_BUTTON_COUNT] = {
+    GAMEINPUT_GAMEPAD_MENU,
+    GAMEINPUT_GAMEPAD_VIEW,
+    GAMEINPUT_GAMEPAD_A,
+    GAMEINPUT_GAMEPAD_B,
+    GAMEINPUT_GAMEPAD_X,
+    GAMEINPUT_GAMEPAD_Y,
+    GAMEINPUT_GAMEPAD_DPAD_UP,
+    GAMEINPUT_GAMEPAD_DPAD_DOWN,
+    GAMEINPUT_GAMEPAD_DPAD_LEFT,
+    GAMEINPUT_GAMEPAD_DPAD_RIGHT,
+    GAMEINPUT_GAMEPAD_LEFT_SHOULDER,
+    GAMEINPUT_GAMEPAD_RIGHT_SHOULDER,
+    GAMEINPUT_GAMEPAD_LEFT_THUMBSTICK,
+    GAMEINPUT_GAMEPAD_RIGHT_THUMBSTICK,
+};
+
+bool IsGamepadReading(const GiReadingProxy* reading) {
+    return reading && (reading->input_kind & GAMEINPUT_KIND_GAMEPAD) != 0;
+}
+
+int32_t SwitchPositionFromGamepad(uint32_t buttons) {
+    const bool up = (buttons & GAMEINPUT_GAMEPAD_DPAD_UP) != 0;
+    const bool down = (buttons & GAMEINPUT_GAMEPAD_DPAD_DOWN) != 0;
+    const bool left = (buttons & GAMEINPUT_GAMEPAD_DPAD_LEFT) != 0;
+    const bool right = (buttons & GAMEINPUT_GAMEPAD_DPAD_RIGHT) != 0;
+    if (up && right) return GAMEINPUT_SWITCH_UP_RIGHT;
+    if (down && right) return GAMEINPUT_SWITCH_DOWN_RIGHT;
+    if (down && left) return GAMEINPUT_SWITCH_DOWN_LEFT;
+    if (up && left) return GAMEINPUT_SWITCH_UP_LEFT;
+    if (up) return GAMEINPUT_SWITCH_UP;
+    if (down) return GAMEINPUT_SWITCH_DOWN;
+    if (left) return GAMEINPUT_SWITCH_LEFT;
+    if (right) return GAMEINPUT_SWITCH_RIGHT;
+    return GAMEINPUT_SWITCH_CENTER;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetRawReport(void* self, uintptr_t out_report, uintptr_t, uintptr_t) {
+    auto** out = reinterpret_cast<void**>(out_report);
+    if (!out) return 0;
+    *out = nullptr;
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (reading->raw_report.empty()) return 0;
+    auto* report = new (std::nothrow) GiRawReportProxy();
+    if (!report) return 0;
+    report->lpVtbl = kGiRawReportVtbl.data();
+    report->device_id = reading->device_id;
+    report->report_id = reading->raw_report[0];
+    report->size = static_cast<uint32_t>(reading->raw_report.size());
+    report->data = reading->raw_report;
+    *out = report;
+    return 1;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetControllerAxisCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return IsGamepadReading(static_cast<GiReadingProxy*>(self)) ? GAMEINPUT_CONTROLLER_AXIS_COUNT : 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetControllerAxisState(void* self, uintptr_t count, uintptr_t array, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!IsGamepadReading(reading) || !array || count == 0) return 0;
+    const float axes[GAMEINPUT_CONTROLLER_AXIS_COUNT] = {
+        reading->gamepad.LeftTrigger,
+        reading->gamepad.RightTrigger,
+        reading->gamepad.LeftThumbstickX,
+        reading->gamepad.LeftThumbstickY,
+        reading->gamepad.RightThumbstickX,
+        reading->gamepad.RightThumbstickY,
+    };
+    const size_t n = std::min<size_t>(count, GAMEINPUT_CONTROLLER_AXIS_COUNT);
+    std::memcpy(reinterpret_cast<void*>(array), axes, n * sizeof(float));
+    return static_cast<intptr_t>(n);
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetControllerButtonCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return IsGamepadReading(static_cast<GiReadingProxy*>(self)) ? GAMEINPUT_CONTROLLER_BUTTON_COUNT : 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetControllerButtonState(void* self, uintptr_t count, uintptr_t array, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!IsGamepadReading(reading) || !array || count == 0) return 0;
+    auto* out = reinterpret_cast<bool*>(array);
+    const size_t n = std::min<size_t>(count, GAMEINPUT_CONTROLLER_BUTTON_COUNT);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (reading->gamepad.Buttons & kGamepadButtonBits[i]) != 0;
+    }
+    return static_cast<intptr_t>(n);
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetControllerSwitchCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
+    return IsGamepadReading(static_cast<GiReadingProxy*>(self)) ? GAMEINPUT_CONTROLLER_SWITCH_COUNT : 0;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetControllerSwitchState(void* self, uintptr_t count, uintptr_t array, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!IsGamepadReading(reading) || !array || count == 0) return 0;
+    auto* out = reinterpret_cast<int32_t*>(array);
+    out[0] = SwitchPositionFromGamepad(reading->gamepad.Buttons);
+    return 1;
+}
+
 intptr_t BLACKWALL_GI_CALL ReadGetKeyCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
     return static_cast<intptr_t>(static_cast<GiReadingProxy*>(self)->keys.size());
 }
@@ -481,20 +784,53 @@ intptr_t BLACKWALL_GI_CALL ReadGetMouseState(void* self, uintptr_t out_state, ui
     return 1;
 }
 
-intptr_t BLACKWALL_GI_CALL ReadGetGamepadState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
-    if (!out_state) return 0;
-    std::memcpy(reinterpret_cast<void*>(out_state), &static_cast<GiReadingProxy*>(self)->gamepad,
-                sizeof(GAMEINPUT_GAMEPAD_STATE));
+intptr_t BLACKWALL_GI_CALL ReadGetArcadeStickState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!out_state || (reading->input_kind & GAMEINPUT_KIND_ARCADE_STICK) == 0) return 0;
+    GAMEINPUT_ARCADE_STICK_STATE state{};
+    std::memcpy(reinterpret_cast<void*>(out_state), &state, sizeof(state));
     return 1;
 }
 
-// Every other reading method returns a count or a bool: zero means "this
+intptr_t BLACKWALL_GI_CALL ReadGetFlightStickState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!out_state || (reading->input_kind & GAMEINPUT_KIND_FLIGHT_STICK) == 0) return 0;
+    GAMEINPUT_FLIGHT_STICK_STATE state{};
+    state.HatSwitch = GAMEINPUT_SWITCH_CENTER;
+    std::memcpy(reinterpret_cast<void*>(out_state), &state, sizeof(state));
+    return 1;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetGamepadState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!out_state || !IsGamepadReading(reading)) return 0;
+    std::memcpy(reinterpret_cast<void*>(out_state), &reading->gamepad, sizeof(GAMEINPUT_GAMEPAD_STATE));
+    return 1;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetRacingWheelState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!out_state || (reading->input_kind & GAMEINPUT_KIND_RACING_WHEEL) == 0) return 0;
+    GAMEINPUT_RACING_WHEEL_STATE state{};
+    std::memcpy(reinterpret_cast<void*>(out_state), &state, sizeof(state));
+    return 1;
+}
+
+intptr_t BLACKWALL_GI_CALL ReadGetUiNavigationState(void* self, uintptr_t out_state, uintptr_t, uintptr_t) {
+    auto* reading = static_cast<GiReadingProxy*>(self);
+    if (!out_state || (reading->input_kind & GAMEINPUT_KIND_UI_NAVIGATION) == 0) return 0;
+    GAMEINPUT_UI_NAVIGATION_STATE state{};
+    std::memcpy(reinterpret_cast<void*>(out_state), &state, sizeof(state));
+    return 1;
+}
+
+// Every remaining reading method returns a count or a bool: zero means "this
 // reading has none of that".
 template <int Slot>
 intptr_t BLACKWALL_GI_CALL ReadEmptySlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
     if (GameInputTraceEnabled()) {
         std::cerr << "[Blackwall][GameInput] reading::vtable[" << Slot << "](a1=0x" << std::hex << a1 << ", a2=0x"
-                  << a2 << ", a3=0x" << a3 << std::dec << ") -> 0\n";
+                  << a2 << ", a3=0x" << a3 << std::dec << ") -> 0" << std::endl;
     }
     return 0;
 }
@@ -510,10 +846,21 @@ std::array<GiComFn, 29> BuildReadingVtable() {
     vtbl[4] = &ReadGetSequenceNumber;
     vtbl[5] = &ReadGetTimestamp;
     vtbl[6] = &ReadGetDevice;
+    vtbl[7] = &ReadGetRawReport;
+    vtbl[8] = &ReadGetControllerAxisCount;
+    vtbl[9] = &ReadGetControllerAxisState;
+    vtbl[10] = &ReadGetControllerButtonCount;
+    vtbl[11] = &ReadGetControllerButtonState;
+    vtbl[12] = &ReadGetControllerSwitchCount;
+    vtbl[13] = &ReadGetControllerSwitchState;
     vtbl[14] = &ReadGetKeyCount;
     vtbl[15] = &ReadGetKeyState;
     vtbl[16] = &ReadGetMouseState;
+    vtbl[20] = &ReadGetArcadeStickState;
+    vtbl[21] = &ReadGetFlightStickState;
     vtbl[22] = &ReadGetGamepadState;
+    vtbl[23] = &ReadGetRacingWheelState;
+    vtbl[24] = &ReadGetUiNavigationState;
     return vtbl;
 }
 
@@ -607,8 +954,9 @@ bool SameKeyState(const std::vector<GAMEINPUT_KEY_STATE>& left,
     return std::memcmp(left.data(), right.data(), left.size() * sizeof(GAMEINPUT_KEY_STATE)) == 0;
 }
 
-void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
+void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out, std::vector<uint8_t>* out_raw_report = nullptr) {
     *out = GAMEINPUT_GAMEPAD_STATE{};
+    if (out_raw_report) out_raw_report->clear();
 #if defined(_WIN32)
     struct XInputPad {
         uint16_t buttons;
@@ -665,7 +1013,7 @@ void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out) {
         // No XInput pad in any slot: try the raw HID pads next. They fill the
         // same state, so nothing downstream can tell them apart.
         GAMEINPUT_GAMEPAD_STATE hid{};
-        if (blackwall::gameinput::PollHidPad(&hid, nullptr, nullptr)) {
+        if (blackwall::gameinput::PollHidPad(&hid, nullptr, nullptr, out_raw_report)) {
             *out = hid;
             static std::atomic<bool> traced{false};
             if (!traced.exchange(true, std::memory_order_relaxed) && GameInputTraceEnabled()) {
@@ -784,8 +1132,9 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
         GAMEINPUT_GAMEPAD_STATE now{};
         if (obj->gamepad_injected) {
             now = obj->injected_gamepad;
+            reading->raw_report = obj->injected_raw_report;
         } else {
-            ReadHostGamepad(&now);
+            ReadHostGamepad(&now, &reading->raw_report);
         }
         if (std::memcmp(&now, &obj->last_gamepad, sizeof(now)) != 0) {
             obj->last_gamepad = now;
@@ -1317,6 +1666,38 @@ int32_t GameInputInjectGamepadState(
     std::lock_guard<std::mutex> lk(obj->mu);
     obj->injected_gamepad = entry.gamepad;
     obj->gamepad_injected = true;
+    obj->injected_raw_report.clear();
+    obj->PushReading(std::move(entry));
+    return kS_OK;
+}
+
+int32_t GameInputInjectHidReport(
+    uint64_t game_input,
+    uint64_t device_id,
+    const GAMEINPUT_HID_REPORT* report) {
+    if (!report) return kE_INVALIDARG;
+    auto obj = GetInstance(game_input);
+    if (!obj) return kE_HANDLE;
+    if (report->Length > 4096u) return kE_INVALIDARG;
+    if (report->Length > 0 && !report->Data) return kE_INVALIDARG;
+    const auto type = blackwall::gameinput::ClassifyHidPad(report->VendorId, report->ProductId);
+    GAMEINPUT_GAMEPAD_STATE decoded{};
+    if (!blackwall::gameinput::DecodeHidReport(type, report->ReportId, report->Data, report->Length, &decoded)) {
+        return kS_FALSE;
+    }
+    std::vector<uint8_t> raw;
+    raw.reserve(1 + report->Length);
+    raw.push_back(report->ReportId);
+    if (report->Length > 0) raw.insert(raw.end(), report->Data, report->Data + report->Length);
+    ReadingEntry entry{};
+    entry.device_id = device_id == 0 ? kVirtualGamepadId : device_id;
+    entry.input_kind = GAMEINPUT_KIND_GAMEPAD;
+    entry.gamepad = decoded;
+    entry.raw_report = raw;
+    std::lock_guard<std::mutex> lk(obj->mu);
+    obj->injected_gamepad = decoded;
+    obj->gamepad_injected = true;
+    obj->injected_raw_report = std::move(raw);
     obj->PushReading(std::move(entry));
     return kS_OK;
 }
