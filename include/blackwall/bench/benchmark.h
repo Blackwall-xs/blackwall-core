@@ -283,6 +283,9 @@ struct ProcessMemorySample {
     uint64_t commit_bytes = 0;
     uint64_t peak_commit_bytes = 0;
     uint64_t page_faults = 0;
+    // Issue #582: GPU allocation bytes the runner tracks through the shared
+    // XMem page registry, and the largest value the sampler has seen.
+    uint64_t tracked_gpu_bytes = 0;
     bool measured = false;
 };
 
@@ -304,6 +307,8 @@ struct ProcessMemoryReport {
     uint64_t observed_peak_rss_bytes = 0;
     uint64_t observed_peak_commit_bytes = 0;
     uint64_t page_faults = 0;
+    uint64_t tracked_gpu_bytes = 0;
+    uint64_t peak_tracked_gpu_bytes = 0;
     bool measured = false;
 };
 
@@ -333,6 +338,8 @@ private:
     uint64_t observed_peak_commit_bytes_ = 0;
     uint64_t peak_rss_bytes_ = 0;
     uint64_t peak_commit_bytes_ = 0;
+    uint64_t tracked_gpu_bytes_ = 0;
+    uint64_t peak_tracked_gpu_bytes_ = 0;
 };
 
 // ---------------------------------------------------------------------------

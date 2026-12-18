@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/coherence.h"
 
 namespace blackwall::bench {
 
@@ -132,6 +133,15 @@ struct Stage4Verdict {
     bool targets_enforced = false;
     // What the two gates concluded, in one sentence, for the report itself.
     std::string summary;
+
+    // Issue #582: the worst adapter's memory budget measurement under the
+    // generic VRAM-band policy. False when no adapter carried a memory reading.
+    // The band, ceilings and evaluated readings are those of the first adapter
+    // that reached the highest overall status, and each per-metric status is
+    // the worst across all measured adapters; with one adapter they are that
+    // adapter's own measurement.
+    bool has_memory_budget = false;
+    gpu::MemoryBudgetMeasurement memory_budget{};
 
     bool Empty() const noexcept { return title_id.empty(); }
 };
