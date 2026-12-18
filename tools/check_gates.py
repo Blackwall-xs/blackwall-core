@@ -12,9 +12,11 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
   G2 (docs)     : every relative markdown link resolves to a real file.
   G3 (scripts)  : every tools/*.py parses.
   G4 (status)   : the status artifacts are exactly what a fresh render of
-                  tools/generate_status.py produces, and every document quotes
+                  tools/generate_status.py produces, every document quotes
                   the same opcode figure, CTest baseline and AAA readiness
-                  total as the Tier 3 tracker they are derived from.
+                  total as the Tier 3 tracker they are derived from, and the
+                  registered Windows CTest target count in CMakeLists.txt
+                  equals the tracker's CTest baseline (issue #653).
   G5 (asset policy): no tracked file carries binary magic, a NUL byte or more
                   than the documented size cap, and no text file carries a
                   long encoded or compressed-looking run. The explicit
@@ -232,6 +234,18 @@ def gate_g3_hits(files):
     return failures, len(scripts)
 
 
+def gate_g4_registered_targets(cmake_text, tracker_total, tracker_rel="docs/TIER3_PROGRESS.md"):
+    """G4 sub-check (issue #653): registered Windows targets equal the tracker baseline."""
+    counted = generate_status.count_registered_test_targets(cmake_text)
+    if counted != tracker_total:
+        return [
+            "G4: CMakeLists.txt registers %d Windows CTest targets, the tracker quotes %d; "
+            "update 'CTest baseline: **%d/%d**' in %s (and the win32 target labels) in the same change"
+            % (counted, tracker_total, counted, counted, tracker_rel)
+        ]
+    return []
+
+
 def gate_g4_hits(files):
     """Generated artifacts and the current-state figures every document quotes."""
     failures = []
@@ -246,6 +260,15 @@ def gate_g4_hits(files):
         failures.extend("G4: %s" % line.strip() for line in detail if line.strip())
 
     facts = generate_status.read_tracker()
+    if not os.path.isfile("CMakeLists.txt"):
+        failures.append("G4: 'CMakeLists.txt' is missing")
+    else:
+        cmake_text = read_text("CMakeLists.txt")
+        if cmake_text is None:
+            failures.append("G4: cannot read 'CMakeLists.txt'")
+        else:
+            failures.extend(gate_g4_registered_targets(cmake_text, facts.tests_total))
+
     markdown = [f for f in files if f.lower().endswith(".md") and os.path.isfile(f)]
     readiness_total = None
     if os.path.isfile(READINESS_SOURCE):
