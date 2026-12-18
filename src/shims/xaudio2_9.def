@@ -25,3 +25,4 @@ EXPORTS
     XAudio2RenderAudioFrames @21
     XAudio2WriteWavFile @22
     Xma2DecodePacket @23
+    BlackwallXAudio2EffectStats @24
