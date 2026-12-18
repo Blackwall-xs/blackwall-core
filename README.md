@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (695 of 696 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `560` · **Tests:** `200/200` passing · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (695 of 696 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `560` · **Tests:** `201/201` passing · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -272,4 +272,4 @@ blackwall boot "<extracted package>\Mount" --in-process --gpu --stats
 
 * **Flags:** a boot with no flag uses the interactive default mode: in-process mapping (`--in-process` is the default; `--mode child`, `--child-process` or `--no-in-process` select the child process), import routing on (`--no-import-routing` turns it off), TLS slot-0 redirect on (`--no-tls-slot0-redirect` turns it off) and a visible present window (`--headless` hides it, `--window` shows it); `--mode interactive|child` fixes all four switches at once and an individual flag still overrides the mode; `--gpu` (default) uses the hardware adapter while `--warp` selects the software rasterizer; `--stats` prints FPS and D3D12 counts every second; `--fcap N` sets the frame cap (`--fcap 0` uncapped); `--trace` logs shim calls.
 * **Controls:** Keyboard when focused (Arrows = D-pad, WASD = left stick, IJKL = right stick, Enter/Space = A, Esc/Backspace = B, X = X, Y = Y, Q/E = shoulders, 1/3 = triggers, Tab = View, P = Menu) or the first connected XInput controller (with rumble).
-* **Exit & saves:** Stop the runner with `Ctrl+C` in the console. Save files are stored under `%TEMP%\blackwall_saves` (override with `BLACKWALL_SAVE_ROOT`).
+* **Exit & saves:** Stop the runner with `Ctrl+C` in the console. Save files are stored per user under `%LOCALAPPDATA%\Blackwall\saves\<user-id>\<configuration-id>`, and persistent local storage under `%LOCALAPPDATA%\Blackwall\pls\<user-id>`; the first default-layout open copies the legacy `%TEMP%\blackwall_saves\<configuration-id>` (or `%TEMP%\blackwall_pls`) tree into place once, leaving the old tree untouched. Setting `BLACKWALL_SAVE_ROOT` overrides both roots, keeps the old layout (`<root>\<configuration-id>` and `<root>\pls`) and skips that migration.
