@@ -34,6 +34,7 @@
 
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/runtime/frame_log.h"
+#include "blackwall/runtime/frame_log_session.h"
 
 #if defined(_WIN32)
 #include <process.h>
@@ -61,7 +62,6 @@ using blackwall::CompareFrameLogSessionMetadata;
 using blackwall::FormatFrameLogComparison;
 using blackwall::FormatFrameLogComparisonJson;
 using blackwall::FormatFrameLogSample;
-using blackwall::FormatFrameLogSessionHeaderLine;
 using blackwall::FormatFrameLogSessionSummary;
 using blackwall::FrameLogComparisonOptions;
 using blackwall::FrameLogHeaderLine;
@@ -71,6 +71,7 @@ using blackwall::FrameLogSessionSummary;
 using blackwall::FrameLogSwitchOn;
 using blackwall::FramePeriodStatistics;
 using blackwall::FramePresentMode;
+using blackwall::FrameTimingWindow;
 using blackwall::SanitizeSessionValue;
 using blackwall::SetSessionMetadata;
 using blackwall::TakePendingSessionMetadata;
