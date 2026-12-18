@@ -391,7 +391,7 @@ CURLcode curl_easy_perform(CURL* curl) {
             {
                 h.response_code = 503;
                 h.content_type = "application/json";
-                const std::string fallback = "{\"status\":\"offline\",\"emulator\":\"Blackwall-XCurl\"}";
+                const std::string fallback = "{\"status\":\"offline\",\"runner\":\"Blackwall-XCurl\"}";
                 body.assign(fallback.begin(), fallback.end());
             }
         }
