@@ -544,6 +544,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("host XAudio2 2.9 passthrough & silent fallback", "src/shims/xaudio2_shim.cpp", r"\bXAudio2Create\b"),
         CapabilityCheck("xaudio2_guest XMA2 decoding (#152)", "src/shims/xaudio2_guest.cpp", r"\bDecodeXma2\b|\bxma2_decoder\b"),
         CapabilityCheck("xaudio2_guest SetEffectChain (#152)", "src/shims/xaudio2_guest.cpp", r"\bVoiceSetEffectChain\b", absent_pattern=r"SetEffectChain\([^)]*\) -> E_NOTIMPL"),
+        CapabilityCheck("silent output executes the title effect chain (#626)", "src/shims/xaudio2_null_output.cpp", r"\bProcessEffects\b"),
         CapabilityCheck("IAcpHal::SubmitCommand dispatch (#152)", "src/shims/acphal_shim.cpp", r"\bAcpSubmitCommand\b", absent_pattern=r"uint32_t /\*flags\*/, const void\* /\*data\*/, uint32_t /\*extra\*/"),
         CapabilityCheck("real xapu Opus spectral decode (#152)", "src/shims/xapu_shim.cpp", r"\bcelt_decode\b|\bopus_decode\b|\bDecodeSpectralBands\b"),
     )
@@ -765,7 +766,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             notes=(
                 f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, "
                 "xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the "
-                "title's effect chain kept on the voice, IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy "
+                "title's effect chain kept on the voice and executed by the silent output engine on the quiet "
+                "path (#626), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy "
                 "into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band "
                 "envelope through an MDCT overlap-add (#152)"
             ),
