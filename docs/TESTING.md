@@ -43,15 +43,15 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   rewrites the block; PRs do not hand-edit it.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows target count, the managed-target counts and
-the four literal `add_test` runner blocks (`test_boot_hello_scarlett`,
+the Windows baseline. The Windows target count and the managed-target label
+counts are stated in the generated baseline block at the top of
+[`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), which counts the four literal
+`add_test` runner blocks (`test_boot_hello_scarlett`,
 `test_warm_pipeline_cache`, `test_boot_rt_showcase`,
-`test_boot_default_interactive`) that the count includes are stated in the
-generated baseline block at the top of [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md);
-run `python tools/check_test_labels.py` for the current label counts, and PRs do
+`test_boot_default_interactive`) among the Windows targets; run
+`python tools/check_test_labels.py` for the current label counts, and PRs do
 not hand-edit that block. Per-branch notes from earlier bases are frozen in
 [`BASELINE_HISTORY.md`](BASELINE_HISTORY.md).
-
 
 Run the audit alone with:
 
@@ -91,9 +91,9 @@ suite still exits 0. A skipped part inside a test whose live half ran is
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
 (`win32;cpu`) pins the line format and the exit code path. On the default
-`BLACKWALL_PREFER_WARP=1` run 214 of the 216 Windows targets pass and
-`test_bcpack_gpu` and `test_d3d12_pipeline_library` are Skipped on the WARP
-software adapter; with
+`BLACKWALL_PREFER_WARP=1` run the two skipped targets are `test_bcpack_gpu` and
+`test_d3d12_pipeline_library`, both Skipped on the WARP software adapter (the
+pass and skip figures are recorded in the tracker, not restated here); with
 `BLACKWALL_PREFER_WARP=0` the other five live-GPU targets run and pass on the
 hardware adapter while `test_bcpack_gpu` trips a pre-existing BC3 decode parity
 mismatch on the Radeon RX 6750 XT bring-up host, reproduced on the pre-change
@@ -168,7 +168,11 @@ ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 
 Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
 was never built fails CTest as a missing executable. `DISPLAY` and
-`WAYLAND_DISPLAY` may be empty: none of the eight needs a display. The quirks
+`WAYLAND_DISPLAY` may be empty: none of the eight CTest targets needs a display.
+The `cpu-shader-linux` job also builds
+`test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly,
+without a CTest entry, so the libstdc++ vector move-assignment path is
+exercised while the managed CTest target counts stay unchanged. The quirks
 table, the descriptor-heap gate, the udmabuf plan and the bridge translation
 half pass with no Vulkan device; the live half of `test_vulkan_bridge_host`
 prints `[SKIP] translated frame on the device (<reason>)` in the log when the
@@ -185,7 +189,7 @@ pull request:
 | `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the G4 registered-target count and the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
-| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux. |
+| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
 | `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 
