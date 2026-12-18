@@ -29,6 +29,50 @@ using blackwall::runtime::ReadWholeFile;
 using blackwall::runtime::RunBoundedBoot;
 using blackwall::runtime::WriteWholeFile;
 
+// Issue #624: the newest `blackwall-crash-evidence-<pid>-<tick>-<phase>.json`
+// the fault path left in the dump folder, by the tick in its own name. Empty
+// when the run left none.
+std::string ReadNewestCrashEvidence(const std::string& directory) {
+    const std::string prefix = "blackwall-crash-evidence-";
+    const std::string suffix = ".json";
+    std::error_code error;
+    std::string best_name;
+    unsigned long long best_tick = 0;
+    bool found = false;
+    for (std::filesystem::directory_iterator it(std::filesystem::path(directory), error), end;
+         !error && it != end; it.increment(error)) {
+        if (!it->is_regular_file(error)) continue;
+        const std::string name = it->path().filename().string();
+        if (name.size() <= prefix.size() + suffix.size()) continue;
+        if (name.compare(0, prefix.size(), prefix) != 0) continue;
+        if (name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
+        const std::string stamp =
+            name.substr(prefix.size(), name.size() - prefix.size() - suffix.size());
+        const size_t first = stamp.find('-');
+        if (first == std::string::npos) continue;
+        const size_t second = stamp.find('-', first + 1);
+        if (second == std::string::npos || second + 1 >= stamp.size()) continue;
+        const std::string tick_text = stamp.substr(first + 1, second - first - 1);
+        if (tick_text.empty()) continue;
+        bool digits = true;
+        for (char c : tick_text) {
+            if (c < '0' || c > '9') {
+                digits = false;
+                break;
+            }
+        }
+        if (!digits) continue;
+        const unsigned long long tick = std::strtoull(tick_text.c_str(), nullptr, 10);
+        if (!found || tick > best_tick || (tick == best_tick && name > best_name)) {
+            found = true;
+            best_tick = tick;
+            best_name = name;
+        }
+    }
+    if (!found) return std::string();
+    return ReadWholeFile((std::filesystem::path(directory) / best_name).string());
+}
+
 uint64_t CountFiles(const std::string& directory, const char* extension) {
     std::error_code error;
     uint64_t count = 0;
@@ -176,6 +220,7 @@ int RunDiagnoseCommand(int argc, char** argv) {
     artifacts.dxil_modules = CountFiles(dxil_dir, nullptr);
     artifacts.pso_states = CountFiles(pso_dir, nullptr);
     artifacts.minidumps = CountFiles(dump_dir, ".dmp");
+    artifacts.crash_evidence = ReadNewestCrashEvidence(dump_dir);
 
     const std::string log = ReadWholeFile(log_path);
     const DiagnoseReport report = BuildDiagnoseReport(log, options, outcome, artifacts);
