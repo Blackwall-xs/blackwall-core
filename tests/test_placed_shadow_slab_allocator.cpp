@@ -283,7 +283,6 @@ void TestFreeValidatesLiveRange() {
 
     blackwall::gpu::SlabAllocation a;
     CHECK_OK(alloc.Allocate(256, &a));
-    const std::int64_t slab_id = a.slab_id;
     const std::size_t offset = a.offset;
 
     // Forged: wrong size for the same slab_id/offset.
@@ -368,8 +367,9 @@ void TestRetireKeepsLiveSlabs() {
     // Free a only; b's slab still holds a live allocation and must not retire.
     CHECK_OK(alloc.Free(a));
     const std::size_t retired = alloc.RetireUnusedSlabs();
-    // Only fully-empty slabs retire; b's slab is live, a's may or may not be
-    // the same slab as b's. Either way b's slab stays.
+    // Only fully-empty slabs retire; at most a's single slab can retire here,
+    // and b's slab is live so it stays.
+    CHECK(retired <= 1);
     CHECK_EQ(alloc.Stats().slab_count >= 1, true);
     // b must still be freeable by its stable id.
     CHECK_OK(alloc.Free(b));
