@@ -15,8 +15,25 @@
 #include "blackwall/loader/pe_loader.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/readiness_gate.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 namespace blackwall {
+
+// Issue #621: what the last BootPackage call did with the package drive letter,
+// so a test can assert the collision and the chosen letter and the future boot
+// report (issue #569) can carry both fields.
+struct PackageDriveBootRecord {
+    char requested = 0;
+    char chosen = 0;
+    bool collision = false;
+    bool mapped = false;
+    vfs::PackageDriveStatus requested_status = vfs::PackageDriveStatus::InvalidLetter;
+    vfs::PackageDriveStatus chosen_status = vfs::PackageDriveStatus::InvalidLetter;
+    // The letter BLACKWALL_PACKAGE_DRIVE carried when the boot published it
+    // (the chosen letter after a fallback), read back from the environment; 0
+    // when no letter was mapped and nothing was published.
+    char published = 0;
+};
 
 struct PackageInspectionReport {
     GameConfig config;
@@ -55,6 +72,9 @@ public:
     const BootModeSettings& LastBootMode() const noexcept { return last_boot_mode_; }
     size_t LastBootTlsSlot0SitesPatched() const noexcept { return last_boot_tls_slot0_sites_; }
     ImportRoutingSummary LastBootRoutingSummary() const noexcept { return last_boot_routing_; }
+    const PackageDriveBootRecord& LastBootPackageDrive() const noexcept {
+        return last_boot_package_drive_;
+    }
 
     // Issue #569: the report of the last BootPackage call and whether writing
     // it succeeded. LastBootReportStatus() is not ok when a report path was
@@ -71,6 +91,7 @@ private:
     BootModeSettings last_boot_mode_{};
     size_t last_boot_tls_slot0_sites_ = 0;
     ImportRoutingSummary last_boot_routing_{};
+    PackageDriveBootRecord last_boot_package_drive_{};
     runtime::BootReport last_boot_report_{};
     Status last_boot_report_status_ = Status::Ok();
 };
