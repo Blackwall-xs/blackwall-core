@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -47,6 +48,17 @@ struct WaveFormat {
     uint16_t tag, channels;
     uint32_t rate, bytes_per_second;
     uint16_t block_align, bits, extra;
+};
+// XAUDIO2_EFFECT_DESCRIPTOR and XAUDIO2_EFFECT_CHAIN, packed as xaudio2.h
+// packs them.
+struct EffectDescriptorLocal {
+    void* effect;
+    int32_t initial_state;
+    uint32_t output_channels;
+};
+struct EffectChainLocal {
+    uint32_t count;
+    void* descriptors;
 };
 #pragma pack(pop)
 
@@ -95,6 +107,194 @@ bool WaitFor(Pred pred, int timeout_ms = 5000) {
     }
     return pred();
 }
+
+// ---------------------------------------------------------------------------
+// #626: a synthetic title effect object. It is an IXAPO laid out in the
+// declaration order xapo.h gives (IUnknown's three slots first, then
+// GetRegistrationProperties through CalcOutputFrames) with the optional
+// IXAPOParameters face that QueryInterface hands back. The silent output engine
+// drives it the way a host engine would drive a title's own object, and what it
+// observes is recorded here.
+// ---------------------------------------------------------------------------
+
+struct XapoObjectGuid {
+    uint32_t a;
+    uint16_t b, c;
+    uint8_t d[8];
+};
+// IID_IXAPOParameters and IID_IUnknown, xapo.h.
+const XapoObjectGuid kXapoIidParameters = {0x26D95C66u, 0x80F2u, 0x499Au,
+                                           {0xAD, 0x54, 0x5A, 0xE7, 0xF0, 0x1C, 0x6D, 0x98}};
+const XapoObjectGuid kXapoIidUnknown = {0u, 0u, 0u, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
+
+#pragma pack(push, 1)
+struct XapoLockedParams {
+    const void* format;
+    uint32_t max_frames;
+};
+struct XapoProcessParamsLocal {
+    void* buffer;
+    int32_t flags;
+    uint32_t valid_frames;
+};
+#pragma pack(pop)
+
+struct SyntheticEffect;
+void* const* SyntheticEffectVtbl();
+void* const* SyntheticParametersVtbl();
+
+// The IXAPOParameters face: its own vtable pointer, so the engine's
+// QueryInterface receives an interface distinct from the IXAPO one.
+struct SyntheticEffectParameters {
+    void* const* vtbl;
+    SyntheticEffect* owner;
+};
+
+struct SyntheticEffect {
+    void* const* vtbl;  // IXAPO
+    std::atomic<uint32_t> refs{1};
+    SyntheticEffectParameters parameters_face{};
+    // What the engine did to this object.
+    std::atomic<int> query_calls{0}, lock_calls{0}, unlock_calls{0}, process_calls{0}, set_parameters_calls{0};
+    // Failure modes the test arms: LockForProcess answers E_FAIL, Process
+    // faults once (access violation), Process throws once (C++ exception).
+    std::atomic<int> fail_lock{0}, fault_process{0}, throw_process{0};
+    // What the engine locked and processed.
+    std::atomic<uint32_t> locked_tag{0}, locked_bits{0}, locked_rate{0};
+    std::atomic<uint32_t> locked_in_channels{0}, locked_out_channels{0}, locked_max_frames{0};
+    std::atomic<uint32_t> last_frames{0}, last_flags{0}, last_enabled{0};
+    std::atomic<uint32_t> expected_frames{0};
+    std::atomic<int> frames_ok{1};
+    std::atomic<uint32_t> param_bytes{0};
+    uint8_t observed_parameters[16] = {};
+
+    SyntheticEffect() : vtbl(SyntheticEffectVtbl()) {
+        parameters_face.vtbl = SyntheticParametersVtbl();
+        parameters_face.owner = this;
+    }
+};
+
+int32_t WINAPI FxQueryInterface(SyntheticEffect* fx, const XapoObjectGuid* riid, void** out) {
+    if (!out) return static_cast<int32_t>(0x80004003u);
+    *out = nullptr;
+    if (!riid) return static_cast<int32_t>(0x80004002u);
+    ++fx->query_calls;
+    if (std::memcmp(riid, &kXapoIidParameters, sizeof(XapoObjectGuid)) == 0) {
+        fx->refs.fetch_add(1);
+        *out = &fx->parameters_face;
+        return 0;
+    }
+    if (std::memcmp(riid, &kXapoIidUnknown, sizeof(XapoObjectGuid)) == 0) {
+        fx->refs.fetch_add(1);
+        *out = fx;
+        return 0;
+    }
+    return static_cast<int32_t>(0x80004002u);
+}
+uint32_t WINAPI FxAddRef(SyntheticEffect* fx) { return fx->refs.fetch_add(1) + 1; }
+uint32_t WINAPI FxRelease(SyntheticEffect* fx) { return fx->refs.fetch_sub(1) - 1; }
+int32_t WINAPI FxGetRegistrationProperties(SyntheticEffect*, void**) {
+    return static_cast<int32_t>(0x80004001u);
+}
+int32_t WINAPI FxIsInputFormatSupported(SyntheticEffect*, const void*, const void*, void**) {
+    return static_cast<int32_t>(0x80004001u);
+}
+int32_t WINAPI FxIsOutputFormatSupported(SyntheticEffect*, const void*, const void*, void**) {
+    return static_cast<int32_t>(0x80004001u);
+}
+int32_t WINAPI FxInitialize(SyntheticEffect*, const void*, uint32_t) { return 0; }
+void WINAPI FxReset(SyntheticEffect*) {}
+
+int32_t WINAPI FxLockForProcess(SyntheticEffect* fx, uint32_t in_count, const XapoLockedParams* in,
+                                uint32_t out_count, const XapoLockedParams* out) {
+    ++fx->lock_calls;
+    if (fx->fail_lock.load() != 0) return static_cast<int32_t>(0x80004005u);
+    if (in_count != 1 || out_count != 1 || !in || !out || !in[0].format || !out[0].format) {
+        return static_cast<int32_t>(0x80070057u);
+    }
+    const uint8_t* in_format = static_cast<const uint8_t*>(in[0].format);
+    uint16_t tag = 0, in_channels = 0, bits = 0, out_channels = 0;
+    uint32_t rate = 0;
+    std::memcpy(&tag, in_format, 2);
+    std::memcpy(&in_channels, in_format + 2, 2);
+    std::memcpy(&rate, in_format + 4, 4);
+    std::memcpy(&bits, in_format + 14, 2);
+    std::memcpy(&out_channels, static_cast<const uint8_t*>(out[0].format) + 2, 2);
+    fx->locked_tag = tag;
+    fx->locked_bits = bits;
+    fx->locked_rate = rate;
+    fx->locked_in_channels = in_channels;
+    fx->locked_out_channels = out_channels;
+    fx->locked_max_frames = in[0].max_frames;
+    return 0;
+}
+
+void WINAPI FxUnlockForProcess(SyntheticEffect* fx) { ++fx->unlock_calls; }
+
+void WINAPI FxProcess(SyntheticEffect* fx, uint32_t in_count, const XapoProcessParamsLocal* in, uint32_t out_count,
+                      XapoProcessParamsLocal* out, uint32_t enabled) {
+    ++fx->process_calls;
+    if (fx->fault_process.exchange(0) != 0) {
+        volatile int* fault = nullptr;
+        *fault = 1;  // access violation, caught by the engine's guard
+        return;
+    }
+    if (fx->throw_process.exchange(0) != 0) {
+        throw 7;  // C++ exception, caught by the engine's guard
+    }
+    if (in_count != 1 || out_count != 1 || !in || !out || !out[0].buffer) return;
+    fx->last_frames = out[0].valid_frames;
+    fx->last_flags = static_cast<uint32_t>(in[0].flags);
+    fx->last_enabled = enabled;
+    const uint32_t expected = fx->expected_frames.load();
+    if (expected != 0 && out[0].valid_frames != expected) fx->frames_ok.store(0);
+    // The quiet path hands the chain a silent block; report it silent on the
+    // way out, as an XAPO may.
+    out[0].flags = 0;  // XAPO_BUFFER_SILENT
+    out[0].valid_frames = in[0].valid_frames;
+}
+
+uint32_t WINAPI FxCalcInputFrames(SyntheticEffect*, uint32_t frames) { return frames; }
+uint32_t WINAPI FxCalcOutputFrames(SyntheticEffect*, uint32_t frames) { return frames; }
+
+int32_t WINAPI FxParamsQueryInterface(SyntheticEffectParameters* face, const XapoObjectGuid* riid, void** out) {
+    return FxQueryInterface(face->owner, riid, out);
+}
+uint32_t WINAPI FxParamsAddRef(SyntheticEffectParameters* face) { return FxAddRef(face->owner); }
+uint32_t WINAPI FxParamsRelease(SyntheticEffectParameters* face) { return FxRelease(face->owner); }
+void WINAPI FxSetParameters(SyntheticEffectParameters* face, const void* params, uint32_t bytes) {
+    SyntheticEffect* fx = face->owner;
+    ++fx->set_parameters_calls;
+    fx->param_bytes = bytes;
+    if (params && bytes != 0) {
+        const uint32_t copy = bytes < sizeof(fx->observed_parameters) ? bytes
+                                                                     : static_cast<uint32_t>(sizeof(fx->observed_parameters));
+        std::memcpy(fx->observed_parameters, params, copy);
+    }
+}
+void WINAPI FxGetParameters(SyntheticEffectParameters* face, void* params, uint32_t bytes) {
+    SyntheticEffect* fx = face->owner;
+    const uint32_t stored = fx->param_bytes.load();
+    const uint32_t copy = bytes < stored ? bytes : stored;
+    if (params && copy != 0) std::memcpy(params, fx->observed_parameters, copy);
+}
+
+void* const kSyntheticEffectVtblEntries[] = {
+    reinterpret_cast<void*>(&FxQueryInterface),          reinterpret_cast<void*>(&FxAddRef),
+    reinterpret_cast<void*>(&FxRelease),                reinterpret_cast<void*>(&FxGetRegistrationProperties),
+    reinterpret_cast<void*>(&FxIsInputFormatSupported), reinterpret_cast<void*>(&FxIsOutputFormatSupported),
+    reinterpret_cast<void*>(&FxInitialize),             reinterpret_cast<void*>(&FxReset),
+    reinterpret_cast<void*>(&FxLockForProcess),         reinterpret_cast<void*>(&FxUnlockForProcess),
+    reinterpret_cast<void*>(&FxProcess),                reinterpret_cast<void*>(&FxCalcInputFrames),
+    reinterpret_cast<void*>(&FxCalcOutputFrames),
+};
+void* const kSyntheticParametersVtblEntries[] = {
+    reinterpret_cast<void*>(&FxParamsQueryInterface), reinterpret_cast<void*>(&FxParamsAddRef),
+    reinterpret_cast<void*>(&FxParamsRelease),        reinterpret_cast<void*>(&FxSetParameters),
+    reinterpret_cast<void*>(&FxGetParameters),
+};
+void* const* SyntheticEffectVtbl() { return kSyntheticEffectVtblEntries; }
+void* const* SyntheticParametersVtbl() { return kSyntheticParametersVtblEntries; }
 
 int RunEngine(bool force_silent) {
     _putenv_s("BLACKWALL_XAUDIO2_SILENT", force_silent ? "1" : "0");
@@ -328,25 +528,13 @@ int RunXma2VoiceAndEffects() {
     SX_CHECK(details.channels == 2u);
     SX_CHECK(details.rate == 48000u);
 
-    // The effect chain the title installs is kept on the voice: its slots answer
-    // instead of the call being refused.
-    uint8_t effect_a = 0;
-    uint8_t effect_b = 0;
-    // xaudio2.h packs its structures, so the descriptor table starts right after
-    // the count instead of at the next pointer boundary.
-#pragma pack(push, 1)
-    struct EffectDesc {
-        void* effect;
-        int32_t initial_state;
-        uint32_t output_channels;
-    };
-    struct EffectChainLocal {
-        uint32_t count;
-        void* descriptors;
-    };
-#pragma pack(pop)
-    const EffectDesc descriptors[2] = {{&effect_a, 1, 2}, {&effect_b, 0, 2}};
-    const EffectChainLocal chain = {2, const_cast<EffectDesc*>(descriptors)};
+    // The effect chain the title installs is kept on the voice and the silent
+    // engine runs it on the quiet path, so the slots hold synthetic IXAPO
+    // objects rather than placeholders.
+    SyntheticEffect effect_a;
+    SyntheticEffect effect_b;
+    const EffectDescriptorLocal descriptors[2] = {{&effect_a, 1, 2}, {&effect_b, 0, 2}};
+    const EffectChainLocal chain = {2, const_cast<EffectDescriptorLocal*>(descriptors)};
     SX_CHECK(VCall<int32_t, const EffectChainLocal*>(voice, 2, &chain) == 0);
 
     int32_t state = -1;
@@ -370,8 +558,10 @@ int RunXma2VoiceAndEffects() {
     // A slot past the chain is refused, and a chain wider than the console's
     // ceiling is refused rather than silently clipped.
     SX_CHECK(VCall<int32_t, uint32_t, void*, uint32_t>(voice, 7, 5u, readback, 4u) < 0);
-    EffectDesc wide_descriptors[9];
-    for (EffectDesc& descriptor : wide_descriptors) descriptor = EffectDesc{&effect_a, 1, 2};
+    EffectDescriptorLocal wide_descriptors[9];
+    for (EffectDescriptorLocal& descriptor : wide_descriptors) {
+        descriptor = EffectDescriptorLocal{&effect_a, 1, 2};
+    }
     const EffectChainLocal wide = {9, wide_descriptors};
     SX_CHECK(VCall<int32_t, const EffectChainLocal*>(voice, 2, &wide) == static_cast<int32_t>(0x80070057u));
 
@@ -603,11 +793,12 @@ int RunSpatialFallback() {
 // chain's slots addressable and its state answers, whether the host runs the
 // effects or the shim keeps them.
 int RunEffectChainForwarding() {
-    // The effect objects here are placeholders, not real IXAPO implementations,
-    // so this drives the silent engine: a real host would call them as COM
-    // objects and fault. What is checked is the chain contract a title relies
-    // on (slots, initial state, enable/disable, parameters, ceiling), which the
-    // silent engine answers exactly as a real host does.
+    // The effect objects here are synthetic IXAPO implementations, so the
+    // silent engine may call them on the quiet path without faulting. What is
+    // checked is the chain contract a title relies on (slots, initial state,
+    // enable/disable, parameters, ceiling), which the silent engine answers
+    // exactly as a real host does; RunEffectChainExecution checks the calls the
+    // engine makes into the objects.
     {
         _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
         void* engine = nullptr;
@@ -622,20 +813,10 @@ int RunEffectChainForwarding() {
         SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
                      engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
 
-#pragma pack(push, 1)
-        struct EffectDesc {
-            void* effect;
-            int32_t initial_state;
-            uint32_t output_channels;
-        };
-        struct EffectChainLocal {
-            uint32_t count;
-            void* descriptors;
-        };
-#pragma pack(pop)
-        uint8_t effect_a = 0, effect_b = 0;
-        const EffectDesc descs[2] = {{&effect_a, 1, 2}, {&effect_b, 0, 2}};
-        const EffectChainLocal chain = {2, const_cast<EffectDesc*>(descs)};
+        SyntheticEffect effect_a;
+        SyntheticEffect effect_b;
+        const EffectDescriptorLocal descs[2] = {{&effect_a, 1, 2}, {&effect_b, 0, 2}};
+        const EffectChainLocal chain = {2, const_cast<EffectDescriptorLocal*>(descs)};
         SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &chain) == 0);
 
         // The chain's slots answer: the first effect starts enabled, the second
@@ -662,8 +843,8 @@ int RunEffectChainForwarding() {
         for (int i = 0; i < 4; ++i) SX_CHECK(readback[i] == params[i]);
 
         // A chain wider than the console ceiling is still refused.
-        EffectDesc wide_descs[9];
-        for (EffectDesc& d : wide_descs) d = EffectDesc{&effect_a, 1, 2};
+        EffectDescriptorLocal wide_descs[9];
+        for (EffectDescriptorLocal& d : wide_descs) d = EffectDescriptorLocal{&effect_a, 1, 2};
         const EffectChainLocal wide = {9, wide_descs};
         SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &wide) ==
                  static_cast<int32_t>(0x80070057u));
@@ -671,6 +852,191 @@ int RunEffectChainForwarding() {
         VCall<void>(source, 18);
         VCall<void>(mastering, 18);
         SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+    }
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// #626: the title's XAPO effect chain executes on the quiet output path. A
+// synthetic effect object installed on a voice is called once per 10 ms pass
+// over that pass's block, with the voice's format locked and the title's
+// parameter bytes delivered through IXAPOParameters; a disabled slot is not
+// called; and a faulting, throwing or refusing effect leaves the chain on its
+// passthrough path and is counted.
+// ---------------------------------------------------------------------------
+int RunEffectChainExecution() {
+    _putenv_s("BLACKWALL_XAUDIO2_SILENT", "1");
+
+    // 1. A source voice's chain runs once per pass, and the mastering voice's
+    //    chain runs too.
+    {
+        XAUDIO2_EFFECT_STATS before{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&before) == 0);
+
+        const uint32_t kBlockFrames = 480;  // 10 ms at 48000 Hz
+        SyntheticEffect fx;
+        SyntheticEffect second;
+        SyntheticEffect master_fx;
+        fx.expected_frames = kBlockFrames;
+        second.expected_frames = kBlockFrames;
+        master_fx.expected_frames = kBlockFrames;
+
+        void* engine = nullptr;
+        SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+        void* mastering = nullptr;
+        SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                     engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+        const EffectDescriptorLocal master_desc{&master_fx, 1, 2};
+        const EffectChainLocal master_chain{1, const_cast<EffectDescriptorLocal*>(&master_desc)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(mastering, 2, &master_chain) == 0);
+
+        const WaveFormat format = {1, 2, 48000, 48000 * 4, 4, 16, 0};  // PCM16 stereo
+        VoiceCallback cb{kVoiceCallbackVtbl};
+        void* source = nullptr;
+        SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                     engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+
+        // Slot 0 starts enabled and slot 1 starts disabled.
+        const EffectDescriptorLocal descs[2] = {{&fx, 1, 2}, {&second, 0, 2}};
+        const EffectChainLocal chain{2, const_cast<EffectDescriptorLocal*>(descs)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &chain) == 0);
+
+        // Parameters written to a slot reach the effect object's own
+        // IXAPOParameters interface with the same bytes.
+        const uint8_t params[6] = {0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6};
+        SX_CHECK(VCall<int32_t, uint32_t, const void*, uint32_t, uint32_t>(source, 6, 0u, params, 6u, 0u) == 0);
+        SX_CHECK(fx.set_parameters_calls.load() == 1);
+        SX_CHECK(fx.param_bytes.load() == 6u);
+        for (int i = 0; i < 6; ++i) SX_CHECK(fx.observed_parameters[i] == params[i]);
+        // The disabled slot's object has not been touched at all.
+        SX_CHECK(second.lock_calls.load() == 0 && second.process_calls.load() == 0);
+        SX_CHECK(second.set_parameters_calls.load() == 0);
+
+        // 100 ms of PCM16 stereo: the voice plays it in 10 ms passes and the
+        // chain runs once per pass.
+        const std::vector<uint8_t> pcm(4800 * 4, 0);
+        Buffer buffer{};
+        buffer.audio_bytes = static_cast<uint32_t>(pcm.size());
+        buffer.audio_data = pcm.data();
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+        const int passes_before = cb.pass_start.load();
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);  // Start
+        SX_CHECK(WaitFor([&] { return cb.buffer_end >= 1; }));
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);  // Stop
+        const int passes = cb.pass_start.load() - passes_before;
+        SX_CHECK(passes > 0);
+        SX_CHECK(fx.process_calls.load() == passes);  // one Process call per pass
+        SX_CHECK(fx.lock_calls.load() == 1);
+        SX_CHECK(fx.locked_tag.load() == 1u);  // WAVE_FORMAT_PCM
+        SX_CHECK(fx.locked_bits.load() == 16u);
+        SX_CHECK(fx.locked_rate.load() == 48000u);
+        SX_CHECK(fx.locked_in_channels.load() == 2u);
+        SX_CHECK(fx.locked_out_channels.load() == 2u);
+        SX_CHECK(fx.locked_max_frames.load() == kBlockFrames);
+        SX_CHECK(fx.last_frames.load() == kBlockFrames);
+        SX_CHECK(fx.last_flags.load() == 1u);  // XAPO_BUFFER_VALID input block
+        SX_CHECK(fx.last_enabled.load() == 1u);
+        SX_CHECK(fx.frames_ok.load() == 1);
+        SX_CHECK(second.process_calls.load() == 0);
+
+        // A mastering voice's chain runs on the quiet path as well, locked as
+        // 32-bit float.
+        SX_CHECK(WaitFor([&] { return master_fx.process_calls.load() >= 2; }));
+        SX_CHECK(master_fx.locked_tag.load() == 3u);  // WAVE_FORMAT_IEEE_FLOAT
+        SX_CHECK(master_fx.locked_bits.load() == 32u);
+        SX_CHECK(master_fx.locked_rate.load() == 48000u);
+        SX_CHECK(master_fx.last_frames.load() == kBlockFrames);
+        SX_CHECK(master_fx.frames_ok.load() == 1);
+
+        // Disabling slot 0 stops its calls; enabling slot 1 starts its calls.
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 4, 0u, 0u) == 0);  // DisableEffect(0)
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 3, 1u, 0u) == 0);  // EnableEffect(1)
+        buffer.context = reinterpret_cast<void*>(uintptr_t{0x6260});
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);  // Start
+        SX_CHECK(WaitFor([&] { return second.process_calls.load() >= 3; }));
+        const int fx_frozen = fx.process_calls.load();
+        SX_CHECK(WaitFor([&] { return second.process_calls.load() >= fx_frozen + 3; }));
+        SX_CHECK(fx.process_calls.load() == fx_frozen);
+        SX_CHECK(second.lock_calls.load() == 1);
+        SX_CHECK(second.frames_ok.load() == 1);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);  // Stop
+
+        VCall<void>(source, 18);
+        VCall<void>(mastering, 18);
+        SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+
+        XAUDIO2_EFFECT_STATS after{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&after) == 0);
+        SX_CHECK(after.EffectsRun - before.EffectsRun ==
+                 static_cast<uint64_t>(fx.process_calls.load() + second.process_calls.load() +
+                                       master_fx.process_calls.load()));
+        SX_CHECK(after.EffectsRefused == before.EffectsRefused);
+        SX_CHECK(after.EffectsCrashed == before.EffectsCrashed);
+    }
+
+    // 2. A faulting, throwing or refusing effect leaves the block passing
+    //    through unchanged and is counted; the rest of the chain keeps running.
+    {
+        XAUDIO2_EFFECT_STATS before{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&before) == 0);
+
+        SyntheticEffect faulting;
+        SyntheticEffect refusing;
+        SyntheticEffect throwing;
+        SyntheticEffect good;
+        faulting.fault_process = 1;
+        refusing.fail_lock = 1;
+        throwing.throw_process = 1;
+        good.expected_frames = 480;
+
+        void* engine = nullptr;
+        SX_CHECK(XAudio2Create(&engine, 0, 0) == 0);
+        void* mastering = nullptr;
+        SX_CHECK(VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                     engine, 7, &mastering, 2u, 48000u, 0u, nullptr, nullptr, 6u) == 0);
+
+        const WaveFormat format = {1, 2, 48000, 48000 * 4, 4, 16, 0};
+        VoiceCallback cb{kVoiceCallbackVtbl};
+        void* source = nullptr;
+        SX_CHECK(VCall<int32_t, void**, const WaveFormat*, uint32_t, float, void*, const VoiceSends*, const void*>(
+                     engine, 5, &source, &format, 0u, 2.0f, &cb, nullptr, nullptr) == 0);
+        const EffectDescriptorLocal descs[4] = {
+            {&faulting, 1, 2}, {&refusing, 1, 2}, {&throwing, 1, 2}, {&good, 1, 2}};
+        const EffectChainLocal chain{4, const_cast<EffectDescriptorLocal*>(descs)};
+        SX_CHECK(VCall<int32_t, const EffectChainLocal*>(source, 2, &chain) == 0);
+
+        const std::vector<uint8_t> pcm(4800 * 4, 0);
+        Buffer buffer{};
+        buffer.audio_bytes = static_cast<uint32_t>(pcm.size());
+        buffer.audio_data = pcm.data();
+        SX_CHECK(VCall<int32_t, const Buffer*, const void*>(source, 21, &buffer, nullptr) == 0);
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 19, 0u, 0u) == 0);  // Start
+        SX_CHECK(WaitFor([&] { return good.process_calls.load() >= 5; }));
+        SX_CHECK(VCall<int32_t, uint32_t, uint32_t>(source, 20, 0u, 0u) == 0);  // Stop
+
+        // Each broken slot was called once, fell back to passthrough and is out
+        // of the chain from then on; the last slot kept running every pass.
+        SX_CHECK(faulting.process_calls.load() == 1);
+        SX_CHECK(refusing.lock_calls.load() == 1);
+        SX_CHECK(refusing.process_calls.load() == 0);
+        SX_CHECK(throwing.process_calls.load() == 1);
+        SX_CHECK(good.process_calls.load() >= 5);
+        SX_CHECK(good.locked_in_channels.load() == 2u);
+        SX_CHECK(good.locked_out_channels.load() == 2u);
+        SX_CHECK(good.last_frames.load() == 480u);
+        SX_CHECK(good.frames_ok.load() == 1);
+
+        VCall<void>(source, 18);
+        VCall<void>(mastering, 18);
+        SX_CHECK(VCall<uint32_t>(engine, 2) == 0);
+
+        XAUDIO2_EFFECT_STATS after{};
+        SX_CHECK(BlackwallXAudio2EffectStats(&after) == 0);
+        SX_CHECK(after.EffectsRun - before.EffectsRun == static_cast<uint64_t>(good.process_calls.load()));
+        SX_CHECK(after.EffectsRefused - before.EffectsRefused == 1u);
+        SX_CHECK(after.EffectsCrashed - before.EffectsCrashed == 2u);
     }
     _putenv_s("BLACKWALL_XAUDIO2_SILENT", "");
     return 0;
@@ -686,6 +1052,7 @@ int main() {
     if (RunEngine(true) != 0) return 1;   // silent output
     if (RunSpatialFallback() != 0) return 1;
     if (RunEffectChainForwarding() != 0) return 1;
+    if (RunEffectChainExecution() != 0) return 1;
     std::cout << "[test_xaudio2_guest] All guest-facing XAudio2 checks passed.\n";
     return 0;
 }
