@@ -73,7 +73,7 @@ std::string SessionStartUtc() {
     gmtime_r(&now, &utc);
 #endif
     char text[32];
-    const int written = std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    const size_t written = std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%SZ", &utc);
     return written > 0 ? std::string(text) : std::string();
 }
 
