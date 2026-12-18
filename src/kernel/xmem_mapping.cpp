@@ -868,6 +868,9 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         // the conservative direction: the frame is retained, never reissued.
         (void)store_.FreePages(to_free);
     }
+    // Issue #697: the views and reservations above left the address space, so
+    // any region answer cached for them is stale.
+    InvalidateHostPermissionCache();
 
     pages_.clear();
     pfn_owners_.clear();

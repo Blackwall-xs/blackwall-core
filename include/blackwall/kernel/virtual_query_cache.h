@@ -21,6 +21,9 @@ struct VirtualRegionInfo {
     uint32_t type = 0;
     uintptr_t allocation_base = 0;
     uint32_t allocation_protect = 0;
+    // The host MBI's PartitionId (0 on a client host). Carried so the XMem
+    // query answer keeps the field the pre-cache memcpy copied.
+    uint16_t partition_id = 0;
 };
 
 // Backend invoked on a cache miss. Returns Status::Ok() and fills *out_info

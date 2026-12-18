@@ -60,11 +60,12 @@ relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`, because it
 drives the runner and on Windows `blackwall --doctor --json` creates a D3D12
 device, and adds no CTest target. Issue #691 extends
 `test_f80_hierarchical_writewatch` and adds no CTest target.
-Issue #634 adds `test_skip_contract` (`win32;cpu`) as target 216, and issue
-#650 adds `test_frame_log_report` (`win32;cpu`) as target 217, so this
-merged branch registers **217** Windows targets (213 `blackwall_add_test`
-names plus the four literal blocks) and the contract audits **225** managed
-targets (217 `win32`, 8 `linux-safe`, 54 `cpu`, 171 `gpu`, 9 `vulkan`).
+Issue #634 adds `test_skip_contract` (`win32;cpu`) as target 216, issue #697
+adds `test_i697_xmem_query_cache` (`win32;cpu`) as target 217, and issue #650
+adds `test_frame_log_report` (`win32;cpu`) as target 218, so this merged
+branch registers **218** Windows targets (214 `blackwall_add_test` names plus
+the four literal blocks) and the contract audits **226** managed targets
+(218 `win32`, 8 `linux-safe`, 55 `cpu`, 171 `gpu`, 9 `vulkan`).
 The earlier `main` at `d36205f9` carried **208** Windows targets (204
 `blackwall_add_test` names plus the four literal blocks) and **216** managed
 targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
@@ -90,7 +91,7 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (217/217 on this merged branch over the `origin/main` at `345c527e`).
+tracker baseline (218/218 on this merged branch over the `origin/main` at `1b4bc71e`).
 
 ### The CTest skip contract (issue #634)
 
@@ -182,7 +183,11 @@ ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 
 Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
 was never built fails CTest as a missing executable. `DISPLAY` and
-`WAYLAND_DISPLAY` may be empty: none of the eight needs a display. The quirks
+`WAYLAND_DISPLAY` may be empty: none of the eight CTest targets needs a display.
+The `cpu-shader-linux` job also builds
+`test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly,
+without a CTest entry, so the libstdc++ vector move-assignment path is
+exercised while the managed CTest target counts stay unchanged. The quirks
 table, the descriptor-heap gate, the udmabuf plan and the bridge translation
 half pass with no Vulkan device; the live half of `test_vulkan_bridge_host`
 prints `[SKIP] translated frame on the device (<reason>)` in the log when the
@@ -199,7 +204,7 @@ pull request:
 | `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the G4 registered-target count and the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
-| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux. |
+| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
 | `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 
