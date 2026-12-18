@@ -732,6 +732,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("InitializeApiImplEx2 & QueryApiImpl", "src/shims/xgameruntime_shim.cpp", r"\bInitializeApiImplEx2\s*\("),
         CapabilityCheck("XPackage mount/chunk/install-monitor slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageFindChunkAvailability\b"),
         CapabilityCheck("XPackage write stats & mount path (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageGetWriteStats\b"),
+        CapabilityCheck("XPackage install-chunk and uninstall slots (#636)", "src/shims/xgr_api_tables.cpp", r"\bPackageInstallChunks\b"),
         CapabilityCheck("XNetworking full slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXNetworkingQueryPreferredLocalUdpMultiplayerPort\b"),
         CapabilityCheck("typed XWinRT interfaces (#151)", "src/shims/xwinrt_activation.cpp", r"\bXWinRTTypedInterface\b"),
     )
@@ -927,7 +928,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=xsys_target,
             notes=(
                 f"{xruntime_cnt + xsystem_cnt} exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; "
-                "XPackage mount/chunk/install-monitor/write-stats slots, every XNetworking slot (#151) and the "
+                "XPackage mount/chunk/install-monitor/write-stats slots, the install-chunk and uninstall slots "
+                "answered from the offline package model (#636), every XNetworking slot (#151) and the "
                 "typed XWinRT projections for the 20 built-in offline classes"
             ),
         ),

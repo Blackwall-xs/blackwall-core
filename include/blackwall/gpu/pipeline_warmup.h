@@ -56,6 +56,10 @@ struct WarmupOptions {
     // When non-empty, `prepare-shaders` writes FormatWarmCacheCoverageJson
     // of the verified manifest coverage to this path beside the manifest.
     std::string coverage_json_path;
+    // Issue #654: names a drawn hot set path explicitly. Empty means
+    // `prepare-shaders` looks for drawn-pipelines.txt in the book directory
+    // and measures the hot set coverage only when that file is present.
+    std::string hotset_path;
 };
 
 struct WarmupSummary {
