@@ -16,9 +16,11 @@
 // element widths the shim places, with the bytes the placement does not touch
 // left exactly where they were.
 //
-// The live half needs a D3D12 device and runs on WARP first, the discrete
-// adapter only when `BLACKWALL_PREFER_WARP=0`. Without a device the test
-// reports the skip and passes, the way the other live GPU tests do.
+// The live half needs a real hardware D3D12 adapter (BC block compression is
+// not implemented on WARP): WARP is picked first and the discrete adapter
+// only when `BLACKWALL_PREFER_WARP=0`. Without a device, or on a software
+// adapter, the test reports the skip through the CTest skip contract (exit
+// code 77, `tests/skip_report.h`) and CTest lists it as Skipped.
 
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +33,7 @@
 #include "blackwall/gpu/bcpack_gpu.h"
 #include "blackwall/io/bcpack.h"
 #include "blackwall/io/dstorage_codec.h"
+#include "skip_report.h"
 
 #if defined(_WIN32)
 #include <cstdlib>
@@ -658,9 +661,9 @@ int TestUntileParity(uint32_t swizzle, uint32_t bc, uint32_t width, uint32_t hei
 
 int main() {
 #if !defined(_WIN32)
-    std::cout << "[test_bcpack_gpu] not a Windows host: skipped\n";
-    return 0;
+    return blackwall::test::ReportSkip("test_bcpack_gpu", "not a Windows host");
 #else
+    namespace test = blackwall::test;
     // The switch is read per call, so the test turns the path on for its live
     // half and proves the off answer at the end.
     if (_putenv("BLACKWALL_GPU_BCPACK=1") != 0) {
@@ -668,18 +671,14 @@ int main() {
         return 1;
     }
     if (!gpu::BcPackGpuAvailable()) {
-        std::cout << "[test_bcpack_gpu] no D3D12 device for the compute decoders: skipped\n";
-        return 0;
+        return test::ReportSkip("test_bcpack_gpu",
+                                "no D3D12 device for the compute decoders");
     }
     // The BC decode kernels keep a hardware gate: WARP does not implement the
-    // BC block-compression formats, so on a software adapter no BC decode
-    // parity runs, the way the whole test is skipped when no device is up.
-    // The untile kernel below moves compressed blocks without decoding them,
-    // so it still runs on a software adapter.
+    // BC block-compression formats, so on a software adapter no BC decode or
+    // untile parity runs and the live half is skipped. The CPU switch-off
+    // answer below still runs, so a WARP host keeps that check.
     const bool on_software = gpu::BcPackGpuDeviceIsSoftware();
-    if (on_software) {
-        std::cout << "[test_bcpack_gpu] software adapter (WARP): BC decode parity skipped, BC1-BC7 need real hardware\n";
-    }
 
     // One stream per format, at lengths that cross the reference history's own
     // 256-block window and the chunk the BC6H and BC7 kernel walks.
@@ -714,8 +713,8 @@ int main() {
     // variants and both element widths the shim places, at sizes that cut
     // across a block and a block row.
     // On a software adapter (WARP) there is no real hardware to run the
-    // untile path against, so skip the parity comparison - BC untile needs
-    // real hardware, the same way BC decode does.
+    // untile path against, so the live parity comparison is not run and the
+    // test reports the skip at the end, the same way BC decode does.
     const uint32_t swizzles[] = {XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D,
                                  XG_SWIZZLE_MODE_4KB_S,  XG_SWIZZLE_MODE_4KB_D,
                                  XG_SWIZZLE_MODE_64KB_S, XG_SWIZZLE_MODE_64KB_D};
@@ -732,8 +731,6 @@ int main() {
                 }
             }
         }
-    } else {
-        std::cout << "[test_bcpack_gpu] software adapter (WARP): BC untile parity skipped, needs real hardware\n";
     }
 
     // The off answer: the switch read as it is, the entry points take no
@@ -758,13 +755,16 @@ int main() {
     GPU_CHECK(not_used.empty());
     GPU_CHECK(_putenv("BLACKWALL_GPU_BCPACK=1") == 0);
 
-    const gpu::BcPackGpuStats stats = gpu::BcPackGpuStatsSnapshot();
-    if (!on_software) {
-        GPU_CHECK(stats.decodes == 42u);
-        GPU_CHECK(stats.untiles == 24u);
-    } else {
-        std::cout << "[test_bcpack_gpu] software adapter (WARP): GPU decode/untile stats skipped, needs real hardware\n";
+    if (on_software) {
+        // The live half (decode and untile parity and their stats) did not
+        // run on this adapter; the CPU switch-off checks above did.
+        return test::ReportSkip(
+            "test_bcpack_gpu",
+            "software adapter (WARP): BC decode and untile parity need a real hardware adapter");
     }
+    const gpu::BcPackGpuStats stats = gpu::BcPackGpuStatsSnapshot();
+    GPU_CHECK(stats.decodes == 42u);
+    GPU_CHECK(stats.untiles == 24u);
 
     std::cout << "[test_bcpack_gpu] " << stats.decodes << " GPU decodes and " << stats.untiles
               << " GPU untiles, all bit-exact against the CPU references\n";
