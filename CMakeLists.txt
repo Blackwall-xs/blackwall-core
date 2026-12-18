@@ -1024,10 +1024,16 @@ blackwall_add_test(test_f78_pass_profiler tests/test_f78_pass_profiler.cpp)
 blackwall_enable_warnings(test_f78_pass_profiler)
 
 # Issue #529: the versioned frame log, its writer and the offline comparison.
-# Device-free like F78, so the test runs on any host and needs the tool built.
+# Issue #645: the bottleneck verdict record and the comparison tool output.
+# Device-free like F78, so the tests run on any host and need the tool built.
 blackwall_add_test(test_frame_log tests/test_frame_log.cpp)
 add_dependencies(test_frame_log blackwall_frame_log_compare)
 blackwall_enable_warnings(test_frame_log)
+set_tests_properties(test_frame_log PROPERTIES LABELS "win32;cpu")
+blackwall_add_test(test_frame_log_compare tests/test_frame_log_compare.cpp)
+add_dependencies(test_frame_log_compare blackwall_frame_log_compare)
+blackwall_enable_warnings(test_frame_log_compare)
+set_tests_properties(test_frame_log_compare PROPERTIES LABELS "win32;cpu")
 
 # Issue #650: the Stage 4 report built from a run's frame log
 # (`blackwall_bench --from-frame-log`). Device-free: the report reads the log

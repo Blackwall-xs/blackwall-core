@@ -300,7 +300,109 @@ std::string JsonEscape(const std::string& text) {
     return out;
 }
 
+std::string RulesText(const BottleneckVerdict& verdict) {
+    if (verdict.rules.empty()) return "none";
+    std::string text;
+    for (size_t i = 0; i < verdict.rules.size(); ++i) {
+        if (i != 0) text += ';';
+        text += BottleneckRuleName(verdict.rules[i].rule);
+        text += '[';
+        text += verdict.rules[i].evidence;
+        text += ']';
+    }
+    return text;
+}
+
+bool ParseRuleList(const std::string& text, std::vector<BottleneckRuleHit>* out,
+                   std::string* error) {
+    out->clear();
+    if (text == "none") return true;
+    if (text.empty()) {
+        if (error) *error = "empty verdict rule list";
+        return false;
+    }
+    size_t start = 0;
+    while (start <= text.size()) {
+        const size_t semi = text.find(';', start);
+        const size_t end = semi == std::string::npos ? text.size() : semi;
+        const std::string item = text.substr(start, end - start);
+        const size_t open = item.find('[');
+        if (open == std::string::npos || open == 0 || item.back() != ']') {
+            if (error) *error = "malformed verdict rule '" + item + "'";
+            return false;
+        }
+        BottleneckRule rule{};
+        if (!BottleneckRuleFromName(item.substr(0, open), &rule)) {
+            if (error) *error = "unknown verdict rule '" + item.substr(0, open) + "'";
+            return false;
+        }
+        const std::string evidence = item.substr(open + 1, item.size() - open - 2);
+        if (evidence.empty() || evidence.find('[') != std::string::npos ||
+            evidence.find(']') != std::string::npos) {
+            if (error) *error = "malformed verdict rule evidence";
+            return false;
+        }
+        out->push_back({rule, evidence});
+        if (semi == std::string::npos) break;
+        start = semi + 1;
+    }
+    return true;
+}
+
+uint64_t QuarterCeil(uint64_t value) {
+    return value / 4 + (value % 4 != 0 ? 1 : 0);
+}
+
 }  // namespace
+
+const char* BottleneckRuleName(BottleneckRule rule) noexcept {
+    switch (rule) {
+        case BottleneckRule::CompileBurst: return "compile-burst";
+        case BottleneckRule::PresentTimeout: return "present-timeout";
+        case BottleneckRule::PresentDropped: return "present-dropped";
+        case BottleneckRule::RunnerWait: return "runner-wait";
+        case BottleneckRule::TitleWait: return "title-wait";
+        case BottleneckRule::PeriodBound: return "period-bound";
+        case BottleneckRule::TitleCpuBound: return "title-cpu-bound";
+        case BottleneckRule::DrawBound: return "draw-bound";
+        case BottleneckRule::SlowFrame: return "slow-frame";
+    }
+    return "period-bound";
+}
+
+bool BottleneckRuleFromName(const std::string& name, BottleneckRule* out) noexcept {
+    static const BottleneckRule kRules[kFrameLogBottleneckRuleCount] = {
+        BottleneckRule::CompileBurst,   BottleneckRule::PresentTimeout,
+        BottleneckRule::PresentDropped, BottleneckRule::RunnerWait,
+        BottleneckRule::TitleWait,      BottleneckRule::PeriodBound,
+        BottleneckRule::TitleCpuBound,  BottleneckRule::DrawBound,
+        BottleneckRule::SlowFrame,
+    };
+    for (const BottleneckRule rule : kRules) {
+        if (name == BottleneckRuleName(rule)) {
+            if (out) *out = rule;
+            return true;
+        }
+    }
+    return false;
+}
+
+const char* BottleneckThreadRoleName(BottleneckThreadRole role) noexcept {
+    switch (role) {
+        case BottleneckThreadRole::Unknown: return "unknown";
+        case BottleneckThreadRole::TitleThread: return "title";
+        case BottleneckThreadRole::RunnerThread: return "runner";
+    }
+    return "unknown";
+}
+
+bool BottleneckThreadRoleFromName(const std::string& name,
+                                  BottleneckThreadRole* out) noexcept {
+    if (name == "unknown") { if (out) *out = BottleneckThreadRole::Unknown; return true; }
+    if (name == "title") { if (out) *out = BottleneckThreadRole::TitleThread; return true; }
+    if (name == "runner") { if (out) *out = BottleneckThreadRole::RunnerThread; return true; }
+    return false;
+}
 
 // "# blackwall-frame-log session schema=1 build_id=... adapter=... ..."
 std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata) {
@@ -419,6 +521,419 @@ bool FramePresentModeFromName(const std::string& name, FramePresentMode* out) no
     return false;
 }
 
+BottleneckVerdict EvaluateBottleneckVerdict(const BottleneckRunSummary& run) {
+    BottleneckVerdict verdict{};
+    verdict.present = true;
+    verdict.frames = run.frame_period_us.size();
+    verdict.min_frames = kFrameLogBottleneckMinFrames;
+    verdict.thread_name = "none";
+    if (verdict.frames == 0) {
+        verdict.insufficient_evidence = true;
+        return verdict;
+    }
+
+    const bool has_cpu = run.frame_cpu_us.size() == run.frame_period_us.size();
+    uint64_t total_period = 0;
+    uint64_t max_period = 0;
+    size_t max_index = 0;
+    for (size_t i = 0; i < run.frame_period_us.size(); ++i) {
+        const uint64_t period = run.frame_period_us[i];
+        total_period += period;
+        if (period > kFrameLogBottleneckSlowPeriodUs) ++verdict.slow_frames;
+        if (period > max_period) {
+            max_period = period;
+            max_index = i;
+        }
+    }
+    std::vector<uint64_t> sorted_periods = run.frame_period_us;
+    std::sort(sorted_periods.begin(), sorted_periods.end());
+    verdict.p95_period_us = bench::NearestRank(sorted_periods, 0.95);
+    verdict.max_period_us = max_period;
+
+    uint64_t total_cpu = 0;
+    uint64_t p95_cpu = 0;
+    if (has_cpu) {
+        std::vector<uint64_t> sorted_cpu = run.frame_cpu_us;
+        for (const uint64_t cpu : run.frame_cpu_us) total_cpu += cpu;
+        std::sort(sorted_cpu.begin(), sorted_cpu.end());
+        p95_cpu = bench::NearestRank(sorted_cpu, 0.95);
+    }
+    const bool total_wait_known = has_cpu && total_period >= total_cpu;
+    const uint64_t total_wait = total_wait_known ? total_period - total_cpu : 0;
+
+    const bool has_compiles = run.frame_compiles.size() == run.frame_period_us.size();
+    uint64_t slow_window_compiles = 0;
+    if (has_compiles) {
+        for (size_t i = 0; i < run.frame_compiles.size(); ++i) {
+            verdict.compile_count += run.frame_compiles[i];
+            if (run.frame_period_us[i] > kFrameLogBottleneckSlowPeriodUs) {
+                slow_window_compiles += run.frame_compiles[i];
+            }
+        }
+    }
+    verdict.compile_burst =
+        has_compiles && slow_window_compiles >= kFrameLogBottleneckCompileBurstCount;
+
+    if (verdict.frames < verdict.min_frames) {
+        // Below the minimum window the verdict never guesses: no rule fires and
+        // no thread is named.
+        verdict.insufficient_evidence = true;
+        return verdict;
+    }
+
+    // Attribute the slowest frame once the window is wide enough to judge.
+    verdict.has_attributed_frame = true;
+    verdict.attributed_frame = max_index;
+    verdict.attributed_period_us = max_period;
+    const uint64_t attributed_cpu = has_cpu ? run.frame_cpu_us[max_index] : 0;
+    const uint64_t attributed_wait =
+        has_cpu && max_period >= attributed_cpu ? max_period - attributed_cpu : max_period;
+    const bool attributed_title = has_cpu && attributed_cpu > attributed_wait;
+    verdict.attributed_role =
+        attributed_title ? BottleneckThreadRole::TitleThread : BottleneckThreadRole::RunnerThread;
+
+    const size_t flag_threshold =
+        verdict.frames * kFrameLogBottleneckFlagPercent / 100 > 0
+            ? verdict.frames * kFrameLogBottleneckFlagPercent / 100
+            : 1;
+    const auto push = [&verdict](BottleneckRule rule, std::string evidence) {
+        verdict.rules.push_back({rule, std::move(evidence)});
+    };
+
+    if (verdict.compile_burst) {
+        push(BottleneckRule::CompileBurst,
+             "compiles_in_slow_frames=" + Unsigned(slow_window_compiles) +
+                 ",compiles_total=" + Unsigned(verdict.compile_count) +
+                 ",slow_frames=" + Unsigned(verdict.slow_frames));
+    }
+    if (run.timeout_frames >= flag_threshold) {
+        push(BottleneckRule::PresentTimeout,
+             "timeout_frames=" + Unsigned(run.timeout_frames) +
+                 ",frames=" + Unsigned(verdict.frames));
+    }
+    if (run.dropped_frames >= flag_threshold) {
+        push(BottleneckRule::PresentDropped,
+             "dropped_frames=" + Unsigned(run.dropped_frames) +
+                 ",frames=" + Unsigned(verdict.frames));
+    }
+    const uint64_t wait_threshold = QuarterCeil(total_period);
+    if (run.has_wait_evidence && run.runner_wait_us > 0 &&
+        run.runner_wait_us >= wait_threshold) {
+        push(BottleneckRule::RunnerWait,
+             "runner_wait_us=" + Unsigned(run.runner_wait_us) +
+                 ",total_period_us=" + Unsigned(total_period));
+    }
+    if (run.has_wait_evidence && run.title_wait_us > 0 &&
+        run.title_wait_us >= wait_threshold) {
+        push(BottleneckRule::TitleWait,
+             "title_wait_us=" + Unsigned(run.title_wait_us) +
+                 ",total_period_us=" + Unsigned(total_period));
+    }
+    // A p95 period over the slow-period line always fires at least one rule:
+    // period-bound when the title CPU share does not own the overrun (p95 CPU
+    // at or under its line, or no CPU split) or when the wait share is at
+    // least half the period, and title-cpu-bound otherwise. Within budget is
+    // reserved for runs whose p95 period is at or under the line.
+    const bool period_over = verdict.p95_period_us > kFrameLogBottleneckSlowPeriodUs;
+    const bool title_cpu_over = has_cpu && p95_cpu > kFrameLogBottleneckTitleCpuUs;
+    const bool wait_dominates = !total_wait_known || total_wait >= total_cpu;
+    if (period_over && (!title_cpu_over || wait_dominates)) {
+        push(BottleneckRule::PeriodBound,
+             "p95_period_us=" + Unsigned(verdict.p95_period_us) +
+                 ",wait_us=" +
+                 (total_wait_known ? Unsigned(total_wait) : std::string("unknown")) +
+                 ",total_period_us=" + Unsigned(total_period));
+    }
+    if (title_cpu_over) {
+        push(BottleneckRule::TitleCpuBound,
+             "p95_cpu_us=" + Unsigned(p95_cpu) +
+                 ",threshold_us=" + Unsigned(kFrameLogBottleneckTitleCpuUs));
+    }
+    if (run.has_draw_count &&
+        run.draw_calls >= static_cast<uint64_t>(verdict.frames) *
+                              kFrameLogBottleneckDrawsPerFrame) {
+        push(BottleneckRule::DrawBound,
+             "draw_calls=" + Unsigned(run.draw_calls) +
+                 ",frames=" + Unsigned(verdict.frames) +
+                 ",threshold_per_frame=" + Unsigned(kFrameLogBottleneckDrawsPerFrame));
+    }
+    if (verdict.max_period_us > kFrameLogBottleneckSlowPeriodUs &&
+        verdict.p95_period_us <= kFrameLogBottleneckSlowPeriodUs) {
+        push(BottleneckRule::SlowFrame,
+             "frame=" + Unsigned(max_index) + ",period_us=" + Unsigned(max_period) +
+                 ",cpu_us=" + Unsigned(attributed_cpu) +
+                 ",wait_us=" + Unsigned(attributed_wait));
+    }
+
+    if (verdict.rules.empty()) {
+        verdict.has_rule = false;
+        return verdict;
+    }
+    verdict.has_rule = true;
+    verdict.rule = verdict.rules.front().rule;
+    switch (verdict.rule) {
+        case BottleneckRule::CompileBurst:
+            verdict.thread_name = "runner-compile";
+            verdict.thread_role = BottleneckThreadRole::RunnerThread;
+            break;
+        case BottleneckRule::PresentTimeout:
+        case BottleneckRule::PresentDropped:
+            verdict.thread_name = "runner-present";
+            verdict.thread_role = BottleneckThreadRole::RunnerThread;
+            break;
+        case BottleneckRule::RunnerWait:
+            verdict.thread_name = "runner-wait";
+            verdict.thread_role = BottleneckThreadRole::RunnerThread;
+            break;
+        case BottleneckRule::TitleWait:
+        case BottleneckRule::TitleCpuBound:
+            verdict.thread_name = "title-main";
+            verdict.thread_role = BottleneckThreadRole::TitleThread;
+            break;
+        case BottleneckRule::PeriodBound:
+            verdict.thread_name = "runner-pacing";
+            verdict.thread_role = BottleneckThreadRole::RunnerThread;
+            break;
+        case BottleneckRule::DrawBound:
+            verdict.thread_name = "title-render";
+            verdict.thread_role = BottleneckThreadRole::TitleThread;
+            break;
+        case BottleneckRule::SlowFrame:
+            verdict.thread_name = attributed_title ? "title-main" : "runner-pacing";
+            verdict.thread_role = verdict.attributed_role;
+            break;
+    }
+    return verdict;
+}
+
+BottleneckRunSummary SummarizeBottleneckRun(const std::vector<FrameLogSample>& samples) {
+    BottleneckRunSummary run;
+    run.frame_period_us.reserve(samples.size());
+    run.frame_cpu_us.reserve(samples.size());
+    for (const FrameLogSample& sample : samples) {
+        run.frame_period_us.push_back(sample.cpu_us + sample.gpu_wait_us);
+        run.frame_cpu_us.push_back(sample.cpu_us);
+        if (sample.dropped) ++run.dropped_frames;
+        if (sample.timeout) ++run.timeout_frames;
+    }
+    return run;
+}
+
+std::string FormatFrameLogBottleneckVerdict(const BottleneckVerdict& verdict) {
+    std::string line = "verdict insufficient=";
+    line += verdict.insufficient_evidence ? "1" : "0";
+    line += " rule=";
+    line += verdict.has_rule && !verdict.insufficient_evidence
+                ? BottleneckRuleName(verdict.rule)
+                : "none";
+    line += " thread=" + (verdict.thread_name.empty() ? std::string("none") : verdict.thread_name);
+    line += " role=";
+    line += BottleneckThreadRoleName(verdict.thread_role);
+    line += " frames=" + Unsigned(verdict.frames);
+    line += " min_frames=" + Unsigned(verdict.min_frames);
+    line += " p95_period_us=" + Unsigned(verdict.p95_period_us);
+    line += " max_period_us=" + Unsigned(verdict.max_period_us);
+    line += " slow_frames=" + Unsigned(verdict.slow_frames);
+    line += " compiles=" + Unsigned(verdict.compile_count);
+    line += " compile_burst=";
+    line += verdict.compile_burst ? "1" : "0";
+    line += " attr_frame=";
+    line += verdict.has_attributed_frame ? Unsigned(verdict.attributed_frame) : std::string("none");
+    line += " attr_period_us=" + Unsigned(verdict.attributed_period_us);
+    line += " attr_role=";
+    line += BottleneckThreadRoleName(verdict.attributed_role);
+    line += " rules=" + RulesText(verdict);
+    return line;
+}
+
+bool ParseFrameLogVerdict(const std::string& line, BottleneckVerdict* out,
+                          std::string* error) {
+    if (!out) {
+        if (error) *error = "no verdict output";
+        return false;
+    }
+    const std::vector<std::string> tokens = SplitTokens(line);
+    if (tokens.empty() || tokens.front() != "verdict") {
+        if (error) *error = "bad verdict record line";
+        return false;
+    }
+    BottleneckVerdict parsed{};
+    parsed.present = true;
+    parsed.min_frames = kFrameLogBottleneckMinFrames;
+    bool seen_insufficient = false;
+    bool seen_rule = false;
+    bool seen_thread = false;
+    bool seen_role = false;
+    bool seen_frames = false;
+    bool seen_min = false;
+    bool seen_p95 = false;
+    bool seen_max = false;
+    bool seen_slow = false;
+    bool seen_compiles = false;
+    bool seen_burst = false;
+    bool seen_attr_frame = false;
+    bool seen_attr_period = false;
+    bool seen_attr_role = false;
+    bool seen_rules = false;
+    std::string primary_rule = "none";
+    for (size_t i = 1; i < tokens.size(); ++i) {
+        const std::string& token = tokens[i];
+        const size_t equals = token.find('=');
+        if (equals == std::string::npos || equals == 0) {
+            if (error) *error = "malformed verdict token '" + token + "'";
+            return false;
+        }
+        const std::string key = token.substr(0, equals);
+        const std::string value = token.substr(equals + 1);
+        const auto repeated = [&key, error](bool seen) {
+            if (seen && error) *error = "duplicate verdict key '" + key + "'";
+            return seen;
+        };
+        uint64_t number = 0;
+        if (key == "insufficient") {
+            if (repeated(seen_insufficient)) return false;
+            if (value != "0" && value != "1") {
+                if (error) *error = "bad verdict insufficient";
+                return false;
+            }
+            parsed.insufficient_evidence = value == "1";
+            seen_insufficient = true;
+        } else if (key == "rule") {
+            if (repeated(seen_rule)) return false;
+            if (value == "none") {
+                primary_rule = "none";
+            } else if (BottleneckRuleFromName(value, &parsed.rule)) {
+                primary_rule = value;
+            } else {
+                if (error) *error = "unknown verdict rule '" + value + "'";
+                return false;
+            }
+            seen_rule = true;
+        } else if (key == "thread") {
+            if (repeated(seen_thread)) return false;
+            if (value.empty()) {
+                if (error) *error = "bad verdict thread";
+                return false;
+            }
+            parsed.thread_name = value;
+            seen_thread = true;
+        } else if (key == "role") {
+            if (repeated(seen_role)) return false;
+            if (!BottleneckThreadRoleFromName(value, &parsed.thread_role)) {
+                if (error) *error = "bad verdict role '" + value + "'";
+                return false;
+            }
+            seen_role = true;
+        } else if (key == "frames") {
+            if (repeated(seen_frames)) return false;
+            if (!ParseU64(value, &number) || number > static_cast<uint64_t>(SIZE_MAX)) {
+                if (error) *error = "bad verdict frames";
+                return false;
+            }
+            parsed.frames = static_cast<size_t>(number);
+            seen_frames = true;
+        } else if (key == "min_frames") {
+            if (repeated(seen_min)) return false;
+            if (!ParseU64(value, &number) || number > static_cast<uint64_t>(SIZE_MAX)) {
+                if (error) *error = "bad verdict min_frames";
+                return false;
+            }
+            parsed.min_frames = static_cast<size_t>(number);
+            seen_min = true;
+        } else if (key == "p95_period_us") {
+            if (repeated(seen_p95)) return false;
+            if (!ParseU64(value, &number)) { if (error) *error = "bad verdict p95_period_us"; return false; }
+            parsed.p95_period_us = number;
+            seen_p95 = true;
+        } else if (key == "max_period_us") {
+            if (repeated(seen_max)) return false;
+            if (!ParseU64(value, &number)) { if (error) *error = "bad verdict max_period_us"; return false; }
+            parsed.max_period_us = number;
+            seen_max = true;
+        } else if (key == "slow_frames") {
+            if (repeated(seen_slow)) return false;
+            if (!ParseU64(value, &number) || number > static_cast<uint64_t>(SIZE_MAX)) {
+                if (error) *error = "bad verdict slow_frames";
+                return false;
+            }
+            parsed.slow_frames = static_cast<size_t>(number);
+            seen_slow = true;
+        } else if (key == "compiles") {
+            if (repeated(seen_compiles)) return false;
+            if (!ParseU64(value, &number)) { if (error) *error = "bad verdict compiles"; return false; }
+            parsed.compile_count = number;
+            seen_compiles = true;
+        } else if (key == "compile_burst") {
+            if (repeated(seen_burst)) return false;
+            if (value != "0" && value != "1") {
+                if (error) *error = "bad verdict compile_burst";
+                return false;
+            }
+            parsed.compile_burst = value == "1";
+            seen_burst = true;
+        } else if (key == "attr_frame") {
+            if (repeated(seen_attr_frame)) return false;
+            if (value == "none") {
+                parsed.has_attributed_frame = false;
+            } else if (ParseU64(value, &number)) {
+                parsed.has_attributed_frame = true;
+                parsed.attributed_frame = number;
+            } else {
+                if (error) *error = "bad verdict attr_frame";
+                return false;
+            }
+            seen_attr_frame = true;
+        } else if (key == "attr_period_us") {
+            if (repeated(seen_attr_period)) return false;
+            if (!ParseU64(value, &number)) { if (error) *error = "bad verdict attr_period_us"; return false; }
+            parsed.attributed_period_us = number;
+            seen_attr_period = true;
+        } else if (key == "attr_role") {
+            if (repeated(seen_attr_role)) return false;
+            if (!BottleneckThreadRoleFromName(value, &parsed.attributed_role)) {
+                if (error) *error = "bad verdict attr_role '" + value + "'";
+                return false;
+            }
+            seen_attr_role = true;
+        } else if (key == "rules") {
+            if (repeated(seen_rules)) return false;
+            if (!ParseRuleList(value, &parsed.rules, error)) return false;
+            seen_rules = true;
+        } else {
+            if (error) *error = "unknown verdict key '" + key + "'";
+            return false;
+        }
+    }
+    if (!seen_insufficient || !seen_rule || !seen_thread || !seen_role || !seen_frames ||
+        !seen_min || !seen_p95 || !seen_max || !seen_slow || !seen_compiles || !seen_burst ||
+        !seen_attr_frame || !seen_attr_period || !seen_attr_role || !seen_rules) {
+        if (error) *error = "verdict record is missing a required key";
+        return false;
+    }
+    if (parsed.insufficient_evidence) {
+        if (primary_rule != "none" || !parsed.rules.empty()) {
+            if (error) *error = "insufficient verdict carries a rule";
+            return false;
+        }
+        parsed.has_rule = false;
+    } else if (parsed.rules.empty()) {
+        if (primary_rule != "none") {
+            if (error) *error = "verdict rule not in rules list";
+            return false;
+        }
+        parsed.has_rule = false;
+    } else {
+        if (primary_rule != BottleneckRuleName(parsed.rules.front().rule)) {
+            if (error) *error = "verdict rule does not match the first fired rule";
+            return false;
+        }
+        parsed.has_rule = true;
+        parsed.rule = parsed.rules.front().rule;
+    }
+    *out = parsed;
+    return true;
+}
+
 std::string FrameLogHeaderLine() {
     return std::string(kFrameLogHeaderPrefix) + " v" + std::to_string(kFrameLogVersion);
 }
@@ -433,21 +948,25 @@ std::string FormatFrameLogSample(const FrameLogSample& sample) {
     return line;
 }
 
-// One read of a whole log. It fills the frame records and, when asked, both the
-// optional session metadata comment line (#589) and the schema v2 session
-// summary record (#568); the shorter overloads below expose one output each.
+// One read of a whole log. It fills the frame records and, when asked, the
+// optional session metadata comment line (#589), the schema v2 session summary
+// record (#568) and the optional bottleneck verdict record (#645); the shorter
+// overloads below expose one output each.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
-                       std::string* error) {
+                       BottleneckVerdict* verdict, std::string* error) {
     if (samples) samples->clear();
     if (summary) *summary = FrameLogSessionSummary{};
     if (metadata) *metadata = FrameLogSessionMetadata{};
+    if (verdict) *verdict = BottleneckVerdict{};
     if (error) error->clear();
     const std::string header = FrameLogHeaderLine();
     bool seen_header = false;
     uint32_t version = 0;
     bool seen_session = false;
+    bool seen_verdict = false;
     FramePeriodStatistics session{};
+    BottleneckVerdict parsed_verdict{};
     std::vector<FrameLogSample> parsed;
     size_t start = 0;
     while (start <= text.size()) {
@@ -484,6 +1003,28 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
             seen_header = true;
             continue;
         }
+        if (line == "verdict" || line.compare(0, 8, "verdict ") == 0) {
+            // The optional bottleneck verdict record (#645) is a schema v2
+            // record written after the frame records and before the session
+            // summary. It is refused in a v1 log, when repeated, or after the
+            // session summary.
+            if (version < 2) {
+                if (error) *error = "verdict record requires schema v2";
+                return false;
+            }
+            if (seen_verdict) {
+                if (error) *error = "duplicate verdict record";
+                return false;
+            }
+            if (seen_session) {
+                if (error) *error = "verdict record after session summary";
+                return false;
+            }
+            if (!ParseFrameLogVerdict(line, &parsed_verdict, error)) return false;
+            parsed_verdict.present = true;
+            seen_verdict = true;
+            continue;
+        }
         if (line == "session" || line.compare(0, 8, "session ") == 0) {
             // The `session frames=N ...` record is the schema v2 session summary
             // (issue #568), distinct from the `# blackwall-frame-log session ...`
@@ -504,6 +1045,10 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
         }
         if (seen_session) {
             if (error) *error = "frame record after session summary";
+            return false;
+        }
+        if (seen_verdict) {
+            if (error) *error = "frame record after verdict record";
             return false;
         }
         FrameLogSample sample{};
@@ -536,35 +1081,61 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
         summary->present = seen_session;
         summary->period = session;
     }
+    if (verdict) *verdict = parsed_verdict;
     return true;
 }
 
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        std::string* error) {
     return ParseFrameLogText(text, samples, static_cast<FrameLogSessionSummary*>(nullptr),
-                             static_cast<FrameLogSessionMetadata*>(nullptr), error);
+                             static_cast<FrameLogSessionMetadata*>(nullptr),
+                             static_cast<BottleneckVerdict*>(nullptr), error);
 }
 
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionSummary* summary, std::string* error) {
     return ParseFrameLogText(text, samples, summary,
-                             static_cast<FrameLogSessionMetadata*>(nullptr), error);
+                             static_cast<FrameLogSessionMetadata*>(nullptr),
+                             static_cast<BottleneckVerdict*>(nullptr), error);
 }
 
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionMetadata* metadata, std::string* error) {
     return ParseFrameLogText(text, samples, static_cast<FrameLogSessionSummary*>(nullptr), metadata,
-                             error);
+                             static_cast<BottleneckVerdict*>(nullptr), error);
+}
+
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       BottleneckVerdict* verdict, std::string* error) {
+    return ParseFrameLogText(text, samples, static_cast<FrameLogSessionSummary*>(nullptr),
+                             static_cast<FrameLogSessionMetadata*>(nullptr), verdict, error);
+}
+
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
+                       std::string* error) {
+    return ParseFrameLogText(text, samples, summary, metadata,
+                             static_cast<BottleneckVerdict*>(nullptr), error);
 }
 
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       std::string* error) {
-    return ReadFrameLogFile(path, samples, static_cast<FrameLogSessionMetadata*>(nullptr), error);
+    return ReadFrameLogFile(path, samples, static_cast<FrameLogSessionSummary*>(nullptr),
+                            static_cast<FrameLogSessionMetadata*>(nullptr),
+                            static_cast<BottleneckVerdict*>(nullptr), error);
 }
 
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       FrameLogSessionMetadata* metadata, std::string* error) {
+    return ReadFrameLogFile(path, samples, static_cast<FrameLogSessionSummary*>(nullptr), metadata,
+                            static_cast<BottleneckVerdict*>(nullptr), error);
+}
+
+bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
+                      FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
+                      BottleneckVerdict* verdict, std::string* error) {
     if (metadata) *metadata = FrameLogSessionMetadata{};
+    if (verdict) *verdict = BottleneckVerdict{};
     std::FILE* file = std::fopen(path.c_str(), "rb");
     if (!file) {
         if (error) *error = "cannot open '" + path + "'";
@@ -575,7 +1146,7 @@ bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samp
     size_t read = 0;
     while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0) text.append(buffer, read);
     std::fclose(file);
-    return ParseFrameLogText(text, samples, metadata, error);
+    return ParseFrameLogText(text, samples, summary, metadata, verdict, error);
 }
 
 
@@ -617,11 +1188,20 @@ void FrameLogWriter::Finish() {
     if (finished_) return;
     finished_ = true;
     if (!file_ || failed_) return;
+    std::vector<uint64_t> periods;
+    periods.reserve(samples_.size());
+    for (const FrameLogSample& sample : samples_) {
+        periods.push_back(sample.cpu_us + sample.gpu_wait_us);
+    }
     const FramePeriodStatistics period =
-        SummarizePeriodValues(&periods_, kFrameLogHitchThresholdUs);
-    periods_.clear();
+        SummarizePeriodValues(&periods, kFrameLogHitchThresholdUs);
+    const BottleneckVerdict verdict =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(samples_));
+    samples_.clear();
+    const std::string verdict_line = FormatFrameLogBottleneckVerdict(verdict) + "\n";
     const std::string line = FormatFrameLogSessionSummary(period) + "\n";
-    if (std::fwrite(line.data(), 1, line.size(), file_) != line.size() ||
+    if (std::fwrite(verdict_line.data(), 1, verdict_line.size(), file_) != verdict_line.size() ||
+        std::fwrite(line.data(), 1, line.size(), file_) != line.size() ||
         std::fflush(file_) != 0) {
         Fail();
         return;
@@ -652,9 +1232,9 @@ void FrameLogWriter::Record(const FrameLogSample& sample) {
         Fail();
         return;
     }
-    // The period of a written record is the summary's input; a record that
-    // failed to reach the file is never counted.
-    periods_.push_back(sample.cpu_us + sample.gpu_wait_us);
+    // The records that reached the file feed the summary and the verdict; a
+    // record that failed to write is never counted.
+    samples_.push_back(sample);
 }
 
 void FrameLogWriter::Flush() {
@@ -801,6 +1381,8 @@ FrameLogComparison CompareFrameLogs(const std::vector<FrameLogSample>& baseline,
     result.candidate = SummarizeFrameLog(candidate);
     result.baseline_period = SummarizeFramePeriods(baseline, options.hitch_threshold_us);
     result.candidate_period = SummarizeFramePeriods(candidate, options.hitch_threshold_us);
+    result.baseline_verdict = EvaluateBottleneckVerdict(SummarizeBottleneckRun(baseline));
+    result.candidate_verdict = EvaluateBottleneckVerdict(SummarizeBottleneckRun(candidate));
     result.windows = FindFrameTimingWindows(baseline, candidate, options.window_threshold_us);
     const int64_t median_delta =
         static_cast<int64_t>(result.candidate.median_us) - static_cast<int64_t>(result.baseline.median_us);
@@ -867,6 +1449,41 @@ std::string FormatFrameLogComparison(const FrameLogComparison& comparison,
     };
     period_line("baseline period", comparison.baseline_period);
     period_line("candidate period", comparison.candidate_period);
+    const auto verdict_block = [&out](const char* name, const BottleneckVerdict& v) {
+        out += name;
+        if (!v.present) {
+            out += " verdict: (absent)\n";
+            return;
+        }
+        out += " verdict: ";
+        if (v.insufficient_evidence) {
+            out += "insufficient evidence (frames " + Unsigned(v.frames) + ", minimum " +
+                   Unsigned(v.min_frames) + ")\n";
+        } else if (!v.has_rule) {
+            out += "within budget (no rule fired, frames " + Unsigned(v.frames) + ")\n";
+        } else {
+            out += std::string(BottleneckRuleName(v.rule)) + " (" +
+                   (v.thread_role == BottleneckThreadRole::TitleThread ? "title thread" :
+                                                                          "runner thread") +
+                   ", role " + v.thread_name + ")\n";
+            for (const BottleneckRuleHit& hit : v.rules) {
+                out += "  rule fired: " + std::string(BottleneckRuleName(hit.rule)) +
+                       " evidence: " + hit.evidence + "\n";
+            }
+        }
+        if (v.has_attributed_frame) {
+            out += "  attributed slow frame: frame " + Unsigned(v.attributed_frame) +
+                   ", period " + Unsigned(v.attributed_period_us) + " us (" +
+                   (v.attributed_role == BottleneckThreadRole::TitleThread ? "title thread" :
+                                                                            "runner thread") +
+                   ")\n";
+        }
+        out += "  background compiles: " + Unsigned(v.compile_count);
+        if (v.compile_burst) out += " (burst in slow window)";
+        out += "\n";
+    };
+    verdict_block("baseline", comparison.baseline_verdict);
+    verdict_block("candidate", comparison.candidate_verdict);
     const int64_t median_delta = static_cast<int64_t>(comparison.candidate.median_us) -
                                  static_cast<int64_t>(comparison.baseline.median_us);
     const int64_t p95_delta = static_cast<int64_t>(comparison.candidate.p95_us) -
