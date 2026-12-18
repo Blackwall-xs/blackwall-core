@@ -89,7 +89,7 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (215/215 on this branch over `main` at `19eb0098`).
+tracker baseline (216/216 on this branch over `main` at `56d289fd`, 224 managed targets: 216 `win32`, 8 `linux-safe`, 53 `cpu`, 171 `gpu`, 9 `vulkan`).
 
 ## 2. Running each label set locally
 

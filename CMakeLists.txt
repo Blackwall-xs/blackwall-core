@@ -1631,6 +1631,13 @@ blackwall_enable_warnings(test_d3d12x_pso_store)
 blackwall_add_test(test_d3d12x_extended_slots tests/test_d3d12x_extended_slots.cpp)
 target_link_libraries(test_d3d12x_extended_slots PRIVATE d3d12_xs)
 add_dependencies(test_d3d12x_extended_slots xgameruntime)
+# Issue #635: the written slot map of the device and command-list proxy
+# vtables, validated against the tables the shim built and the newly filled
+# slots dispatched with no host object. Device-free, so it joins the cpu lane.
+blackwall_add_test(test_d3d12x_vtable_slot_map tests/test_d3d12x_vtable_slot_map.cpp)
+target_link_libraries(test_d3d12x_vtable_slot_map PRIVATE d3d12_xs)
+blackwall_enable_warnings(test_d3d12x_vtable_slot_map)
+set_tests_properties(test_d3d12x_vtable_slot_map PROPERTIES LABELS "win32;cpu")
 # i378: the pooled graphics PSO path compiles each unique state once. The pool
 # is armed and the N7 ceiling off, and the guarded-compile count must stay at
 # one per unique state: a second compile means the path behind the pool built

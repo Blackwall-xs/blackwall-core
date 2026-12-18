@@ -855,6 +855,57 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotTelemetry(
     uint32_t* out_count);
 BLACKWALL_D3D12_API int32_t D3D12XboxResetVtableSlotTelemetry(void);
 
+// Issue #635: the written slot map of the device and graphics command-list
+// vtables. Every slot is either wired to a named method or an intentional probe
+// that answers E_NOTIMPL and is counted in the telemetry above.
+typedef enum D3D12XBOX_VTABLE_SLOT_STATE {
+    D3D12XBOX_VTABLE_SLOT_STATE_WIRED = 0,
+    D3D12XBOX_VTABLE_SLOT_STATE_PROBE = 1
+} D3D12XBOX_VTABLE_SLOT_STATE;
+
+#define D3D12XBOX_VTABLE_SLOT_NAME_MAX 64u
+
+typedef struct D3D12XBOX_VTABLE_SLOT_MAP_ENTRY {
+    uint32_t Slot;                              // the vtable slot index
+    uint32_t State;                             // D3D12XBOX_VTABLE_SLOT_STATE
+    char Name[D3D12XBOX_VTABLE_SLOT_NAME_MAX];  // the method name, or "probe"
+} D3D12XBOX_VTABLE_SLOT_MAP_ENTRY;
+
+// Answers the written slot map of `interface_kind` (D3D12XBOX_VTABLE_INTERFACE_DEVICE
+// or D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) in slot order. `out_count`
+// is the whole table's slot count whether or not every entry fits in `capacity`.
+// A null `out_entries` asks only for the count. Returns -1 when the map and the
+// built table disagree (a slot was added without a name or an explicit probe
+// entry), -2 when the interface kind has no map, and 0 on success.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotMap(
+    uint32_t interface_kind,
+    D3D12XBOX_VTABLE_SLOT_MAP_ENTRY* out_entries,
+    uint32_t capacity,
+    uint32_t* out_count);
+
+// The handler the built vtable installs at `slot`. Returns -1 for an unknown
+// interface kind, a slot past the end, a null out pointer or a map that failed
+// its live validation; 0 on success.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotHandler(
+    uint32_t interface_kind,
+    uint32_t slot,
+    void** out_handler);
+
+// Issue #635: counters of the device proxy's shared-handle trio (slots 31 to 33).
+// Created counts handles the host created, Opened counts successful opens and
+// NamedOpened counts OpenSharedHandleByName answers. Refusals counts calls the
+// host or the proxy refused, including a host with no shared-handle support.
+typedef struct D3D12XBOX_SHARED_HANDLE_STATS {
+    uint32_t Created;
+    uint32_t Opened;
+    uint32_t NamedOpened;
+    uint32_t Refusals;
+} D3D12XBOX_SHARED_HANDLE_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetSharedHandleStats(
+    D3D12XBOX_SHARED_HANDLE_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetSharedHandleStats(void);
+
 // The commands a submission carries, as the software ring records them. A
 // breadcrumb names the command, the command list it was recorded on, the
 // pipeline state and root signature that were bound, and the command's own first

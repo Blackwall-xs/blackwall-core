@@ -39,6 +39,7 @@
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/d3d12x_translate.h"
 #include "blackwall/gpu/d3d12x_pso_store.h"
+#include "blackwall/gpu/d3d12_xs_vtable_map.h"
 #include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/barrier_scope.h"
 #include "blackwall/gpu/coherence.h"
@@ -1900,6 +1901,122 @@ constexpr ProxyGuid kIidIDXGIAdapter1 = {
 constexpr ProxyGuid kIidIDXGIDevice1 = {
     0x77DB970Fu, 0x6276u, 0x48BAu, {0xBA, 0x28, 0x07, 0x01, 0x43, 0xB4, 0x39, 0x2C}};
 
+// Issue #635: the shared private-data trio every COM object exposes (slots 3
+// to 5 of ID3D12Object and IDXGIObject). The host interfaces a proxy wraps all
+// place GetPrivateData, SetPrivateData and SetPrivateDataInterface at those
+// three positions, so one forwarder serves every proxy. Each proxy still names
+// its own three callbacks, so the slot map can say which table answers what.
+struct XboxD3D12DeviceProxy;
+struct XboxD3D12GraphicsCommandListProxy;
+struct XboxD3D12CommandQueueProxy;
+struct XboxD3D12ResourceProxy;
+struct XboxD3D12HeapProxy;
+struct XboxDXGIAdapterProxy;
+struct XboxD3D12DescriptorHeapProxy;
+struct XboxD3D12FenceProxy;
+struct XboxD3D12CommandAllocatorProxy;
+struct XboxD3D12SimpleObjectProxy;
+
+void* PrivateDataHost(XboxD3D12DeviceProxy* proxy);
+void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy);
+void* PrivateDataHost(XboxD3D12CommandQueueProxy* proxy);
+void* PrivateDataHost(XboxD3D12ResourceProxy* proxy);
+void* PrivateDataHost(XboxD3D12HeapProxy* proxy);
+void* PrivateDataHost(XboxDXGIAdapterProxy* proxy);
+void* PrivateDataHost(XboxD3D12DescriptorHeapProxy* proxy);
+void* PrivateDataHost(XboxD3D12FenceProxy* proxy);
+void* PrivateDataHost(XboxD3D12CommandAllocatorProxy* proxy);
+void* PrivateDataHost(XboxD3D12SimpleObjectProxy* proxy);
+
+enum class PrivateDataOp : uint8_t { Get = 0, Set = 1, SetInterface = 2 };
+
+#if defined(_WIN32)
+// ID3D12Object declares GetPrivateData, SetPrivateData, SetPrivateDataInterface
+// and SetName at slots 3 to 6, which is the order the D3D12 proxy tables keep.
+// The host object is asked through its own interface so the call cannot land on
+// another method by accident.
+intptr_t ForwardD3d12PrivateData(void* host, PrivateDataOp op, uintptr_t a1, uintptr_t a2,
+                                 uintptr_t a3) {
+    if (!host || !a1) return static_cast<intptr_t>(E_INVALIDARG);
+    auto* object = reinterpret_cast<ID3D12Object*>(host);
+    switch (op) {
+        case PrivateDataOp::Get:
+            if (!a2) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->GetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<UINT*>(a2),
+                reinterpret_cast<void*>(a3)));
+        case PrivateDataOp::Set:
+            if (a2 != 0 && a3 == 0) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->SetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), static_cast<UINT>(a2),
+                reinterpret_cast<const void*>(a3)));
+        case PrivateDataOp::SetInterface:
+            return static_cast<intptr_t>(object->SetPrivateDataInterface(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<const IUnknown*>(a2)));
+    }
+    return static_cast<intptr_t>(E_INVALIDARG);
+}
+
+// IDXGIObject declares its members at slots 3 to 6 in a different order:
+// SetPrivateData, SetPrivateDataInterface, GetPrivateData, GetParent. The DXGI
+// proxy tables (adapter, output) follow that order.
+intptr_t ForwardDxgiPrivateData(void* host, PrivateDataOp op, uintptr_t a1, uintptr_t a2,
+                                uintptr_t a3) {
+    if (!host || !a1) return static_cast<intptr_t>(E_INVALIDARG);
+    auto* object = reinterpret_cast<IDXGIObject*>(host);
+    switch (op) {
+        case PrivateDataOp::Get:
+            if (!a2) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->GetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<UINT*>(a2),
+                reinterpret_cast<void*>(a3)));
+        case PrivateDataOp::Set:
+            if (a2 != 0 && a3 == 0) return static_cast<intptr_t>(E_INVALIDARG);
+            return static_cast<intptr_t>(object->SetPrivateData(
+                *reinterpret_cast<const GUID*>(a1), static_cast<UINT>(a2),
+                reinterpret_cast<const void*>(a3)));
+        case PrivateDataOp::SetInterface:
+            return static_cast<intptr_t>(object->SetPrivateDataInterface(
+                *reinterpret_cast<const GUID*>(a1), reinterpret_cast<const IUnknown*>(a2)));
+    }
+    return static_cast<intptr_t>(E_INVALIDARG);
+}
+#endif
+
+template <typename Proxy>
+intptr_t PrivateDataCall(Proxy* obj, PrivateDataOp op, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+#if defined(_WIN32)
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    return ForwardD3d12PrivateData(PrivateDataHost(obj), op, a1, a2, a3);
+#else
+    (void)obj;
+    (void)op;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+// Emits the three callbacks a D3D12 proxy table installs at slots 3, 4 and 5,
+// in ID3D12Object order: GetPrivateData, SetPrivateData, SetPrivateDataInterface.
+#define BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(Prefix, ProxyType)                          \
+    intptr_t BLACKWALL_GDK_CALLBACK Prefix##GetPrivateData(void* self, uintptr_t a1,     \
+                                                           uintptr_t a2, uintptr_t a3) { \
+        return PrivateDataCall(static_cast<ProxyType*>(self), PrivateDataOp::Get, a1,    \
+                               a2, a3);                                                  \
+    }                                                                                    \
+    intptr_t BLACKWALL_GDK_CALLBACK Prefix##SetPrivateData(void* self, uintptr_t a1,     \
+                                                           uintptr_t a2, uintptr_t a3) { \
+        return PrivateDataCall(static_cast<ProxyType*>(self), PrivateDataOp::Set, a1,    \
+                               a2, a3);                                                  \
+    }                                                                                    \
+    intptr_t BLACKWALL_GDK_CALLBACK Prefix##SetPrivateDataInterface(                     \
+        void* self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {                          \
+        return PrivateDataCall(static_cast<ProxyType*>(self), PrivateDataOp::SetInterface, \
+                               a1, a2, a3);                                               \
+    }
+
 // ---------------------------------------------------------------------------
 // F27: the Agility SDK's byte-offset buffer views
 // ---------------------------------------------------------------------------
@@ -2016,7 +2133,145 @@ void WriteNullBufferSrv(ID3D12Device* device, uint32_t format, uint32_t structur
 struct XboxDXGIOutputProxy {
     const ComVtableFn* lpVtbl;
     std::atomic<uint32_t> ref_count{1};
+#if defined(_WIN32)
+    // The host output, when the host adapter has one. A headless adapter has no
+    // output to forward private data to, so the fallback store below keeps it.
+    IDXGIOutput* pc_output = nullptr;
+    struct PrivateDataValue {
+        std::vector<uint8_t> bytes;
+        IUnknown* interface_ptr = nullptr;
+    };
+    using PrivateDataKey = std::array<uint8_t, 16>;
+    std::mutex private_data_mutex;
+    std::vector<std::pair<PrivateDataKey, PrivateDataValue>> private_data;
+    ~XboxDXGIOutputProxy() {
+        if (pc_output) pc_output->Release();
+        for (auto& entry : private_data) {
+            if (entry.second.interface_ptr) entry.second.interface_ptr->Release();
+        }
+    }
+#endif
 };
+
+// Issue #635: the IDXGIObject private-data trio on the output proxy. A host
+// output forwards to its own methods; with no host output the proxy keeps the
+// same store itself, with the interface reference counted the way the host's
+// store counts it.
+intptr_t OutputProxyPrivateDataSlot(XboxDXGIOutputProxy* obj, PrivateDataOp op, uintptr_t a1,
+                                    uintptr_t a2, uintptr_t a3) {
+#if defined(_WIN32)
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    if (obj->pc_output) return ForwardDxgiPrivateData(obj->pc_output, op, a1, a2, a3);
+    const auto* guid = reinterpret_cast<const uint8_t*>(a1);
+    if (!guid) return static_cast<intptr_t>(E_INVALIDARG);
+    XboxDXGIOutputProxy::PrivateDataKey key{};
+    std::memcpy(key.data(), guid, key.size());
+    std::lock_guard<std::mutex> lock(obj->private_data_mutex);
+    auto find_entry = [obj, &key]() {
+        for (auto it = obj->private_data.begin(); it != obj->private_data.end(); ++it) {
+            if (it->first == key) return it;
+        }
+        return obj->private_data.end();
+    };
+    if (op == PrivateDataOp::Get) {
+        auto* size = reinterpret_cast<UINT*>(a2);
+        if (!size) return static_cast<intptr_t>(E_INVALIDARG);
+        auto it = find_entry();
+        if (it == obj->private_data.end()) return static_cast<intptr_t>(DXGI_ERROR_NOT_FOUND);
+        const UINT bytes = it->second.interface_ptr
+                               ? static_cast<UINT>(sizeof(IUnknown*))
+                               : static_cast<UINT>(it->second.bytes.size());
+        if (a3 == 0) {
+            *size = bytes;
+            return 0;
+        }
+        if (*size < bytes) {
+            *size = bytes;
+            return static_cast<intptr_t>(DXGI_ERROR_MORE_DATA);
+        }
+        if (it->second.interface_ptr) {
+            IUnknown* ptr = it->second.interface_ptr;
+            ptr->AddRef();
+            std::memcpy(reinterpret_cast<void*>(a3), &ptr, sizeof(ptr));
+        } else if (!it->second.bytes.empty()) {
+            std::memcpy(reinterpret_cast<void*>(a3), it->second.bytes.data(),
+                        it->second.bytes.size());
+        }
+        *size = bytes;
+        return 0;
+    }
+    if (op == PrivateDataOp::Set) {
+        const UINT bytes = static_cast<UINT>(a2);
+        const auto* data = reinterpret_cast<const uint8_t*>(a3);
+        if (bytes != 0 && !data) return static_cast<intptr_t>(E_INVALIDARG);
+        auto it = find_entry();
+        if (bytes == 0) {
+            if (it != obj->private_data.end()) {
+                if (it->second.interface_ptr) it->second.interface_ptr->Release();
+                obj->private_data.erase(it);
+            }
+            return 0;
+        }
+        XboxDXGIOutputProxy::PrivateDataValue value;
+        value.bytes.assign(data, data + bytes);
+        if (it != obj->private_data.end()) {
+            if (it->second.interface_ptr) it->second.interface_ptr->Release();
+            it->second = std::move(value);
+        } else {
+            obj->private_data.emplace_back(key, std::move(value));
+        }
+        return 0;
+    }
+    if (op == PrivateDataOp::SetInterface) {
+        auto* unknown = reinterpret_cast<IUnknown*>(a2);
+        auto it = find_entry();
+        if (!unknown) {
+            if (it != obj->private_data.end()) {
+                if (it->second.interface_ptr) it->second.interface_ptr->Release();
+                obj->private_data.erase(it);
+            }
+            return 0;
+        }
+        unknown->AddRef();
+        if (it != obj->private_data.end()) {
+            if (it->second.interface_ptr) it->second.interface_ptr->Release();
+            it->second.bytes.clear();
+            it->second.interface_ptr = unknown;
+        } else {
+            XboxDXGIOutputProxy::PrivateDataValue value;
+            value.interface_ptr = unknown;
+            obj->private_data.emplace_back(key, std::move(value));
+        }
+        return 0;
+    }
+    return static_cast<intptr_t>(E_NOTIMPL);
+#else
+    (void)obj;
+    (void)op;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+// IDXGIObject order: slot 3 SetPrivateData, slot 4 SetPrivateDataInterface,
+// slot 5 GetPrivateData.
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxySetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return OutputProxyPrivateDataSlot(static_cast<XboxDXGIOutputProxy*>(self), PrivateDataOp::Set,
+                                      a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxySetPrivateDataInterface(void* self, uintptr_t a1,
+                                                                   uintptr_t a2, uintptr_t a3) {
+    return OutputProxyPrivateDataSlot(static_cast<XboxDXGIOutputProxy*>(self),
+                                      PrivateDataOp::SetInterface, a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK OutputProxyGetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return OutputProxyPrivateDataSlot(static_cast<XboxDXGIOutputProxy*>(self), PrivateDataOp::Get,
+                                      a1, a2, a3);
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK OutputProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
@@ -2137,6 +2392,9 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::
 // not the last: it is overridden below with the console's mode-list query.
 std::array<ComVtableFn, 24> BuildOutputProxyVtable() {
     auto vtbl = MakeOutputProxyVtable(std::make_index_sequence<21>{});
+    vtbl[3] = &OutputProxySetPrivateData;
+    vtbl[4] = &OutputProxySetPrivateDataInterface;
+    vtbl[5] = &OutputProxyGetPrivateData;
     vtbl[21] = reinterpret_cast<ComVtableFn>(&OutputProxyGetDisplayModeListX);  // +0xa8
     return vtbl;
 }
@@ -2150,6 +2408,46 @@ struct XboxDXGIAdapterProxy {
     IDXGIAdapter1* pc_adapter = nullptr;
 #endif
 };
+
+void* PrivateDataHost(XboxDXGIAdapterProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_adapter : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+intptr_t AdapterProxyPrivateDataCall(XboxDXGIAdapterProxy* obj, PrivateDataOp op, uintptr_t a1,
+                                     uintptr_t a2, uintptr_t a3) {
+#if defined(_WIN32)
+    if (!obj) return static_cast<intptr_t>(E_INVALIDARG);
+    return ForwardDxgiPrivateData(PrivateDataHost(obj), op, a1, a2, a3);
+#else
+    (void)obj;
+    (void)op;
+    (void)a1;
+    (void)a2;
+    (void)a3;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+// IDXGIObject order: slot 3 SetPrivateData, slot 4 SetPrivateDataInterface,
+// slot 5 GetPrivateData.
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxySetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return AdapterProxyPrivateDataCall(static_cast<XboxDXGIAdapterProxy*>(self),
+                                       PrivateDataOp::Set, a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxySetPrivateDataInterface(void* self, uintptr_t a1,
+                                                                   uintptr_t a2, uintptr_t a3) {
+    return AdapterProxyPrivateDataCall(static_cast<XboxDXGIAdapterProxy*>(self),
+                                       PrivateDataOp::SetInterface, a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyGetPrivateData(void* self, uintptr_t a1, uintptr_t a2,
+                                                          uintptr_t a3) {
+    return AdapterProxyPrivateDataCall(static_cast<XboxDXGIAdapterProxy*>(self),
+                                       PrivateDataOp::Get, a1, a2, a3);
+}
 
 intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxDXGIAdapterProxy*>(self);
@@ -2205,13 +2503,22 @@ intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyGetDesc1(void* self, uintptr_t pDesc
 }
 
 // IDXGIAdapter::EnumOutputs (+0x38), observed in a title: one output.
-intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* /*self*/, uintptr_t index, uintptr_t ppOutput, uintptr_t) {
+intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* self, uintptr_t index, uintptr_t ppOutput, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppOutput);
     if (!out) return static_cast<intptr_t>(0x80004003u);
     *out = nullptr;
     if (static_cast<uint32_t>(index) != 0) return static_cast<intptr_t>(static_cast<int32_t>(0x887A0002u));
     auto* output = new XboxDXGIOutputProxy();
     output->lpVtbl = kXboxDXGIOutputProxyVtbl.data();
+#if defined(_WIN32)
+    auto* adapter = static_cast<XboxDXGIAdapterProxy*>(self);
+    if (adapter && adapter->pc_adapter) {
+        IDXGIOutput* host_output = nullptr;
+        if (SUCCEEDED(adapter->pc_adapter->EnumOutputs(static_cast<UINT>(index), &host_output))) {
+            output->pc_output = host_output;
+        }
+    }
+#endif
     *out = output;
     return 0;
 }
@@ -2240,6 +2547,9 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAdapterProxyVtable(std:
 
 std::array<ComVtableFn, 24> BuildAdapterProxyVtable() {
     auto vtbl = MakeAdapterProxyVtable(std::make_index_sequence<21>{});
+    vtbl[3] = &AdapterProxySetPrivateData;
+    vtbl[4] = &AdapterProxySetPrivateDataInterface;
+    vtbl[5] = &AdapterProxyGetPrivateData;
     vtbl[7] = &AdapterProxyEnumOutputs;
     vtbl[8] = &AdapterProxyGetDesc;
     vtbl[10] = &AdapterProxyGetDesc1;
@@ -2291,6 +2601,16 @@ struct XboxD3D12DescriptorHeapProxy {
     uint64_t title_memory_bytes = 0;
 #endif
 };
+
+void* PrivateDataHost(XboxD3D12DescriptorHeapProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_heap : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(DescHeapProxy, XboxD3D12DescriptorHeapProxy)
 
 #if defined(_WIN32)
 // The heap proxies of this run. Every live proxy is in here, mirrored or not,
@@ -2784,6 +3104,9 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std
 
 std::array<ComVtableFn, 16> BuildDescHeapProxyVtable() {
     auto vtbl = MakeDescHeapProxyVtable(std::make_index_sequence<13>{});
+    vtbl[3] = &DescHeapProxyGetPrivateData;
+    vtbl[4] = &DescHeapProxySetPrivateData;
+    vtbl[5] = &DescHeapProxySetPrivateDataInterface;
     vtbl[6] = &DescHeapProxySetName;      // +0x30
     vtbl[7] = &DescHeapProxyGetDevice;    // +0x38 (ID3D12DeviceChild)
     vtbl[8] = &DescHeapProxyGetDesc;      // +0x40 (ID3D12DescriptorHeap)
@@ -2801,6 +3124,16 @@ struct XboxD3D12FenceProxy {
     ID3D12Fence* pc_fence = nullptr;
 #endif
 };
+
+void* PrivateDataHost(XboxD3D12FenceProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_fence : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(FenceProxy, XboxD3D12FenceProxy)
 
 intptr_t BLACKWALL_GDK_CALLBACK FenceProxyQueryInterface(void* self, uintptr_t /*riid*/, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12FenceProxy*>(self);
@@ -2870,6 +3203,9 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeFenceProxyVtable(std::i
 }
 std::array<ComVtableFn, 16> BuildFenceProxyVtable() {
     auto vtbl = MakeFenceProxyVtable(std::make_index_sequence<13>{});
+    vtbl[3] = &FenceProxyGetPrivateData;
+    vtbl[4] = &FenceProxySetPrivateData;
+    vtbl[5] = &FenceProxySetPrivateDataInterface;
     vtbl[6] = &FenceProxySetName;
     vtbl[8] = &FenceProxyGetCompletedValue;
     vtbl[9] = &FenceProxySetEventOnCompletion;
@@ -2885,6 +3221,15 @@ struct XboxD3D12CommandAllocatorProxy {
     ID3D12CommandAllocator* pc_alloc = nullptr;
 #endif
 };
+void* PrivateDataHost(XboxD3D12CommandAllocatorProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_alloc : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(AllocProxy, XboxD3D12CommandAllocatorProxy)
 intptr_t BLACKWALL_GDK_CALLBACK AllocProxyQueryInterface(void* self, uintptr_t, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxD3D12CommandAllocatorProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
@@ -2940,6 +3285,9 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAllocProxyVtable(std::i
 }
 std::array<ComVtableFn, 16> BuildAllocProxyVtable() {
     auto vtbl = MakeAllocProxyVtable(std::make_index_sequence<13>{});
+    vtbl[3] = &AllocProxyGetPrivateData;
+    vtbl[4] = &AllocProxySetPrivateData;
+    vtbl[5] = &AllocProxySetPrivateDataInterface;
     vtbl[6] = &AllocProxySetName;
     vtbl[8] = &AllocProxyReset;
     return vtbl;
@@ -3096,6 +3444,15 @@ struct XboxD3D12SimpleObjectProxy {
     std::vector<std::pair<uint32_t, ID3D12PipelineState*>> mask_variants;
 #endif
 };
+void* PrivateDataHost(XboxD3D12SimpleObjectProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_obj : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(SimpleObj, XboxD3D12SimpleObjectProxy)
 // i311: declared here, built below beside the coverage ranges they wrap. The
 // first state a signature's plain form is refused for builds the twin once.
 void EnsureRuntimeCoverageTwin(XboxD3D12SimpleObjectProxy* proxy, ID3D12Device* device);
@@ -3166,6 +3523,9 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeSimpleObjVtable(std::in
 }
 std::array<ComVtableFn, 16> BuildSimpleObjVtable() {
     auto vtbl = MakeSimpleObjVtable(std::make_index_sequence<13>{});
+    vtbl[3] = &SimpleObjGetPrivateData;
+    vtbl[4] = &SimpleObjSetPrivateData;
+    vtbl[5] = &SimpleObjSetPrivateDataInterface;
     vtbl[6] = &SimpleObjSetName;
     return vtbl;
 }
@@ -4984,6 +5344,15 @@ struct XboxD3D12HeapProxy {
     void* owner_device = nullptr;
 #endif
 };
+void* PrivateDataHost(XboxD3D12HeapProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_heap : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(Heap, XboxD3D12HeapProxy)
 const ProxyGuid kIidID3D12Heap = {0x6b3b2502u, 0x6e51u, 0x45b3u, {0x90, 0xee, 0x98, 0x84, 0x26, 0x5e, 0x8d, 0xf3}};
 const ProxyGuid kIidIUnknownForHeap = {0x00000000u, 0x0000u, 0x0000u, {0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}};
 
@@ -5052,7 +5421,14 @@ template <size_t... Is>
 constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeHeapVtable(std::index_sequence<Is...>) {
     return {&HeapQueryInterface, &HeapAddRef, &HeapRelease, &HeapTracedSlot<static_cast<int>(Is + 3)>...};
 }
-const auto kXboxHeapProxyVtbl = MakeHeapVtable(std::make_index_sequence<13>{});
+std::array<ComVtableFn, 16> BuildHeapProxyVtable() {
+    auto vtbl = MakeHeapVtable(std::make_index_sequence<13>{});
+    vtbl[3] = &HeapGetPrivateData;
+    vtbl[4] = &HeapSetPrivateData;
+    vtbl[5] = &HeapSetPrivateDataInterface;
+    return vtbl;
+}
+const auto kXboxHeapProxyVtbl = BuildHeapProxyVtable();
 
 struct GuestTextureMemory;
 struct GuestBufferShadow;
@@ -5112,6 +5488,15 @@ struct XboxD3D12ResourceProxy {
 #endif
     void* device = nullptr;  // the XboxD3D12DeviceProxy that created it, referenced
 };
+void* PrivateDataHost(XboxD3D12ResourceProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_res : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(ResProxy, XboxD3D12ResourceProxy)
 #if defined(_WIN32)
 // I295: the host-buffer GPU-VA registry's functions. The struct is complete
 // here, so the members a record and an erase read are in scope.
@@ -8536,6 +8921,9 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeResProxyVtable(std::ind
 }
 std::array<ComVtableFn, 24> BuildResProxyVtable() {
     auto vtbl = MakeResProxyVtable(std::make_index_sequence<21>{});
+    vtbl[3] = &ResProxyGetPrivateData;
+    vtbl[4] = &ResProxySetPrivateData;
+    vtbl[5] = &ResProxySetPrivateDataInterface;
     vtbl[6] = &ResProxySetName;
     vtbl[7] = &ResProxyGetDevice;
     vtbl[8] = &ResProxyMap;
@@ -8695,6 +9083,15 @@ struct XboxD3D12GraphicsCommandListProxy {
     uint8_t bound_write_target_count = 0;
 #endif
 };
+void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_list : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(CmdList, XboxD3D12GraphicsCommandListProxy)
 
 // F43: the header a title's inline command path reads is the one this struct
 // spells out. A field added or reordered ahead of them breaks the out-of-line
@@ -12105,6 +12502,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitForValue(
 // out of bounds.
 std::array<ComVtableFn, 150> BuildCmdListVtable() {
     auto vtbl = MakeCmdListVtable(std::make_index_sequence<147>{});
+    vtbl[3] = &CmdListGetPrivateData;
+    vtbl[4] = &CmdListSetPrivateData;
+    vtbl[5] = &CmdListSetPrivateDataInterface;
     vtbl[6] = &CmdListSetName;
     vtbl[8] = &CmdListGetType;
     vtbl[9] = &CmdListClose;
@@ -12279,6 +12679,15 @@ struct XboxD3D12CommandQueueProxy {
     D3D12_CPU_DESCRIPTOR_HANDLE present_rtv_handle = {};
 #endif
 };
+void* PrivateDataHost(XboxD3D12CommandQueueProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_queue : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(QueueProxy, XboxD3D12CommandQueueProxy)
 
 #if defined(_WIN32)
 void StopPresentWindow(XboxD3D12CommandQueueProxy* obj);
@@ -14522,6 +14931,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyEnableLiveDebuggingX(
 
 std::array<ComVtableFn, 64> BuildQueueProxyVtable() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
+    vtbl[3] = &QueueProxyGetPrivateData;
+    vtbl[4] = &QueueProxySetPrivateData;
+    vtbl[5] = &QueueProxySetPrivateDataInterface;
     vtbl[6] = &QueueProxySetName;
     // The console's queue names the two tile methods ahead of the submission, as
     // the host's table does: they sit three slots past the host's own index.
@@ -14551,6 +14963,9 @@ const auto kXboxCommandQueueProxyVtbl = BuildQueueProxyVtable();
 // Signal. Only the slots a title was seen calling have a name here.
 std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
+    vtbl[3] = &QueueProxyGetPrivateData;
+    vtbl[4] = &QueueProxySetPrivateData;
+    vtbl[5] = &QueueProxySetPrivateDataInterface;
     vtbl[6] = &QueueProxySetName;
     vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
     vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
@@ -15655,6 +16070,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
     return static_cast<intptr_t>(rem);
 }
 
+void* PrivateDataHost(XboxD3D12DeviceProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->pc_device : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(Proxy, XboxD3D12DeviceProxy)
+
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -15663,6 +16088,142 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetName(void* self, uintptr_t name_ptr, uin
     }
 #endif
     return 0;
+}
+
+// Issue #635: the shared-handle trio at the device's host-order positions 31
+// to 33. CreateSharedHandle unwraps the title's resource proxy to its host
+// resource and forwards; OpenSharedHandle opens the handle on the host and
+// wraps the returned resource in a resource proxy of this shim, so the title
+// never holds a raw host interface. OpenSharedHandleByName forwards the name
+// lookup and returns the host handle. Every refusal, including a host that
+// has no shared-handle support (E_NOTIMPL or a failed call), is counted and
+// recorded in the impact counter under the device interface.
+std::atomic<uint32_t> g_shared_handle_created{0};
+std::atomic<uint32_t> g_shared_handle_opened{0};
+std::atomic<uint32_t> g_shared_handle_named_opened{0};
+std::atomic<uint32_t> g_shared_handle_refusals{0};
+
+void CountSharedHandleRefusal(uint32_t slot, uint32_t result, uintptr_t a1, uintptr_t a2,
+                              uintptr_t a3) {
+    g_shared_handle_refusals.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t impact_result =
+        result != 0 ? result : static_cast<uint32_t>(static_cast<int32_t>(0x80004005u));
+    RecordSlotImpact("XboxID3D12Device", slot, impact_result,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSharedHandle(
+    void* self, uintptr_t pObject, uintptr_t pAttributes, uintptr_t access, uintptr_t name,
+    uintptr_t pHandle) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto* res = reinterpret_cast<XboxD3D12ResourceProxy*>(pObject);
+    auto* handle_out = reinterpret_cast<HANDLE*>(pHandle);
+    if (!obj || !obj->pc_device || !res || res->lpVtbl != kXboxResourceProxyVtbl.data() ||
+        !res->pc_res || !handle_out) {
+        CountSharedHandleRefusal(31u, static_cast<uint32_t>(E_INVALIDARG), pObject, access, name);
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *handle_out = nullptr;
+    const HRESULT hr = obj->pc_device->CreateSharedHandle(
+        res->pc_res, reinterpret_cast<const SECURITY_ATTRIBUTES*>(pAttributes),
+        static_cast<DWORD>(access), reinterpret_cast<LPCWSTR>(name), handle_out);
+    if (FAILED(hr)) {
+        CountSharedHandleRefusal(31u, static_cast<uint32_t>(hr), pObject, access, name);
+        return static_cast<intptr_t>(hr);
+    }
+    g_shared_handle_created.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+#else
+    (void)self;
+    (void)pObject;
+    (void)pAttributes;
+    (void)access;
+    (void)name;
+    (void)pHandle;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyOpenSharedHandle(
+    void* self, uintptr_t nt_handle, uintptr_t riid, uintptr_t ppv_objects) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto** out = reinterpret_cast<void**>(ppv_objects);
+    if (!obj || !obj->pc_device || !nt_handle || !out) {
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(E_INVALIDARG), nt_handle, riid,
+                                 ppv_objects);
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *out = nullptr;
+    const IID& requested = riid ? *reinterpret_cast<const IID*>(riid) : __uuidof(ID3D12Resource);
+    const bool resource_iid =
+        requested == __uuidof(ID3D12Resource) || requested == __uuidof(ID3D12Pageable) ||
+        requested == __uuidof(ID3D12DeviceChild) || requested == __uuidof(ID3D12Object) ||
+        requested == __uuidof(IUnknown);
+    if (!resource_iid) {
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(E_NOINTERFACE), nt_handle, riid,
+                                 ppv_objects);
+        return static_cast<intptr_t>(E_NOINTERFACE);
+    }
+    ID3D12Resource* pc_res = nullptr;
+    const HRESULT hr = obj->pc_device->OpenSharedHandle(
+        reinterpret_cast<HANDLE>(nt_handle), __uuidof(ID3D12Resource),
+        reinterpret_cast<void**>(&pc_res));
+    if (FAILED(hr) || !pc_res) {
+        const HRESULT failed = FAILED(hr) ? hr : static_cast<HRESULT>(E_FAIL);
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(failed), nt_handle, riid, ppv_objects);
+        return static_cast<intptr_t>(failed);
+    }
+    const D3D12_RESOURCE_DESC desc = pc_res->GetDesc();
+    D3D12_HEAP_PROPERTIES heap_props{};
+    D3D12_HEAP_FLAGS heap_flags = D3D12_HEAP_FLAG_NONE;
+    const HRESULT props_hr = pc_res->GetHeapProperties(&heap_props, &heap_flags);
+    if (FAILED(props_hr)) {
+        pc_res->Release();
+        CountSharedHandleRefusal(32u, static_cast<uint32_t>(props_hr), nt_handle, riid,
+                                 ppv_objects);
+        return static_cast<intptr_t>(props_hr);
+    }
+    *out = BuildResourceProxy(obj, pc_res, desc, desc.Format, heap_props.Type,
+                              D3D12_RESOURCE_STATE_COMMON, false,
+                              static_cast<uint32_t>(desc.Flags));
+    g_shared_handle_opened.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+#else
+    (void)self;
+    (void)nt_handle;
+    (void)riid;
+    (void)ppv_objects;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
+}
+
+intptr_t BLACKWALL_GDK_CALLBACK ProxyOpenSharedHandleByName(
+    void* self, uintptr_t name, uintptr_t access, uintptr_t pHandle) {
+#if defined(_WIN32)
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    auto* handle_out = reinterpret_cast<HANDLE*>(pHandle);
+    if (!obj || !obj->pc_device || !name || !handle_out) {
+        CountSharedHandleRefusal(33u, static_cast<uint32_t>(E_INVALIDARG), name, access, pHandle);
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    *handle_out = nullptr;
+    const HRESULT hr = obj->pc_device->OpenSharedHandleByName(
+        reinterpret_cast<LPCWSTR>(name), static_cast<DWORD>(access), handle_out);
+    if (FAILED(hr)) {
+        CountSharedHandleRefusal(33u, static_cast<uint32_t>(hr), name, access, pHandle);
+        return static_cast<intptr_t>(hr);
+    }
+    g_shared_handle_named_opened.fetch_add(1, std::memory_order_relaxed);
+    return 0;
+#else
+    (void)self;
+    (void)name;
+    (void)access;
+    (void)pHandle;
+    return static_cast<intptr_t>(E_NOTIMPL);
+#endif
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyGetNodeCount(void* self, uintptr_t, uintptr_t, uintptr_t) {
@@ -21654,6 +22215,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResourceX(
 
 std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     auto vtbl = MakeProxyVtable(std::make_index_sequence<133>{});
+    vtbl[3] = &ProxyGetPrivateData;
+    vtbl[4] = &ProxySetPrivateData;
+    vtbl[5] = &ProxySetPrivateDataInterface;
     vtbl[6] = &ProxySetName;                                                           // +0x30
     vtbl[7] = &ProxyGetNodeCount;                                                      // +0x38
     vtbl[8] = &ProxyCreateCommandQueue;                                                // +0x40
@@ -21679,6 +22243,11 @@ std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     vtbl[28] = &ProxyCreateHeap;                                                       // +0xe0
     vtbl[29] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource);              // +0xe8
     vtbl[30] = reinterpret_cast<ComVtableFn>(&ProxyCreateReservedResource);            // +0xf0
+    // Issue #635: the host-order shared-handle trio, between CreateReservedResource
+    // and MakeResident, at slots 31 to 33.
+    vtbl[31] = reinterpret_cast<ComVtableFn>(&ProxyCreateSharedHandle);
+    vtbl[32] = reinterpret_cast<ComVtableFn>(&ProxyOpenSharedHandle);
+    vtbl[33] = reinterpret_cast<ComVtableFn>(&ProxyOpenSharedHandleByName);
     vtbl[34] = &ProxyMakeResident;                                                     // +0x110
     vtbl[35] = &ProxyEvict;                                                            // +0x118
     vtbl[36] = reinterpret_cast<ComVtableFn>(&ProxyCreateFence);                       // +0x120
@@ -27487,10 +28056,126 @@ int32_t D3D12XboxLoadPipelineCache(
 }  // extern "C"
 
 // ---------------------------------------------------------------------------
-// Stage CORE-E3: the vtable slot telemetry and the TDR diagnostics exports
+// Issue #635: the written slot map of the device and command-list proxy
+// vtables, validated against the live tables the shim built.
 // ---------------------------------------------------------------------------
+namespace {
+
+struct VtableMapSelection {
+    const ComVtableFn* table = nullptr;
+    size_t table_count = 0;
+    const ComVtableFn* probe_template = nullptr;
+    size_t probe_count = 0;
+    const blackwall::gpu::d3d12x::VtableSlotInfo* map = nullptr;
+    size_t map_count = 0;
+};
+
+// The tables BuildXboxDeviceProxyVtable and BuildCmdListVtable start from, with
+// every slot on its counted probe handler. A slot the built table points at
+// this entry for is a probe; any other entry is a wired method.
+const auto kDeviceProbeSlotTemplate = MakeProxyVtable(std::make_index_sequence<133>{});
+const auto kCmdListProbeSlotTemplate = MakeCmdListVtable(std::make_index_sequence<147>{});
+
+bool SelectVtableMap(uint32_t interface_kind, VtableMapSelection* out) {
+    if (!out) return false;
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DEVICE) {
+        out->table = kXboxDeviceProxyVtbl.data();
+        out->table_count = kXboxDeviceProxyVtbl.size();
+        out->probe_template = kDeviceProbeSlotTemplate.data();
+        out->probe_count = kDeviceProbeSlotTemplate.size();
+        out->map = d3d12x::kDeviceVtableSlotMap.data();
+        out->map_count = d3d12x::kDeviceVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) {
+        out->table = kXboxCmdListProxyVtbl.data();
+        out->table_count = kXboxCmdListProxyVtbl.size();
+        out->probe_template = kCmdListProbeSlotTemplate.data();
+        out->probe_count = kCmdListProbeSlotTemplate.size();
+        out->map = d3d12x::kCmdListVtableSlotMap.data();
+        out->map_count = d3d12x::kCmdListVtableSlotMap.size();
+        return true;
+    }
+    return false;
+}
+
+bool VtableMapMatchesSelection(const VtableMapSelection& selection) {
+    if (!selection.table || !selection.probe_template || !selection.map) return false;
+    if (selection.table_count != selection.map_count ||
+        selection.table_count != selection.probe_count) {
+        return false;
+    }
+    for (size_t i = 0; i < selection.table_count; ++i) {
+        const auto& entry = selection.map[i];
+        if (entry.slot != i || entry.name == nullptr || entry.name[0] == '\0') return false;
+        // Slots 0 to 2 are the shared IUnknown prefix, which both tables carry
+        // from the start, so they are never probes. Every slot past the prefix
+        // is a probe when it still points at the template's traced stub.
+        const bool table_is_probe = i >= 3 && selection.table[i] == selection.probe_template[i];
+        if (table_is_probe != entry.probe) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
 extern "C" {
 
+int32_t D3D12XboxGetVtableSlotMap(uint32_t interface_kind,
+                                  D3D12XBOX_VTABLE_SLOT_MAP_ENTRY* out_entries, uint32_t capacity,
+                                  uint32_t* out_count) {
+    VtableMapSelection selection;
+    if (!SelectVtableMap(interface_kind, &selection)) return -2;
+    if (out_count) *out_count = static_cast<uint32_t>(selection.map_count);
+    if (!VtableMapMatchesSelection(selection)) return -1;
+    if (out_entries) {
+        const uint32_t count =
+            static_cast<uint32_t>(std::min<size_t>(capacity, selection.map_count));
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& entry = selection.map[i];
+            out_entries[i].Slot = entry.slot;
+            out_entries[i].State = entry.probe ? D3D12XBOX_VTABLE_SLOT_STATE_PROBE
+                                               : D3D12XBOX_VTABLE_SLOT_STATE_WIRED;
+            std::snprintf(out_entries[i].Name, sizeof(out_entries[i].Name), "%s",
+                          entry.name != nullptr ? entry.name : "");
+        }
+    }
+    return 0;
+}
+
+int32_t D3D12XboxGetVtableSlotHandler(uint32_t interface_kind, uint32_t slot,
+                                      void** out_handler) {
+    if (!out_handler) return -1;
+    *out_handler = nullptr;
+    VtableMapSelection selection;
+    if (!SelectVtableMap(interface_kind, &selection)) return -1;
+    if (!VtableMapMatchesSelection(selection)) return -1;
+    if (slot >= selection.table_count) return -1;
+    *out_handler = reinterpret_cast<void*>(selection.table[slot]);
+    return 0;
+}
+
+int32_t D3D12XboxGetSharedHandleStats(D3D12XBOX_SHARED_HANDLE_STATS* out_stats) {
+    if (!out_stats) return -1;
+    *out_stats = D3D12XBOX_SHARED_HANDLE_STATS{};
+    out_stats->Created = g_shared_handle_created.load(std::memory_order_relaxed);
+    out_stats->Opened = g_shared_handle_opened.load(std::memory_order_relaxed);
+    out_stats->NamedOpened = g_shared_handle_named_opened.load(std::memory_order_relaxed);
+    out_stats->Refusals = g_shared_handle_refusals.load(std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t D3D12XboxResetSharedHandleStats(void) {
+    g_shared_handle_created.store(0, std::memory_order_relaxed);
+    g_shared_handle_opened.store(0, std::memory_order_relaxed);
+    g_shared_handle_named_opened.store(0, std::memory_order_relaxed);
+    g_shared_handle_refusals.store(0, std::memory_order_relaxed);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Stage CORE-E3: the vtable slot telemetry and the TDR diagnostics exports
+// ---------------------------------------------------------------------------
 int32_t D3D12XboxGetVtableSlotTelemetry(D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY* out_entries,
                                         uint32_t capacity, uint32_t* out_count) {
     uint32_t total = 0;
