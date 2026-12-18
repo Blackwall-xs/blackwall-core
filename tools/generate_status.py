@@ -94,6 +94,7 @@ class TrackerFacts:
     opcodes_total: int
     tests_passed: int
     tests_total: int
+    tests_skipped: int
     stages: dict[str, tuple[int, int]]
 
     @property
@@ -108,7 +109,23 @@ class TrackerFacts:
 
     @property
     def tests_figure(self) -> str:
+        if self.tests_skipped:
+            return (
+                f"{self.tests_passed}/{self.tests_total} targets, "
+                f"{self.tests_passed - self.tests_skipped} passed, "
+                f"{self.tests_skipped} skipped on WARP"
+            )
         return f"{self.tests_passed}/{self.tests_total} passing"
+
+    @property
+    def tests_markdown(self) -> str:
+        if self.tests_skipped:
+            return (
+                f"`{self.tests_passed}/{self.tests_total}` targets, "
+                f"`{self.tests_passed - self.tests_skipped}` passed, "
+                f"`{self.tests_skipped}` skipped on WARP"
+            )
+        return f"`{self.tests_passed}/{self.tests_total}` passing"
 
     def stage_counts(self, track: str) -> tuple[int, int]:
         return self.stages.get(track, (0, 0))
@@ -120,6 +137,12 @@ class TrackerFacts:
 
 OPCODE_FIGURE_PATTERN = re.compile(r"(\d+) of the (\d+) GFX10 opcodes the tracker counts")
 TEST_BASELINE_PATTERN = re.compile(r"CTest baseline:.*?\*\*(\d+)/(\d+)\*\*", re.DOTALL)
+# Issue #634: the tracker states how many targets skipped on the default WARP
+# host, so the status artifacts cannot quote the pass figure without it. An
+# older tracker without the line reads as zero skips.
+TEST_SKIP_PATTERN = re.compile(
+    r"CTest skips on the default run \(WARP preferred\):\s*\*\*(\d+)\*\*"
+)
 STAGE_HEADING_PATTERN = re.compile(r"^### (Track \d+)\b[^\n]*$", re.MULTILINE)
 STAGE_ITEM_PATTERN = re.compile(r"^- \[([x ~])\]", re.MULTILINE)
 
@@ -151,11 +174,13 @@ def read_tracker(path: pathlib.Path = TRACKER_PATH) -> TrackerFacts:
         if items:
             stages[sections[index]] = (items.count("x"), len(items))
 
+    skips = TEST_SKIP_PATTERN.search(text)
     return TrackerFacts(
         opcodes_tracked=int(opcodes.group(1)),
         opcodes_total=int(opcodes.group(2)),
         tests_passed=tests_passed,
         tests_total=tests_total,
+        tests_skipped=int(skips.group(1)) if skips is not None else 0,
         stages=stages,
     )
 
@@ -434,31 +459,56 @@ def count_exported_symbols(header: pathlib.Path, macro: str, prefix: str) -> int
     return len(set(pat.findall(text)))
 
 
-def read_ctest_results(build_dir: pathlib.Path) -> tuple[int, list[str]] | None:
-    """Passed count and failed test names of the build tree's last CTest run, if it has one."""
+TEST_BLOCK_HEADING = re.compile(r"^\d+/\d+ Testing: (\S+)\s*$", re.MULTILINE)
+# Issue #634: a test that skips exits 77 and prints the machine-readable skip
+# line from tests/skip_report.h, which CTest copies into the block's output.
+# CTest writes "Test Passed." for that exit code, so the marker is what tells
+# a skipped target from one that ran.
+SKIP_MARKER = re.compile(r"^\[blackwall-skip\] ", re.MULTILINE)
+VERDICT_FAILED = re.compile(r"^Test Failed\.\s*$", re.MULTILINE)
+VERDICT_PASSED = re.compile(r"^Test Passed\.\s*$", re.MULTILINE)
+
+
+def read_ctest_results(build_dir: pathlib.Path) -> tuple[int, list[str], list[str]] | None:
+    """Passed count, failed names and skipped names of the build tree's last CTest run."""
     log = build_dir / "Testing/Temporary/LastTest.log"
     if not log.exists():
         return None
     text = log.read_text(encoding="utf-8", errors="ignore")
-    results = re.findall(r"^\d+/\d+ Test: (\S+)$.*?^Test (Passed|Failed)\.$", text, re.MULTILINE | re.DOTALL)
-    if not results:
+    chunks = TEST_BLOCK_HEADING.split(text)
+    if len(chunks) < 3:
         return None
-    failed = [name for name, outcome in results if outcome == "Failed"]
-    return len(results) - len(failed), failed
+    passed = 0
+    failed: list[str] = []
+    skipped: list[str] = []
+    for index in range(1, len(chunks) - 1, 2):
+        name = chunks[index]
+        block = chunks[index + 1]
+        if VERDICT_FAILED.search(block):
+            failed.append(name)
+        elif SKIP_MARKER.search(block):
+            skipped.append(name)
+        elif VERDICT_PASSED.search(block):
+            passed += 1
+    if passed == 0 and not failed and not skipped:
+        return None
+    return passed, failed, skipped
 
 
-def tests_label(test_count: int, results: tuple[int, list[str]] | None) -> str:
+def tests_label(test_count: int, results: tuple[int, list[str], list[str]] | None) -> str:
     if results is None:
         return f"{test_count} defined, not run"
-    passed, failed = results
-    return f"{passed}/{passed + len(failed)} passing"
+    passed, failed, skipped = results
+    total = passed + len(failed) + len(skipped)
+    return f"{passed} passed, {len(skipped)} skipped of {total}"
 
 
-def tests_markdown(test_count: int, results: tuple[int, list[str]] | None) -> str:
+def tests_markdown(test_count: int, results: tuple[int, list[str], list[str]] | None) -> str:
     if results is None:
         return f"`{test_count}` defined, not run"
-    passed, failed = results
-    text = f"`{passed}/{passed + len(failed)}` passing"
+    passed, failed, skipped = results
+    total = passed + len(failed) + len(skipped)
+    text = f"`{passed}` passed, `{len(skipped)}` skipped of `{total}`"
     if failed:
         text += " (failing: " + ", ".join(f"`{name}`" for name in failed) + ")"
     return text
@@ -1635,7 +1685,7 @@ def build_artifacts(
         # The tracker's baseline is the figure of record, so a render without a build
         # tree is deterministic and gate G4 can compare it byte for byte.
         tests_text = FACTS.tests_figure
-        tests_md = f"`{FACTS.tests_passed}/{FACTS.tests_total}` passing"
+        tests_md = FACTS.tests_markdown
         tests_ok = True
     else:
         test_results = read_ctest_results(build_dir)
@@ -1741,10 +1791,6 @@ def main() -> None:
         f"{baseline_counts['registered']} Windows CTest targets, "
         f"{baseline_counts['targets']} managed"
     )
-
-
-if __name__ == "__main__":
-    main()
 
 
 if __name__ == "__main__":

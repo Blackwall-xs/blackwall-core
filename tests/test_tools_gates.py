@@ -239,7 +239,73 @@ class TestGenerateStatus(unittest.TestCase):
         self.assertIsInstance(facts.tests_passed, int)
         self.assertIsInstance(facts.tests_total, int)
         self.assertGreaterEqual(facts.tests_total, facts.tests_passed)
+        self.assertIsInstance(facts.tests_skipped, int)
+        self.assertGreaterEqual(facts.tests_skipped, 0)
         self.assertIsInstance(facts.stages, dict)
+
+    def test_read_tracker_parses_skip_figure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(
+                directory,
+                "TIER3_PROGRESS.md",
+                tracker_document(5, skipped=2),
+            )
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+        self.assertEqual(facts.tests_skipped, 2)
+        self.assertIn("3 passed, 2 skipped on WARP", facts.tests_figure)
+        self.assertIn("`3` passed, `2` skipped on WARP", facts.tests_markdown)
+
+    def test_read_tracker_without_skip_line_reads_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(directory, "TIER3_PROGRESS.md", tracker_document(5))
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+        self.assertEqual(facts.tests_skipped, 0)
+        self.assertEqual(facts.tests_figure, "5/5 passing")
+
+    def test_read_ctest_results_counts_skips(self):
+        log = (
+            "Start testing: today\n"
+            "----------------------------------------------------------\n"
+            "1/3 Testing: test_pass\n"
+            "1/3 Test: test_pass\n"
+            "Output:\n"
+            "----------------------------------------------------------\n"
+            "ok\n"
+            "<end of output>\n"
+            "Test Passed.\n"
+            "----------------------------------------------------------\n"
+            "2/3 Testing: test_skip\n"
+            "2/3 Test: test_skip\n"
+            "Output:\n"
+            "----------------------------------------------------------\n"
+            "[blackwall-skip] test=test_skip reason=no device\n"
+            "<end of output>\n"
+            "Test Passed.\n"
+            "----------------------------------------------------------\n"
+            "3/3 Testing: test_fail\n"
+            "3/3 Test: test_fail\n"
+            "Output:\n"
+            "----------------------------------------------------------\n"
+            "boom\n"
+            "<end of output>\n"
+            "Test Failed.\n"
+            "----------------------------------------------------------\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(directory, os.path.join("Testing", "Temporary", "LastTest.log"), log)
+            results = generate_status.read_ctest_results(pathlib.Path(directory))
+        self.assertEqual(results, (1, ["test_fail"], ["test_skip"]))
+        self.assertEqual(generate_status.tests_label(3, results), "1 passed, 1 skipped of 3")
+        self.assertEqual(
+            generate_status.tests_markdown(3, results),
+            "`1` passed, `1` skipped of `3` (failing: `test_fail`)",
+        )
+
+    def test_read_ctest_results_none_when_log_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(
+                generate_status.read_ctest_results(pathlib.Path(directory))
+            )
 
 
 class TestRegisteredTargetCount(unittest.TestCase):
@@ -275,11 +341,58 @@ class TestRegisteredTargetCount(unittest.TestCase):
         )
 
 
-def tracker_document(total):
-    return (
+def tracker_document(total, skipped=None):
+    text = (
         "468 of the 468 GFX10 opcodes the tracker counts\n"
         "CTest baseline: **%d/%d**\n" % (total, total)
     )
+    if skipped is not None:
+        text += (
+            "CTest skips on the default run (WARP preferred): **%d**\n" % skipped
+        )
+    return text
+
+
+class TestSkipContract(unittest.TestCase):
+    """Issue #634: the CTest skip contract registration in CMakeLists.txt."""
+
+    SKIP_TESTS = (
+        "test_bcpack_gpu",
+        "test_f70_validation_matrix",
+        "test_f70_torture_harness",
+        "test_rdna2_gpu_conformance",
+        "test_d3d12_pipeline_library",
+        "test_d3d12_xs_linkage",
+    )
+
+    def test_skip_return_code_registered_for_every_test_that_can_skip(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+            text = handle.read()
+        match = re.search(
+            r"set_tests_properties\(([^)]*?)PROPERTIES\s+SKIP_RETURN_CODE\s+77\s*\)",
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        for name in self.SKIP_TESTS:
+            self.assertIn(name, match.group(1).split())
+
+    def test_every_skipping_test_uses_the_shared_helper(self):
+        for name in self.SKIP_TESTS:
+            source = os.path.join(REPO_ROOT, "tests", name + ".cpp")
+            with open(source, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("skip_report.h", text, name)
+        for relative in ("tests/skip_report.h", "tests/test_skip_contract.cpp"):
+            self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, relative)), relative)
+
+    def test_skip_contract_test_is_registered_as_a_cpu_target(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("blackwall_add_test(test_skip_contract", text)
+        self.assertIn(
+            'set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")', text
+        )
 
 
 class TestGateG4RegisteredTargets(unittest.TestCase):
@@ -476,7 +589,11 @@ class TestGeneratedBaselineHeader(unittest.TestCase):
     def test_current_tree_docs_carry_fresh_block(self):
         counts = generate_status.read_cmake_baseline()
         block = generate_status.render_baseline_block(counts)
-        self.assertEqual(counts["registered"], 215)
+        self.assertEqual(counts["registered"], counts["win32"])
+        self.assertIn(
+            "CTest baseline: **%d/%d**" % (counts["registered"], counts["registered"]),
+            block,
+        )
         self.assertEqual(generate_status.check_baseline_docs(), [])
         for path in generate_status.baseline_doc_paths():
             text = path.read_text(encoding="utf-8")
