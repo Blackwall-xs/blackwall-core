@@ -8,6 +8,8 @@
 #include "xgr_task_queue.h"
 
 #include "blackwall/gdk/xgameruntime_abi.h"
+#include "blackwall/kernel/xruntime.h"
+#include "blackwall/runtime/save_roots.h"
 
 #include <array>
 #include <atomic>
@@ -1811,20 +1813,65 @@ struct XPersistentLocalStorageSpaceInfo {
     uint64_t totalBytes;
 };
 
-static std::string GetPlsPath() {
-    const char* env = std::getenv("BLACKWALL_SAVE_ROOT");
-    if (env && env[0] != '\0') return std::string(env) + "\\pls";
-    const char* tmp = std::getenv("TEMP");
-    return std::string(tmp ? tmp : ".") + "\\blackwall_pls";
+// The PLS table takes no user handle, so the default signed-in user's id keys
+// its default folder, the same user the default sign-in hands out.
+uint64_t PlsUserXuid() {
+    blackwall::XUserProfile profile;
+    if (blackwall::XGameRuntimeHle::Instance().GetDefaultUser(profile) && profile.xuid != 0) {
+        return profile.xuid;
+    }
+    return blackwall::kDefaultSaveUserXuid;
+}
+
+// Resolved PLS root and its one-time legacy migration, cached for the process.
+// The PLS area has no open/close pair, so the cache is per root key (explicit
+// BLACKWALL_SAVE_ROOT or the default layout) and only successful roots are
+// cached. The space figures are measured on every query.
+struct PlsRootCacheEntry {
+    std::string path;
+};
+std::mutex g_pls_root_mutex;
+std::map<std::string, PlsRootCacheEntry> g_pls_root_cache;
+
+bool EnsurePlsRoot(std::string* out_path) {
+    if (!out_path) return false;
+    const std::filesystem::path env_root = blackwall::EnvSaveRoot();
+    const uint64_t xuid = PlsUserXuid();
+    const std::string key = env_root.string() + "|" + blackwall::SaveUserKey(xuid);
+    std::lock_guard<std::mutex> lock(g_pls_root_mutex);
+    const auto it = g_pls_root_cache.find(key);
+    if (it != g_pls_root_cache.end()) {
+        *out_path = it->second.path;
+        return true;
+    }
+    const std::filesystem::path path = blackwall::ResolvePlsRoot(xuid, env_root);
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+    bool ok = !ec && std::filesystem::is_directory(path, ec) && !ec;
+    if (ok && env_root.empty()) {
+        const blackwall::MigrationOutcome outcome = blackwall::MigrateLegacyRootOnce(
+            blackwall::ResolveLegacyPlsRoot(), path);
+        ok = outcome != blackwall::MigrationOutcome::kFailed;
+    }
+    if (!ok) {
+        return false;
+    }
+    const std::string stored = path.string();
+    g_pls_root_cache.emplace(key, PlsRootCacheEntry{stored});
+    *out_path = stored;
+    return true;
 }
 
 XGameResult BLACKWALL_GDK_CALLBACK PlsPathSize(void*, size_t* out_size) {
     if (!out_size) return XGR_E_INVALIDARG;
-    *out_size = GetPlsPath().size() + 1u;
+    std::string p;
+    if (!EnsurePlsRoot(&p)) return XGR_E_FAIL;
+    *out_size = p.size() + 1u;
     return XGR_S_OK;
 }
 XGameResult BLACKWALL_GDK_CALLBACK PlsPath(void*, size_t buf_size, char* out_buf, size_t* out_used) {
-    const std::string p = GetPlsPath();
+    std::string p;
+    if (!EnsurePlsRoot(&p)) return XGR_E_FAIL;
     if (!out_buf || buf_size < p.size() + 1u) return kInsufficientBuffer;
     std::memcpy(out_buf, p.c_str(), p.size() + 1u);
     if (out_used) *out_used = p.size() + 1u;
@@ -1832,11 +1879,16 @@ XGameResult BLACKWALL_GDK_CALLBACK PlsPath(void*, size_t buf_size, char* out_buf
 }
 XGameResult BLACKWALL_GDK_CALLBACK PlsSpaceInfo(void*, XPersistentLocalStorageSpaceInfo* out_info) {
     if (!out_info) return XGR_E_INVALIDARG;
-    constexpr uint64_t kCap = 2ull * 1024ull * 1024ull * 1024ull;
-    out_info->availableFreeBytes = kCap;
-    out_info->totalFreeBytes = kCap;
-    out_info->usedBytes = 0;
-    out_info->totalBytes = kCap;
+    std::string p;
+    if (!EnsurePlsRoot(&p)) return XGR_E_FAIL;
+    blackwall::PlsSpaceFigures figures;
+    if (!blackwall::ComputePlsSpace(std::filesystem::path(p), &figures)) {
+        return XGR_E_FAIL;
+    }
+    out_info->availableFreeBytes = figures.available_free_bytes;
+    out_info->totalFreeBytes = figures.total_free_bytes;
+    out_info->usedBytes = figures.used_bytes;
+    out_info->totalBytes = figures.total_bytes;
     return XGR_S_OK;
 }
 XGameResult BLACKWALL_GDK_CALLBACK PlsPromptSpaceAsync(void*, uint64_t, XAsyncBlock* async) {
