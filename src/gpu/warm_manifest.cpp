@@ -517,6 +517,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
@@ -538,6 +539,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_DXIL_PASSTHROUGH", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DXIL_VALIDATE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_EMULATE_MESH_SHADERS", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_EVIDENCE_EXIT_CLASS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_EVIDENCE_TIER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FCAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG", WarmEnvCacheClass::kRuntimeOnly},
@@ -561,6 +566,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_INPUT_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IN_PROCESS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_INT3_SKIP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_KEPT_MIPS", WarmEnvCacheClass::kRuntimeOnly},
@@ -579,6 +585,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PACKAGE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_BOOK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #616: the stall bound decides when a caller stops waiting for a
+        // compile; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WARMUP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WORKERS", WarmEnvCacheClass::kRuntimeOnly},
@@ -635,6 +644,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // into the lift key, so changing this switch invalidates cached
         // translations of a program that uses an unlowered form.
         {"BLACKWALL_UNSUPPORTED_OPCODE_POLICY", WarmEnvCacheClass::kCacheAffecting},
+        {"BLACKWALL_USER_XUID", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_VRAM_SLABS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_WATCHDOG_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},

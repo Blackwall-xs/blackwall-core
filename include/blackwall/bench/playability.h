@@ -11,11 +11,14 @@
 //
 //   boot                  the run wrote a boot report under the
 //                         `blackwall.boot-report/1` schema with an exit class
+//                         (any non-empty class passes; the vocabulary the live
+//                         writer states is in runtime/run_evidence.h)
 //   first_frame           at least one frame was presented
 //   sustained_frame_rate  the presented frame rate held the selected tier's
 //                         floor over a window of at least
 //                         kPlayabilitySustainedWindowSeconds
-//   no_fatal_fault        clean exit, no device loss, no fault recorded
+//   no_fatal_fault        exit class `clean` (the only class that passes this
+//                         criterion), no device loss, no fault recorded
 //   input_present         input evidence is present
 //   audio_present         audio evidence is present
 //   memory_headroom       measured peak commit stayed inside the run's budget

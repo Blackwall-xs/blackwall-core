@@ -157,9 +157,14 @@ pairs, the packed-channel loads and stores issue one access per horizontal
 element over the DMASK-selected channels, and the mip load forms pass their
 level to `dx.op.textureLoad.f32`. A mip store's level dword is read and
 dropped, since `dx.op.textureStore` takes a UAV handle with no level operand.
-The un-packed `_by2`/`_by4` multi-element forms stay named as lift gaps, and
-the 16-bit derivative sample forms lower through the same path as their
-dword-gradient siblings. The record's absent list is now empty: issue #461
+Issue #630 lifts the eight un-packed `_by2`/`_by4` multi-element load and store
+forms as well: each reads or writes `N` horizontal elements (2 or 4) at
+consecutive coordinates, one texel access per element, with every element's
+DMASK-selected components in its own dwords, element-major in VDATA (the
+`MimgElementCount` and `MimgElementSlot` rule in `src/gpu/rdna2_isa.cpp`), and
+the mip forms pass their level the way their `_pck` siblings do. The 16-bit
+derivative sample forms lower through the same path as their dword-gradient
+siblings. The record's absent list is now empty: issue #461
 modelled the four DS BVH stack forms, which this copy does not list at all and
 the record now carries as unlisted. See
 [`reports/i417-absent-instructions-report-2026-12-15.md`](../reports/i417-absent-instructions-report-2026-12-15.md).

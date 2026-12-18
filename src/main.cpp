@@ -20,7 +20,9 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/preflight_doctor.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/settings_catalog.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/diag_mcp.h"
@@ -52,7 +54,7 @@ void PrintUsage() {
               << "    BLACKWALL_XAUDIO2_SILENT=1, BLACKWALL_GPU_SKIP_DISPATCH=1) and writes a\n"
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
               << "    rendered, naming which toggle changes the failure mode.\n"
-              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm]\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
               << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
               << "      slot-0 redirection and a visible window. Explicit flags override the\n"
               << "      profile; --mode child (or --child-process) selects the child-process path.\n"
@@ -92,6 +94,14 @@ void PrintUsage() {
     << "      own result and exits 2 when a clean boot's report failed to write.\n"
     << "    --run-report writes the route and stub report of an --import-routing in-process\n"
     << "      run (the blackwall.run-report.v1 journal the old --report wrote).\n"
+    << "    --evidence-out PATH arms the playability run evidence writer (off by default):\n"
+    << "      the run writes one blackwall.playability.evidence/1 record to PATH when it\n"
+    << "      ends, stating the runner's exit class (clean only on a clean guest exit;\n"
+    << "      a non-zero guest exit, a timeout or a boot failure is recorded non-clean),\n"
+    << "      --evidence-tier selects 30fps or 60fps (default 60fps), and\n"
+    << "      --evidence-memory-budget-bytes N states the memory budget the record is\n"
+    << "      judged against. Both of those need --evidence-out; with --evidence-out\n"
+    << "      unset no record is written.\n"
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
@@ -118,6 +128,12 @@ void PrintUsage() {
               << "    Exit codes: 0 ok, 1 usage, 2 warm-up or manifest write failed,\n"
               << "    3 manifest absent or damaged, 4 an entry mismatched, 5 an entry is\n"
               << "    missing.\n"
+              << "  blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]\n"
+              << "    Builds one blackwall.playability.evidence/1 record from a run evidence\n"
+              << "    directory (boot-report.json, frame-log.txt, av-sync.json, input.json,\n"
+              << "    memory.json, run.json) and writes it to PATH; --json also prints the record.\n"
+              << "    Exit codes: 0 written, 1 usage, 2 missing or invalid input, 3 the output\n"
+              << "    file could not be written.\n"
               << "  blackwall xmem-selftest [--gpu] [--existing-heaps] [--large]\n"
               << "    --gpu uses the hardware adapter instead of WARP.\n"
               << "    --existing-heaps runs the D3D12 existing-heap probe over synthetic memory.\n"
@@ -133,6 +149,30 @@ int main(int argc, char** argv) {
     }
 
     const std::string cmd = argv[1];
+    if (cmd == "boot") {
+        // Issue #646: the console address space ranges are reserved here, at
+        // process entry, before the package is opened and before any window,
+        // device or pipe is created. The in-process answer reads the flags and
+        // the environment the boot resolver reads; a title profile that turns
+        // in-process off is seen when the boot resolves, and the reservation is
+        // released before the child process is created.
+        bool explicit_in_process = false;
+        bool explicit_child = false;
+        std::string mode;
+        for (int i = 3; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--in-process") {
+                explicit_in_process = true;
+            } else if (arg == "--child-process" || arg == "--no-in-process") {
+                explicit_child = true;
+            } else if (arg == "--mode" && i + 1 < argc) {
+                mode = argv[++i];
+            }
+        }
+        const bool in_process = blackwall::runtime::EntrySelectsInProcessFromEnvironment(
+            explicit_in_process, explicit_child, mode);
+        blackwall::runtime::ReserveConsoleRangesAtEntry(in_process);
+    }
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
         std::cout << blackwall::kVersionBanner << "\n";
         return 0;
@@ -646,6 +686,16 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cmd == "run-evidence") {
+        // Issue #618: the offline builder over one run evidence directory.
+        std::string out;
+        std::string err;
+        const int code = blackwall::RunRunEvidenceCli(argc - 1, argv + 1, &out, &err);
+        std::cout << out << std::flush;
+        std::cerr << err << std::flush;
+        return code;
+    }
+
     if (cmd == "boot" && argc >= 3) {
         blackwall::EmulatorConfig cfg;
         std::optional<blackwall::BootMode> selected_mode;
@@ -747,6 +797,28 @@ int main(int argc, char** argv) {
                 cfg.rt_dump_path = argv[++i];
             } else if (arg == "--raster-dump" && i + 1 < argc) {
                 cfg.raster_dump_path = argv[++i];
+            } else if (arg == "--evidence-out" && i + 1 < argc) {
+                cfg.evidence_out_path = argv[++i];
+            } else if (arg == "--evidence-tier" && i + 1 < argc) {
+                cfg.evidence_tier = argv[++i];
+                blackwall::bench::PlayabilityTier parsed = blackwall::bench::PlayabilityTier::k60Fps;
+                if (!blackwall::bench::ParsePlayabilityTier(cfg.evidence_tier, &parsed)) {
+                    std::cerr << "[boot] --evidence-tier needs 30fps or 60fps, got '"
+                              << cfg.evidence_tier << "'\n";
+                    return 1;
+                }
+            } else if (arg == "--evidence-memory-budget-bytes" && i + 1 < argc) {
+                cfg.evidence_memory_budget_bytes = argv[++i];
+                const std::string& budget = cfg.evidence_memory_budget_bytes;
+                bool digits = !budget.empty() && budget.size() <= 15;
+                for (const char ch : budget) {
+                    if (ch < '0' || ch > '9') digits = false;
+                }
+                if (!digits) {
+                    std::cerr << "[boot] --evidence-memory-budget-bytes needs a decimal byte count, got '"
+                              << budget << "'\n";
+                    return 1;
+                }
             } else {
                 std::cerr << "[boot] Unknown or incomplete option: " << arg << "\n";
                 PrintUsage();
@@ -766,6 +838,15 @@ int main(int argc, char** argv) {
         if (cli_in_process.has_value()) cfg.in_process = *cli_in_process;
         if (cli_import_routing.has_value()) cfg.import_routing = *cli_import_routing;
         if (cli_tls_slot0_redirect.has_value()) cfg.tls_slot0_redirect = *cli_tls_slot0_redirect;
+        // Issue #618: the evidence tier and budget only tune the record the
+        // evidence writer would write, so without --evidence-out they are
+        // refused instead of validated and silently ignored.
+        if (cfg.evidence_out_path.empty() &&
+            (!cfg.evidence_tier.empty() || !cfg.evidence_memory_budget_bytes.empty())) {
+            std::cerr << "[boot] --evidence-tier and --evidence-memory-budget-bytes need "
+                         "--evidence-out\n";
+            return 1;
+        }
         // N7: the shim is a DLL with its own copy of the core library, so the
         // switch and the limit are published in the process environment before the
         // package is opened: the shim is armed for the run's whole life, at the
@@ -775,6 +856,21 @@ int main(int argc, char** argv) {
         }
         blackwall::Emulator emu(cfg);
         auto st = emu.BootPackage(argv[2]);
+        // Issue #646: a range still held after the run is given back here; an
+        // unarmed or child-process run has nothing to release.
+        blackwall::runtime::ReleaseAllConsoleRanges();
+        // Issue #618: finish the run evidence session explicitly with the real
+        // exit class when this module holds an observed session. An in-process
+        // run's record is written by the shim module's own session, which reads
+        // the class the runner published before the shim unloaded, and a
+        // session that observed nothing writes nothing, so this does not
+        // overwrite it.
+        if (blackwall::RunEvidenceSession* session =
+                blackwall::RunEvidenceSession::FromEnvironment()) {
+            if (session->observed()) {
+                session->Finish(blackwall::RunEvidenceExitClassForBootStatus(st));
+            }
+        }
         if (!st.ok()) {
             // The boot result is never hidden: its message and exit code stand
             // even when the report could not be written; the runner already

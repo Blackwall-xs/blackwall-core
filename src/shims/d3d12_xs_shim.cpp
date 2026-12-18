@@ -50,10 +50,12 @@
 #include "blackwall/gpu/mip_dedup.h"
 #include "blackwall/gpu/texture_pressure_wiring.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pipeline_stall.h"
 #include "blackwall/gpu/pass_profiler.h"
 #include "blackwall/gpu/pix3_events.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/gpu/present_recovery.h"
+#include "blackwall/input/input_evidence.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/gpu/pso_seh_guard.h"
@@ -3241,6 +3243,10 @@ struct XboxD3D12PipelineLibraryProxy {
 void SavePipelineJournalFor(const std::string& directory);
 bool PipelinePoolArmed();
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool();
+blackwall::gpu::PipelineCompileJobGate& DriverCompileGate();
+uint32_t ShimPipelineStallMs();
+blackwall::gpu::PipelineCompileDispatcher& ShimPipelineStallDispatcher();
+blackwall::gpu::PipelineStallStats ShimPipelineStallStats();
 
 // The device's own teardown, written here because it drops the library object
 // above and holds the host device reference that object carries.
@@ -3256,7 +3262,15 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
         const blackwall::gpu::PipelinePoolStats stats = ShimPipelinePool().Stats();
         std::cerr << "[Blackwall][d3d12_xs] pipeline pool drained: submitted=" << stats.submitted
                   << " compiled=" << stats.compiled << " failed=" << stats.failed
-                  << " timeouts=" << stats.timeouts << "\n";
+                  << " timeouts=" << stats.timeouts;
+        // Issue #616: the compiles the stall bound refused, and the compile
+        // threads left parked by them. Read only when the bound was armed, so
+        // the unbounded run leaves this line as it was.
+        if (ShimPipelineStallMs() != 0) {
+            const blackwall::gpu::PipelineStallStats stall = ShimPipelineStallStats();
+            std::cerr << " stalled=" << stall.stalled << " parked=" << stall.parked_threads;
+        }
+        std::cerr << "\n";
     }
     // F9: the bad and slow pipeline records outlive the device, so the next run
     // starts knowing which states are not worth waiting for.
@@ -3432,6 +3446,55 @@ blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
     return pool;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #616: the bounded compile dispatcher
+// ---------------------------------------------------------------------------
+//
+// A host CreateGraphicsPipelineState/CreateComputePipelineState that never
+// returns used to hold its caller and one of the compile-job gate's slots for
+// the rest of the run. `BLACKWALL_PIPELINE_STALL_MS` puts a bound on that wait:
+// the guarded compile of both calls is handed to the dispatcher in
+// include/blackwall/gpu/pipeline_stall.h, which runs the job on a dedicated
+// compile thread and answers the caller within the bound. The switch's default
+// zero leaves every compile the unbounded call it was before.
+
+uint32_t ShimPipelineStallMs() {
+    static const uint32_t stall_ms = []() {
+        const std::string name(blackwall::gpu::kPipelineStallEnvVar);
+        return blackwall::gpu::PipelineStallMsFromValue(std::getenv(name.c_str()));
+    }();
+    return stall_ms;
+}
+
+// One expiry, on the waiting thread: the named line, and the state recorded as
+// bad in the existing pipeline journal so it is never submitted again in this
+// run or the next. `slot` is the compile-job gate slot the parked compile held,
+// or the gate's cap when it was still waiting for one.
+void LogPipelineCompileStalled(uint64_t state, uint32_t wait_ms, uint32_t slot,
+                               blackwall::gpu::PipelineCompileRole role) {
+    char hex[24] = {};
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(state));
+    std::fprintf(stderr,
+                 "[Blackwall][pipeline] compile_stalled state=%s wait_ms=%u slot=%u role=%s\n",
+                 hex, wait_ms, slot, blackwall::gpu::PipelineCompileRoleName(role));
+    std::fflush(stderr);
+    ShimPipelinePool().MarkBad(state);
+}
+
+blackwall::gpu::PipelineCompileDispatcher& ShimPipelineStallDispatcher() {
+    static blackwall::gpu::PipelineCompileDispatcher dispatcher(
+        DriverCompileGate(),
+        blackwall::gpu::PipelineCompileDispatcher::Hooks{&LogPipelineCompileStalled});
+    return dispatcher;
+}
+
+// The dispatcher's counters, read without constructing it while the bound is
+// off, so an unbounded run pays nothing for them.
+blackwall::gpu::PipelineStallStats ShimPipelineStallStats() {
+    if (ShimPipelineStallMs() == 0) return {};
+    return ShimPipelineStallDispatcher().Stats();
+}
+
 // The directory a run asked its pipeline book to be written to, or empty.
 std::string ShimPipelineBookDirectory() {
     static const std::string directory = []() {
@@ -3603,6 +3666,20 @@ blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
     return gate;
 }
 
+// Issue #616: the driver call itself - under the exception guard when the
+// policy is on, and with nothing else around it. No compile-job slot is taken
+// here and no time bound applies: the unbounded path runs this while it holds
+// its slot, and the bounded path's job runs it on its compile thread while the
+// dispatcher holds the slot for it.
+long RunCompileGuarded(BwPsoCompileBody body, void* context, const char* what,
+                       uint64_t state_digest, uint64_t shader_hash, BwPsoCompileFault* fault,
+                       bool guard_enabled) {
+    if (guard_enabled) {
+        return BwPsoGuardedCompile(body, context, what, state_digest, shader_hash, fault);
+    }
+    return body(context);
+}
+
 // Runs one driver compile while holding one compile-job slot. The slot is
 // released in a `__finally` block and not by a `PipelineCompileJobSlot`
 // destructor: when the policy is on, the guard passes a non-access-violation
@@ -3617,23 +3694,202 @@ long RunCompileUnderJobSlot(BwPsoCompileBody body, void* context, const char* wh
     gate.Acquire();
 #if defined(_WIN32)
     __try {
-        if (guard_enabled) {
-            result = BwPsoGuardedCompile(body, context, what, state_digest, shader_hash, fault);
-        } else {
-            result = body(context);
-        }
+        result = RunCompileGuarded(body, context, what, state_digest, shader_hash, fault,
+                                   guard_enabled);
     } __finally {
         gate.Release();
     }
 #else
-    if (guard_enabled) {
-        result = BwPsoGuardedCompile(body, context, what, state_digest, shader_hash, fault);
-    } else {
-        result = body(context);
-    }
+    result = RunCompileGuarded(body, context, what, state_digest, shader_hash, fault,
+                               guard_enabled);
     gate.Release();
 #endif
     return result;
+}
+
+// Issue #616: one bounded graphics compile. The job owns its own copy of the
+// description, of every module it names, of the cached blob and of retained
+// references to the root signature and to the device the compile is issued on,
+// so the compile thread reads nothing the caller still holds after the caller
+// returns, and the caller's out slot is written by the caller alone: the built
+// state answers by value.
+struct BoundedGraphicsJob {
+    // Retained for this record by the dispatcher job's
+    // `retained` reference (see include/blackwall/gpu/pipeline_stall.h).
+    ID3D12Device* device = nullptr;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    std::vector<D3D12_INPUT_ELEMENT_DESC> input_elements;
+    std::vector<std::string> input_names;
+    std::vector<uint8_t> vs;
+    std::vector<uint8_t> ps;
+    std::vector<uint8_t> ds;
+    std::vector<uint8_t> hs;
+    std::vector<uint8_t> gs;
+    std::vector<uint8_t> cached_blob;
+    std::shared_ptr<ID3D12RootSignature> root_ref;
+    uint64_t state_digest = 0;
+    uint64_t shader_hash = 0;
+    BwPsoCompileFault fault{};
+};
+
+// Issue #616: one bounded compute compile, with the same copies the graphics
+// job owns.
+struct BoundedComputeJob {
+    // The same device retention the graphics job takes.
+    ID3D12Device* device = nullptr;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    std::vector<uint8_t> cs;
+    std::vector<uint8_t> cached_blob;
+    std::shared_ptr<ID3D12RootSignature> root_ref;
+    uint64_t state_digest = 0;
+    uint64_t shader_hash = 0;
+    BwPsoCompileFault fault{};
+};
+
+std::vector<uint8_t> CopyStageBytes(const D3D12_SHADER_BYTECODE& stage) {
+    if (stage.pShaderBytecode == nullptr || stage.BytecodeLength == 0) return {};
+    const auto* first = static_cast<const uint8_t*>(stage.pShaderBytecode);
+    return std::vector<uint8_t>(first, first + stage.BytecodeLength);
+}
+
+// The dispatcher's role for the submitting thread: a pool worker's own compile
+// and the title's compile are named apart in the log line.
+blackwall::gpu::PipelineCompileRole PipelineCompileSubmitterRole() {
+    return blackwall::gpu::OnPipelineWorkerThread()
+               ? blackwall::gpu::PipelineCompileRole::kWorker
+               : blackwall::gpu::PipelineCompileRole::kCaller;
+}
+
+HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
+                                      const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                      ID3D12PipelineState** out, uint64_t state_digest,
+                                      uint64_t shader_hash) {
+    auto owned = std::make_shared<BoundedGraphicsJob>();
+    owned->device = device;
+    owned->desc = desc;
+    owned->vs = CopyStageBytes(desc.VS);
+    owned->ps = CopyStageBytes(desc.PS);
+    owned->ds = CopyStageBytes(desc.DS);
+    owned->hs = CopyStageBytes(desc.HS);
+    owned->gs = CopyStageBytes(desc.GS);
+    owned->desc.VS = {owned->vs.data(), owned->vs.size()};
+    owned->desc.PS = {owned->ps.data(), owned->ps.size()};
+    owned->desc.DS = {owned->ds.data(), owned->ds.size()};
+    owned->desc.HS = {owned->hs.data(), owned->hs.size()};
+    owned->desc.GS = {owned->gs.data(), owned->gs.size()};
+    CopyInputLayout(desc, owned->desc, owned->input_elements, owned->input_names);
+    if (desc.CachedPSO.pCachedBlob != nullptr && desc.CachedPSO.CachedBlobSizeInBytes != 0) {
+        const auto* first = static_cast<const uint8_t*>(desc.CachedPSO.pCachedBlob);
+        owned->cached_blob.assign(first, first + desc.CachedPSO.CachedBlobSizeInBytes);
+        owned->desc.CachedPSO.pCachedBlob = owned->cached_blob.data();
+        owned->desc.CachedPSO.CachedBlobSizeInBytes = owned->cached_blob.size();
+    }
+    owned->root_ref = blackwall::gpu::RetainComObject(desc.pRootSignature);
+    owned->state_digest = state_digest;
+    owned->shader_hash = shader_hash;
+
+    blackwall::gpu::PipelineCompileDispatcher::Job job;
+    // The device the compile is issued on is retained by the job record, so a
+    // caller that receives the refusal may release or destroy it at once while
+    // the parked compile still runs against a live device.
+    job.retained = blackwall::gpu::RetainComObject(device);
+    job.work = [owned]() -> blackwall::gpu::PipelineCompileAnswer {
+        ID3D12PipelineState* built = nullptr;
+        GraphicsCompileCall call;
+        call.device = owned->device;
+        call.desc = &owned->desc;
+        call.out = &built;
+        const long guarded = RunCompileGuarded(&GraphicsCompileBody, &call,
+                                               "CreateGraphicsPipelineState",
+                                               owned->state_digest, owned->shader_hash,
+                                               &owned->fault, PsoCompilerGuardEnabled());
+        blackwall::gpu::PipelineCompileAnswer answer;
+        answer.hr = static_cast<int32_t>(guarded);
+        answer.value = built;
+        return answer;
+    };
+    job.discard = [](void* value) {
+        if (value != nullptr) static_cast<ID3D12PipelineState*>(value)->Release();
+    };
+    const blackwall::gpu::PipelineCompileDispatcher::Result dispatched =
+        ShimPipelineStallDispatcher().Run(state_digest, ShimPipelineStallMs(), std::move(job),
+                                          PipelineCompileSubmitterRole());
+    if (!dispatched.ok()) {
+        *out = nullptr;
+        return static_cast<HRESULT>(dispatched.hr);
+    }
+    auto* built = static_cast<ID3D12PipelineState*>(dispatched.value);
+    if (owned->fault.handled != 0) {
+        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+        if (built != nullptr) built->Release();
+        *out = nullptr;
+        return E_FAIL;
+    }
+    *out = built;
+    const HRESULT hr = static_cast<HRESULT>(dispatched.hr);
+    if (FAILED(hr) || built == nullptr) {
+        if (TraceEnabled()) LogGraphicsPsoDesc(device, desc, hr);
+        RefusedPsoStateDump(desc, hr);
+    }
+    return hr;
+}
+
+HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
+                                     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
+                                     ID3D12PipelineState** out, uint64_t state_digest,
+                                     uint64_t shader_hash) {
+    auto owned = std::make_shared<BoundedComputeJob>();
+    owned->device = device;
+    owned->desc = desc;
+    owned->cs = CopyStageBytes(desc.CS);
+    owned->desc.CS = {owned->cs.data(), owned->cs.size()};
+    if (desc.CachedPSO.pCachedBlob != nullptr && desc.CachedPSO.CachedBlobSizeInBytes != 0) {
+        const auto* first = static_cast<const uint8_t*>(desc.CachedPSO.pCachedBlob);
+        owned->cached_blob.assign(first, first + desc.CachedPSO.CachedBlobSizeInBytes);
+        owned->desc.CachedPSO.pCachedBlob = owned->cached_blob.data();
+        owned->desc.CachedPSO.CachedBlobSizeInBytes = owned->cached_blob.size();
+    }
+    owned->root_ref = blackwall::gpu::RetainComObject(desc.pRootSignature);
+    owned->state_digest = state_digest;
+    owned->shader_hash = shader_hash;
+
+    blackwall::gpu::PipelineCompileDispatcher::Job job;
+    // The same device retention the graphics job takes.
+    job.retained = blackwall::gpu::RetainComObject(device);
+    job.work = [owned]() -> blackwall::gpu::PipelineCompileAnswer {
+        ID3D12PipelineState* built = nullptr;
+        ComputeCompileCall call;
+        call.device = owned->device;
+        call.desc = &owned->desc;
+        call.out = &built;
+        const long guarded = RunCompileGuarded(&ComputeCompileBody, &call,
+                                               "CreateComputePipelineState",
+                                               owned->state_digest, owned->shader_hash,
+                                               &owned->fault, PsoCompilerGuardEnabled());
+        blackwall::gpu::PipelineCompileAnswer answer;
+        answer.hr = static_cast<int32_t>(guarded);
+        answer.value = built;
+        return answer;
+    };
+    job.discard = [](void* value) {
+        if (value != nullptr) static_cast<ID3D12PipelineState*>(value)->Release();
+    };
+    const blackwall::gpu::PipelineCompileDispatcher::Result dispatched =
+        ShimPipelineStallDispatcher().Run(state_digest, ShimPipelineStallMs(), std::move(job),
+                                          PipelineCompileSubmitterRole());
+    if (!dispatched.ok()) {
+        *out = nullptr;
+        return static_cast<HRESULT>(dispatched.hr);
+    }
+    auto* built = static_cast<ID3D12PipelineState*>(dispatched.value);
+    if (owned->fault.handled != 0) {
+        g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
+        if (built != nullptr) built->Release();
+        *out = nullptr;
+        return E_FAIL;
+    }
+    *out = built;
+    return static_cast<HRESULT>(dispatched.hr);
 }
 
 // One graphics compile, under the guard when the policy is on. The driver call
@@ -3648,6 +3904,12 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     if (out == nullptr) return E_INVALIDARG;
     if (count_compile) {
         g_guarded_graphics_compiles.fetch_add(1, std::memory_order_relaxed);
+    }
+    // Issue #616: with the stall bound armed the guarded call is the bounded
+    // dispatcher's job; with the switch at its default zero this is the call it
+    // always was.
+    if (ShimPipelineStallMs() != 0) {
+        return BoundedCreateGraphicsPipeline(device, desc, out, state_digest, shader_hash);
     }
     GraphicsCompileCall call;
     call.device = device;
@@ -3676,6 +3938,11 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      ID3D12PipelineState** out, uint64_t state_digest,
                                      uint64_t shader_hash) {
     if (out == nullptr) return E_INVALIDARG;
+    // Issue #616: the same bound the graphics call takes, when the switch arms
+    // it; off by default.
+    if (ShimPipelineStallMs() != 0) {
+        return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash);
+    }
     ComputeCompileCall call;
     call.device = device;
     call.desc = &desc;
@@ -9821,12 +10088,25 @@ void MaybePrintStats(uint64_t frame) {
         // policy, cumulative since process start.
         const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
             blackwall::GetShaderUnsupportedOpcodeCounters();
+        // Issue #616: the pipeline compiles the stall bound refused and the
+        // compile threads it left parked, cumulative since process start. Both
+        // fields are printed only when the bound was armed, so a run with
+        // BLACKWALL_PIPELINE_STALL_MS unset keeps the [STATS] line it had.
+        char stall_fields[96] = {};
+        if (ShimPipelineStallMs() != 0) {
+            const blackwall::gpu::PipelineStallStats stall = ShimPipelineStallStats();
+            std::snprintf(stall_fields, sizeof(stall_fields),
+                          "stalled_compiles=%llu parked_compiles=%llu ",
+                          static_cast<unsigned long long>(stall.stalled),
+                          static_cast<unsigned long long>(stall.parked_threads));
+        }
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
-                     "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu %s\n",
+                     "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
+                     "%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -9836,7 +10116,7 @@ void MaybePrintStats(uint64_t frame) {
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
                      (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f,
                      static_cast<unsigned long long>(unsupported.diagnosed),
-                     static_cast<unsigned long long>(unsupported.refused),
+                     static_cast<unsigned long long>(unsupported.refused), stall_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -22181,6 +22461,10 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     dev.last_presented_token = dev.next_frame_token++;
     dev.last_present_time = std::chrono::steady_clock::now();
     dev.presented_frame_count++;
+    // Issue #620: with BLACKWALL_INPUT_EVIDENCE set, the input evidence record
+    // stamps its change events with this present counter. With it unset the
+    // call is one armed check and nothing is written.
+    blackwall::input::InputEvidenceNotePresentedFrame();
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
@@ -22342,6 +22626,9 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     dev.last_present_time = now;
     dev.last_presented_token = params->Token;
     dev.presented_frame_count++;
+    // Issue #620: publish the frame into the shared present counter the input
+    // evidence change events are stamped with. Inert with the switch unset.
+    blackwall::input::InputEvidenceNotePresentedFrame();
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);

@@ -363,7 +363,12 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 4. no_fatal_fault: clean exit, no device loss, no fault recorded.
+    // 4. no_fatal_fault: clean exit, no device loss, no fault recorded. The
+    //    exit-class vocabulary a record states is `clean` (the only class that
+    //    passes this criterion), `guest_exit_nonzero`, `guest_timeout`,
+    //    `boot_error` and `unknown` (include/blackwall/runtime/run_evidence.h).
+    //    The `boot` criterion above accepts any non-empty class, so every
+    //    class other than `clean` passes `boot` and fails this one.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::NoFatalFault);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
