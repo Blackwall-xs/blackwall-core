@@ -47,7 +47,9 @@ the Windows baseline. The Windows baseline on `main` at `7cefb242` is **204**:
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`). With the eight
 non-Windows host targets (four CPU hosts and the four portable Vulkan and
-udmabuf hosts) the contract audits **212** managed targets.
+udmabuf hosts) the contract audits **212** managed targets on `main` at
+`7cefb242`, and **213** on the merged tree of this branch, which adds
+`test_boot_report` from issue #569 as the 205th Windows target.
 
 Run the audit alone with:
 

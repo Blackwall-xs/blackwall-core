@@ -189,6 +189,7 @@ add_library(blackwall_core STATIC
     src/io/dstorage_scheduler.cpp
     src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
+    src/runtime/boot_report.cpp
     src/runtime/xmem_alloc_hooks.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
@@ -552,6 +553,7 @@ target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
+blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)
@@ -779,6 +781,19 @@ if(WIN32)
             "$<TARGET_FILE:xgameruntime>"
             "$<TARGET_FILE_DIR:default_boot_probe>"
     )
+    # Issue #569: the faulted synthetic guest. Its exported entry writes through
+    # a null pointer at once, so a boot with --report exercises the
+    # guest-fault path of the boot report end to end.
+    add_executable(fault_probe tests/synthetic_games/fault_probe/main.cpp)
+    target_include_directories(fault_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(fault_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/fault_probe"
+    )
+    add_custom_command(TARGET fault_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/fault_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:fault_probe>/MicrosoftGame.Config"
+    )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -831,6 +846,15 @@ blackwall_add_test(test_boot_mode_defaults tests/test_boot_mode_defaults.cpp)
 blackwall_enable_warnings(test_boot_mode_defaults)
 if(WIN32)
     add_dependencies(test_boot_mode_defaults default_boot_probe d3d12_xs xgameruntime)
+endif()
+# Issue #569: the boot report JSON (blackwall.boot-report/1). Covers the report
+# builder and reader, the armed guest-fault writer, a missing or unwritable
+# report path and the clean and faulted synthetic boots through the built runner
+# with --report.
+blackwall_add_test(test_boot_report tests/test_boot_report.cpp)
+blackwall_enable_warnings(test_boot_report)
+if(WIN32)
+    add_dependencies(test_boot_report default_boot_probe fault_probe blackwall d3d12_xs xgameruntime)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)

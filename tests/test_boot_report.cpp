@@ -1,0 +1,624 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Issue #569: the boot-wide report under the `blackwall.boot-report/1` schema.
+// Covers the report builder, the JSON reader (it refuses an unknown schema tag
+// and tolerates unknown future members), the armed guest-fault writer, a
+// missing or unwritable report path that fails loudly without hiding the boot
+// result, and two end-to-end boots through the built runner with --report: a
+// clean synthetic boot and a faulted synthetic guest.
+
+#include "sx_check.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <system_error>
+#include <vector>
+
+#include "blackwall/core/config.h"
+#include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/emulator.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
+namespace {
+
+using blackwall::CrashFaultInfo;
+using blackwall::runtime::BootExitClass;
+using blackwall::runtime::BootReport;
+
+bool Contains(const std::string& text, const std::string& needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+std::string ReadText(const std::string& path) {
+    std::ifstream file(path, std::ios::binary);
+    SX_REQUIRE(file.good());
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+std::string BuildPath(const char* name) {
+    return (std::filesystem::path(BLACKWALL_BINARY_DIR) / name).string();
+}
+
+std::string PackagePath(const char* name) {
+    return (std::filesystem::path(BLACKWALL_BINARY_DIR) / "packages" / name).string();
+}
+
+std::string TempPath(const char* name) {
+    return (std::filesystem::temp_directory_path() / name).string();
+}
+
+std::string ReplaceOnce(std::string text, const std::string& from, const std::string& to) {
+    const size_t at = text.find(from);
+    SX_REQUIRE(at != std::string::npos);
+    return text.replace(at, from.size(), to);
+}
+
+BootReport CleanReportFixture() {
+    blackwall::EmulatorConfig config;
+    config.report_path = TempPath("blackwall_boot_report_fixture.json");
+    // A user path in an unrelated configuration field must never reach the
+    // report: the document carries switches and counts, not paths.
+    config.profile_path = std::string("C:/profiles/synthetic/profile.json");
+    config.prefer_warp = true;
+    config.fps_cap = 60;
+    config.max_frames = 4;
+    config.core_selection = "0-7";
+    config.guest_cpu_topology = "smt-off";
+    config.enable_xmem_mapping = true;
+    config.boot_trace = true;
+    const blackwall::BootModeSettings mode =
+        blackwall::BootModeDefaults(blackwall::BootMode::Interactive);
+    BootReport report = blackwall::runtime::MakeBootReport(config, mode);
+    report.exit_class = BootExitClass::Clean;
+    report.frames.presented = 2;
+    report.stages = {{"inspect", 2}, {"prepare", 9}, {"map", 31}, {"guest", 120}};
+    report.warm_cache.measured = true;
+    report.warm_cache.recorded_states = 12;
+    report.warm_cache.hit_count = 9;
+    report.warm_cache.miss_count = 2;
+    report.warm_cache.corrupt_count = 1;
+    report.warm_cache.blob_bytes = 123456;
+    report.warm_cache.coverage_pct = 75.0;
+    return report;
+}
+
+void TestCleanReportRoundTrip() {
+    const BootReport report = CleanReportFixture();
+    const std::string json = blackwall::runtime::FormatBootReportJson(report);
+
+    SX_REQUIRE(Contains(json, "\"schema\": \"blackwall.boot-report/1\""));
+    SX_REQUIRE(Contains(json, "\"exit_class\": \"clean\""));
+    SX_REQUIRE(Contains(json, "\"frames_presented\": 2"));
+    SX_REQUIRE(Contains(json, "\"frames_refused\": 0"));
+    SX_REQUIRE(Contains(json, "\"frames_missed\": 0"));
+    SX_REQUIRE(Contains(json, "\"frames_late\": 0"));
+    SX_REQUIRE(Contains(json, "\"fault_class\": \"none\""));
+    SX_REQUIRE(Contains(json, "\"fault\": null"));
+    SX_REQUIRE(Contains(json, "\"fault_code\": null"));
+    SX_REQUIRE(Contains(json, "\"device_lost\": false"));
+    SX_REQUIRE(Contains(json, "\"device_lost_reason\": \"none\""));
+    SX_REQUIRE(Contains(json, "\"measured\": true"));
+    SX_REQUIRE(Contains(json, "\"recorded_states\": 12"));
+    SX_REQUIRE(Contains(json, "\"hit_count\": 9"));
+    SX_REQUIRE(Contains(json, "\"miss_count\": 2"));
+    SX_REQUIRE(Contains(json, "\"corrupt_count\": 1"));
+    SX_REQUIRE(Contains(json, "\"blob_bytes\": 123456"));
+    SX_REQUIRE(Contains(json, "\"coverage_pct\": 75.000"));
+    SX_REQUIRE(Contains(json, "\"stage\": \"inspect\""));
+    SX_REQUIRE(Contains(json, "\"stage\": \"map\""));
+    SX_REQUIRE(Contains(json, "\"ms\": 31"));
+    SX_REQUIRE(Contains(json, "\"headless\": false"));
+    SX_REQUIRE(Contains(json, "\"in_process\": true"));
+    SX_REQUIRE(Contains(json, "\"import_routing\": true"));
+    SX_REQUIRE(Contains(json, "\"tls_slot0_redirect\": true"));
+    SX_REQUIRE(Contains(json, "\"prefer_warp\": true"));
+    SX_REQUIRE(Contains(json, "\"gpu_backend\": \"d3d12\""));
+    SX_REQUIRE(Contains(json, "\"boot_trace\": true"));
+    SX_REQUIRE(Contains(json, "\"fps_cap\": 60"));
+    SX_REQUIRE(Contains(json, "\"max_frames\": 4"));
+    SX_REQUIRE(Contains(json, "\"xmem_mapping\": true"));
+    SX_REQUIRE(Contains(json, "\"cores\": \"0-7\""));
+    SX_REQUIRE(Contains(json, "\"guest_cpu_topology\": \"smt-off\""));
+
+    // No package name, no guest address and no personal path in the document.
+    SX_REQUIRE(!Contains(json, "profile.json"));
+    SX_REQUIRE(!Contains(json, "synthetic"));
+    SX_REQUIRE(!Contains(json, "C:"));
+    SX_REQUIRE(!Contains(json, "0x"));
+    SX_REQUIRE(json.find('\\') == std::string::npos);
+
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(json, &parsed, &error));
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(parsed.schema == "blackwall.boot-report/1");
+    SX_REQUIRE(parsed.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(parsed.frames.presented == 2);
+    SX_REQUIRE(parsed.fault_class == "none");
+    SX_REQUIRE(parsed.fault.empty());
+    SX_REQUIRE(parsed.fault_code.empty());
+    SX_REQUIRE(!parsed.device_lost);
+    SX_REQUIRE(parsed.device_lost_reason == "none");
+    SX_REQUIRE(parsed.warm_cache.measured);
+    SX_REQUIRE(parsed.warm_cache.recorded_states == 12);
+    SX_REQUIRE(parsed.warm_cache.hit_count == 9);
+    SX_REQUIRE(parsed.warm_cache.miss_count == 2);
+    SX_REQUIRE(parsed.warm_cache.corrupt_count == 1);
+    SX_REQUIRE(parsed.warm_cache.blob_bytes == 123456);
+    SX_REQUIRE(parsed.stages.size() == 4);
+    SX_REQUIRE(parsed.stages[2].stage == "map");
+    SX_REQUIRE(parsed.stages[2].ms == 31);
+    SX_REQUIRE(!parsed.switches.headless);
+    SX_REQUIRE(parsed.switches.in_process);
+    SX_REQUIRE(parsed.switches.prefer_warp);
+    SX_REQUIRE(parsed.switches.gpu_backend == "d3d12");
+    SX_REQUIRE(parsed.switches.fps_cap == 60);
+    SX_REQUIRE(parsed.switches.max_frames == 4);
+    SX_REQUIRE(parsed.switches.cores == "0-7");
+    SX_REQUIRE(parsed.switches.guest_cpu_topology == "smt-off");
+
+    // The writer refuses an empty path and an unwritable destination loudly.
+    SX_REQUIRE(!blackwall::runtime::WriteBootReportJson("", report).ok());
+    const std::string unwritable =
+        (std::filesystem::path(TempPath("blackwall_boot_report_missing_dir")) / "report.json")
+            .string();
+    const blackwall::Status unwritable_status =
+        blackwall::runtime::WriteBootReportJson(unwritable, report);
+    SX_REQUIRE(!unwritable_status.ok());
+    SX_REQUIRE(unwritable_status.code == blackwall::StatusCode::IoError);
+    SX_REQUIRE(Contains(unwritable_status.message, "boot report"));
+    SX_REQUIRE(!std::filesystem::exists(unwritable));
+
+    // Writing to a real path lands exactly the formatted document.
+    const std::string path = TempPath("blackwall_boot_report_clean.json");
+    std::remove(path.c_str());
+    SX_REQUIRE(blackwall::runtime::WriteBootReportJson(path, report).ok());
+    SX_REQUIRE(ReadText(path) == json);
+    std::remove(path.c_str());
+}
+
+void TestReaderRefusesUnknownSchemaAndToleratesFutureMembers() {
+    BootReport report = CleanReportFixture();
+    const std::string json = blackwall::runtime::FormatBootReportJson(report);
+    BootReport parsed;
+    std::string error;
+
+    // An unknown schema tag is refused, naming the tag this build reads.
+    const std::string other_schema =
+        ReplaceOnce(json, "blackwall.boot-report/1", "blackwall.boot-report/2");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(other_schema, &parsed, &error));
+    SX_REQUIRE(Contains(error, "unknown boot report schema tag"));
+    SX_REQUIRE(Contains(error, "blackwall.boot-report/1"));
+
+    // A missing schema member is refused the same way.
+    const std::string no_schema =
+        ReplaceOnce(json, "  \"schema\": \"blackwall.boot-report/1\",\n", "");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(no_schema, &parsed, &error));
+    SX_REQUIRE(Contains(error, "unknown boot report schema tag"));
+
+    // Unknown members at the top level, in the switches object and in a stage
+    // entry are tolerated, and every known member still reads back.
+    std::string future = ReplaceOnce(
+        json, "    \"guest_cpu_topology\": \"smt-off\"\n  }\n}",
+        "    \"guest_cpu_topology\": \"smt-off\",\n    \"future_switch\": 7\n  },\n"
+        "  \"future_member\": {\"nested\": [1, 2, {\"deep\": true}]}\n}");
+    future = ReplaceOnce(future, "      \"ms\": 2\n", "      \"ms\": 2,\n      \"future_key\": \"x\"\n");
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(future, &parsed, &error));
+    SX_REQUIRE(parsed.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(parsed.frames.presented == 2);
+    SX_REQUIRE(parsed.stages.size() == 4);
+    SX_REQUIRE(parsed.stages[0].ms == 2);
+    SX_REQUIRE(parsed.switches.guest_cpu_topology == "smt-off");
+
+    // A malformed document and a known member of the wrong type are refused.
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson("{", &parsed, &error));
+    const std::string wrong_type = ReplaceOnce(json, "\"device_lost\": false", "\"device_lost\": \"no\"");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "device_lost"));
+    const std::string unknown_exit =
+        ReplaceOnce(json, "\"exit_class\": \"clean\"", "\"exit_class\": \"invented\"");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(unknown_exit, &parsed, &error));
+    SX_REQUIRE(Contains(error, "exit class"));
+
+    // A count outside the exact double-integer range is refused, not cast.
+    const std::string huge_count =
+        ReplaceOnce(json, "\"frames_presented\": 2", "\"frames_presented\": 1e300");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(huge_count, &parsed, &error));
+    SX_REQUIRE(Contains(error, "frames_presented"));
+    SX_REQUIRE(Contains(error, "out of range"));
+}
+
+void TestFaultedSyntheticGuest() {
+    // A fault in the guest window is a guest fault, named by class only.
+    BootReport guest = CleanReportFixture();
+    guest.stages.clear();
+    blackwall::runtime::ApplyBootFault(&guest, 0xC0000005u, blackwall::kGuestBase + 0x9ABCu);
+    SX_REQUIRE(guest.exit_class == BootExitClass::GuestFault);
+    SX_REQUIRE(guest.fault_class == "access-violation");
+    SX_REQUIRE(guest.fault_code == "0xC0000005");
+    SX_REQUIRE(guest.fault == "guest access-violation (0xC0000005)");
+    const std::string guest_json = blackwall::runtime::FormatBootReportJson(guest);
+    SX_REQUIRE(Contains(guest_json, "\"exit_class\": \"guest-fault\""));
+    SX_REQUIRE(Contains(guest_json, "\"fault_class\": \"access-violation\""));
+    SX_REQUIRE(Contains(guest_json, "\"fault\": \"guest access-violation (0xC0000005)\""));
+    SX_REQUIRE(Contains(guest_json, "\"fault_code\": \"0xC0000005\""));
+    // The address the fault was at is compared and never stored.
+    SX_REQUIRE(!Contains(guest_json, "140000000"));
+    SX_REQUIRE(!Contains(guest_json, "9ABC"));
+    SX_REQUIRE(!Contains(guest_json, "9abc"));
+    SX_REQUIRE(!Contains(guest_json, "0x1400"));
+
+    // The same exception outside the guest window is a host fault.
+    BootReport host = CleanReportFixture();
+    blackwall::runtime::ApplyBootFault(&host, 0xC0000005u, 0x7FF600001234ull);
+    SX_REQUIRE(host.exit_class == BootExitClass::HostFault);
+    SX_REQUIRE(host.fault == "host access-violation (0xC0000005)");
+
+    // Fault class names and the child-path classifier.
+    SX_REQUIRE(std::string(blackwall::runtime::BootFaultClassName(0)) == "none");
+    SX_REQUIRE(std::string(blackwall::runtime::BootFaultClassName(0xC0000005u)) == "access-violation");
+    SX_REQUIRE(std::string(blackwall::runtime::BootFaultClassName(0xC000001Du)) ==
+               "illegal-instruction");
+    SX_REQUIRE(std::string(blackwall::runtime::BootFaultClassName(0x80000003u)) == "breakpoint");
+    SX_REQUIRE(std::string(blackwall::runtime::BootFaultClassName(0xC00000FDu)) == "stack-overflow");
+    SX_REQUIRE(std::string(blackwall::runtime::BootFaultClassName(0xC0000409u)) == "fast-fail");
+    SX_REQUIRE(std::string(blackwall::runtime::BootFaultClassName(0xC0009999u)) == "other");
+    SX_REQUIRE(blackwall::runtime::BootCodeNamesFault(0xC0000005u));
+    SX_REQUIRE(blackwall::runtime::BootCodeNamesFault(0x80000003u));
+    SX_REQUIRE(!blackwall::runtime::BootCodeNamesFault(1));
+    SX_REQUIRE(!blackwall::runtime::BootCodeNamesFault(0));
+    BootReport child = CleanReportFixture();
+    blackwall::runtime::ApplyBootGuestExitFault(&child, 0xC0000005u);
+    SX_REQUIRE(child.exit_class == BootExitClass::GuestFault);
+    SX_REQUIRE(child.fault_class == "access-violation");
+
+    // Device-lost fields.
+    SX_REQUIRE(std::string(blackwall::runtime::BootDeviceLostReasonName(0)) == "none");
+    SX_REQUIRE(std::string(blackwall::runtime::BootDeviceLostReasonName(0x887A0005u)) == "removed");
+    SX_REQUIRE(std::string(blackwall::runtime::BootDeviceLostReasonName(0x887A0006u)) == "hung");
+    SX_REQUIRE(std::string(blackwall::runtime::BootDeviceLostReasonName(0x887A0007u)) == "reset");
+    SX_REQUIRE(std::string(blackwall::runtime::BootDeviceLostReasonName(0x887A0020u)) ==
+               "driver-internal-error");
+    SX_REQUIRE(std::string(blackwall::runtime::BootDeviceLostReasonName(0x1234u)) == "unknown");
+    SX_REQUIRE(blackwall::runtime::BootCodeNamesDeviceLost(0x887A0005u));
+    SX_REQUIRE(!blackwall::runtime::BootCodeNamesDeviceLost(0x1234u));
+
+    // The armed fault writer: the crash observer fills and writes the report
+    // once, then disarms.
+    const std::string path = TempPath("blackwall_boot_report_fault.json");
+    std::remove(path.c_str());
+    BootReport armed = CleanReportFixture();
+    armed.switches.max_frames = 0;
+    blackwall::runtime::ArmBootReportForFault(path, armed);
+    SX_REQUIRE(blackwall::runtime::BootReportArmedForFault());
+    blackwall::runtime::BootReportCrashObserver(CrashFaultInfo{0xC0000005u,
+                                                              blackwall::kGuestBase + 0x4321u});
+    SX_REQUIRE(!blackwall::runtime::BootReportArmedForFault());
+    const std::string fault_json = ReadText(path);
+    BootReport loaded;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(fault_json, &loaded, &error));
+    SX_REQUIRE(loaded.exit_class == BootExitClass::GuestFault);
+    SX_REQUIRE(loaded.fault_class == "access-violation");
+    SX_REQUIRE(loaded.fault == "guest access-violation (0xC0000005)");
+    SX_REQUIRE(!Contains(fault_json, "4321"));
+    SX_REQUIRE(!Contains(fault_json, "140000000"));
+    // A second fault after the observer disarmed changes nothing.
+    blackwall::runtime::BootReportCrashObserver(CrashFaultInfo{0xC0000409u, 0x1000u});
+    SX_REQUIRE(ReadText(path) == fault_json);
+    blackwall::runtime::DisarmBootReportForFault();
+    std::remove(path.c_str());
+}
+
+#if defined(_WIN32)
+struct ProcessResult {
+    bool started = false;
+    unsigned long exit_code = 1;
+    std::string output;
+};
+
+ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>& args,
+                         const std::string& log_path) {
+    ProcessResult result;
+    std::string command = "\"" + exe + "\"";
+    for (const std::string& arg : args) {
+        command += " \"" + arg + "\"";
+    }
+    SECURITY_ATTRIBUTES inheritable = {};
+    inheritable.nLength = sizeof(inheritable);
+    inheritable.bInheritHandle = TRUE;
+    HANDLE log = CreateFileA(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    SX_REQUIRE(log != INVALID_HANDLE_VALUE);
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = log;
+    si.hStdError = log;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi = {};
+    const BOOL created = CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE, 0,
+                                        nullptr, nullptr, &si, &pi);
+    CloseHandle(log);
+    if (created) {
+        result.started = true;
+        WaitForSingleObject(pi.hProcess, 180000);
+        DWORD exit_code = 1;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        result.exit_code = static_cast<unsigned long>(exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    result.output = ReadText(log_path);
+    return result;
+}
+
+std::string RunnerExe() { return BuildPath("blackwall.exe"); }
+
+void TestBootErrorReportCarriesRequestedSwitches() {
+    // Review B2: a boot that fails before the mode is resolved still reports
+    // the switches the caller requested (--mode child: headless, child process,
+    // no import routing, no TLS slot-0 redirect), not the interactive defaults.
+    const std::string report_path = TempPath("blackwall_boot_report_runner_boot_error.json");
+    const std::string log_path = TempPath("blackwall_boot_report_runner_boot_error.log");
+    std::remove(report_path.c_str());
+    const std::string missing_package =
+        (std::filesystem::path(TempPath("blackwall_boot_report_no_such_package"))).string();
+    const ProcessResult failed = RunProcess(
+        RunnerExe(),
+        {"boot", missing_package, "--mode", "child", "--warp", "--report", report_path},
+        log_path);
+    SX_REQUIRE(failed.started);
+    SX_REQUIRE(failed.exit_code == 1);
+    const std::string text = ReadText(report_path);
+    BootReport report;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+    SX_REQUIRE(report.exit_class == BootExitClass::BootError);
+    SX_REQUIRE(report.switches.headless);
+    SX_REQUIRE(!report.switches.in_process);
+    SX_REQUIRE(!report.switches.import_routing);
+    SX_REQUIRE(!report.switches.tls_slot0_redirect);
+    SX_REQUIRE(report.switches.prefer_warp);
+    SX_REQUIRE(!Contains(text, "no_such_package"));
+    std::remove(report_path.c_str());
+    std::remove(log_path.c_str());
+
+    // In-process: explicit config overrides reach the report of a boot that
+    // fails at the earliest stage.
+    blackwall::EmulatorConfig config;
+    config.report_path = TempPath("blackwall_boot_report_inproc_boot_error.json");
+    config.headless = false;
+    config.in_process = false;
+    config.import_routing = false;
+    config.tls_slot0_redirect = false;
+    std::remove(config.report_path.c_str());
+    blackwall::Emulator emulator(config);
+    const blackwall::Status status = emulator.BootPackage(missing_package);
+    SX_REQUIRE(!status.ok());
+    SX_REQUIRE(emulator.LastBootReportStatus().ok());
+    const BootReport& inproc = emulator.LastBootReport();
+    SX_REQUIRE(inproc.exit_class == BootExitClass::BootError);
+    SX_REQUIRE(!inproc.switches.headless);
+    SX_REQUIRE(!inproc.switches.in_process);
+    SX_REQUIRE(!inproc.switches.import_routing);
+    SX_REQUIRE(!inproc.switches.tls_slot0_redirect);
+    SX_REQUIRE(std::filesystem::exists(config.report_path));
+    std::remove(config.report_path.c_str());
+
+    // In-process: a package that inspects cleanly but targets a non-native
+    // device family exits on the early non-native return and still reports the
+    // switches the caller requested through EmulatorConfig.
+    const std::string nonnative_dir = TempPath("blackwall_boot_report_nonnative_package");
+    std::error_code ec;
+    std::filesystem::remove_all(nonnative_dir, ec);
+    std::filesystem::create_directories(nonnative_dir);
+    const std::filesystem::path source_package = PackagePath("default_boot_probe");
+    std::filesystem::copy_file(
+        source_package / "default_boot_probe.exe",
+        std::filesystem::path(nonnative_dir) / "default_boot_probe.exe",
+        std::filesystem::copy_options::overwrite_existing);
+    const std::string nonnative_config_text = ReplaceOnce(
+        ReadText((source_package / "MicrosoftGame.Config").string()),
+        "TargetDeviceFamilyForXboxOne=\"XboxGen9\"",
+        "TargetDeviceFamilyForXboxOne=\"XboxOneGen9Aware\"");
+    {
+        std::ofstream nonnative_config_file(
+            std::filesystem::path(nonnative_dir) / "MicrosoftGame.Config",
+            std::ios::binary);
+        nonnative_config_file << nonnative_config_text;
+        SX_REQUIRE(nonnative_config_file.good());
+    }
+    blackwall::EmulatorConfig nonnative_config;
+    nonnative_config.report_path = TempPath("blackwall_boot_report_inproc_nonnative.json");
+    nonnative_config.headless = true;
+    nonnative_config.in_process = true;
+    nonnative_config.import_routing = true;
+    nonnative_config.tls_slot0_redirect = true;
+    std::remove(nonnative_config.report_path.c_str());
+    blackwall::Emulator nonnative_emulator(nonnative_config);
+    const blackwall::Status nonnative_status = nonnative_emulator.BootPackage(nonnative_dir);
+    SX_REQUIRE(!nonnative_status.ok());
+    SX_REQUIRE(nonnative_status.code == blackwall::StatusCode::UnsupportedFormat);
+    SX_REQUIRE(nonnative_emulator.LastBootReportStatus().ok());
+    const BootReport& nonnative = nonnative_emulator.LastBootReport();
+    SX_REQUIRE(nonnative.exit_class == BootExitClass::BootError);
+    SX_REQUIRE(nonnative.switches.headless);
+    SX_REQUIRE(nonnative.switches.in_process);
+    SX_REQUIRE(nonnative.switches.import_routing);
+    SX_REQUIRE(nonnative.switches.tls_slot0_redirect);
+    SX_REQUIRE(std::filesystem::exists(nonnative_config.report_path));
+    std::remove(nonnative_config.report_path.c_str());
+    std::filesystem::remove_all(nonnative_dir, ec);
+}
+
+void TestUnwritablePathKeepsBootResult() {
+    // In-process: a clean boot with an unwritable report path still returns the
+    // boot result (ok) and names the report failure in its own status.
+    blackwall::EmulatorConfig config;
+    config.report_path =
+        (std::filesystem::path(TempPath("blackwall_boot_report_no_such_dir")) / "report.json")
+            .string();
+    config.headless = true;
+    config.prefer_warp = true;
+    blackwall::Emulator emulator(config);
+    const blackwall::Status status = emulator.BootPackage(PackagePath("default_boot_probe"));
+    SX_REQUIRE(status.ok());
+    SX_REQUIRE(!emulator.LastBootReportStatus().ok());
+    SX_REQUIRE(emulator.LastBootReport().exit_class == BootExitClass::Clean);
+    SX_REQUIRE(emulator.LastBootReport().frames.presented >= 1);
+    SX_REQUIRE(!std::filesystem::exists(config.report_path));
+}
+
+void TestCleanSyntheticBootThroughRunner() {
+    const std::string report_path = TempPath("blackwall_boot_report_runner_clean.json");
+    const std::string log_path = TempPath("blackwall_boot_report_runner_clean.log");
+    std::remove(report_path.c_str());
+    const ProcessResult clean = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--report", report_path},
+        log_path);
+    SX_REQUIRE(clean.started);
+    if (clean.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] clean boot output:\n%s\n", clean.output.c_str());
+    }
+    SX_REQUIRE(clean.exit_code == 0);
+    SX_REQUIRE(Contains(clean.output, "Guest exited cleanly"));
+    const std::string text = ReadText(report_path);
+    BootReport report;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+    SX_REQUIRE(report.schema == "blackwall.boot-report/1");
+    SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(report.frames.presented >= 1);
+    SX_REQUIRE(!report.device_lost);
+    SX_REQUIRE(report.fault_class == "none");
+    SX_REQUIRE(report.fault.empty());
+    SX_REQUIRE(report.switches.headless);
+    SX_REQUIRE(report.switches.in_process);
+    SX_REQUIRE(report.switches.prefer_warp);
+    bool saw_inspect = false;
+    bool saw_guest = false;
+    for (const auto& stage : report.stages) {
+        if (stage.stage == "inspect") saw_inspect = true;
+        if (stage.stage == "guest") saw_guest = true;
+    }
+    SX_REQUIRE(saw_inspect);
+    SX_REQUIRE(saw_guest);
+    // No package name, package path, binary directory or guest address.
+    SX_REQUIRE(!Contains(text, "default_boot_probe"));
+    SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+    SX_REQUIRE(!Contains(text, "0x1400"));
+    std::remove(report_path.c_str());
+
+    // An unwritable report path fails loudly (exit 2) and keeps the clean
+    // boot's own message; the boot itself succeeded.
+    const std::string unwritable =
+        (std::filesystem::path(TempPath("blackwall_boot_report_no_such_dir")) / "report.json")
+            .string();
+    const ProcessResult failed = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--report", unwritable},
+        log_path);
+    SX_REQUIRE(failed.started);
+    SX_REQUIRE(failed.exit_code == 2);
+    SX_REQUIRE(Contains(failed.output, "Boot report not written"));
+    SX_REQUIRE(Contains(failed.output, "Guest exited cleanly"));
+    SX_REQUIRE(!std::filesystem::exists(unwritable));
+
+    // A --report with no path is refused before the boot starts.
+    const ProcessResult missing =
+        RunProcess(RunnerExe(), {"boot", PackagePath("default_boot_probe"), "--report"}, log_path);
+    SX_REQUIRE(missing.started);
+    SX_REQUIRE(missing.exit_code == 1);
+    SX_REQUIRE(Contains(missing.output, "--report needs a path"));
+    std::remove(log_path.c_str());
+}
+
+void TestFaultedSyntheticGuestThroughRunner() {
+    const std::string log_path = TempPath("blackwall_boot_report_runner_fault.log");
+    // In-process (interactive default): the guest faults, the crash observer
+    // writes the report, and the runner process dies of the same exception.
+    const std::string report_path = TempPath("blackwall_boot_report_runner_fault.json");
+    std::remove(report_path.c_str());
+    const ProcessResult in_process = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("fault_probe"), "--headless", "--warp", "--report", report_path},
+        log_path);
+    SX_REQUIRE(in_process.started);
+    SX_REQUIRE(in_process.exit_code != 0);
+    SX_REQUIRE(Contains(in_process.output, "[Blackwall][crash]"));
+    const std::string text = ReadText(report_path);
+    BootReport report;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+    SX_REQUIRE(report.exit_class == BootExitClass::GuestFault);
+    SX_REQUIRE(report.fault_class == "access-violation");
+    SX_REQUIRE(report.fault_code == "0xC0000005");
+    SX_REQUIRE(report.fault == "guest access-violation (0xC0000005)");
+    SX_REQUIRE(!report.device_lost);
+    // No guest address and no package name in the document.
+    SX_REQUIRE(!Contains(text, "fault_probe"));
+    SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+    SX_REQUIRE(!Contains(text, "140000000"));
+    SX_REQUIRE(!Contains(text, "0x14"));
+    bool saw_map = false;
+    for (const auto& stage : report.stages) {
+        if (stage.stage == "map") saw_map = true;
+    }
+    SX_REQUIRE(saw_map);
+    std::remove(report_path.c_str());
+
+    // Child-process path: the guest's exit code is the exception code and the
+    // report classifies it the same way; the runner exits 1 with its message.
+    const std::string child_path = TempPath("blackwall_boot_report_runner_fault_child.json");
+    std::remove(child_path.c_str());
+    const ProcessResult child = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("fault_probe"), "--mode", "child", "--headless", "--warp", "--report",
+         child_path},
+        log_path);
+    SX_REQUIRE(child.started);
+    SX_REQUIRE(child.exit_code == 1);
+    SX_REQUIRE(Contains(child.output, "Guest process exited with non-zero code"));
+    const std::string child_text = ReadText(child_path);
+    BootReport child_report;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(child_text, &child_report, &error));
+    SX_REQUIRE(child_report.exit_class == BootExitClass::GuestFault);
+    SX_REQUIRE(child_report.fault_class == "access-violation");
+    SX_REQUIRE(child_report.fault == "guest access-violation (0xC0000005)");
+    SX_REQUIRE(!Contains(child_text, "fault_probe"));
+    SX_REQUIRE(!Contains(child_text, "140000000"));
+    SX_REQUIRE(!Contains(child_text, "0x14"));
+    std::remove(child_path.c_str());
+    std::remove(log_path.c_str());
+}
+#endif  // _WIN32
+
+}  // namespace
+
+int main() {
+    TestCleanReportRoundTrip();
+    TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
+    TestFaultedSyntheticGuest();
+#if defined(_WIN32)
+    TestUnwritablePathKeepsBootResult();
+    TestBootErrorReportCarriesRequestedSwitches();
+    TestCleanSyntheticBootThroughRunner();
+    TestFaultedSyntheticGuestThroughRunner();
+#else
+    std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
+#endif
+    std::printf("[test_boot_report] PASSED\n");
+    return 0;
+}

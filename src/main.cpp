@@ -54,7 +54,7 @@ void PrintUsage() {
               << "    BLACKWALL_XAUDIO2_SILENT=1, BLACKWALL_GPU_SKIP_DISPATCH=1) and writes a\n"
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
               << "    rendered, naming which toggle changes the failure mode.\n"
-              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
               << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
               << "      slot-0 redirection and a visible window. Explicit flags override the\n"
               << "      profile; --mode child (or --child-process) selects the child-process path.\n"
@@ -87,15 +87,21 @@ void PrintUsage() {
               << "      the console shape (7 cores, 14 logical processors with SMT), off = the\n"
               << "      host's own topology answers, smt-off = 7 logical processors, or\n"
               << "      <cores>c<threads>t for an explicit shape.\n"
-    << "    --report writes the route and stub report of an --import-routing in-process run.\n"
-              << "    --evidence-out PATH arms the playability run evidence writer (off by default):\n"
-              << "      the run writes one blackwall.playability.evidence/1 record to PATH when it\n"
-              << "      ends, stating the runner's exit class (clean only on a clean guest exit;\n"
-              << "      a non-zero guest exit, a timeout or a boot failure is recorded non-clean),\n"
-              << "      --evidence-tier selects 30fps or 60fps (default 60fps), and\n"
-              << "      --evidence-memory-budget-bytes N states the memory budget the record is\n"
-              << "      judged against. Both of those need --evidence-out; with --evidence-out\n"
-              << "      unset no record is written.\n"
+    << "    --report path writes the boot report (blackwall.boot-report/1) of the run: exit\n"
+    << "      class, frame counts, fault class, device-lost flag, warm-cache statistics,\n"
+    << "      stage timings and the switches in effect, on every boot exit path. The boot\n"
+    << "      result is kept when the report cannot be written: the run still prints its\n"
+    << "      own result and exits 2 when a clean boot's report failed to write.\n"
+    << "    --run-report writes the route and stub report of an --import-routing in-process\n"
+    << "      run (the blackwall.run-report.v1 journal the old --report wrote).\n"
+    << "    --evidence-out PATH arms the playability run evidence writer (off by default):\n"
+    << "      the run writes one blackwall.playability.evidence/1 record to PATH when it\n"
+    << "      ends, stating the runner's exit class (clean only on a clean guest exit;\n"
+    << "      a non-zero guest exit, a timeout or a boot failure is recorded non-clean),\n"
+    << "      --evidence-tier selects 30fps or 60fps (default 60fps), and\n"
+    << "      --evidence-memory-budget-bytes N states the memory budget the record is\n"
+    << "      judged against. Both of those need --evidence-out; with --evidence-out\n"
+    << "      unset no record is written.\n"
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
@@ -772,8 +778,21 @@ int main(int argc, char** argv) {
                 cfg.guest_cpu_topology = argv[++i];
             } else if (arg == "--profile" && i + 1 < argc) {
                 cfg.profile_path = argv[++i];
-            } else if (arg == "--report" && i + 1 < argc) {
-                cfg.report_path = argv[++i];
+            } else if (arg == "--report") {
+                // Issue #569: a missing or empty path fails loudly here rather
+                // than turning into a boot with no report at all.
+                if (i + 1 >= argc) {
+                    std::cerr << "[boot] --report needs a path\n";
+                    return 1;
+                }
+                const std::string report_path = argv[++i];
+                if (report_path.empty()) {
+                    std::cerr << "[boot] --report needs a non-empty path\n";
+                    return 1;
+                }
+                cfg.report_path = report_path;
+            } else if (arg == "--run-report" && i + 1 < argc) {
+                cfg.run_report_path = argv[++i];
             } else if (arg == "--rt-dump" && i + 1 < argc) {
                 cfg.rt_dump_path = argv[++i];
             } else if (arg == "--raster-dump" && i + 1 < argc) {
@@ -853,10 +872,18 @@ int main(int argc, char** argv) {
             }
         }
         if (!st.ok()) {
+            // The boot result is never hidden: its message and exit code stand
+            // even when the report could not be written; the runner already
+            // printed the report failure on stderr.
             std::cerr << "[boot] Error: " << st.message << "\n";
             return 1;
         }
         std::cout << "[boot] Guest exited cleanly.\n";
+        if (!emu.LastBootReportStatus().ok()) {
+            // A clean boot whose report could not be written fails loudly, with
+            // its own exit code so the caller can tell it from a boot failure.
+            return 2;
+        }
         return 0;
     }
 

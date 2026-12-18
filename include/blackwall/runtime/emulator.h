@@ -13,6 +13,7 @@
 #include "blackwall/loader/import_router.h"
 #include "blackwall/loader/package_vfs.h"
 #include "blackwall/loader/pe_loader.h"
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/readiness_gate.h"
 
 namespace blackwall {
@@ -55,6 +56,13 @@ public:
     size_t LastBootTlsSlot0SitesPatched() const noexcept { return last_boot_tls_slot0_sites_; }
     ImportRoutingSummary LastBootRoutingSummary() const noexcept { return last_boot_routing_; }
 
+    // Issue #569: the report of the last BootPackage call and whether writing
+    // it succeeded. LastBootReportStatus() is not ok when a report path was
+    // given and the document could not be written; the boot result itself is
+    // carried by the BootPackage return value and is never replaced by it.
+    const runtime::BootReport& LastBootReport() const noexcept { return last_boot_report_; }
+    const Status& LastBootReportStatus() const noexcept { return last_boot_report_status_; }
+
 private:
     EmulatorConfig config_;
     DllRedirectionTable redirects_;
@@ -63,6 +71,8 @@ private:
     BootModeSettings last_boot_mode_{};
     size_t last_boot_tls_slot0_sites_ = 0;
     ImportRoutingSummary last_boot_routing_{};
+    runtime::BootReport last_boot_report_{};
+    Status last_boot_report_status_ = Status::Ok();
 };
 
 }  // namespace blackwall

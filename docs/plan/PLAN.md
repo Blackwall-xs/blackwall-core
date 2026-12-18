@@ -77,7 +77,7 @@ verifier reads the tier by id and the sustained criterion uses the tier's nomina
 rate without restating the thresholds. The boot report schema is the
 `blackwall.boot-report/1` contract of
 [LAUNCHER_REQUIREMENTS.md](../LAUNCHER_REQUIREMENTS.md) section 4 (issue #569)
-and is not implemented on this tree yet. The tier ids `30fps` and `60fps` and the
+and is written by `blackwall boot --report <path>`. The tier ids `30fps` and `60fps` and the
 boot report member names this stage reads are this stage's contract. The full
 statement and the `blackwall_playability_verify` tool that checks a record
 against the criteria are in [TITLE_BRINGUP.md](../TITLE_BRINGUP.md) sections 9
