@@ -128,6 +128,13 @@ int main() {
     // first use, so they are pinned before any shim call; REAL_TITLE selects
     // the same device proxy branch every other guest-path test drives.
     SX_REQUIRE(_putenv_s("BLACKWALL_PIPELINE_WAIT_MS", "5000") == 0);
+    // Issue #616: the stall bound is armed here, so the two real transitions
+    // below take the bounded dispatcher's path (a dedicated compile thread per
+    // compile, the state answered by value) and still build exactly one state
+    // per unique key with the debug layer silent. The bound is generous on
+    // purpose: this test proves the armed path builds a real state, not that a
+    // fast compile can trip it.
+    SX_REQUIRE(_putenv_s("BLACKWALL_PIPELINE_STALL_MS", "15000") == 0);
     SX_REQUIRE(_putenv_s("BLACKWALL_SHADER_HEAP_CEILING", "0") == 0);
     SX_REQUIRE(_putenv_s("BLACKWALL_REAL_TITLE", "1") == 0);
 

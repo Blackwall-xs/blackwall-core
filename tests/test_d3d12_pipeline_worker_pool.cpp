@@ -626,6 +626,49 @@ void TheCompileJobCapBoundsTheGate() {
     SX_REQUIRE(gate.acquisitions() == 9u);
     SX_REQUIRE(gate.contended() >= 1u);
     SX_REQUIRE(gate.in_flight() == 0u);
+
+    // Issue #616: a numbered acquire answers the slot index and counts against
+    // the same cap; ReleaseSlot hands that index back once, and a repeated
+    // release of it changes nothing.
+    const uint32_t first_slot = gate.AcquireSlot();
+    const uint32_t second_slot = gate.AcquireSlot();
+    SX_REQUIRE(first_slot < gate.cap());
+    SX_REQUIRE(second_slot < gate.cap());
+    SX_REQUIRE(first_slot != second_slot);
+    SX_REQUIRE(gate.in_flight() == 2u);
+    gate.ReleaseSlot(first_slot);
+    gate.ReleaseSlot(first_slot);
+    SX_REQUIRE(gate.in_flight() == 1u);
+    gate.ReleaseSlot(second_slot);
+    SX_REQUIRE(gate.in_flight() == 0u);
+    // A slot index the cap never had is refused without touching the count.
+    gate.ReleaseSlot(gate.cap());
+    SX_REQUIRE(gate.in_flight() == 0u);
+}
+
+// Issue #616: the marker a bounded compile reads to name its submitter. A pool
+// worker's own compile is marked as a worker thread; the title's calling thread
+// is not.
+void TheWorkerThreadMarkerTellsTheCallerApart() {
+    SX_REQUIRE(!OnPipelineWorkerThread());
+    PipelineWorkerPool pool(1, 5000);
+    std::atomic<int> on_worker{-1};
+    const uint64_t key = 0xd4ull;
+    SX_REQUIRE(pool.Submit(key, [&on_worker]() {
+        on_worker.store(OnPipelineWorkerThread() ? 1 : 0);
+        return Status::Ok();
+    }));
+    const PipelineAwaitResult awaited = pool.Await(key);
+    SX_REQUIRE(awaited.outcome == PipelineWait::kReady);
+    SX_REQUIRE(on_worker.load() == 1);
+    SX_REQUIRE(!OnPipelineWorkerThread());
+    // The marker lives on the caller's own thread: submitting and compiling on
+    // this thread never flips it.
+    SX_REQUIRE(pool.CompileNow(0xd5ull, [&on_worker]() {
+        on_worker.store(OnPipelineWorkerThread() ? 1 : 0);
+        return Status::Ok();
+    }).ok());
+    SX_REQUIRE(on_worker.load() == 0);
 }
 
 // Issue #525: the startup warm-up burst's worker plan is bounded by the
@@ -829,6 +872,7 @@ int main() {
     AnIdlePoolIsQuiet();
     TheBookWarmupRunsFromDisk();
     TheCompileJobCapBoundsTheGate();
+    TheWorkerThreadMarkerTellsTheCallerApart();
     TheWarmupWorkerPlanIsRamBoundedAndCapped();
     ThePreloadCeilingStopsAtSixTenthsWithFloors();
     TheWarmupStopsPreloadingAtTheCeiling();

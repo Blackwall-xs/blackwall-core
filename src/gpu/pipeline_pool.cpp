@@ -35,6 +35,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Issue #616: the per-thread marker set by the pool's own worker threads.
+thread_local bool t_pipeline_worker = false;
+
 uint64_t MicrosSince(Clock::time_point start) {
     return static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
@@ -97,6 +100,8 @@ std::string HexKey(uint64_t key) {
 }
 
 }  // namespace
+
+bool OnPipelineWorkerThread() noexcept { return t_pipeline_worker; }
 
 uint32_t PipelineWaitMsFromValue(const char* value) {
     if (value == nullptr || value[0] == '\0') return kDefaultPipelineWaitMs;
@@ -231,6 +236,21 @@ PipelineCompileJobGate::PipelineCompileJobGate(uint32_t cap) {
     if (cap < kMinCompileJobCap) cap = kMinCompileJobCap;
     if (cap > kMaxCompileJobCap) cap = kMaxCompileJobCap;
     cap_ = cap;
+    // Sized once here, so neither acquire path allocates while holding the
+    // mutex and the flag table always covers [0, cap()).
+    slot_used_.assign(cap_, false);
+    unnamed_slots_.reserve(cap_);
+}
+
+uint32_t PipelineCompileJobGate::TakeFreeSlotLocked() {
+    // A free flag always exists here. Every holder of a slot, numbered or not,
+    // owns exactly one true flag and is counted in `in_flight_`, which is at
+    // most the cap at this point, so at most cap - 1 flags are set.
+    uint32_t slot = 0;
+    while (slot < cap_ && slot_used_[slot]) ++slot;
+    if (slot >= cap_) slot = 0;  // unreachable while every holder owns one flag
+    slot_used_[slot] = true;
+    return slot;
 }
 
 void PipelineCompileJobGate::Acquire() {
@@ -242,11 +262,43 @@ void PipelineCompileJobGate::Acquire() {
     ++in_flight_;
     ++acquisitions_;
     if (in_flight_ > peak_) peak_ = in_flight_;
+    // An unnumbered holder owns an index too, kept here so Release hands back
+    // the one its own Acquire took and the numbered flags never drift from
+    // `in_flight_`.
+    unnamed_slots_.push_back(TakeFreeSlotLocked());
 }
 
 void PipelineCompileJobGate::Release() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (in_flight_ != 0) --in_flight_;
+    if (!unnamed_slots_.empty()) {
+        const uint32_t slot = unnamed_slots_.back();
+        unnamed_slots_.pop_back();
+        if (slot < slot_used_.size() && slot_used_[slot]) {
+            slot_used_[slot] = false;
+            if (in_flight_ != 0) --in_flight_;
+        }
+    }
+    slots_cv_.notify_one();
+}
+
+uint32_t PipelineCompileJobGate::AcquireSlot() {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (in_flight_ >= cap_) {
+        ++contended_;
+        slots_cv_.wait(lock, [this]() { return in_flight_ < cap_; });
+    }
+    ++in_flight_;
+    ++acquisitions_;
+    if (in_flight_ > peak_) peak_ = in_flight_;
+    return TakeFreeSlotLocked();
+}
+
+void PipelineCompileJobGate::ReleaseSlot(uint32_t slot) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (slot < slot_used_.size() && slot_used_[slot]) {
+        slot_used_[slot] = false;
+        if (in_flight_ != 0) --in_flight_;
+    }
     slots_cv_.notify_one();
 }
 
@@ -474,6 +526,9 @@ struct PipelineWorkerPool::Impl {
             const ThreadPlacement placement =
                 i < plan.placements.size() ? plan.placements[i] : ThreadPlacement{};
             threads.emplace_back([this, placement, demand]() {
+                // Issue #616: the marker a bounded compile reads to name its
+                // submitter as a pool worker.
+                t_pipeline_worker = true;
                 // A null handle places the calling thread, which is this worker
                 // for its whole life.
                 ApplyThreadPlacement(placement);
