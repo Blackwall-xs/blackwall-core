@@ -622,6 +622,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_ROOT_BINDING_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RT_DUMP", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #588: the safe-mode switch itself is resolved once at boot; the
+        // cache identity is carried by the mechanism switches it publishes as
+        // 0 (for example BLACKWALL_D3D12X_TRANSLATE), each classified above.
+        {"BLACKWALL_SAFE_MODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_QUOTA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},

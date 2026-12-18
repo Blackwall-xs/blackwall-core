@@ -81,24 +81,86 @@ int main() {
         RemoveProfile(path);
     }
 
-    // --- Parsing: empty object, unknown keys ignored ---
+    // --- Parsing: empty object accepted as legacy schema 0 ---
     {
         const std::string path = TempProfilePath("EMPTY");
-        WriteProfile(path, "{\"unknown_future_knob\": 1, \"another\": \"x\"}");
+        WriteProfile(path, "{}");
 
         blackwall::TitleProfile profile;
         auto st = blackwall::LoadTitleProfile(path, profile);
         SX_REQUIRE(st.ok());
+        SX_REQUIRE(profile.schema_version == blackwall::kTitleProfileMinVersion);
         SX_REQUIRE(!profile.prefer_warp.has_value());
-        SX_REQUIRE(!profile.gpu_backend.has_value());
-        SX_REQUIRE(!profile.skip_bink.has_value());
-        SX_REQUIRE(!profile.frame_rate.has_value());
-        SX_REQUIRE(!profile.hdr10.has_value());
-        SX_REQUIRE(!profile.present_vsync.has_value());
-        SX_REQUIRE(!profile.in_process.has_value());
-        SX_REQUIRE(!profile.import_routing.has_value());
-        SX_REQUIRE(!profile.tls_slot0_redirect.has_value());
-        SX_REQUIRE(!profile.headless.has_value());
+        RemoveProfile(path);
+    }
+
+    // --- Issue #588: unknown keys are refused with the key named ---
+    {
+        const std::string path = TempProfilePath("UNKNOWNKEY");
+        WriteProfile(path, "{\"unknown_future_knob\": 1, \"another\": \"x\"}");
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("unknown title profile key 'unknown_future_knob'") !=
+                   std::string::npos);
+        RemoveProfile(path);
+    }
+
+    // --- Issue #588: versioned schema validation ---
+    {
+        const std::string path = TempProfilePath("VERSION");
+        WriteProfile(path, "{\"version\": 1, \"safe_mode\": true}");
+        blackwall::TitleProfile profile;
+        auto st = blackwall::LoadTitleProfile(path, profile);
+        SX_REQUIRE(st.ok());
+        SX_REQUIRE(profile.schema_version == blackwall::kTitleProfileVersion);
+        SX_REQUIRE(profile.safe_mode.has_value() && *profile.safe_mode == true);
+
+        // Version 0 (explicit legacy) accepted and read under the same key set.
+        WriteProfile(path, "{\"version\": 0, \"safe_mode\": false}");
+        blackwall::TitleProfile legacy;
+        st = blackwall::LoadTitleProfile(path, legacy);
+        SX_REQUIRE(st.ok());
+        SX_REQUIRE(legacy.schema_version == blackwall::kTitleProfileMinVersion);
+        SX_REQUIRE(legacy.safe_mode.has_value() && *legacy.safe_mode == false);
+
+        // Unknown version refused with the version and the accepted range named.
+        WriteProfile(path, "{\"version\": 2}");
+        blackwall::TitleProfile future;
+        st = blackwall::LoadTitleProfile(path, future);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("unsupported title profile version 2") != std::string::npos);
+        SX_REQUIRE(st.message.find("supported: 0 to 1") != std::string::npos);
+
+        // A negative version is refused too.
+        WriteProfile(path, "{\"version\": -1}");
+        st = blackwall::LoadTitleProfile(path, future);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("unsupported title profile version -1") != std::string::npos);
+
+        // A non-numeric version is refused as malformed.
+        WriteProfile(path, "{\"version\": \"1\"}");
+        st = blackwall::LoadTitleProfile(path, future);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("title profile version must be a JSON number") !=
+                   std::string::npos);
+
+        // Duplicate keys and a duplicate version are refused.
+        WriteProfile(path, "{\"version\": 1, \"hdr10\": true, \"hdr10\": false}");
+        st = blackwall::LoadTitleProfile(path, future);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("duplicate title profile key 'hdr10'") != std::string::npos);
+        WriteProfile(path, "{\"version\": 1, \"version\": 1}");
+        st = blackwall::LoadTitleProfile(path, future);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("duplicate title profile key 'version'") != std::string::npos);
+
+        // A bad value for an accepted key is still refused.
+        WriteProfile(path, "{\"version\": 1, \"safe_mode\": \"maybe\"}");
+        st = blackwall::LoadTitleProfile(path, future);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("invalid title profile value for key 'safe_mode'") !=
+                   std::string::npos);
         RemoveProfile(path);
     }
 
