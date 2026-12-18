@@ -883,7 +883,6 @@ blackwall_add_test(test_i588_safe_mode_profile tests/test_i588_safe_mode_profile
 blackwall_enable_warnings(test_i588_safe_mode_profile)
 if(WIN32)
     add_dependencies(test_i588_safe_mode_profile blackwall default_boot_probe d3d12_xs xgameruntime)
-    target_compile_definitions(test_i588_safe_mode_profile PRIVATE BLACKWALL_CLI_PATH="$<TARGET_FILE:blackwall>")
 endif()
 # Issue #563: the named boot modes, the four profile keys, their precedence and
 # a default interactive boot of the synthetic probe guest.

@@ -110,6 +110,22 @@ std::string EnvSwitchDocPath() {
     return (std::filesystem::path(BLACKWALL_SOURCE_DIR) / "docs" / "ENV_SWITCHES.md").string();
 }
 
+// The drift check itself: same size, same order, same names. Kept separate so
+// the mutation assertions below run the real comparison instead of comparing
+// two copies of the documented list.
+bool SafeModeSetMatches(const std::vector<std::string>& documented,
+                        const std::vector<const char*>& implemented) {
+    if (documented.size() != implemented.size()) return false;
+    for (size_t i = 0; i < implemented.size(); ++i) {
+        if (documented[i] != implemented[i]) {
+            std::fprintf(stderr, "[test_i588] safe-mode drift at %zu: doc=%s code=%s\n", i,
+                         documented[i].c_str(), implemented[i]);
+            return false;
+        }
+    }
+    return true;
+}
+
 void TestSafeModeSetMatchesDocumentation() {
     const std::string doc = ReadText(EnvSwitchDocPath());
     SX_REQUIRE(!doc.empty());
@@ -121,14 +137,7 @@ void TestSafeModeSetMatchesDocumentation() {
     const std::vector<const char*>& implemented = blackwall::SafeModeDisabledSwitches();
     SX_REQUIRE(!implemented.empty());
     // Same size, same order, same names.
-    SX_REQUIRE(documented.size() == implemented.size());
-    for (size_t i = 0; i < implemented.size(); ++i) {
-        if (documented[i] != implemented[i]) {
-            std::fprintf(stderr, "[test_i588] safe-mode drift at %zu: doc=%s code=%s\n", i,
-                         documented[i].c_str(), implemented[i]);
-        }
-        SX_REQUIRE(documented[i] == implemented[i]);
-    }
+    SX_REQUIRE(SafeModeSetMatches(documented, implemented));
 
     // No duplicate entry, every entry is a documented runner switch row, and
     // the safe-mode switch itself is a row and not one of its own disabled set.
@@ -154,20 +163,21 @@ void TestSafeModeSetMatchesDocumentation() {
     }
     SX_REQUIRE(saw_safe_mode_row);
 
-    // Mutation: a drifted set (one name removed, one added, one renamed) must
-    // not equal the documented list.
+    // Mutation: re-run the drift check over a set with one name removed and a
+    // set with one name renamed; both must fail the check.
     std::vector<std::string> drifted = documented;
     drifted.pop_back();
-    SX_REQUIRE(drifted.size() != implemented.size());
+    SX_REQUIRE(!SafeModeSetMatches(drifted, implemented));
     drifted = documented;
     drifted[0] = "BLACKWALL_NOT_A_REAL_SWITCH";
-    SX_REQUIRE(drifted != std::vector<std::string>(implemented.begin(), implemented.end()));
+    SX_REQUIRE(!SafeModeSetMatches(drifted, implemented));
 }
 
 #if defined(_WIN32)
-const char* kSafeModeNames[] = {"BLACKWALL_SAFE_MODE", "BLACKWALL_SHADOW_BUFFERS",
-                                "BLACKWALL_TEXTURE_DETILE", "BLACKWALL_UAV_WRITEBACK",
-                                "BLACKWALL_GPU_UPLOAD", "BLACKWALL_PSO_BLOB_CACHE",
+const char* kSafeModeNames[] = {"BLACKWALL_SAFE_MODE", "BLACKWALL_CONSOLE_RESERVATION",
+                                "BLACKWALL_SHADOW_BUFFERS", "BLACKWALL_TEXTURE_DETILE",
+                                "BLACKWALL_UAV_WRITEBACK", "BLACKWALL_GPU_UPLOAD",
+                                "BLACKWALL_PSO_BLOB_CACHE",
                                 "BLACKWALL_ROOT_BINDING_PROMOTION",
                                 "BLACKWALL_D3D12X_TRANSLATE"};
 
@@ -348,6 +358,76 @@ void TestSyntheticBootReachesPresentWithSafeModeOn() {
     SX_REQUIRE(!plain.LastBootSafeMode());
 }
 
+bool HasReservedTitleImageLine(const std::string& text) {
+    size_t pos = 0;
+    const std::string prefix = "[Blackwall][console] range=title-image";
+    while ((pos = text.find(prefix, pos)) != std::string::npos) {
+        const size_t end = text.find('\n', pos);
+        const std::string line =
+            (end == std::string::npos) ? text.substr(pos) : text.substr(pos, end - pos);
+        if (line.find("outcome=reserved") != std::string::npos) return true;
+        pos = (end == std::string::npos) ? text.size() : end + 1;
+    }
+    return false;
+}
+
+void TestSafeModeConsoleReservationEntry() {
+    const std::string log_path = TempPath("blackwall_i588_console.log");
+    const std::string package = PackagePath("default_boot_probe");
+
+    // 1) Inherited BLACKWALL_CONSOLE_RESERVATION=1 with --safe-mode: the entry
+    //    step resolves safe mode from the flag and reserves no range.
+    ClearEnvironment();
+    SetEnvironment("BLACKWALL_CONSOLE_RESERVATION", "1");
+    ProcessResult run = RunProcess(RunnerExe(),
+                                   {"boot", package, "--headless", "--warp", "--safe-mode"},
+                                   log_path);
+    SX_REQUIRE(run.started);
+    if (run.exit_code != 0) {
+        std::fprintf(stderr, "[test_i588] console --safe-mode output:\n%s\n", run.output.c_str());
+    }
+    SX_REQUIRE(run.exit_code == 0);
+    SX_REQUIRE(!Contains(run.output, "[Blackwall][console]"));
+
+    // 2) Inherited BLACKWALL_CONSOLE_RESERVATION=1 with BLACKWALL_SAFE_MODE=1:
+    //    the entry step resolves safe mode from the environment and reserves
+    //    no range.
+    ClearEnvironment();
+    SetEnvironment("BLACKWALL_CONSOLE_RESERVATION", "1");
+    SetEnvironment("BLACKWALL_SAFE_MODE", "1");
+    run = RunProcess(RunnerExe(), {"boot", package, "--headless", "--warp"}, log_path);
+    SX_REQUIRE(run.started);
+    if (run.exit_code != 0) {
+        std::fprintf(stderr, "[test_i588] console env safe-mode output:\n%s\n",
+                     run.output.c_str());
+    }
+    SX_REQUIRE(run.exit_code == 0);
+    SX_REQUIRE(!Contains(run.output, "[Blackwall][console]"));
+
+    // 3) --no-safe-mode overrides BLACKWALL_SAFE_MODE=1, so the entry step
+    //    reserves the title image range as it does with safe mode off.
+    ClearEnvironment();
+    SetEnvironment("BLACKWALL_CONSOLE_RESERVATION", "1");
+    SetEnvironment("BLACKWALL_SAFE_MODE", "1");
+    run = RunProcess(RunnerExe(),
+                     {"boot", package, "--headless", "--warp", "--no-safe-mode"}, log_path);
+    SX_REQUIRE(run.started);
+    SX_REQUIRE(run.exit_code == 0);
+    SX_REQUIRE(HasReservedTitleImageLine(run.output));
+
+    // 4) Safe mode off by default: the entry step reserves the title image
+    //    range when the inherited switch is on.
+    ClearEnvironment();
+    SetEnvironment("BLACKWALL_CONSOLE_RESERVATION", "1");
+    run = RunProcess(RunnerExe(), {"boot", package, "--headless", "--warp"}, log_path);
+    SX_REQUIRE(run.started);
+    SX_REQUIRE(run.exit_code == 0);
+    SX_REQUIRE(HasReservedTitleImageLine(run.output));
+
+    std::remove(log_path.c_str());
+    ClearEnvironment();
+}
+
 void TestExplicitCliFlagsAndProfilePrecedence() {
     const std::string log_path = TempPath("blackwall_i588_cli.log");
     const std::string report_path = TempPath("blackwall_i588_cli_report.json");
@@ -458,6 +538,7 @@ int main() {
     TestResolveAndPublish();
 #if defined(_WIN32)
     TestSyntheticBootReachesPresentWithSafeModeOn();
+    TestSafeModeConsoleReservationEntry();
     TestExplicitCliFlagsAndProfilePrecedence();
 #endif
     std::printf("[test_i588_safe_mode_profile] PASSED\n");

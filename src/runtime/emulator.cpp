@@ -459,7 +459,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // entry step could not see the resolved mode (for example a title profile
     // key turned in-process off), whatever it reserved is given back before the
     // child process is created. With no reservation armed this is a no-op.
-    if (!in_process) {
+    // Issue #588: the entry step also cannot see a profile-only safe_mode, so a
+    // reservation made before the profile was loaded is released here once safe
+    // mode resolves on.
+    if (!in_process || safe_mode) {
         blackwall::runtime::ReleaseAllConsoleRanges();
     }
 

@@ -107,8 +107,11 @@ switch off no range is reserved and every path is unchanged. On an in-process
 `BLACKWALL_IN_PROCESS` before the boot parser and the title profile run; a
 child-process run reserves nothing in the parent, and when a profile key turns
 in-process off the boot resolver releases the entry reservation before the child
-process is created. The low-4-GiB row delegates to the process cushion of
-`#526`, so the device-time ensure finds the entry reservation already held and
+process is created. A safe-mode run leaves the reservation off: the entry step
+resolves `--safe-mode`/`--no-safe-mode` and `BLACKWALL_SAFE_MODE` before
+reserving, and a profile-only `safe_mode` releases the entry reservation when the
+boot resolves safe mode on. The low-4-GiB row delegates to the process cushion
+of `#526`, so the device-time ensure finds the entry reservation already held and
 no second cushion is taken.
 
 Verified in `test_console_reservation_order` (`cpu` label): over an injectable

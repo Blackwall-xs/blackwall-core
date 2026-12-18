@@ -21,6 +21,7 @@
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/runtime/console_reservation.h"
+#include "blackwall/runtime/safe_mode.h"
 #include "blackwall/runtime/preflight_doctor.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/settings_catalog.h"
@@ -168,9 +169,16 @@ int main(int argc, char** argv) {
         // the environment the boot resolver reads; a title profile that turns
         // in-process off is seen when the boot resolves, and the reservation is
         // released before the child process is created.
+        // Issue #588: safe mode is resolved from the same argv slice and the
+        // environment the entry step can see (explicit flag > BLACKWALL_SAFE_MODE
+        // > off) so an inherited BLACKWALL_CONSOLE_RESERVATION=1 does not
+        // reserve on a safe-mode run. A profile-only safe_mode is not visible
+        // yet; Emulator::BootPackage releases the entry reservation when the
+        // profile resolves safe mode on.
         bool explicit_in_process = false;
         bool explicit_child = false;
         std::string mode;
+        std::optional<bool> entry_safe_mode;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--in-process") {
@@ -179,11 +187,19 @@ int main(int argc, char** argv) {
                 explicit_child = true;
             } else if (arg == "--mode" && i + 1 < argc) {
                 mode = argv[++i];
+            } else if (arg == "--safe-mode") {
+                entry_safe_mode = true;
+            } else if (arg == "--no-safe-mode") {
+                entry_safe_mode = false;
             }
         }
         const bool in_process = blackwall::runtime::EntrySelectsInProcessFromEnvironment(
             explicit_in_process, explicit_child, mode);
-        blackwall::runtime::ReserveConsoleRangesAtEntry(in_process);
+        blackwall::EmulatorConfig entry_config;
+        entry_config.safe_mode = entry_safe_mode;
+        const bool safe_mode =
+            blackwall::ResolveSafeMode(entry_config, blackwall::TitleProfile{});
+        blackwall::runtime::ReserveConsoleRangesAtEntry(in_process, safe_mode);
     }
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
         std::cout << blackwall::kVersionBanner << "\n";
