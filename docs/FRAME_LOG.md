@@ -397,3 +397,11 @@ printing insufficient evidence with no fired rule, a 25000 us period series with
 title CPU as the larger half at or under 16667 us printed as `period-bound` and
 never `within budget`, an older log judged from its records, and a malformed
 verdict record making the tool exit 2.
+
+## Judging a log as a Stage 4 report
+
+`blackwall_bench --from-frame-log PATH` reads the same records and judges them
+as a Stage 4 report (issue #650): the frame periods give the frame times, the
+period sum gives the rendered and presented rates, and the rows a log cannot
+carry are reported unmeasured. The report, the tier selection and the exit
+codes are documented in [BENCHMARKS.md](BENCHMARKS.md) section 6.8.

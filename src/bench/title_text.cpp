@@ -104,12 +104,14 @@ std::string Section(const char* title, const std::string& body) {
 }
 
 std::string RenderAdapters(const std::vector<AdapterMeasurement>& adapters) {
-    Table table({false, false, false, false, true, true});
-    table.AddRow({"adapter", "class", "heap_plan", "staging", "dedicated_mib", "shared_mib"});
+    Table table({false, false, false, false, true, true, false});
+    table.AddRow({"adapter", "class", "heap_plan", "staging", "dedicated_mib", "shared_mib",
+                  "source"});
     for (const AdapterMeasurement& adapter : adapters) {
         table.AddRow({adapter.description, XMemAdapterClassName(adapter.adapter_class),
                       adapter.heap_plan, adapter.needs_staging_copy ? "yes" : "no",
-                      Mebibytes(adapter.dedicated_video_memory), Mebibytes(adapter.shared_system_memory)});
+                      Mebibytes(adapter.dedicated_video_memory),
+                      Mebibytes(adapter.shared_system_memory), adapter.source});
     }
     return table.Render();
 }

@@ -13,22 +13,6 @@
 #include "blackwall/bench/statistics.h"
 
 namespace blackwall::bench {
-namespace {
-
-// The population standard deviation about `mean`.
-double Deviation(const std::vector<double>& samples, double mean) {
-    if (samples.empty()) {
-        return 0.0;
-    }
-    double sum = 0.0;
-    for (const double sample : samples) {
-        const double delta = sample - mean;
-        sum += delta * delta;
-    }
-    return std::sqrt(sum / static_cast<double>(samples.size()));
-}
-
-}  // namespace
 
 uint64_t NowNs() noexcept {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -114,7 +98,9 @@ FrameTimeReport ComputeFrameTimeReport(std::vector<double> frame_ms) {
     report.total_ms = total;
     report.mean_ms = total / static_cast<double>(frame_ms.size());
     report.fps = report.mean_ms > 0.0 ? 1000.0 / report.mean_ms : 0.0;
-    report.stddev_ms = Deviation(frame_ms, report.mean_ms);
+    // The population deviation about the mean, the rule both a harness report
+    // and a frame-log report share (statistics.h).
+    report.stddev_ms = PopulationStddev(frame_ms, report.mean_ms);
 
     std::sort(frame_ms.begin(), frame_ms.end());
     report.min_ms = frame_ms.front();
