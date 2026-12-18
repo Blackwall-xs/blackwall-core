@@ -1292,9 +1292,15 @@ int main() {
          ".txt");
     constexpr XGameResult kNoPackageId = static_cast<XGameResult>(0x89245208u);
     const XPackageChunkSelector tag_selector{XPackageChunkSelectorType_Tag, 0u, "BigMaps"};
-    const XPackageChunkSelector language_selector{XPackageChunkSelectorType_Language, 0u, nullptr};
+    const XPackageChunkSelector language_selector{XPackageChunkSelectorType_Language, 0u, "en-US"};
+    const XPackageChunkSelector feature_selector{XPackageChunkSelectorType_Feature, 0u, "Coop"};
     const XPackageChunkSelector chunk_id_selector{XPackageChunkSelectorType_ChunkId, 6000u, nullptr};
     const XPackageChunkSelector empty_tag_selector{XPackageChunkSelectorType_Tag, 0u, ""};
+    const XPackageChunkSelector null_language_selector{XPackageChunkSelectorType_Language, 0u,
+                                                        nullptr};
+    const XPackageChunkSelector null_feature_selector{XPackageChunkSelectorType_Feature, 0u,
+                                                       nullptr};
+    const XPackageChunkSelector empty_language_selector{XPackageChunkSelectorType_Language, 0u, ""};
     const char *other_package = "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe";
     struct InstallTable {
       void *table;
@@ -1389,14 +1395,20 @@ int main() {
                                                                     nullptr) == XGR_E_INVALIDARG);
 
         // Uninstall chunks: E_INVALIDARG is the documented refusal for a
-        // selector that names only the integer chunk id (and for a tag selector
-        // with no tag); an identifier that is not installed answers the
-        // not-installed result; a valid selector on the running package returns
-        // S_OK and removes nothing.
+        // selector that names only the integer chunk id (and for a tag,
+        // language or feature selector with no name string); an identifier
+        // that is not installed answers the not-installed result; a valid
+        // selector on the running package returns S_OK and removes nothing.
         CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
                   t.table, package_id, 1, &chunk_id_selector) == XGR_E_INVALIDARG);
         CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
                   t.table, package_id, 1, &empty_tag_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &null_language_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &null_feature_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &empty_language_selector) == XGR_E_INVALIDARG);
         CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
                   t.table, nullptr, 1, &tag_selector) == XGR_E_INVALIDARG);
         CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
@@ -1407,6 +1419,8 @@ int main() {
                   t.table, package_id, 1, &tag_selector) == XGR_S_OK);
         CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
                   t.table, package_id, 1, &language_selector) == XGR_S_OK);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &feature_selector) == XGR_S_OK);
 
         // Uninstall package: the documented false, because the running package
         // is in use and no other package is installed to remove.
@@ -1417,8 +1431,15 @@ int main() {
         CHECK(TableSlot<FnCloseMonitor>(t.table, t.close_monitor)(t.table, install_monitor));
         CHECK(TableSlot<FnCloseMonitor>(t.table, t.close_monitor)(t.table, async_monitor));
       }
+#if defined(_WIN32)
       const std::string log = capture.Text();
       CHECK(log.find("E_NOTIMPL") == std::string::npos);
+#else
+      // StderrCapture redirects the CRT stderr descriptor on Windows only, so
+      // the log line is checked there; the returned codes above are checked on
+      // every platform.
+      (void)capture;
+#endif
     }
     std::error_code capture_ec;
     std::filesystem::remove(capture_path, capture_ec);

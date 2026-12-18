@@ -1215,14 +1215,15 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageGetWriteStats(void* /*self*/, XPackage
 // on disk is the running title package, and every chunk it holds is needed for
 // it to function, so neither call removes anything. A chunk selector that names
 // only the integer chunk id is refused with E_INVALIDARG, as the public XPackage
-// documentation states; a tag selector needs its tag; any other identifier is a
-// package that is not installed. Uninstalling the running package itself answers
-// the documented false, because the package is in use.
+// documentation states; a tag, language or feature selector needs its name
+// string, which sits at the same offset as the tag in the selector layout this
+// shim models; any other identifier is a package that is not installed.
+// Uninstalling the running package itself answers the documented false,
+// because the package is in use.
 bool ValidUninstallSelector(const XPackageChunkSelector& selector) {
     switch (selector.type) {
         case XPackageChunkSelectorType_Language:
         case XPackageChunkSelectorType_Feature:
-            return true;
         case XPackageChunkSelectorType_Tag:
             return selector.tag && *selector.tag;
         case XPackageChunkSelectorType_ChunkId:

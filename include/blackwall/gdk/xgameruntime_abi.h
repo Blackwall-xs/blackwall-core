@@ -663,8 +663,8 @@ enum XPackageChunkAvailability : uint32_t {
 };
 
 // How a title names the chunks it asks about. Only the shape the offline shim
-// reads is modelled: the selector kind, the chunk id it names, and the tag
-// string for the tag selector.
+// reads is modelled: the selector kind, the chunk id it names, and the name
+// string the tag, language and feature selectors carry at the same offset.
 enum XPackageChunkSelectorType : uint32_t {
     XPackageChunkSelectorType_Language = 0,
     XPackageChunkSelectorType_Tag = 1,
@@ -675,7 +675,7 @@ enum XPackageChunkSelectorType : uint32_t {
 struct XPackageChunkSelector {
     uint32_t type;      // XPackageChunkSelectorType
     uint32_t chunkId;   // the ChunkId selector's id
-    const char* tag;    // the Tag selector's name
+    const char* tag;    // the Tag, Language or Feature selector's name
 };
 
 // What an installation monitor reports. The offline shim has already
