@@ -152,6 +152,22 @@ std::string FrameLogText(uint32_t frames, uint64_t period_us, uint32_t drop_ever
     return text;
 }
 
+// A frame log of `periods` frames, one per period in microseconds, written
+// with the real frame-log formatter.
+std::string FrameLogTextFromPeriods(const std::vector<uint64_t>& periods) {
+    std::string text = FrameLogHeaderLine() + "\n";
+    for (size_t i = 0; i < periods.size(); ++i) {
+        FrameLogSample sample;
+        sample.frame = i;
+        sample.cpu_us = periods[i];
+        sample.gpu_wait_us = 0;
+        sample.pacing_target_us = static_cast<uint32_t>(periods[i]);
+        sample.present_mode = blackwall::FramePresentMode::SoftwareTimer;
+        text += FormatFrameLogSample(sample) + "\n";
+    }
+    return text;
+}
+
 std::string BootReportText(const std::string& exit_class, uint64_t frames_presented,
                            bool device_lost, const std::string& fault) {
     std::string json = "{\"schema\":\"" + std::string(kRunEvidenceBootReportSchema) +
@@ -258,12 +274,18 @@ void TestPassFixtureAcceptedAt60Fps() {
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
     SX_REQUIRE(verdict.ExitCode() == 0);
-    SX_REQUIRE(verdict.criteria.size() == 8);
+    SX_REQUIRE(verdict.criteria.size() == 9);
     SX_REQUIRE(verdict.missing_fields.empty());
     SX_REQUIRE(verdict.tier == "60fps");
     SX_REQUIRE(verdict.title_id == "synthetic-playable-run");
     const auto* sustained = verdict.Find(PlayabilityCriterion::SustainedFrameRate);
     SX_REQUIRE(sustained != nullptr && sustained->passed);
+    const auto* pacing = verdict.Find(PlayabilityCriterion::FramePacing);
+    SX_REQUIRE(pacing != nullptr && pacing->passed);
+    // The frame log's period statistics fill the record's pacing object.
+    SX_REQUIRE(Contains(first.record_json,
+                        "\"pacing\":{\"p95_us\":16500,\"p99_us\":16500,\"hitches\":0,"
+                        "\"frames\":3700,\"seconds\":61.050}"));
 
     // The produced document carries no path, no directory separator and no
     // address (the schema tags' own `/1` suffix is not a path).
@@ -299,6 +321,66 @@ void TestSlowFixturePassesAt30FpsOnly() {
     SX_REQUIRE(at30.status == PlayabilityStatus::kPass);
     SX_REQUIRE(at30.tier == "30fps");
     SX_REQUIRE(at30.ExitCode() == 0);
+}
+
+void TestPacingDerivedFromFrameLog() {
+    // 100 frames: 90 at 16 ms, 9 at 20 ms and 1 at 30 ms. Sum 1.65 s; nearest
+    // rank p95 and p99 are both the 20 ms band; no period is over 50 ms.
+    TempDirectory temp("bw-run-evidence-pacing");
+    RunFixture fixture;
+    std::vector<uint64_t> periods(90, 16000);
+    periods.insert(periods.end(), 9, 20000);
+    periods.push_back(30000);
+    fixture.frame_log = FrameLogTextFromPeriods(periods);
+    fixture.boot_report = BootReportText("clean", 100, false, "");
+    WriteFixture(temp, fixture);
+    const RunEvidenceBuildResult result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(result.ok);
+    SX_REQUIRE(Contains(result.record_json,
+                        "\"pacing\":{\"p95_us\":20000,\"p99_us\":20000,\"hitches\":0,"
+                        "\"frames\":100,\"seconds\":1.650}"));
+    const PlayabilityVerdict verdict = VerifyBuilt(result);
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::FramePacing));
+    // The 1.65 s window still fails the 60 s sustained criterion.
+    SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::SustainedFrameRate));
+
+    // A log with no frame records carries no period statistics: pacing stays
+    // absent honestly and the verifier names the missing fields.
+    TempDirectory empty("bw-run-evidence-pacing-empty");
+    RunFixture empty_fixture;
+    empty_fixture.frame_log = FrameLogHeaderLine() + "\n";
+    empty_fixture.boot_report = BootReportText("clean", 0, false, "");
+    WriteFixture(empty, empty_fixture);
+    const RunEvidenceBuildResult empty_result =
+        BuildRunEvidenceRecordFromDirectory(empty.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(empty_result.ok);
+    SX_REQUIRE(!Contains(empty_result.record_json, "\"pacing\""));
+    const PlayabilityVerdict empty_verdict = VerifyBuilt(empty_result);
+    SX_REQUIRE(!CriterionPassed(empty_verdict, PlayabilityCriterion::FramePacing));
+    bool names_p95 = false;
+    for (const std::string& field : empty_verdict.missing_fields) {
+        if (field == "pacing.p95_us") names_p95 = true;
+    }
+    SX_REQUIRE(names_p95);
+
+    // 4 of 100 periods over 50 ms: a hitch count over the 1 percent budget,
+    // reported by the built record at the 30 fps tier where p95 and p99 pass.
+    TempDirectory hitched("bw-run-evidence-pacing-hitched");
+    RunFixture hitched_fixture;
+    std::vector<uint64_t> hitched_periods(96, 16000);
+    hitched_periods.insert(hitched_periods.end(), 4, 60000);
+    hitched_fixture.frame_log = FrameLogTextFromPeriods(hitched_periods);
+    hitched_fixture.boot_report = BootReportText("clean", 100, false, "");
+    WriteFixture(hitched, hitched_fixture);
+    const PlayabilityVerdict hitched_verdict = VerifyBuilt(
+        BuildRunEvidenceRecordFromDirectory(hitched.path(), PlayabilityTier::k30Fps));
+    SX_REQUIRE(!CriterionPassed(hitched_verdict, PlayabilityCriterion::FramePacing));
+    const auto* hitched_row = hitched_verdict.Find(PlayabilityCriterion::FramePacing);
+    SX_REQUIRE(hitched_row != nullptr);
+    SX_REQUIRE(Contains(hitched_row->detail, "pacing.hitches"));
+    SX_REQUIRE(!Contains(hitched_row->detail, "pacing.p95_us"));
+    SX_REQUIRE(!Contains(hitched_row->detail, "pacing.p99_us"));
 }
 
 void TestDegradedBootFailsBoot() {
@@ -1018,6 +1100,7 @@ void TestBuiltVerifierAcceptsWriterOutput() {
 
 int main() {
     TestPassFixtureAcceptedAt60Fps();
+    TestPacingDerivedFromFrameLog();
     TestSlowFixturePassesAt30FpsOnly();
     TestDegradedBootFailsBoot();
     TestDegradedFirstFrameFailsFirstFrame();
