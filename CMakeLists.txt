@@ -180,6 +180,7 @@ add_library(blackwall_core STATIC
     src/gpu/drawn_pso_hotset.cpp
     src/gpu/pso_seh_guard.cpp
     src/gpu/pso_guard_policy.cpp
+    src/gpu/streamed_buffer_range_pool.cpp
     src/gpu/device_class.cpp
     src/gpu/lift_cache.cpp
     src/gpu/pso_signature_coverage.cpp
@@ -1082,6 +1083,13 @@ blackwall_enable_warnings(test_f80_hierarchical_writewatch)
 blackwall_add_test(test_placed_shadow_slab_allocator tests/test_placed_shadow_slab_allocator.cpp)
 set_tests_properties(test_placed_shadow_slab_allocator PROPERTIES LABELS "win32;cpu")
 blackwall_enable_warnings(test_placed_shadow_slab_allocator)
+# Issue #685: the streamed buffer range pool over abstract slab handles, with
+# first-fit coalescing, fence-deferred retirement and fail-closed allocation.
+# Device-free and deterministic, so it runs in the cpu lane.
+blackwall_add_test(test_streamed_buffer_range_pool tests/test_streamed_buffer_range_pool.cpp)
+blackwall_enable_warnings(test_streamed_buffer_range_pool)
+blackwall_enable_warnings_for_source(src/gpu/streamed_buffer_range_pool.cpp)
+set_tests_properties(test_streamed_buffer_range_pool PROPERTIES LABELS "win32;cpu")
 # Issue #404: the 3-level 64 KiB PageBits radix table, the 16-slot committed
 # region cache and its epoch invalidation, the 32-way sharded page registry, the
 # 16-way sharded counters and indices and the bounded background release queue.
