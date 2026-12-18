@@ -147,7 +147,9 @@ repository is public, so no invitation is needed.
    tools/generate_status.py` produces, every document quotes the opcode figure,
    CTest baseline and AAA readiness total the Tier 3 tracker carries, the
    registered Windows CTest target count in `CMakeLists.txt` equals that baseline,
-   and a hand-edited shared baseline header line fails the gate),
+   the other current-state baseline and target-profile wordings outside the
+   generated block match the tracker and `CMakeLists.txt` (issue #709), and a
+   hand-edited shared baseline header line fails the gate),
    `G5` asset
    policy (no tracked file above 2 MiB, none with binary magic or a NUL byte, and no
    long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10) and
@@ -259,7 +261,9 @@ files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
 `python tools/generate_status.py` renders, that the generated shared baseline
 header blocks in `docs/AAA_READINESS.md`, `docs/HANDOFF.md` and
 `docs/TIER3_PROGRESS.md` match a fresh render (a hand-edited block or a
-branch-specific baseline line fails the gate, issue #670), that every document
+branch-specific baseline line fails the gate, issue #670), that the other
+current-state baseline and target-profile wordings outside the generated block
+match the tracker and `CMakeLists.txt` (issue #709), that every document
 quotes the same
 opcode figure, CTest baseline and AAA readiness total as `docs/TIER3_PROGRESS.md`
 and `docs/AAA_READINESS.md`, and that the registered Windows CTest target count in
