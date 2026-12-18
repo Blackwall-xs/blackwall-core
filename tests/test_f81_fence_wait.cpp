@@ -12,6 +12,7 @@
 #include "blackwall/gpu/fence_wait.h"
 
 using blackwall::gpu::FenceRemovedReasonFn;
+using blackwall::gpu::FenceSliceResult;
 using blackwall::gpu::FenceWaitOutcome;
 using blackwall::gpu::FenceWaitReport;
 using blackwall::gpu::FenceWaitSliceFn;
@@ -36,11 +37,19 @@ struct FakeFence {
     uint32_t reason_polls = 0;
 };
 
-bool WaitSlice(void* context, uint32_t slice_ms) {
+FenceSliceResult WaitSlice(void* context, uint32_t slice_ms) {
     auto* fence = static_cast<FakeFence*>(context);
     fence->slice_requests.push_back(slice_ms);
     return fence->signal_on_slice != 0 &&
-           fence->slice_requests.size() >= fence->signal_on_slice;
+                   fence->slice_requests.size() >= fence->signal_on_slice
+               ? FenceSliceResult::Signalled
+               : FenceSliceResult::Timeout;
+}
+
+FenceSliceResult WaitSliceFails(void* context, uint32_t slice_ms) {
+    auto* fence = static_cast<FakeFence*>(context);
+    fence->slice_requests.push_back(slice_ms);
+    return FenceSliceResult::Failed;
 }
 
 int32_t RemovedReason(void* context) {
@@ -202,6 +211,41 @@ int main() {
         const FenceWaitReport no_reason =
             WaitFenceSliced(&fence, &WaitSlice, nullptr, 30000);
         SX_REQUIRE(no_reason.outcome == FenceWaitOutcome::Timeout);
+    }
+
+    // A slice callback that fails on slice 1 ends the wait at once: WaitFailed,
+    // no slice counted and no timeout burned.
+    {
+        FakeFence fence;
+        const FenceWaitReport report =
+            WaitFenceSliced(&fence, &WaitSliceFails, &RemovedReason, 30000);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::WaitFailed);
+        SX_REQUIRE(report.slices == 0);
+        SX_REQUIRE(report.waited_ms == 0);
+        SX_REQUIRE(fence.slice_requests.size() == 1);
+        SX_REQUIRE(fence.slice_requests[0] == kFenceWaitSliceMs);
+        SX_REQUIRE(fence.reason_polls == 1);
+    }
+
+    // A slice callback that fails after two good slices still ends at the
+    // failing slice: WaitFailed, the spent slices counted, no more budget.
+    {
+        FakeFence fence;
+        fence.signal_on_slice = 5;
+        struct FailsOnThird {
+            static FenceSliceResult Poll(void* context) {
+                auto* state = static_cast<FakeFence*>(context);
+                return state->slice_requests.size() >= 2 ? FenceSliceResult::Failed
+                                                         : FenceSliceResult::Timeout;
+            }
+        };
+        const FenceWaitReport report = WaitFenceSliced(
+            &fence, &FailsOnThird::Poll, &RemovedReason, 30000);
+        SX_REQUIRE(report.outcome == FenceWaitOutcome::WaitFailed);
+        SX_REQUIRE(report.slices == 2);
+        SX_REQUIRE(report.waited_ms == 2 * kFenceWaitSliceMs);
+        SX_REQUIRE(fence.slice_requests.size() == 2);
+        SX_REQUIRE(fence.reason_polls == 2);
     }
 
     std::cout << "test_f81_fence_wait: all checks passed\n";

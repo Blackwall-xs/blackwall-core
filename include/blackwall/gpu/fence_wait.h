@@ -93,10 +93,20 @@ uint32_t FenceWaitTimeoutMs();
 /// left when that is shorter.
 uint32_t NextFenceSliceMs(uint32_t remaining_ms);
 
-/// Waits for one slice and reports whether the fence reached its value in it.
-/// A false answer is "not yet", not an error; arming failures are reported
-/// before the loop starts.
-using FenceWaitSliceFn = bool (*)(void* context, uint32_t slice_ms);
+/// How one wait slice answered.
+enum class FenceSliceResult {
+    /// The fence reached the value within this slice.
+    Signalled,
+    /// The slice elapsed without the fence reaching its value; keep waiting.
+    Timeout,
+    /// The slice could not be served (the wait object failed or was
+    /// abandoned); fail fast instead of spending the rest of the bound.
+    Failed,
+};
+
+/// Waits for one slice and reports how it ended. A Timeout answer is "not
+    /// yet", not an error; a Failed answer ends the whole wait at once.
+using FenceWaitSliceFn = FenceSliceResult (*)(void* context, uint32_t slice_ms);
 
 /// The device's removal reason: 0 while the device is alive, the failing
 /// `HRESULT` once it is gone.
