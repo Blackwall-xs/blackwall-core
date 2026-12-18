@@ -1,10 +1,13 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Issue #700 - regression tests for the placed shadow slab sub-allocator.
-// Covers Findings 1-5: stable slab_id lookup across RetireUnusedSlabs,
-// alignment carving (head/tail split), slab sizing guards, live-allocation
-// validation in Free, and overflow/noexcept hygiene.
+// Issue #700 and Issue #715 - regression tests for the placed shadow slab
+// sub-allocator. Covers Findings 1-5: stable slab_id lookup across
+// RetireUnusedSlabs, alignment carving (head/tail split), slab sizing guards,
+// live-allocation validation in Free, and overflow/noexcept hygiene, plus the
+// Issue #715 follow-ups: head-prefix reuse at the original offset, the retire
+// compaction self-move, standalone allocation validation with two live records,
+// a forged smaller slab sub-range, and the 64 KiB slab normalized to 1 MiB.
 
 #include <cstdint>
 #include <cstdio>
@@ -132,8 +135,10 @@ void TestAlignmentCarvingSplitsHeadAndTail() {
     CHECK_EQ(first.offset, 0ull);
     CHECK_EQ(first.size_bytes, blackwall::gpu::kDefaultShadowAlignment);
 
-    // Allocate 256 bytes at 64 KiB alignment: the head prefix (4 KiB..64 KiB)
-    // stays free before the aligned allocation, and the tail stays free after.
+    // Allocate 256 bytes at 64 KiB alignment after the first 64 KiB block:
+    // the aligned offset is the start of the remaining free block, so this
+    // split has no head prefix, and the tail stays free after it. The head
+    // prefix case is pinned in TestHeadPrefixReusedAtOriginalOffset.
     blackwall::gpu::SlabAllocation aligned;
     CHECK_OK(alloc.Allocate(256, blackwall::gpu::kDefaultShadowAlignment, &aligned));
     CHECK_EQ(aligned.kind, blackwall::gpu::AllocationKind::SlabAllocation);
@@ -324,6 +329,189 @@ void TestStandaloneDoubleFreeRejected() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #715 finding 1: a block split with both a head and a tail keeps the
+// head prefix at its original offset and hands it out before the tail.
+void TestHeadPrefixReusedAtOriginalOffset() {
+    blackwall::gpu::PlacedShadowSlabAllocator alloc(
+        blackwall::gpu::kDefaultShadowSlabBytes, 4096);
+
+    blackwall::gpu::SlabAllocation x;
+    CHECK_OK(alloc.Allocate(4096, 4096, &x));
+    CHECK_EQ(x.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(x.offset, 0ull);
+    CHECK_EQ(x.size_bytes, 4096ull);
+
+    // 64 KiB aligned request leaves a head prefix [4096, 65536) and a tail
+    // [131072, slab end).
+    blackwall::gpu::SlabAllocation y;
+    CHECK_OK(alloc.Allocate(1, blackwall::gpu::kDefaultShadowAlignment, &y));
+    CHECK_EQ(y.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(y.slab_id, x.slab_id);
+    CHECK_EQ(y.offset, blackwall::gpu::kDefaultShadowAlignment);
+    CHECK_EQ(y.size_bytes, blackwall::gpu::kDefaultShadowAlignment);
+    CHECK(!Overlaps(x, y));
+
+    // The head prefix must be reused at its original offset, not at the tail.
+    blackwall::gpu::SlabAllocation z;
+    CHECK_OK(alloc.Allocate(4096, 4096, &z));
+    CHECK_EQ(z.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(z.slab_id, x.slab_id);
+    CHECK_EQ(z.offset, 4096ull);
+    CHECK_EQ(z.size_bytes, 4096ull);
+    CHECK(!Overlaps(z, x));
+    CHECK(!Overlaps(z, y));
+
+    // A 64 KiB allocation after the aligned block comes from the tail and
+    // overlaps none of the live ranges.
+    blackwall::gpu::SlabAllocation w;
+    CHECK_OK(alloc.Allocate(blackwall::gpu::kDefaultShadowAlignment,
+                            blackwall::gpu::kDefaultShadowAlignment, &w));
+    CHECK_EQ(w.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(w.slab_id, x.slab_id);
+    CHECK_EQ(w.offset, 2 * blackwall::gpu::kDefaultShadowAlignment);
+    CHECK(!Overlaps(w, x));
+    CHECK(!Overlaps(w, y));
+    CHECK(!Overlaps(w, z));
+    CHECK_EQ(alloc.Stats().live_slab_bytes,
+             x.size_bytes + y.size_bytes + z.size_bytes + w.size_bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #715 finding 2: RetireUnusedSlabs keeps a slab that still holds a live
+// allocation and leaves its free list usable for later allocate and free.
+void TestRetireKeepsWorkingSlab() {
+    blackwall::gpu::PlacedShadowSlabAllocator alloc(
+        blackwall::gpu::kSmallShadowThresholdBytes,
+        blackwall::gpu::kDefaultShadowAlignment);
+
+    // Slab 0: a at [0, 64 KiB), filler fills the rest of the 1 MiB slab.
+    blackwall::gpu::SlabAllocation a;
+    CHECK_OK(alloc.Allocate(256, &a));
+    CHECK_EQ(a.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(a.offset, 0ull);
+    blackwall::gpu::SlabAllocation filler;
+    CHECK_OK(alloc.Allocate(960ull * 1024ull, &filler));
+    CHECK_EQ(filler.slab_id, a.slab_id);
+
+    // Slab 1: b, then free it so slab 1 is completely empty and retirable.
+    blackwall::gpu::SlabAllocation b;
+    CHECK_OK(alloc.Allocate(256, &b));
+    CHECK_NE(b.slab_id, a.slab_id);
+    CHECK_OK(alloc.Free(b));
+
+    // Free filler: slab 0 now has one live block and one free block.
+    CHECK_OK(alloc.Free(filler));
+    CHECK_EQ(alloc.RetireUnusedSlabs(), 1ull);
+    CHECK_EQ(alloc.Stats().slab_count, 1ull);
+
+    // Slab 0 must still serve and free allocations after compaction.
+    blackwall::gpu::SlabAllocation c;
+    CHECK_OK(alloc.Allocate(256, &c));
+    CHECK_EQ(c.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(c.slab_id, a.slab_id);
+    CHECK_EQ(c.offset, blackwall::gpu::kDefaultShadowAlignment);
+    CHECK(!Overlaps(a, c));
+    CHECK_OK(alloc.Free(c));
+    CHECK_OK(alloc.Free(a));
+    CHECK_EQ(alloc.Stats().live_slab_bytes, 0ull);
+    CHECK_EQ(alloc.RetireUnusedSlabs(), 1ull);
+    CHECK_EQ(alloc.Stats().slab_count, 0ull);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #715 finding 3: two live standalones validate exact identity, so a
+// double free of the first cannot consume the second, and a forged size is
+// rejected without moving the accounting.
+void TestStandaloneValidationWithTwoLive() {
+    blackwall::gpu::PlacedShadowSlabAllocator alloc;
+    const std::size_t two_mib = 2ull * 1024 * 1024;
+
+    blackwall::gpu::SlabAllocation a;
+    CHECK_OK(alloc.Allocate(two_mib, &a));
+    blackwall::gpu::SlabAllocation b;
+    CHECK_OK(alloc.Allocate(two_mib, &b));
+    CHECK_EQ(a.kind, blackwall::gpu::AllocationKind::StandaloneCommit);
+    CHECK_EQ(b.kind, blackwall::gpu::AllocationKind::StandaloneCommit);
+    CHECK_EQ(alloc.Stats().standalone_count, 2ull);
+    CHECK_EQ(alloc.Stats().live_standalone_bytes, 2 * two_mib);
+
+    CHECK_OK(alloc.Free(a));
+    CHECK_EQ(alloc.Stats().standalone_count, 1ull);
+    CHECK_EQ(alloc.Stats().live_standalone_bytes, two_mib);
+
+    // Double free of a while b is still live is rejected and leaves b's record.
+    CHECK_FAIL(alloc.Free(a));
+    CHECK_EQ(alloc.Stats().standalone_count, 1ull);
+    CHECK_EQ(alloc.Stats().live_standalone_bytes, two_mib);
+    CHECK_OK(alloc.Free(b));
+    CHECK_EQ(alloc.Stats().standalone_count, 0ull);
+    CHECK_EQ(alloc.Stats().live_standalone_bytes, 0ull);
+    CHECK_FAIL(alloc.Free(b));
+
+    // A forged standalone size is rejected without touching the accounting.
+    blackwall::gpu::SlabAllocation c;
+    CHECK_OK(alloc.Allocate(two_mib, &c));
+    CHECK_EQ(alloc.Stats().standalone_count, 1ull);
+    blackwall::gpu::SlabAllocation forged = c;
+    forged.size_bytes = 4096;
+    CHECK_FAIL(alloc.Free(forged));
+    CHECK_EQ(alloc.Stats().standalone_count, 1ull);
+    CHECK_EQ(alloc.Stats().live_standalone_bytes, two_mib);
+    CHECK_OK(alloc.Free(c));
+    CHECK_EQ(alloc.Stats().standalone_count, 0ull);
+    CHECK_EQ(alloc.Stats().live_standalone_bytes, 0ull);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #715 finding 5: a forged smaller sub-range of a live slab allocation
+// is rejected and does not create overlapping live allocations.
+void TestForgedSmallerSubRangeRejected() {
+    blackwall::gpu::PlacedShadowSlabAllocator alloc;
+    blackwall::gpu::SlabAllocation a;
+    CHECK_OK(alloc.Allocate(65536, 4096, &a));
+    CHECK_EQ(a.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(a.size_bytes, 65536ull);
+    const std::size_t live_before = alloc.Stats().live_slab_bytes;
+
+    blackwall::gpu::SlabAllocation forged = a;
+    forged.size_bytes = 32768;
+    CHECK_FAIL(alloc.Free(forged));
+    CHECK_EQ(alloc.Stats().live_slab_bytes, live_before);
+
+    // a is still live: a new allocation must come after it, not overlap it.
+    blackwall::gpu::SlabAllocation b;
+    CHECK_OK(alloc.Allocate(32768, 4096, &b));
+    CHECK_EQ(b.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK(!Overlaps(a, b));
+    CHECK_OK(alloc.Free(a));
+    CHECK_OK(alloc.Free(b));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #715 finding 4: a 64 KiB slab is normalized to the 1 MiB threshold
+// and a 128 KiB request is served inside one slab, never past its end.
+void TestSmallSlabNormalizedToThreshold() {
+    blackwall::gpu::PlacedShadowSlabAllocator alloc(
+        64ull * 1024ull, blackwall::gpu::kDefaultShadowAlignment);
+    CHECK_EQ(alloc.slab_bytes(), blackwall::gpu::kSmallShadowThresholdBytes);
+
+    blackwall::gpu::SlabAllocation big;
+    CHECK_OK(alloc.Allocate(128ull * 1024ull, &big));
+    CHECK_EQ(big.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(big.offset, 0ull);
+    CHECK_EQ(big.size_bytes, 128ull * 1024ull);
+    CHECK(big.offset + big.size_bytes <= alloc.slab_bytes());
+
+    blackwall::gpu::SlabAllocation next;
+    CHECK_OK(alloc.Allocate(64ull * 1024ull, &next));
+    CHECK_EQ(next.kind, blackwall::gpu::AllocationKind::SlabAllocation);
+    CHECK_EQ(next.slab_id, big.slab_id);
+    CHECK_EQ(next.offset, 128ull * 1024ull);
+    CHECK(!Overlaps(big, next));
+    CHECK(next.offset + next.size_bytes <= alloc.slab_bytes());
+}
+
+// ---------------------------------------------------------------------------
 // null out, zero alignment, invalid arguments fail closed.
 void TestInvalidArguments() {
     blackwall::gpu::PlacedShadowSlabAllocator alloc;
@@ -406,6 +594,11 @@ int main() {
     TestSlabSizeMinimumEnforced();
     TestFreeValidatesLiveRange();
     TestStandaloneDoubleFreeRejected();
+    TestHeadPrefixReusedAtOriginalOffset();
+    TestRetireKeepsWorkingSlab();
+    TestStandaloneValidationWithTwoLive();
+    TestForgedSmallerSubRangeRejected();
+    TestSmallSlabNormalizedToThreshold();
     TestInvalidArguments();
     TestRetireKeepsLiveSlabs();
     TestOneMibBoundary();

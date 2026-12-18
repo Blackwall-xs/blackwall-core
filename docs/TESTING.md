@@ -42,8 +42,8 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `348e3cd7` is **216**:
-212 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `1b4bc71e` is **217**:
+213 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
 `test_i621_package_drive` from issue #621, `test_gameinput_readings` from
@@ -52,14 +52,18 @@ from issue #683, `test_placed_shadow_slab_allocator` from issue #682,
 `test_streamed_buffer_range_pool` from issue #685,
 `test_x64_prologue_relocator` from issue #684, `test_mip_residency_guard`
 from issue #686, `test_frame_stall_watchdog` from issue #617 and
-`test_skip_contract` from issue #634, so the merged tree baseline is 216/216 (216 Windows CTest targets: 212 `blackwall_add_test` names plus 4 literal `add_test(NAME ...)` blocks; 224 managed targets: 216 `win32`, 8 `linux-safe`, 53 `cpu`, 171 `gpu`, 9 `vulkan`).
+`test_skip_contract` from issue #634 and `test_i697_xmem_query_cache` from
+issue #697, so the merged tree baseline is 217/217 (217 Windows CTest targets: 213 `blackwall_add_test` names plus 4 literal `add_test(NAME ...)` blocks; 225 managed targets: 217 `win32`, 8 `linux-safe`, 54 `cpu`, 171 `gpu`, 9 `vulkan`).
 Issue #637 extends `test_xmem_mapping` and adds no CTest target. Issue #653
 extends gate G4 and adds no CTest target.
 Issue #677 relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`,
 because it drives the runner and on Windows `blackwall --doctor --json` creates
 a D3D12 device, and adds no CTest target. Issue #691 extends
 `test_f80_hierarchical_writewatch` and adds no CTest target.
-The earlier `main` at `4fe96b88` carried **215** Windows targets (211
+The earlier `main` at `348e3cd7` carried **216** Windows targets (212
+`blackwall_add_test` names plus the four literal blocks) and **224** managed
+targets (216 `win32`, 8 `linux-safe`, 53 `cpu`, 171 `gpu`, 9 `vulkan`); the
+earlier `main` at `4fe96b88` carried **215** Windows targets (211
 `blackwall_add_test` names plus the four literal blocks) and **223** managed
 targets (215 `win32`, 8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`);
 `main` at `19eb0098` carried **214** Windows targets (210 `blackwall_add_test`
@@ -89,7 +93,7 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. G4 also checks the other current-state forms that state the same figure without that marker (issue #709): the `Test Baseline` line of [`AAA_READINESS.md`](AAA_READINESS.md), the snapshot line of [`HANDOFF.md`](HANDOFF.md) and the branch line of [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md). The merged tree baseline and its Windows and managed profile must match the tracker and `CMakeLists.txt`; historical entries keep the count that was true at their own commit. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (216/216 on `main` at `348e3cd7`).
+tracker baseline (217/217 on `main` at `1b4bc71e`).
 
 ### The CTest skip contract (issue #634)
 
@@ -104,7 +108,7 @@ suite still exits 0. A skipped part inside a test whose live half ran is
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
 (`win32;cpu`) pins the line format and the exit code path. On the default
-`BLACKWALL_PREFER_WARP=1` run 214 of the 216 Windows targets pass and
+`BLACKWALL_PREFER_WARP=1` run 215 of the 217 Windows targets pass and
 `test_bcpack_gpu` and `test_d3d12_pipeline_library` are Skipped on the WARP
 software adapter; with
 `BLACKWALL_PREFER_WARP=0` the other five live-GPU targets run and pass on the
@@ -181,7 +185,11 @@ ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose
 
 Build the targets before selecting them: an `EXCLUDE_FROM_ALL` host target that
 was never built fails CTest as a missing executable. `DISPLAY` and
-`WAYLAND_DISPLAY` may be empty: none of the eight needs a display. The quirks
+`WAYLAND_DISPLAY` may be empty: none of the eight CTest targets needs a display.
+The `cpu-shader-linux` job also builds
+`test_placed_shadow_slab_allocator_host` from issue #715 and runs it directly,
+without a CTest entry, so the libstdc++ vector move-assignment path is
+exercised while the managed CTest target counts stay unchanged. The quirks
 table, the descriptor-heap gate, the udmabuf plan and the bridge translation
 half pass with no Vulkan device; the live half of `test_vulkan_bridge_host`
 prints `[SKIP] translated frame on the device (<reason>)` in the log when the
@@ -198,7 +206,7 @@ pull request:
 | `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the G4 registered-target count and the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
-| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux. |
+| `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
 | `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
 
