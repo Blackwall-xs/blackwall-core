@@ -133,17 +133,44 @@ int main() {
         SX_REQUIRE(plan.groups[0].end >= 4);
     }
 
-    // A list that already splits on its own wait (F28) is a closed boundary
-    // wherever it sits, even with a write/wait pair spanning every other
-    // boundary in the batch.
+    // splits_on_wait on a list whose boundary is not dependency-closed does not
+    // cut the batch there: the write/wait pair spans every boundary except the
+    // last, so none of them is closed even where a list splits_on_wait, and the
+    // plan falls back to one group rather than cutting the dependency.
     {
         std::vector<SplitListInfo> batch(8, Plain());
         batch[1] = Writer(0x4000);
         batch[6] = Waiter(0x4000);
         batch[4].splits_on_wait = true;
         const SubmissionSplitPlan plan = PlanSubmissionGroups(batch);
-        SX_REQUIRE(plan.split());
-        SX_REQUIRE(PlanShape(plan) == "0-4,4-8");
+        SX_REQUIRE(!plan.split());
+        // Boundaries 1 and 7 are closed; 2-6 are spanned by the 0x4000 write/wait
+        // pair, so they are refused - including 4 where list 4 splits_on_wait
+        // but the boundary is not dependency-closed.
+        SX_REQUIRE(plan.closed_boundaries == 2);
+        SX_REQUIRE(plan.refused_boundaries == 5);
+        SX_REQUIRE(plan.closed_boundaries + plan.refused_boundaries == 7);
+        SX_REQUIRE(plan.groups.size() == 1 && plan.groups[0].end == 8);
+    }
+
+    // When the closure refuses everything, the plan falls back to one group
+    // splits_on_wait on a list whose boundary is not dependency-closed does not
+    // cut the batch there: an unclosed write/wait boundary stays uncut, and the
+    // closed count never exceeds the number of truly closed boundaries.
+    {
+        std::vector<SplitListInfo> batch(8, Plain());
+        batch[2] = Writer(0x7000);
+        batch[5] = Waiter(0x7000);
+        batch[4].splits_on_wait = true;
+        const SubmissionSplitPlan plan = PlanSubmissionGroups(batch);
+        SX_REQUIRE(!plan.split());
+        // Only boundaries 1, 2, 6 and 7 are closed; 3, 4 and 5 are spanned by
+        // the 0x7000 write/wait pair, so they are refused - including 4 where
+        // list 4 splits_on_wait but the boundary is not dependency-closed.
+        SX_REQUIRE(plan.closed_boundaries == 4);
+        SX_REQUIRE(plan.refused_boundaries == 3);
+        SX_REQUIRE(plan.closed_boundaries + plan.refused_boundaries == 7);
+        SX_REQUIRE(plan.groups.size() == 1 && plan.groups[0].end == 8);
     }
 
     // When the closure refuses everything, the plan falls back to one group
