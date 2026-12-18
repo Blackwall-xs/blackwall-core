@@ -10189,6 +10189,12 @@ void MaybePrintStats(uint64_t frame) {
         // policy, cumulative since process start.
         const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
             blackwall::GetShaderUnsupportedOpcodeCounters();
+        // Issue #622: structural validation checks of translated modules and
+        // pipeline-cache records that diagnosed a failed rule or refused it
+        // under BLACKWALL_STRUCTURAL_POLICY=reject, cumulative since process
+        // start.
+        const blackwall::StructuralValidationCounters structural =
+            blackwall::GetStructuralValidationCounters();
         // Issue #616: the pipeline compiles the stall bound refused and the
         // compile threads it left parked, cumulative since process start. Both
         // fields are printed only when the bound was armed, so a run with
@@ -10207,7 +10213,7 @@ void MaybePrintStats(uint64_t frame) {
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "%s%s\n",
+                     "structural=%llu structural_refused=%llu %s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -10217,7 +10223,9 @@ void MaybePrintStats(uint64_t frame) {
                      (wb_bytes - last_wb_bytes) / 1024.0 / f, (elided - last_elided) / f,
                      (diff - last_diff) / f, (dedup_hits - last_dedup_hits) / f,
                      static_cast<unsigned long long>(unsupported.diagnosed),
-                     static_cast<unsigned long long>(unsupported.refused), stall_fields,
+                     static_cast<unsigned long long>(unsupported.refused),
+                     static_cast<unsigned long long>(structural.diagnosed),
+                     static_cast<unsigned long long>(structural.refused), stall_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();

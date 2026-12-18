@@ -138,6 +138,53 @@ struct ShaderUnsupportedOpcodeCounters {
 ShaderUnsupportedOpcodeCounters GetShaderUnsupportedOpcodeCounters();
 void ResetShaderUnsupportedOpcodeCounters();
 
+// Issue #622: structural validation ahead of the driver pipeline compile.
+// The table-driven validators in structural_validators.h used to be library
+// code with no runtime caller, so a malformed container or pipeline-cache
+// record reached the driver compiler and came back as a driver fault or a bare
+// refusal naming no rule. A translated module, a DXBC container entering the
+// translator and the pipeline-cache metadata and input-signature blocks are
+// now walked by those validators before any driver work: every failed rule
+// writes one `[Blackwall][structural]` line naming the rule id and the
+// container digest, and the check is counted once in the shim's `[STATS]` line
+// (`structural=`, `structural_refused=`). `kDiagnose` (the default) logs and
+// keeps the previous bytes byte-identical; `kReject` refuses the translation or
+// decode with StatusCode::ShaderError and the first rule id in the message. The
+// policy is read fresh on every translation and every cache-record decode, so
+// changing the switch takes effect without a restart. The checks run at state
+// creation and record decode only, never on a draw.
+inline constexpr const char* kStructuralPolicyEnv = "BLACKWALL_STRUCTURAL_POLICY";
+
+enum class StructuralPolicy : uint8_t {
+    kDiagnose = 0,
+    kReject = 1,
+};
+
+// The policy as the docs, the log line and the tests spell it:
+// "diagnose" or "reject".
+const char* StructuralPolicyName(StructuralPolicy policy) noexcept;
+
+// Parses one spelling of `BLACKWALL_STRUCTURAL_POLICY`. `reject`
+// (case-insensitive) selects kReject; unset, empty, `diagnose` or any other
+// value keeps kDiagnose. A value that is neither word reports itself through
+// `out_unparseable` when the caller passes one, so a typo cannot pass for a
+// deliberate spelling.
+StructuralPolicy ResolveStructuralPolicy(const char* env_value,
+                                         bool* out_unparseable = nullptr) noexcept;
+
+// What the process's translations and pipeline-cache decodes have done with
+// containers that broke a structural rule since the counters were last reset.
+// `diagnosed` counts checks that found at least one rule under kDiagnose;
+// `refused` counts checks refused under kReject. Process-wide and atomic, read
+// by the shim's `[STATS]` line and by tests.
+struct StructuralValidationCounters {
+    uint64_t diagnosed = 0;
+    uint64_t refused = 0;
+};
+
+StructuralValidationCounters GetStructuralValidationCounters();
+void ResetStructuralValidationCounters();
+
 uint64_t HashShaderBytes(const uint8_t* data, size_t size);
 
 Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModuleInfo& out_info);
