@@ -16,6 +16,9 @@
 
 #if defined(_WIN32)
 #include <io.h>
+#include <process.h>
+#else
+#include <unistd.h>
 #endif
 
 #include "blackwall/gdk/xgameruntime_abi.h"
@@ -133,6 +136,16 @@ void BLACKWALL_GDK_CALLBACK CustomFree(void *ptr, uint64_t attr) {
 template <typename Fn> Fn TableSlot(void *obj, int index) {
   void **vtbl = *reinterpret_cast<void ***>(obj);
   return reinterpret_cast<Fn>(vtbl[index]);
+}
+
+// The running process id, so a capture file name is unique per process and
+// two concurrent test runs on one host cannot truncate or delete each other's.
+long CurrentProcessId() {
+#if defined(_WIN32)
+  return static_cast<long>(_getpid());
+#else
+  return static_cast<long>(getpid());
+#endif
 }
 
 // Captures what a call writes to stderr, so a test can check the slot name an
@@ -1263,8 +1276,12 @@ int main() {
 
     // The install and uninstall chunk slots (18, 19, 20, 34, 35) have no
     // offline answer: they return E_NOTIMPL and name themselves in the log.
+    // The capture file name carries the process id so concurrent runs do not
+    // share one path.
     const std::filesystem::path capture_path =
-        std::filesystem::temp_directory_path() / "blackwall_test_xgameruntime_abi_stderr.txt";
+        std::filesystem::temp_directory_path() /
+        ("blackwall_test_xgameruntime_abi_stderr_" + std::to_string(CurrentProcessId()) +
+         ".txt");
     const std::pair<int, const char *> unimplemented[] = {
         {18, "XPackageInstallChunks"},     {19, "XPackageInstallChunksAsync"},
         {20, "XPackageInstallChunksResult"}, {34, "XPackageUninstallChunks"},
@@ -1275,6 +1292,10 @@ int main() {
       CHECK(TableSlot<FnUnimplemented>(earlier, entry.first)(earlier, 0u, 0u, 0u) ==
             static_cast<XGameResult>(0x80004001u));
       const std::string log = capture.Text();
+      // The stderr capture assertions are Windows-only: StderrCapture redirects
+      // the CRT descriptor on Windows and captures nothing elsewhere, so a
+      // non-Windows run checks only the E_NOTIMPL return above, not the log
+      // line.
 #if defined(_WIN32)
       CHECK(log.find(entry.second) != std::string::npos);
       CHECK(log.find("ApiImpl{0B9D556E} slot " + std::to_string(entry.first)) !=

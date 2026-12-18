@@ -1228,14 +1228,25 @@ const std::array<Slot, kPackageSlots> kPackageVtbl = MakePackageVtbl(std::make_i
 //
 // The slot names follow the public declaration order of the earlier
 // XPackage.h as this tree reconstructs it, the way kPackageSlotNames does for
-// the latest table: slots 0 to 2 are IUnknown, slot 4 is the re-query method
-// the title's call confirms, slot 39 is XPackageEnumeratePackages (the
-// title's call carries its kind, scope, context and callback shape), and the
-// rest are placed by the order the earlier header lists its functions in:
-// the latest order with XPackageGetCurrentProcessPackageIdentifier ahead of
-// XPackageIsPackagedProcess and one more slot for the re-query. Only slots 4
-// and 39 are confirmed against a title's calls; every other slot is the same
-// class of placement as the latest table's unconfirmed slots.
+// the latest table. The title-confirmed anchors are IUnknown at slots 0 to 2,
+// slot 4 as the re-query method (the title's call takes its &iid and &out
+// shape), and slot 39 as XPackageEnumeratePackages (the title's call carries
+// its kind, scope, context and callback shape). The other slots follow this
+// ordering assumption: the latest order with
+// XPackageGetCurrentProcessPackageIdentifier ahead of
+// XPackageIsPackagedProcess and one more slot for the re-query, which shifts
+// latest slot 5 and up by one (latest 5 GetPackageKind at 6 through latest 34
+// UninstallPackage at 35). Applied literally, that rule would put
+// XPackageEnumeratePackages at 36 and
+// XPackageUnregisterInstallationProgressChanged at 39, so the tail is
+// rearranged around the confirmed slot 39: XPackageEnumeratePackages sits at
+// 39 (its latest-order position at 36 is freed),
+// XPackageUnregisterInstallationProgressChanged takes that freed slot 36, and
+// slots 37 and 38 keep XPackageRegisterPackageInstalled and
+// XPackageUnregisterPackageInstalled where the shift rule places them
+// (latest 36 and 37). Only slots 4 and 39 are confirmed against a title's
+// calls; every other slot is the same class of placement as the latest
+// table's unconfirmed slots.
 //
 // Each slot whose name has a handler on the latest table answers through
 // that handler, so both tables serve one offline package model: the identity
@@ -1288,10 +1299,10 @@ constexpr const char* kPackageEarlierSlotNames[kPackageEarlierSlots] = {
     "XPackageGetWriteStats",                         // 33
     "XPackageUninstallChunks",                       // 34 (reached, no offline answer)
     "XPackageUninstallPackage",                      // 35
-    "XPackageUnregisterInstallationProgressChanged", // 36
+    "XPackageUnregisterInstallationProgressChanged", // 36 (tail rearrangement: shifted rule put it at 39)
     "XPackageRegisterPackageInstalled",              // 37 (reached)
     "XPackageUnregisterPackageInstalled",            // 38 (reached)
-    "XPackageEnumeratePackages",                     // 39 (confirmed shape: kind, scope, context, callback)
+    "XPackageEnumeratePackages",                     // 39 (confirmed shape: kind, scope, context, callback; shifted rule put it at 36)
 };
 
 template <int Index>
