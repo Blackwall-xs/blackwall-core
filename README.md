@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `561` · **Tests:** `220/220` targets, `218` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `561` · **Tests:** `221/221` targets, `219` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -34,7 +34,7 @@ Blackwall is a runner under construction. The table below counts shims, exports 
 | **PresentX / Display** | `Graphics` | `4 of 4` | `100%` | Single-plane PresentX -> DXGI FlipDiscard swapchain, multi-plane HUD composition with per-plane scaling drawn on the present list, and an HDR10 (PQ over Rec.2020) colour space on a 10-bit chain (#152) |
 | **DXR / XboxBvhBuilder** | `Graphics` | `3 of 3` | `100%` | 8 C + 16 MSVC-mangled exports; ID3D12Device5 BLAS/TLAS & GPU clamp_ib/copy_vb; a build carrying the title's own command list records onto it and submits nothing, so no frame waits on a private-queue fence (#152) |
 | **Networking (HTTP / XCurl)** | `Networking` | `2 of 2` | `100%` | 44 libHttpClient.GDK + 22 XCurl exports; deterministic offline mock registry, WinHTTP live transport, async callbacks, headers |
-| **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `5 of 6` | `83%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the title's effect chain kept on the voice and executed by the silent output engine on the quiet path (#626), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band envelope through an MDCT overlap-add (#152) |
+| **Audio (XAudio2 / AcpHal / xapu / chad)** | `Media` | `5 of 6` | `83%` | 58 exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the title's effect chain kept on the voice and executed by the silent output engine on the quiet path (#626), a per-engine FIFO XMA2 decode worker with in-order pass completion, the 256-block ceiling, queued/peak stats and the sync bisect switch (#627), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band envelope through an MDCT overlap-add (#152) |
 
 > **Out of scope (ADR 0003, not counted in coverage):** retail XVC/XVD key and licence acquisition, and live Xbox Live sign-in, matchmaking and WinRT activation factories. The runner decrypts content for keys the caller already holds and answers XSAPI offline; nothing here acquires a retail key or opens a live service session.
 
