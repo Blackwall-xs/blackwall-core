@@ -42,16 +42,17 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `d36205f9` is **208**:
-204 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `2d05fd98` is **209**:
+205 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
-`test_i621_package_drive` from issue #621 and `test_gameinput_readings` from
-issue #632. The contract audits **216** managed targets there (208 `win32`,
-8 `linux-safe`, 46 `cpu`, 170 `gpu`, 9 `vulkan`). The earlier `main` at
-`18e8022f` carried **207** Windows targets (203 `blackwall_add_test` names plus
-the four literal blocks) and **215** managed targets (207 `win32` plus the eight
-`linux-safe` hosts).
+`test_i621_package_drive` from issue #621, `test_gameinput_readings` from
+issue #632 and `test_xaudio2_extensible` from issue #641. The contract audits
+**217** managed targets there (209 `win32`, 8 `linux-safe`, 47 `cpu`, 170 `gpu`,
+9 `vulkan`). The earlier `main` at `d36205f9` carried **208** Windows targets
+(204 `blackwall_add_test` names plus the four literal blocks) and **216** managed
+targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
+carried **207** Windows targets and **215** managed targets.
 
 Run the audit alone with:
 
@@ -73,7 +74,7 @@ When the count differs from the CTest baseline in
 the tracker line to update. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (208/208 on `main` at `d36205f9`).
+tracker baseline (209/209 on `main` at `2d05fd98`).
 
 ## 2. Running each label set locally
 

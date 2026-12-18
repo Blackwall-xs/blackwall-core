@@ -1734,6 +1734,11 @@ blackwall_add_test(test_xaudio2_guest tests/test_xaudio2_guest.cpp)
 target_link_libraries(test_xaudio2_guest PRIVATE xaudio2_9)
 blackwall_add_test(test_xaudio2_effects tests/test_xaudio2_effects.cpp)
 target_link_libraries(test_xaudio2_effects PRIVATE xaudio2_9)
+# Issue #641: WAVE_FORMAT_EXTENSIBLE on the flat XAudio2 exports. The shim is
+# device-free and deterministic, so the target is audited to the cpu lane.
+blackwall_add_test(test_xaudio2_extensible tests/test_xaudio2_extensible.cpp)
+target_link_libraries(test_xaudio2_extensible PRIVATE xaudio2_9)
+set_tests_properties(test_xaudio2_extensible PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_bink2_bitstream tests/test_bink2_bitstream.cpp)
 target_link_libraries(test_bink2_bitstream PRIVATE Bink2Scarlett)
 if(WIN32)
