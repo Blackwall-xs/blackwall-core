@@ -150,9 +150,9 @@ set the working directory to the package folder instead and booted with no
 mapping, and a title that opened its own package path through `G:` read the
 unrelated host volume. The runner now prints one named `[Blackwall][vfs]` line
 for the collision (`letter-busy-foreign-volume`, `letter-busy-own-mapping`,
-`letter-busy-stale-mapping`), maps the first free letter above the preference and
-publishes that letter, or refuses to boot with `--require-drive`. `G:` stays the
-default preference and a host with `G:` free behaves as before. The driver letter
+`letter-busy-stale-mapping`), maps the first free letter above the preference, publishes that chosen letter in
+`BLACKWALL_PACKAGE_DRIVE`, or refuses to boot with `--require-drive`. `G:` stays the
+default preference and a host with `G:` free behaves as before. The drive letter
 can be changed with `--package-drive <letter>`, `BLACKWALL_PACKAGE_DRIVE` or the
 profile key `package_drive`. This change does not explain the trap recorded
 above.

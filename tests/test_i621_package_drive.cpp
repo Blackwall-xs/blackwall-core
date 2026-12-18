@@ -430,7 +430,11 @@ void TestSyntheticBootWithOccupiedPreference() {
     SX_REQUIRE(output.find("using " + std::string(1, record.chosen) + ":") != std::string::npos);
     SX_REQUIRE(output.find("package drive " + std::string(1, record.chosen) + ": mapped to ") !=
                std::string::npos);
-    // The resolved letter does not leak into the process environment.
+    // The environment the boot published carries the chosen letter (H: when
+    // only G: is occupied), not the occupied preference.
+    SX_REQUIRE(record.published == record.chosen);
+    // The published letter does not leak into the process environment after
+    // the boot returns.
     SX_REQUIRE(GetEnvironment(kPackageDriveEnv).empty());
 }
 

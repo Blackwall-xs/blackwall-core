@@ -359,10 +359,6 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
     const bool require_drive =
         config_.require_package_drive || profile.require_drive.value_or(false);
-    {
-        const char resolved_drive[2] = {requested_drive, 0};
-        set_env("BLACKWALL_PACKAGE_DRIVE", resolved_drive);
-    }
 
     struct VirtualDriveGuard {
         ~VirtualDriveGuard() { vfs::UnmapPackageDrive(); }
@@ -400,6 +396,19 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         const vfs::PackageDriveMapResult chosen_result{vfs::PackageDriveStatus::Mapped,
                                                        drive_selection.chosen};
         std::cout << vfs::FormatPackageDriveOutcomeLine(chosen_result, abs_pkg_dir) << std::endl;
+    }
+    // Issue #621 review: the published letter is the one the run actually
+    // mapped, so after a fallback a title or a child process reading
+    // BLACKWALL_PACKAGE_DRIVE sees the chosen letter and not the occupied
+    // preference. Nothing reads the variable between the resolution above and
+    // this point. A refused or unmapped run publishes nothing here; the
+    // boot-mode guard puts the caller's value back when the boot returns.
+    if (drive_mapped) {
+        const char chosen_drive[2] = {drive_selection.chosen, 0};
+        set_env("BLACKWALL_PACKAGE_DRIVE", chosen_drive);
+        const char* published = std::getenv("BLACKWALL_PACKAGE_DRIVE");
+        last_boot_package_drive_.published =
+            published != nullptr && published[0] != 0 ? published[0] : 0;
     }
 
     if (config_.max_frames > 0) {

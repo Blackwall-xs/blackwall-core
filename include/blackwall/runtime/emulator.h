@@ -28,6 +28,10 @@ struct PackageDriveBootRecord {
     bool mapped = false;
     vfs::PackageDriveStatus requested_status = vfs::PackageDriveStatus::InvalidLetter;
     vfs::PackageDriveStatus chosen_status = vfs::PackageDriveStatus::InvalidLetter;
+    // The letter BLACKWALL_PACKAGE_DRIVE carried when the boot published it
+    // (the chosen letter after a fallback), read back from the environment; 0
+    // when no letter was mapped and nothing was published.
+    char published = 0;
 };
 
 struct PackageInspectionReport {
