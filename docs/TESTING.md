@@ -42,8 +42,8 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `56d289fd` is **215**:
-211 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `348e3cd7` is **216**:
+212 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
 `test_i621_package_drive` from issue #621, `test_gameinput_readings` from
@@ -51,17 +51,20 @@ issue #632, `test_xaudio2_extensible` from issue #641, `test_virtual_query_cache
 from issue #683, `test_placed_shadow_slab_allocator` from issue #682,
 `test_streamed_buffer_range_pool` from issue #685,
 `test_x64_prologue_relocator` from issue #684, `test_mip_residency_guard`
-from issue #686 and `test_frame_stall_watchdog` from issue #617, so the merged tree baseline is 215/215 (215 Windows CTest targets: 211 `blackwall_add_test` names plus 4 literal `add_test(NAME ...)` blocks; 223 managed targets: 215 `win32`, 8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`).
+from issue #686, `test_frame_stall_watchdog` from issue #617 and
+`test_skip_contract` from issue #634, so the merged tree baseline is 216/216 (216 Windows CTest targets: 212 `blackwall_add_test` names plus 4 literal `add_test(NAME ...)` blocks; 224 managed targets: 216 `win32`, 8 `linux-safe`, 53 `cpu`, 171 `gpu`, 9 `vulkan`).
 Issue #637 extends `test_xmem_mapping` and adds no CTest target. Issue #653
 extends gate G4 and adds no CTest target.
 Issue #677 relabels `test_settings_catalog` from `win32;cpu` to `win32;gpu`,
 because it drives the runner and on Windows `blackwall --doctor --json` creates
 a D3D12 device, and adds no CTest target. Issue #691 extends
 `test_f80_hierarchical_writewatch` and adds no CTest target.
-The earlier `main` at `19eb0098` carried **214** Windows targets (210
-`blackwall_add_test` names plus the four literal blocks) and **222** managed
-targets (214 `win32`, 8 `linux-safe`, 51 `cpu`, 171 `gpu`, 9 `vulkan`);
-`main` at `d36205f9` carried **208** Windows targets (204
+The earlier `main` at `4fe96b88` carried **215** Windows targets (211
+`blackwall_add_test` names plus the four literal blocks) and **223** managed
+targets (215 `win32`, 8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`);
+`main` at `19eb0098` carried **214** Windows targets (210 `blackwall_add_test`
+names plus the four literal blocks) and **222** managed targets (214 `win32`,
+8 `linux-safe`, 51 `cpu`, 171 `gpu`, 9 `vulkan`); `main` at `d36205f9` carried **208** Windows targets (204
 `blackwall_add_test` names plus the four literal blocks) and **216** managed
 targets (208 `win32` plus the eight `linux-safe` hosts); `main` at `18e8022f`
 carried **207** Windows targets and **215** managed targets.
@@ -86,7 +89,30 @@ When the count differs from the CTest baseline in
 the tracker line to update, with the counted figure in the suggested `CTest baseline: **N/N**` replacement. G4 also checks the other current-state forms that state the same figure without that marker (issue #709): the `Test Baseline` line of [`AAA_READINESS.md`](AAA_READINESS.md), the snapshot line of [`HANDOFF.md`](HANDOFF.md) and the branch line of [`TIER3_PROGRESS.md`](TIER3_PROGRESS.md). The merged tree baseline and its Windows and managed profile must match the tracker and `CMakeLists.txt`; historical entries keep the count that was true at their own commit. The same counter supplies `test_count` when
 `tools/generate_status.py --build-dir` renders from a build tree; a render without
 a build tree still uses the tracker figure, so the generated artifacts quote the
-tracker baseline (215/215 on `main` at `56d289fd`).
+tracker baseline (216/216 on `main` at `348e3cd7`).
+
+### The CTest skip contract (issue #634)
+
+A test whose live half cannot run on the host reports it through
+`tests/skip_report.h`: it exits with code 77 and prints one machine-readable
+line `[blackwall-skip] test=<name> reason=<reason>`. Every target that can
+skip sets `SKIP_RETURN_CODE 77` in `CMakeLists.txt` (`test_bcpack_gpu`,
+`test_f70_validation_matrix`, `test_f70_torture_harness`,
+`test_rdna2_gpu_conformance`, `test_d3d12_pipeline_library`,
+`test_d3d12_xs_linkage`), so `ctest` lists it as Skipped, not Passed, and the
+suite still exits 0. A skipped part inside a test whose live half ran is
+recorded with `[blackwall-skip-part] ...` and closed with
+`[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
+(`win32;cpu`) pins the line format and the exit code path. On the default
+`BLACKWALL_PREFER_WARP=1` run 214 of the 216 Windows targets pass and
+`test_bcpack_gpu` and `test_d3d12_pipeline_library` are Skipped on the WARP
+software adapter; with
+`BLACKWALL_PREFER_WARP=0` the other five live-GPU targets run and pass on the
+hardware adapter while `test_bcpack_gpu` trips a pre-existing BC3 decode parity
+mismatch on the Radeon RX 6750 XT bring-up host, reproduced on the pre-change
+control. `python tools/generate_status.py --build-dir build` counts the skipped
+targets from the `[blackwall-skip]` line, and the tracker states the skip
+figure beside the baseline (`CTest skips on the default run (WARP preferred)`).
 
 ## 2. Running each label set locally
 

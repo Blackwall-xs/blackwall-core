@@ -108,7 +108,9 @@ MARKDOWN_EMPHASIS = re.compile(r"[*`]")
 # above requires, so a stale figure there passed G4. These forms are checked
 # against the tracker and the CMakeLists.txt target profile; historical entries
 # keep their own count and never use the current-state wording.
-CURRENT_TEST_BASELINE = re.compile(r"Test Baseline:\s*(\d+)/(\d+)\s+CTest tests passing")
+CURRENT_TEST_BASELINE = re.compile(
+    r"Test Baseline:\s*(\d+)/(\d+)\s+CTest (?:tests passing|targets)"
+)
 MERGED_TREE_BASELINE = re.compile(r"the merged tree baseline (?:is|of) (\d+)/(\d+)")
 MERGED_TREE_PROFILE = re.compile(
     r"the merged tree baseline is (\d+)/(\d+) \((\d+) Windows CTest targets: "
