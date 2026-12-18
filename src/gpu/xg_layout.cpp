@@ -1,4 +1,4 @@
-// Blackwall - Xbox texture memory layout (swizzled texel addressing).
+// Blackwall — Xbox texture memory layout (swizzled texel addressing).
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "blackwall/gpu/xg_layout.h"
 

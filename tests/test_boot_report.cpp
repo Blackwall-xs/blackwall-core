@@ -24,6 +24,7 @@
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/emulator.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -494,6 +495,9 @@ void TestCleanSyntheticBootThroughRunner() {
     }
     SX_REQUIRE(clean.exit_code == 0);
     SX_REQUIRE(Contains(clean.output, "Guest exited cleanly"));
+    // Issue #617: with BLACKWALL_FRAME_STALL_MS unset the watchdog is off and
+    // prints nothing.
+    SX_REQUIRE(!Contains(clean.output, "[Blackwall][frame-stall]"));
     const std::string text = ReadText(report_path);
     BootReport report;
     std::string error;
@@ -542,6 +546,58 @@ void TestCleanSyntheticBootThroughRunner() {
     SX_REQUIRE(missing.started);
     SX_REQUIRE(missing.exit_code == 1);
     SX_REQUIRE(Contains(missing.output, "--report needs a path"));
+    std::remove(log_path.c_str());
+}
+
+void TestFrameStallWatchdogThroughRunner() {
+    // Issue #617: a synthetic guest that presents one frame and then sleeps,
+    // booted in-process with the frame-stall switch armed, ends with the named
+    // report block, the report file, the stall exit code and a boot report
+    // whose exit class is `stall`.
+    const std::string report_path = TempPath("blackwall_boot_report_runner_stall.json");
+    const std::string stall_path = TempPath("blackwall_frame_stall_runner_report.txt");
+    const std::string log_path = TempPath("blackwall_boot_report_runner_stall.log");
+    std::remove(report_path.c_str());
+    std::remove(stall_path.c_str());
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "200");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "0");
+    _putenv_s("BLACKWALL_FRAME_STALL_REPORT", stall_path.c_str());
+    const ProcessResult stalled = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("stall_probe"), "--headless", "--warp", "--report", report_path},
+        log_path);
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_REPORT", "");
+    SX_REQUIRE(stalled.started);
+    SX_REQUIRE(stalled.exit_code ==
+               static_cast<unsigned long>(blackwall::runtime::kFrameStallExitCode));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] armed"));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] FRAME STALL"));
+    SX_REQUIRE(Contains(stalled.output, "frames_presented="));
+    SX_REQUIRE(Contains(stalled.output, "pipeline_compiles_in_flight="));
+    SX_REQUIRE(Contains(stalled.output, "shim_result_ring:"));
+    SX_REQUIRE(Contains(stalled.output, "thread_dump:"));
+
+    const std::string stall_text = ReadText(stall_path);
+    SX_REQUIRE(Contains(stall_text, "[Blackwall][frame-stall] FRAME STALL"));
+    SX_REQUIRE(Contains(stall_text, "[Blackwall][frame-stall] end"));
+    SX_REQUIRE(!Contains(stall_text, BLACKWALL_BINARY_DIR));
+    SX_REQUIRE(!Contains(stall_text, "stall_probe"));
+    SX_REQUIRE(!Contains(stall_text, ":\\"));
+    std::remove(stall_path.c_str());
+
+    const std::string text = ReadText(report_path);
+    BootReport report;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+    SX_REQUIRE(report.exit_class == BootExitClass::Stall);
+    SX_REQUIRE(Contains(text, "\"exit_class\": \"stall\""));
+    SX_REQUIRE(report.frames.presented >= 1);
+    SX_REQUIRE(!report.device_lost);
+    SX_REQUIRE(!Contains(text, "stall_probe"));
+    SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+    std::remove(report_path.c_str());
     std::remove(log_path.c_str());
 }
 
@@ -615,6 +671,7 @@ int main() {
     TestUnwritablePathKeepsBootResult();
     TestBootErrorReportCarriesRequestedSwitches();
     TestCleanSyntheticBootThroughRunner();
+    TestFrameStallWatchdogThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");

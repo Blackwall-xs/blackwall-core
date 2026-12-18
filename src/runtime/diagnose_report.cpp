@@ -3,8 +3,10 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/frame_stall_watchdog.h"
 
 #include <algorithm>
 #include <cctype>
@@ -584,6 +586,16 @@ void BuildFindings(DiagnoseReport* report) {
         finding.detail = Trim(detail);
         findings.push_back(std::move(finding));
     }
+    if (report->boot_exit_class == "stall") {
+        Finding finding;
+        finding.kind = "stall";
+        finding.score = 900;
+        finding.title = "frame stall watchdog exit";
+        finding.detail = "the run wrote the frame-stall report and exited with code " +
+                         std::to_string(runtime::kFrameStallExitCode) +
+                         " (exit class stall)";
+        findings.push_back(std::move(finding));
+    }
     for (const RefusalClass& refusal : report->refusals) {
         Finding finding;
         finding.kind = "refusal";
@@ -646,6 +658,9 @@ std::string BuildVerdict(const DiagnoseReport& report) {
             << report.boot.wall_ms << " ms.";
     } else {
         out << "The boot could not be started.";
+    }
+    if (report.boot_exit_class == "stall") {
+        out << " The frame stall watchdog ended the run (exit class stall).";
     }
     if (report.fault.present) {
         out << " It terminated in " << ExceptionName(report.fault.code);
@@ -776,6 +791,17 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
     DiagnoseReport report;
     report.package = options.package;
     report.boot = outcome;
+    // Issue #617: only a frame-stall exit names an exit class, so the JSON and
+    // Markdown of every other run stay byte-identical to the pre-#617 report.
+    // The class is emitted only while BLACKWALL_FRAME_STALL_MS is armed, the
+    // same gate the boot report applies to a child exit code 86; a host's own
+    // exit 86 with the switch off stays a plain non-zero exit.
+    if (outcome.ran && !outcome.timed_out &&
+        runtime::BootExitClassForProcessExit(outcome.timed_out, outcome.exit_code,
+                                             runtime::FrameStallWantedByEnvironment()) ==
+            runtime::BootExitClass::Stall) {
+        report.boot_exit_class = runtime::BootExitClassName(runtime::BootExitClass::Stall);
+    }
     report.artifacts = artifacts;
     report.crash_evidence = ParseCrashEvidence(artifacts.crash_evidence);
 
@@ -918,6 +944,11 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     boot.Set("ran", Json::MakeBool(report.boot.ran));
     boot.Set("timed_out", Json::MakeBool(report.boot.timed_out));
     boot.Set("exit_code", Json::MakeNumber(static_cast<double>(report.boot.exit_code)));
+    // Issue #617: the key is emitted only for a stall exit, so a non-stall
+    // diagnose JSON is byte-identical to the one before the watchdog existed.
+    if (!report.boot_exit_class.empty()) {
+        boot.Set("exit_class", Json::MakeString(report.boot_exit_class));
+    }
     boot.Set("wall_ms", Json::MakeNumber(static_cast<double>(report.boot.wall_ms)));
     boot.Set("log_path", Json::MakeString(report.boot.log_path));
     root.Set("boot", std::move(boot));
@@ -1046,6 +1077,9 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
     out << "- Boot: " << (report.boot.ran ? "ran" : "not started");
     if (report.boot.timed_out) out << ", timed out";
     else if (report.boot.ran) out << ", exit code " << report.boot.exit_code;
+    // Issue #617: appended only for a stall exit (empty for every other run),
+    // so non-stall Markdown is byte-identical to the pre-#617 report.
+    if (!report.boot_exit_class.empty()) out << ", exit class " << report.boot_exit_class;
     out << ", " << report.boot.wall_ms << " ms\n";
     if (!report.boot.log_path.empty()) out << "- Log: `" << report.boot.log_path << "`\n";
     out << "- Artifacts: " << report.artifacts.dxil_modules << " DXIL module(s), "

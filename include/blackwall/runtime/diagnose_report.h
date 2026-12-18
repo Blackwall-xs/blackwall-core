@@ -137,6 +137,10 @@ struct Finding {
 struct DiagnoseReport {
     std::string package;
     BootOutcome boot;
+    // Issue #617: the boot's exit class from the bounded outcome's exit code
+    // (`clean`, `guest-fault`, ..., `stall`); a frame-stall exit names `stall`
+    // and adds a ranked finding.
+    std::string boot_exit_class;
     ArtifactSummary artifacts;
     // The runner's periodic pipeline-cache totals line (a snapshot every 256
     // records, not the final tally), when it printed one.

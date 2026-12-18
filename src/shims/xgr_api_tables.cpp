@@ -1,4 +1,4 @@
-// Blackwall - xgameruntime QueryApiImpl tables.
+// Blackwall — xgameruntime QueryApiImpl tables.
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Slot layouts were read from the console runtime: each table is IUnknown
@@ -1608,7 +1608,7 @@ const std::array<Slot, kNetworkSlots> kNetworkVtbl = {
 };
 
 // ===========================================================================
-// XStore ({0DD112AC}) - offline licensed title, 0 DLC/consumables
+// XStore ({0DD112AC}) — offline licensed title, 0 DLC/consumables
 // ===========================================================================
 struct XStoreGameLicense {
     char skuStoreId[18];
@@ -1764,7 +1764,7 @@ std::array<Slot, 77> BuildStoreVtbl() {
 const std::array<Slot, 77> kStoreVtbl = BuildStoreVtbl();
 
 // ===========================================================================
-// XGameUI ({DFCD4649}) - offline system dialogs
+// XGameUI ({DFCD4649}) — offline system dialogs
 // ===========================================================================
 XGameResult BLACKWALL_GDK_CALLBACK GameUiProfileCardAsync(void*, XAsyncBlock* async, XUserHandle, uint64_t) {
     if (!async) return XGR_E_INVALIDARG;
@@ -1815,7 +1815,7 @@ std::array<Slot, 20> BuildGameUiVtbl() {
 const std::array<Slot, 20> kGameUiVtbl = BuildGameUiVtbl();
 
 // ===========================================================================
-// XPersistentLocalStorage ({F4FAF4D4}) - local persistent scratch dir
+// XPersistentLocalStorage ({F4FAF4D4}) — local persistent scratch dir
 // ===========================================================================
 struct XPersistentLocalStorageSpaceInfo {
     uint64_t availableFreeBytes;
@@ -1963,7 +1963,7 @@ const Slot kCaptureVtbl[6] = {
 };
 
 // ===========================================================================
-// XSpeechSynthesizer ({3E241977}) - offline silent PCM stream
+// XSpeechSynthesizer ({3E241977}) — offline silent PCM stream
 // ===========================================================================
 XGameResult BLACKWALL_GDK_CALLBACK SpeechEnumerateVoices(void*, void*, void*) { return XGR_S_OK; }
 XGameResult BLACKWALL_GDK_CALLBACK SpeechCreate(void*, void** out_handle) {

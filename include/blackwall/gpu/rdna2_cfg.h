@@ -81,7 +81,7 @@ struct ControlFlow {
 
 /// Structures a program's control-flow graph: its dominators, its natural
 /// loops and how those loops nest.  Returns a `ShaderError` with a readable
-/// message for a graph that cannot be lowered faithfully - one that leaves the
+/// message for a graph that cannot be lowered faithfully — one that leaves the
 /// program through an indirect branch with no bounded target set (`s_setpc_b64`
 /// whose destinations are not statically known).  An irreducible graph is
 /// structured rather than refused: the IR builder already duplicated its cycles
