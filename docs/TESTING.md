@@ -42,15 +42,16 @@ The rules, checked by `python tools/check_gates.py` (G6) and by
   and the labels in the same pull request.
 
 Adding a non-Windows host target adds a `linux-safe` target and does not change
-the Windows baseline. The Windows baseline on `main` at `18e8022f` is **207**:
-203 `blackwall_add_test` names plus the four literal `add_test` runner blocks
+the Windows baseline. The Windows baseline on `main` at `d36205f9` is **208**:
+204 `blackwall_add_test` names plus the four literal `add_test` runner blocks
 (`test_boot_hello_scarlett`, `test_warm_pipeline_cache`,
 `test_boot_rt_showcase`, `test_boot_default_interactive`), including
-`test_i621_package_drive` from issue #621. The merged tree of the issue #632
-branch is **208** (204 `blackwall_add_test` names plus the four literal blocks),
-and the contract audits **216** managed targets there (208 `win32`, 8 `linux-safe`,
-46 `cpu`, 170 `gpu`, 9 `vulkan`); `main` at `18e8022f` carries **215** (207
-`win32` plus the eight `linux-safe` hosts).
+`test_i621_package_drive` from issue #621 and `test_gameinput_readings` from
+issue #632. The contract audits **216** managed targets there (208 `win32`,
+8 `linux-safe`, 46 `cpu`, 170 `gpu`, 9 `vulkan`). The earlier `main` at
+`18e8022f` carried **207** Windows targets (203 `blackwall_add_test` names plus
+the four literal blocks) and **215** managed targets (207 `win32` plus the eight
+`linux-safe` hosts).
 
 Run the audit alone with:
 
@@ -58,6 +59,21 @@ Run the audit alone with:
 python tools/check_gates.py G6
 python tools/check_test_labels.py
 ```
+
+### The G4 registered-target count (issue #653)
+
+Gate G4 also recomputes the registered CTest target count from `CMakeLists.txt`
+without a CMake configure. The accounting rule is one target per unique
+`blackwall_add_test(<name> ...)` name plus every literal `add_test(NAME <name> ...)`
+line, indented or not, that does not carry the `linux-safe` label. The helper's own
+`add_test(NAME ${name} ...)` template line is not a target, and the eight
+`linux-safe` host targets are managed separately by the label contract above.
+When the count differs from the CTest baseline in
+[`TIER3_PROGRESS.md`](TIER3_PROGRESS.md), G4 fails with both numbers and names
+the tracker line to update. The same counter supplies `test_count` when
+`tools/generate_status.py --build-dir` renders from a build tree; a render without
+a build tree still uses the tracker figure, so the generated artifacts quote the
+tracker baseline (208/208 on `main` at `d36205f9`).
 
 ## 2. Running each label set locally
 
@@ -140,7 +156,7 @@ pull request:
 
 | Job | Runner | What it runs |
 | :--- | :--- | :--- |
-| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
+| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G6, including the G4 registered-target count and the label audit) and the Python unit tests, including `tests/test_test_labels.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
 | `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux. |

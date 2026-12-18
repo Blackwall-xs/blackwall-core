@@ -289,8 +289,9 @@ python -m unittest tests/test_test_labels.py
 ```
 
 `tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
-script syntax, G4 status artifacts, G5 asset policy and G6 CTest labels, and
-exits 0 only when all of them pass. It also accepts gate IDs as arguments to run a selection, for
+script syntax, G4 status artifacts and quoted current-state figures (including
+the CMake-registered CTest target count against the tracker baseline), G5 asset
+policy and G6 CTest labels, and exits 0 only when all of them pass. It also accepts gate IDs as arguments to run a selection, for
 example `python tools/check_gates.py G1 G2 G3 G4`. The unit tests cover the gate
 scripts themselves, use only the standard library and mutate no tracked file.
 On a Linux host where the interpreter is named `python3`, use `python3` in the
@@ -356,7 +357,10 @@ which is what the `build-and-test` job runs after `ctest -L cpu`. `vulkan` is
 the Vulkan-focused Windows targets and `win32` is the whole Windows suite.
 
 Run the audit alone with `python tools/check_gates.py G6` or
-`python tools/check_test_labels.py`.
+`python tools/check_test_labels.py`. Gate G4 separately recomputes the
+registered Windows CTest target count in `CMakeLists.txt` against the same
+baseline (issue #653), with the accounting rule stated in
+[`docs/TESTING.md`](docs/TESTING.md).
 
 ### Linux host targets
 
