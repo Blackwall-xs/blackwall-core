@@ -156,7 +156,8 @@ repository is public, so no invitation is needed.
    `Gates G1-G4`, the required check context; G1-G6 checks on `ubuntu-latest`),
    `build-and-test` (the Release configure, build and full `ctest` run above on
    `windows-latest`, `ctest -L cpu` then `ctest -L gpu`), `stage4-bench` (display
-   name `Stage 4 bench report`), `cpu-shader-linux` (the RDNA2 CPU host tests),
+   name `Stage 4 bench report`, the warm, cold cache and 30 fps tier bench runs
+   with their performance gate), `cpu-shader-linux` (the RDNA2 CPU host tests),
    `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and
    `vulkan-portable-linux` (the portable Vulkan host tests with no display). Two
    optional hardware GPU lanes, `live-gpu-windows` and `live-vulkan-linux`, run
@@ -234,9 +235,13 @@ compile clean at `/W4` (MSVC) and `-Wall -Wextra` (GCC/Clang).
 `./build/blackwall_bench` is the M1 measurement harness: it runs the synthetic
 frame loop once per adapter the host offers and prints the per-title report of
 frame time, page-op cost, bytes copied per frame and the integrated-against-
-discrete comparison (`--json PATH` stores the same numbers). It takes no title
-and no game data; the measured quantities, the arms and the honest limits are
-in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+discrete comparison (`--json PATH` stores the same numbers). `--cache-mode
+cold|warm` selects a cleared or warmed translation cache and `--budget-tier
+30fps|60fps` judges the run against a generic performance budget tier; the
+`stage4-bench` CI job runs the default warm, cold cache and 30 fps invocations
+and gates all three reports (docs/BENCHMARKS.md sections 6.5 and 6.6). It takes
+no title and no game data; the measured quantities, the arms and the honest
+limits are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Repository gates
 
