@@ -2625,15 +2625,66 @@ bool TranslateMirroredDescriptorHandle(D3D12_CPU_DESCRIPTOR_HANDLE& handle,
 }
 
 // Issue #583: records a completed descriptor write into a mirrored heap: the
-// dirty mark and the slot's kind in the mirror's side table.
+// dirty mark and the slot's kind in the mirror's side table. Issue #647: a view
+// that names a resource also records its opaque token, so the resource's
+// destroy can mark the slot stale and the next execute-time sync copies it
+// again. The binding records the same UAV form the kind side table holds, so
+// one write records one kind update.
 void NoteMirroredSlotWrite(XboxD3D12DescriptorHeapProxy* heap, uint32_t console_slot,
-                           blackwall::gpu::DescriptorSlotKind kind) {
+                           blackwall::gpu::DescriptorSlotKind kind,
+                           uint64_t resource_token = blackwall::gpu::kNoKeptDescriptorResource) {
     if (heap == nullptr || heap->mirror == nullptr ||
         console_slot == blackwall::gpu::kInvalidDescriptorSlot) {
         return;
     }
     heap->mirror->CommitWrite(console_slot);
     heap->mirror->NoteSlotKind(console_slot, kind);
+    if (resource_token != blackwall::gpu::kNoKeptDescriptorResource) {
+        heap->mirror->NoteBinding(console_slot, resource_token,
+                                  blackwall::gpu::DescriptorUavKindOfSlotKind(kind));
+    }
+}
+
+// Issue #647: a resource was released, so every mirrored slot that still named
+// it is marked stale and the next execute-time sync copies it again.
+void MarkMirroredResourceStale(uint64_t resource_token) {
+    if (resource_token == blackwall::gpu::kNoKeptDescriptorResource) return;
+    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (heap != nullptr && heap->mirror != nullptr) {
+            heap->mirror->MarkResourceStale(resource_token);
+        }
+    }
+}
+
+// Issue #647: the one re-sync an execute call runs, before any list of the
+// submission is executed. Each mirrored heap drains its dirty bitset once and
+// the slots whose generation changed since the last sync are copied from their
+// write twin into their read view, one descriptor at a time. A heap whose
+// mirror is not built with twins is skipped, so an unarmed run behaves as it
+// did before, and a sync refused because another was already in progress is
+// counted by the mirror.
+void SyncMirroredHeapsBeforeExecute() {
+    if (g_heap_proxy_count.load(std::memory_order_acquire) == 0) return;
+    std::lock_guard<std::mutex> lock(g_heap_proxies_mutex);
+    for (XboxD3D12DescriptorHeapProxy* heap : g_heap_proxies) {
+        if (heap == nullptr || heap->mirror == nullptr || !heap->mirror->twin_slots() ||
+            heap->native_device == nullptr || heap->increment == 0) {
+            continue;
+        }
+        const blackwall::gpu::DescriptorMirrorSyncPass pass = heap->mirror->SyncBeforeExecute();
+        if (pass.refused || pass.slots.empty()) continue;
+        const auto heap_type = static_cast<D3D12_DESCRIPTOR_HEAP_TYPE>(heap->orig_desc.Type);
+        for (const blackwall::gpu::DescriptorMirrorSync& entry : pass.slots) {
+            if (entry.read_slot == entry.twin_slot) continue;
+            D3D12_CPU_DESCRIPTOR_HANDLE dst = heap->cpu_start;
+            dst.ptr += static_cast<SIZE_T>(entry.read_slot) * heap->increment;
+            D3D12_CPU_DESCRIPTOR_HANDLE src = heap->cpu_start;
+            src.ptr += static_cast<SIZE_T>(entry.twin_slot) * heap->increment;
+            heap->native_device->CopyDescriptorsSimple(1, dst, src, heap_type);
+        }
+    }
 }
 #endif  // _WIN32
 
@@ -8341,6 +8392,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         if (blackwall::gpu::state::StateShadowWiringEnabled()) {
             ForgetViewResourceSerial(obj->state_shadow_serial);
         }
+        // Issue #647: a mirrored slot that still views this resource is marked
+        // stale, so the next execute-time sync copies it again.
+        MarkMirroredResourceStale(reinterpret_cast<uint64_t>(obj));
         if (obj->pc_res) obj->pc_res->Release();
         // The backing goes back to the title's allocator once the host resource
         // is gone, so nothing under it is touched again.
@@ -12644,6 +12698,11 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     // ring, which is the record of what the device was last asked to run.
     if (DeviceRemovedFor(obj->pc_device, obj->owner_tdr)) return 0;
     if (obj->owner_tdr) obj->owner_tdr->RecordSubmit();
+    // Issue #647: one re-sync of every mirrored heap, once per submission and
+    // before any list of it is submitted: the title's writes landed in the
+    // write twins, and only the slots whose generation changed are copied into
+    // the read views the submitted lists name.
+    SyncMirroredHeapsBeforeExecute();
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
     // Stage F78: the closed pass intervals the submitted lists bracketed are
     // adopted once this submission is on the queue, and the queue's timestamp
@@ -15898,8 +15957,14 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateDescriptorHeap(
                                 proxy->increment, heap_plan.host_descriptors);
         // The pool is the host slots before the null bank; the console keeps
         // every slot it asked for and the mirror decides where each one lives.
+        // Issue #647: with the mirror switch armed the pool is split into read
+        // slots and write twins, so a title write never changes a read view a
+        // submitted list still names and one sync before each execute copies
+        // only the slots that changed. With the switch off the mirror behaves
+        // as it did before.
         proxy->mirror = std::make_unique<blackwall::gpu::DescriptorMirror>(
-            guest_desc->NumDescriptors, heap_plan.pool_slots);
+            guest_desc->NumDescriptors, heap_plan.pool_slots,
+            blackwall::gpu::kDescriptorMirrorShardCount, DescriptorMirrorArmed());
     }
     // Every heap proxy is registered, mirrored or not: the handle checks below
     // need the direct-index heaps too, to tell a real host descriptor slot from
@@ -18040,9 +18105,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateShaderResourceView(
         }
         // Issue #583: the slot is recorded only after a view was written into
         // it; the F71 refusal above returns before this and leaves the side
-        // table untouched for the slot the write did not replace.
+        // table untouched for the slot the write did not replace. Issue #647:
+        // the resource the view names is recorded with it, so its destroy
+        // marks this slot stale.
         NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
-                              blackwall::gpu::DescriptorSlotKind::ShaderResource);
+                              blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                              static_cast<uint64_t>(pResource));
     }
 #endif
     return 0;
@@ -18081,7 +18149,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateUnorderedAccessView(
             const uint32_t uav_dimension =
                 uav_buffer ? static_cast<uint32_t>(D3D12XBOX_CONSOLE_VIEW_BUFFER) : 0xFFFFFFFFu;
             NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
-                                  UavSlotKindOfFormat(uav_format, uav_stride, uav_dimension));
+                                  UavSlotKindOfFormat(uav_format, uav_stride, uav_dimension),
+                                  static_cast<uint64_t>(pResource));
         }
         // The same null-view rule the SRV path runs, through the one shared
         // classifier: a live, fully typed UAV description over a null
@@ -24944,6 +25013,9 @@ int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     out_stats->DelayedRecycles = counters.delayed_recycles;
     out_stats->KindUpdates = counters.kind_updates;
     out_stats->KindClears = counters.kind_clears;
+    out_stats->SyncedSlots = counters.synced_slots;
+    out_stats->RefusedDoubleSync = counters.refused_double_sync;
+    out_stats->StaleMarks = counters.stale_marks;
     return 0;
 #else
     return -3;

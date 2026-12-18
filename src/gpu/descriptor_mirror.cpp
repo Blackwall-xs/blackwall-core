@@ -381,9 +381,15 @@ std::vector<uint32_t> DescriptorDirtyBitset::DrainSlots() {
 // ---------------------------------------------------------------------------
 
 DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
-                                   uint32_t shard_count)
+                                   uint32_t shard_count, bool twin_slots)
     : console_slots_(console_slots), host_slots_(host_slots) {
     shard_count_ = shard_count == 0 ? 1u : std::min(shard_count, 4096u);
+    // Issue #647: a twin pool splits its host slots into a read half and a
+    // write half at one fixed offset, so the twin of read slot `i` is
+    // `i + twin_offset_` in the same pool. A pool of fewer than two slots cannot
+    // form a pair and stays untwinned.
+    twin_offset_ = (twin_slots && host_slots_ >= 2u) ? host_slots_ / 2u : 0u;
+    const uint32_t pairs = pair_slots();
 
     mapping_ = std::make_unique<std::atomic<uint32_t>[]>(console_slots_ == 0 ? 1u : console_slots_);
     for (uint32_t i = 0; i < console_slots_; ++i) {
@@ -397,6 +403,12 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
         std::make_unique<std::atomic<uint8_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     slot_fence_ =
         std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
+    slot_twin_ =
+        std::make_unique<std::atomic<uint32_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
+    slot_generation_ =
+        std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
+    slot_synced_ =
+        std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     for (uint32_t i = 0; i < host_slots_; ++i) {
         owner_[i].store(0, std::memory_order_relaxed);
         pins_[i].store(0, std::memory_order_relaxed);
@@ -404,17 +416,23 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
         slot_kind_[i].store(static_cast<uint8_t>(DescriptorSlotKind::Unknown),
                             std::memory_order_relaxed);
         slot_fence_[i].store(0, std::memory_order_relaxed);
+        // A read slot names its twin at the fixed offset; a slot outside the
+        // read half, and every slot of an untwinned pool, is its own twin.
+        const uint32_t twin = i < twin_offset_ ? i + twin_offset_ : i;
+        slot_twin_[i].store(twin, std::memory_order_relaxed);
+        slot_generation_[i].store(0, std::memory_order_relaxed);
+        slot_synced_[i].store(0, std::memory_order_relaxed);
     }
 
     dirty_.Resize(console_slots_);
 
     const uint32_t per_shard =
-        (host_slots_ + shard_count_ - 1u) / shard_count_;
+        (pairs + shard_count_ - 1u) / shard_count_;
     uint32_t first = 0;
-    for (uint32_t s = 0; s < shard_count_ && first < host_slots_; ++s) {
+    for (uint32_t s = 0; s < shard_count_ && first < pairs; ++s) {
         auto shard = std::make_unique<Shard>();
         shard->first = first;
-        shard->count = std::min(per_shard, host_slots_ - first);
+        shard->count = std::min(per_shard, pairs - first);
         shard->used_words = (shard->count + kBitsPerWord - 1u) / kBitsPerWord;
         shard->used = std::make_unique<std::atomic<uint64_t>[]>(
             shard->used_words == 0 ? 1u : shard->used_words);
@@ -526,6 +544,10 @@ void DescriptorMirror::ReleaseLocked(Shard& shard, uint32_t host_slot, bool clea
     if (slot_fence_[host_slot].exchange(0, std::memory_order_acq_rel) != 0) {
         slots_retired_.fetch_add(1, std::memory_order_relaxed);
     }
+    // Issue #647: a recycled pair starts a new life unsynced, so the first write
+    // into its new console slot is generation 1 and the next sync copies it.
+    slot_generation_[host_slot].store(0, std::memory_order_release);
+    slot_synced_[host_slot].store(0, std::memory_order_release);
     const uint32_t owner = owner_[host_slot].exchange(0, std::memory_order_acq_rel);
     if (owner != 0) {
         const uint32_t console_slot = owner - 1u;
@@ -554,10 +576,14 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
         exhaustions_.fetch_add(1, std::memory_order_relaxed);
         return target;
     }
-    // The lock-free path: a resident slot is answered by one load.
+    // The lock-free path: a resident slot is answered by one load. Issue #647:
+    // the answer is the pair's write twin, never its read slot, so a write
+    // cannot land on the read view a submitted list still names.
     const uint32_t resident = mapping_[console_slot].load(std::memory_order_acquire);
     if (resident != 0) {
-        target.host_slot = resident - 1u;
+        const uint32_t read_slot = resident - 1u;
+        target.host_slot = TwinOfHostSlot(read_slot);
+        target.read_slot = read_slot;
         target.resident = true;
         writes_.fetch_add(1, std::memory_order_relaxed);
         return target;
@@ -570,7 +596,9 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
         // waited for the shard.
         const uint32_t again = mapping_[console_slot].load(std::memory_order_acquire);
         if (again != 0) {
-            target.host_slot = again - 1u;
+            const uint32_t read_slot = again - 1u;
+            target.host_slot = TwinOfHostSlot(read_slot);
+            target.read_slot = read_slot;
             target.resident = true;
             writes_.fetch_add(1, std::memory_order_relaxed);
             return target;
@@ -580,7 +608,8 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
             return target;  // exhaustions_ already counted
         }
         mapping_[console_slot].store(host_slot + 1u, std::memory_order_release);
-        target.host_slot = host_slot;
+        target.read_slot = host_slot;
+        target.host_slot = TwinOfHostSlot(host_slot);
     }
     {
         std::lock_guard<std::mutex> guard(clear_mutex_);
@@ -592,9 +621,124 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
 
 void DescriptorMirror::CommitWrite(uint32_t console_slot) {
     if (console_slot >= console_slots_) return;
-    if (mapping_[console_slot].load(std::memory_order_acquire) == 0) return;
+    const uint32_t mapped = mapping_[console_slot].load(std::memory_order_acquire);
+    if (mapped == 0) return;
+    // Issue #647: a committed write bumps the pair's generation, which is the
+    // value the execute-time sync compares against the generation last synced
+    // into the read view.
+    const uint32_t read_slot = mapped - 1u;
+    if (read_slot < pair_slots()) {
+        slot_generation_[read_slot].fetch_add(1, std::memory_order_acq_rel);
+    }
     dirty_.Mark(console_slot);
     marks_.fetch_add(1, std::memory_order_relaxed);
+}
+
+uint32_t DescriptorMirror::TwinOfHostSlot(uint32_t host_slot) const noexcept {
+    if (host_slot >= host_slots_) return host_slot;
+    return slot_twin_[host_slot].load(std::memory_order_relaxed);
+}
+
+uint32_t DescriptorMirror::ReadSlotOf(uint32_t console_slot) const noexcept {
+    if (console_slot >= console_slots_) return kInvalidDescriptorSlot;
+    const uint32_t mapped = mapping_[console_slot].load(std::memory_order_acquire);
+    if (mapped == 0) return kInvalidDescriptorSlot;
+    const uint32_t read_slot = mapped - 1u;
+    return read_slot < pair_slots() ? read_slot : kInvalidDescriptorSlot;
+}
+
+uint32_t DescriptorMirror::TwinSlot(uint32_t console_slot) const noexcept {
+    const uint32_t read_slot = ReadSlotOf(console_slot);
+    if (read_slot == kInvalidDescriptorSlot) return kInvalidDescriptorSlot;
+    return TwinOfHostSlot(read_slot);
+}
+
+uint64_t DescriptorMirror::SlotGeneration(uint32_t console_slot) const noexcept {
+    const uint32_t read_slot = ReadSlotOf(console_slot);
+    if (read_slot == kInvalidDescriptorSlot) return 0;
+    return slot_generation_[read_slot].load(std::memory_order_acquire);
+}
+
+uint64_t DescriptorMirror::LastSyncedGeneration(uint32_t console_slot) const noexcept {
+    const uint32_t read_slot = ReadSlotOf(console_slot);
+    if (read_slot == kInvalidDescriptorSlot) return 0;
+    return slot_synced_[read_slot].load(std::memory_order_acquire);
+}
+
+bool DescriptorMirror::SlotStale(uint32_t console_slot) const noexcept {
+    const uint32_t read_slot = ReadSlotOf(console_slot);
+    if (read_slot == kInvalidDescriptorSlot) return false;
+    const uint64_t generation = slot_generation_[read_slot].load(std::memory_order_acquire);
+    return generation != 0 &&
+           generation != slot_synced_[read_slot].load(std::memory_order_acquire);
+}
+
+uint32_t DescriptorMirror::MarkResourceStale(uint64_t resource_token) {
+    if (resource_token == kNoKeptDescriptorResource) return 0;
+    // Nothing resident names a resource, so there is nothing a destroy could
+    // make stale: answer at once instead of walking the pool.
+    if (token_slots_.load(std::memory_order_acquire) == 0) return 0;
+    const uint32_t pairs = pair_slots();
+    uint32_t marked = 0;
+    for (uint32_t read_slot = 0; read_slot < pairs; ++read_slot) {
+        if (slot_resource_[read_slot].load(std::memory_order_acquire) != resource_token) {
+            continue;
+        }
+        // A destroy makes the slot stale by bumping its generation and marking
+        // it dirty, so the next sync compares it changed and copies it again.
+        slot_generation_[read_slot].fetch_add(1, std::memory_order_acq_rel);
+        const uint32_t owner = owner_[read_slot].load(std::memory_order_acquire);
+        if (owner != 0 && owner - 1u < console_slots_) dirty_.Mark(owner - 1u);
+        ++marked;
+    }
+    if (marked != 0) stale_marks_.fetch_add(marked, std::memory_order_relaxed);
+    return marked;
+}
+
+bool DescriptorMirror::TryBeginSync() {
+    if (sync_mutex_.try_lock()) return true;
+    refused_double_sync_.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+void DescriptorMirror::EndSync() { sync_mutex_.unlock(); }
+
+DescriptorMirrorSyncPass DescriptorMirror::SyncBeforeExecute() {
+    DescriptorMirrorSyncPass pass;
+    if (!TryBeginSync()) {
+        pass.refused = true;
+        return pass;
+    }
+    // One sync at a time: the gate is released on every exit from here.
+    struct SyncGateRelease {
+        DescriptorMirror* mirror;
+        ~SyncGateRelease() { mirror->EndSync(); }
+    } release{this};
+    // Drain the dirty bitset once. A write that lands during the drain is in
+    // this drain or the next one, never in neither.
+    const std::vector<uint32_t> drained = dirty_.DrainSlots();
+    pass.drained = static_cast<uint32_t>(drained.size());
+    for (uint32_t console_slot : drained) {
+        if (console_slot >= console_slots_) continue;
+        const uint32_t read_slot = ReadSlotOf(console_slot);
+        if (read_slot == kInvalidDescriptorSlot) continue;
+        const uint64_t generation = slot_generation_[read_slot].load(std::memory_order_acquire);
+        if (generation == 0) continue;
+        // The write-watch compare: a slot already synced at this generation is
+        // not copied again, so the pass carries only the slots that changed.
+        if (generation == slot_synced_[read_slot].load(std::memory_order_acquire)) continue;
+        DescriptorMirrorSync entry;
+        entry.console_slot = console_slot;
+        entry.read_slot = read_slot;
+        entry.twin_slot = TwinOfHostSlot(read_slot);
+        entry.generation = generation;
+        pass.slots.push_back(entry);
+        slot_synced_[read_slot].store(generation, std::memory_order_release);
+    }
+    if (!pass.slots.empty()) {
+        synced_slots_.fetch_add(pass.slots.size(), std::memory_order_relaxed);
+    }
+    return pass;
 }
 
 bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& host_base) {
@@ -744,6 +888,14 @@ void DescriptorMirror::NoteBinding(uint32_t console_slot, uint64_t resource_toke
     if (host_slot >= host_slots_) return;
     const uint64_t previous =
         slot_resource_[host_slot].exchange(resource_token, std::memory_order_acq_rel);
+    // Issue #647: keep the count of resident slots that hold a token, so a
+    // resource destroy with nothing to mark does not walk the pool.
+    if (previous == kNoKeptDescriptorResource && resource_token != kNoKeptDescriptorResource) {
+        token_slots_.fetch_add(1, std::memory_order_relaxed);
+    } else if (previous != kNoKeptDescriptorResource &&
+               resource_token == kNoKeptDescriptorResource) {
+        token_slots_.fetch_sub(1, std::memory_order_relaxed);
+    }
     if (previous != kNoKeptDescriptorResource && previous != resource_token) {
         std::lock_guard<std::mutex> lock(released_mutex_);
         released_resources_.push_back(previous);
@@ -840,7 +992,10 @@ std::vector<uint64_t> DescriptorMirror::TakeAllResourceTokens() {
     for (uint32_t i = 0; i < host_slots_; ++i) {
         const uint64_t token = slot_resource_[i].exchange(
             kNoKeptDescriptorResource, std::memory_order_acq_rel);
-        if (token != kNoKeptDescriptorResource) out.push_back(token);
+        if (token != kNoKeptDescriptorResource) {
+            out.push_back(token);
+            token_slots_.fetch_sub(1, std::memory_order_relaxed);
+        }
     }
     if (!out.empty()) resources_released_.fetch_add(out.size(), std::memory_order_relaxed);
     return out;
@@ -895,6 +1050,7 @@ void DescriptorMirror::NoteResourceReleased(uint32_t host_slot) {
     const uint64_t token = slot_resource_[host_slot].exchange(
         kNoKeptDescriptorResource, std::memory_order_acq_rel);
     if (token == kNoKeptDescriptorResource) return;
+    token_slots_.fetch_sub(1, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(released_mutex_);
     released_resources_.push_back(token);
     resources_released_.fetch_add(1, std::memory_order_relaxed);
@@ -917,6 +1073,9 @@ DescriptorMirrorStats DescriptorMirror::Stats() const {
     stats.delayed_recycles = delayed_recycles_.load(std::memory_order_relaxed);
     stats.kind_updates = kind_updates_.load(std::memory_order_relaxed);
     stats.kind_clears = kind_clears_.load(std::memory_order_relaxed);
+    stats.synced_slots = synced_slots_.load(std::memory_order_relaxed);
+    stats.refused_double_sync = refused_double_sync_.load(std::memory_order_relaxed);
+    stats.stale_marks = stale_marks_.load(std::memory_order_relaxed);
     return stats;
 }
 
