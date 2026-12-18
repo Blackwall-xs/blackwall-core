@@ -302,8 +302,9 @@ python -m unittest tests/test_test_labels.py
 `tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
 script syntax, G4 status artifacts, the generated shared baseline header blocks
 and quoted current-state figures (including the CMake-registered CTest target
-count against the tracker baseline and a hand-edit failure on the header,
-issue #670), G5 asset
+count against the tracker baseline, a hand-edit failure on the header from
+issue #670, and the other current-state baseline and target-profile wordings
+outside the generated block from issue #709), G5 asset
 policy and G6 CTest labels, and exits 0 only when all of them pass. It also accepts gate IDs as arguments to run a selection, for
 example `python tools/check_gates.py G1 G2 G3 G4`. The unit tests cover the gate
 scripts themselves, use only the standard library and mutate no tracked file.

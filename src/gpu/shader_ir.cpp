@@ -9,6 +9,7 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_fallback_learn.h"
+#include "blackwall/gpu/structural_validators.h"
 
 #include <algorithm>
 #include <atomic>
@@ -197,6 +198,10 @@ bool Psv0StageMatches(uint8_t psv_stage, ShaderStage stage) {
 std::atomic<uint64_t> g_unsupported_diagnosed{0};
 std::atomic<uint64_t> g_unsupported_refused{0};
 
+// Issue #622: what the process's structural checks have diagnosed or refused.
+std::atomic<uint64_t> g_structural_diagnosed{0};
+std::atomic<uint64_t> g_structural_refused{0};
+
 // The digest the lifter's own loop-cap report names a program by: FNV-1a over
 // the program's code with the lift cache's constants. The unsupported-opcode
 // log line names the same digest, so one program is recognisable in both.
@@ -261,6 +266,93 @@ void LogUnsupportedOpcodeProgram(uint64_t program_digest, ShaderStage stage,
     std::fflush(stderr);
 }
 
+// Issue #622: one line per failed rule, naming the rule id and the digest of
+// the container or record that failed it. A clean report writes nothing and
+// moves no counter; a failed report counts once for the check, and under
+// kReject the first rule id and digest travel in the refusal message too.
+Status EnforceStructuralPolicy(const gpu::StructuralReport& report, uint64_t digest,
+                               const char* container_kind, StructuralPolicy policy) {
+    if (report.ok()) return Status::Ok();
+    for (const gpu::StructuralFinding& finding : report.findings) {
+        std::fprintf(stderr,
+                     "[Blackwall][structural] container=%s rule=%s digest=%016llx "
+                     "policy=%s detail=%s\n",
+                     container_kind, finding.rule.c_str(),
+                     static_cast<unsigned long long>(digest),
+                     StructuralPolicyName(policy), finding.detail.c_str());
+    }
+    std::fflush(stderr);
+    if (policy == StructuralPolicy::kReject) {
+        g_structural_refused.fetch_add(1, std::memory_order_relaxed);
+        std::string message = "structural validation refused container=";
+        message += container_kind;
+        char digest_text[24];
+        std::snprintf(digest_text, sizeof(digest_text), "%016llx",
+                      static_cast<unsigned long long>(digest));
+        message += " digest=";
+        message += digest_text;
+        message += " rule=";
+        message += report.findings.front().rule;
+        if (report.findings.size() > 1u) {
+            message += " findings=" + std::to_string(report.findings.size());
+        }
+        return Status::Error(StatusCode::ShaderError, std::move(message));
+    }
+    g_structural_diagnosed.fetch_add(1, std::memory_order_relaxed);
+    return Status::Ok();
+}
+
+// Issue #622: reads the DXIL part out of a DXBC container and runs the
+// bitcode/metadata validator over its bitcode. A container without a readable
+// DXIL part contributes nothing here; the container validator reports its own
+// shape faults instead.
+void AppendDxilModuleFindings(const std::vector<uint8_t>& container,
+                              gpu::StructuralReport* report) {
+    if (report == nullptr || container.size() < 32u ||
+        std::memcmp(container.data(), "DXBC", 4) != 0) {
+        return;
+    }
+    const uint32_t count = ReadU32(container.data() + 28);
+    if (count == 0u || count > 256u ||
+        32ull + static_cast<size_t>(count) * 4ull > container.size()) {
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t off = ReadU32(container.data() + 32u + i * 4u);
+        if (static_cast<uint64_t>(off) + 8ull > container.size()) continue;
+        if (std::memcmp(container.data() + off, "DXIL", 4) != 0) continue;
+        const uint32_t payload_size = ReadU32(container.data() + off + 4u);
+        const size_t payload = static_cast<size_t>(off) + 8u;
+        if (static_cast<uint64_t>(payload) + payload_size > container.size()) return;
+        if (payload_size < 24u ||
+            std::memcmp(container.data() + payload + 8u, "DXIL", 4) != 0) {
+            return;
+        }
+        const uint32_t bitcode_offset = ReadU32(container.data() + payload + 16u);
+        const uint32_t bitcode_size = ReadU32(container.data() + payload + 20u);
+        if (bitcode_offset != 16u || bitcode_size == 0u ||
+            static_cast<uint64_t>(bitcode_offset) + bitcode_size !=
+                static_cast<uint64_t>(payload_size) - 8ull ||
+            24ull + static_cast<uint64_t>(bitcode_size) > payload_size) {
+            return;
+        }
+        const uint8_t* bitcode = container.data() + payload + 24u;
+        const std::vector<uint8_t> module(bitcode, bitcode + bitcode_size);
+        const gpu::StructuralReport sub = gpu::ValidateDxilModuleStructure(module);
+        for (const gpu::StructuralFinding& finding : sub.findings) {
+            report->Add(finding.rule.c_str(), finding.detail);
+        }
+        return;
+    }
+}
+
+gpu::StructuralReport ValidateTranslatedModuleStructure(
+    const std::vector<uint8_t>& container) {
+    gpu::StructuralReport report = gpu::ValidateDxbcContainerStructure(container);
+    AppendDxilModuleFindings(container, &report);
+    return report;
+}
+
 }  // namespace
 
 uint64_t HashShaderBytes(const uint8_t* data, size_t size) {
@@ -311,6 +403,44 @@ ShaderUnsupportedOpcodeCounters GetShaderUnsupportedOpcodeCounters() {
 void ResetShaderUnsupportedOpcodeCounters() {
     g_unsupported_diagnosed.store(0, std::memory_order_relaxed);
     g_unsupported_refused.store(0, std::memory_order_relaxed);
+}
+
+const char* StructuralPolicyName(StructuralPolicy policy) noexcept {
+    return policy == StructuralPolicy::kReject ? "reject" : "diagnose";
+}
+
+StructuralPolicy ResolveStructuralPolicy(const char* env_value,
+                                         bool* out_unparseable) noexcept {
+    if (out_unparseable != nullptr) *out_unparseable = false;
+    if (env_value == nullptr || env_value[0] == '\0') {
+        return StructuralPolicy::kDiagnose;
+    }
+    auto equals_ci = [](const char* a, const char* b) {
+        while (*a != '\0' && *b != '\0') {
+            const char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a - 'A' + 'a') : *a;
+            const char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b - 'A' + 'a') : *b;
+            if (ca != cb) return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    if (equals_ci(env_value, "reject")) return StructuralPolicy::kReject;
+    if (equals_ci(env_value, "diagnose")) return StructuralPolicy::kDiagnose;
+    if (out_unparseable != nullptr) *out_unparseable = true;
+    return StructuralPolicy::kDiagnose;
+}
+
+StructuralValidationCounters GetStructuralValidationCounters() {
+    StructuralValidationCounters counters;
+    counters.diagnosed = g_structural_diagnosed.load(std::memory_order_relaxed);
+    counters.refused = g_structural_refused.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void ResetStructuralValidationCounters() {
+    g_structural_diagnosed.store(0, std::memory_order_relaxed);
+    g_structural_refused.store(0, std::memory_order_relaxed);
 }
 
 Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModuleInfo& out_info) {
@@ -567,6 +697,16 @@ constexpr uint32_t kInputSignatureCountFromEnd = 76u;
 Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
                                          std::vector<rdna2::CacheInputElement>& out) {
     out.clear();
+    // Issue #622: the structural validator runs where the record enters the
+    // translation path, before the decoder reads a field. Under reject a
+    // malformed record is refused with the rule id named; under diagnose the
+    // decoder continues exactly as it did before.
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    const Status structural_st = EnforceStructuralPolicy(
+        gpu::ValidatePipelineCacheInputSignatureStructure(data, bytes),
+        HashShaderBytes(data, bytes), "cache-input", structural_policy);
+    if (!structural_st.ok()) return structural_st;
     if (data == nullptr || bytes < kInputSignatureHeaderBytes) {
         return Status::Error(StatusCode::ShaderError,
                              "an input-signature blob shorter than its header");
@@ -649,6 +789,15 @@ Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
 Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
                                         ShaderStageMetadata& out) {
     out = ShaderStageMetadata{};
+    // Issue #622: same entry-point check as the input signature. A block that
+    // breaks a structural rule is reported with its rule id and digest, and
+    // under reject refused with StatusCode::ShaderError before any decode.
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    const Status structural_st = EnforceStructuralPolicy(
+        gpu::ValidatePipelineCacheStageMetadataStructure(rows, bytes),
+        HashShaderBytes(rows, bytes), "cache-meta", structural_policy);
+    if (!structural_st.ok()) return structural_st;
     if (rows == nullptr || bytes < 48u || (bytes % 16u) != 0u) {
         return Status::Error(StatusCode::ShaderError,
                              "pipeline-cache stage metadata is not a whole number of rows");
@@ -877,6 +1026,35 @@ Status TranslateXboxShaderToPc(
         return st;
     }
 
+    // Issue #622: the structural validators run where the bytes enter the
+    // translation path, once per state and never on a draw. A console DXBC
+    // container is checked here (an XDAT container is skipped because its DXIL
+    // part carries the console's native table rather than a PC module), and
+    // every translated module is checked again before it is returned to the
+    // caller that hands it to the driver.
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    if ((out_result.source_info.kind == ShaderContainerKind::Dxbc ||
+         out_result.source_info.kind == ShaderContainerKind::Dxil) &&
+        !out_result.source_info.has_xdat) {
+        const Status input_st = EnforceStructuralPolicy(
+            gpu::ValidateDxbcContainerStructure(xbox_bytecode),
+            HashShaderBytes(xbox_bytecode.data(), xbox_bytecode.size()), "dxbc-input",
+            structural_policy);
+        if (!input_st.ok()) return input_st;
+    }
+    const auto validate_translated_module = [&]() -> Status {
+        const Status module_st = EnforceStructuralPolicy(
+            ValidateTranslatedModuleStructure(out_result.pc_bytecode),
+            HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size()),
+            "dxbc-module", structural_policy);
+        if (!module_st.ok()) {
+            out_result.pc_bytecode.clear();
+            out_result.translated_hash = 0;
+        }
+        return module_st;
+    };
+
     // F46, issue #176: the opt-in per-hash override.  When the environment
     // names a directory and a file in it names this container's own hash, that
     // file is the module the translation answers, lifted or not - it is what
@@ -896,7 +1074,7 @@ Status TranslateXboxShaderToPc(
             out_result.pc_bytecode = std::move(overridden);
             out_result.translated_hash = HashShaderBytes(
                 out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
-            return Status::Ok();
+            return validate_translated_module();
         }
     }
 
@@ -1117,14 +1295,14 @@ Status TranslateXboxShaderToPc(
         out_result.uses_spill_arena = report.uses_spill_arena;
         out_result.translated_hash =
             HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
-        return Status::Ok();
+        return validate_translated_module();
     }
 
     if (!out_result.source_info.has_xbox_private_chunks) {
         out_result.pc_bytecode = xbox_bytecode;
         out_result.translated_hash = out_result.source_info.content_hash;
         out_result.stripped_xbox_chunks = 0;
-        return Status::Ok();
+        return validate_translated_module();
     }
 
     // Rebuild DXBC container without Xbox-private chunks while preserving all standard chunks.
@@ -1175,7 +1353,7 @@ Status TranslateXboxShaderToPc(
 
     out_result.translated_hash =
         HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
-    return Status::Ok();
+    return validate_translated_module();
 }
 
 Status CompileHlslToDxbc(

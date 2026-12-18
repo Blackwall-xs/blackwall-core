@@ -11,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <thread>
+#include <vector>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/loader/pe_mapper.h"
@@ -29,6 +30,7 @@
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
 #include "blackwall/runtime/xmem_alloc_hooks.h"
+#include "blackwall/runtime/safe_mode.h"
 #include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/ecoqos.h"
 #include "blackwall/input/input_evidence.h"
@@ -175,6 +177,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     last_boot_tls_slot0_sites_ = 0;
     last_boot_routing_ = ImportRoutingSummary{};
     last_boot_package_drive_ = PackageDriveBootRecord{};
+    last_boot_safe_mode_ = false;
     // Issue #569 (review B2): resolve the four boot-mode switches before the
     // early boot-error returns below, so a boot that fails inspection, on a
     // non-native package or in XMem init still reports the mode the caller
@@ -355,6 +358,15 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             set_env("BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES",
                     config_.evidence_memory_budget_bytes.c_str());
         }
+        // Issue #582: the live record's memory budget band follows the
+        // selected adapter's dedicated VRAM. A run that asks for WARP has no
+        // dedicated VRAM and states 0, which selects the lowest band. The
+        // shim refines this from the adapter it creates the device on before
+        // the first present, so a hardware fallback is still measured.
+        const XMemAdapterMemoryInfo evidence_adapter =
+            config_.prefer_warp ? XMemAdapterMemoryInfo{} : QueryXMemAdapterMemoryInfo();
+        set_env(kRunEvidenceDedicatedVramSwitchName,
+                std::to_string(evidence_adapter.dedicated_video_memory).c_str());
         // No exit class yet: a stale value inherited from the caller's
         // environment must not leak into this run's record, and a child guest
         // process inherits the empty value.
@@ -365,10 +377,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // default profiles/<title_id>.json) and publish any field the process
     // environment does not already set. CLI set_env calls below still win.
     blackwall::TitleProfile profile;
+    blackwall::Status profile_status;
     if (!config_.profile_path.has_value()) {
-        (void)blackwall::LoadTitleProfileForTitleId(report.config.title_id, profile);
+        profile_status = blackwall::LoadTitleProfileForTitleId(report.config.title_id, profile);
     } else {
-        (void)blackwall::LoadTitleProfile(*config_.profile_path, profile);
+        profile_status = blackwall::LoadTitleProfile(*config_.profile_path, profile);
+    }
+    // Issue #588: a profile the schema refuses (an unknown version, an unknown
+    // key, a duplicate key or a bad value) refuses the boot with the parser's
+    // own message instead of being silently dropped.
+    if (!profile_status.ok()) {
+        return Status::Error(profile_status.code,
+                             "title profile rejected: " + profile_status.message);
     }
     // Issue #563 (review N1): the profile publication and the mode publication
     // below write the four mode variables for the shims and the child path.
@@ -384,12 +404,20 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // Issue #621 adds the package drive letter the boot resolved, so a
         // second BootPackage in the same process resolves from its own config,
         // environment and profile again.
-        Saved saved[5] = {{"BLACKWALL_HEADLESS", false, {}},
-                          {"BLACKWALL_IN_PROCESS", false, {}},
-                          {"BLACKWALL_IMPORT_ROUTING", false, {}},
-                          {"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}},
-                          {"BLACKWALL_PACKAGE_DRIVE", false, {}}};
+        std::vector<Saved> saved;
         BootModeEnvironmentGuard() {
+            // Issue #588: the safe-mode state variable and every switch a
+            // safe-mode run turns off join the guarded set, so a second boot in
+            // the same process resolves from its own config and environment.
+            saved.push_back({"BLACKWALL_HEADLESS", false, {}});
+            saved.push_back({"BLACKWALL_IN_PROCESS", false, {}});
+            saved.push_back({"BLACKWALL_IMPORT_ROUTING", false, {}});
+            saved.push_back({"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}});
+            saved.push_back({"BLACKWALL_PACKAGE_DRIVE", false, {}});
+            saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
+            for (const char* name : blackwall::SafeModeDisabledSwitches()) {
+                saved.push_back({name, false, {}});
+            }
             for (Saved& entry : saved) {
                 const char* value = std::getenv(entry.name);
                 entry.present = value != nullptr;
@@ -412,6 +440,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
 
     blackwall::PublishProfileEnvironment(profile);
 
+    // Issue #588: resolve the safe-mode switch with the documented precedence
+    // (explicit CLI override > environment > profile key > off) and publish
+    // the state plus the disabled mechanism switches before the shim or the
+    // guest can read them.
+    const bool safe_mode = blackwall::ResolveSafeMode(config_, profile);
+    last_boot_safe_mode_ = safe_mode;
+    blackwall::PublishSafeModeEnvironment(safe_mode);
+    if (safe_mode) {
+        std::fprintf(stdout, "[Blackwall][safe-mode] on disabled=%zu\n",
+                     blackwall::SafeModeDisabledSwitches().size());
+    }
+
     // Issue #563: resolve the named interactive boot mode. Explicit overrides
     // win over environment, environment over profile, profile over the default.
     const BootModeSettings boot_mode = ResolveBootModeSettings(config_, profile);
@@ -428,7 +468,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // entry step could not see the resolved mode (for example a title profile
     // key turned in-process off), whatever it reserved is given back before the
     // child process is created. With no reservation armed this is a no-op.
-    if (!in_process) {
+    // Issue #588: the entry step also cannot see a profile-only safe_mode, so a
+    // reservation made before the profile was loaded is released here once safe
+    // mode resolves on.
+    if (!in_process || safe_mode) {
         blackwall::runtime::ReleaseAllConsoleRanges();
     }
 

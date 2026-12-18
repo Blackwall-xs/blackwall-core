@@ -93,6 +93,7 @@ Illustrative rows (existing documented switches only, not an exhaustive list):
 | frame_cap | `BLACKWALL_FCAP` | integer | -1 (unset) |
 | pipeline_workers | `BLACKWALL_PIPELINE_WORKERS` | integer, clamped | machine sizing |
 | save_root | `BLACKWALL_SAVE_ROOT` | path | runner default |
+| safe_mode | `BLACKWALL_SAFE_MODE` | bool | off (unset) |
 
 Rules for building the child environment `[launcher]`:
 
@@ -161,7 +162,7 @@ Stage rules:
 | :--- | :--- |
 | SAFE-1 | A play run that exits non-zero is retried once, in the same session, with the safe-mode configuration applied. Never more than one retry. A user setting disables the retry. |
 | SAFE-2 | Both runs write their own log. The launcher names both log paths in the failure it shows, with the safe-mode log identifiable by name. |
-| SAFE-3 | `[runner]` Safe mode needs a runner-side switch or minimal profile that turns off the risky defaults the runner owns. That switch does not exist on this commit. When it is implemented it is a documented switch added to `docs/ENV_SWITCHES.md` and the very same mapping table gains its row. The launcher must not emulate safe mode by inventing undocumented variables. |
+| SAFE-3 | `[runner]` Safe mode needs a runner-side switch or minimal profile that turns off the risky defaults the runner owns. Implemented (issue #588): `BLACKWALL_SAFE_MODE` (or the `safe_mode` title profile key, or `--safe-mode`) turns off the enumerated class B mechanisms listed in the safe-mode set of `docs/ENV_SWITCHES.md`, the switch is a row in that table, and the mapping table above carries its `safe_mode` row. The launcher must not emulate safe mode by inventing undocumented variables. |
 | SAFE-4 | `[runner]` A runner run terminated abnormally leaves a marker the runner can read on the next start, so a forced end also offers the safe-mode run once. |
 
 ---
@@ -292,19 +293,18 @@ the minimum contract is:
 ## 13. Runner-side follow-ups
 
 These are the runner-side deliverables the requirements above depend on.
-Items 13.1, 13.2, 13.3 and 13.5 are implemented; 13.4 remains open.
+Items 13.1, 13.2, 13.3, 13.4 and 13.5 are implemented.
 
 | ID | Deliverable | Owner | Status & Why |
 | :--- | :--- | :--- | :--- |
 | 13.1 | `"schema": "blackwall.doctor/1"` as the first member of `blackwall --doctor --json` output, documented in [docs/SCHEMAS.md](SCHEMAS.md) | `[runner]` | Implemented (`FormatPreflightDoctorReportJson`, `src/runtime/preflight_doctor.cpp`); the launcher refuses an unknown format tag and tolerates unknown members |
 | 13.2 | A boot report JSON with schema `blackwall.boot-report/1`, written by `--report` on every boot exit path (implemented by issue #569; the import-routing report is `--run-report`) | `[runner]` | Implemented; the launcher reads exit class, frames, device-lost flag, fault line and warm statistics instead of scraping stdout |
 | 13.3 | A settings catalog source of truth: the switch table stays `docs/ENV_SWITCHES.md`, plus `blackwall settings-catalog` printing `blackwall.settings-catalog/1` (documented in [docs/SCHEMAS.md](SCHEMAS.md)) | `[runner]` | Implemented (`FormatSettingsCatalogJson`, `src/runtime/settings_catalog.cpp`, wired in `src/main.cpp`); one source for validation, so the launcher cannot drift from the runner's switch list |
-| 13.4 | The safe-mode switch `[runner]` needs, plus its row in `docs/ENV_SWITCHES.md` and the launch mapping table | `[runner]` | Open: safe-mode retry has no runner switch on this commit |
+| 13.4 | The safe-mode switch `[runner]` needs, plus its row in `docs/ENV_SWITCHES.md` and the launch mapping table | `[runner]` | Implemented (issue #588): `BLACKWALL_SAFE_MODE` (profile key `safe_mode`, CLI `--safe-mode`/`--no-safe-mode`), its row and the documented safe-mode set in `docs/ENV_SWITCHES.md`, and the `safe_mode` row of the mapping table above; verified by `test_i588_safe_mode_profile` |
 | 13.5 | A test (`tests/test_settings_catalog.cpp`) that runs `blackwall settings-catalog` and checks every row against `docs/ENV_SWITCHES.md` | `[runner]` | Implemented; keeps the single source honest |
 
-No row is added to `docs/ENV_SWITCHES.md` by this change: the proposal
-introduces a runner subcommand and schema tags, not a new environment switch.
-The safe-mode switch of 13.4 gets its row when it is implemented.
+The safe-mode switch of 13.4 has its `BLACKWALL_SAFE_MODE` row and the
+documented safe-mode set in `docs/ENV_SWITCHES.md`.
 
 ---
 
@@ -321,7 +321,9 @@ The safe-mode switch of 13.4 gets its row when it is implemented.
   and an in-process fast-fail never reaches the last-chance crash filter.
 - `blackwall settings-catalog` exists and emits `blackwall.settings-catalog/1`
   (13.3, verified against `docs/ENV_SWITCHES.md` by `test_settings_catalog`,
-  13.5). The safe-mode switch (13.4) does not exist yet.
+  13.5). The safe-mode switch (13.4) exists as `BLACKWALL_SAFE_MODE` and is
+  documented in `docs/ENV_SWITCHES.md`; the launcher retry loop of SAFE-1 and
+  SAFE-2 is not coded anywhere because no launcher exists yet.
 - The warm-up stage exists as `blackwall warm-pipeline-cache` and its `[warmup]`
   summary line is the contract; the strict parser and the named failures are
   launcher requirements not yet coded anywhere.

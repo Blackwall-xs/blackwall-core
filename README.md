@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `561` · **Tests:** `217/217` targets, `215` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `561` · **Tests:** `219/219` targets, `217` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -147,7 +147,9 @@ repository is public, so no invitation is needed.
    tools/generate_status.py` produces, every document quotes the opcode figure,
    CTest baseline and AAA readiness total the Tier 3 tracker carries, the
    registered Windows CTest target count in `CMakeLists.txt` equals that baseline,
-   and a hand-edited shared baseline header line fails the gate),
+   the other current-state baseline and target-profile wordings outside the
+   generated block match the tracker and `CMakeLists.txt` (issue #709), and a
+   hand-edited shared baseline header line fails the gate),
    `G5` asset
    policy (no tracked file above 2 MiB, none with binary magic or a NUL byte, and no
    long encoded run in text; see [CONTRIBUTING.md](CONTRIBUTING.md) section 10) and
@@ -259,7 +261,9 @@ files in the tracked tree, `G2 (docs)` rejects broken relative markdown links,
 `python tools/generate_status.py` renders, that the generated shared baseline
 header blocks in `docs/AAA_READINESS.md`, `docs/HANDOFF.md` and
 `docs/TIER3_PROGRESS.md` match a fresh render (a hand-edited block or a
-branch-specific baseline line fails the gate, issue #670), that every document
+branch-specific baseline line fails the gate, issue #670), that the other
+current-state baseline and target-profile wordings outside the generated block
+match the tracker and `CMakeLists.txt` (issue #709), that every document
 quotes the same
 opcode figure, CTest baseline and AAA readiness total as `docs/TIER3_PROGRESS.md`
 and `docs/AAA_READINESS.md`, and that the registered Windows CTest target count in
