@@ -8292,18 +8292,12 @@ Status LiftRdna2ToDxil(
             } else if (const auto* img = std::get_if<ImageFields>(&inst.fields)) {
                 // Issue #417 named the multi-element image forms as gaps because
                 // the lowering modelled one texel per image instruction.  Issue
-                // #459 lifts the packed-channel `_pck2`/`_pck4` loads and stores
-                // and the half-precision gathers below; the un-packed
-                // `_by2`/`_by4` multi-element forms still have no lowering, so
-                // they stay named gaps and leave their destinations zeroed.
-                if (name.find("_by2") != std::string_view::npos ||
-                    name.find("_by4") != std::string_view::npos) {
-                    record_unsupported(name);
-                    for (const auto& [r, sv] : inst.writes) {
-                        val_map[sv] = (r.kind == Reg::Kind::Scc) ? mod.Bool(false) : mod.I32(0);
-                    }
-                    continue;
-                }
+                // #459 lifted the packed-channel `_pck2`/`_pck4` loads and stores
+                // and the half-precision gathers below, and issue #630 lifts the
+                // un-packed `_by2`/`_by4` load and store forms: every one of them
+                // reads or writes `MimgElementCount` horizontal elements at
+                // consecutive coordinates, each element carrying the DMASK-
+                // selected channels at the slots `MimgElementSlot` names.
                 if (name == "image_bvh_intersect_ray" || name == "image_bvh64_intersect_ray") {
                     // Stage F26: the console's BVH traversal, lowered onto DXIL's
                     // inline ray query.
@@ -8611,12 +8605,11 @@ Status LiftRdna2ToDxil(
                             channels[0] = 0u;
                             ncomps = 1u;
                         }
-                        const bool store_pck =
-                            name == "image_store_pck2" || name == "image_store_pck4" ||
-                            name == "image_store_mip_pck2" || name == "image_store_mip_pck4";
                         const bool store_mip =
                             name == "image_store_mip" || name == "image_store_mip_pck2" ||
-                            name == "image_store_mip_pck4";
+                            name == "image_store_mip_pck4" ||
+                            name == "image_store_mip_by2" ||
+                            name == "image_store_mip_by4";
                         // A mip store's level dword leads its address register; the
                         // coordinates follow it.  DXIL's textureStore takes a UAV
                         // handle and a coordinate with no level operand, so the
@@ -8626,18 +8619,17 @@ Status LiftRdna2ToDxil(
                             if (k >= ncoords) return mod.I32(0);
                             return read_vgpr(cur, inst, addr_reg(base + k));
                         };
-                        // Issue #459: a packed-channel store writes `N` horizontal
+                        // Issue #459: a multi-element store writes `N` horizontal
                         // elements (2 or 4) from VDATA, each element carrying the
-                        // DMASK-selected channels in ascending order.  dxil.dll
-                        // requires a typed UAV store to write all four components
-                        // with mask 0xF, so when DMASK selects fewer the texel is
-                        // read through textureLoad first and the selected channels
-                        // are merged in, leaving the unselected channels as they
-                        // were.
-                        const uint32_t elements =
-                            store_pck
-                                ? (name.find("_pck4") != std::string_view::npos ? 4u : 2u)
-                                : 1u;
+                        // DMASK-selected channels in ascending order at the slot
+                        // `MimgElementSlot` names: the packed-channel `_pck2`/
+                        // `_pck4` forms and, since issue #630, their un-packed
+                        // `_by2`/`_by4` siblings.  dxil.dll requires a typed UAV
+                        // store to write all four components with mask 0xF, so when
+                        // DMASK selects fewer the texel is read through textureLoad
+                        // first and the selected channels are merged in, leaving the
+                        // unselected channels as they were.
+                        const uint32_t elements = MimgElementCount(name);
                         const dxil::V cx = store_coord(0);
                         const dxil::V cy = store_coord(1);
                         const dxil::V cz = store_coord(2);
@@ -8650,7 +8642,7 @@ Status LiftRdna2ToDxil(
                                                         mod.F32Bits(0u), mod.F32Bits(0u)};
                             if (ncomps == 4u) {
                                 for (uint32_t ci = 0; ci < 4u; ++ci) {
-                                    const uint32_t slot = store_pck ? e * 4u + ci : ci;
+                                    const uint32_t slot = MimgElementSlot(img->dmask, e, ci);
                                     vals[ci] = mod.EmitCast(
                                         cur, dxil::Cast::Bitcast,
                                         read_vgpr_at(cur, inst, img->data, slot), f32_t);
@@ -8668,7 +8660,7 @@ Status LiftRdna2ToDxil(
                                     vals[c] = mod.EmitExtract(cur, old, c);
                                 }
                                 for (uint32_t ci = 0; ci < ncomps; ++ci) {
-                                    const uint32_t slot = store_pck ? e * ncomps + ci : ci;
+                                    const uint32_t slot = MimgElementSlot(img->dmask, e, ci);
                                     vals[channels[ci]] = mod.EmitCast(
                                         cur, dxil::Cast::Bitcast,
                                         read_vgpr_at(cur, inst, img->data, slot), f32_t);
@@ -9030,12 +9022,16 @@ Status LiftRdna2ToDxil(
                         const ResourceBinding* view_meta =
                             record_descriptor_binding(4u, kind, 0u, img->rsrc.code);
                         const dxil::V h = make_descriptor_handle(cur, 0, img->rsrc.code);
-                        const bool load_pck_multi =
-                            name == "image_load_pck2" || name == "image_load_pck4" ||
-                            name == "image_load_mip_pck2" || name == "image_load_mip_pck4";
+                        // The multi-element loads: the packed-channel `_pck2`/
+                        // `_pck4` forms and, since issue #630, the un-packed
+                        // `_by2`/`_by4` ones, each reading its element count from
+                        // the form's own name.
+                        const bool load_multi = MimgElementCount(name) > 1u;
                         const bool with_mip =
                             name == "image_load_mip" || name == "image_load_mip_pck2" ||
-                            name == "image_load_mip_pck4";
+                            name == "image_load_mip_pck4" ||
+                            name == "image_load_mip_by2" ||
+                            name == "image_load_mip_by4";
                         const dxil::V mip =
                             with_mip ? read_vgpr(cur, inst, addr_reg(0)) : mod.I32(0);
                         const uint32_t base = with_mip ? 1u : 0u;
@@ -9070,21 +9066,26 @@ Status LiftRdna2ToDxil(
                         const dxil::V cz =
                             (2u < ncoords) ? read_vgpr(cur, inst, addr_reg(base + 2u))
                                            : mod.I32(0);
-                        if (load_pck_multi) {
-                            // Issue #459: a packed-channel load reads `N` horizontal
+                        if (load_multi) {
+                            // Issue #459: a multi-element load reads `N` horizontal
                             // elements (2 or 4) from the level, each element carrying
                             // the DMASK-selected channels in ascending order, and
-                            // writes them element-major into VDATA.  The mip forms
-                            // take their level from the address register's first
-                            // dword, exactly like `image_load_mip`.
-                            const uint32_t elements =
-                                name.find("_pck4") != std::string_view::npos ? 4u : 2u;
+                            // places every component at the slot `MimgElementSlot`
+                            // names, element-major, into VDATA.  The mip forms take
+                            // their level from the address register's first dword,
+                            // exactly like `image_load_mip`.
+                            const uint32_t elements = MimgElementCount(name);
                             std::vector<uint32_t> channels;
                             for (uint32_t c = 0; c < 4u; ++c) {
                                 if (((img->dmask >> c) & 1u) != 0u) channels.push_back(c);
                             }
                             if (channels.empty()) channels.push_back(0u);
-                            std::vector<dxil::V> vals;
+                            // One slot per element and selected component, the
+                            // rule `MimgElementSlot` states, so VDATA receives the
+                            // elements element-major exactly as the store path
+                            // reads them.
+                            std::vector<dxil::V> vals(
+                                static_cast<size_t>(elements) * channels.size());
                             for (uint32_t e = 0; e < elements; ++e) {
                                 const dxil::V x =
                                     e == 0u ? cx
@@ -9093,10 +9094,11 @@ Status LiftRdna2ToDxil(
                                 const dxil::V res = mod.EmitCall(
                                     cur, ensure_tex_load(),
                                     {mod.I32(66), h, mip, x, cy, cz, off0, off1, off2});
-                                for (uint32_t ch : channels) {
-                                    vals.push_back(mod.EmitCast(
+                                for (uint32_t ci = 0; ci < channels.size(); ++ci) {
+                                    const uint32_t slot = MimgElementSlot(img->dmask, e, ci);
+                                    vals[slot] = mod.EmitCast(
                                         cur, dxil::Cast::Bitcast,
-                                        mod.EmitExtract(cur, res, ch), i32_t));
+                                        mod.EmitExtract(cur, res, channels[ci]), i32_t);
                                 }
                             }
                             write_results(inst, vals);
