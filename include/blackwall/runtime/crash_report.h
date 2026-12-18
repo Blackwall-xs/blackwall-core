@@ -66,18 +66,25 @@ std::string FormatCrashReport(const std::string& context, const void* exception_
 //
 // The record is one `blackwall.crash-evidence/1` JSON document: phase (`guest`
 // or `unhandled`), exception code and name, the faulting address with its
-// class (`guest` or `host-module`), module base name and module-relative
-// offset, the raw stack frames, the boot-trace snapshot fields and the names
+// class (`guest`, `host-module` or `unknown`), module base name and
+// module-relative offset, the raw stack frames, the boot-trace snapshot
+// fields and the names
 // of the BLACKWALL_* switches present at crash time. It carries no title name
 // and no host path: modules are base names and the guest image is
 // `guest-image`. It is written from fixed buffers, so the first-chance path
 // allocates nothing, replaced into place through a temporary name, and is
 // best-effort: a failure to write it never masks the text report.
 //
+// The stamp is wall-clock time (a FILETIME tick, 100 ns units since 1601),
+// not uptime, so a newer crash sorts after every earlier session's files even
+// across a reboot; the group this call just wrote is also exempt from the
+// sweep that follows it.
+//
 // After the write, the dump folder is swept to keep the newest
 // `BLACKWALL_MINIDUMP_KEEP` groups (default 8, clamped to 1..64) and delete
-// the older ones. Only files carrying the runner's exact own names above are
-// ever deleted; any other file in the folder is foreign and is left alone.
+// the older ones. Only files carrying the runner's exact own names above (and
+// the `<name>.json.tmp` temporary a crashed write can leave) are ever
+// deleted; any other file in the folder is foreign and is left alone.
 inline constexpr const char* kCrashEvidenceSchema = "blackwall.crash-evidence/1";
 inline constexpr unsigned kDefaultMinidumpKeep = 8;
 inline constexpr unsigned kMaxMinidumpKeep = 64;

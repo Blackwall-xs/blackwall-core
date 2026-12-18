@@ -124,9 +124,10 @@ BootTraceSnapshot ReadBootTrace();
 
 // The same fields copied into fixed buffers, for the crash evidence record the
 // fault path writes (issue #624). `ReadBootTraceFixed` allocates nothing and
-// never waits on the recorder's mutex (try_lock, as `ReadBootTrace` does), so
-// a thread that faulted can call it; a mutex the faulting thread holds leaves
-// `readable` false and the counts alone trustworthy.
+// never waits: the recorder's mutex and the shared module page lock are both
+// try-locks, so a thread that faulted can call it even when it holds either
+// one itself; a lock that cannot be taken leaves `readable` false and the
+// counts alone trustworthy.
 struct BootTraceFixedSnapshot {
     bool enabled = false;
     bool readable = true;

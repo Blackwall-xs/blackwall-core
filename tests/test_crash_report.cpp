@@ -23,6 +23,8 @@
 //   * a dump folder the runner cannot write to still prints the text report;
 //   * the retention sweep keeps the newest N synthetic `blackwall-minidump-*`
 //     groups by the stamp in their names and never deletes a foreign file;
+//   * a pre-existing group whose stamp sorts above a fresh write never removes
+//     the fresh dump and record, and the folder still ends at the cap;
 //   * the cap switch reads the documented bounds.
 
 // std::fopen on a fixed temporary path is what this test wants; the "safe"
@@ -367,6 +369,139 @@ void TestChildWriteFailureStillPrintsReport() {
     std::filesystem::remove_all(blocked_dir, cleanup_error);
 }
 
+// Issue #624, fix 1: the write stamp is wall-clock time and the group the
+// crash just wrote is exempt from the sweep, so a pre-existing file whose
+// stamp sorts above the new write cannot remove the fresh dump and record,
+// and the folder still ends at the keep cap.
+void TestFreshArtifactsSurviveLargerStamps() {
+    char exe[MAX_PATH] = {};
+    CHECK(GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0);
+
+    // Case 1: ten synthetic groups carry a stamp larger than any wall-clock
+    // FILETIME today. With keep=3 the fresh pair survives as one of the three
+    // kept groups and only the two newest synthetic groups stay beside it.
+    {
+        const std::string dir = TempDirectory("blackwall_crash_future_stamp_test");
+        CHECK(!dir.empty());
+        const std::string marker = "99999999999999";
+        for (int i = 1; i <= 10; ++i) {
+            char stamp[64] = {};
+            std::snprintf(stamp, sizeof(stamp), "4242-99999999999999%04d-unhandled", i);
+            CHECK(WriteSyntheticFile(dir, std::string("blackwall-minidump-") + stamp + ".dmp",
+                                     "MDMP"));
+            CHECK(WriteSyntheticFile(
+                dir, std::string("blackwall-crash-evidence-") + stamp + ".json", "{}"));
+        }
+        const std::string stderr_path = TempPath("blackwall_crash_future_stamp.txt");
+        CHECK(!stderr_path.empty());
+        _putenv_s("BLACKWALL_MINIDUMP_KEEP", "3");
+        std::string text;
+        DWORD exit_code = 0;
+        CHECK(RunChild(exe, dir, stderr_path, &text, &exit_code));
+        _putenv_s("BLACKWALL_MINIDUMP_KEEP", "");
+        CHECK(exit_code == 0xC0000005u);
+        CHECK_CONTAINS(text,
+                       "[Blackwall][minidump] retention keep=3 kept=3 removed=8 dump(s), 8 "
+                       "evidence file(s)");
+
+        const std::vector<std::string> files = ListFiles(dir);
+        const auto has = [&files](const std::string& name) {
+            for (const std::string& present : files) {
+                if (present == name) return true;
+            }
+            return false;
+        };
+        CHECK(files.size() == 6);  // fresh dump + record + the two newest synthetic groups
+        int fresh_dumps = 0;
+        int fresh_evidence = 0;
+        std::string fresh_dump_name;
+        std::string fresh_evidence_name;
+        for (const std::string& name : files) {
+            if (name.find(marker) != std::string::npos) continue;
+            if (name.rfind("blackwall-minidump-", 0) == 0 &&
+                name.compare(name.size() - 4, 4, ".dmp") == 0) {
+                ++fresh_dumps;
+                fresh_dump_name = name;
+            }
+            if (name.rfind("blackwall-crash-evidence-", 0) == 0 &&
+                name.compare(name.size() - 5, 5, ".json") == 0) {
+                ++fresh_evidence;
+                fresh_evidence_name = name;
+            }
+        }
+        CHECK(fresh_dumps == 1);
+        CHECK(fresh_evidence == 1);
+        CHECK(!fresh_dump_name.empty() &&
+              ReadFileText(dir + "\\" + fresh_dump_name).compare(0, 4, "MDMP") == 0);
+        CHECK(ReadFileText(dir + "\\" + fresh_evidence_name)
+                  .find("blackwall.crash-evidence/1") != std::string::npos);
+        for (int i : {9, 10}) {
+            char stamp[64] = {};
+            std::snprintf(stamp, sizeof(stamp), "4242-99999999999999%04d-unhandled", i);
+            CHECK(has(std::string("blackwall-minidump-") + stamp + ".dmp"));
+            CHECK(has(std::string("blackwall-crash-evidence-") + stamp + ".json"));
+        }
+        for (int i = 1; i <= 8; ++i) {
+            char stamp[64] = {};
+            std::snprintf(stamp, sizeof(stamp), "4242-99999999999999%04d-unhandled", i);
+            CHECK(!has(std::string("blackwall-minidump-") + stamp + ".dmp"));
+            CHECK(!has(std::string("blackwall-crash-evidence-") + stamp + ".json"));
+        }
+        std::remove(stderr_path.c_str());
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(dir, cleanup_error);
+    }
+
+    // Case 2: eight synthetic groups carry uptime-like stamps from an earlier
+    // boot (much smaller than a FILETIME value today). With the default cap 8
+    // the wall-clock fresh write sorts above them: it survives and only the
+    // oldest synthetic group goes.
+    {
+        const std::string dir = TempDirectory("blackwall_crash_earlier_boot_test");
+        CHECK(!dir.empty());
+        const std::string marker = "-1000000";  // 100000000000 + i * 1000 contains it
+        for (int i = 1; i <= 8; ++i) {
+            const std::string stamp =
+                "4242-" + std::to_string(100000000000LL + 1000LL * i) + "-unhandled";
+            CHECK(WriteSyntheticFile(dir, "blackwall-minidump-" + stamp + ".dmp", "MDMP"));
+            CHECK(WriteSyntheticFile(dir, "blackwall-crash-evidence-" + stamp + ".json", "{}"));
+        }
+        const std::string stderr_path = TempPath("blackwall_crash_earlier_boot.txt");
+        CHECK(!stderr_path.empty());
+        _putenv_s("BLACKWALL_MINIDUMP_KEEP", "");
+        std::string text;
+        DWORD exit_code = 0;
+        CHECK(RunChild(exe, dir, stderr_path, &text, &exit_code));
+        CHECK(exit_code == 0xC0000005u);
+        CHECK_CONTAINS(text,
+                       "[Blackwall][minidump] retention keep=8 kept=8 removed=1 dump(s), 1 "
+                       "evidence file(s)");
+        const std::vector<std::string> files = ListFiles(dir);
+        CHECK(files.size() == 16);  // fresh pair + the seven newest synthetic groups
+        int fresh = 0;
+        for (const std::string& name : files) {
+            if (name.find(marker) == std::string::npos) ++fresh;
+        }
+        CHECK(fresh == 2);
+        const std::string oldest =
+            "blackwall-minidump-4242-" + std::to_string(100000000000LL + 1000LL) + "-unhandled.dmp";
+        const std::string newest =
+            "blackwall-crash-evidence-4242-" + std::to_string(100000000000LL + 8000LL) +
+            "-unhandled.json";
+        bool has_oldest = false;
+        bool has_newest = false;
+        for (const std::string& name : files) {
+            if (name == oldest) has_oldest = true;
+            if (name == newest) has_newest = true;
+        }
+        CHECK(!has_oldest);
+        CHECK(has_newest);
+        std::remove(stderr_path.c_str());
+        std::error_code cleanup_error;
+        std::filesystem::remove_all(dir, cleanup_error);
+    }
+}
+
 // Issue #624: the retention sweep keeps exactly the newest N runner-owned
 // dump/evidence groups by the stamp in their names and never touches a file
 // the runner did not write.
@@ -445,6 +580,7 @@ void TestRetentionCountsBothFileKinds() {
     const std::string dir = TempDirectory("blackwall_crash_retention_kinds_test");
     CHECK(!dir.empty());
     CHECK(WriteSyntheticFile(dir, "blackwall-minidump-200-500-guest.dmp", "MDMP"));
+    CHECK(WriteSyntheticFile(dir, "blackwall-crash-evidence-200-500-guest.json.tmp", "{}"));
     CHECK(WriteSyntheticFile(dir, "blackwall-minidump-200-3000-guest.dmp", "MDMP"));
     CHECK(WriteSyntheticFile(dir, "blackwall-crash-evidence-200-3000-guest.json", "{}"));
     CHECK(WriteSyntheticFile(dir, "blackwall-crash-evidence-200-9000-unhandled.json", "{}"));
@@ -453,7 +589,8 @@ void TestRetentionCountsBothFileKinds() {
     CHECK(result.keep == 2u);
     CHECK(result.kept_groups == 2u);
     CHECK(result.removed_dumps == 1u);
-    CHECK(result.removed_evidence == 0u);
+    // The group's leftover temporary evidence file goes with its dump.
+    CHECK(result.removed_evidence == 1u);
     const std::vector<std::string> remaining = ListFiles(dir);
     CHECK(remaining.size() == 3);
 
@@ -480,6 +617,7 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
     TestChildReport();
     TestChildWriteFailureStillPrintsReport();
+    TestFreshArtifactsSurviveLargerStamps();
     TestRetentionKeepsNewestAndSparesForeign();
     TestRetentionCountsBothFileKinds();
 #else

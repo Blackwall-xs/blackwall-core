@@ -344,6 +344,25 @@ void TestCrashEvidenceFolded() {
     SX_REQUIRE(markdown.find("test_crash_report.exe") != std::string::npos);
     SX_REQUIRE(markdown.find("ACCESS_VIOLATION") != std::string::npos);
 
+    // Note 6: a crafted local record with a backtick or a newline cannot break
+    // the Markdown section; the characters are folded to plain single-line text.
+    ArtifactSummary crafted;
+    crafted.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"exception\":{\"code\":\"0xc0000005\",\"name\":\"ACCESS\\nVIOLATION\","
+        "\"thread_id\":9},"
+        "\"fault\":{\"address\":\"0x7ff612345678\",\"address_class\":\"host-module\","
+        "\"module\":\"evil`tick\\nline\",\"module_offset\":\"0x1\"},"
+        "\"dump_written\":true,"
+        "\"switches\":[\"BLACK`WALL\\nX\"]}";
+    const DiagnoseReport crafted_report = BuildDiagnoseReport("", options, outcome, crafted);
+    SX_REQUIRE(crafted_report.crash_evidence.present);
+    const std::string crafted_markdown = FormatDiagnoseMarkdown(crafted_report);
+    SX_REQUIRE(crafted_markdown.find("- Module: `evil'tick line`+0x1") != std::string::npos);
+    SX_REQUIRE(crafted_markdown.find("- Exception: ACCESS VIOLATION (0xc0000005)") !=
+               std::string::npos);
+    SX_REQUIRE(crafted_markdown.find("`BLACK'WALL X`") != std::string::npos);
+
     // A record that does not parse, or carries another schema tag, folds
     // nothing and never fails the report.
     ArtifactSummary malformed;

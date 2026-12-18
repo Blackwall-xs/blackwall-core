@@ -428,13 +428,23 @@ bool WriteCrashEvidence(EXCEPTION_POINTERS* info, const char* phase, const char*
 
     char path[MAX_PATH] = {};
     char temp[MAX_PATH] = {};
+    char line[MAX_PATH + 96] = {};
     const int path_length = std::snprintf(
         path, sizeof(path), "%s\\blackwall-crash-evidence-%lu-%llu-%s.json", dir, pid, tick,
         phase);
-    if (path_length <= 0 || static_cast<size_t>(path_length) >= sizeof(path)) return false;
+    if (path_length <= 0 || static_cast<size_t>(path_length) >= sizeof(path)) {
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][crash-evidence] FAILED at %s (record path too long)\n", dir);
+        WriteReport(line);
+        return false;
+    }
     const int temp_length = std::snprintf(temp, sizeof(temp), "%s.tmp", path);
-    if (temp_length <= 0 || static_cast<size_t>(temp_length) >= sizeof(temp)) return false;
-    char line[MAX_PATH + 96] = {};
+    if (temp_length <= 0 || static_cast<size_t>(temp_length) >= sizeof(temp)) {
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][crash-evidence] FAILED at %s (temporary path too long)\n", path);
+        WriteReport(line);
+        return false;
+    }
     if (out.truncated) {
         std::snprintf(line, sizeof(line), "[Blackwall][crash-evidence] FAILED at %s (truncated)\n",
                       path);
@@ -506,8 +516,10 @@ bool ParseCrashDigits(const char*& cursor, unsigned long long* out) {
 }
 
 // True only for the runner's own exact names:
-// `blackwall-minidump-<pid>-<tick>-<phase>.dmp` and
-// `blackwall-crash-evidence-<pid>-<tick>-<phase>.json`.
+// `blackwall-minidump-<pid>-<tick>-<phase>.dmp`,
+// `blackwall-crash-evidence-<pid>-<tick>-<phase>.json` and the temporary name
+// a write that crashed mid-replacement can leave behind,
+// `blackwall-crash-evidence-<pid>-<tick>-<phase>.json.tmp`.
 bool ParseCrashArtifactName(const char* name, bool* evidence, CrashArtifactKey* key) {
     const char* const dump_prefix = "blackwall-minidump-";
     const char* const evidence_prefix = "blackwall-crash-evidence-";
@@ -540,7 +552,9 @@ bool ParseCrashArtifactName(const char* name, bool* evidence, CrashArtifactKey* 
     }
     key->phase[phase_length] = '\0';
     if (phase_length == 0) return false;
-    if (std::strcmp(cursor, suffix) != 0) return false;
+    const bool exact_suffix = std::strcmp(cursor, suffix) == 0;
+    const bool evidence_temp = *evidence && std::strcmp(cursor, ".json.tmp") == 0;
+    if (!exact_suffix && !evidence_temp) return false;
     key->pid = static_cast<unsigned long>(pid);
     key->tick = tick;
     return true;
@@ -589,24 +603,39 @@ void ForEachCrashArtifact(const char* directory, Visitor visit) {
     FindClose(find);
 }
 
-CrashRetentionResult SweepCrashArtifacts(const char* directory, unsigned keep) {
+// Sweeps `directory` to `keep` groups. `protect`, when given, is the group this
+// call just wrote: it is never deleted and it occupies one of the `keep`
+// slots, so a pre-existing file whose stamp sorts above it (for example a
+// future-dated or synthetic name) cannot push the fresh dump and record out.
+CrashRetentionResult SweepCrashArtifacts(const char* directory, unsigned keep,
+                                         const CrashArtifactKey* protect) {
     CrashRetentionResult result;
     result.keep = keep;
-    NewestCrashKeys newest(keep);
+    NewestCrashKeys newest(keep + 1);
+    bool protected_seen = false;
     ForEachCrashArtifact(directory,
-                         [&newest](const char*, bool, const CrashArtifactKey& key) {
+                         [&](const char*, bool, const CrashArtifactKey& key) {
+                             if (protect != nullptr && CompareCrashKeys(key, *protect) == 0) {
+                                 protected_seen = true;
+                                 return;
+                             }
                              newest.Offer(key);
                          });
-    if (newest.count <= keep) {
-        result.kept_groups = newest.count;
+    // With a protected group present, `keep - 1` other groups are retained and
+    // the threshold is the `keep`-th newest of the rest; without one, the
+    // threshold is the `(keep + 1)`-th newest group, as before.
+    const unsigned slots = protected_seen ? keep - 1 : keep;
+    if (newest.count <= slots) {
+        result.kept_groups = newest.count + (protected_seen ? 1u : 0u);
         return result;
     }
-    result.kept_groups = keep;
-    // `newest.keys[keep]` is the (keep + 1)-th newest group: it is the first
-    // one to delete, and every group at or below it goes.
-    const CrashArtifactKey threshold = newest.keys[keep];
+    result.kept_groups = slots + (protected_seen ? 1u : 0u);
+    // `newest.keys[slots]` is the first group of the rest to delete, and every
+    // unprotected group at or below it goes.
+    const CrashArtifactKey threshold = newest.keys[slots];
     ForEachCrashArtifact(directory,
                          [&](const char* name, bool evidence, const CrashArtifactKey& key) {
+                             if (protect != nullptr && CompareCrashKeys(key, *protect) == 0) return;
                              if (CompareCrashKeys(key, threshold) > 0) return;
                              char path[MAX_PATH] = {};
                              const int length =
@@ -634,19 +663,41 @@ void WriteSelfMinidump(EXCEPTION_POINTERS* info, const char* phase) {
         if (local == nullptr || local[0] == '\0') local = ".";
         dir_length = static_cast<size_t>(
             std::snprintf(dir, sizeof(dir), "%s\\Blackwall\\minidumps", local));
-        if (dir_length >= sizeof(dir)) return;
+        if (dir_length >= sizeof(dir)) {
+            WriteReport("[Blackwall][minidump] FAILED at the default dump directory (path too long)\n");
+            return;
+        }
     }
-    if (CreateDumpDirectory(dir) == 0) return;
+    if (CreateDumpDirectory(dir) == 0) {
+        char line[MAX_PATH + 96] = {};
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][minidump] FAILED at %s (dump directory path too long)\n", dir);
+        WriteReport(line);
+        return;
+    }
     // One stamp for the dump and its evidence record, so retention sweeps them
-    // as one group and the record sorts beside the dump it describes.
+    // as one group and the record sorts beside the dump it describes. The
+    // stamp is wall-clock time (a FILETIME tick, 100 ns units since 1601), not
+    // uptime: uptime resets at every boot, and an earlier session's file can
+    // carry a larger uptime value than a fresh write, which would sort the
+    // fresh pair below the sweep threshold and delete it in the same call.
     const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-    const unsigned long long tick = static_cast<unsigned long long>(GetTickCount64());
+    FILETIME now = {};
+    GetSystemTimeAsFileTime(&now);
+    const unsigned long long tick =
+        (static_cast<unsigned long long>(now.dwHighDateTime) << 32) |
+        static_cast<unsigned long long>(now.dwLowDateTime);
     bool dump_written = false;
     if (g_mini_dump_write_dump != nullptr) {
         char path[MAX_PATH] = {};
         const int written = std::snprintf(path, sizeof(path), "%s\\blackwall-minidump-%lu-%llu-%s.dmp",
                                           dir, pid, tick, phase);
-        if (written > 0 && static_cast<size_t>(written) < sizeof(path)) {
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(path)) {
+            char line[256] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][minidump] FAILED at %s (dump path too long)\n", dir);
+            WriteReport(line);
+        } else {
             const HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                                             FILE_ATTRIBUTE_NORMAL, nullptr);
             if (file == INVALID_HANDLE_VALUE) {
@@ -694,9 +745,14 @@ void WriteSelfMinidump(EXCEPTION_POINTERS* info, const char* phase) {
     // could be written: a failed dump is the crash that most needs a record.
     WriteCrashEvidence(info, phase, dir, pid, tick, dump_written);
     // Retention runs last, once the dump and the record are closed, and deletes
-    // the runner's own names only.
+    // the runner's own names only. The group this call just wrote is exempt so
+    // a pre-existing file with a larger stamp never removes the fresh pair.
+    CrashArtifactKey fresh;
+    fresh.tick = tick;
+    fresh.pid = pid;
+    std::snprintf(fresh.phase, sizeof(fresh.phase), "%s", phase);
     const CrashRetentionResult retention =
-        PruneCrashArtifacts(dir, MinidumpKeepFromEnvironment());
+        SweepCrashArtifacts(dir, MinidumpKeepFromEnvironment(), &fresh);
     char line[192] = {};
     std::snprintf(line, sizeof(line),
                   "[Blackwall][minidump] retention keep=%u kept=%u removed=%u dump(s), %u "
@@ -1070,7 +1126,7 @@ CrashRetentionResult PruneCrashArtifacts(const char* directory, unsigned keep) {
         return result;
     }
 #if defined(_WIN32)
-    return SweepCrashArtifacts(directory, applied);
+    return SweepCrashArtifacts(directory, applied, nullptr);
 #else
     CrashRetentionResult result;
     result.keep = applied;

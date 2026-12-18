@@ -681,6 +681,29 @@ std::string Cell(const std::string& text) {
     return escaped;
 }
 
+// A single-line value for a Markdown line: a newline in a crash evidence
+// record would break the line it is printed on.
+std::string LineText(const std::string& text) {
+    std::string out = text;
+    for (char& c : out) {
+        if (c == '\n' || c == '\r') c = ' ';
+    }
+    return out;
+}
+
+// A value for a Markdown code span: a backtick in the record would close the
+// span early and a newline would break it, so both are folded to plain text.
+std::string CodeText(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    for (char c : text) {
+        if (c == '`') out += '\'';
+        else if (c == '\n' || c == '\r') out += ' ';
+        else out += c;
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // The crash evidence record (issue #624)
 // ---------------------------------------------------------------------------
@@ -1080,14 +1103,16 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
     if (!report.crash_evidence.present) {
         out << "No crash evidence record was found.\n";
     } else {
-        out << "- Schema: `" << report.crash_evidence.schema << "`\n";
-        out << "- Phase: `" << report.crash_evidence.phase << "`\n";
-        out << "- Exception: " << report.crash_evidence.exception_name << " ("
-            << report.crash_evidence.exception_code << ")\n";
-        out << "- Address class: " << report.crash_evidence.address_class << "\n";
+        // The record's strings come from a file outside this process, so every
+        // one printed here is folded to one line with no backtick.
+        out << "- Schema: `" << CodeText(report.crash_evidence.schema) << "`\n";
+        out << "- Phase: `" << CodeText(report.crash_evidence.phase) << "`\n";
+        out << "- Exception: " << LineText(report.crash_evidence.exception_name) << " ("
+            << LineText(report.crash_evidence.exception_code) << ")\n";
+        out << "- Address class: " << LineText(report.crash_evidence.address_class) << "\n";
         if (!report.crash_evidence.module.empty()) {
-            out << "- Module: `" << report.crash_evidence.module << "`+"
-                << report.crash_evidence.module_offset << "\n";
+            out << "- Module: `" << CodeText(report.crash_evidence.module) << "`+"
+                << CodeText(report.crash_evidence.module_offset) << "\n";
         }
         out << "- Dump written: " << (report.crash_evidence.dump_written ? "yes" : "no") << "\n";
         if (!report.crash_evidence.frames.empty()) {
@@ -1096,7 +1121,7 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
         if (!report.crash_evidence.switches.empty()) {
             out << "- Switches:";
             for (const std::string& name : report.crash_evidence.switches) {
-                out << " `" << name << "`";
+                out << " `" << CodeText(name) << "`";
             }
             out << "\n";
         }

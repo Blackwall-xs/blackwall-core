@@ -90,6 +90,13 @@ void LockShared(SharedTrace& shared) {
     }
 }
 
+// The crash path's read of the page never spins: the faulting thread may be
+// inside a recorder call and holding this lock itself, so a busy lock is
+// reported rather than waited for (issue #624).
+bool TryLockShared(SharedTrace& shared) {
+    return InterlockedCompareExchange(&shared.lock, 1, 0) == 0;
+}
+
 void UnlockShared(SharedTrace& shared) { InterlockedExchange(&shared.lock, 0); }
 
 bool SharedArmed() { return SharedTracePage()->armed != 0; }
@@ -104,6 +111,7 @@ SharedTrace* SharedTracePage() {
 }
 
 void LockShared(SharedTrace&) {}
+bool TryLockShared(SharedTrace&) { return true; }
 void UnlockShared(SharedTrace&) {}
 
 bool SharedArmed() { return SharedTracePage()->armed != 0; }
@@ -551,7 +559,13 @@ BootTraceSnapshot ReadBootTrace() {
     }
     {
         SharedTrace& shared = *SharedTracePage();
-        LockShared(shared);
+        if (!TryLockShared(shared)) {
+            // The faulting thread may hold the page lock inside a recorder
+            // call; never wait for it. The mutex-protected fields above are
+            // still valid, and the reader says the rest is untrustworthy.
+            snapshot.readable = false;
+            return snapshot;
+        }
         snapshot.shim_files_opened = shared.shim_files_opened;
         snapshot.delay_loads_resolved = shared.delay_loads_resolved;
         snapshot.last_shim_file_ms = shared.shim_file_ms;
@@ -590,7 +604,13 @@ void ReadBootTraceFixed(BootTraceFixedSnapshot* out) {
         CopyInto(out->last_call, sizeof(out->last_call), g_call_names[last_id - 1]);
     }
     SharedTrace& shared = *SharedTracePage();
-    LockShared(shared);
+    if (!TryLockShared(shared)) {
+        // A fault inside one of the recorder calls holds the page lock on the
+        // faulting thread itself; the read is skipped and the record reports
+        // `readable: false` instead of spinning here forever.
+        out->readable = false;
+        return;
+    }
     out->shim_files_opened = shared.shim_files_opened;
     out->delay_loads_resolved = shared.delay_loads_resolved;
     CopyInto(out->last_shim_file, sizeof(out->last_shim_file), shared.shim_file);

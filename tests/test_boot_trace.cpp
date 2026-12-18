@@ -418,6 +418,41 @@ void TestTracedChildCrashReport() {
     std::remove(stderr_path.c_str());
 }
 
+// Issue #624: the fixed-buffer read the crash evidence writer calls must never
+// wait on the shared module page lock. A fault inside a recorder call leaves
+// that lock held on the faulting thread itself, so the read is a try-lock: the
+// snapshot comes back at once with `readable` false instead of spinning.
+void TestFixedReadDoesNotWaitOnSharedLock() {
+    RearmTrace();
+    blackwall::BootTraceFixedSnapshot snapshot;
+    blackwall::ReadBootTraceFixed(&snapshot);
+    CHECK(snapshot.readable);
+
+    const std::wstring name =
+        L"Local\\BlackwallBootTrace-" + std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+    CHECK(mapping != nullptr);
+    if (mapping == nullptr) return;
+    void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG));
+    CHECK(view != nullptr);
+    if (view == nullptr) {
+        CloseHandle(mapping);
+        return;
+    }
+    // The first member of the shared page is the lock; hold it as a writer
+    // inside a recorder call would.
+    volatile LONG* lock = static_cast<volatile LONG*>(view);
+    InterlockedExchange(lock, 1);
+    const ULONGLONG start = GetTickCount64();
+    blackwall::ReadBootTraceFixed(&snapshot);
+    const ULONGLONG elapsed = GetTickCount64() - start;
+    InterlockedExchange(lock, 0);
+    CHECK(!snapshot.readable);
+    CHECK(elapsed < 1000);
+    UnmapViewOfFile(view);
+    CloseHandle(mapping);
+}
+
 #endif  // _WIN32
 
 void TestCrashReportCarriesTheTrace() {
@@ -463,6 +498,7 @@ int main(int argc, char** argv) {
     TestCrashReportCarriesTheTrace();
 #if defined(_WIN32)
     TestTracedChildCrashReport();
+    TestFixedReadDoesNotWaitOnSharedLock();
 #endif
     blackwall::SetBootTraceEnabled(false);
 
