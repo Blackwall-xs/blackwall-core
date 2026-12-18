@@ -137,11 +137,12 @@ bool BootCodeNamesFrameStall(uint32_t code) noexcept {
     return static_cast<int>(code) == kFrameStallExitCode;
 }
 
-BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code) noexcept {
+BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code,
+                                          bool frame_stall_armed) noexcept {
     if (timed_out) return BootExitClass::Timeout;
     if (exit_code == 0) return BootExitClass::Clean;
     const uint32_t code = static_cast<uint32_t>(exit_code);
-    if (BootCodeNamesFrameStall(code)) return BootExitClass::Stall;
+    if (frame_stall_armed && BootCodeNamesFrameStall(code)) return BootExitClass::Stall;
     if (BootCodeNamesDeviceLost(code)) return BootExitClass::HostFault;
     if (BootCodeNamesFault(code)) return BootExitClass::GuestFault;
     return BootExitClass::GuestNonZero;

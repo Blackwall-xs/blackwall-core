@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Issue #617: the frame-stall watchdog state machine with an injected present
-// counter and clock, the named wait-slot registry, the report formatter and
-// file output, the switch default-off path, and the stall exit-class
-// classification in the boot report and the diagnose report.
+// counter and clock, the named wait-slot registry (including a concurrent
+// snapshot that must never read a torn note), the report formatter and file
+// output (including an unwritable report path), the switch default-off path,
+// the lock-free frame counts the exit hook records, and the stall exit-class
+// classification in the boot report and the diagnose report (emitted only for
+// a stall exit while the switch is armed).
 //
 // Device-free, no sleep and no process exit: every exit is an injected
 // callback, so the whole test runs on the cpu lane.
@@ -342,6 +345,105 @@ void TestReportFileOutput() {
     std::filesystem::remove(path, ec);
 }
 
+void TestReportFileWriteFailure() {
+    // Issue #617 review: an unwritable BLACKWALL_FRAME_STALL_REPORT path still
+    // writes the stderr block and never stops the exit.
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / "blackwall_frame_stall_report_dir";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    SX_REQUIRE(std::filesystem::is_directory(dir));
+    FrameStallConfig config;
+    config.stall_ms = 100;
+    config.grace_ms = 0;
+    config.report_path = dir.string();  // a directory cannot be opened as a file
+    FrameStallWatchdog watchdog(config);
+    int64_t clock = 0;
+    int exits = 0;
+    int exit_code = 0;
+    watchdog.SetClock([&]() { return clock; });
+    watchdog.SetPresentCounter([]() { return uint64_t{1}; });
+    watchdog.SetExitFn([&](int code) {
+        ++exits;
+        exit_code = code;
+    });
+    watchdog.Start();
+    clock = 100;
+    SX_REQUIRE(watchdog.Poll() == FrameStallWatchdog::Step::Exited);
+    SX_REQUIRE(watchdog.ReportsWritten() == 1);
+    SX_REQUIRE(exits == 1);
+    SX_REQUIRE(exit_code == blackwall::runtime::kFrameStallExitCode);
+    std::filesystem::remove_all(dir, ec);
+}
+
+void TestWaitSlotSnapshotNeverTorn() {
+    // Issue #617 review: a slot's note is written under a per-slot seqlock, so
+    // a snapshot taken while another thread repeatedly enters and leaves the
+    // same slot never sees a partial note.
+    blackwall::runtime::FrameStallStateResetForTest();
+    blackwall::runtime::FrameStallStateSetArmedForTest(true);
+    const char* note = "compile-pool-note";
+    std::atomic<bool> stop{false};
+    std::thread writer([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            const uint32_t slot = blackwall::runtime::FrameStallWaitEnter(
+                StallWaitKind::CompilePoolWait, 0x44, note);
+            blackwall::runtime::FrameStallWaitLeave(slot);
+        }
+    });
+    for (int i = 0; i < 4000; ++i) {
+        const std::vector<FrameStallWaitEntry> slots =
+            blackwall::runtime::FrameStallSnapshotWaitSlots();
+        for (const FrameStallWaitEntry& entry : slots) {
+            SX_REQUIRE(entry.note.empty() || entry.note == note);
+            SX_REQUIRE(entry.kind == StallWaitKind::CompilePoolWait);
+            SX_REQUIRE(entry.key == 0x44);
+        }
+    }
+    stop.store(true, std::memory_order_release);
+    writer.join();
+    blackwall::runtime::FrameStallStateResetForTest();
+}
+
+void TestExitHookFrameCountsLockFree() {
+    // Issue #617 review: the exit hook records the presented count from the
+    // lock-free shared page (FrameStallExitFrameCounts), never from the shim's
+    // present-pacing query that takes the mutex a stalled presenter holds.
+    blackwall::runtime::FrameStallStateResetForTest();
+    blackwall::runtime::FrameStallStateSetArmedForTest(true);
+    for (int i = 0; i < 5; ++i) blackwall::runtime::FrameStallNotePresented();
+    const blackwall::runtime::BootFrameCounts counts =
+        blackwall::runtime::FrameStallExitFrameCounts();
+    SX_REQUIRE(counts.presented == 5);
+    SX_REQUIRE(counts.refused == 0);
+    SX_REQUIRE(counts.missed == 0);
+    SX_REQUIRE(counts.late == 0);
+
+    // The watchdog's exit hook runs on the reporting thread and returns without
+    // waiting on anything but the atomic page load.
+    FrameStallConfig config;
+    config.stall_ms = 50;
+    config.grace_ms = 0;
+    FrameStallWatchdog watchdog(config);
+    int64_t clock = 0;
+    watchdog.SetClock([&]() { return clock; });
+    watchdog.SetReportSink([&](const std::string&) {});
+    uint64_t hook_presented = 0;
+    bool hook_ran = false;
+    watchdog.SetExitHook([&]() {
+        hook_ran = true;
+        hook_presented = blackwall::runtime::FrameStallExitFrameCounts().presented;
+    });
+    watchdog.SetExitFn([&](int) {});
+    watchdog.Start();
+    clock = 50;
+    SX_REQUIRE(watchdog.Poll() == FrameStallWatchdog::Step::Exited);
+    SX_REQUIRE(hook_ran);
+    SX_REQUIRE(hook_presented == 5);
+    blackwall::runtime::FrameStallStateResetForTest();
+}
+
 void TestWaitSlotRegistryAndNamedKinds() {
     blackwall::runtime::FrameStallStateResetForTest();
     blackwall::runtime::FrameStallStateSetArmedForTest(true);
@@ -485,9 +587,14 @@ void TestExitClassStallClassification() {
     SX_REQUIRE(!blackwall::runtime::BootCodeNamesFrameStall(2));
     SX_REQUIRE(!blackwall::runtime::BootCodeNamesFrameStall(85));
     SX_REQUIRE(blackwall::runtime::BootExitClassForProcessExit(false, 0) == BootExitClass::Clean);
+    // Issue #617 review: exit code 86 names Stall only while the switch that
+    // arms the watchdog is set; with the switch off it stays the pre-#617
+    // guest-exit-nonzero class.
     SX_REQUIRE(blackwall::runtime::BootExitClassForProcessExit(false, 86) ==
+               BootExitClass::GuestNonZero);
+    SX_REQUIRE(blackwall::runtime::BootExitClassForProcessExit(false, 86, true) ==
                BootExitClass::Stall);
-    SX_REQUIRE(blackwall::runtime::BootExitClassForProcessExit(true, 86) ==
+    SX_REQUIRE(blackwall::runtime::BootExitClassForProcessExit(true, 86, true) ==
                BootExitClass::Timeout);
     SX_REQUIRE(blackwall::runtime::BootExitClassForProcessExit(false, 1) ==
                BootExitClass::GuestNonZero);
@@ -496,7 +603,12 @@ void TestExitClassStallClassification() {
     SX_REQUIRE(blackwall::runtime::BootExitClassForProcessExit(false, static_cast<int>(0x887A0005u)) ==
                BootExitClass::HostFault);
 
-    // Diagnose classifies the stall exit code as `stall` and ranks it.
+    // Diagnose classifies the stall exit code as `stall` and ranks it, but only
+    // while the switch is armed: with the switch off a run that exits 86 leaves
+    // the report byte-identical to the pre-#617 one (no exit_class key, no
+    // finding, no verdict sentence).
+    SetEnv("BLACKWALL_FRAME_STALL_MS", "250");
+    SX_REQUIRE(blackwall::runtime::FrameStallWantedByEnvironment());
     blackwall::diagnose::DiagnoseOptions options;
     options.package = "synthetic";
     blackwall::diagnose::BootOutcome outcome;
@@ -527,11 +639,27 @@ void TestExitClassStallClassification() {
     const std::string markdown = blackwall::diagnose::FormatDiagnoseMarkdown(report);
     SX_REQUIRE(Contains(markdown, "exit class stall"));
 
-    // A clean outcome still classifies clean.
+    // With the switch off, an exit 86 gets no exit class and no stall finding.
+    SetEnv("BLACKWALL_FRAME_STALL_MS", "");
+    SX_REQUIRE(!blackwall::runtime::FrameStallWantedByEnvironment());
+    const blackwall::diagnose::DiagnoseReport unarmed =
+        blackwall::diagnose::BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(unarmed.boot_exit_class.empty());
+    bool unarmed_stall = false;
+    for (const auto& finding : unarmed.findings) {
+        if (finding.kind == "stall") unarmed_stall = true;
+    }
+    SX_REQUIRE(!unarmed_stall);
+    SX_REQUIRE(!Contains(blackwall::diagnose::FormatDiagnoseJson(unarmed), "exit_class"));
+    SX_REQUIRE(!Contains(blackwall::diagnose::FormatDiagnoseMarkdown(unarmed), "exit class"));
+
+    // A clean outcome names no exit class either, armed or not.
     outcome.exit_code = 0;
     const blackwall::diagnose::DiagnoseReport clean =
         blackwall::diagnose::BuildDiagnoseReport("", options, outcome, artifacts);
-    SX_REQUIRE(clean.boot_exit_class == "clean");
+    SX_REQUIRE(clean.boot_exit_class.empty());
+    SX_REQUIRE(!Contains(blackwall::diagnose::FormatDiagnoseJson(clean), "exit_class"));
+    SX_REQUIRE(!Contains(blackwall::diagnose::FormatDiagnoseMarkdown(clean), "exit class"));
     bool clean_stall = false;
     for (const auto& finding : clean.findings) {
         if (finding.kind == "stall") clean_stall = true;
@@ -549,6 +677,9 @@ int main() {
     TestRecoveryInsideGraceAndSecondTriggerExits();
     TestGraceZeroExitsAtFirstTrigger();
     TestReportFileOutput();
+    TestReportFileWriteFailure();
+    TestWaitSlotSnapshotNeverTorn();
+    TestExitHookFrameCountsLockFree();
     TestWaitSlotRegistryAndNamedKinds();
     TestReportFormatter();
     TestExitClassStallClassification();

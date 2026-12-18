@@ -50,10 +50,14 @@ const char* BootExitClassName(BootExitClass exit_class) noexcept;
 bool BootExitClassFromName(const std::string& name, BootExitClass* out) noexcept;
 
 // Issue #617: the exit class of a child-process exit code. `timed_out` names
-// the bounded wait, the frame-stall exit code (86) names Stall, a DXGI removal
-// code HostFault, an exception code GuestFault, 0 Clean and any other non-zero
-// code GuestNonZero. The watchdog's own exit path states Stall directly.
-BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code) noexcept;
+// the bounded wait, a DXGI removal code HostFault, an exception code
+// GuestFault, 0 Clean and any other non-zero code GuestNonZero. The frame-stall
+// exit code (86) names Stall only when `frame_stall_armed` is true (the
+// BLACKWALL_FRAME_STALL_MS switch that arms the watchdog is set): without the
+// switch a guest's own exit 86 keeps the pre-#617 GuestNonZero class. The
+// watchdog's own in-process exit path states Stall directly.
+BootExitClass BootExitClassForProcessExit(bool timed_out, int exit_code,
+                                          bool frame_stall_armed = false) noexcept;
 
 // True for the frame-stall watchdog exit code (issue #617).
 bool BootCodeNamesFrameStall(uint32_t code) noexcept;

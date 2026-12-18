@@ -744,7 +744,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         (void)frame_stall_thread_guard;
         if (frame_stall_config.Enabled()) {
             frame_stall_watchdog.SetExitHook([&]() {
-                last_boot_report_.frames = QueryShimFrameCounts();
+                // Issue #617 review: never query D3D12XboxGetPresentPacingStats
+                // from the exit hook. It takes the shim's PresentPacingState
+                // mutex, which the stalled presenter thread holds across its
+                // vblank wait, so the hook would block and the process would
+                // never exit with code 86. The lock-free shared page already
+                // carries the presented count.
+                last_boot_report_.frames = runtime::FrameStallExitFrameCounts();
                 last_boot_report_.exit_class = runtime::BootExitClass::Stall;
                 if (boot_report_guard.wanted) {
                     runtime::DisarmBootReportForFault();
@@ -820,6 +826,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
         runtime::FrameStallWaitLeave(guest_call_wait_slot);
+        // Issue #617 review: the watchdog brackets the guest call only. Stop
+        // and join it here, before the guest stage stops and before the main
+        // thread writes the boot report, so a window that elapses during the
+        // teardown and report writes cannot fire the exit hook concurrently
+        // with them or kill a guest that already returned cleanly.
+        frame_stall_stop.store(true, std::memory_order_release);
+        if (frame_stall_thread.joinable()) frame_stall_thread.join();
         guest_stage.Stop();
         runtime::DisarmBootReportForFault();
         SetCrashFaultObserver(nullptr);
@@ -924,22 +937,26 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
 
     if (exit_code != 0) {
-        // Issue #569/#617: the child's exit code is the report's evidence on
-        // this path. The frame-stall code names a stall, a device-removal code
-        // names a lost device, an exception code a guest fault, any other
-        // non-zero code a plain non-zero exit.
+        // Issue #569: the child's exit code is the report's evidence on this
+        // path. A device-removal code names a lost device, an exception code a
+        // guest fault, any other non-zero code a plain non-zero exit.
+        // Issue #617 adds the frame-stall code as a stall only while
+        // BLACKWALL_FRAME_STALL_MS is armed: this child path is not watched by
+        // the watchdog, and with the switch off a guest's own exit 86 keeps the
+        // guest-exit-nonzero class it had before.
         const uint32_t code = static_cast<uint32_t>(exit_code);
-        last_boot_report_.exit_class = runtime::BootExitClassForProcessExit(false, exit_code);
+        const bool frame_stall =
+            runtime::BootCodeNamesFrameStall(code) && runtime::FrameStallWantedByEnvironment();
+        last_boot_report_.exit_class =
+            runtime::BootExitClassForProcessExit(false, exit_code, frame_stall);
         if (last_boot_report_.exit_class == runtime::BootExitClass::HostFault) {
             last_boot_report_.device_lost = true;
             last_boot_report_.device_lost_reason = runtime::BootDeviceLostReasonName(code);
-        } else if (runtime::BootCodeNamesFault(code) &&
-                   !runtime::BootCodeNamesFrameStall(code)) {
+        } else if (runtime::BootCodeNamesFault(code)) {
             runtime::ApplyBootGuestExitFault(&last_boot_report_, code);
         }
-        publish_evidence_exit_class(runtime::BootCodeNamesFrameStall(code)
-                                        ? kRunEvidenceExitStall
-                                        : kRunEvidenceExitGuestNonZero);
+        publish_evidence_exit_class(frame_stall ? kRunEvidenceExitStall
+                                                : kRunEvidenceExitGuestNonZero);
         char hex_buf[32] = {};
         std::snprintf(hex_buf, sizeof(hex_buf), "0x%08lX", static_cast<unsigned long>(exit_code));
         return Status::Error(StatusCode::DeviceError,

@@ -80,11 +80,15 @@ uint32_t CurrentThreadId32() {
 }
 #endif
 
-// One wait slot. `ready` is published after the fields are written, so a
-// snapshot never reads a half-written slot; `thread_id` 0 means free.
+// One wait slot. `thread_id` 0 means free. `seq` is a per-slot seqlock: the
+// owner bumps it to an odd value before the fields and the note are written
+// and to the next even value after, and a snapshot copies only a slot whose
+// `seq` was even and unchanged across the copy, so a note is never read torn.
+// `ready` is published last, after the fields and the closing `seq` bump.
 struct SharedWaitSlot {
     std::atomic<uint32_t> thread_id;
     std::atomic<uint32_t> ready;
+    std::atomic<uint32_t> seq;
     std::atomic<uint32_t> kind;
     std::atomic<uint64_t> key;
     std::atomic<int64_t> started_ms;
@@ -106,6 +110,7 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free,
 void ClearSlot(SharedWaitSlot& slot) {
     slot.ready.store(0, std::memory_order_relaxed);
     slot.thread_id.store(0, std::memory_order_relaxed);
+    slot.seq.store(0, std::memory_order_relaxed);
     slot.kind.store(0, std::memory_order_relaxed);
     slot.key.store(0, std::memory_order_relaxed);
     slot.started_ms.store(0, std::memory_order_relaxed);
@@ -153,9 +158,11 @@ SharedFrameStallState* SharedPage() {
 
 #endif
 
-// The per-module armed cache: -1 undecided, 0 off, 1 on. The page's armed flag
-// is the single source of truth for every module once published; the cache
-// keeps the hot path to one atomic load. A test override wins over both.
+// The per-module armed cache: -1 undecided, 0 off, 1 on. It is the source of
+// truth for this module's hot-path hooks: the environment is read once and the
+// shared page is not mapped while the switch is off. A test override wins over
+// the cache and also mirrors its value into the page's `armed` word, which is
+// kept for diagnostics and read by no hook.
 std::atomic<int> g_test_armed{-1};
 std::atomic<int> g_armed_cache{-1};
 
@@ -308,6 +315,12 @@ uint32_t FrameStallCompilesInFlight() {
     return page.compiles_in_flight.load(std::memory_order_relaxed);
 }
 
+BootFrameCounts FrameStallExitFrameCounts() noexcept {
+    BootFrameCounts counts;
+    counts.presented = FrameStallPresentedCount();
+    return counts;
+}
+
 uint32_t FrameStallWaitEnter(StallWaitKind kind, uint64_t key, const char* note,
                              int64_t started_ms) {
     if (!FrameStallStateArmed()) return kInvalidFrameStallWaitSlot;
@@ -322,10 +335,12 @@ uint32_t FrameStallWaitEnter(StallWaitKind kind, uint64_t key, const char* note,
             continue;
         }
         slot.ready.store(0, std::memory_order_relaxed);
+        slot.seq.fetch_add(1, std::memory_order_release);  // odd: write in progress
         slot.kind.store(static_cast<uint32_t>(kind), std::memory_order_relaxed);
         slot.key.store(key, std::memory_order_relaxed);
         slot.started_ms.store(started_ms, std::memory_order_relaxed);
         CopyNote(slot.note, note);
+        slot.seq.fetch_add(1, std::memory_order_release);  // even: stable
         slot.ready.store(1, std::memory_order_release);
         return i;
     }
@@ -351,6 +366,10 @@ std::vector<FrameStallWaitEntry> FrameStallSnapshotWaitSlots() {
     for (uint32_t i = 0; i < kMaxFrameStallWaitSlots; ++i) {
         const SharedWaitSlot& slot = page.slots[i];
         if (slot.ready.load(std::memory_order_acquire) == 0) continue;
+        // Copy only a stable slot: seq even and unchanged across the copy. A
+        // slot being written or released is skipped, never read torn.
+        const uint32_t seq = slot.seq.load(std::memory_order_acquire);
+        if (seq == 0 || (seq & 1u) != 0) continue;
         const uint32_t tid = slot.thread_id.load(std::memory_order_relaxed);
         if (tid == 0) continue;
         FrameStallWaitEntry entry;
@@ -360,6 +379,9 @@ std::vector<FrameStallWaitEntry> FrameStallSnapshotWaitSlots() {
         entry.key = slot.key.load(std::memory_order_relaxed);
         entry.started_ms = slot.started_ms.load(std::memory_order_relaxed);
         entry.note = SlotNote(slot.note);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (slot.seq.load(std::memory_order_relaxed) != seq) continue;
+        if (slot.ready.load(std::memory_order_relaxed) == 0) continue;
         out.push_back(std::move(entry));
     }
     return out;

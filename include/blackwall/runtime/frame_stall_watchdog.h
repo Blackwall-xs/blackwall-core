@@ -37,6 +37,8 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/runtime/boot_report.h"
+
 namespace blackwall::runtime {
 
 // The environment switches. `BLACKWALL_FRAME_STALL_MS`: positive decimal arms
@@ -127,6 +129,13 @@ void FrameStallNotePresented();
 uint64_t FrameStallPresentedCount();
 void FrameStallNoteCompileInFlight(int delta) noexcept;
 uint32_t FrameStallCompilesInFlight();
+
+// Issue #617: the frame counts the watchdog's exit hook records in the boot
+// report. The presented count is read from the lock-free shared page the shim's
+// present path already increments; the refused, missed and late counters stay
+// zero. The hook must never call the shim's present-pacing query, which takes
+// the pacing mutex the stalled presenter thread holds across its vblank wait.
+BootFrameCounts FrameStallExitFrameCounts() noexcept;
 
 // Wait-slot helpers. Enter claims a free slot and records the thread id, the
 // kind, the key, the start timestamp and a short note; it answers the slot
