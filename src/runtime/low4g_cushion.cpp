@@ -3,6 +3,8 @@
 
 #include "blackwall/runtime/low4g_cushion.h"
 
+#include "blackwall/kernel/guest_virtual_query.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -304,6 +306,10 @@ bool ReleaseLow4gCushionOnNoRoom(uint64_t request_bytes) {
         if (ReleaseCushion(base)) {
             state.base = 0;
             released = true;
+            // Issue #697: the host reservation is already free, so the
+            // permission epoch moves now, whether or not the caller's retry
+            // placement lands.
+            blackwall::BumpGuestPermissionEpoch();
         }
     }
     if (state.no_room_logged == 0) {
@@ -327,6 +333,8 @@ bool ReleaseProcessLow4gCushion() {
         if (ReleaseCushion(base)) {
             state.base = 0;
             released = true;
+            // Issue #697: same host release as the no-room path, same bump.
+            blackwall::BumpGuestPermissionEpoch();
         }
     }
     UnlockShared(state);

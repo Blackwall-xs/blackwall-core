@@ -273,6 +273,10 @@ Status XMemDirtyPageWatch::Watch(void* address, size_t bytes, uint64_t token, ui
                     WatchShards()[locked_shard].mutex.unlock();
                 }
                 PageFailures().fetch_add(1, std::memory_order_relaxed);
+                // Issue #697: this call changed page protections and rolled them
+                // back (or failed to), so a cached region answer is stale either
+                // way and the permission epoch moves before the error returns.
+                blackwall::console_insn::InvalidatePermissionCache();
                 return Status::Error(StatusCode::DeviceError, "A page of the watched range could not be protected");
             }
             bool inserted = false;
