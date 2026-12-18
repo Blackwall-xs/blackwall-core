@@ -140,6 +140,12 @@ struct EmulatorConfig {
     // Issue #621: --require-drive refuses to boot when the preferred letter
     // cannot be mapped to the package folder instead of picking a free one.
     bool require_package_drive = false;
+    // Issue #588: the safe-mode override (--safe-mode / --no-safe-mode). Empty
+    // falls through to the process environment, then the title profile key
+    // `safe_mode`, then off; a set value is an explicit override and wins over
+    // both. When safe mode resolves on the runner turns off the enumerated
+    // class B mechanisms listed by SafeModeDisabledSwitches.
+    std::optional<bool> safe_mode;
 };
 
 }  // namespace blackwall
