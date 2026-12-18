@@ -418,7 +418,7 @@ One JSON object per title run, on one host:
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded |
-| `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the three per-metric statuses (`rss_status`, `commit_status`, `gpu_status`) and the overall `budget_status`; and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; `memory_headroom` keeps reading `peak_commit_bytes` against `budget_bytes` |
+| `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the per-metric statuses (`rss_status`, `commit_status`, `gpu_status`, each emitted only when its metric has a reading) and the overall `budget_status` (the worst emitted status); and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; `memory_headroom` keeps reading `peak_commit_bytes` against `budget_bytes` |
 
 The passing fixture is an example record; it holds generic values only. Unknown
 members are ignored, so a newer writer still opens on an older tool. A field of
@@ -473,8 +473,13 @@ least 3 samples), which reports `growth_detected` when any series never fell and
 rose by more than the tolerance; a record with at least two samples carries the
 `growth` object, and a sample that frees allocations clears the flag; the
 measured record's band comes from `dedicated_video_memory_bytes` (zero or
-unknown selects `under-4gib`), and its budget statuses are evaluated at the
-larger of current and peak for each metric; the sustained window is a sliding
+unknown selects `under-4gib`), which a live session reads from
+`BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`: the runner publishes the
+adapter query's dedicated VRAM when `--evidence-out` is given and the
+`d3d12_xs` shim refines it from the adapter it creates the device on before
+the first present, so the band follows the selected adapter rather than a
+constant; its budget statuses are evaluated at the larger of current and peak
+for each metric; the sustained window is a sliding
 window over the last 60 s of presented frames fed from the present pacer's own
 clock (a refused present is counted and stays out of the window); and the first
 presented frame is timed from the run start, the first present slot the pacer
@@ -490,7 +495,9 @@ presented rate, and the accumulator keeps about 176 KiB at any rate and run
 length. The process-wide `RunEvidenceSession` arms from
 `BLACKWALL_EVIDENCE_OUT` (published by `blackwall boot --evidence-out PATH`,
 with `--evidence-tier 30fps|60fps` and `--evidence-memory-budget-bytes N` beside
-it; either of those without `--evidence-out` is refused at exit 1), samples
+it; either of those without `--evidence-out` is refused at exit 1; the
+`--evidence-out` path also publishes `BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES`
+from the adapter query, refined by the shim at device creation), samples
 memory on a 100 ms timer along the frame path, and writes the record and logs
 one `[Blackwall][run-evidence] wrote record` summary line when it finishes.
 With the switch unset no session exists and the run is unchanged (PR class B).
@@ -525,7 +532,11 @@ zero-filled or invented:
 | `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
 
 A `memory.json` with `measured: false` carries neither a peak nor a budget, and
-the verifier then names both missing fields. The produced document carries the
+the verifier then names both missing fields. A measured `memory.json` that
+predates issue #582 carries only `peak_commit_bytes` and `budget_bytes`: the
+builder then emits no `rss_status` or `gpu_status` for the absent metrics and
+computes `budget_status` from the metrics it has, so an absent metric is never
+reported as a pass. The produced document carries the
 title id and the runner's own measurements only: no path, no directory separator
 and no address, and a path-like title id is refused before anything is written.
 
@@ -546,8 +557,9 @@ the synthetic 60 s accumulator run are the only records judged so far. The live
 session fills `boot_report` with the fields the runner states: the exit class
 comes from the runner as above, so a non-zero guest exit is recorded
 `guest_exit_nonzero` and fails `no_fatal_fault`, until the boot report of issue
-#569 lands. It cannot yet observe device loss, a non-fatal fault, input or
-audio presence: a live record states `device_lost: false`, `fault: null`,
+#569 lands. On a Vulkan or otherwise unknown adapter the shim publishes no dedicated VRAM,
+so the live record's band stays `under-4gib`. It cannot yet observe device loss,
+a non-fatal fault, input or audio presence: a live record states `device_lost: false`, `fault: null`,
 `input.present: false` and `audio.present: false`, so it fails `input_present`
 and `audio_present` rather than inventing them. In child-process mode the record
 is written inside the guest process when the shim unloads, where the runner's

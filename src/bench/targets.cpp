@@ -8,6 +8,7 @@
 
 #include "blackwall/bench/targets.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <string>

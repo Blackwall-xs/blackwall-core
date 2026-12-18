@@ -112,7 +112,9 @@ Every `memory` object also carries the generic VRAM-band budget of section 1.5:
 `band`, the three ceilings (`rss_limit_bytes`, `commit_limit_bytes`,
 `gpu_limit_bytes`), and, when `measured` is true, `rss_status`, `commit_status`,
 `gpu_status` and the worst-case `budget_status`. A report that was not measured
-omits the statuses rather than claiming a pass.
+omits the statuses rather than claiming a pass; a measured report whose
+`memory` object lacks one of the metric readings omits that metric's status
+and computes `budget_status` from the metrics it does carry.
 
 ### 1.3 Internal render resolutions
 
@@ -432,7 +434,10 @@ Each `arm_results[]` entry:
 Each `arm_results[].rungs[]` entry carries `rung`, `range_class`, `shape`,
 `texture_row_major`, `range_bytes`, `duration_seconds`, `draw_count`, the same
 `frame_time`, `page_ops`, `copies`, `rendered_*`, `presented_*`, `memory` and
-`cache` fields as an adapter row, and a `gpu` object as described above.
+`cache` fields as an adapter row, and a `gpu` object as described above. An
+arm runs on the run's single device, so its rungs' `memory` band and ceilings
+use the first adapter row's `dedicated_video_memory`; a report with several
+adapters therefore states the first adapter's band for every arm.
 
 The `comparison` object:
 

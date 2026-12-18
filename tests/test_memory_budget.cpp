@@ -11,6 +11,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -18,9 +22,16 @@
 #include "blackwall/bench/playability.h"
 #include "blackwall/bench/targets.h"
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/memory_telemetry.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "sx_check.h"
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -29,8 +40,15 @@ using blackwall::MemoryGrowthSample;
 using blackwall::MemoryGrowthTracker;
 using blackwall::MemoryMetricDrift;
 using blackwall::MemoryTelemetry;
+using blackwall::BuildRunEvidenceRecordFromDirectory;
+using blackwall::FormatFrameLogSample;
+using blackwall::FrameLogHeaderLine;
+using blackwall::FrameLogSample;
+using blackwall::FramePresentMode;
 using blackwall::RunEvidenceAccumulator;
+using blackwall::RunEvidenceBuildResult;
 using blackwall::RunEvidenceConfig;
+using blackwall::RunEvidenceSession;
 using blackwall::XMemAdapterClass;
 using blackwall::bench::AdapterMeasurement;
 using blackwall::bench::DefaultStage4Targets;
@@ -63,6 +81,93 @@ constexpr uint64_t kGiB = kMemoryBudgetGiB;
 
 bool Contains(const std::string& text, const std::string& needle) {
     return text.find(needle) != std::string::npos;
+}
+
+class TempDirectory {
+public:
+    explicit TempDirectory(const char* name) {
+        static int counter = 0;
+        std::filesystem::path base(BLACKWALL_BINARY_DIR);
+#if defined(_WIN32)
+        const int pid = _getpid();
+#else
+        const int pid = static_cast<int>(getpid());
+#endif
+        dir_ = base / (std::string(name) + "-" + std::to_string(pid) + "-" +
+                       std::to_string(counter++));
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+        std::filesystem::create_directories(dir_, ec);
+        SX_REQUIRE(!ec);
+    }
+    ~TempDirectory() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir_, ec);
+    }
+    TempDirectory(const TempDirectory&) = delete;
+    TempDirectory& operator=(const TempDirectory&) = delete;
+    std::string path() const { return dir_.string(); }
+    std::filesystem::path file(const char* name) const { return dir_ / name; }
+
+private:
+    std::filesystem::path dir_;
+};
+
+void WriteFile(const std::filesystem::path& path, const std::string& text) {
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    SX_REQUIRE(static_cast<bool>(file));
+    file << text;
+    file.flush();
+    SX_REQUIRE(static_cast<bool>(file));
+}
+
+std::string ReadFile(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    SX_REQUIRE(static_cast<bool>(file));
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+void SetEnvText(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    if (value[0] == '\0') {
+        unsetenv(name);
+    } else {
+        setenv(name, value, 1);
+    }
+#endif
+}
+
+// One passing run evidence directory whose memory.json carries `memory_json`.
+void WriteRunEvidenceFixture(const TempDirectory& temp, const std::string& memory_json) {
+    WriteFile(temp.file(blackwall::kRunEvidenceRunFile),
+              std::string("{\"schema\":\"") + blackwall::kRunEvidenceDirectorySchema +
+                  "\",\"title_id\":\"synthetic-memory-budget\"}");
+    WriteFile(temp.file(blackwall::kRunEvidenceBootReportFile),
+              std::string("{\"schema\":\"") + blackwall::kRunEvidenceBootReportSchema +
+                  "\",\"exit_class\":\"clean\",\"frames_presented\":3700," +
+                  "\"device_lost\":false,\"fault\":null}");
+    std::string frame_log = FrameLogHeaderLine() + "\n";
+    for (uint32_t i = 0; i < 3700; ++i) {
+        FrameLogSample sample;
+        sample.frame = i;
+        sample.cpu_us = 8250;
+        sample.gpu_wait_us = 8250;
+        sample.pacing_target_us = 16500;
+        sample.present_mode = FramePresentMode::SoftwareTimer;
+        sample.dropped = false;
+        frame_log += FormatFrameLogSample(sample) + "\n";
+    }
+    WriteFile(temp.file(blackwall::kRunEvidenceFrameLogFile), frame_log);
+    WriteFile(temp.file(blackwall::kRunEvidenceAvSyncFile),
+              std::string("{\"schema\":\"") + blackwall::kRunEvidenceAvSyncSchema +
+                  "\",\"present\":true,\"within_budget\":true,\"frames_presented\":3700," +
+                  "\"underruns\":0,\"overruns\":0,\"worst_drift_samples\":1}");
+    WriteFile(temp.file(blackwall::kRunEvidenceInputFile),
+              std::string("{\"schema\":\"") + blackwall::kRunEvidenceInputSchema +
+                  "\",\"present\":true}");
+    WriteFile(temp.file(blackwall::kRunEvidenceMemoryFile), memory_json);
 }
 
 uint32_t Rank(MemoryBudgetStatus status) {
@@ -436,6 +541,98 @@ void TestTelemetrySampleCarriesByteFields() {
     SX_REQUIRE(telemetry.tracked_gpu_bytes == blackwall::SampleTrackedGpuAllocationBytes());
 }
 
+// Regression (PR #738 review B1): a pre-#582 memory.json carries only
+// `measured`, `peak_commit_bytes` and `budget_bytes`. The absent RSS and
+// tracked GPU metrics must not be emitted as `pass`; the band, ceilings and
+// present-metric statuses stay.
+void TestDirectoryBuilderPre582MemoryJsonOmitsAbsentStatuses() {
+    TempDirectory temp("bw-memory-budget-pre582");
+    // 4 GiB peak commit against the under-4gib 3 GiB ceiling: the present
+    // metric fails, so the overall status is fail from the present metric only.
+    const uint64_t peak_commit = 4 * kGiB;
+    const std::string memory_json =
+        std::string("{\"schema\":\"") + blackwall::kRunEvidenceMemorySchema +
+        "\",\"measured\":true,\"peak_commit_bytes\":" + std::to_string(peak_commit) +
+        ",\"budget_bytes\":" + std::to_string(8 * kGiB) + "}";
+    WriteRunEvidenceFixture(temp, memory_json);
+    const RunEvidenceBuildResult built =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(built.ok);
+    // The band and ceilings come from the unknown (zero) dedicated VRAM.
+    SX_REQUIRE(Contains(built.record_json, "\"band\":\"under-4gib\""));
+    SX_REQUIRE(Contains(built.record_json, "\"rss_limit_bytes\":2147483648"));
+    SX_REQUIRE(Contains(built.record_json, "\"commit_limit_bytes\":3221225472"));
+    SX_REQUIRE(Contains(built.record_json, "\"gpu_limit_bytes\":1073741824"));
+    // Only the present metric gets a status, and the overall status follows it.
+    SX_REQUIRE(Contains(built.record_json, "\"commit_status\":\"fail\""));
+    SX_REQUIRE(Contains(built.record_json, "\"budget_status\":\"fail\""));
+    SX_REQUIRE(!Contains(built.record_json, "\"rss_status\""));
+    SX_REQUIRE(!Contains(built.record_json, "\"gpu_status\""));
+    SX_REQUIRE(!Contains(built.record_json, "\"rss_bytes\""));
+    SX_REQUIRE(!Contains(built.record_json, "\"tracked_gpu_bytes\""));
+}
+
+// The same builder with the optional #582 fields present carries every status.
+void TestDirectoryBuilderOptionalFieldsPresentCarryStatuses() {
+    TempDirectory temp("bw-memory-budget-options");
+    const std::string memory_json =
+        std::string("{\"schema\":\"") + blackwall::kRunEvidenceMemorySchema +
+        "\",\"measured\":true,\"peak_commit_bytes\":" + std::to_string(7 * kGiB) +
+        ",\"budget_bytes\":" + std::to_string(8 * kGiB) +
+        ",\"rss_bytes\":" + std::to_string(5 * kGiB) +
+        ",\"peak_rss_bytes\":" + std::to_string(5 * kGiB) +
+        ",\"commit_bytes\":" + std::to_string(7 * kGiB) +
+        ",\"tracked_gpu_bytes\":" + std::to_string(9 * kGiB) +
+        ",\"peak_tracked_gpu_bytes\":" + std::to_string(9 * kGiB) +
+        ",\"dedicated_video_memory_bytes\":" + std::to_string(12 * kGiB) + "}";
+    WriteRunEvidenceFixture(temp, memory_json);
+    const RunEvidenceBuildResult built =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(built.ok);
+    SX_REQUIRE(Contains(built.record_json, "\"band\":\"10to16gib\""));
+    SX_REQUIRE(Contains(built.record_json, "\"rss_limit_bytes\":6442450944"));
+    SX_REQUIRE(Contains(built.record_json, "\"commit_limit_bytes\":8589934592"));
+    SX_REQUIRE(Contains(built.record_json, "\"gpu_limit_bytes\":8589934592"));
+    SX_REQUIRE(Contains(built.record_json, "\"rss_bytes\":" + std::to_string(5 * kGiB)));
+    SX_REQUIRE(Contains(built.record_json, "\"tracked_gpu_bytes\":" + std::to_string(9 * kGiB)));
+    SX_REQUIRE(Contains(built.record_json, "\"rss_status\":\"warn\""));
+    SX_REQUIRE(Contains(built.record_json, "\"commit_status\":\"warn\""));
+    SX_REQUIRE(Contains(built.record_json, "\"gpu_status\":\"fail\""));
+    SX_REQUIRE(Contains(built.record_json, "\"budget_status\":\"fail\""));
+}
+
+// Regression (PR #738 review B2): FromEnvironment reads the published
+// dedicated VRAM and the live session record lands in the matching band.
+void TestFromEnvironmentDedicatedVramSelectsBand() {
+    TempDirectory temp("bw-memory-budget-session");
+    const std::string out_path = temp.file("evidence.json").string();
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", out_path.c_str());
+    SetEnvText("BLACKWALL_TITLE_ID", "synthetic-memory-budget");
+    SetEnvText("BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES",
+               std::to_string(12 * kGiB).c_str());
+    SetEnvText("BLACKWALL_EVIDENCE_TIER", "");
+    SetEnvText("BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES", "");
+    RunEvidenceSession* session = RunEvidenceSession::FromEnvironment();
+    SX_REQUIRE(session != nullptr);
+    SX_REQUIRE(session->accumulator().config().dedicated_video_memory_bytes == 12 * kGiB);
+    session->MarkRunStart(0);
+    session->OnPresent(1000000, true);
+    SX_REQUIRE(session->Finish("clean", false, ""));
+    const std::string json = ReadFile(temp.file("evidence.json"));
+    // 12 GiB dedicated VRAM: the 10-16 GiB band ceilings, never the
+    // under-4gib 2/3/1 GiB ceilings a zero dedicated VRAM would select.
+    SX_REQUIRE(Contains(json, "\"band\":\"10to16gib\""));
+    SX_REQUIRE(Contains(json, "\"rss_limit_bytes\":6442450944"));
+    SX_REQUIRE(Contains(json, "\"commit_limit_bytes\":8589934592"));
+    SX_REQUIRE(Contains(json, "\"gpu_limit_bytes\":8589934592"));
+    SX_REQUIRE(Contains(json, "\"rss_status\":"));
+    SX_REQUIRE(Contains(json, "\"gpu_status\":"));
+    SX_REQUIRE(!Contains(json, "\"band\":\"under-4gib\""));
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", "");
+    SetEnvText("BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES", "");
+    SetEnvText("BLACKWALL_TITLE_ID", "");
+}
+
 }  // namespace
 
 int main() {
@@ -450,6 +647,9 @@ int main() {
     TestSessionReportCarriesMemoryBudgetAndGrowth();
     TestSessionUnknownVramUsesLowestBand();
     TestTelemetrySampleCarriesByteFields();
+    TestDirectoryBuilderPre582MemoryJsonOmitsAbsentStatuses();
+    TestDirectoryBuilderOptionalFieldsPresentCarryStatuses();
+    TestFromEnvironmentDedicatedVramSelectsBand();
     std::printf("test_memory_budget: all checks passed\n");
     return 0;
 }

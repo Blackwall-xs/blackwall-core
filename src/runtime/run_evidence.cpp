@@ -312,9 +312,15 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
     }
     if (record.has_budget_status) {
         out += ",\"budget_status\":" + Quote(record.budget_status);
-        out += ",\"rss_status\":" + Quote(record.rss_status);
+        // Issue #582 review B1: a status is emitted only for a metric with a
+        // reading; an absent metric stays missing instead of claiming a pass.
+        if (record.has_rss_status) {
+            out += ",\"rss_status\":" + Quote(record.rss_status);
+        }
         out += ",\"commit_status\":" + Quote(record.commit_status);
-        out += ",\"gpu_status\":" + Quote(record.gpu_status);
+        if (record.has_gpu_status) {
+            out += ",\"gpu_status\":" + Quote(record.gpu_status);
+        }
         out += ",\"rss_limit_bytes\":" + std::to_string(record.rss_budget_bytes);
         out += ",\"commit_limit_bytes\":" + std::to_string(record.commit_budget_bytes);
         out += ",\"gpu_limit_bytes\":" + std::to_string(record.gpu_budget_bytes);
@@ -370,18 +376,6 @@ void RunEvidenceAccumulator::SampleMemoryBytes(uint64_t working_set_bytes,
     sample.rss_bytes = working_set_bytes;
     sample.commit_bytes = private_commit_bytes;
     sample.tracked_gpu_bytes = tracked_gpu_bytes;
-    growth_.Record(sample);
-}
-
-void RunEvidenceAccumulator::SampleTrackedGpuBytes(uint64_t bytes) {
-    ++memory_samples_;
-    memory_measured_ = true;
-    tracked_gpu_bytes_ = bytes;
-    peak_tracked_gpu_bytes_ = std::max(peak_tracked_gpu_bytes_, bytes);
-    MemoryGrowthSample sample;
-    sample.rss_bytes = rss_bytes_;
-    sample.commit_bytes = commit_bytes_;
-    sample.tracked_gpu_bytes = bytes;
     growth_.Record(sample);
 }
 
@@ -469,6 +463,10 @@ void RunEvidenceAccumulator::SetAudioEvidenceJson(std::string json) {
 
 void RunEvidenceAccumulator::SetMemoryBudgetBytes(uint64_t bytes) {
     config_.memory_budget_bytes = bytes;
+}
+
+void RunEvidenceAccumulator::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
+    config_.dedicated_video_memory_bytes = bytes;
 }
 
 double RunEvidenceAccumulator::first_frame_ms() const noexcept {
@@ -573,8 +571,10 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
         record.band = gpu::VramBandName(measured.band);
         record.has_budget_status = true;
         record.budget_status = gpu::MemoryBudgetStatusName(measured.overall);
+        record.has_rss_status = true;
         record.rss_status = gpu::MemoryBudgetStatusName(measured.rss);
         record.commit_status = gpu::MemoryBudgetStatusName(measured.commit);
+        record.has_gpu_status = true;
         record.gpu_status = gpu::MemoryBudgetStatusName(measured.gpu);
         record.rss_budget_bytes = measured.limits.rss_bytes;
         record.commit_budget_bytes = measured.limits.commit_bytes;
@@ -649,6 +649,23 @@ void RunEvidenceSession::MarkRunStart(int64_t timestamp_us) {
     accumulator_.MarkRunStart(timestamp_us);
 }
 
+void PublishRunEvidenceDedicatedVideoMemoryBytes(uint64_t bytes) {
+    const char* out_path = std::getenv(kRunEvidenceOutSwitchName);
+    if (out_path == nullptr || out_path[0] == '\0') {
+        return;
+    }
+    const std::string value = std::to_string(bytes);
+#if defined(_WIN32)
+    _putenv_s(kRunEvidenceDedicatedVramSwitchName, value.c_str());
+#else
+    setenv(kRunEvidenceDedicatedVramSwitchName, value.c_str(), 1);
+#endif
+}
+
+void RunEvidenceSession::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
+    accumulator_.SetDedicatedVideoMemoryBytes(bytes);
+}
+
 RunEvidenceSession* RunEvidenceSession::FromEnvironment() {
     // The switches are read once: a run either writes one record or none. With
     // BLACKWALL_EVIDENCE_OUT unset the cached answer is nullptr and nothing
@@ -685,6 +702,12 @@ RunEvidenceSession* RunEvidenceSession::FromEnvironment() {
         if (budget_text != nullptr && budget_text[0] != '\0' &&
             ParseDecimalUint64(budget_text, &budget)) {
             config.memory_budget_bytes = budget;
+        }
+        const char* vram_text = std::getenv(kRunEvidenceDedicatedVramSwitchName);
+        uint64_t dedicated_vram = 0;
+        if (vram_text != nullptr && vram_text[0] != '\0' &&
+            ParseDecimalUint64(vram_text, &dedicated_vram)) {
+            config.dedicated_video_memory_bytes = dedicated_vram;
         }
         return std::make_unique<RunEvidenceSession>(std::move(config), out_path);
     }();
@@ -953,11 +976,29 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
         const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
         record.has_band = true;
         record.band = gpu::VramBandName(measured.band);
+        // Issue #582 review B1: a pre-#582 memory.json carries only peak
+        // commit, so absent RSS and tracked GPU metrics are not emitted as
+        // pass. The overall status is the worst of the emitted metrics only.
+        const bool rss_present = record.has_rss || record.has_peak_rss;
+        const bool gpu_present = record.has_tracked_gpu || record.has_peak_tracked_gpu;
         record.has_budget_status = true;
-        record.budget_status = gpu::MemoryBudgetStatusName(measured.overall);
-        record.rss_status = gpu::MemoryBudgetStatusName(measured.rss);
+        record.has_rss_status = rss_present;
+        record.has_gpu_status = gpu_present;
+        if (rss_present) {
+            record.rss_status = gpu::MemoryBudgetStatusName(measured.rss);
+        }
         record.commit_status = gpu::MemoryBudgetStatusName(measured.commit);
-        record.gpu_status = gpu::MemoryBudgetStatusName(measured.gpu);
+        if (gpu_present) {
+            record.gpu_status = gpu::MemoryBudgetStatusName(measured.gpu);
+        }
+        gpu::MemoryBudgetStatus overall = measured.commit;
+        if (rss_present) {
+            overall = std::max(overall, measured.rss);
+        }
+        if (gpu_present) {
+            overall = std::max(overall, measured.gpu);
+        }
+        record.budget_status = gpu::MemoryBudgetStatusName(overall);
         record.rss_budget_bytes = measured.limits.rss_bytes;
         record.commit_budget_bytes = measured.limits.commit_bytes;
         record.gpu_budget_bytes = measured.limits.gpu_bytes;

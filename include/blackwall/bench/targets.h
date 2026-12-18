@@ -136,6 +136,10 @@ struct Stage4Verdict {
 
     // Issue #582: the worst adapter's memory budget measurement under the
     // generic VRAM-band policy. False when no adapter carried a memory reading.
+    // The band, ceilings and evaluated readings are those of the first adapter
+    // that reached the highest overall status, and each per-metric status is
+    // the worst across all measured adapters; with one adapter they are that
+    // adapter's own measurement.
     bool has_memory_budget = false;
     gpu::MemoryBudgetMeasurement memory_budget{};
 

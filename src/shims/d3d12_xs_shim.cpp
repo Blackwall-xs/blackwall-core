@@ -58,6 +58,7 @@
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_signature_coverage.h"
@@ -21899,9 +21900,15 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
                          (chosen.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) ? " (WARP/software)"
                                                                      : " (hardware)");
             std::fflush(stderr);
+            // Issue #582: state the selected adapter's dedicated VRAM before
+            // the first present so the live evidence record's memory budget
+            // band reflects it (no-op while the evidence writer is off).
+            blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
+                static_cast<uint64_t>(chosen.DedicatedVideoMemory));
         } else {
             std::fprintf(stderr, "[Blackwall][d3d12] Adapter: none\n");
             std::fflush(stderr);
+            blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(0u);
         }
     }
 
@@ -22247,6 +22254,13 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
         }
         ProbeDredSupport(static_cast<ID3D12Device*>(state->backend->NativeDevice()), state->tdr);
     }
+    // Issue #582: publish the selected adapter's dedicated VRAM before the first
+    // present so the live run evidence record's memory budget band follows the
+    // adapter the device was created on. The Vulkan backend reports no
+    // dedicated VRAM here, so it leaves the band at the unknown lowest band; a
+    // no-op while the evidence writer is off.
+    blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
+        state->backend ? state->backend->AdapterInfo().dedicated_video_memory : 0u);
     // Issue #531: the same early view-heap probe the COM device path takes, so
     // the effective limit is recorded and logged before the first translation.
     (void)blackwall::gpu::ProbedDescriptorViewHeapLimit();

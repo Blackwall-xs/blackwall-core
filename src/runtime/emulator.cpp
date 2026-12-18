@@ -355,6 +355,15 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             set_env("BLACKWALL_EVIDENCE_MEMORY_BUDGET_BYTES",
                     config_.evidence_memory_budget_bytes.c_str());
         }
+        // Issue #582: the live record's memory budget band follows the
+        // selected adapter's dedicated VRAM. A run that asks for WARP has no
+        // dedicated VRAM and states 0, which selects the lowest band. The
+        // shim refines this from the adapter it creates the device on before
+        // the first present, so a hardware fallback is still measured.
+        const XMemAdapterMemoryInfo evidence_adapter =
+            config_.prefer_warp ? XMemAdapterMemoryInfo{} : QueryXMemAdapterMemoryInfo();
+        set_env(kRunEvidenceDedicatedVramSwitchName,
+                std::to_string(evidence_adapter.dedicated_video_memory).c_str());
         // No exit class yet: a stale value inherited from the caller's
         // environment must not leak into this run's record, and a child guest
         // process inherits the empty value.
