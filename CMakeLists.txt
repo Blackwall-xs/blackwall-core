@@ -174,6 +174,7 @@ add_library(blackwall_core STATIC
     src/gpu/warm_manifest.cpp
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
+    src/gpu/mip_residency_guard.cpp
     src/gpu/placed_shadow_slab_allocator.cpp
     src/gpu/texture_stream_pressure.cpp
     src/gpu/texture_pressure_wiring.cpp
@@ -1086,6 +1087,13 @@ blackwall_enable_warnings(test_f80_hierarchical_writewatch)
 blackwall_add_test(test_placed_shadow_slab_allocator tests/test_placed_shadow_slab_allocator.cpp)
 set_tests_properties(test_placed_shadow_slab_allocator PROPERTIES LABELS "win32;cpu")
 blackwall_enable_warnings(test_placed_shadow_slab_allocator)
+# Issue #686: the in-place mip-residency guard (two-phase promotion through an
+# injected allocator hook, rollback on VRAM OOM keeping the previous mip chain,
+# in-place demotion). Device-free and portable, so the test runs wherever the
+# library builds.
+blackwall_add_test(test_mip_residency_guard tests/test_mip_residency_guard.cpp)
+set_tests_properties(test_mip_residency_guard PROPERTIES LABELS "win32;cpu")
+blackwall_enable_warnings(test_mip_residency_guard)
 # Issue #685: the streamed buffer range pool over abstract slab handles, with
 # first-fit coalescing, fence-deferred retirement and fail-closed allocation.
 # Device-free and deterministic, so it runs in the cpu lane.
@@ -1158,6 +1166,7 @@ blackwall_enable_warnings_for_source(src/gpu/mip_dedup.cpp)
 # the in-place update guard and the stream pager are portable decisions over
 # plain values, warning-clean at the policy levels.
 blackwall_enable_warnings_for_source(src/gpu/texture_stream_pressure.cpp)
+blackwall_enable_warnings_for_source(src/gpu/mip_residency_guard.cpp)
 blackwall_enable_warnings_for_source(src/gpu/placed_shadow_slab_allocator.cpp)
 blackwall_enable_warnings_for_source(src/gpu/texture_pressure_wiring.cpp)
 if(NOT WIN32)
