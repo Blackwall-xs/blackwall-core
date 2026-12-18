@@ -96,6 +96,13 @@ static_assert(sizeof(XAUDIO2_BUFFER) == 48);
 static_assert(offsetof(XAUDIO2_VOICE_STATE, CurrentBufferContext) == 0);
 static_assert(offsetof(XAUDIO2_VOICE_STATE, BuffersQueued) == 8);
 static_assert(offsetof(XAUDIO2_VOICE_STATE, SamplesPlayed) == 16);
+static_assert(offsetof(XAUDIO2_XMA2_DECODE_STATS, DecodedBlocks) == 0);
+static_assert(offsetof(XAUDIO2_XMA2_DECODE_STATS, RejectedBlocks) == 4);
+static_assert(offsetof(XAUDIO2_XMA2_DECODE_STATS, DecodedFrames) == 8);
+static_assert(offsetof(XAUDIO2_XMA2_DECODE_STATS, QueuedJobs) == 16);
+static_assert(offsetof(XAUDIO2_XMA2_DECODE_STATS, PeakQueueDepth) == 20);
+static_assert(offsetof(XAUDIO2_XMA2_DECODE_STATS, PcmDigest) == 24);
+static_assert(sizeof(XAUDIO2_XMA2_DECODE_STATS) == 32);
 static_assert(sizeof(XAUDIO2_VOICE_STATE) == 24);
 
 static_assert(offsetof(XAUDIO2_PERFORMANCE_DATA, AudioCyclesSinceLastQuery) == 0);
