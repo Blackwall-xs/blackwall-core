@@ -1560,6 +1560,341 @@ void TestRuntimeRangePolicy() {
     SX_REQUIRE(!XMemRungGpuReadsIdentityPages(XMemRung::Refused));
 }
 
+// ---------------------------------------------------------------------------
+// Issue #638 - guest XMem allocations routed through the range policy
+// ---------------------------------------------------------------------------
+
+XMemGuestHeapOpenFn AcceptingProbe(int* calls, XMemRangeDescriptor* seen,
+                                   uintptr_t heap_token = 0xABCD1234u) {
+    return [calls, seen, heap_token](const XMemRangeDescriptor& range,
+                                     XMemGuestHeapPlacement& placement) {
+        if (calls) {
+            ++*calls;
+        }
+        if (seen) {
+            *seen = range;
+        }
+        placement.base = range.base;
+        placement.size = range.size;
+        placement.heap = reinterpret_cast<void*>(heap_token);
+        return XMemProbeOutcome::Ok;
+    };
+}
+
+void TestGuestRouteSwitch() {
+    SX_REQUIRE(!XMemOpenHeapSwitchIsOn(nullptr));
+    SX_REQUIRE(!XMemOpenHeapSwitchIsOn(""));
+    SX_REQUIRE(!XMemOpenHeapSwitchIsOn("0"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("1"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("true"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("yes"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("00"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn(" 0"));
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::Unchanged)) == "unchanged");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::OpenedHeap)) == "opened-heap");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::CustomUmaHeap)) ==
+               "custom-uma-heap");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::StagingCopy)) ==
+               "staging-copy");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::Refused)) == "refused");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::FellThrough)) ==
+               "fell-through");
+}
+
+void TestGuestRouteSwitchOff() {
+    // With the switch off nothing changes: no policy decision, no counter, no
+    // probe call and no refusal line, even with a probe installed.
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    SX_REQUIRE(!router.IsEnabled());
+    int probe_calls = 0;
+    router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+    SX_REQUIRE(router.HasHeapOpener());
+
+    XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    range.allocation_base = 0;
+    range.allocation_size = 0;
+    const XMemGuestAllocationRoute route = router.Route(range);
+    SX_REQUIRE(!route.observed);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::Unchanged);
+    SX_REQUIRE(probe_calls == 0);
+    const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+    SX_REQUIRE(stats.observed == 0);
+    SX_REQUIRE(stats.opened_heap == 0);
+    SX_REQUIRE(stats.probe_ok == 0);
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.refused_ranges == 0);
+    SX_REQUIRE(snapshot.bytes_copied_total == 0);
+    for (size_t rung = 0; rung < 4; ++rung) {
+        for (size_t cls = 0; cls < static_cast<size_t>(XMemRangeClass::Count); ++cls) {
+            SX_REQUIRE(snapshot.ranges_by_rung[rung][cls] == 0);
+        }
+    }
+    SX_REQUIRE(policy.RefusalLog().empty());
+}
+
+void TestGuestRouteOpenedHeap() {
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    router.SetEnabled(true);
+    SX_REQUIRE(router.IsEnabled());
+
+    // A synthetic guest allocation whose size and alignment match an openable
+    // heap: a whole 2 MiB cluster at a 64 KiB aligned base.
+    XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    range.gpu_writes = true;
+    range.allocation_base = 0;  // the router completes the whole allocation
+    range.allocation_size = 0;
+    int probe_calls = 0;
+    XMemRangeDescriptor seen{};
+    router.SetHeapOpener(AcceptingProbe(&probe_calls, &seen));
+
+    const XMemGuestAllocationRoute route = router.Route(range);
+    SX_REQUIRE(route.observed);
+    SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::OpenedHeap);
+    SX_REQUIRE(route.probe_outcome == XMemProbeOutcome::Ok);
+    SX_REQUIRE(route.placement.base == range.base);
+    SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+    SX_REQUIRE(route.placement.heap != nullptr);
+    SX_REQUIRE(probe_calls == 1);
+    SX_REQUIRE(seen.base == range.base);
+    SX_REQUIRE(seen.size == kXMemClusterBytes);
+    SX_REQUIRE(seen.allocation_base == range.base);
+    SX_REQUIRE(seen.allocation_size == kXMemClusterBytes);
+    SX_REQUIRE(seen.committed);
+    SX_REQUIRE(seen.one_protection);
+    SX_REQUIRE(seen.cross_adapter_flag);
+    SX_REQUIRE(seen.base % kXMemPageBytes == 0);
+    SX_REQUIRE(seen.size % kXMemPageBytes == 0);
+
+    XMemGuestAllocationRouter::Stats stats = router.GetStats();
+    SX_REQUIRE(stats.observed == 1);
+    SX_REQUIRE(stats.opened_heap == 1);
+    SX_REQUIRE(stats.opened_heap_bytes == kXMemClusterBytes);
+    SX_REQUIRE(stats.probe_ok == 1);
+    SX_REQUIRE(stats.fell_through == 0);
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+    SX_REQUIRE(snapshot.bytes_copied_by_class[static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 0);
+
+    // On an integrated adapter the same openable range takes rung 1 and no
+    // heap is opened, so the probe is not asked.
+    XMemMetrics uma_metrics;
+    XMemRangePolicy uma_policy(uma_metrics, IntegratedAdapterInfo());
+    XMemGuestAllocationRouter uma_router(uma_policy);
+    uma_router.SetEnabled(true);
+    int uma_probe_calls = 0;
+    uma_router.SetHeapOpener(AcceptingProbe(&uma_probe_calls, nullptr));
+    const XMemGuestAllocationRoute uma_route = uma_router.Route(
+        MakeXMemGuestAllocationDescriptor(0x0000015100000000ull, kXMemClusterBytes,
+                                          XMemRangeClass::R2CpuAndGpu));
+    SX_REQUIRE(uma_route.observed);
+    SX_REQUIRE(uma_route.served.rung == XMemRung::CustomUmaHeap);
+    SX_REQUIRE(uma_route.action == XMemGuestRouteAction::CustomUmaHeap);
+    SX_REQUIRE(uma_probe_calls == 0);
+    stats = uma_router.GetStats();
+    SX_REQUIRE(stats.custom_uma_heap == 1);
+    SX_REQUIRE(stats.probe_ok == 0);
+    SX_REQUIRE(stats.probe_skipped == 0);
+    SX_REQUIRE(uma_metrics.Snapshot(0, 0).ranges_by_rung[0][static_cast<size_t>(
+                  XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
+void TestGuestRouteStagingCopy() {
+    // A range that cannot open a heap stays on rung 2 and is counted: the copy
+    // bytes land in its class, the probe is never asked and the shim path is
+    // unchanged.
+    const auto expect_staging = [](const XMemRangeDescriptor& input, const char* clause) {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+        const XMemGuestAllocationRoute route = router.Route(input);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::StagingCopy);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::StagingCopy);
+        SX_REQUIRE(HasReason(route.reason, clause));
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(probe_calls == 0);
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.observed == 1);
+        SX_REQUIRE(stats.staging_copy == 1);
+        SX_REQUIRE(stats.opened_heap == 0);
+        SX_REQUIRE(stats.fell_through == 0);
+        SX_REQUIRE(stats.probe_ok == 0);
+        SX_REQUIRE(stats.probe_skipped == 0);
+        const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+        const size_t cls = static_cast<size_t>(input.range_class);
+        SX_REQUIRE(snapshot.ranges_by_rung[1][cls] == 1);
+        SX_REQUIRE(snapshot.bytes_copied_by_class[cls] == 2 * input.size);
+    };
+
+    // Ceiling: 4 GiB openable, one 64 KiB page over it takes rung 2.
+    XMemRangeDescriptor over_ceiling = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemExistingHeapCeilingBytes + kXMemPageBytes,
+        XMemRangeClass::R2CpuAndGpu);
+    expect_staging(over_ceiling, "P8-ceiling");
+
+    // Alignment: an unaligned size or base is refused by P2.
+    XMemRangeDescriptor unaligned_size = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes + 4096, XMemRangeClass::R1GpuReadOnce);
+    expect_staging(unaligned_size, "P2-own-allocation");
+    XMemRangeDescriptor unaligned_base = MakeXMemGuestAllocationDescriptor(
+        0x0000015000001000ull, kXMemClusterBytes, XMemRangeClass::R1GpuReadOnce);
+    expect_staging(unaligned_base, "P2-own-allocation");
+    XMemRangeDescriptor empty = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, 0, XMemRangeClass::R1GpuReadOnce);
+    XMemMetrics empty_metrics;
+    XMemRangePolicy empty_policy(empty_metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter empty_router(empty_policy);
+    empty_router.SetEnabled(true);
+    const XMemGuestAllocationRoute empty_route = empty_router.Route(empty);
+    SX_REQUIRE(empty_route.served.rung == XMemRung::StagingCopy);
+    SX_REQUIRE(empty_route.action == XMemGuestRouteAction::StagingCopy);
+    SX_REQUIRE(empty_router.GetStats().staging_copy == 1);
+
+    // A range that is not committed and a bound GPU write target.
+    XMemRangeDescriptor not_committed = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    not_committed.committed = false;
+    expect_staging(not_committed, "P3-committed");
+    XMemRangeDescriptor write_target = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    write_target.gpu_write_target = true;
+    expect_staging(write_target, "P7-not-a-gpu-write-target");
+
+    // R4 takes rung 2 regardless of the predicate.
+    XMemRangeDescriptor render_target = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R4RenderTarget);
+    expect_staging(render_target, "write-target-needs-vram");
+
+    // The exact ceiling is still openable and takes rung 3.
+    XMemMetrics ceiling_metrics;
+    XMemRangePolicy ceiling_policy(ceiling_metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter ceiling_router(ceiling_policy);
+    ceiling_router.SetEnabled(true);
+    int ceiling_probe_calls = 0;
+    ceiling_router.SetHeapOpener(AcceptingProbe(&ceiling_probe_calls, nullptr));
+    XMemRangeDescriptor at_ceiling = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemExistingHeapCeilingBytes, XMemRangeClass::R2CpuAndGpu);
+    const XMemGuestAllocationRoute at_ceiling_route = ceiling_router.Route(at_ceiling);
+    SX_REQUIRE(at_ceiling_route.served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(at_ceiling_route.action == XMemGuestRouteAction::OpenedHeap);
+    SX_REQUIRE(ceiling_probe_calls == 1);
+    SX_REQUIRE(ceiling_router.GetStats().opened_heap == 1);
+    SX_REQUIRE(ceiling_metrics.Snapshot(0, 0)
+                   .ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
+void TestGuestRouteProbeOutcomes() {
+    // A rung 3 decision where the probe does not accept falls through to the
+    // current path and is counted under the outcome the probe returned.
+    struct Row {
+        XMemProbeOutcome outcome;
+        const char* reason_tag;
+    };
+    const Row rows[] = {
+        {XMemProbeOutcome::Refused, "probe=refused"},
+        {XMemProbeOutcome::Unsupported, "probe=unsupported"},
+        {XMemProbeOutcome::Skipped, "probe=skipped"},
+        {XMemProbeOutcome::Failed, "probe=failed"},
+    };
+    for (const Row& row : rows) {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        const XMemProbeOutcome outcome = row.outcome;
+        router.SetHeapOpener([outcome](const XMemRangeDescriptor&,
+                                       XMemGuestHeapPlacement& placement) {
+            placement.heap = nullptr;
+            return outcome;
+        });
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+        SX_REQUIRE(route.probe_outcome == row.outcome);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(HasReason(route.reason, row.reason_tag));
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.fell_through == 1);
+        SX_REQUIRE(stats.opened_heap == 0);
+        SX_REQUIRE(stats.opened_heap_bytes == 0);
+        SX_REQUIRE(stats.probe_ok == 0);
+        SX_REQUIRE(metrics.Snapshot(0, 0)
+                       .ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+    }
+
+    // No probe installed: the rung 3 decision is still recorded and the range
+    // falls through, counted as a skipped probe.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        SX_REQUIRE(!router.HasHeapOpener());
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+        SX_REQUIRE(route.probe_outcome == XMemProbeOutcome::Skipped);
+        SX_REQUIRE(HasReason(route.reason, "probe=missing"));
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.fell_through == 1);
+        SX_REQUIRE(stats.probe_skipped == 1);
+    }
+
+    // R6 is refused and logged by the policy; the opener is never asked.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R6Other));
+        SX_REQUIRE(route.served.rung == XMemRung::Refused);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::Refused);
+        SX_REQUIRE(probe_calls == 0);
+        SX_REQUIRE(router.GetStats().refused == 1);
+        const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+        SX_REQUIRE(snapshot.refused_ranges == 1);
+        SX_REQUIRE(snapshot.refused_distinct_ranges == 1);
+        SX_REQUIRE(policy.RefusalLog().size() == 1);
+    }
+}
+
+void TestGuestRouteRuntimeOwned() {
+    XMemRuntime runtime(32ull * 1024ull * 1024ull);
+    SX_REQUIRE(runtime.Initialize(DiscreteAdapterInfo()).ok());
+    XMemGuestAllocationRouter& router = runtime.GuestAllocations();
+    SX_REQUIRE(!router.IsEnabled());
+    XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    SX_REQUIRE(!router.Route(range).observed);
+
+    router.SetEnabled(true);
+    int probe_calls = 0;
+    router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr, 0x5A5Aull));
+    const XMemGuestAllocationRoute route = router.Route(range);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::OpenedHeap);
+    SX_REQUIRE(route.placement.heap == reinterpret_cast<void*>(static_cast<uintptr_t>(0x5A5Aull)));
+    SX_REQUIRE(probe_calls == 1);
+    SX_REQUIRE(router.GetStats().opened_heap == 1);
+    const XMemMetricsSnapshot snapshot = runtime.Metrics().Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
 void TestRuntimeSelfTest() {
     XMemAdapterMemoryInfo adapter{};
     adapter.description = "synthetic";
@@ -1673,6 +2008,12 @@ int main(int argc, char** argv) {
         {"refusal-is-visible", TestRefusalIsVisible},
         {"copy-bytes-by-class", TestCopyBytesByClass},
         {"runtime-range-policy", TestRuntimeRangePolicy},
+        {"guest-route-switch", TestGuestRouteSwitch},
+        {"guest-route-switch-off", TestGuestRouteSwitchOff},
+        {"guest-route-opened-heap", TestGuestRouteOpenedHeap},
+        {"guest-route-staging-copy", TestGuestRouteStagingCopy},
+        {"guest-route-probe-outcomes", TestGuestRouteProbeOutcomes},
+        {"guest-route-runtime-owned", TestGuestRouteRuntimeOwned},
         {"runtime-selftest", TestRuntimeSelfTest},
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)
