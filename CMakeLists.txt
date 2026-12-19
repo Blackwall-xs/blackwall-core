@@ -1071,6 +1071,8 @@ set_tests_properties(test_run_evidence PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
+# Issue #767: Part B drives the placed-resource path through the d3d12_xs shim.
+target_link_libraries(test_xmem_existing_heaps PRIVATE d3d12_xs)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
 blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
