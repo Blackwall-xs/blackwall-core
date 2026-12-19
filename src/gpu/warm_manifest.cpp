@@ -170,19 +170,27 @@ uint64_t PipelineDigest(const PipelineBookEntry& entry,
     hash = FoldU64(hash, entry.rtv_format);
     hash = FoldU64(hash, entry.sample_count);
     const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
-    for (const std::string* blob : blobs) {
-        if (blob->empty()) {
+    const auto fold_blob = [&hash, &artifacts](const std::string& blob) {
+        if (blob.empty()) {
             hash = FoldU64(hash, 0);
-            continue;
+            return;
         }
-        const auto it = artifacts.find(*blob);
+        const auto it = artifacts.find(blob);
         if (it == artifacts.end()) {
             hash = FoldU64(hash, 0);
-            continue;
+            return;
         }
         hash = FoldU64(hash, 1);
         hash = FoldU64(hash, it->second.size);
         hash = FoldU64(hash, it->second.digest);
+    };
+    for (const std::string* blob : blobs) fold_blob(*blob);
+    // Issue #746: the compute shader slot is folded only when the record
+    // carries one, so a graphics record keeps the digest it always had and a
+    // manifest written before compute states were recorded still verifies.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        hash = FoldU64(hash, entry.cs_digest);
+        fold_blob(entry.cs_blob);
     }
     return hash;
 }
@@ -211,11 +219,19 @@ std::string PipelineLine(const PipelineRecord& record) {
     const PipelineBookEntry& entry = record.entry;
     const std::string vs_blob = entry.vs_blob.empty() ? "-" : entry.vs_blob;
     const std::string ps_blob = entry.ps_blob.empty() ? "-" : entry.ps_blob;
-    return "p " + Hex16(record.key) + " " + Hex16(record.digest) + " " + entry.kind + " " +
-           Hex16(entry.vs_digest) + " " + Hex16(entry.ps_digest) + " " +
-           Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
-           std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
-           vs_blob + " " + ps_blob;
+    std::string line =
+        "p " + Hex16(record.key) + " " + Hex16(record.digest) + " " + entry.kind + " " +
+        Hex16(entry.vs_digest) + " " + Hex16(entry.ps_digest) + " " +
+        Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
+        std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
+        vs_blob + " " + ps_blob;
+    // Issue #746: a record with a compute shader slot carries two more fields;
+    // a graphics record keeps the twelve-field line it always had.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        const std::string cs_blob = entry.cs_blob.empty() ? "-" : entry.cs_blob;
+        line += " " + Hex16(entry.cs_digest) + " " + cs_blob;
+    }
+    return line;
 }
 
 bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* out) {
@@ -230,7 +246,7 @@ bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* o
 }
 
 bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* out) {
-    if (fields.size() != 12 || fields[0] != "p") return false;
+    if ((fields.size() != 12 && fields.size() != 14) || fields[0] != "p") return false;
     if (!ParseHex16(fields[1], &out->key)) return false;
     if (!ParseHex16(fields[2], &out->digest)) return false;
     if (!KindValid(fields[3])) return false;
@@ -256,6 +272,14 @@ bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* o
         entry.ps_blob.clear();
     } else {
         entry.ps_blob = fields[11];
+    }
+    if (fields.size() == 14) {
+        if (!ParseHex16(fields[12], &entry.cs_digest)) return false;
+        if (fields[13] == "-") {
+            entry.cs_blob.clear();
+        } else {
+            entry.cs_blob = fields[13];
+        }
     }
     return true;
 }
@@ -330,7 +354,7 @@ WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
             continue;
         }
         bool covered = true;
-        const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
+        const std::string* blobs[3] = {&entry.vs_blob, &entry.ps_blob, &entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -471,7 +495,8 @@ WarmManifestVerify VerifyWarmManifest(const std::string& directory) {
     }
     for (const PipelineRecord& record : pipelines) {
         bool ok = true;
-        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        const std::string* blobs[3] = {&record.entry.vs_blob, &record.entry.ps_blob,
+                                       &record.entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -515,10 +540,17 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_ASYNC_SUBMIT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AUDIO_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AUDIO_RATE_STRETCH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #619: the live sync evidence feed observes the present and audio
+        // paths and writes one document; it changes no cached bytes or identity.
+        {"BLACKWALL_AV_SYNC_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AV_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #628: the live frame capture observes the boundary calls only;
+        // it changes no cached bytes and no cache identity.
+        {"BLACKWALL_CAPTURE_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CAPTURE_PATH", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #747: the child run-state page carries run counters only and
         // changes no cached bytes and no cache identity.
         {"BLACKWALL_CHILD_RUN_STATE", WarmEnvCacheClass::kRuntimeOnly},
@@ -530,6 +562,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // no cache identity.
         {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #833: the console sampler description is decoded into a host
+        // sampler at a device call and changes no cached shader bytes and no
+        // cache identity.
+        {"BLACKWALL_CONSOLE_SAMPLER_DECODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
@@ -636,7 +672,12 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PRELOAD_RAM_FLOOR_MB", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PRESENT_VSYNC", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PRESENT_PACE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #577: the asynchronous blob writer and the read-ahead prefetch
+        // change when and how blobs are read and written, never the cached
+        // bytes or the cache identity.
+        {"BLACKWALL_PSO_BLOB_ASYNC", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_BLOB_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_BLOB_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_COMPILER_GUARD", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_EVICT", WarmEnvCacheClass::kRuntimeOnly},
@@ -876,7 +917,8 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
     for (const PipelineRecord& record : pipelines) {
         bool missing = false;
         bool corrupt = false;
-        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        const std::string* blobs[3] = {&record.entry.vs_blob, &record.entry.ps_blob,
+                                       &record.entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -1201,6 +1243,100 @@ std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report) {
     WriteHotsetCoverageFields(writer, report);
     writer.CloseObject();
     return writer.Take();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #577 - bounded read-ahead plan for the recorded per-state blobs
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Splits the manifest text into lines, dropping a trailing carriage return.
+std::vector<std::string> SplitManifestLines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t newline = text.find('\n', start);
+        std::string line = newline == std::string::npos ? text.substr(start)
+                                                        : text.substr(start, newline - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    return lines;
+}
+
+// True when the manifest's header, trailer and body digest hold. On false the
+// caller trusts no line of it.
+bool ManifestIntegrityHolds(const std::vector<std::string>& lines) {
+    if (lines.size() < 2 || lines.front() != kWarmManifestHeader) return false;
+    const std::string& trailer = lines.back();
+    constexpr std::string_view kTrailerPrefix = "# end ";
+    uint64_t recorded_body = 0;
+    if (trailer.size() != kTrailerPrefix.size() + 16 ||
+        trailer.compare(0, kTrailerPrefix.size(), kTrailerPrefix) != 0 ||
+        !ParseHex16(trailer.substr(kTrailerPrefix.size()), &recorded_body)) {
+        return false;
+    }
+    std::string body;
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        body += lines[i];
+        body.push_back('\n');
+    }
+    return WarmManifestBodyDigest(body) == recorded_body;
+}
+
+}  // namespace
+
+WarmPsoBlobPrefetchPlan PlanWarmPsoBlobPrefetch(const std::string& directory,
+                                               uint64_t max_bytes,
+                                               uint64_t max_entries) {
+    WarmPsoBlobPrefetchPlan plan;
+    const std::filesystem::path path =
+        std::filesystem::path(directory) / std::string(kWarmManifestFileName);
+    std::vector<uint8_t> bytes;
+    if (!ReadWholeFile(path, bytes)) return plan;
+    plan.manifest_present = true;
+    const std::string text(bytes.begin(), bytes.end());
+    const std::vector<std::string> lines = SplitManifestLines(text);
+    if (!ManifestIntegrityHolds(lines)) {
+        plan.manifest_damaged = true;
+        return plan;
+    }
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        const std::vector<std::string> fields = SplitSpaces(lines[i]);
+        if (fields.empty() || fields[0] != "b") continue;
+        ArtifactRecord record;
+        if (!ParseArtifactLine(fields, &record)) continue;
+        if (record.kind != "psoblob") continue;
+        // The name must be a name Blackwall itself writes for the identity the
+        // line records, so a hand-edited line cannot point the read-ahead at
+        // another file in the directory.
+        if (ArtifactKind(record.name) != "psoblob" ||
+            ArtifactIdentity(record.name) != record.identity) {
+            continue;
+        }
+        ++plan.listed;
+        if (max_entries != 0 && plan.selected >= max_entries) {
+            ++plan.left_out;
+            continue;
+        }
+        if (record.size > max_bytes ||
+            record.size > max_bytes - plan.selected_bytes) {
+            ++plan.left_out;
+            continue;
+        }
+        WarmPsoBlobRecord out;
+        out.name = record.name;
+        out.key = record.identity;
+        out.size = record.size;
+        out.digest = record.digest;
+        plan.entries.push_back(std::move(out));
+        ++plan.selected;
+        plan.selected_bytes += record.size;
+    }
+    return plan;
 }
 
 const std::vector<SyntheticShaderBlob>& SyntheticShaderBlobSet() {
