@@ -46,6 +46,13 @@
 // generation last synced. A resource destroy marks every slot that named the
 // resource stale, so the next sync copies it again.
 //
+// Issue #773: an eviction candidate that was asked for again while resident is
+// not evicted on the pass that reaches it. Its one-bit asked-again mark is
+// consumed and the slot is promoted to the shard tail (the shard cursor moves
+// past it). A later pass that reaches it without a new ask evicts it, counted
+// as a re-eviction; a pinned slot is skipped before its mark is read, so a
+// pinned window behaves as before.
+//
 // Nothing in this file reads a title, and no value here comes from one. The
 // switch is off until a run asks for it: `kDescriptorMirrorEnabledByDefault` is
 // the single place the default is written down, and with it off no heap is
@@ -405,6 +412,11 @@ struct DescriptorMirrorStats {
     uint64_t marks = 0;
     // Host slots taken back from a console slot to make room.
     uint64_t evictions = 0;
+    // Issue #773: eviction candidates whose asked-again mark let them be
+    // promoted to the shard tail instead of evicted, and evictions of a slot
+    // that had already spent that second chance.
+    uint64_t second_chance_promotions = 0;
+    uint64_t re_evictions = 0;
     // Host slots reported through TakeClears.
     uint64_t clears = 0;
     // Begins that found no host slot and no evictable one.
@@ -509,8 +521,11 @@ public:
     // The host slot `console_slot` is written at: its write twin when twins are
     // on, the slot itself otherwise. A resident slot answers with its own write
     // slot; a slot with none is given a pair, evicting the shard's least
-    // recently used unpinned slot when the shard is full. The read slot of the
-    // pair is never answered here and never changes on a write.
+    // recently used unpinned slot when the shard is full. Issue #773: an
+    // eviction candidate asked for again while resident is promoted to the shard
+    // tail once instead of evicted; a second pass with no new ask evicts it.
+    // The read slot of the pair is never answered here and never changes on a
+    // write.
     WriteTarget BeginWrite(uint32_t console_slot);
 
     // Records a completed write into `console_slot`: the generation bump on the
@@ -711,6 +726,15 @@ private:
 
     bool IsSlotSafeToRecycle(uint32_t host_slot) const noexcept;
 
+    // Issue #773: the per-host-slot second-chance state. Bit 0 is the asked-again
+    // mark, set when a resident console slot is written again; bit 1 records
+    // that the slot already spent that mark on a promotion, so the next pass
+    // evicts it without needing another bit. A recycle clears both.
+    static constexpr uint8_t kSecondChanceAskedAgain = 0x01u;
+    static constexpr uint8_t kSecondChancePromoted = 0x02u;
+    void NoteSlotAskedAgain(uint32_t host_slot) noexcept;
+    uint32_t EvictSlotLocked(Shard& shard, uint32_t index, uint32_t console_slot);
+
     // Issue #647: the slots the pool may hand out as pairs, which is the twin
     // offset when twins are on and the whole pool when they are off.
     uint32_t pair_slots() const noexcept {
@@ -740,6 +764,9 @@ private:
     // cleared). The F56 UAV clear form is derived from this one record.
     std::unique_ptr<std::atomic<uint8_t>[]> slot_kind_;
     std::unique_ptr<std::atomic<uint64_t>[]> slot_fence_;
+    // Issue #773: host slot -> the one-byte second-chance state (asked-again and
+    // promoted bits). One byte per host slot, cleared when the slot is taken.
+    std::unique_ptr<std::atomic<uint8_t>[]> slot_second_chance_;
     // Issue #647: read slot -> the generation its writes have brought it to,
     // the generation last copied into the read view, and the pair's life epoch
     // bumped on every recycle. A slot is re-synced when the two generations
@@ -782,6 +809,8 @@ private:
     std::atomic<uint64_t> writes_{0};
     std::atomic<uint64_t> marks_{0};
     std::atomic<uint64_t> evictions_{0};
+    std::atomic<uint64_t> second_chance_promotions_{0};
+    std::atomic<uint64_t> re_evictions_{0};
     std::atomic<uint64_t> clears_reported_{0};
     std::atomic<uint64_t> exhaustions_{0};
     std::atomic<uint64_t> windows_pinned_{0};

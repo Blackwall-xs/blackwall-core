@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "blackwall/runtime/bounded_boot.h"
+#include "blackwall/runtime/crash_classification.h"
 
 namespace blackwall::diagnose {
 
@@ -151,6 +152,11 @@ struct DiagnoseReport {
     uint64_t stalled_compiles = 0;
     FaultInfo fault;
     CrashEvidenceInfo crash_evidence;
+    // Issue #758: the crash evidence classified by the first-match rule table
+    // over the evidence record, the boot fields and the device-lost state.
+    // `matched` is false on a run that ended clean with nothing to classify,
+    // where the JSON and Markdown emit nothing new.
+    runtime::CrashClassification crash_classification;
     std::vector<RefusalClass> refusals;  // ranked, most frequent first
     std::vector<SyncObject> unreleased;  // ranked, most waiters first
     std::vector<WaitGroup> wait_groups;  // ranked, most threads first
