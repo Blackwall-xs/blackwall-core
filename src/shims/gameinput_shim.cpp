@@ -59,9 +59,10 @@ constexpr uint64_t kVirtualGamepadId = 1;
 constexpr uint64_t kVirtualKeyboardId = 2;
 constexpr uint64_t kVirtualMouseId = 3;
 
-// Issue #845: the public header's device-not-found code, the first of the
-// 0x838A000x GameInput facility codes the two reading codes follow.
-constexpr int32_t kGAMEINPUT_E_DEVICE_NOT_FOUND = static_cast<int32_t>(0x838A0001u);
+// Issue #845: the public header's device-not-found code (0x838A0002); the
+// device-disconnected code sits below it at 0x838A0001 and the two reading
+// codes follow at 0x838A0003 and 0x838A0004.
+constexpr int32_t kGAMEINPUT_E_DEVICE_NOT_FOUND = static_cast<int32_t>(0x838A0002u);
 // Exact "1" answers the offline-answerable IGameInput and IGameInputDevice
 // slots from the virtual device model; unset or any other value leaves every
 // one of them on the named counted E_NOTIMPL refusal. Read at each call.

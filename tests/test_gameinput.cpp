@@ -130,7 +130,7 @@ constexpr intptr_t kReferenceTooOld = static_cast<intptr_t>(static_cast<int32_t>
 constexpr intptr_t kNoInterface = static_cast<intptr_t>(static_cast<int32_t>(0x80004002u));
 constexpr intptr_t kNotImpl = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 constexpr intptr_t kInvalidArg = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
-constexpr intptr_t kDeviceNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0001u));
+constexpr intptr_t kDeviceNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0002u));
 
 // Issue #845: the keyboard layout callback shape. Nothing changes the layout in
 // the offline model, so the callback is registered and unregistered, never run.
