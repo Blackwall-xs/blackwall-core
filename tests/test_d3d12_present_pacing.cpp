@@ -336,6 +336,60 @@ int main() {
                     static_cast<double>(free_elapsed) / 1000.0);
     }
 
+    // -----------------------------------------------------------------------
+    // 5. Issue #834: the maximum-frames cap counts presented frames and raises
+    //    one stop request on the Nth. Without a runner (BLACKWALL_IN_PROCESS
+    //    unset) the request stays a counter and a log line, so this process
+    //    survives and reads them back through the exported cap stats; the
+    //    runner's own clean wind-down is covered by test_boot_report.
+    // -----------------------------------------------------------------------
+    SetEnv("BLACKWALL_IN_PROCESS", "");
+    SetEnv("BLACKWALL_MAX_FRAMES", "3");
+    BlackwallResetFrameCapForTest();
+    D3D12XBOX_FRAME_CAP_STATS cap_start{};
+    SX_REQUIRE(D3D12XboxGetFrameCapStats(&cap_start) == 0);
+    SX_REQUIRE(cap_start.MaxFrames == 3u);
+    SX_REQUIRE(cap_start.FramesPresented == 0);
+    SX_REQUIRE(cap_start.MaxFramesStops == 0);
+    SX_REQUIRE(present());
+    SX_REQUIRE(present());
+    D3D12XBOX_FRAME_CAP_STATS cap_two{};
+    SX_REQUIRE(D3D12XboxGetFrameCapStats(&cap_two) == 0);
+    SX_REQUIRE(cap_two.FramesPresented == 2u);
+    SX_REQUIRE(cap_two.MaxFramesStops == 0);
+    SX_REQUIRE(present());  // Nth = 3: the cap stop request is raised once.
+    SX_REQUIRE(present());
+    SX_REQUIRE(present());
+    D3D12XBOX_FRAME_CAP_STATS cap_done{};
+    SX_REQUIRE(D3D12XboxGetFrameCapStats(&cap_done) == 0);
+    SX_REQUIRE(cap_done.MaxFrames == 3u);
+    SX_REQUIRE(cap_done.FramesPresented == 5u);
+    SX_REQUIRE(cap_done.MaxFramesStops == 1u);
+    std::printf("[test_d3d12_present_pacing] frame cap: limit=%u presented=%llu stops=%llu\n",
+                cap_done.MaxFrames,
+                static_cast<unsigned long long>(cap_done.FramesPresented),
+                static_cast<unsigned long long>(cap_done.MaxFramesStops));
+
+    // Zero, non-decimal and unset keep every cap counter at zero and the
+    // present path unchanged.
+    SetEnv("BLACKWALL_MAX_FRAMES", "0");
+    BlackwallResetFrameCapForTest();
+    SX_REQUIRE(present());
+    D3D12XBOX_FRAME_CAP_STATS cap_zero{};
+    SX_REQUIRE(D3D12XboxGetFrameCapStats(&cap_zero) == 0);
+    SX_REQUIRE(cap_zero.MaxFrames == 0u);
+    SX_REQUIRE(cap_zero.FramesPresented == 0u);
+    SX_REQUIRE(cap_zero.MaxFramesStops == 0u);
+    SetEnv("BLACKWALL_MAX_FRAMES", "not-a-number");
+    BlackwallResetFrameCapForTest();
+    SX_REQUIRE(present());
+    SX_REQUIRE(D3D12XboxGetFrameCapStats(&cap_zero) == 0);
+    SX_REQUIRE(cap_zero.MaxFrames == 0u);
+    SX_REQUIRE(cap_zero.FramesPresented == 0u);
+    SX_REQUIRE(cap_zero.MaxFramesStops == 0u);
+    SetEnv("BLACKWALL_MAX_FRAMES", "");
+    BlackwallResetFrameCapForTest();
+
     // The queue goes away with its window and its swap chain.
     SX_REQUIRE(Call(queue, kRelease) == 0);
 
