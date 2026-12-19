@@ -102,6 +102,36 @@ uint64_t QueryShimFrameCapStops() {
     if (query(&stats) != 0) return 0;
     return stats.MaxFramesStops;
 }
+
+// Issue #834 review: the whole cap counter block, for the in-process stop
+// monitor. The query only reads atomics once the present path has cached the
+// limit, so it is safe to call from the monitor while the guest runs.
+bool QueryShimFrameCapStats(D3D12XBOX_FRAME_CAP_STATS* out_stats) {
+    if (out_stats == nullptr) return false;
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (shim == nullptr) return false;
+    using QueryFrameCapFn = int32_t (*)(D3D12XBOX_FRAME_CAP_STATS*);
+    const QueryFrameCapFn query = reinterpret_cast<QueryFrameCapFn>(
+        GetProcAddress(shim, "D3D12XboxGetFrameCapStats"));
+    if (query == nullptr) return false;
+    D3D12XBOX_FRAME_CAP_STATS stats{};
+    if (query(&stats) != 0) return false;
+    *out_stats = stats;
+    return true;
+}
+
+// Mirrors the shim's blackwall switch parse: a plain decimal above zero arms
+// the cap. Used only to decide whether the in-process stop monitor starts.
+bool FrameCapArmedInEnvironment() {
+    const char* value = std::getenv("BLACKWALL_MAX_FRAMES");
+    if (value == nullptr || value[0] == '\0') return false;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    return end != value && *end == '\0' && parsed > 0 && parsed <= 0xFFFFFFFFull;
+}
 #endif
 
 #if defined(_WIN32)
@@ -1126,6 +1156,92 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                       << (frame_stall_config.report_path.empty() ? "stderr" : "stderr+file")
                       << std::endl;
         }
+        // Issue #834 review: a frame-cap stop requested on a title-created
+        // presenting thread has no SEH frame to unwind, so the shim holds that
+        // thread at the stop point and this monitor observes MaxFramesStops
+        // through the shim query. A stop on the guest entry thread unwinds
+        // through SehCallGuest first, so the grace below lets that path finish
+        // normally and leaves this monitor inert. Only when the guest call is
+        // still active after the grace does the monitor write the Clean report
+        // and end the process with exit code 0, matching the guest-thread
+        // clean exit class and frame count.
+#if defined(_WIN32)
+        std::atomic<bool> frame_cap_guest_active{false};
+        std::atomic<bool> frame_cap_offthread_stop{false};
+        std::atomic<bool> frame_cap_monitor_stop{false};
+        std::thread frame_cap_monitor_thread;
+        struct FrameCapMonitorGuard {
+            std::atomic<bool>* stop;
+            std::thread* thread;
+            ~FrameCapMonitorGuard() {
+                if (stop != nullptr) stop->store(true, std::memory_order_release);
+                if (thread != nullptr && thread->joinable()) thread->join();
+            }
+        } frame_cap_monitor_guard{&frame_cap_monitor_stop, &frame_cap_monitor_thread};
+        (void)frame_cap_monitor_guard;
+        if (FrameCapArmedInEnvironment()) {
+            HMODULE d3d12_shim = GetModuleHandleA("d3d12_xs.dll");
+            if (d3d12_shim != nullptr) {
+                using SetGuestThreadFn = void (*)(uint32_t);
+                const SetGuestThreadFn set_guest_thread = reinterpret_cast<SetGuestThreadFn>(
+                    GetProcAddress(d3d12_shim, "BlackwallSetFrameCapGuestThread"));
+                if (set_guest_thread != nullptr) {
+                    set_guest_thread(static_cast<uint32_t>(GetCurrentThreadId()));
+                }
+            }
+            frame_cap_monitor_thread = std::thread([&]() {
+                while (!frame_cap_monitor_stop.load(std::memory_order_acquire)) {
+                    D3D12XBOX_FRAME_CAP_STATS stats{};
+                    if (QueryShimFrameCapStats(&stats) && stats.MaxFramesStops > 0) {
+                        bool returned = false;
+                        for (int i = 0; i < 100; ++i) {
+                            if (frame_cap_monitor_stop.load(std::memory_order_acquire) ||
+                                !frame_cap_guest_active.load(std::memory_order_acquire)) {
+                                returned = true;
+                                break;
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                        if (returned) break;
+                        bool expected = true;
+                        if (!frame_cap_guest_active.compare_exchange_strong(
+                                expected, false, std::memory_order_acq_rel)) {
+                            break;
+                        }
+                        frame_cap_offthread_stop.store(true, std::memory_order_release);
+                        D3D12XBOX_FRAME_CAP_STATS latest{};
+                        if (QueryShimFrameCapStats(&latest) && latest.MaxFramesStops > 0) {
+                            stats = latest;
+                        }
+                        // Release the package drive mapping first: the boot ends
+                        // through TerminateProcess, which runs no scope guard.
+                        vfs::UnmapPackageDrive();
+                        last_boot_report_.frames.presented = stats.FramesPresented;
+                        last_boot_report_.max_frames_stops = stats.MaxFramesStops;
+                        last_boot_report_.exit_class = runtime::BootExitClass::Clean;
+                        if (g_device_lost_observed.load(std::memory_order_acquire)) {
+                            last_boot_report_.device_lost = true;
+                            last_boot_report_.device_lost_reason = "removed";
+                        }
+                        if (boot_report_guard.wanted) {
+                            runtime::DisarmBootReportForFault();
+                            last_boot_report_status_ = runtime::WriteBootReportJson(
+                                boot_report_guard.path, last_boot_report_);
+                        }
+                        publish_evidence_exit_class(kRunEvidenceExitClean);
+                        unclean_end_guard.Clear("clean exit");
+                        std::cout.flush();
+                        std::cerr.flush();
+                        ::TerminateProcess(::GetCurrentProcess(), 0);
+                        ::ExitProcess(0);
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+            });
+        }
+        (void)frame_cap_offthread_stop;
+#endif
         // The call into the guest sits in an SEH wrapper whose filter runs on
         // the second pass, after any handler the title itself owns has had its
         // turn: a fault the guest swallows and then dies from further on still
@@ -1135,6 +1251,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         const uint32_t guest_call_wait_slot = runtime::FrameStallWaitEnter(
             runtime::StallWaitKind::GuestCall, 0,
             call_export ? "guest export entry" : "guest native entry");
+#if defined(_WIN32)
+        frame_cap_guest_active.store(true, std::memory_order_release);
+#endif
         if (call_export) {
             void* entry = image.GetExportAddress(config_.in_process_entry);
             if (entry) {
@@ -1172,6 +1291,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                 call_st = Status::Error(StatusCode::NotFound, "PE image has no entry point");
             }
         }
+#if defined(_WIN32)
+        frame_cap_guest_active.store(false, std::memory_order_release);
+        if (frame_cap_offthread_stop.load(std::memory_order_acquire)) {
+            // The monitor claimed an off-thread clean stop and is writing the
+            // report and ending the process; wait for it without touching the
+            // report or the guards it is writing through.
+            for (;;) std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+        }
+        frame_cap_monitor_stop.store(true, std::memory_order_release);
+        if (frame_cap_monitor_thread.joinable()) frame_cap_monitor_thread.join();
+#endif
         runtime::FrameStallWaitLeave(guest_call_wait_slot);
         // Issue #617 review: the watchdog brackets the guest call only. Stop
         // and join it here, before the guest stage stops and before the main

@@ -7,8 +7,15 @@
 // runner ends the run cleanly at the Nth presented frame before this loop
 // finishes; if the cap is not enforced the title runs its budget out and
 // returns 42, which the runner classifies as a non-zero guest exit.
+//
+// With BLACKWALL_UNBOUNDED_PRESENT_OFF_THREAD=1 the present loop runs on a
+// title-created render thread while the guest entry thread waits for it, the
+// shape a retail title presents in. That covers the cap stop on a thread the
+// guest entry's SEH frame does not cover (issue #834 review).
 
 #include <cstdint>
+#include <cstdlib>
+#include <thread>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
 
@@ -24,21 +31,37 @@ extern "C" __declspec(dllexport) int ScarlettGuestMain() {
         D3D12XboxDestroyDevice(device);
         return 21;
     }
-    constexpr uint32_t kBudgetFrames = 64;
-    for (uint32_t frame = 0; frame < kBudgetFrames; ++frame) {
-        uint64_t token = 0;
-        if (D3D12XboxWaitFrameEventX(device, &token) != 0) {
-            D3D12XboxDestroyDevice(device);
-            return 22;
+    const bool present_off_thread = []() {
+        const char* value = std::getenv("BLACKWALL_UNBOUNDED_PRESENT_OFF_THREAD");
+        return value != nullptr && value[0] == '1';
+    }();
+    const auto present_loop = [&]() -> int {
+        constexpr uint32_t kBudgetFrames = 64;
+        for (uint32_t frame = 0; frame < kBudgetFrames; ++frame) {
+            uint64_t token = 0;
+            if (D3D12XboxWaitFrameEventX(device, &token) != 0) {
+                return 22;
+            }
+            D3D12XBOX_PRESENT_PLANE_PARAMETERS plane{};
+            plane.Token = token;
+            plane.Width = 64;
+            plane.Height = 64;
+            if (D3D12XboxPresentX(device, &plane) != 0) {
+                return 23;
+            }
         }
-        D3D12XBOX_PRESENT_PLANE_PARAMETERS plane{};
-        plane.Token = token;
-        plane.Width = 64;
-        plane.Height = 64;
-        if (D3D12XboxPresentX(device, &plane) != 0) {
-            D3D12XboxDestroyDevice(device);
-            return 23;
-        }
+        return 0;
+    };
+    int loop_rc = 0;
+    if (present_off_thread) {
+        std::thread render_thread([&]() { loop_rc = present_loop(); });
+        render_thread.join();
+    } else {
+        loop_rc = present_loop();
+    }
+    if (loop_rc != 0) {
+        D3D12XboxDestroyDevice(device);
+        return loop_rc;
     }
     D3D12XboxDestroyDevice(device);
     // Reaching here means the published cap did not stop the title.

@@ -1599,6 +1599,11 @@ std::atomic<int64_t> g_frame_cap_limit{-1};  // -1 unread, 0 disabled, >0 limit
 std::atomic<uint64_t> g_frame_cap_presented{0};
 std::atomic<uint64_t> g_frame_cap_stops{0};
 std::atomic<bool> g_frame_cap_stop_requested{false};
+// The thread the runner entered the guest on, published by
+// BlackwallSetFrameCapGuestThread. Zero when no runner stated it. A stop on
+// this thread unwinds the guest call through its SEH frame; a stop on any
+// other thread is held until the runner observes it and ends the boot cleanly.
+std::atomic<uint32_t> g_frame_cap_guest_thread{0};
 
 uint32_t FrameCapLimit() {
     int64_t cached = g_frame_cap_limit.load(std::memory_order_acquire);
@@ -1662,19 +1667,32 @@ void FrameCapApplyStop(const FrameCapStop& stop) {
 #if defined(_WIN32)
     const char* in_process = std::getenv("BLACKWALL_IN_PROCESS");
     if (in_process != nullptr && std::strcmp(in_process, "1") == 0) {
-        // Tear down every device the run's frames left open before the clean
-        // stop unwinds the guest call, the way a synthetic title's own wind-down
-        // calls D3D12XboxDestroyDevice before returning 0, so no device outlives
-        // its process-wide pool in static teardown.
-        std::vector<uint64_t> handles;
-        {
-            std::lock_guard<std::mutex> lock(g_mutex);
-            handles.reserve(g_devices.size());
-            for (const auto& entry : g_devices) handles.push_back(entry.first);
+        const uint32_t guest_thread = g_frame_cap_guest_thread.load(std::memory_order_acquire);
+        const uint32_t self = static_cast<uint32_t>(GetCurrentThreadId());
+        if (guest_thread != 0 && guest_thread == self) {
+            // Tear down every device the run's frames left open before the clean
+            // stop unwinds the guest call, the way a synthetic title's own wind-down
+            // calls D3D12XboxDestroyDevice before returning 0, so no device outlives
+            // its process-wide pool in static teardown.
+            std::vector<uint64_t> handles;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                handles.reserve(g_devices.size());
+                for (const auto& entry : g_devices) handles.push_back(entry.first);
+            }
+            for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
+            RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
+            return;
         }
-        for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
-        RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
-        return;
+        // Issue #834 review: the present happened on a thread the guest entry's
+        // SEH frame does not cover (a title render thread), so raising the clean
+        // stop here would escape as an unhandled exception. Hold this thread at
+        // the stop point so no further frame is presented; the runner watches
+        // MaxFramesStops through D3D12XboxGetFrameCapStats, writes the Clean boot
+        // report from its monitor thread and ends the process with exit code 0.
+        // Unknown guest thread (no runner handshake) takes this path too: never
+        // let the stop escape unhandled.
+        for (;;) ::Sleep(1000);
     }
     if (in_process != nullptr && std::strcmp(in_process, "0") == 0) {
         // Child-process run: stamp the clean exit code a synthetic title's
@@ -25344,11 +25362,16 @@ int32_t D3D12XboxGetFrameCapStats(D3D12XBOX_FRAME_CAP_STATS* out_stats) {
     return 0;
 }
 
+void BlackwallSetFrameCapGuestThread(uint32_t thread_id) {
+    g_frame_cap_guest_thread.store(thread_id, std::memory_order_release);
+}
+
 void BlackwallResetFrameCapForTest(void) {
     g_frame_cap_limit.store(-1, std::memory_order_release);
     g_frame_cap_presented.store(0, std::memory_order_relaxed);
     g_frame_cap_stops.store(0, std::memory_order_relaxed);
     g_frame_cap_stop_requested.store(false, std::memory_order_release);
+    g_frame_cap_guest_thread.store(0, std::memory_order_release);
 }
 
 int32_t D3D12XboxGetFrameStatisticsX(uint64_t device_handle,

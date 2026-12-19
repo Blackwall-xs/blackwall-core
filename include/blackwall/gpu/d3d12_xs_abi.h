@@ -437,6 +437,12 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetFrameCapStats(
 // Test-only: clears the cached switch answer and the cap counters so a test
 // can exercise a second cap value in the same process.
 BLACKWALL_D3D12_API void BlackwallResetFrameCapForTest(void);
+// Issue #834: the runner states which thread entered the guest so the present
+// path can tell a stop on the guest entry thread (unwound through the guest
+// call's SEH frame) from one on a title-created thread (held at the stop point
+// until the runner observes the stop and ends the boot cleanly). Called once
+// after the shim module loads; zero means the thread is unknown.
+BLACKWALL_D3D12_API void BlackwallSetFrameCapGuestThread(uint32_t thread_id);
 
 BLACKWALL_D3D12_API int32_t D3D12XboxSuspendX(
     uint64_t device_handle,
