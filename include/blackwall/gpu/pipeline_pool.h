@@ -45,13 +45,12 @@
 
 namespace blackwall::gpu {
 
-// The bounded wait, in milliseconds, and the two switches that reach the shim
+// The bounded wait, in milliseconds, and the switches that reach the shim
 // through the environment. The shim is a DLL with its own copy of this library,
 // so the runner publishes these before any title or shim is loaded.
 inline constexpr std::string_view kPipelineWaitEnvVar = "BLACKWALL_PIPELINE_WAIT_MS";
 inline constexpr std::string_view kPipelineWorkersEnvVar = "BLACKWALL_PIPELINE_WORKERS";
 inline constexpr std::string_view kPipelineBookEnvVar = "BLACKWALL_PIPELINE_BOOK";
-inline constexpr std::string_view kPipelineWarmupEnvVar = "BLACKWALL_PIPELINE_WARMUP";
 
 // The wait a run gets without asking: five seconds. The pool is armed by
 // default (i378), so graphics-state creation runs on the pool's workers and not
