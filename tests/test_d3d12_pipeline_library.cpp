@@ -38,6 +38,7 @@
 #include "sx_check.h"
 #include "skip_report.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,6 +47,8 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -86,6 +89,29 @@
             return 1;                                                            \
         }                                                                        \
     } while (0)
+
+// Issue #830: a counting allocator for the non-throwing trace helper test. The
+// helper must never allocate on its failure path, so the test arms this counter
+// around the helper call and requires zero C++ allocations. Everything else in
+// the test keeps working as before; the deletes free what malloc handed out.
+std::atomic<bool> g_count_allocations{false};
+std::atomic<uint64_t> g_allocation_count{0};
+
+void* CountedAllocate(std::size_t size) {
+    if (g_count_allocations.load(std::memory_order_relaxed)) {
+        g_allocation_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* memory = std::malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) throw std::bad_alloc();
+    return memory;
+}
+
+void* operator new(std::size_t size) { return CountedAllocate(size); }
+void* operator new[](std::size_t size) { return CountedAllocate(size); }
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -150,6 +176,12 @@ public:
 private:
     std::filesystem::path dir_;
 };
+
+// Reads a whole file, so a trace check can compare its text.
+std::string ReadWholeFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
 
 // ---------------------------------------------------------------------------
 // A small RDNA2 compute program, and the helpers that write one.
@@ -1422,6 +1454,214 @@ int TestPsoCompilerGuard() {
     std::cout << "[test_d3d12_pipeline_library] F29 SEH guard: no structured exceptions on this "
                  "host, only the pass-through half is checked\n";
 #endif
+    return 0;
+}
+
+// Issue #830: the guest-call exception boundary and the non-throwing device-call
+// trace helper, device free. The trace helper writes the same line text with
+// snprintf into a fixed buffer and fputs, never touches a C++ stream, never
+// allocates, and stays silent-safe on a failing stream. The boundary contains a
+// std::exception and any other throw, counts each one once, logs one named line
+// and answers E_FAIL; a non-throwing call keeps its own answer and writes
+// nothing. The shipped tree before the change had neither the helper nor the
+// boundary, so the injected throwing step would have escaped (and the hex/dec
+// chain would have mutated std::cerr's flags): this test fails against that
+// tree and passes against this one.
+int TestGuestCallExceptionBoundary() {
+    using blackwall::gdk::FormatContainedHostExceptionStatsField;
+    using blackwall::gdk::kDeviceCallTraceLineMax;
+    using blackwall::gdk::kGuestCallFailureHresult;
+    using blackwall::gdk::LogDeviceCallTraceNoThrow;
+    using blackwall::gdk::RunGuestCallBoundary;
+
+    TempDirectory temp("bw-i830-boundary");
+
+    // ---- The trace helper writes the same text through fputs, touches no C++
+    // stream flag and allocates nothing ----
+    {
+        const std::string path = temp.child("trace.txt");
+        std::FILE* out = std::fopen(path.c_str(), "wb");
+        SX_CHECK(out != nullptr);
+        const std::ios_base::fmtflags cerr_flags = std::cerr.flags();
+        const std::streamsize cerr_precision = std::cerr.precision();
+        const std::ios_base::iostate cerr_state = std::cerr.rdstate();
+        g_allocation_count.store(0, std::memory_order_relaxed);
+        g_count_allocations.store(true, std::memory_order_release);
+        const bool wrote = LogDeviceCallTraceNoThrow(
+            out,
+            "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x%x\n",
+            0x80004005u);
+        g_count_allocations.store(false, std::memory_order_release);
+        const uint64_t allocations = g_allocation_count.load(std::memory_order_relaxed);
+        std::fclose(out);
+        SX_CHECK(wrote);
+        SX_CHECK_EQ(allocations, uint64_t{0});
+        SX_CHECK(std::cerr.flags() == cerr_flags);
+        SX_CHECK(std::cerr.precision() == cerr_precision);
+        SX_CHECK(std::cerr.rdstate() == cerr_state);
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] "
+                                      "XboxID3D12Device::CreateComputePipelineState() -> "
+                                      "0x80004005\n"));
+    }
+
+    // ---- A line past the fixed buffer is truncated, null terminated and reported ----
+    {
+        const std::string path = temp.child("long.txt");
+        std::FILE* out = std::fopen(path.c_str(), "wb");
+        SX_CHECK(out != nullptr);
+        const std::string long_text(static_cast<size_t>(kDeviceCallTraceLineMax) + 64, 'x');
+        const bool wrote = LogDeviceCallTraceNoThrow(out, "%s", long_text.c_str());
+        std::fclose(out);
+        SX_CHECK(!wrote);
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text.size(), kDeviceCallTraceLineMax - 1);
+        SX_CHECK(text.find_first_not_of('x') == std::string::npos);
+    }
+
+    // ---- A failing stream answers false, allocates nothing and throws nothing ----
+    {
+        const std::string path = temp.child("read-only.txt");
+        std::FILE* make = std::fopen(path.c_str(), "wb");
+        SX_CHECK(make != nullptr);
+        std::fputs("seed", make);
+        std::fclose(make);
+        std::FILE* failing = std::fopen(path.c_str(), "rb");
+        SX_CHECK(failing != nullptr);
+        g_allocation_count.store(0, std::memory_order_relaxed);
+        g_count_allocations.store(true, std::memory_order_release);
+        const bool wrote = LogDeviceCallTraceNoThrow(failing, "probe %u\n", 7u);
+        g_count_allocations.store(false, std::memory_order_release);
+        const uint64_t allocations = g_allocation_count.load(std::memory_order_relaxed);
+        SX_CHECK(!wrote);
+        SX_CHECK_EQ(allocations, uint64_t{0});
+        SX_CHECK(std::ferror(failing) != 0);
+        std::fclose(failing);
+        SX_CHECK(!LogDeviceCallTraceNoThrow(nullptr, "x\n"));
+        SX_CHECK(!LogDeviceCallTraceNoThrow(stderr, static_cast<const char*>(nullptr)));
+    }
+
+    // ---- The boundary contains a std::exception, counts it and answers E_FAIL ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-std.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "InjectedStep", contained,
+            []() -> intptr_t { throw std::runtime_error("injected throwing step"); }, log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        SX_CHECK_EQ(static_cast<int32_t>(answer), static_cast<int32_t>(0x80004005u));
+        SX_CHECK_EQ(contained.load(), uint64_t{1});
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] host exception contained at "
+                                      "InjectedStep: injected throwing step\n"));
+        // A second throw through the same counter counts once more, and a null
+        // stream is accepted: the containment still answers E_FAIL.
+        const intptr_t again = RunGuestCallBoundary(
+            "SecondThrow", contained,
+            []() -> intptr_t { throw std::runtime_error("second line\ninjected\n"); },
+            nullptr);
+        SX_CHECK_EQ(again, kGuestCallFailureHresult);
+        SX_CHECK_EQ(contained.load(), uint64_t{2});
+    }
+
+    // ---- A non-std throw is caught by the catch-all, count and one named line ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-unknown.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "InjectedNonStdStep", contained, []() -> intptr_t { throw 42; }, log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        SX_CHECK_EQ(contained.load(), uint64_t{1});
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] host exception contained at "
+                                      "InjectedNonStdStep: unknown host exception\n"));
+    }
+
+    // ---- A newline in the message stays one physical line ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-multiline.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "MultilineStep", contained,
+            []() -> intptr_t { throw std::runtime_error("first line\nsecond line"); }, log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] host exception contained at "
+                                      "MultilineStep: first line second line\n"));
+    }
+
+    // ---- A failing stream around the boundary still answers E_FAIL and counts once ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-failing-stream.txt");
+        std::FILE* make = std::fopen(path.c_str(), "wb");
+        SX_CHECK(make != nullptr);
+        std::fputs("seed", make);
+        std::fclose(make);
+        std::FILE* failing = std::fopen(path.c_str(), "rb");
+        SX_CHECK(failing != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "FailingStreamStep", contained,
+            []() -> intptr_t {
+                throw std::runtime_error("injected step with a failing stream");
+            },
+            failing);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        SX_CHECK_EQ(contained.load(), uint64_t{1});
+        std::fclose(failing);
+        // The process continued: the next statement runs with the count at one.
+    }
+
+    // ---- A non-throwing call returns its own answer, counts nothing and logs nothing ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-clean.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        int calls = 0;
+        const intptr_t answer = RunGuestCallBoundary(
+            "CleanStep", contained,
+            [&calls]() -> intptr_t {
+                ++calls;
+                return 0x42;
+            },
+            log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, static_cast<intptr_t>(0x42));
+        SX_CHECK_EQ(calls, 1);
+        SX_CHECK_EQ(contained.load(), uint64_t{0});
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK(text.empty());
+    }
+
+    // ---- The [STATS] field the shim prints names the same counter ----
+    {
+        char field[48] = {};
+        FormatContainedHostExceptionStatsField(field, sizeof(field), 0);
+        SX_CHECK_EQ(std::string(field), std::string("hostexc=0 "));
+        FormatContainedHostExceptionStatsField(field, sizeof(field), 7);
+        SX_CHECK_EQ(std::string(field), std::string("hostexc=7 "));
+        FormatContainedHostExceptionStatsField(field, sizeof(field), 1234567890123ull);
+        SX_CHECK_EQ(std::string(field), std::string("hostexc=1234567890123 "));
+        char tiny[4] = {};
+        FormatContainedHostExceptionStatsField(tiny, sizeof(tiny), 7);
+        SX_CHECK_EQ(std::string(tiny), std::string("hos"));
+        FormatContainedHostExceptionStatsField(nullptr, 0, 7);
+        SX_CHECK(true);
+    }
+
+    std::cout << "[test_d3d12_pipeline_library] i830 guest-call boundary: a throwing step is "
+                 "contained, counted once and answered with E_FAIL; the non-throwing trace "
+                 "helper keeps its text, allocates nothing and survives a failing stream\n";
     return 0;
 }
 
@@ -2790,6 +3030,7 @@ int main() {
     if (TestPerPsoBlobCache() != 0) return 1;
     if (TestPsoResidency() != 0) return 1;
     if (TestPsoCompilerGuard() != 0) return 1;
+    if (TestGuestCallExceptionBoundary() != 0) return 1;
     if (note(TestComPipelineStateFromXdat()) != 0) return 1;
     if (note(TestGraphicsStateConsoleRuntimeCoverage()) != 0) return 1;
     if (note(TestLivePipelineLibrary()) != 0) return 1;

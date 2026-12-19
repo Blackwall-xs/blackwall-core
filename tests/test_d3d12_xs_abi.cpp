@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstring>
 #include <iostream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -841,7 +842,81 @@ int RunOutOfLineHeaderLive() {
 }  // namespace
 #endif  // _WIN32
 
+// Issue #830: the guest-call exception boundary driven device free through the
+// shim's own export. A throwing step is contained and answered with E_FAIL, the
+// count moves once per contained throw, the [STATS] field the shim line carries
+// names that count, and a non-throwing call returns its own answer with no
+// count. The tree before the change had no boundary export or counter, so this
+// probe fails against it.
+namespace {
+
+intptr_t ThrowingBoundaryStep(void* context) {
+    (void)context;
+    throw std::runtime_error("injected throwing step");
+}
+
+intptr_t ThrowingIntBoundaryStep(void* context) {
+    (void)context;
+    throw 7;
+}
+
+intptr_t CleanBoundaryStep(void* context) {
+    auto* calls = static_cast<int*>(context);
+    if (calls != nullptr) *calls += 1;
+    return 0x42;
+}
+
+}  // namespace
+
+int RunGuestCallExceptionBoundaryProbe() {
+    using blackwall::gdk::FormatContainedHostExceptionStatsField;
+    using blackwall::gdk::kGuestCallFailureHresult;
+
+    BlackwallResetContainedHostExceptionCount();
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{0});
+
+    // An injected throwing step is contained, counted once and answered E_FAIL;
+    // the process continues at the next statement.
+    const intptr_t thrown =
+        BlackwallRunGuestCallBoundary("InjectedStep", &ThrowingBoundaryStep, nullptr);
+    SX_CHECK_EQ(thrown, kGuestCallFailureHresult);
+    SX_CHECK_EQ(static_cast<int32_t>(thrown), static_cast<int32_t>(0x80004005u));
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{1});
+
+    // A non-std throw goes through the catch-all and counts once as well.
+    const intptr_t thrown_int =
+        BlackwallRunGuestCallBoundary("InjectedIntStep", &ThrowingIntBoundaryStep, nullptr);
+    SX_CHECK_EQ(thrown_int, kGuestCallFailureHresult);
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{2});
+
+    // The [STATS] field the shim line carries names the same counter.
+    char field[48] = {};
+    FormatContainedHostExceptionStatsField(field, sizeof(field),
+                                           BlackwallContainedHostExceptionCount());
+    SX_CHECK_EQ(std::string(field), std::string("hostexc=2 "));
+
+    // A non-throwing call keeps its own answer and adds no count.
+    int calls = 0;
+    const intptr_t clean = BlackwallRunGuestCallBoundary("CleanStep", &CleanBoundaryStep, &calls);
+    SX_CHECK_EQ(clean, static_cast<intptr_t>(0x42));
+    SX_CHECK_EQ(calls, 1);
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{2});
+
+    // A missing step is refused before anything runs or counts.
+    SX_CHECK_EQ(BlackwallRunGuestCallBoundary("NoStep", nullptr, nullptr),
+                static_cast<intptr_t>(static_cast<int32_t>(0x80070057u)));
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{2});
+
+    BlackwallResetContainedHostExceptionCount();
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{0});
+    return 0;
+}
+
 int main() {
+    // Issue #830: the device-free guest-call exception boundary probe runs
+    // before any device exists.
+    if (RunGuestCallExceptionBoundaryProbe() != 0) return 1;
+
     // 1. Direct PC D3D12 creation via D3D12XboxCreateDevice + root signature serialization
 #if defined(_WIN32)
     {
