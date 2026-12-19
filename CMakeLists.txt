@@ -243,6 +243,7 @@ add_library(blackwall_core STATIC
     src/runtime/impact_counter.cpp
     src/runtime/frame_log.cpp
     src/runtime/frame_stall_watchdog.cpp
+    src/runtime/child_run_state.cpp
     src/bench/frame_time.cpp
     src/bench/memory_cost.cpp
     src/bench/adapter_compare.cpp
@@ -570,6 +571,7 @@ blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_stall_watchdog.cpp)
+blackwall_enable_warnings_for_source(src/runtime/child_run_state.cpp)
 blackwall_enable_warnings_for_source(src/runtime/run_evidence.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_bridge.cpp)
 blackwall_enable_warnings_for_source(src/gpu/vulkan_present.cpp)
@@ -826,6 +828,24 @@ if(WIN32)
             "$<TARGET_FILE:xgameruntime>"
             "$<TARGET_FILE_DIR:stall_probe>"
     )
+    # Issue #747: the silent synthetic guest. It loads the shim and creates a
+    # device but presents no frame, so a child boot with the child run-state
+    # page reports the page present with zero frames.
+    add_executable(silent_probe tests/synthetic_games/silent_probe/main.cpp)
+    target_link_libraries(silent_probe PRIVATE d3d12_xs xgameruntime)
+    target_include_directories(silent_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(silent_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/silent_probe"
+    )
+    add_custom_command(TARGET silent_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/silent_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:silent_probe>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:d3d12_xs>"
+            "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE_DIR:silent_probe>"
+    )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -913,7 +933,7 @@ if(WIN32)
     # from the loaded xaudio2_9 shim, so the test links the shim and drives the
     # device-free fallback hook.
     target_link_libraries(test_boot_report PRIVATE xaudio2_9)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe blackwall d3d12_xs xgameruntime xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -1814,6 +1834,11 @@ blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_add_test(test_i753_pipeline_faulted_list tests/test_i753_pipeline_faulted_list.cpp)
 blackwall_enable_warnings(test_i753_pipeline_faulted_list)
 set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cpu")
+# Issue #576: the recorded pipeline book is preloaded at device creation and the
+# synthetic frame on WARP reuses the preloaded state with no duplicate lift and
+# no second driver compile.
+blackwall_add_test(test_pipeline_preload_warp tests/test_pipeline_preload_warp.cpp)
+target_link_libraries(test_pipeline_preload_warp PRIVATE d3d12_xs)
 # Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
 # slot handover and the late answer, over a fake blocking sink.
 blackwall_add_test(test_i616_pipeline_compile_stall tests/test_i616_pipeline_compile_stall.cpp)

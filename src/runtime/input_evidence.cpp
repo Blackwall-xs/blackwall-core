@@ -12,6 +12,7 @@
 #include <string>
 
 #include "blackwall/core/atomic_write.h"
+#include "blackwall/runtime/child_run_state.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -258,6 +259,10 @@ void InputEvidenceNoteReading(InputKind kind, bool changed, uint64_t sequence, u
 }
 
 void InputEvidenceNotePresentedFrame() {
+    // Issue #747: the present path's frame also feeds the child-process
+    // run-state page. Inert when BLACKWALL_CHILD_RUN_STATE is unset, and
+    // updated even when the input evidence record itself is off.
+    blackwall::runtime::ChildRunStateNotePresented();
     if (!InputEvidenceArmed()) return;
     SharedInputEvidence& page = *SharedPage();
     page.presented_frames.fetch_add(1, std::memory_order_relaxed);

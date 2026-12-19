@@ -43,6 +43,7 @@ jobs:
           python3 -m unittest tests/test_stage4_perf_gate.py
           python3 -m unittest tests/test_test_labels.py
           python3 -m unittest tests/test_compatibility_matrix.py
+          python3 -m unittest tests/test_schema_docs.py
           python3 -m unittest tests/test_redaction_check.py
 
   build-and-test:

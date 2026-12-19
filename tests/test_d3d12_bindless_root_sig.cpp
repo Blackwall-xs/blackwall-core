@@ -23,15 +23,26 @@
 // module. The last part is live too: a guest command list publishes a bindless
 // signature before its own draw and dispatch, which is the guest COM path.
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 #include <d3d12.h>
+#if defined(_WIN32)
+#include <dxcapi.h>
+#endif
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/d3d12x_translate.h"
+#include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/shader_ir.h"
 #include "sx_check.h"
 
@@ -969,6 +980,332 @@ int TestGuestComFlush() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #772: the table-indirection metadata buffer at the root parameter the
+// plan names, behind BLACKWALL_TABLE_INDIRECTION_METADATA (class B, off)
+// ---------------------------------------------------------------------------
+
+int SetMetadataSwitch(const char* value) {
+#if defined(_WIN32)
+    return _putenv_s("BLACKWALL_TABLE_INDIRECTION_METADATA", value);
+#else
+    (void)value;
+    return 0;
+#endif
+}
+
+#if defined(_WIN32)
+using DxcCreateInstanceFn = HRESULT(WINAPI*)(REFCLSID, REFIID, void**);
+
+// The Windows SDK keeps dxcompiler.dll in the newest versioned bin folder, the
+// same probe the BCPack GPU kernels use. Null when no compiler is installed.
+HMODULE LoadDxCompilerForTest() {
+    HMODULE module = LoadLibraryW(L"dxcompiler.dll");
+    if (module) {
+        return module;
+    }
+    char program_files[MAX_PATH] = {};
+    if (GetEnvironmentVariableA("ProgramFiles(x86)", program_files, MAX_PATH) == 0) {
+        return nullptr;
+    }
+    char pattern[MAX_PATH] = {};
+    std::snprintf(pattern, sizeof(pattern), "%s\\Windows Kits\\10\\bin\\*", program_files);
+    WIN32_FIND_DATAA found = {};
+    HANDLE search = FindFirstFileA(pattern, &found);
+    if (search == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+    char newest[MAX_PATH] = {};
+    do {
+        if (!(found.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            continue;
+        }
+        if (std::strncmp(found.cFileName, "10.", 2) != 0) {
+            continue;
+        }
+        char candidate[MAX_PATH] = {};
+        std::snprintf(candidate, sizeof(candidate),
+                      "%s\\Windows Kits\\10\\bin\\%s\\x64\\dxcompiler.dll", program_files,
+                      found.cFileName);
+        if (std::strcmp(candidate, newest) > 0) {
+            std::memcpy(newest, candidate, sizeof(candidate));
+        }
+    } while (FindNextFileA(search, &found));
+    FindClose(search);
+    if (newest[0] == '\0') {
+        return nullptr;
+    }
+    return LoadLibraryA(newest);
+}
+
+// Compiles one HLSL entry point at shader model 6.6 through DXC. False when no
+// compiler is installed or the compile fails, so the caller can skip the DXIL
+// half and still run the DXBC half.
+bool CompileHlslToDxil66(const std::string& source, const char* entry,
+                         std::vector<uint8_t>& out_bytecode) {
+    out_bytecode.clear();
+    static HMODULE module = LoadDxCompilerForTest();
+    if (!module) {
+        return false;
+    }
+    const auto create = reinterpret_cast<DxcCreateInstanceFn>(
+        reinterpret_cast<void*>(GetProcAddress(module, "DxcCreateInstance")));
+    if (!create) {
+        return false;
+    }
+    IDxcCompiler3* compiler = nullptr;
+    if (FAILED(create(CLSID_DxcCompiler, __uuidof(IDxcCompiler3),
+                      reinterpret_cast<void**>(&compiler))) ||
+        !compiler) {
+        return false;
+    }
+    DxcBuffer buffer = {};
+    buffer.Ptr = source.data();
+    buffer.Size = source.size();
+    buffer.Encoding = 0;
+    wchar_t entry_wide[64] = {};
+    MultiByteToWideChar(CP_UTF8, 0, entry, -1, entry_wide, 64);
+    LPCWSTR arguments[] = {L"-E", entry_wide, L"-T", L"cs_6_6"};
+    IDxcOperationResult* result = nullptr;
+    const HRESULT hr = compiler->Compile(&buffer, arguments, 4, nullptr,
+                                         __uuidof(IDxcOperationResult),
+                                         reinterpret_cast<void**>(&result));
+    compiler->Release();
+    if (FAILED(hr) || !result) {
+        return false;
+    }
+    HRESULT status = E_FAIL;
+    result->GetStatus(&status);
+    bool ok = false;
+    if (SUCCEEDED(status)) {
+        IDxcBlob* blob = nullptr;
+        if (SUCCEEDED(result->GetResult(&blob)) && blob) {
+            const auto* bytes = static_cast<const uint8_t*>(blob->GetBufferPointer());
+            out_bytecode.assign(bytes, bytes + blob->GetBufferSize());
+            ok = true;
+            blob->Release();
+        }
+    }
+    result->Release();
+    return ok;
+}
+#else
+bool CompileHlslToDxil66(const std::string&, const char*, std::vector<uint8_t>&) {
+    return false;
+}
+#endif
+
+int TestTableIndirectionMetadataBind() {
+    LiveDevice live;
+    if (!CreateLiveDevice(live)) {
+        return 1;
+    }
+    for (uint32_t region = 0; region < kEntries; ++region) {
+        FillRegion(live, region, 100u * region, 1u);
+    }
+    uint32_t staged = 0;
+    const std::vector<uint8_t> window_a = BuildConsoleTable(kEntries, 64u, 1u, live.buffer_va,
+                                                           kRegionBytes, kRegionBytes);
+    SX_CHECK_EQ(D3D12XboxStageConsoleDescriptorTable(
+                    live.handle, live.view_heap, 0u, window_a.data(), window_a.size(), 64u, 0u,
+                    D3D12XBOX_CONSOLE_VIEW_STRUCTURED_BUFFER, 4u, kRegionBytes, &staged),
+                0);
+    SX_CHECK_EQ(staged, kEntries);
+
+    std::vector<D3D12XBOX_ROOT_PARAMETER_DESC> params = {
+        TableParam(0u, D3D12XBOX_DESCRIPTOR_RANGE_SRV,
+                   D3D12XBOX_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 0u, kEntries),
+        RootDescriptorParam(D3D12XBOX_ROOT_PARAMETER_KIND_UAV, 0u),
+    };
+    D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC sig_desc{};
+    sig_desc.NumParameters = static_cast<uint32_t>(params.size());
+    sig_desc.Parameters = params.data();
+
+    // The plan the shim is expected to ask for: the host stride of the view
+    // heap the table lives in, and the root parameter after the console's two.
+    const blackwall::gpu::d3d12x::TableIndirectionPlan plan =
+        blackwall::gpu::d3d12x::PlanTableIndirection(kEntries, live.view_increment,
+                                                     static_cast<uint32_t>(params.size()));
+    SX_CHECK(plan.ok);
+    SX_CHECK_EQ(plan.root_parameter, static_cast<uint32_t>(params.size()));
+
+    // Switch off (the default): a bindless signature is the console's own, the
+    // table binds as before and no metadata buffer is made or bound.
+    SX_CHECK_EQ(SetMetadataSwitch(""), 0);
+    uint64_t rs_off = 0;
+    SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &sig_desc, &rs_off), 0);
+    SX_CHECK_EQ(D3D12XboxSetRootTable(live.handle, rs_off, 0u, live.view_heap, 0u, kEntries), 0);
+    D3D12XBOX_ROOT_BINDING_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.TablesBound, 1ull);
+    SX_CHECK_EQ(stats.TableMetadataBound, 0ull);
+    SX_CHECK_EQ(stats.TableMetadataRefused, 0ull);
+
+    // Switch armed: the signature carries the metadata parameter after the
+    // console's own, and a table bind writes the plan's words into the upload
+    // buffer the metadata root parameter names.
+    SX_CHECK_EQ(SetMetadataSwitch("1"), 0);
+    uint64_t rs = 0;
+    SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &sig_desc, &rs), 0);
+    SX_CHECK_EQ(D3D12XboxSetRootTable(live.handle, rs, 0u, live.view_heap, 0u, kEntries), 0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.TableMetadataBound, 1ull);
+    SX_CHECK_EQ(stats.TableMetadataRefused, 0ull);
+
+    const std::string cs_src = R"(
+        StructuredBuffer<uint> Meta : register(t253);
+        RWByteAddressBuffer Out : register(u0);
+        [numthreads(8, 1, 1)]
+        void main(uint3 tid : SV_DispatchThreadID) {
+            uint base = (tid.x & 3u) * 3u;
+            Out.Store(tid.x * 16u + 0u, Meta[base + 0u]);
+            Out.Store(tid.x * 16u + 4u, Meta[base + 1u]);
+            Out.Store(tid.x * 16u + 8u, Meta[base + 2u]);
+            Out.Store(tid.x * 16u + 12u, 0xFFFFFFFFu);
+        }
+    )";
+    std::vector<uint8_t> cs_dxbc;
+    const blackwall::Status compiled =
+        blackwall::CompileHlslToDxbc(cs_src, "main", "cs_5_1", cs_dxbc);
+    if (!compiled.ok()) {
+        std::cerr << "[test_d3d12_bindless_root_sig] the metadata shader did not compile: "
+                  << compiled.message << "\n";
+        return 1;
+    }
+    D3D12XBOX_COMPUTE_PSO_DESC pso_desc{};
+    pso_desc.RootSignatureHandle = rs;
+    pso_desc.CS = {cs_dxbc.data(), cs_dxbc.size()};
+    uint64_t pso = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(live.handle, &pso_desc, &pso), 0);
+
+    std::vector<uint32_t> out(8u * 4u, 0u);
+    SX_CHECK_EQ(D3D12XboxDispatchCompute(live.handle, pso, 1u, 1u, 1u, nullptr, 0u, out.data(),
+                                         static_cast<uint32_t>(out.size() * sizeof(uint32_t))),
+                0);
+    for (uint32_t t = 0; t < 8u; ++t) {
+        const uint32_t slot_index = t & 3u;
+        SX_CHECK_EQ(out[t * 4u + 0u], plan.slots[slot_index].alignment_shift);
+        SX_CHECK_EQ(out[t * 4u + 1u], plan.slots[slot_index].stride);
+        SX_CHECK_EQ(out[t * 4u + 2u], 0u);
+        SX_CHECK_EQ(out[t * 4u + 3u], 0xFFFFFFFFu);
+    }
+
+    // A second bind replaces the previous metadata buffer, and the dispatch
+    // reads the values the plan produced for the new window as well.
+    SX_CHECK_EQ(D3D12XboxSetRootTable(live.handle, rs, 0u, live.view_heap, kSecondWindow, kEntries),
+                0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.TableMetadataBound, 2ull);
+    SX_CHECK_EQ(stats.TableMetadataRefused, 0ull);
+    std::fill(out.begin(), out.end(), 0u);
+    SX_CHECK_EQ(D3D12XboxDispatchCompute(live.handle, pso, 1u, 1u, 1u, nullptr, 0u, out.data(),
+                                         static_cast<uint32_t>(out.size() * sizeof(uint32_t))),
+                0);
+    for (uint32_t t = 0; t < 8u; ++t) {
+        SX_CHECK_EQ(out[t * 4u + 0u], plan.slots[t & 3u].alignment_shift);
+        SX_CHECK_EQ(out[t * 4u + 1u], plan.slots[t & 3u].stride);
+    }
+
+    // The DXIL half: the same shader at shader model 6.6, judged by dxil.dll
+    // when both the compiler and the validator are on the host, and run when
+    // the host accepts a 6.6 compute state.
+    std::vector<uint8_t> cs_dxil;
+    if (CompileHlslToDxil66(cs_src, "main", cs_dxil)) {
+        const blackwall::dxil::DxilValidationResult verdict =
+            blackwall::dxil::ValidateDxbcContainer(cs_dxil);
+        if (verdict.available) {
+            if (!verdict.passed) {
+                std::cerr << "[test_d3d12_bindless_root_sig] DXIL validation refused the "
+                             "metadata shader: "
+                          << verdict.error << "\n";
+            }
+            SX_CHECK(verdict.passed);
+        } else {
+            std::cout << "[SKIP] dxil.dll not found (" << verdict.error << ")\n";
+        }
+        D3D12XBOX_COMPUTE_PSO_DESC dxil_desc{};
+        dxil_desc.RootSignatureHandle = rs;
+        dxil_desc.CS = {cs_dxil.data(), cs_dxil.size()};
+        uint64_t dxil_pso = 0;
+        if (D3D12XboxCreateComputePipelineState(live.handle, &dxil_desc, &dxil_pso) == 0) {
+            std::fill(out.begin(), out.end(), 0u);
+            SX_CHECK_EQ(D3D12XboxDispatchCompute(live.handle, dxil_pso, 1u, 1u, 1u, nullptr, 0u,
+                                                 out.data(),
+                                                 static_cast<uint32_t>(out.size() *
+                                                                       sizeof(uint32_t))),
+                        0);
+            for (uint32_t t = 0; t < 8u; ++t) {
+                SX_CHECK_EQ(out[t * 4u + 0u], plan.slots[t & 3u].alignment_shift);
+                SX_CHECK_EQ(out[t * 4u + 1u], plan.slots[t & 3u].stride);
+            }
+            SX_CHECK_EQ(D3D12XboxDestroyPipelineState(live.handle, dxil_pso), 0);
+        } else {
+            std::cout << "[SKIP] the host refused a cs_6_6 compute state for the metadata shader\n";
+        }
+    }
+
+    // With no bindless table nothing changes even while the switch is armed: a
+    // signature of only constants and a root UAV gets no metadata parameter,
+    // nothing is bound there and the dispatch is the one it was.
+    {
+        std::vector<D3D12XBOX_ROOT_PARAMETER_DESC> no_table = {
+            ConstantsParam(0u, 4u),
+            RootDescriptorParam(D3D12XBOX_ROOT_PARAMETER_KIND_UAV, 0u),
+        };
+        D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC no_table_desc{};
+        no_table_desc.NumParameters = static_cast<uint32_t>(no_table.size());
+        no_table_desc.Parameters = no_table.data();
+        uint64_t rs_no_table = 0;
+        SX_CHECK_EQ(D3D12XboxCreateBindlessRootSignature(live.handle, &no_table_desc, &rs_no_table),
+                    0);
+        const uint32_t constants[4] = {0x1234ABCDu, 0u, 0u, 0u};
+        SX_CHECK_EQ(D3D12XboxSetRootConstants(live.handle, rs_no_table, 0u, constants, 4u, 0u), 0);
+        const std::string plain_src = R"(
+            cbuffer Params : register(b0) { uint value; uint pad0; uint pad1; uint pad2; };
+            RWByteAddressBuffer Out : register(u0);
+            [numthreads(1, 1, 1)]
+            void main() { Out.Store(0, value); }
+        )";
+        std::vector<uint8_t> plain_dxbc;
+        SX_REQUIRE(blackwall::CompileHlslToDxbc(plain_src, "main", "cs_5_1", plain_dxbc).ok());
+        D3D12XBOX_COMPUTE_PSO_DESC plain_desc{};
+        plain_desc.RootSignatureHandle = rs_no_table;
+        plain_desc.CS = {plain_dxbc.data(), plain_dxbc.size()};
+        uint64_t plain_pso = 0;
+        SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(live.handle, &plain_desc, &plain_pso), 0);
+        uint32_t plain_out = 0;
+        SX_CHECK_EQ(D3D12XboxDispatchCompute(live.handle, plain_pso, 1u, 1u, 1u, nullptr, 0u,
+                                             &plain_out, sizeof(plain_out)),
+                    0);
+        SX_CHECK_EQ(plain_out, 0x1234ABCDu);
+        SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+        SX_CHECK_EQ(stats.TableMetadataBound, 2ull);
+        SX_CHECK_EQ(stats.TableMetadataRefused, 0ull);
+        SX_CHECK_EQ(D3D12XboxDestroyPipelineState(live.handle, plain_pso), 0);
+        SX_CHECK_EQ(D3D12XboxDestroyRootSignature(live.handle, rs_no_table), 0);
+    }
+
+    // A signature built with the switch off has no metadata parameter, so a
+    // table bound to it while the switch is later armed is refused the
+    // metadata bind and counted, and never handed a slot the host lacks.
+    SX_CHECK_EQ(D3D12XboxSetRootTable(live.handle, rs_off, 0u, live.view_heap, 0u, kEntries), 0);
+    SX_CHECK_EQ(D3D12XboxGetRootBindingStats(live.handle, &stats), 0);
+    SX_CHECK_EQ(stats.TableMetadataBound, 2ull);
+    SX_CHECK_EQ(stats.TableMetadataRefused, 1ull);
+
+    SX_CHECK_EQ(SetMetadataSwitch(""), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyPipelineState(live.handle, pso), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyRootSignature(live.handle, rs), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyRootSignature(live.handle, rs_off), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(live.handle, live.view_heap), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyDescriptorHeap(live.handle, live.sampler_heap), 0);
+    live.buffer->Unmap(0, nullptr);
+    live.buffer->Release();
+    live.native->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(live.handle), 0);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -977,6 +1314,7 @@ int main() {
     if (TestLiveBindlessTableView() != 0) return 1;
     if (TestLiveGraphicsRemap() != 0) return 1;
     if (TestGuestComFlush() != 0) return 1;
+    if (TestTableIndirectionMetadataBind() != 0) return 1;
 
     std::cout << "[PASS] test_d3d12_bindless_root_sig\n";
     return 0;
