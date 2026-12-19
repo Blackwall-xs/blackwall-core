@@ -253,6 +253,14 @@ void TestColdAndWarmCache() {
     SX_REQUIRE(warm.cache_mode == "warm");
     SX_REQUIRE(warm.cache.misses == 0);
     SX_REQUIRE(warm.cache.hits == warm_options.frames);
+    // Issue #841: four synthetic shader blobs and four PSO states are looked
+    // up every recorded frame, and a warm run keeps the warm-up entries.
+    SX_REQUIRE(warm.cache.shader_cache.hits == 4 * warm_options.frames);
+    SX_REQUIRE(warm.cache.shader_cache.misses == 0);
+    SX_REQUIRE(warm.cache.shader_cache.entries == 4);
+    SX_REQUIRE(warm.cache.pso_cache.hits == 4 * warm_options.frames);
+    SX_REQUIRE(warm.cache.pso_cache.misses == 0);
+    SX_REQUIRE(warm.cache.pso_cache.entries == 4);
 
     blackwall::XMemRuntime cold_runtime(kTestStoreBytes);
     SX_REQUIRE(cold_runtime.Initialize(DiscreteAdapter()).ok());
@@ -266,6 +274,12 @@ void TestColdAndWarmCache() {
     SX_REQUIRE(cold.cache.misses == 1);
     SX_REQUIRE(cold.cache.hits == cold_options.frames - 1);
     SX_REQUIRE(cold.cache.entries == 1);
+    SX_REQUIRE(cold.cache.shader_cache.misses == 4);
+    SX_REQUIRE(cold.cache.shader_cache.hits == 4 * (cold_options.frames - 1));
+    SX_REQUIRE(cold.cache.shader_cache.entries == 4);
+    SX_REQUIRE(cold.cache.pso_cache.misses == 4);
+    SX_REQUIRE(cold.cache.pso_cache.hits == 4 * (cold_options.frames - 1));
+    SX_REQUIRE(cold.cache.pso_cache.entries == 4);
 }
 
 void TestRenderedAndPresentedDisagree() {

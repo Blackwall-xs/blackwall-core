@@ -249,12 +249,25 @@ void WriteProcessMemory(JsonWriter& writer, const ProcessMemoryReport& report,
     writer.CloseObject();
 }
 
+void WriteCacheKind(JsonWriter& writer, const char* name, const CacheKindStats& stats) {
+    writer.Name(name);
+    writer.OpenObject();
+    writer.Field("hits", stats.hits);
+    writer.Field("misses", stats.misses);
+    writer.Field("entries", stats.entries);
+    writer.CloseObject();
+}
+
 void WriteCache(JsonWriter& writer, const CacheStats& stats) {
     writer.Name("cache");
     writer.OpenObject();
     writer.Field("hits", stats.hits);
     writer.Field("misses", stats.misses);
     writer.Field("entries", stats.entries);
+    // Issue #841: additive shader and PSO warm-cache sub-objects. An older
+    // report without them still passes the performance gate.
+    WriteCacheKind(writer, "shader_cache", stats.shader_cache);
+    WriteCacheKind(writer, "pso_cache", stats.pso_cache);
     writer.CloseObject();
 }
 
