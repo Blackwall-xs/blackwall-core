@@ -340,6 +340,79 @@ Status DecodePipelineCacheInputSignature(const uint8_t* data, size_t bytes,
 Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
                                         ShaderStageMetadata& out);
 
+// Issue #831: the fixed-function state a pipeline-cache record's
+// fixed-function block carries, in the host's own numeric enum values (the
+// D3D12_* enum numbers).  Boolean fields use three states: 0 not stated, 1 on,
+// 2 off.  A zero field is one the record did not carry or whose word the host's
+// enum table refuses, so the caller keeps its documented default for it.  When
+// a record states an enable (blend, depth test, stencil) but leaves a dependent
+// factor or function unstated or refused, the decoder fills the host-valid
+// fallback documented in docs/D3D12X_TRANSLATION.md and counts it in
+// `defaulted_fields`.
+struct CacheFixedFunctionBlendTarget {
+    uint32_t blend_enable = 0;
+    uint32_t src_blend = 0;
+    uint32_t dest_blend = 0;
+    uint32_t blend_op = 0;
+    uint32_t src_blend_alpha = 0;
+    uint32_t dest_blend_alpha = 0;
+    uint32_t blend_op_alpha = 0;
+    uint32_t write_mask = 0;
+};
+
+struct CacheFixedFunctionState {
+    // Rasterizer group.
+    uint32_t fill_mode = 0;
+    uint32_t cull_mode = 0;
+    uint32_t front_counter_clockwise = 0;
+    uint32_t depth_clip_enable = 0;
+    uint32_t multisample_enable = 0;
+    uint32_t antialiased_line_enable = 0;
+    uint32_t forced_sample_count = 0;
+    uint32_t conservative_raster = 0;
+    // Depth-stencil group.
+    uint32_t depth_enable = 0;
+    uint32_t depth_write_mask = 0;
+    uint32_t depth_func = 0;
+    uint32_t stencil_enable = 0;
+    uint32_t stencil_read_mask = 0;
+    uint32_t stencil_write_mask = 0;
+    uint32_t front_stencil_fail_op = 0;
+    uint32_t front_stencil_depth_fail_op = 0;
+    uint32_t front_stencil_pass_op = 0;
+    uint32_t front_stencil_func = 0;
+    uint32_t back_stencil_fail_op = 0;
+    uint32_t back_stencil_depth_fail_op = 0;
+    uint32_t back_stencil_pass_op = 0;
+    uint32_t back_stencil_func = 0;
+    // Blend group.
+    uint32_t independent_blend_enable = 0;
+    CacheFixedFunctionBlendTarget blend_targets[8];
+    // Render-target group.
+    uint32_t num_render_targets = 0;
+    uint32_t rtv_formats[8] = {};
+    uint32_t dsv_format = 0;
+    // Sample-description group.
+    uint32_t sample_count = 0;
+    uint32_t sample_quality = 0;
+    // Topology group.
+    uint32_t primitive_topology_type = 0;
+    // Decode accounting: words the block stated with a host-valid value, and
+    // words it stated that were refused plus the host-valid fallbacks filled.
+    uint32_t decoded_fields = 0;
+    uint32_t defaulted_fields = 0;
+};
+
+// Decodes a pipeline-cache record's fixed-function block into `out`.  The
+// block's grammar lives in docs/D3D12X_TRANSLATION.md and beside
+// ValidatePipelineCacheFixedFunctionStructure.  A block that fails the header
+// shape, tag, size, version, group mask or group bounds returns ShaderError
+// with a named reason and leaves `out` cleared, so the caller keeps the
+// documented defaults.  A field word the host's enum table refuses leaves that
+// field at zero, counts it in `defaulted_fields` and does not fail the block.
+Status DecodePipelineCacheFixedFunction(const uint8_t* data, size_t bytes,
+                                        CacheFixedFunctionState& out);
+
 // F46, issue #176: the opt-in per-hash shader override loader.
 //
 // `BLACKWALL_SHADER_OVERRIDE_DIR` names a directory of replacement modules, one

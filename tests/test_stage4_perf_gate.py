@@ -147,6 +147,30 @@ def band_report(band="6to10gib", memory_band="6to10gib", status="pass", targets_
     return content
 
 
+def host_class_row(name, pattern, target_mean=16.667, target_p99=33.333, tolerance=25.0,
+                   cpu_count=2, ram_class="8 GiB", cache=None):
+    row = {
+        "name": name,
+        "adapter_pattern": pattern,
+        "cpu_count": cpu_count,
+        "ram_class": ram_class,
+        "metrics": {
+            "frame_time_mean_ms": {"target": target_mean, "tolerance_pct": tolerance},
+            "frame_time_p99_ms": {"target": target_p99, "tolerance_pct": tolerance},
+        },
+    }
+    if cache is not None:
+        row["cache"] = cache
+    return row
+
+
+def host_classes_baseline(classes):
+    content = baseline()
+    del content["metrics"]
+    content["host_classes"] = classes
+    return content
+
+
 class TestStage4PerfGate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -823,18 +847,34 @@ class TestStage4PerfGate(unittest.TestCase):
     def test_shipped_baseline_has_cache_floors_for_its_host_class(self):
         path = stage4_perf_gate.baseline_path()
         baseline_content = read_json(path)
-        self.assertIn("cache", baseline_content)
-        self.assertIn(baseline_content["host_class"], baseline_content["cache"])
+        self.assertIn("host_classes", baseline_content)
+        classes = baseline_content["host_classes"]
+        self.assertEqual(len(classes), 1)
+        row = classes[0]
+        self.assertEqual(row["cache"], {"warm_hits_floor": 1, "cold_misses_floor": 1})
+        self.assertIn("adapter_pattern", row)
+        self.assertIn("cpu_count", row)
+        self.assertIn("ram_class", row)
         targets = stage4_perf_gate.load_baseline(path)
-        self.assertEqual(targets["cache"],
+        self.assertEqual(targets["host_classes"][0]["cache"],
                          {"warm_hits_floor": 1, "cold_misses_floor": 1})
 
     def test_shipped_baseline_rejects_warm_report_with_zero_hits(self):
         targets = stage4_perf_gate.load_baseline(stage4_perf_gate.baseline_path())
-        rep = self._report_rows([cache_adapter("WARP", "warm", 0, 0)])
+        rep = self._report_rows([cache_adapter("Microsoft Basic Render Driver", "warm", 0, 0)])
         passed, lines = stage4_perf_gate.evaluate(read_json(rep), targets)
         self.assertFalse(passed)
         self.assertTrue(any("status=FAILED" in line for line in lines))
+
+    def test_shipped_baseline_matches_the_ci_runner_adapter(self):
+        targets = stage4_perf_gate.load_baseline(stage4_perf_gate.baseline_path())
+        rep = self._report_rows([cache_adapter("Microsoft Basic Render Driver", "warm", 60, 0)])
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), targets)
+        self.assertTrue(passed)
+        self.assertTrue(any(
+            "selected host class: windows-latest / Microsoft Basic Render Driver" in line
+            for line in lines
+        ))
 
     # --- 30 fps budget tier assertion (issue #656) ---
 
@@ -1082,6 +1122,180 @@ class TestStage4PerfGate(unittest.TestCase):
                 base = write_json(self.tmp, "baseline-%s.json" % name, content)
                 with self.assertRaises(stage4_perf_gate.GateError):
                     stage4_perf_gate.load_baseline(base)
+
+    # --- Host class selection and ceilings (issue #842) ---
+
+    def _host_baseline(self, classes):
+        return write_json(self.tmp, "baseline-host-classes.json",
+                          host_classes_baseline(classes))
+
+    def test_host_class_matching_adapter_passes(self):
+        base = self._host_baseline([
+            host_class_row("warp-class", "*Microsoft Basic Render Driver*", 30.0, 50.0, 50.0),
+            host_class_row("radeon-class", "*Radeon*", 5.0, 8.0, 10.0),
+        ])
+        rep = self._report_rows([adapter("Microsoft Basic Render Driver", 20.0, 30.0)])
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any(
+            "selected host class: warp-class" in line for line in lines
+        ))
+
+    def test_host_class_second_row_ceiling_selected_for_its_adapter(self):
+        base = self._host_baseline([
+            host_class_row("warp-class", "Microsoft Basic Render Driver*", 5.0, 5.0, 10.0),
+            host_class_row("radeon-class", "Radeon RX*", 50.0, 60.0, 20.0),
+        ])
+        # A Radeon reading that would be a large regression under the warp
+        # ceiling passes against the Radeon row's own ceiling.
+        rep = self._report_rows([adapter("Radeon RX 6750 XT", 40.0, 55.0)])
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("selected host class: radeon-class" in line for line in lines))
+        self.assertTrue(any("target=50" in line for line in lines))
+        # And the same row fails once it exceeds the Radeon ceiling itself.
+        rep_slow = self._report_rows([adapter("Radeon RX 6750 XT", 80.0, 55.0)])
+        failed, fail_lines = stage4_perf_gate.evaluate(
+            read_json(rep_slow), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(failed)
+        self.assertTrue(any("REGRESSED" in line for line in fail_lines))
+
+    def test_host_class_no_match_refused_with_known_classes(self):
+        base = self._host_baseline([
+            host_class_row("warp-class", "Microsoft Basic Render Driver*"),
+            host_class_row("radeon-class", "Radeon RX*"),
+        ])
+        rep = self._report_rows([adapter("Some Other Adapter", 10.0, 10.0)])
+        with self.assertRaises(stage4_perf_gate.HostClassError) as caught:
+            stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertIn("warp-class", str(caught.exception))
+        self.assertIn("radeon-class", str(caught.exception))
+        result = self.run_cli(rep, base)
+        self.assertEqual(result.returncode, stage4_perf_gate.EXIT_NO_HOST_CLASS)
+        self.assertNotEqual(result.returncode, stage4_perf_gate.EXIT_FAIL)
+        self.assertIn("NO-HOST-CLASS", result.stdout)
+        self.assertIn("warp-class", result.stdout)
+        self.assertIn("radeon-class", result.stdout)
+        self.assertNotIn("REGRESSED", result.stdout)
+
+    def test_host_class_legacy_single_object_baseline_still_accepted(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = self._report_rows([adapter("Some Arbitrary Adapter", 10.0, 10.0)])
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("legacy single-object baseline" in line for line in lines))
+
+    def test_host_class_cache_floors_selected_by_same_class(self):
+        base = self._host_baseline([
+            host_class_row("strict-class", "Microsoft Basic Render Driver*",
+                           cache={"warm_hits_floor": 9, "cold_misses_floor": 4}),
+            host_class_row("relaxed-class", "Radeon RX*",
+                           cache={"warm_hits_floor": 2, "cold_misses_floor": 1}),
+        ])
+        targets = stage4_perf_gate.load_baseline(base)
+        # Three warm hits pass the selected Radeon floor of 2, though they
+        # would fail the strict class floor of 9.
+        rep = self._report_rows([cache_adapter("Radeon RX 6750 XT", "warm", 3, 0)])
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), targets)
+        self.assertTrue(passed)
+        self.assertTrue(any("selected host class: relaxed-class" in line for line in lines))
+        self.assertTrue(any("cache floors: warm_hits_floor=2 cold_misses_floor=1" in line
+                            for line in lines))
+        # One warm hit fails the selected class's own floor of 2.
+        rep_low = self._report_rows([cache_adapter("Radeon RX 6750 XT", "warm", 1, 0)])
+        failed, fail_lines = stage4_perf_gate.evaluate(read_json(rep_low), targets)
+        self.assertFalse(failed)
+        self.assertTrue(any("below warm_hits_floor 2" in line for line in fail_lines))
+        # The strict class still enforces its own floor on its own adapter.
+        rep_strict = self._report_rows([
+            cache_adapter("Microsoft Basic Render Driver", "warm", 3, 0)
+        ])
+        strict_failed, strict_lines = stage4_perf_gate.evaluate(read_json(rep_strict), targets)
+        self.assertFalse(strict_failed)
+        self.assertTrue(any("below warm_hits_floor 9" in line for line in strict_lines))
+
+    def test_host_class_cpu_and_ram_class_break_pattern_tie(self):
+        base = self._host_baseline([
+            host_class_row("small-host", "WARP*", 5.0, 5.0, 10.0, cpu_count=2,
+                           ram_class="8 GiB"),
+            host_class_row("large-host", "WARP*", 50.0, 50.0, 10.0, cpu_count=8,
+                           ram_class="32 GiB"),
+        ])
+        content = report([adapter("WARP", 30.0, 30.0)])
+        content["host"] = "windows / 8 logical cpus / 32768 MiB ram"
+        rep = write_json(self.tmp, "report-large.json", content)
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("selected host class: large-host" in line for line in lines))
+
+    def test_host_class_cli_json_summary_names_selected_class(self):
+        base = self._host_baseline([
+            host_class_row("warp-class", "Microsoft Basic Render Driver*"),
+            host_class_row("radeon-class", "Radeon RX*"),
+        ])
+        rep = self._report_rows([adapter("Radeon RX 6750 XT", 10.0, 10.0)])
+        summary_path = os.path.join(self.tmp, "summary.json")
+        result = self.run_cli(rep, base, ["--json-summary", summary_path])
+        self.assertEqual(result.returncode, 0)
+        summary = read_json(summary_path)
+        self.assertEqual(list(summary.keys())[0], "schema")
+        self.assertEqual(summary["schema"], stage4_perf_gate.SUMMARY_SCHEMA)
+        self.assertEqual(summary["host_class"], "radeon-class")
+        self.assertEqual(summary["adapter_pattern"], "Radeon RX*")
+        self.assertEqual(summary["cpu_count"], 2)
+        self.assertEqual(summary["ram_class"], "8 GiB")
+        self.assertFalse(summary["legacy_baseline"])
+        self.assertTrue(summary["passed"])
+        self.assertEqual(summary["exit_code"], 0)
+        self.assertTrue(any("selected host class: radeon-class" in line
+                            for line in summary["lines"]))
+
+    def test_host_class_no_match_json_summary_lists_known_classes(self):
+        base = self._host_baseline([
+            host_class_row("warp-class", "Microsoft Basic Render Driver*"),
+            host_class_row("radeon-class", "Radeon RX*"),
+        ])
+        rep = self._report_rows([adapter("Other Adapter", 10.0, 10.0)])
+        summary_path = os.path.join(self.tmp, "summary-no-match.json")
+        result = self.run_cli(rep, base, ["--json-summary", summary_path])
+        self.assertEqual(result.returncode, stage4_perf_gate.EXIT_NO_HOST_CLASS)
+        summary = read_json(summary_path)
+        self.assertIsNone(summary["host_class"])
+        self.assertEqual(summary["exit_code"], stage4_perf_gate.EXIT_NO_HOST_CLASS)
+        self.assertEqual(summary["known_classes"], ["warp-class", "radeon-class"])
+        self.assertFalse(summary["passed"])
+
+    def test_host_class_malformed_baselines_are_refused(self):
+        good = host_class_row("warp-class", "Microsoft Basic Render Driver*")
+        cases = {
+            "empty_list": [],
+            "not_list": {"warp-class": good},
+            "missing_name": [{k: v for k, v in good.items() if k != "name"}],
+            "missing_pattern": [{k: v for k, v in good.items() if k != "adapter_pattern"}],
+            "missing_cpu": [{k: v for k, v in good.items() if k != "cpu_count"}],
+            "zero_cpu": [dict(good, cpu_count=0)],
+            "bool_cpu": [dict(good, cpu_count=True)],
+            "missing_ram": [{k: v for k, v in good.items() if k != "ram_class"}],
+            "empty_pattern": [dict(good, adapter_pattern="")],
+            "missing_metrics": [{k: v for k, v in good.items() if k != "metrics"}],
+            "bad_metric_target": [dict(good, metrics={
+                "frame_time_mean_ms": {"target": 0, "tolerance_pct": 25.0},
+                "frame_time_p99_ms": {"target": 33.333, "tolerance_pct": 25.0},
+            })],
+            "bad_cache_floor": [dict(good, cache={"warm_hits_floor": -1, "cold_misses_floor": 1})],
+        }
+        for name, classes in cases.items():
+            with self.subTest(case=name):
+                content = host_classes_baseline(classes if isinstance(classes, list) else [classes])
+                if name == "not_list":
+                    content["host_classes"] = classes
+                base = write_json(self.tmp, "baseline-%s.json" % name, content)
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.load_baseline(base)
+        duplicate = host_classes_baseline([good, dict(good)])
+        base = write_json(self.tmp, "baseline-duplicate.json", duplicate)
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.load_baseline(base)
 
 
 if __name__ == "__main__":

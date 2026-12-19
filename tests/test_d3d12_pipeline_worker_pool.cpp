@@ -462,6 +462,160 @@ void DeviceLostFailuresAreNotPipelineFaults() {
     SX_REQUIRE(bad_keys[0] == faulty);
 }
 
+// Issue #839: a thread waiting on a pooled compile polls a supplied
+// device-removed predicate, so a device removal wakes every waiting key with
+// the device-removed status as soon as the predicate answers true instead of
+// holding every waiter out to the compile timeout. A clean compile wakes as it
+// always did with no poll, and a pool with no compile in flight polls nothing.
+void DeviceRemovalWakesWaitersBeforeTheTimeout() {
+    const auto elapsed_us = [](Clock::time_point start) {
+        return static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+    };
+
+    // 1. One waiter whose predicate answers true on its third poll wakes with
+    // the device-removed status far below the 2000 ms wait bound, and both the
+    // poll iterations and the removal wake are counted.
+    {
+        PipelineWorkerPool pool(1, 2000);
+        std::atomic<bool> release{false};
+        std::atomic<int> polls{0};
+        const uint64_t key = 0xd8390ull;
+        SX_REQUIRE(pool.Submit(key, [&release]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        }));
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult woken =
+            pool.Await(key, [&polls]() { return polls.fetch_add(1) + 1 >= 3; }, 10);
+        const uint64_t awake_us = elapsed_us(started);
+        SX_REQUIRE(woken.outcome == PipelineWait::kDeviceLost);
+        SX_REQUIRE(awake_us < 1500000ull);
+        SX_REQUIRE(polls.load() == 3);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.removal_wakes == 1u);
+        SX_REQUIRE(stats.poll_iterations == 3u);
+        SX_REQUIRE(stats.timeouts == 0u);
+        SX_REQUIRE(stats.waits == 1u);
+        release.store(true);
+        pool.Drain();
+        SX_REQUIRE(pool.IsDone(key));
+    }
+
+    // 2. Every waiter parked on the pool is woken: one waiter polls a predicate
+    // that answers true on its second poll, the other carries no predicate of
+    // its own, and both answer the device-removed status at once.
+    {
+        PipelineWorkerPool pool(2, 2000);
+        std::atomic<bool> release{false};
+        std::atomic<int> polls{0};
+        std::atomic<int> other_outcome{-1};
+        const uint64_t key = 0xd8391ull;
+        const uint64_t other = 0xd8392ull;
+        const auto blocker = [&release]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        };
+        SX_REQUIRE(pool.Submit(key, blocker));
+        SX_REQUIRE(pool.Submit(other, blocker));
+        std::thread parked([&pool, other, &other_outcome]() {
+            other_outcome.store(static_cast<int>(pool.Await(other).outcome));
+        });
+        // Let the second waiter park before the first waiter's poll answers.
+        SleepMicros(100000);
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult woken =
+            pool.Await(key, [&polls]() { return polls.fetch_add(1) + 1 >= 2; }, 10);
+        parked.join();
+        const uint64_t awake_us = elapsed_us(started);
+        SX_REQUIRE(woken.outcome == PipelineWait::kDeviceLost);
+        SX_REQUIRE(other_outcome.load() == static_cast<int>(PipelineWait::kDeviceLost));
+        SX_REQUIRE(awake_us < 1500000ull);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.removal_wakes == 2u);
+        SX_REQUIRE(stats.poll_iterations == 2u);
+        SX_REQUIRE(stats.timeouts == 0u);
+        release.store(true);
+        pool.Drain();
+    }
+
+    // 3. A clean compile wakes exactly as today with no poll: the compile
+    // finishes before the first poll interval, so the predicate is never asked,
+    // and a key with no compile in flight and an already-done key ask nothing
+    // either. With no wait in flight nothing polls in the background.
+    {
+        PipelineWorkerPool pool(1, 2000);
+        std::atomic<int> polls{0};
+        std::atomic<bool> go{false};
+        const uint64_t key = 0xd8393ull;
+        SX_REQUIRE(pool.Submit(key, [&go]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!go.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        }));
+        std::thread finisher([&go]() {
+            SleepMicros(20000);
+            go.store(true);
+        });
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult ready =
+            pool.Await(key, [&polls]() { return polls.fetch_add(1) + 1 > 0; }, 300);
+        finisher.join();
+        const uint64_t ready_us = elapsed_us(started);
+        SX_REQUIRE(ready.outcome == PipelineWait::kReady);
+        SX_REQUIRE(ready_us < 1500000ull);
+        SX_REQUIRE(polls.load() == 0);
+        SX_REQUIRE(pool.Await(0xd8394ull, [&polls]() { return true; }, 10).outcome ==
+                   PipelineWait::kSkipped);
+        SX_REQUIRE(pool.Await(key, [&polls]() { return true; }, 10).outcome ==
+                   PipelineWait::kReady);
+        SX_REQUIRE(polls.load() == 0);
+        SleepMicros(80000);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.poll_iterations == 0u);
+        SX_REQUIRE(stats.removal_wakes == 0u);
+        SX_REQUIRE(stats.timeouts == 0u);
+        SX_REQUIRE(stats.compiled == 1u);
+    }
+
+    // 4. A predicate that never answers true, and one that throws, are both read
+    // as "device present": the wait runs out at its bound after a bounded set of
+    // polls, counts the timeout and no removal wake.
+    {
+        PipelineWorkerPool pool(2, 150);
+        std::atomic<bool> release{false};
+        std::atomic<int> polls{0};
+        const auto blocker = [&release]() -> Status {
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) SleepMicros(200);
+            return Status::Ok();
+        };
+        const uint64_t healthy_key = 0xd8395ull;
+        const uint64_t throwing_key = 0xd8396ull;
+        SX_REQUIRE(pool.Submit(healthy_key, blocker));
+        SX_REQUIRE(pool.Submit(throwing_key, blocker));
+        const Clock::time_point started = Clock::now();
+        const PipelineAwaitResult healthy =
+            pool.Await(healthy_key, [&polls]() { polls.fetch_add(1); return false; }, 20);
+        const uint64_t waited_us = elapsed_us(started);
+        SX_REQUIRE(healthy.outcome == PipelineWait::kTimedOut);
+        SX_REQUIRE(waited_us >= 100000ull);
+        SX_REQUIRE(polls.load() >= 2);
+        const PipelineAwaitResult thrown = pool.Await(
+            throwing_key, [&polls]() -> bool { polls.fetch_add(1); throw 1; }, 20);
+        SX_REQUIRE(thrown.outcome == PipelineWait::kTimedOut);
+        const PipelinePoolStats stats = pool.Stats();
+        SX_REQUIRE(stats.timeouts == 2u);
+        SX_REQUIRE(stats.removal_wakes == 0u);
+        SX_REQUIRE(stats.poll_iterations == static_cast<uint64_t>(polls.load()));
+        SX_REQUIRE(stats.poll_iterations <= 24u);
+        release.store(true);
+        pool.Drain();
+    }
+}
+
 // A compile that takes longer than the threshold is remembered as slow, so a run
 // can name the states responsible for its hitches.
 void ASlowStateIsRemembered() {
@@ -1241,6 +1395,7 @@ int main() {
     TheDisabledWaitLeavesTheCallerItsOwnCompile();
     ABadStateIsSkipped();
     DeviceLostFailuresAreNotPipelineFaults();
+    DeviceRemovalWakesWaitersBeforeTheTimeout();
     ASlowStateIsRemembered();
     TheJournalSurvivesTheProcess();
     TheBookIsRecordedAndSharded();
