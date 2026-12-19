@@ -9,10 +9,12 @@
 // comparison.
 // Issue #589: the optional session metadata comment line written after the
 // version header, compared by the offline tool on mismatch.
+// Issue #757: schema v3 adds the optional per-frame `gpu_us` field, fed from
+// a bounded per-frame timestamp query pair behind `BLACKWALL_FRAME_LOG_GPU_US`.
 //
-// The log is a header line, one line per presented frame and (in schema v2) one
-// session summary line when the writer closes, written only when the run asks
-// for it (`BLACKWALL_FRAME_LOG=1`, with the file named by
+// The log is a header line, one line per presented frame and (in schema v2 and
+// later) one session summary line when the writer closes, written only when the
+// run asks for it (`BLACKWALL_FRAME_LOG=1`, with the file named by
 // `BLACKWALL_FRAME_LOG_PATH`). With the switch off nothing is opened and
 // nothing is written. The schema is documented in docs/FRAME_LOG.md.
 //
@@ -23,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,8 +33,10 @@ namespace blackwall {
 
 // Schema version of the header line this build writes. A reader accepts this
 // version and every version from kFrameLogMinReadVersion up to it, so a v1 log
-// written before issue #568 still reads; any other version is refused.
-inline constexpr uint32_t kFrameLogVersion = 2;
+// written before issue #568 still reads, and a v2 log written before issue
+// #757 still reads with its records carrying no `gpu_us`; any other version is
+// refused.
+inline constexpr uint32_t kFrameLogVersion = 3;
 inline constexpr uint32_t kFrameLogMinReadVersion = 1;
 // Schema version of the optional session metadata comment line (#589), carried
 // in its `schema=` token. It is independent of the log file schema above: a v2
@@ -41,6 +46,10 @@ inline constexpr uint32_t kFrameLogSessionMetadataVersion = 1;
 inline constexpr char kFrameLogHeaderPrefix[] = "blackwall-frame-log";
 inline constexpr char kFrameLogSwitchName[] = "BLACKWALL_FRAME_LOG";
 inline constexpr char kFrameLogPathName[] = "BLACKWALL_FRAME_LOG_PATH";
+// Issue #757: class B switch (off by default) that arms the bounded per-frame
+// GPU timestamp query pair the optional `gpu_us` field is fed from. Exact `1`
+// arms it; the frame log itself still needs BLACKWALL_FRAME_LOG=1.
+inline constexpr char kFrameLogGpuUsSwitchName[] = "BLACKWALL_FRAME_LOG_GPU_US";
 
 // Default frame-period threshold above which a frame counts as a hitch: 50 ms,
 // the 20 frames-per-second line. The comparison tool and the statistics
@@ -83,10 +92,15 @@ bool FramePresentModeFromName(const std::string& name, FramePresentMode* out) no
 // `dropped` is a present the host refused; `timeout` is the pacer's own
 // per-frame timed-out flag: a present or fence wait that hit its bound, passed
 // to `EndFrame`, and the shim passes it for a refused present too.
+// `gpu_us` (schema v3, issue #757) is the optional GPU execution time of the
+// frame, reported beside the CPU and wait fields and never part of the frame
+// period (`cpu_us + gpu_wait_us`). It is absent (nullopt) for a v1 or v2 log
+// and for a v3 frame whose timestamp pair was not captured.
 struct FrameLogSample {
     uint64_t frame = 0;
     uint64_t cpu_us = 0;
     uint64_t gpu_wait_us = 0;
+    std::optional<uint64_t> gpu_us;
     uint32_t pacing_target_us = 0;
     FramePresentMode present_mode = FramePresentMode::Unpaced;
     bool dropped = false;
@@ -111,6 +125,14 @@ struct FramePeriodStatistics {
     uint64_t max_us = 0;
     size_t hitches = 0;
     uint64_t hitch_threshold_us = kFrameLogHitchThresholdUs;
+    // Issue #757: the optional GPU execution time, summarized over the records
+    // that carry `gpu_us` only. It is reported separately and never redefines
+    // the frame period above. `gpu_frames` is 0 (and the figures are zero) when
+    // no record carried a GPU time.
+    size_t gpu_frames = 0;
+    uint64_t gpu_mean_us = 0;
+    uint64_t gpu_p95_us = 0;
+    uint64_t gpu_max_us = 0;
 };
 
 // The per-session line a closed v2 log ends with. `present` is false for a v1
@@ -226,7 +248,7 @@ std::string FormatFrameLogBottleneckVerdict(const BottleneckVerdict& verdict);
 bool ParseFrameLogVerdict(const std::string& line, BottleneckVerdict* out,
                           std::string* error);
 
-// "blackwall-frame-log v2"
+// "blackwall-frame-log v3"
 std::string FrameLogHeaderLine();
 // The optional session metadata comment line (#589), or empty when
 // `metadata.present` is false. Written immediately after the version header,
@@ -290,7 +312,9 @@ FramePeriodStatistics SummarizeFramePeriods(
     const std::vector<FrameLogSample>& samples,
     uint64_t hitch_threshold_us = kFrameLogHitchThresholdUs);
 // "session frames=N period_mean_us=N period_p95_us=N period_p99_us=N
-//  period_low1_us=N period_max_us=N hitches=N hitch_threshold_us=N"
+//  period_low1_us=N period_max_us=N hitches=N hitch_threshold_us=N" and, when
+// the period statistics carry GPU frames, " gpu_frames=N gpu_mean_us=N
+// gpu_p95_us=N gpu_max_us=N" after it (schema v3, issue #757).
 std::string FormatFrameLogSessionSummary(const FramePeriodStatistics& period);
 
 // The switch is exact "1"; absent, empty or any other value leaves the log off.

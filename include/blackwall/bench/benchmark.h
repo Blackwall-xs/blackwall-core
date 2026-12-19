@@ -624,6 +624,11 @@ struct TitleMeasurement {
     // and the report then carries no verdict rather than a pass by default.
     Stage4Verdict stage4;
 
+    // Issue #757: the optional per-frame GPU execution time a frame log
+    // carries in `gpu_us`, filled by `Stage4ReportFromFrameLog` when the log
+    // measured it. Reported beside the Stage 4 rows, never in one of them.
+    Stage4GpuTime gpu_time;
+
     // The comparison the writer reports, computed from `adapters`.
     AdapterComparison Compare() const { return CompareAdapters(adapters); }
 };

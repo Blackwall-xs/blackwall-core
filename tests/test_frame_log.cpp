@@ -3,6 +3,8 @@
 
 // Issue #529: the versioned frame log and the offline comparison tool.
 // Issue #568: frame-period statistics, hitch counts and period thresholds.
+// Issue #757: schema v3, the optional per-frame `gpu_us` field, the bounded
+// timestamp pair and the GPU duration reported beside the frame period.
 //
 // What has to hold, all device-free and deterministic:
 //   * the header carries the version; a reader accepts v1 and v2 and refuses
@@ -32,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/pass_profiler.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/runtime/frame_log.h"
 
@@ -81,6 +84,10 @@ using blackwall::ParseFrameLogText;
 using blackwall::ReadFrameLogFile;
 using blackwall::SummarizeFrameLog;
 using blackwall::SummarizeFramePeriods;
+using blackwall::gpu::passes::FrameGpuTicks;
+using blackwall::gpu::passes::FrameGpuTimestampPair;
+using blackwall::gpu::passes::kFrameGpuMaxUs;
+using blackwall::gpu::passes::ResolveFrameGpuUs;
 
 FrameLogSample MakeSample(uint64_t frame, uint64_t cpu_us) {
     FrameLogSample sample{};
@@ -171,17 +178,19 @@ int RunToolCapture(const std::string& exe, const std::vector<std::string>& args,
 #endif
 }
 
-// The writer emits v2; a reader accepts v1 and v2 and refuses any other
+// The writer emits v3; a reader accepts v1, v2 and v3 and refuses any other
 // version.
 void TestHeaderAndVersion() {
-    CHECK(FrameLogHeaderLine() == "blackwall-frame-log v2");
+    CHECK(FrameLogHeaderLine() == "blackwall-frame-log v3");
     std::vector<FrameLogSample> samples;
     std::string error;
     CHECK(ParseFrameLogText("blackwall-frame-log v1\n", &samples, &error));
     CHECK(samples.empty() && error.empty());
     CHECK(ParseFrameLogText("blackwall-frame-log v2\n", &samples, &error));
     CHECK(samples.empty() && error.empty());
-    CHECK(!ParseFrameLogText("blackwall-frame-log v3\n", &samples, &error));
+    CHECK(ParseFrameLogText("blackwall-frame-log v3\n", &samples, &error));
+    CHECK(samples.empty() && error.empty());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v4\n", &samples, &error));
     CHECK(!error.empty());
     CHECK(!ParseFrameLogText("blackwall-frame-log v0\n", &samples, &error));
     CHECK(!error.empty());
@@ -359,7 +368,10 @@ void TestSessionSummaryRecord() {
     std::ifstream in(path, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)),
                            std::istreambuf_iterator<char>());
-    CHECK(text.rfind("blackwall-frame-log v2\n", 0) == 0);
+    CHECK(text.rfind("blackwall-frame-log v3\n", 0) == 0);
+    // No record carried gpu_us: the v3 summary line keeps the v2 shape and no
+    // gpu block is written.
+    CHECK(text.find(" gpu_frames=") == std::string::npos);
     std::vector<FrameLogSample> samples;
     std::string error;
     FrameLogSessionSummary summary;
@@ -726,6 +738,173 @@ void TestSessionMetadata() {
     CHECK(CompareFrameLogSessionMetadata(baseline, candidate).empty());
 }
 
+// Issue #757: the schema v3 optional gpu_us field, its session summary block,
+// the refusals and the GPU duration summarized beside the frame period.
+void TestGpuUsRecordAndSummary() {
+    // A v3 record with gpu_us round trips; a record without it keeps the v2
+    // line shape and reads back with the field absent.
+    FrameLogSample sample = MakeSample(3, 9000);
+    sample.gpu_us = 4200;
+    const std::string line = FormatFrameLogSample(sample);
+    CHECK(line == "frame=3 cpu_us=9000 gpu_wait_us=2250 gpu_us=4200 present_mode=software "
+                  "pacing_target_us=16667 flags=none");
+    FrameLogSample plain = MakeSample(4, 9000);
+    const std::string plain_line = FormatFrameLogSample(plain);
+    CHECK(plain_line == "frame=4 cpu_us=9000 gpu_wait_us=2250 present_mode=software "
+                        "pacing_target_us=16667 flags=none");
+    std::vector<FrameLogSample> samples;
+    std::string error;
+    CHECK(ParseFrameLogText("blackwall-frame-log v3\n" + line + "\n" + plain_line + "\n",
+                            &samples, &error));
+    CHECK(error.empty() && samples.size() == 2);
+    CHECK(samples.size() == 2 && samples[0].gpu_us.has_value() && *samples[0].gpu_us == 4200 &&
+          samples[1].frame == 4 && !samples[1].gpu_us.has_value());
+
+    // A v2 log is accepted and treats the field as absent; a v2 or v1 record
+    // that carries gpu_us is refused rather than silently dropped.
+    CHECK(ParseFrameLogText("blackwall-frame-log v2\n" + plain_line + "\n", &samples, &error));
+    CHECK(samples.size() == 1 && !samples[0].gpu_us.has_value());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v2\n" + line + "\n", &samples, &error));
+    CHECK(!error.empty() && samples.empty());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v1\n" + line + "\n", &samples, &error));
+    CHECK(!error.empty() && samples.empty());
+
+    // Malformed values, a repeated key and a non-decimal value are refused.
+    const std::vector<std::string> bad_records = {
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=x present_mode=software pacing_target_us=1 flags=none",
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=-5 present_mode=software pacing_target_us=1 flags=none",
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=99999999999999999999999 present_mode=software "
+        "pacing_target_us=1 flags=none",
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=1 gpu_us=2 present_mode=software "
+        "pacing_target_us=1 flags=none",
+    };
+    for (const std::string& record : bad_records) {
+        std::string record_error;
+        CHECK(!ParseFrameLogText("blackwall-frame-log v3\n" + record + "\n", &samples,
+                                 &record_error));
+        CHECK(!record_error.empty() && samples.empty());
+    }
+
+    // The GPU summary is its own series beside the frame period: the period
+    // rules over cpu_us + gpu_wait_us do not move when gpu_us changes.
+    std::vector<FrameLogSample> series;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample frame = MakeSample(i, 10000);
+        frame.gpu_wait_us = 6667;  // 16667 us period
+        frame.gpu_us = 2000 + i;   // 2000 .. 2099 us GPU
+        series.push_back(frame);
+    }
+    const FramePeriodStatistics period = SummarizeFramePeriods(series);
+    CHECK(period.frames == 100 && period.mean_us == 16667 && period.p95_us == 16667 &&
+          period.max_us == 16667 && period.hitches == 0);
+    CHECK(period.gpu_frames == 100);
+    CHECK(period.gpu_mean_us == 2049);
+    CHECK(period.gpu_p95_us == 2094);
+    CHECK(period.gpu_max_us == 2099);
+    // A series without gpu_us reports zero GPU frames and zero figures.
+    std::vector<FrameLogSample> no_gpu = series;
+    for (FrameLogSample& frame : no_gpu) frame.gpu_us.reset();
+    const FramePeriodStatistics absent = SummarizeFramePeriods(no_gpu);
+    CHECK(absent.frames == 100 && absent.gpu_frames == 0 && absent.gpu_mean_us == 0 &&
+          absent.gpu_p95_us == 0 && absent.gpu_max_us == 0);
+
+    // The writer's v3 session summary carries the GPU block only when records
+    // carried gpu_us, and the reader checks the block against the records.
+    const std::string path = TempPath("test_frame_log_gpu_summary.txt");
+    std::remove(path.c_str());
+    {
+        blackwall::FrameLogWriter writer(path);
+        CHECK(writer.ok());
+        for (const FrameLogSample& frame : series) writer.Record(frame);
+        writer.Finish();
+    }
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.rfind("blackwall-frame-log v3\n", 0) == 0);
+    CHECK(text.find(" gpu_frames=100 gpu_mean_us=2049 gpu_p95_us=2094 gpu_max_us=2099") !=
+          std::string::npos);
+    FrameLogSessionSummary summary;
+    CHECK(ParseFrameLogText(text, &samples, &summary, &error));
+    CHECK(samples.size() == 100 && summary.present);
+    CHECK(summary.period.gpu_frames == 100 && summary.period.gpu_mean_us == 2049 &&
+          summary.period.gpu_p95_us == 2094 && summary.period.gpu_max_us == 2099);
+    CHECK(FormatFrameLogSessionSummary(summary.period) ==
+          "session frames=100 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+          "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000 "
+          "gpu_frames=100 gpu_mean_us=2049 gpu_p95_us=2094 gpu_max_us=2099");
+    std::remove(path.c_str());
+
+    // Refusals: a GPU block in a v2 summary, a partial group, a zero gpu frame
+    // count and a gpu_frames count that disagrees with the records.
+    const std::string one = FormatFrameLogSample(series[0]);
+    const std::string gpu_block = " gpu_frames=1 gpu_mean_us=2000 gpu_p95_us=2000 gpu_max_us=2000";
+    const std::string gpu_session =
+        "session frames=1 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+        "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000" + gpu_block;
+    const std::string zero_gpu_session =
+        "session frames=1 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+        "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000 "
+        "gpu_frames=0 gpu_mean_us=0 gpu_p95_us=0 gpu_max_us=0";
+    const std::string partial_gpu_session =
+        "session frames=1 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+        "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000 "
+        "gpu_frames=1 gpu_mean_us=2000 gpu_p95_us=2000";
+    const std::vector<std::string> bad_logs = {
+        "blackwall-frame-log v2\n" + one + "\n" + gpu_session + "\n",
+        "blackwall-frame-log v3\n" + one + "\n" + gpu_session + " gpu_max_us=2000\n",
+        "blackwall-frame-log v3\n" + one + "\n" + partial_gpu_session + "\n",
+        "blackwall-frame-log v3\n" + one + "\n" + zero_gpu_session + "\n",
+        "blackwall-frame-log v3\n" + plain_line + "\n" + gpu_session + "\n",
+    };
+    for (const std::string& bad : bad_logs) {
+        std::string bad_error;
+        CHECK(!ParseFrameLogText(bad, &samples, &summary, &bad_error));
+        CHECK(!bad_error.empty() && samples.empty());
+    }
+}
+
+// Issue #757: the tick path of the bounded per-frame timestamp pair, tested
+// with injected ticks and no device.
+void TestFrameGpuTimestampPair() {
+    // Tick pairs become integer microseconds (rounded down).
+    CHECK(ResolveFrameGpuUs(1000, 2000, 1000000).has_value());
+    CHECK(ResolveFrameGpuUs(1000, 2000, 1000000).value() == 1000);
+    CHECK(ResolveFrameGpuUs(0, 15, 10000000).value() == 1);  // 1.5 us floors to 1
+    // Refusals: zero frequency, a non-advancing pair, and a span at or over
+    // the bound; never a negative or clamped duration.
+    CHECK(!ResolveFrameGpuUs(1000, 2000, 0).has_value());
+    CHECK(!ResolveFrameGpuUs(2000, 2000, 1000000).has_value());
+    CHECK(!ResolveFrameGpuUs(2000, 1000, 1000000).has_value());
+    CHECK(!ResolveFrameGpuUs(0, kFrameGpuMaxUs, 1000000).has_value());
+    CHECK(ResolveFrameGpuUs(0, kFrameGpuMaxUs - 1, 1000000).has_value());
+
+    // The bounded pair: one pair of two query slots, one frame in flight.
+    FrameGpuTimestampPair pair;
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    FrameGpuTicks begin{1000, 1000000};
+    CHECK(pair.Begin(begin));
+    CHECK(pair.open() && pair.used_queries() == 2);
+    CHECK(!pair.Begin(begin));  // a second frame cannot start before the first ends
+    const std::optional<uint64_t> us = pair.End(FrameGpuTicks{3500, 1000000});
+    CHECK(us.has_value() && *us == 2500);
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    // An end with no open begin is untimed; the pair stays ready.
+    CHECK(!pair.End(FrameGpuTicks{4000, 1000000}).has_value());
+    CHECK(!pair.Begin(FrameGpuTicks{0, 0}));  // zero frequency refused
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    // A frequency that changes between the two ticks is refused and the slots
+    // are still returned.
+    CHECK(pair.Begin(begin));
+    CHECK(!pair.End(FrameGpuTicks{2000, 2000000}).has_value());
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    // A disjoint pair is refused as untimed and the pair is reusable.
+    CHECK(pair.Begin(begin));
+    CHECK(!pair.End(FrameGpuTicks{500, 1000000}).has_value());
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    CHECK(pair.Begin(begin) && pair.End(FrameGpuTicks{2000, 1000000}).value() == 1000);
+}
+
 // The pacer appends a record per closed frame when the switch is armed.
 void TestPacerEmission() {
     using blackwall::gpu::PacingConfig;
@@ -742,6 +921,15 @@ void TestPacerEmission() {
     });
     pacer.SetSpinWait([&now_us](int64_t deadline_us) {
         if (deadline_us > now_us) now_us = deadline_us;
+    });
+    // Issue #757: the injected GPU tick source returns one 1000-tick span per
+    // closed frame at 1 MHz, so each frame's gpu_us is 1000 us.
+    uint64_t gpu_tick = 0;
+    pacer.SetGpuTicks([&gpu_tick](FrameGpuTicks* tick) {
+        gpu_tick += 1000;
+        tick->ticks = gpu_tick;
+        tick->frequency_hz = 1000000;
+        return true;
     });
 
     // The pacer's even schedule holds each target one interval after the last.
@@ -824,6 +1012,9 @@ void TestPacerEmission() {
         CHECK(samples[5].pacing_target_us == 18400);  // smooth limiter interval
         for (const FrameLogSample& sample : samples) {
             CHECK(sample.present_mode == FramePresentMode::SoftwareTimer);
+            // Issue #757: the record carries the resolved GPU time, separate
+            // from the period (cpu_us + gpu_wait_us) it never changes.
+            CHECK(sample.gpu_us.has_value() && *sample.gpu_us == 1000);
         }
     }
     CHECK(FrameLogSwitchOn("1"));
@@ -831,6 +1022,30 @@ void TestPacerEmission() {
           !FrameLogSwitchOn("true"));
     // The writer stays open for the life of the process, so the emitted file is
     // left in the build tree rather than deleted under an open handle.
+}
+
+// Issue #757: with BLACKWALL_FRAME_LOG=1 but BLACKWALL_FRAME_LOG_GPU_US off, a
+// tick source installed on the pacer writes no gpu_us. The switch is cached
+// per process, so the check runs in a child process.
+void TestGpuUsSwitchOff() {
+    const std::string path = TempPath("test_frame_log_gpu_switch_off.txt");
+    std::remove(path.c_str());
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG", "1"));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_PATH", path.c_str()));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "0"));
+    const int rc = RunTool(g_self_exe, {"--gpu-switch-off-child", path});
+    CHECK(rc == 0);
+    std::vector<FrameLogSample> samples;
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &error));
+    CHECK(samples.size() == 1 && !samples[0].gpu_us.has_value());
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.find("gpu_us=") == std::string::npos);
+    CHECK(text.find("gpu_frames=") == std::string::npos);
+    std::remove(path.c_str());
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "1"));
 }
 
 // With the switch off, the pacer closes frames without opening the log. The
@@ -1410,6 +1625,39 @@ int main(int argc, char** argv) {
     // Child mode for the switch-off check: the parent cleared the switch in
     // the environment it handed over, so closing frames here must not open the
     // log or create the file.
+    if (argc >= 3 && std::strcmp(argv[1], "--gpu-switch-off-child") == 0) {
+        // Issue #757: BLACKWALL_FRAME_LOG=1 with BLACKWALL_FRAME_LOG_GPU_US=0
+        // and a tick source installed: the log is written and the record
+        // carries no gpu_us because the switch is off.
+        using blackwall::gpu::PacingConfig;
+        using blackwall::gpu::PacingMode;
+        using blackwall::gpu::PresentPacer;
+        int64_t now_us = 0;
+        PresentPacer pacer;
+        pacer.SetClock([&now_us] { return now_us; });
+        pacer.SetTimerWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetSpinWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        uint64_t gpu_tick = 0;
+        pacer.SetGpuTicks([&gpu_tick](FrameGpuTicks* tick) {
+            gpu_tick += 1000;
+            tick->ticks = gpu_tick;
+            tick->frequency_hz = 1000000;
+            return true;
+        });
+        PacingConfig config{};
+        config.interval_us = 16667;
+        config.mode = PacingMode::Even;
+        pacer.Configure(config);
+        pacer.BeginFrame();
+        now_us += 500;
+        pacer.EndFrame(true);
+        if (blackwall::FrameLogWriter::FromEnvironment() == nullptr) return 1;
+        return 0;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--unarmed-child") == 0) {
 
         using blackwall::gpu::PacingConfig;
@@ -1445,9 +1693,12 @@ int main(int argc, char** argv) {
     const std::string emitted = TempPath("test_frame_log_emitted.txt");
     CHECK(SetEnv("BLACKWALL_FRAME_LOG", "1"));
     CHECK(SetEnv("BLACKWALL_FRAME_LOG_PATH", emitted.c_str()));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "1"));
 
     TestHeaderAndVersion();
     TestRecordRoundTrip();
+    TestGpuUsRecordAndSummary();
+    TestFrameGpuTimestampPair();
     TestSessionMetadata();
     TestSummary();
     TestFramePeriodStatistics();
@@ -1457,6 +1708,7 @@ int main(int argc, char** argv) {
     TestTimingWindows();
     TestThresholdsAndReports();
     TestPacerEmission();
+    TestGpuUsSwitchOff();
     TestSwitchOff();
     TestWriterOpenFailure();
     TestWriterRoundTrip();
