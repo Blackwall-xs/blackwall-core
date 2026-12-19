@@ -519,7 +519,13 @@ struct TdrTracker {
     // Stage F49: the DRED capture as a value. It is filled only once the device is
     // removed, because that is when the runtime fills its own structures in, and it
     // is what the formatted report and the learned-fallback table both read.
+    // Issue #837: the capture happens in the removal latch, exactly once, claimed
+    // under this tracker's mutex before any DRED query is issued.
     blackwall::gpu::DredForensics dred;
+    bool dred_capture_claimed = false;
+    uint32_t dred_captured = 0;
+    uint32_t dred_skipped_already_captured = 0;
+    uint32_t dred_failed = 0;
     // Stage F49: the pixel shader each graphics pipeline state was built from, by
     // the console container's own hash. A removal names a state, and the state
     // names the shader, which is the entry the next boot lifts differently. The
@@ -593,10 +599,44 @@ struct TdrTracker {
     }
 
     void MarkRemoved(int32_t reason) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (removed == 0) {
+                removed = 1;
+                removed_reason = reason;
+            }
+        }
+        // Issue #837: the first removal reason is published process-wide so the
+        // runner reads it at boot end without the debug-print trap; a later
+        // reason never overwrites the first.
+        if (reason != 0) {
+            blackwall::gpu::PublishDeviceRemoval(reason);
+            char fault_line[96];
+            std::snprintf(fault_line, sizeof(fault_line), "device lost: 0x%08X",
+                          static_cast<unsigned>(static_cast<uint32_t>(reason)));
+            blackwall::NoteRunEvidenceDeviceLost(fault_line);
+        }
+    }
+
+    // Issue #837: the once-flag that guards the DRED capture, under the tracker
+    // mutex. The first caller claims it; every later removal report counts a
+    // skip and issues no DRED query and writes nothing to `dred`.
+    bool ClaimDredCapture() {
         std::lock_guard<std::mutex> lock(mutex);
-        if (removed == 0) {
-            removed = 1;
-            removed_reason = reason;
+        if (dred_capture_claimed) {
+            ++dred_skipped_already_captured;
+            return false;
+        }
+        dred_capture_claimed = true;
+        return true;
+    }
+
+    void RecordDredCaptureResult(bool captured) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (captured) {
+            ++dred_captured;
+        } else {
+            ++dred_failed;
         }
     }
 
@@ -628,7 +668,15 @@ struct TdrTracker {
         dred_nodes = 0;
         dred_last_completed = -1;
         dred_page_fault_address = 0;
-        dred = blackwall::gpu::DredForensics{};
+        // Issue #837: once a removal latched the capture, a diagnostics reset
+        // keeps the stored copy and counters the on-demand read returns.
+        if (removed == 0) {
+            dred = blackwall::gpu::DredForensics{};
+            dred_capture_claimed = false;
+            dred_captured = 0;
+            dred_skipped_already_captured = 0;
+            dred_failed = 0;
+        }
         pixel_shader_of_pso.clear();
         learned_recorded = 0;
     }
@@ -846,7 +894,10 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
             dred->Release();
         }
     }
-    if (!captured) return;
+    if (!captured) {
+        tdr.RecordDredCaptureResult(false);
+        return;
+    }
     // The state the runtime saw the device in (hung, fault, page fault) is only on
     // the second interface.
     ID3D12DeviceRemovedExtendedData2* dred2 = nullptr;
@@ -868,9 +919,26 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
         tdr.dred_page_fault_address = page_fault_address;
         tdr.dred = forensics;
     }
+    tdr.RecordDredCaptureResult(true);
     // F49: the evidence is what a learned fallback is made of, so the capture ends
     // by turning it into one entry.
     LearnFromTdrRemoval(tdr);
+}
+
+// Issue #837: the removal latch. The first failure report records the reason,
+// publishes it process-wide and claims the one DRED capture; every later report
+// from any caller (another draw, a fence, a present or the diagnostics read)
+// counts a skipped capture and overwrites nothing.
+void MarkRemovedWithDevice(ID3D12Device* device, TdrTracker* tdr, int32_t reason) {
+    if (reason == 0) return;
+    if (tdr == nullptr) {
+        blackwall::gpu::PublishDeviceRemoval(reason);
+        return;
+    }
+    tdr->MarkRemoved(reason);
+    if (device == nullptr) return;
+    if (!tdr->ClaimDredCapture()) return;
+    CaptureDredOutput(device, *tdr);
 }
 #endif  // defined(_WIN32)
 
@@ -10749,7 +10817,7 @@ inline bool DeviceRemovedFor(ID3D12Device* device, TdrTracker* tdr) {
     if (!device) return true;
     const HRESULT reason = device->GetDeviceRemovedReason();
     if (reason != S_OK) {
-        if (tdr) tdr->MarkRemoved(static_cast<int32_t>(reason));
+        MarkRemovedWithDevice(device, tdr, static_cast<int32_t>(reason));
         return true;
     }
     return false;
@@ -15884,6 +15952,16 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     bool pacing_timed_out = false;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    // Issue #837: a present after a removal latches it once and refuses the
+    // frame with the host's reason instead of calling into the removed device.
+    if (obj->pc_device != nullptr) {
+        const HRESULT removed = obj->pc_device->GetDeviceRemovedReason();
+        if (removed != S_OK) {
+            MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr, static_cast<int32_t>(removed));
+            PresentPacingEndFrame(false, true);
+            return static_cast<intptr_t>(removed);
+        }
+    }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
     // Reading it by role is what keeps this file free of raw offsets.
@@ -16167,6 +16245,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                                               "device lost: present returned 0x%08X",
                                               static_cast<unsigned>(present_hr));
                                 blackwall::NoteRunEvidenceDeviceLost(fault_line);
+                                MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr,
+                                                      static_cast<int32_t>(present_hr));
                             }
                             // The game keeps running when the output is lost, so say so.
                             static std::atomic<uint64_t> not_ok{0};
@@ -25546,6 +25626,20 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
         PresentPacingEndFrame(false);
         return -4;
     }
+#if defined(_WIN32)
+    // Issue #837: a present on a removed device latches the removal once and
+    // returns the host's reason instead of counting a frame the GPU never took.
+    if (dev.backend) {
+        if (auto* present_device = static_cast<ID3D12Device*>(dev.backend->NativeDevice())) {
+            const HRESULT removed = present_device->GetDeviceRemovedReason();
+            if (removed != S_OK) {
+                MarkRemovedWithDevice(present_device, &dev.tdr, static_cast<int32_t>(removed));
+                PresentPacingEndFrame(false);
+                return static_cast<int32_t>(removed);
+            }
+        }
+    }
+#endif
 
 #if defined(_WIN32)
     if (params->CommandQueue) {
@@ -29429,7 +29523,7 @@ int32_t D3D12XboxDispatchCompute(
                    pso_it->second->root_sig_handle, group_x);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
     }
 
@@ -29568,7 +29662,7 @@ int32_t D3D12XboxDispatchCompute(
     // Stage CORE-E3: the submission is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -29635,7 +29729,7 @@ int32_t D3D12XboxRenderWithPipelineState(
                    pso_it->second->root_sig_handle, vertex_count);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
     }
 
@@ -29780,7 +29874,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     // Stage CORE-E3: the frame is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -30884,6 +30978,9 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
     out->DredPageFaultFreedAllocations =
         static_cast<uint32_t>(tdr.dred.recently_freed_allocations.size());
     out->LearnedPixelShadersRecorded = tdr.learned_recorded;
+    out->DredCaptured = tdr.dred_captured;
+    out->DredSkippedAlreadyCaptured = tdr.dred_skipped_already_captured;
+    out->DredFailed = tdr.dred_failed;
     out->BreadcrumbsRecorded = tdr.recorded;
     out->BreadcrumbRingCount = tdr.recorded < tdr.ring.size() ? tdr.recorded : tdr.ring.size();
     out->Submissions = tdr.submissions;
@@ -30919,10 +31016,11 @@ int32_t D3D12XboxGetTdrDiagnostics(uint64_t device_handle,
         out_diagnostics->DeviceRemovedReason = reason;
         out_diagnostics->DeviceRemoved = reason == 0 ? 0u : 1u;
         if (reason != 0) {
-            // The host's own state is the authority, so the tracker is brought in
-            // line with it before DRED's output is read.
-            tdr.MarkRemoved(reason);
-            CaptureDredOutput(native_device, tdr);
+            // The host's own state is the authority, so the removal latch is
+            // brought in line with it. A removal already latched by a present,
+            // fence or submit call captured once; this read returns that stored
+            // copy and asks DRED nothing again.
+            MarkRemovedWithDevice(native_device, &tdr, reason);
         }
     }
 #else

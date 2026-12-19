@@ -35,6 +35,15 @@ reports keep passing. The floors live in the baseline's optional additive
 `cache` block keyed by host class; a baseline without one uses floor 1 for
 each.
 
+Issue #841 adds the same floor check to the additive `shader_cache` and
+`pso_cache` sub-objects of a `cache` block when they are present, under the
+same `warm_hits_floor` and `cold_misses_floor`; a report without them keeps
+passing. With `--coverage-json PATH` the gate instead validates a
+`blackwall.warm-cache-coverage/1` document from `prepare-shaders
+--coverage-json`: the recorded states must have hits, the `hotset_coverage`
+member must be present and its `coverage_pct` must reach the baseline's
+`warm_cache.hotset_floor_pct`.
+
 With `--expect-budget-tier ID` the gate also asserts that the report's
 `stage4` verdict names that tier and that every Stage 4 metric has a reading.
 
@@ -100,6 +109,14 @@ METRICS = ("frame_time_mean_ms", "frame_time_p99_ms")
 CACHE_MODES = ("warm", "cold")
 DEFAULT_CACHE_FLOORS = {"warm_hits_floor": 1, "cold_misses_floor": 1}
 CACHE_FLOOR_KEYS = ("warm_hits_floor", "cold_misses_floor")
+# Issue #841: additive cache sub-objects, each carrying hits, misses, entries.
+CACHE_SUBOBJECTS = ("shader_cache", "pso_cache")
+CACHE_SUBOBJECT_FIELDS = ("hits", "misses", "entries")
+
+# Issue #841: warm-cache coverage documents and the synthetic hot set floor.
+WARM_CACHE_COVERAGE_SCHEMA = "blackwall.warm-cache-coverage/1"
+HOTSET_COVERAGE_SCHEMA = "blackwall.warm-cache-hotset-coverage/1"
+DEFAULT_HOTSET_FLOOR_PCT = 75.0
 
 # The five generic VRAM memory bands (issue #755), lowest first, and the three
 # ceiling keys the memory policy of one band carries in bytes.
@@ -218,9 +235,22 @@ def read_cache(adapter, index):
         "hits": require_count(cache.get("hits"), what + ".cache.hits"),
         "misses": require_count(cache.get("misses"), what + ".cache.misses"),
         "entries": None,
+        "subobjects": {},
     }
     if "entries" in cache:
         stats["entries"] = require_count(cache.get("entries"), what + ".cache.entries")
+    for name in CACHE_SUBOBJECTS:
+        if name not in cache:
+            continue
+        sub_what = what + ".cache." + name
+        sub = require_mapping(cache.get(name), sub_what)
+        sub_missing = [key for key in CACHE_SUBOBJECT_FIELDS if key not in sub]
+        if sub_missing:
+            raise GateError("%s is missing field(s): %s" % (sub_what, ", ".join(sub_missing)))
+        stats["subobjects"][name] = {
+            key: require_count(sub.get(key), "%s.%s" % (sub_what, key))
+            for key in CACHE_SUBOBJECT_FIELDS
+        }
     return declared, stats
 
 
@@ -368,10 +398,12 @@ def load_baseline(path):
         return {
             "host_classes": resolved,
             "memory_bands": load_memory_bands(baseline),
+            "warm_cache": load_warm_cache_floors(baseline),
         }
     targets = load_metric_rows(baseline.get("metrics"), "baseline.metrics")
     targets["cache"] = load_cache_floors(baseline)
     targets["memory_bands"] = load_memory_bands(baseline)
+    targets["warm_cache"] = load_warm_cache_floors(baseline)
     host_class = baseline.get("host_class")
     if isinstance(host_class, str) and host_class:
         targets["host_class"] = host_class
@@ -407,6 +439,26 @@ def load_cache_floors(baseline):
             row.get(key), "baseline.cache[%r].%s" % (host_class, key)
         )
     return floors
+
+
+def load_warm_cache_floors(baseline):
+    """Resolve the warm-cache coverage hot set floor (issue #841).
+
+    The `warm_cache` block is optional; a baseline without one uses the
+    documented 75% synthetic hot set floor.
+    """
+    block = baseline.get("warm_cache")
+    if block is None:
+        return {"hotset_floor_pct": DEFAULT_HOTSET_FLOOR_PCT}
+    require_mapping(block, "baseline.warm_cache")
+    if "hotset_floor_pct" not in block:
+        raise GateError("baseline.warm_cache is missing field: hotset_floor_pct")
+    floor = require_number(block.get("hotset_floor_pct"), "baseline.warm_cache.hotset_floor_pct")
+    if floor < 0.0 or floor > 100.0:
+        raise GateError(
+            "baseline.warm_cache.hotset_floor_pct must be between 0 and 100: %s" % floor
+        )
+    return {"hotset_floor_pct": floor}
 
 
 def load_memory_bands(baseline):
@@ -570,33 +622,40 @@ def cache_floors(targets):
     return floors
 
 
+def cache_reasons(mode, counts, floors):
+    """The rule reasons for one hit/miss/entry count under `mode`."""
+    reasons = []
+    if mode == "warm":
+        if counts["hits"] <= counts["misses"]:
+            reasons.append("hits %d must exceed misses %d" % (counts["hits"], counts["misses"]))
+        if counts["hits"] < floors["warm_hits_floor"]:
+            reasons.append(
+                "hits %d below warm_hits_floor %d" % (counts["hits"], floors["warm_hits_floor"])
+            )
+    else:
+        if counts["misses"] < floors["cold_misses_floor"]:
+            reasons.append(
+                "misses %d below cold_misses_floor %d"
+                % (counts["misses"], floors["cold_misses_floor"])
+            )
+    return reasons
+
+
 def evaluate_cache(adapter, index, floors):
-    """Return (passed, line) for one adapter's translation cache counts.
+    """Return (passed, lines) for one adapter's cache counts.
 
     A missing cache block is tolerated. A warm run (declared, or inferred when
     the mode is not declared and there are no misses) must report more hits
     than misses and at least `warm_hits_floor` hits; a cold run must report at
     least `cold_misses_floor` misses. A declared mode whose counts break its
-    rule fails.
+    rule fails. Issue #841: the same checks apply to the additive
+    `shader_cache` and `pso_cache` sub-objects when they are present.
     """
     declared, stats = read_cache(adapter, index)
     if stats is None:
-        return True, "  cache: not reported (skipped)"
+        return True, ["  cache: not reported (skipped)"]
     mode = declared if declared is not None else ("warm" if stats["misses"] == 0 else "cold")
-    reasons = []
-    if mode == "warm":
-        if stats["hits"] <= stats["misses"]:
-            reasons.append("hits %d must exceed misses %d" % (stats["hits"], stats["misses"]))
-        if stats["hits"] < floors["warm_hits_floor"]:
-            reasons.append(
-                "hits %d below warm_hits_floor %d" % (stats["hits"], floors["warm_hits_floor"])
-            )
-    else:
-        if stats["misses"] < floors["cold_misses_floor"]:
-            reasons.append(
-                "misses %d below cold_misses_floor %d"
-                % (stats["misses"], floors["cold_misses_floor"])
-            )
+    reasons = cache_reasons(mode, stats, floors)
     ok = not reasons
     entries = "?" if stats["entries"] is None else str(stats["entries"])
     line = "  cache: mode=%s declared=%s hits=%d misses=%d entries=%s status=%s" % (
@@ -609,7 +668,29 @@ def evaluate_cache(adapter, index, floors):
     )
     if reasons:
         line += " reason=%s" % "; ".join(reasons)
-    return ok, line
+    lines = [line]
+    passed = ok
+    for name in CACHE_SUBOBJECTS:
+        counts = stats["subobjects"].get(name)
+        if counts is None:
+            continue
+        sub_reasons = cache_reasons(mode, counts, floors)
+        sub_ok = not sub_reasons
+        if not sub_ok:
+            passed = False
+        sub_line = "  cache.%s: mode=%s declared=%s hits=%d misses=%d entries=%d status=%s" % (
+            name,
+            mode,
+            declared if declared is not None else "none",
+            counts["hits"],
+            counts["misses"],
+            counts["entries"],
+            "ok" if sub_ok else "FAILED",
+        )
+        if sub_reasons:
+            sub_line += " reason=%s" % "; ".join(sub_reasons)
+        lines.append(sub_line)
+    return passed, lines
 
 
 def evaluate_budget_tier(report, expected_tier):
@@ -827,10 +908,10 @@ def evaluate_with_context(report, targets, expected_budget_tier=None):
                 "  %s: value=%g target=%g tolerance=%g%% status=%s delta=%s"
                 % (metric, value, target, tolerance, "REGRESSED" if regressed else "ok", fmt_delta(value, target))
             )
-        cache_passed, cache_line = evaluate_cache(adapter, index, floors)
+        cache_passed, cache_lines = evaluate_cache(adapter, index, floors)
         if not cache_passed:
             passed = False
-        lines.append(cache_line)
+        lines.extend(cache_lines)
     memory_passed, memory_lines = evaluate_memory_band(
         report, targets.get("memory_bands", {})
     )
@@ -849,6 +930,94 @@ def evaluate(report, targets, expected_budget_tier=None):
     """Return (passed, lines) comparing every adapter against the baseline."""
     passed, lines, _ = evaluate_with_context(report, targets, expected_budget_tier)
     return passed, lines
+
+
+def evaluate_warm_cache_coverage(document, hotset_floor_pct):
+    """Return (passed, lines) for one warm-cache coverage document (issue #841).
+
+    The document is `blackwall.warm-cache-coverage/1` with a `hotset_coverage`
+    member (`blackwall.warm-cache-hotset-coverage/1`). The recorded states must
+    have at least one hit, the hit/miss/corrupt counts must add up, and the
+    hot set coverage percentage must reach `hotset_floor_pct`.
+    """
+    require_mapping(document, "coverage report")
+    schema = document.get("schema")
+    if schema != WARM_CACHE_COVERAGE_SCHEMA:
+        raise GateError(
+            "coverage schema %r is not %r" % (schema, WARM_CACHE_COVERAGE_SCHEMA)
+        )
+    required = ("recorded_states", "hit_count", "miss_count", "corrupt_count", "coverage_pct")
+    missing = [key for key in required if key not in document]
+    if missing:
+        raise GateError("coverage report is missing field(s): %s" % ", ".join(missing))
+    recorded = require_count(document.get("recorded_states"), "coverage.recorded_states")
+    hits = require_count(document.get("hit_count"), "coverage.hit_count")
+    misses = require_count(document.get("miss_count"), "coverage.miss_count")
+    corrupt = require_count(document.get("corrupt_count"), "coverage.corrupt_count")
+    coverage_pct = require_number(document.get("coverage_pct"), "coverage.coverage_pct")
+    reasons = []
+    if recorded == 0:
+        reasons.append("recorded_states is zero")
+    if hits == 0:
+        reasons.append("hit_count is zero")
+    if hits + misses + corrupt != recorded:
+        reasons.append(
+            "hit_count %d + miss_count %d + corrupt_count %d != recorded_states %d"
+            % (hits, misses, corrupt, recorded)
+        )
+    hotset = document.get("hotset_coverage")
+    covered = drawn = 0
+    hot_pct = 0.0
+    if hotset is None:
+        reasons.append("hotset_coverage is missing")
+    else:
+        require_mapping(hotset, "coverage.hotset_coverage")
+        hotset_schema = hotset.get("schema")
+        if hotset_schema != HOTSET_COVERAGE_SCHEMA:
+            raise GateError(
+                "hotset_coverage schema %r is not %r" % (hotset_schema, HOTSET_COVERAGE_SCHEMA)
+            )
+        hot_required = ("drawn_states", "covered_drawn_states", "uncovered_drawn_states",
+                        "coverage_pct")
+        missing = [key for key in hot_required if key not in hotset]
+        if missing:
+            raise GateError(
+                "hotset_coverage is missing field(s): %s" % ", ".join(missing)
+            )
+        drawn = require_count(hotset.get("drawn_states"), "hotset_coverage.drawn_states")
+        covered = require_count(hotset.get("covered_drawn_states"),
+                                "hotset_coverage.covered_drawn_states")
+        uncovered = require_count(hotset.get("uncovered_drawn_states"),
+                                  "hotset_coverage.uncovered_drawn_states")
+        hot_pct = require_number(hotset.get("coverage_pct"), "hotset_coverage.coverage_pct")
+        if drawn == 0:
+            reasons.append("hotset_coverage.drawn_states is zero")
+        if covered + uncovered != drawn:
+            reasons.append(
+                "covered_drawn_states %d + uncovered_drawn_states %d != drawn_states %d"
+                % (covered, uncovered, drawn)
+            )
+        expected_pct = (100.0 * covered / drawn) if drawn else 0.0
+        if abs(hot_pct - expected_pct) > 0.01:
+            reasons.append(
+                "hotset_coverage.coverage_pct %g does not match %d/%d (%g)"
+                % (hot_pct, covered, drawn, expected_pct)
+            )
+        if hot_pct < hotset_floor_pct:
+            reasons.append(
+                "hotset_coverage.coverage_pct %g below hotset_floor_pct %g"
+                % (hot_pct, hotset_floor_pct)
+            )
+    passed = not reasons
+    line = (
+        "warm-cache coverage: recorded=%d hits=%d misses=%d corrupt=%d "
+        "state_coverage=%g%% hotset=%d/%d (%g%%) floor=%g%% status=%s"
+        % (recorded, hits, misses, corrupt, coverage_pct, covered, drawn, hot_pct,
+           hotset_floor_pct, "ok" if passed else "FAILED")
+    )
+    if reasons:
+        line += " reason=%s" % "; ".join(reasons)
+    return passed, [line]
 
 
 def build_summary(report, context, passed, exit_code, lines, error=None, known_classes=None):
@@ -893,7 +1062,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Compare a Stage 4 bench JSON report against the stored baseline."
     )
-    parser.add_argument("--report", required=True, help="Path to the Stage 4 JSON report.")
+    parser.add_argument(
+        "--report", default=None, help="Path to the Stage 4 JSON report."
+    )
+    parser.add_argument(
+        "--coverage-json",
+        default=None,
+        help="Validate this warm-cache coverage JSON document instead of a bench report.",
+    )
     parser.add_argument(
         "--baseline",
         default=baseline_path(),
@@ -910,14 +1086,24 @@ def main(argv=None):
         help="Write the selected host class and the gate verdict as a JSON summary document.",
     )
     args = parser.parse_args(argv)
+    if (args.report is None) == (args.coverage_json is None):
+        print("stage4-perf-gate: ERROR: pass exactly one of --report or --coverage-json")
+        return 1
 
     report = None
+    context = None
     try:
-        report = load_json(args.report, "report")
         targets = load_baseline(args.baseline)
-        passed, lines, context = evaluate_with_context(
-            report, targets, args.expect_budget_tier
-        )
+        if args.coverage_json is not None:
+            document = load_json(args.coverage_json, "coverage report")
+            passed, lines = evaluate_warm_cache_coverage(
+                document, targets["warm_cache"]["hotset_floor_pct"]
+            )
+        else:
+            report = load_json(args.report, "report")
+            passed, lines, context = evaluate_with_context(
+                report, targets, args.expect_budget_tier
+            )
     except HostClassError as error:
         message = "stage4-perf-gate: NO-HOST-CLASS: %s" % error
         print(message)
@@ -950,9 +1136,15 @@ def main(argv=None):
     for line in lines:
         print(line)
     if passed:
-        print("stage4-perf-gate: PASS - no regression beyond documented tolerances and every reported cache count agreed")
+        if args.coverage_json is not None:
+            print("stage4-perf-gate: PASS - warm-cache coverage reached the hotset floor")
+        else:
+            print("stage4-perf-gate: PASS - no regression beyond documented tolerances and every reported cache count agreed")
         return EXIT_OK
-    print("stage4-perf-gate: FAIL - a gate rule failed (regression, cache counts or budget tier)")
+    if args.coverage_json is not None:
+        print("stage4-perf-gate: FAIL - warm-cache coverage did not reach the hotset floor")
+    else:
+        print("stage4-perf-gate: FAIL - a gate rule failed (regression, cache counts or budget tier)")
     return EXIT_FAIL
 
 
