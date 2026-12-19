@@ -1,0 +1,11 @@
+# Doc notes for issue 209
+
+[[entry]]
+title = F63 - D3D12 GPU_UPLOAD Heap (Resizable BAR) Zero-Copy Memory Path (Issue #209, f63-gpu-upload-heap
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-d
+order = 9
+text <<BLACKWALL_TEXT
+- [x] **F63 - D3D12 GPU_UPLOAD Heap (Resizable BAR) Zero-Copy Memory Path ([Issue #209](https://github.com/Blackwall-xs/blackwall-core/issues/209), `f63-gpu-upload-heap`):** on a host whose D3D12 serves `D3D12_HEAP_TYPE_GPU_UPLOAD` (Windows 11 24H2+ / Agility SDK 1.613+, Resizable BAR on a discrete board, L0 on an integrated one), an eligible buffer's resource is created on the GPU upload heap instead of a DEFAULT one at all three committed-resource entry points, and its shadow's flush writes the dirty bytes straight into the resource's persistent mapping: no staging buffer, no staging fence, no chunked staging pass and no per-submission copy command. The probe asks `D3D12_FEATURE_DATA_D3D12_OPTIONS16::GPUUploadHeapSupported` during device initialization (`d3d12_core_probe.cpp`) and the report names the answer; the decision is `DecideGpuUploadBacking` (`coherence.cpp`) over the probe, the opt-out switch `BLACKWALL_GPU_UPLOAD=0` and the shadow ceiling. Eligibility keeps the path to buffers the runner shadows for the CPU-to-GPU direction only: a buffer a shader may write stays on DEFAULT (its writeback reads the resource back while the CPU may be writing it), and so does anything the GPU upload heap cannot serve. A host that refuses the resource falls back to the DEFAULT heap the request named and counts the fallback; `Map` still hands out the watched CPU copy and `GetHeapProperties` reports the heap the title asked for, so the backing is not observable; `D3D12XBOX_SHADOW_SYNC_STATS` gains the `GpuUpload*` counters. Verified in `test_xmem_gpu_sync` (the decision's four answers and the ceiling) and `test_d3d12_core_probe` (the probe fields on a live device, the report line in its three forms, and a live GPU_UPLOAD allocation, map, write and readback where the host answers yes). *Honest gaps:* the flush saving is not measured end to end on a ReBAR dGPU, the write-combined stores are not profiled against the staging copies they replace, and UAV-backed buffers are out of scope by design.
+
+BLACKWALL_TEXT
