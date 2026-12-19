@@ -295,6 +295,19 @@ BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
     void* xbox_device,
     uint64_t* out_hits,
     uint64_t* out_misses);
+// Issue #751: the counters of the ray tracing unbuilt-structure policy,
+// process-wide (drops, clears and build generations seen) and a reset that
+// zeroes the counters, the build generation record and the one-time log flag.
+// A diagnostic for the shim tests; a run reads the same numbers from the
+// `[Blackwall][rt-unbuilt]` line the first drop logs.
+typedef struct D3D12XBOX_RT_UNBUILT_COUNTERS {
+    uint64_t Drops;
+    uint64_t Clears;
+    uint64_t BuildsSeen;
+} D3D12XBOX_RT_UNBUILT_COUNTERS;
+BLACKWALL_D3D12_API int32_t D3D12XboxGetRtUnbuiltPolicyCounters(
+    D3D12XBOX_RT_UNBUILT_COUNTERS* out_counters);
+BLACKWALL_D3D12_API void D3D12XboxResetRtUnbuiltPolicyState();
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateSyntheticDevice(
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params,
     uint64_t* out_device_handle);
