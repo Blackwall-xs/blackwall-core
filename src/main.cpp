@@ -20,6 +20,7 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/console_reservation.h"
 #include "blackwall/runtime/safe_mode.h"
 #include "blackwall/runtime/preflight_doctor.h"
@@ -61,7 +62,7 @@ void PrintUsage() {
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
               << "    rendered, naming which toggle changes the failure mode. --safe-mode,\n"
               << "    --profile PATH and --package-drive L reach every configuration's boot.\n"
-              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--safe-mode|--no-safe-mode] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--safe-mode|--no-safe-mode] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N] [--print-plan]\n"
               << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
               << "      slot-0 redirection and a visible window. Explicit flags override the\n"
               << "      profile; --mode child (or --child-process) selects the child-process path.\n"
@@ -131,6 +132,11 @@ void PrintUsage() {
     << "      in docs/ENV_SWITCHES.md (safe-mode set); --no-safe-mode turns the\n"
     << "      switch back off. Precedence: explicit flag > BLACKWALL_SAFE_MODE >\n"
     << "      profile key safe_mode > off.\n"
+    << "    --print-plan resolves the boot plan (title profile, mode flags, the\n"
+    << "      safe-mode set, the requested and available package drive and the\n"
+    << "      effective switches), prints one blackwall.boot-plan/1 JSON document\n"
+    << "      and exits 0 without mapping the image or creating a window. A\n"
+    << "      profile path is printed only when --profile was given explicitly.\n"
     << "  blackwall --diag-mcp\n"
               << "    serves the built-in diagnostic tool on stdin/stdout: JSON-RPC 2.0, one\n"
               << "    request per line, one response per line. Tools: boot_trace_scan, symbolize,\n"
@@ -188,6 +194,10 @@ int main(int argc, char** argv) {
         bool explicit_child = false;
         std::string mode;
         std::optional<bool> entry_safe_mode;
+        // Issue #777: a --print-plan run reserves nothing, because it maps
+        // no image and creates no window; the range reservation is a boot
+        // side effect and the plan stays free of side effects.
+        bool entry_print_plan = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--in-process") {
@@ -200,15 +210,19 @@ int main(int argc, char** argv) {
                 entry_safe_mode = true;
             } else if (arg == "--no-safe-mode") {
                 entry_safe_mode = false;
+            } else if (arg == "--print-plan") {
+                entry_print_plan = true;
             }
         }
-        const bool in_process = blackwall::runtime::EntrySelectsInProcessFromEnvironment(
-            explicit_in_process, explicit_child, mode);
-        blackwall::EmulatorConfig entry_config;
-        entry_config.safe_mode = entry_safe_mode;
-        const bool safe_mode =
-            blackwall::ResolveSafeMode(entry_config, blackwall::TitleProfile{});
-        blackwall::runtime::ReserveConsoleRangesAtEntry(in_process, safe_mode);
+        if (!entry_print_plan) {
+            const bool in_process = blackwall::runtime::EntrySelectsInProcessFromEnvironment(
+                explicit_in_process, explicit_child, mode);
+            blackwall::EmulatorConfig entry_config;
+            entry_config.safe_mode = entry_safe_mode;
+            const bool safe_mode =
+                blackwall::ResolveSafeMode(entry_config, blackwall::TitleProfile{});
+            blackwall::runtime::ReserveConsoleRangesAtEntry(in_process, safe_mode);
+        }
     }
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
         std::cout << blackwall::kVersionBanner << "\n";
@@ -769,6 +783,11 @@ int main(int argc, char** argv) {
         std::optional<bool> cli_in_process;
         std::optional<bool> cli_import_routing;
         std::optional<bool> cli_tls_slot0_redirect;
+        // Issue #777: --vulkan is published to the environment only for a real
+        // boot; a --print-plan run reports the backend in the plan and
+        // publishes nothing.
+        bool print_plan = false;
+        bool cli_vulkan = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--mode" && i + 1 < argc) {
@@ -794,8 +813,11 @@ int main(int argc, char** argv) {
             } else if (arg == "--vulkan") {
                 // The shim reads the backend from the process environment when
                 // it creates the device, and a title reaches the shim long
-                // before it reaches this flag, so the switch is published here.
-                blackwall::gpu::PublishGpuBackendSwitch("vulkan");
+                // before it reaches this flag, so the switch is published
+                // before the boot starts (see below the argument loop).
+                cli_vulkan = true;
+            } else if (arg == "--print-plan") {
+                print_plan = true;
             } else if (arg == "--trace") {
                 cfg.trace = true;
             } else if (arg == "--boot-trace") {
@@ -926,6 +948,27 @@ int main(int argc, char** argv) {
             std::cerr << "[boot] --evidence-tier and --evidence-memory-budget-bytes need "
                          "--evidence-out\n";
             return 1;
+        }
+        if (cli_vulkan && !print_plan) {
+            blackwall::gpu::PublishGpuBackendSwitch("vulkan");
+        }
+        if (print_plan) {
+            // Issue #777: resolve the plan and print it, then exit before any
+            // boot side effect: no shader-heap or backend switch is published,
+            // no console range is reserved, no package drive is mapped, no
+            // window is created and no report file is written.
+            blackwall::runtime::BootPlan plan;
+            const blackwall::Status plan_status =
+                blackwall::runtime::ResolveBootPlan(argv[2], cfg, cli_vulkan, &plan);
+            if (!plan_status.ok()) {
+                std::cerr << "[boot] Error: " << plan_status.message << "\n";
+                return 1;
+            }
+            std::vector<std::string> command_line;
+            command_line.reserve(static_cast<size_t>(argc - 1));
+            for (int i = 1; i < argc; ++i) command_line.push_back(argv[i]);
+            std::cout << blackwall::runtime::FormatBootPlanJson(plan, command_line);
+            return 0;
         }
         // N7: the shim is a DLL with its own copy of the core library, so the
         // switch and the limit are published in the process environment before the
