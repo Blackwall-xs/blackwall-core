@@ -2250,7 +2250,7 @@ target_link_libraries(test_gen9_bringup_e2e PRIVATE
     XboxBvhBuilder
     xgameruntime
 )
-add_dependencies(test_gen9_bringup_e2e gen9_bringup)
+add_dependencies(test_gen9_bringup_e2e gen9_bringup blackwall)
 
 blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
 target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)
