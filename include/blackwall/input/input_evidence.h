@@ -73,6 +73,14 @@ inline constexpr char kInputEvidenceSchema[] = "blackwall.input-evidence/1";
 // file the document is written to at run end.
 inline constexpr char kInputEvidenceSwitchName[] = "BLACKWALL_INPUT_EVIDENCE";
 
+// Issue #850: the GameInput reading-callback poll cadence switch. Unset, empty,
+// zero or any non-decimal value leaves the background poll thread off and the
+// synchronous GetCurrentReading path unchanged; a plain decimal in
+// [1, kInputPollCadenceMaxMs] starts one poll thread per GameInput client on
+// the first reading-callback registration and caps a larger value at the limit.
+inline constexpr char kInputPollCadenceSwitchName[] = "BLACKWALL_INPUT_POLL_MS";
+inline constexpr uint32_t kInputPollCadenceMaxMs = 1000;
+
 // The input kinds the counters track: the three virtual devices the GameInput
 // shim serves.
 inline constexpr uint32_t kInputEvidenceKindCount = 3;

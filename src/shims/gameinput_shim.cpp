@@ -21,6 +21,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -29,6 +30,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 namespace {
@@ -113,6 +115,15 @@ struct GiCallbackRecord {
     bool stopped = false;
 };
 
+// Issue #850: the poll loop waits on this small control block, which outlives
+// the client when a reading callback releases the last reference on the poll
+// thread. The thread itself holds only a weak reference to the client.
+struct GameInputPollControl {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool stop = false;
+};
+
 struct GameInputObject {
     // First field is the COM vtable pointer so real Xbox binaries can call
     // IGameInput methods directly through the pointer returned by GameInputCreate,
@@ -158,6 +169,33 @@ struct GameInputObject {
     GAMEINPUT_GAMEPAD_STATE c_gamepad{};
     std::vector<GAMEINPUT_KEY_STATE> c_keys;
     GAMEINPUT_MOUSE_STATE c_mouse{};
+
+    // Issue #850: one poll thread per client, started on the first reading
+    // callback when the cadence switch is positive and stopped when the client
+    // is destroyed. It samples the virtual device state, records into the same
+    // reading ring and fires active reading callbacks through the same path.
+    std::weak_ptr<GameInputObject> self_weak;
+    std::shared_ptr<GameInputPollControl> poll_control = std::make_shared<GameInputPollControl>();
+    std::thread poll_thread;
+    bool poll_started = false;
+
+    ~GameInputObject() { RequestPollStop(); }
+
+    void RequestPollStop() {
+        std::thread to_join;
+        {
+            std::lock_guard<std::mutex> lk(poll_control->mu);
+            poll_control->stop = true;
+            to_join = std::move(poll_thread);
+        }
+        poll_control->cv.notify_all();
+        if (!to_join.joinable()) return;
+        if (to_join.get_id() == std::this_thread::get_id()) {
+            to_join.detach();
+        } else {
+            to_join.join();
+        }
+    }
 
     uint64_t NowUs() const {
         const auto elapsed = std::chrono::steady_clock::now() - start_time;
@@ -232,8 +270,16 @@ intptr_t BLACKWALL_GI_CALL GiRelease(void* self, uintptr_t, uintptr_t, uintptr_t
     if (!obj) return 0;
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
-        std::lock_guard<std::mutex> lk(State().mu);
-        State().instances.erase(reinterpret_cast<uint64_t>(obj));
+        std::shared_ptr<GameInputObject> removed;
+        {
+            std::lock_guard<std::mutex> lk(State().mu);
+            auto it = State().instances.find(reinterpret_cast<uint64_t>(obj));
+            if (it != State().instances.end()) {
+                removed = std::move(it->second);
+                State().instances.erase(it);
+            }
+        }
+        if (removed) removed->RequestPollStop();
     }
     return static_cast<intptr_t>(rem);
 }
@@ -1335,43 +1381,28 @@ void ReadHostGamepad(GAMEINPUT_GAMEPAD_STATE* out, std::vector<uint8_t>* out_raw
 #endif
 }
 
-// IGameInput::GetCurrentReading (vtable[4]): a snapshot of the virtual
-// gamepad, keyboard or mouse - whichever of the requested kinds resolves first,
-// with the pad taking precedence because the console combines those kinds into
-// one controller. The sequence number advances only when the state changes.
-intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
-    void* self, uintptr_t input_kind, uintptr_t device, uintptr_t ppReading) {
-    auto* obj = static_cast<GameInputObject*>(self);
-    auto** out = reinterpret_cast<void**>(ppReading);
-    if (!obj || !out) return kE_INVALIDARG;
-    *out = nullptr;
-    const uint32_t kind = static_cast<uint32_t>(input_kind);
-    const uintptr_t pad_ptr = reinterpret_cast<uintptr_t>(&VirtualGamepad());
-    const uintptr_t keyboard_ptr = reinterpret_cast<uintptr_t>(&VirtualKeyboard());
-    const uintptr_t mouse_ptr = reinterpret_cast<uintptr_t>(&VirtualMouse());
-    const bool wants_gamepad =
-        (kind & GAMEINPUT_KIND_GAMEPAD) != 0 && (device == 0 || device == pad_ptr);
-    const bool wants_keyboard = !wants_gamepad && (kind & GAMEINPUT_KIND_KEYBOARD) != 0 &&
-                                (device == 0 || device == keyboard_ptr);
-    const bool wants_mouse = !wants_gamepad && !wants_keyboard && (kind & GAMEINPUT_KIND_MOUSE) != 0 &&
-                             (device == 0 || device == mouse_ptr);
-    if (!wants_gamepad && !wants_keyboard && !wants_mouse) {
-        if (GameInputTraceEnabled()) {
-            std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading(kind=0x" << std::hex << input_kind
-                      << ", device=0x" << device << std::dec << ") -> GAMEINPUT_E_READING_NOT_FOUND\n";
-        }
-        return kGAMEINPUT_E_READING_NOT_FOUND;
-    }
+// Issue #850: one reading sample path shared by the synchronous
+// GetCurrentReading call and the background poll pump. The caller chooses the
+// virtual device kind; the sequence advances only when that device state moves
+// and the snapshot joins the shared reading ring.
+enum class ComSampleKind { Gamepad, Keyboard, Mouse };
+
+struct ComSampleResult {
+    GiReadingProxy* reading = nullptr;
+    bool state_changed = false;
+};
+
+ComSampleResult SampleComReading(GameInputObject* obj, ComSampleKind which, bool trace_first_poll) {
+    ComSampleResult result;
     auto* reading = new (std::nothrow) GiReadingProxy();
-    if (!reading) return kE_OUTOFMEMORY;
+    if (!reading) return result;
     reading->lpVtbl = kGiReadingVtbl.data();
     // Polls are frequent: trace the first one and every change of state.
-    static std::atomic<bool> first_poll{true};
-    bool changed = first_poll.exchange(false, std::memory_order_relaxed);
+    bool changed = trace_first_poll;
     // The evidence record counts a state change only when the sequence moves,
     // not on the first poll the trace flags above.
     bool state_changed = false;
-    if (wants_gamepad) {
+    if (which == ComSampleKind::Gamepad) {
         reading->input_kind = GAMEINPUT_KIND_GAMEPAD;
         reading->device_id = kVirtualGamepadId;
         std::lock_guard<std::mutex> lk(obj->mu);
@@ -1403,7 +1434,7 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
             std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading: gamepad buttons=0x" << std::hex
                       << reading->gamepad.Buttons << std::dec << " seq=" << reading->sequence << "\n";
         }
-    } else if (wants_keyboard) {
+    } else if (which == ComSampleKind::Keyboard) {
         reading->input_kind = GAMEINPUT_KIND_KEYBOARD;
         reading->device_id = kVirtualKeyboardId;
         SampleHostKeyboardMouse(&reading->keys, &reading->mouse);
@@ -1455,9 +1486,15 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
                       << reading->mouse.PositionY << " seq=" << reading->sequence << "\n";
         }
     }
-    // Issue #620: count the reading and, when the state moved, one change
-    // event stamped with the shared present counter. Inert with the switch
-    // unset: one armed check.
+    result.reading = reading;
+    result.state_changed = state_changed;
+    return result;
+}
+
+// Issue #620: count the reading and, when the state moved, one change event
+// stamped with the shared present counter. Inert with the switch unset: one
+// armed check.
+void NoteComReadingEvidence(const GiReadingProxy* reading, bool state_changed) {
     if (reading->input_kind == GAMEINPUT_KIND_GAMEPAD) {
         blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Gamepad, state_changed,
                                                    reading->sequence, reading->gamepad.Buttons);
@@ -1468,9 +1505,141 @@ intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
         blackwall::input::InputEvidenceNoteReading(blackwall::input::InputKind::Mouse, state_changed,
                                                    reading->sequence, reading->mouse.Buttons);
     }
+}
+
+// Issue #850: parse BLACKWALL_INPUT_POLL_MS. Unset, empty, zero or any
+// non-decimal text leaves the poll thread off; a plain positive decimal is
+// capped at the bounded cadence maximum.
+int InputPollCadenceMs() {
+    const char* value = std::getenv(blackwall::input::kInputPollCadenceSwitchName);
+    if (!value || value[0] == '\0') return 0;
+    uint64_t parsed = 0;
+    for (const char* p = value; *p != '\0'; ++p) {
+        if (*p < '0' || *p > '9') return 0;
+        parsed = parsed * 10 + static_cast<uint64_t>(*p - '0');
+        if (parsed > blackwall::input::kInputPollCadenceMaxMs) {
+            parsed = blackwall::input::kInputPollCadenceMaxMs;
+        }
+    }
+    return static_cast<int>(parsed);
+}
+
+bool PollNeedsKind(GameInputObject* obj, uint32_t kind, uintptr_t device_ptr) {
+    std::lock_guard<std::mutex> lk(obj->mu);
+    for (const auto& kv : obj->callbacks) {
+        const GiCallbackRecord& reg = kv.second;
+        if (reg.stopped || reg.type != kGiCallbackReading || reg.callback == 0) continue;
+        if (reg.device != 0 && reg.device != device_ptr) continue;
+        if (ReadingKindMatches(reg.input_kind, kind)) return true;
+    }
+    return false;
+}
+
+void PollOnce(GameInputObject* obj) {
+    const struct {
+        ComSampleKind sample;
+        uint32_t kind;
+        uintptr_t device_ptr;
+    } kinds[] = {
+        {ComSampleKind::Gamepad, GAMEINPUT_KIND_GAMEPAD, reinterpret_cast<uintptr_t>(&VirtualGamepad())},
+        {ComSampleKind::Keyboard, GAMEINPUT_KIND_KEYBOARD, reinterpret_cast<uintptr_t>(&VirtualKeyboard())},
+        {ComSampleKind::Mouse, GAMEINPUT_KIND_MOUSE, reinterpret_cast<uintptr_t>(&VirtualMouse())},
+    };
+    for (const auto& plan : kinds) {
+        if (!PollNeedsKind(obj, plan.kind, plan.device_ptr)) continue;
+        const ComSampleResult sample = SampleComReading(obj, plan.sample, false);
+        if (!sample.reading) continue;
+        NoteComReadingEvidence(sample.reading, sample.state_changed);
+        if (sample.state_changed) {
+            NotifyReadingCallbacks(obj, sample.reading, plan.device_ptr);
+        }
+        ReadRelease(sample.reading, 0, 0, 0);
+    }
+}
+
+void PollLoop(std::weak_ptr<GameInputObject> weak, std::shared_ptr<GameInputPollControl> control,
+              int cadence_ms) {
+    std::unique_lock<std::mutex> lk(control->mu);
+    while (!control->stop) {
+        if (control->cv.wait_for(lk, std::chrono::milliseconds(cadence_ms),
+                                 [&control]() { return control->stop; })) {
+            break;
+        }
+        lk.unlock();
+        bool alive = true;
+        {
+            const std::shared_ptr<GameInputObject> self = weak.lock();
+            if (!self) {
+                alive = false;
+            } else {
+                PollOnce(self.get());
+            }
+        }
+        if (!alive) break;
+        lk.lock();
+    }
+}
+
+void StartPollThread(GameInputObject* obj) {
+    if (!obj) return;
+    const int cadence_ms = InputPollCadenceMs();
+    if (cadence_ms <= 0) return;
+    const std::shared_ptr<GameInputObject> self = obj->self_weak.lock();
+    if (!self) return;
+    {
+        std::lock_guard<std::mutex> lk(obj->poll_control->mu);
+        if (obj->poll_started) return;
+        obj->poll_started = true;
+        obj->poll_control->stop = false;
+        try {
+            obj->poll_thread = std::thread(PollLoop, std::weak_ptr<GameInputObject>(self),
+                                           obj->poll_control, cadence_ms);
+        } catch (...) {
+            obj->poll_started = false;
+            obj->poll_thread = std::thread();
+        }
+    }
+}
+
+// IGameInput::GetCurrentReading (vtable[4]): a snapshot of the virtual
+// gamepad, keyboard or mouse - whichever of the requested kinds resolves first,
+// with the pad taking precedence because the console combines those kinds into
+// one controller. The sequence number advances only when the state changes.
+intptr_t BLACKWALL_GI_CALL GiGetCurrentReading(
+    void* self, uintptr_t input_kind, uintptr_t device, uintptr_t ppReading) {
+    auto* obj = static_cast<GameInputObject*>(self);
+    auto** out = reinterpret_cast<void**>(ppReading);
+    if (!obj || !out) return kE_INVALIDARG;
+    *out = nullptr;
+    const uint32_t kind = static_cast<uint32_t>(input_kind);
+    const uintptr_t pad_ptr = reinterpret_cast<uintptr_t>(&VirtualGamepad());
+    const uintptr_t keyboard_ptr = reinterpret_cast<uintptr_t>(&VirtualKeyboard());
+    const uintptr_t mouse_ptr = reinterpret_cast<uintptr_t>(&VirtualMouse());
+    const bool wants_gamepad =
+        (kind & GAMEINPUT_KIND_GAMEPAD) != 0 && (device == 0 || device == pad_ptr);
+    const bool wants_keyboard = !wants_gamepad && (kind & GAMEINPUT_KIND_KEYBOARD) != 0 &&
+                                (device == 0 || device == keyboard_ptr);
+    const bool wants_mouse = !wants_gamepad && !wants_keyboard && (kind & GAMEINPUT_KIND_MOUSE) != 0 &&
+                             (device == 0 || device == mouse_ptr);
+    if (!wants_gamepad && !wants_keyboard && !wants_mouse) {
+        if (GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::GetCurrentReading(kind=0x" << std::hex << input_kind
+                      << ", device=0x" << device << std::dec << ") -> GAMEINPUT_E_READING_NOT_FOUND\n";
+        }
+        return kGAMEINPUT_E_READING_NOT_FOUND;
+    }
+    static std::atomic<bool> first_poll{true};
+    const bool trace_first_poll = first_poll.exchange(false, std::memory_order_relaxed);
+    const ComSampleKind which = wants_gamepad ? ComSampleKind::Gamepad
+                                 : wants_keyboard ? ComSampleKind::Keyboard
+                                                  : ComSampleKind::Mouse;
+    const ComSampleResult sample = SampleComReading(obj, which, trace_first_poll);
+    if (!sample.reading) return kE_OUTOFMEMORY;
+    GiReadingProxy* reading = sample.reading;
+    NoteComReadingEvidence(reading, sample.state_changed);
     // Issue #749: a state change is delivered to the reading callbacks on the
     // same snapshot, after the ring entry is recorded.
-    if (state_changed) {
+    if (sample.state_changed) {
         NotifyReadingCallbacks(obj, reading, DevicePointerForId(reading->device_id));
     }
     *out = reading;
@@ -1627,6 +1796,7 @@ intptr_t BLACKWALL_GI_CALL GiRegisterReadingCallback(
     reg.context = context;
     reg.callback = callback_fn;
     const uint64_t tok = StoreCallback(obj, reg, out_token_ptr);
+    StartPollThread(obj);
     if (GameInputTraceEnabled()) {
         std::cerr << "[Blackwall][GameInput] IGameInput::RegisterReadingCallback(kind=0x" << std::hex
                   << input_filter << std::dec << ", threshold=" << analog_threshold << ", tok=" << tok
@@ -1777,6 +1947,7 @@ extern "C" {
 int32_t GameInputCreate(uint64_t* out_game_input) {
     if (!out_game_input) return kE_INVALIDARG;
     auto obj = std::make_shared<GameInputObject>();
+    obj->self_weak = obj;
     obj->lpVtbl = kIGameInputVtbl.data();
 
     GAMEINPUT_DEVICE_INFO pad{};
@@ -1846,8 +2017,18 @@ int32_t GameInputCreate(uint64_t* out_game_input) {
 }
 
 int32_t GameInputDestroy(uint64_t game_input) {
-    std::lock_guard<std::mutex> lk(State().mu);
-    return State().instances.erase(game_input) ? kS_OK : kE_HANDLE;
+    std::shared_ptr<GameInputObject> removed;
+    {
+        std::lock_guard<std::mutex> lk(State().mu);
+        auto it = State().instances.find(game_input);
+        if (it == State().instances.end()) return kE_HANDLE;
+        removed = std::move(it->second);
+        State().instances.erase(it);
+    }
+    // Stop and join the poll thread outside the instance map lock: a callback
+    // running on that thread may take the client lock or ask for its handle.
+    removed->RequestPollStop();
+    return kS_OK;
 }
 
 uint64_t GameInputGetCurrentTimestamp(uint64_t game_input) {

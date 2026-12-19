@@ -1,12 +1,16 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <iterator>
 #include <string>
+#include <thread>
 
 #include "blackwall/input/gameinput_abi.h"
 
@@ -150,7 +154,185 @@ void GI_CALL OnSystemButton(uint64_t, void* context, void*, uint64_t, uint32_t, 
     ++static_cast<SystemButtonEvents*>(context)->count;
 }
 
+struct PollReadingEvents {
+    std::atomic<int> count{0};
+    std::atomic<uint32_t> buttons{0};
+    std::atomic<uint64_t> sequence{0};
+    std::atomic<uint64_t> thread_token{0};
+    std::atomic<uint64_t> main_token{0};
+    std::atomic<bool> on_poll_thread{false};
+};
+
+void GI_CALL OnPollReading(uint64_t, void* context, void* reading, bool) {
+    auto* events = static_cast<PollReadingEvents*>(context);
+    const uint64_t token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    events->thread_token.store(token);
+    if (token != events->main_token.load()) events->on_poll_thread.store(true);
+    if (reading) {
+        GAMEINPUT_GAMEPAD_STATE state{};
+        if ((Call(reading, kReadGetGamepadState, &state) & 0xFF) != 0) {
+            events->buttons.store(state.Buttons);
+        }
+        events->sequence.store(
+            static_cast<uint64_t>(Call(reading, kReadGetSequenceNumber, uintptr_t{kKindGamepad})));
+    }
+    ++events->count;
+}
+
+void SetPollCadence(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_INPUT_POLL_MS", value);
+#else
+    if (value && value[0] != '\0') {
+        setenv("BLACKWALL_INPUT_POLL_MS", value, 1);
+    } else {
+        unsetenv("BLACKWALL_INPUT_POLL_MS");
+    }
+#endif
+}
+
+void WaitForPollCount(const std::atomic<int>& counter, int expected, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (counter.load() < expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+void WaitPollTicks(int milliseconds) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
+}
+
+// Issue #850: one background poll thread starts on the first reading callback
+// when the cadence switch is positive, samples the virtual device state,
+// records into the shared ring and fires active reading callbacks on that
+// thread. A zero cadence leaves the synchronous path unchanged.
+int RunPollPumpChecks() {
+    const uint64_t main_token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    SetPollCadence("5");
+    uint64_t gi = 0;
+    SX_CHECK_EQ(GameInputCreate(&gi), 0);
+    void* input = reinterpret_cast<void*>(gi);
+    GAMEINPUT_GAMEPAD_STATE neutral{};
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &neutral), 0);
+
+    void* r0 = nullptr;
+    SX_CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &r0),
+                intptr_t{0});
+    SX_CHECK(r0 != nullptr);
+    const intptr_t seq0 = Call(r0, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+
+    PollReadingEvents events;
+    events.main_token.store(main_token);
+    uint64_t token = 0;
+    SX_CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                     uintptr_t{kKindGamepad}, 0.0f, static_cast<void*>(&events), &OnPollReading, &token),
+                intptr_t{0});
+    SX_CHECK(token != 0);
+    SX_CHECK_EQ(events.count.load(), 0);
+
+    GAMEINPUT_GAMEPAD_STATE step1{};
+    step1.Buttons = GAMEINPUT_GAMEPAD_A;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step1), 0);
+    WaitForPollCount(events.count, 1, 2000);
+    SX_CHECK_EQ(events.count.load(), 1);
+    SX_CHECK_EQ(events.buttons.load(), static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    SX_CHECK_EQ(events.sequence.load(), static_cast<uint64_t>(seq0 + 1));
+    SX_CHECK(events.on_poll_thread.load());
+
+    // Repeated polls with no state change neither re-fire nor append a ring entry.
+    WaitPollTicks(150);
+    SX_CHECK_EQ(events.count.load(), 1);
+    void* r1 = nullptr;
+    SX_CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &r1),
+                intptr_t{0});
+    SX_CHECK(r1 != nullptr);
+    SX_CHECK_EQ(Call(r1, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), seq0 + 1);
+    void* extra = nullptr;
+    SX_CHECK_EQ(Call(input, kGiGetNextReading, r1, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &extra),
+                kReadingNotFound);
+    SX_CHECK(extra == nullptr);
+
+    // A second registration shares the one poll thread; a threshold above the
+    // analog delta holds its callback back until an axis change meets it.
+    PollReadingEvents threshold_events;
+    threshold_events.main_token.store(main_token);
+    uint64_t threshold_token = 0;
+    SX_CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                     uintptr_t{kKindGamepad}, 0.25f, static_cast<void*>(&threshold_events), &OnPollReading,
+                     &threshold_token),
+                intptr_t{0});
+    SX_CHECK(threshold_token != 0 && threshold_token != token);
+    WaitPollTicks(100);
+    SX_CHECK_EQ(threshold_events.count.load(), 0);
+
+    GAMEINPUT_GAMEPAD_STATE step2 = step1;
+    step2.LeftThumbstickX = 0.1f;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step2), 0);
+    WaitForPollCount(events.count, 2, 2000);
+    SX_CHECK_EQ(events.count.load(), 2);
+    WaitPollTicks(150);
+    SX_CHECK_EQ(threshold_events.count.load(), 0);
+
+    GAMEINPUT_GAMEPAD_STATE step3 = step2;
+    step3.LeftThumbstickX = 0.6f;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step3), 0);
+    WaitForPollCount(threshold_events.count, 1, 2000);
+    SX_CHECK_EQ(threshold_events.count.load(), 1);
+    SX_CHECK_EQ(events.count.load(), 3);
+    SX_CHECK(threshold_events.on_poll_thread.load());
+    SX_CHECK_EQ(threshold_events.thread_token.load(), events.thread_token.load());
+    SX_CHECK_EQ(threshold_events.buttons.load(), static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    Call(r0, 2);
+    Call(r1, 2);
+    SX_CHECK_EQ(GameInputDestroy(gi), 0);
+
+    // Cadence zero disables the thread: no callback or ring entry appears
+    // without the synchronous reading call, which keeps firing the callback.
+    SetPollCadence("0");
+    uint64_t gi_zero = 0;
+    SX_CHECK_EQ(GameInputCreate(&gi_zero), 0);
+    void* input_zero = reinterpret_cast<void*>(gi_zero);
+    GAMEINPUT_GAMEPAD_STATE zero_neutral{};
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi_zero, 0, &zero_neutral), 0);
+    void* z0 = nullptr;
+    SX_CHECK_EQ(Call(input_zero, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &z0),
+                intptr_t{0});
+    SX_CHECK(z0 != nullptr);
+    const intptr_t zseq0 = Call(z0, kReadGetSequenceNumber, uintptr_t{kKindGamepad});
+    PollReadingEvents zero_events;
+    zero_events.main_token.store(main_token);
+    uint64_t zero_token = 0;
+    SX_CHECK_EQ(Call(input_zero, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                     uintptr_t{kKindGamepad}, 0.0f, static_cast<void*>(&zero_events), &OnPollReading,
+                     &zero_token),
+                intptr_t{0});
+    SX_CHECK(zero_token != 0);
+    GAMEINPUT_GAMEPAD_STATE z_step{};
+    z_step.Buttons = GAMEINPUT_GAMEPAD_B;
+    SX_CHECK_EQ(GameInputInjectGamepadState(gi_zero, 0, &z_step), 0);
+    WaitPollTicks(150);
+    SX_CHECK_EQ(zero_events.count.load(), 0);
+    void* z_next = nullptr;
+    SX_CHECK_EQ(Call(input_zero, kGiGetNextReading, z0, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr),
+                     &z_next),
+                kReadingNotFound);
+    SX_CHECK(z_next == nullptr);
+    void* z1 = nullptr;
+    SX_CHECK_EQ(Call(input_zero, kGiGetCurrentReading, uintptr_t{kKindGamepad}, static_cast<void*>(nullptr), &z1),
+                intptr_t{0});
+    SX_CHECK(z1 != nullptr);
+    SX_CHECK_EQ(zero_events.count.load(), 1);
+    SX_CHECK(!zero_events.on_poll_thread.load());
+    SX_CHECK_EQ(Call(z1, kReadGetSequenceNumber, uintptr_t{kKindGamepad}), zseq0 + 1);
+    Call(z0, 2);
+    Call(z1, 2);
+    SX_CHECK_EQ(GameInputDestroy(gi_zero), 0);
+    SetPollCadence("");
+    return 0;
+}
+
 int main() {
+    SX_CHECK_EQ(RunPollPumpChecks(), 0);
     uint64_t gi = 0;
     SX_CHECK_EQ(GameInputCreate(&gi), 0);
     SX_CHECK(gi != 0);
