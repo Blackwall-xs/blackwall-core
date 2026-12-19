@@ -91,11 +91,11 @@ void CheckClassFields() {
 void CheckKnownFindingSuppressed(const FindingsSummary& baseline) {
     const FindingsSummary recorded = LoadFixture("run-known.json");
     const TriageReport report = Triage(baseline, recorded);
-    SX_REQUIRE(report.known == 5u);
+    SX_REQUIRE(report.known == 3u);
     SX_REQUIRE(report.new_findings == 0u);
     SX_REQUIRE(report.fixed == 0u);
     SX_REQUIRE(report.changed == 0u);
-    SX_REQUIRE(report.entries.size() == 5u);
+    SX_REQUIRE(report.entries.size() == 3u);
     const TriageEntry* known = FindEntry(report, "lds_atomics", TriageKind::kKnown);
     SX_REQUIRE(known != nullptr);
     SX_REQUIRE(known->recorded == CaseOutcome::kFinding);
@@ -103,7 +103,7 @@ void CheckKnownFindingSuppressed(const FindingsSummary& baseline) {
     SX_REQUIRE(std::string(TriageKindName(known->kind)) == "known");
     SX_REQUIRE(TriageLine(*known).find("kind=known") != std::string::npos);
     SX_REQUIRE(TriageSummaryLine(report) ==
-               "[blackwall-conformance-triage-summary] known=5 new=0 fixed=0 changed=0");
+               "[blackwall-conformance-triage-summary] known=3 new=0 fixed=0 changed=0");
     SX_REQUIRE(!TriageFails(report, false));
 }
 
@@ -111,7 +111,7 @@ void CheckNewFindingFails(const FindingsSummary& baseline) {
     const FindingsSummary recorded = LoadFixture("run-new-finding.json");
     const TriageReport report = Triage(baseline, recorded);
     SX_REQUIRE(report.new_findings == 1u);
-    SX_REQUIRE(report.known == 5u);
+    SX_REQUIRE(report.known == 3u);
     SX_REQUIRE(report.fixed == 0u);
     const TriageEntry* fresh = FindEntry(report, "alu_i32", TriageKind::kNew);
     SX_REQUIRE(fresh != nullptr);
@@ -126,7 +126,7 @@ void CheckNewFindingFails(const FindingsSummary& baseline) {
 void CheckFixedAndChangedReported(const FindingsSummary& baseline) {
     const FindingsSummary recorded = LoadFixture("run-fixed.json");
     const TriageReport report = Triage(baseline, recorded);
-    SX_REQUIRE(report.known == 4u);
+    SX_REQUIRE(report.known == 2u);
     SX_REQUIRE(report.new_findings == 0u);
     SX_REQUIRE(report.fixed == 1u);
     SX_REQUIRE(report.changed == 1u);
@@ -183,7 +183,7 @@ void CheckDocumentRoundTrip(const FindingsSummary& baseline) {
     }
     // The baseline compared with itself is all known and never fails.
     const TriageReport self = Triage(baseline, baseline);
-    SX_REQUIRE(self.known == 5u);
+    SX_REQUIRE(self.known == 3u);
     SX_REQUIRE(self.new_findings == 0u);
     SX_REQUIRE(self.fixed == 0u);
     SX_REQUIRE(self.changed == 0u);

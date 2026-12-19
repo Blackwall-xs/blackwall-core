@@ -1738,16 +1738,19 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             ("0x1002", "RDNA 2", "32.0"),
         )
         outcomes = {case["case"]: case["outcome"] for case in adapter["cases"]}
+        # Issue #573 fixed cfg_divergence and wave_reduce_u32 on the discrete
+        # adapter, so the baseline records them as passes; the three findings
+        # left are the cases still open on this host.
         self.assertEqual(
             sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
             [
-                "cfg_divergence",
                 "global_atomic",
                 "lds_atomics",
                 "trig_preop_f64",
-                "wave_reduce_u32",
             ],
         )
+        self.assertEqual(outcomes["cfg_divergence"], "pass")
+        self.assertEqual(outcomes["wave_reduce_u32"], "pass")
         self.assertEqual(outcomes["descriptor_table"], "skip")
         self.assertNotIn("fail", outcomes.values())
         warp = doc["adapters"][1]

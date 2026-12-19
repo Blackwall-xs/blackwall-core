@@ -14,8 +14,8 @@
         {"case": "global_atomic", "outcome": "finding"},
         {"case": "quad_swizzle", "outcome": "pass"},
         {"case": "crosslane_bpermute", "outcome": "pass"},
-        {"case": "wave_reduce_u32", "outcome": "finding"},
-        {"case": "cfg_divergence", "outcome": "finding"},
+        {"case": "wave_reduce_u32", "outcome": "pass"},
+        {"case": "cfg_divergence", "outcome": "pass"},
         {"case": "descriptor_table", "outcome": "skip"}
       ]
     }
