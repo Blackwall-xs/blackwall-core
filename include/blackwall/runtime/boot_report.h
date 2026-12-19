@@ -145,6 +145,20 @@ struct BootSwitches {
     std::string guest_cpu_topology;
 };
 
+// Issue #759: the unclean-end marker the boot found when it started, from the
+// documented marker directory (BLACKWALL_UNCLEAN_END_DIR). `marker_found` is
+// true when a marker file from a previous run existed; `boot_id` and
+// `started_unix_ms` are that marker's own values (empty and zero when none was
+// found or it was refused); `safe_mode_retry_armed` is true when the marker
+// armed this boot's one-time safe-mode retry. A token, a count and booleans
+// only: never a title, a path or an address.
+struct BootUncleanEnd {
+    bool marker_found = false;
+    std::string boot_id;
+    uint64_t started_unix_ms = 0;
+    bool safe_mode_retry_armed = false;
+};
+
 // One boot, as the report carries it.
 struct BootReport {
     std::string schema = kBootReportSchema;
@@ -161,6 +175,7 @@ struct BootReport {
     // Issue #768: emitted as `audio_silent_fallback` only when a fallback
     // occurred; absent from the document when no silent engine was created.
     BootAudioSilentFallback audio_silent_fallback;
+    BootUncleanEnd unclean_end;               // issue #759
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
     BootSwitches switches;

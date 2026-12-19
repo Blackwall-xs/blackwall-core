@@ -313,6 +313,15 @@ std::string FormatBootReportJson(const BootReport& report) {
         out += "  },\n";
     }
 
+    out += "  \"unclean_end\": {\n";
+    out += "    \"marker_found\": " + JsonBool(report.unclean_end.marker_found) + ",\n";
+    out += "    \"boot_id\": " + JsonStringOrNull(report.unclean_end.boot_id) + ",\n";
+    out += "    \"started_unix_ms\": " + JsonCount(report.unclean_end.started_unix_ms) +
+           ",\n";
+    out += "    \"safe_mode_retry_armed\": " +
+           JsonBool(report.unclean_end.safe_mode_retry_armed) + "\n";
+    out += "  },\n";
+
     char pct[32] = {};
     std::snprintf(pct, sizeof(pct), "%.3f", report.warm_cache.coverage_pct);
     out += "  \"warm_cache\": {\n";
@@ -487,6 +496,27 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
         }
         if (!read_bool(audio_fallback, "occurred", &report.audio_silent_fallback.occurred)) return false;
         if (!read_count(audio_fallback, "count", &report.audio_silent_fallback.count)) return false;
+    }
+
+    // Issue #759: the unclean-end members are additive; a document written
+    // before them parses with the defaults, a wrong type is refused.
+    const diag::Json* unclean = doc.Find("unclean_end");
+    if (unclean != nullptr) {
+        if (unclean->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"unclean_end\" is not an object";
+            return false;
+        }
+        if (!read_bool(unclean, "marker_found", &report.unclean_end.marker_found)) {
+            return false;
+        }
+        if (!read_string(unclean, "boot_id", &report.unclean_end.boot_id)) return false;
+        if (!read_count(unclean, "started_unix_ms", &report.unclean_end.started_unix_ms)) {
+            return false;
+        }
+        if (!read_bool(unclean, "safe_mode_retry_armed",
+                       &report.unclean_end.safe_mode_retry_armed)) {
+            return false;
+        }
     }
 
     const diag::Json* warm = doc.Find("warm_cache");

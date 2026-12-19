@@ -637,6 +637,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // cache identity is carried by the mechanism switches it publishes as
         // 0 (for example BLACKWALL_D3D12X_TRANSLATE), each classified above.
         {"BLACKWALL_SAFE_MODE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #759: the one-time retry flag resolves the same safe-mode set
+        // one boot; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_SAFE_MODE_RETRY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_QUOTA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
@@ -665,6 +668,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_TRIM_DRIVER_CACHE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRIM_SPARE_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_UAV_WRITEBACK", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #759: the marker directory is a boot-lifecycle path only; it
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_UNCLEAN_END_DIR", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #564 sets the lift's unsupported-opcode option, which is folded
         // into the lift key, so changing this switch invalidates cached
         // translations of a program that uses an unlowered form.
