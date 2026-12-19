@@ -449,6 +449,57 @@ Status LoadTitleProfile(const std::string& path, TitleProfile& out) {
     return LoadTitleProfile(path, out, nullptr);
 }
 
+Status ParseTitleProfileJson(std::string_view json, TitleProfile& out, int* schema_version) {
+    if (schema_version != nullptr) *schema_version = kTitleProfileMinVersion;
+    TitleProfile parsed;
+    const Status status = ParseProfileObject(json, parsed);
+    if (!status.ok()) return status;
+    if (schema_version != nullptr) *schema_version = parsed.schema_version;
+    out = std::move(parsed);
+    return Status::Ok();
+}
+
+Status ValidateTitleProfileFile(const std::string& path, int* schema_version) {
+    if (schema_version != nullptr) *schema_version = kTitleProfileMinVersion;
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return Status::Error(StatusCode::ParseError,
+                             "cannot read title profile file '" + path + "'");
+    }
+    std::ostringstream contents;
+    contents << file.rdbuf();
+    TitleProfile profile;
+    return ParseTitleProfileJson(contents.str(), profile, schema_version);
+}
+
+int RunProfileValidateCli(int argc, char** argv, std::string* out, std::string* err) {
+    // Issue #860: one result line and one exit code per outcome. A usage error
+    // writes nothing to stdout, a valid file writes one line to stdout and a
+    // refused file writes the parser reason to stderr. Nothing here reads a
+    // package or starts a boot.
+    const std::string usage = "[profile] usage: blackwall profile validate <profile.json>\n";
+    if (argc < 2 || argv[1] == nullptr || std::string(argv[1]) != "validate") {
+        if (err != nullptr) *err += usage;
+        return 2;
+    }
+    if (argc != 3 || argv[2] == nullptr || argv[2][0] == '\0') {
+        if (err != nullptr) *err += usage;
+        return 2;
+    }
+    const std::string path = argv[2];
+    int version = kTitleProfileMinVersion;
+    const Status status = ValidateTitleProfileFile(path, &version);
+    if (!status.ok()) {
+        if (err != nullptr) *err += "[profile] refused: " + status.message + "\n";
+        return 1;
+    }
+    if (out != nullptr) {
+        *out += "[profile] valid: " + path + " schema=" + std::string(kTitleProfileSchema) +
+                " version=" + std::to_string(version) + "\n";
+    }
+    return 0;
+}
+
 Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out,
                                   bool* loaded) {
     if (loaded != nullptr) *loaded = false;
