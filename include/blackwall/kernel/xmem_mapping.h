@@ -52,9 +52,11 @@
 //
 // The third state is reachable, deliberately, on the rollback path of a failed
 // multi-page bind and in a teardown: the frame is already allocated and no
-// address can be told to drop its view, so handing the frame back would let a
-// second address alias it. A bounded leak is taken over giving one 64 KiB frame
-// to two addresses.
+// address can be told to drop its view, so handing the frame back would let an
+// unrelated later bind take the same 64 KiB frame while a platform view of it
+// is still mapped. A bounded leak is taken over that. A frame may be bound at
+// several addresses at once through its alias count; that is a live view on
+// purpose, and the frame returns to the store only when the last view drops.
 
 namespace blackwall {
 
@@ -181,6 +183,12 @@ struct XMemMetricsSnapshot {
     uint64_t frames = 0;
     uint64_t mapped_pages = 0;
     uint64_t used_pfns = 0;
+    // Frame aliases: frames currently bound at two or more addresses, the most
+    // views one frame reached since Reset, and how many binds added a second or
+    // later view of a frame that was already bound.
+    uint64_t aliased_frames = 0;
+    uint64_t max_frame_aliases = 0;
+    uint64_t alias_bindings_total = 0;
     // ADR 0004's addition to the counters: what each range class took and what
     // it cost. Indexed by [static_cast<size_t>(rung) - 1][class].
     uint64_t ranges_by_rung[4][static_cast<size_t>(XMemRangeClass::Count)]{};
@@ -198,6 +206,14 @@ public:
     // Records one page copy that was refused or threw (for example a teardown
     // copy the store would not take). Counted apart from the copied bytes.
     void RecordFailedCopy();
+    // Records one bind of a view over a frame: alias_count is how many
+    // addresses now bind the frame. Two or more marks the frame as aliased and
+    // counts the bind as an alias of a frame that was already bound.
+    void RecordFrameAlias(uint64_t alias_count);
+    // Records one view dropped: aliases_remaining is how many addresses still
+    // bind the frame. A frame that goes from two views to one stops being
+    // aliased.
+    void RecordFrameAliasReleased(uint64_t aliases_remaining);
     // Records one range decision: which rung it took and, for rung 2, which
     // class paid for the copy. A refusal increments refused_ranges.
     void RecordRungServed(XMemRung rung, XMemRangeClass range_class);
@@ -218,6 +234,9 @@ private:
     uint64_t failed_copies_total_ = 0;
     uint64_t bytes_copied_frame_ = 0;
     uint64_t frames_ = 0;
+    uint64_t aliased_frames_ = 0;
+    uint64_t max_frame_aliases_ = 0;
+    uint64_t alias_bindings_total_ = 0;
     uint64_t ranges_by_rung_[4][static_cast<size_t>(XMemRangeClass::Count)]{};
     uint64_t bytes_copied_by_class_[static_cast<size_t>(XMemRangeClass::Count)]{};
     uint64_t refused_ranges_ = 0;
@@ -355,21 +374,26 @@ namespace detail {
 // owned: the allocator allocated the frame (Commit), rather than binding one the
 // caller supplied (Map, MapScatter).
 // bound: the frame was bound to an address, so an address may hold its contents.
-// unbound: the binding is gone and the platform was told to drop the view, so no
-// address holds the frame any more.
+// unbound: this view is gone and the platform was told to drop it.
+// keep_allocated: the frame stays allocated even though this view let go of it,
+// because another live view still binds the frame, or because a platform unbind
+// failed and the frame is retained.
 struct XMemFrameOutcome {
     XMemPfn pfn = kXMemInvalidPfn;
     bool owned = false;
     bool bound = false;
     bool unbound = false;
+    bool keep_allocated = false;
 };
 
 // The frames a failed operation or a teardown hands back to the store, in input
 // order, each at most once: a frame the allocator owns that no address can still
-// hold, which is a frame that was never bound or whose unbind succeeded. A frame
-// whose unbind failed is left out on purpose, because a platform view of it may
-// still be mapped at a live address and the store must not give it to a second
-// address. A frame the allocator does not own is never freed here.
+// hold, which is a frame that was never bound or whose last view was unbound. A
+// frame whose unbind failed, or whose table entry is kept because another view
+// still binds it or a platform unbind was refused, is left out on purpose,
+// because a platform view of it may still be mapped at a live address and the
+// store must not give it to a second address. A frame the allocator does not own
+// is never freed here.
 //
 // "Each at most once" is enforced by this function and is not a property of the
 // callers. The store rejects a whole batch that repeats a frame, atomically, so
@@ -407,7 +431,7 @@ public:
 
     // Allocates PFNs for the range and maps them at the same address. The
     // frames belong to the allocator: they return to the page store when the
-    // binding goes away through Unmap, Decommit or Release.
+    // last view bound over them goes away through Unmap, Decommit or Release.
     //
     // With Page2MB every 2 MiB page needs one whole free 2 MiB cluster: there
     // is no fallback to fragmented 64 KiB frames, so the call fails with
@@ -417,8 +441,9 @@ public:
 
     // Releases the pages of the range but keeps the reservation. The range
     // must lie inside the reservation that contains va, exactly like Commit.
-    // Frames allocated by Commit return to the page store; frames bound by
-    // Map stay allocated and remain the caller's to free.
+    // Frames allocated by Commit return to the page store when their last view
+    // is unbound; frames bound by Map stay allocated and remain the caller's to
+    // free.
     Status Decommit(void* va, size_t size);
 
     // Releases the whole reservation that contains va and every page under
@@ -426,27 +451,33 @@ public:
     // reservation selects it, not only its base. size is accepted for
     // symmetry with Decommit but does not select a sub-range: the reservation
     // is always released as a whole. Frames allocated by Commit return to the
-    // page store; frames bound by Map stay the caller's to free. A page whose
-    // unbind fails loses its binding but keeps its frame allocated instead of
-    // returning it to the store, because a view of that frame may still be
-    // mapped at the address: see the invariant at the top of this file.
+    // page store when their last view is unbound; frames bound by Map stay the
+    // caller's to free. A page whose unbind fails loses its binding but keeps
+    // its frame allocated instead of returning it to the store, because a view
+    // of that frame may still be mapped at the address: see the invariant at the
+    // top of this file.
     Status Release(void* va, size_t size);
 
     // Maps a list of PFNs into a reserved range, one PFN per 64 KiB page.
-    // The caller keeps ownership of the frames. A PFN may be bound at most
-    // once: a PFN that is already bound at any address is refused.
+    // The caller keeps ownership of the frames. A frame may be bound at more
+    // than one address: each bind adds a view and increments the frame's alias
+    // count, and the views share the frame's bytes on the exact path. The
+    // frame returns to the page store, when the allocator owns it, only after
+    // the last view is unbound.
     Status Map(void* va, const std::vector<XMemPfn>& pfns);
 
     // Maps one PFN per virtual page, each address 64 KiB aligned. The same
-    // at-most-once rule applies per PFN.
+    // alias rules apply per PFN: one frame may be bound at several addresses,
+    // including twice in the same call.
     Status MapScatter(const std::vector<std::pair<void*, XMemPfn>>& entries);
 
     // Unmaps pages. The range must lie inside the reservation that contains
     // va, exactly like Decommit: a range that leaves the reservation is
     // refused and changes nothing. On the exact path the page views are
-    // preserved as placeholders so the address can be mapped again. Frames
-    // allocated by Commit return to the page store here as well; frames bound
-    // by Map stay with the caller.
+    // preserved as placeholders so the address can be mapped again. Dropping
+    // one view leaves the frame bound at any other address that still holds a
+    // view of it; frames allocated by Commit return to the page store here when
+    // the last view is dropped, and frames bound by Map stay with the caller.
     Status Unmap(void* va, size_t size);
 
     // True when the platform can place a section view at the exact requested
@@ -486,11 +517,30 @@ private:
     struct Binding {
         XMemPfn pfn = kXMemInvalidPfn;
         bool exact_view = false;  // mapped at the address with MapViewOfFile3
-        bool owned = false;       // frame came from Commit and returns to the store
+    };
+
+    // One physical frame in the binding table, keyed by PFN: the alias count is
+    // how many addresses currently bind a view of it. `owned` is a property of
+    // the frame, not of a view, so a second view bound over a committed frame
+    // keeps the frame returning to the store.
+    struct FrameAliases {
+        uint32_t alias_count = 0;  // live addresses bound to the frame
+        bool owned = false;        // frame came from Commit and returns to the store
+        bool retained = false;     // a platform unbind failed: never hand it back
     };
 
     Status AllocateForPageSize(size_t pages, XMemPageSize page_size, std::vector<XMemPfn>& out);
     Status BindPage(uintptr_t address, XMemPfn pfn, bool exact, bool owned);
+    // Drops one view of a frame from the frame table after its platform view is
+    // gone, and reports the drop to the metrics. Returns the views that still
+    // bind the frame. A frame whose platform unbind failed keeps its record with
+    // no views left, so the frame is never handed back to the store.
+    size_t DropFrameAlias(XMemPfn pfn);
+    // Marks the outcomes whose frame is still held after the whole batch ran,
+    // because another live view binds it or because it is retained. Call it once
+    // over the complete batch, never per view: two views of one frame dropped by
+    // the same Unmap must not keep each other's frame alive.
+    void MarkLingeringFrames(std::vector<detail::XMemFrameOutcome>& outcomes) const;
     // Unbinds a page, recording its frame's fate in *outcome when given. The
     // binding is only dropped when the call succeeds. The frame is never freed
     // here: the caller passes the outcome to detail::FramesToFree, which decides
@@ -526,8 +576,9 @@ private:
     mutable std::mutex mutex_;
     std::map<uintptr_t, Region> regions_;
     std::map<uintptr_t, Binding> pages_;
-    // Inverse of pages_ over the PFN: a frame is bound at most once.
-    std::map<XMemPfn, uintptr_t> pfn_owners_;
+    // Frame table keyed by PFN: the alias count of every frame with a view, or
+    // with a retained view whose unbind failed.
+    std::map<XMemPfn, FrameAliases> frames_;
     uintptr_t next_va_ = 0x0000010000000000ull;
 };
 

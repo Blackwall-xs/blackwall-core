@@ -10,7 +10,6 @@
 
 #include "blackwall/kernel/xmemory.h"
 #include "blackwall/kernel/xruntime.h"
-#include "blackwall/kernel/xstorage.h"
 #include "blackwall/loader/package_vfs.h"
 
 int main() {
@@ -91,7 +90,7 @@ int main() {
     rt.CloseTaskQueue(qh);
     rt.Shutdown();
 
-    // 3. PackageVfs + XStorageQueueHle
+    // 3. PackageVfs
     const auto tmp_dir = std::filesystem::path(BLACKWALL_BINARY_DIR) / "tmp_vfs_test";
     std::filesystem::create_directories(tmp_dir);
     const auto data_file = tmp_dir / "asset.bin";
@@ -103,15 +102,6 @@ int main() {
     blackwall::PackageVfs vfs;
     SX_REQUIRE(vfs.MountDirectory("G:", tmp_dir.string()).ok());
     SX_REQUIRE(vfs.Exists("G:\\asset.bin"));
-
-    blackwall::XStorageQueueHle storage(vfs);
-    std::vector<uint8_t> dst(13, 0);
-    storage.EnqueueRead({"G:\\asset.bin", 10, 13, dst.data()});
-    auto results = storage.SubmitAndWait();
-    SX_REQUIRE(results.size() == 1);
-    SX_REQUIRE(results[0].status.ok());
-    SX_REQUIRE(results[0].bytes_read == 13);
-    SX_REQUIRE(std::string(dst.begin(), dst.end()) == "DIRECTSTORAGE");
 
     // A nested mount shadows the same path on the drive mount in either registration order.
     const auto parent_packs = tmp_dir / "packs";

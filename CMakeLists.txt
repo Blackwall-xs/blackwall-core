@@ -116,7 +116,6 @@ add_library(blackwall_core STATIC
     src/kernel/xmem_section_promotion.cpp
     src/kernel/xmem_existing_heaps.cpp
     src/kernel/xruntime.cpp
-    src/kernel/xstorage.cpp
     src/gpu/amd_gpu_classifier.cpp
     src/gpu/adapter_selection.cpp
     src/gpu/adapter_vendor.cpp
@@ -1415,6 +1414,10 @@ if(NOT WIN32)
 endif()
 blackwall_add_test(test_xgameruntime_abi tests/test_xgameruntime_abi.cpp)
 target_link_libraries(test_xgameruntime_abi PRIVATE xgameruntime)
+if(WIN32)
+    # Issue #745: the mount-path test runs a synthetic boot of the probe guest.
+    add_dependencies(test_xgameruntime_abi default_boot_probe)
+endif()
 # #566: XGameSave crash-safe blob updates, quota enforcement and restart
 # persistence over the shim's local-disk containers. Device-free.
 blackwall_add_test(test_xgamesave_persistence tests/test_xgamesave_persistence.cpp)

@@ -118,6 +118,23 @@ char ParsePackageDriveLetter(std::string_view text) noexcept {
     return letter;
 }
 
+std::string ResolvePackageContentRoot(std::string_view published_drive,
+                                      std::string_view package_root) {
+    const char letter = ParsePackageDriveLetter(published_drive);
+    if (letter != 0) {
+        return std::string(1, letter) + ":\\";
+    }
+    std::string root(package_root);
+    while (root.size() > 1 && (root.back() == '\\' || root.back() == '/')) {
+        // Keep a drive root such as "C:\\" and a lone separator intact.
+        if (root.size() == 3 && root[1] == ':') {
+            break;
+        }
+        root.pop_back();
+    }
+    return root;
+}
+
 std::string FormatPackageDriveOutcomeLine(const PackageDriveMapResult& result,
                                           const std::string& target) {
     std::ostringstream out;
