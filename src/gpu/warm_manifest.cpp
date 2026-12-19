@@ -641,6 +641,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #759: the one-time retry flag resolves the same safe-mode set
         // one boot; it changes no cached bytes and no cache identity.
         {"BLACKWALL_SAFE_MODE_RETRY", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #742: the save evidence producer only counts save calls and
+        // writes its document at run end; it changes no cached bytes and no
+        // cache identity.
+        {"BLACKWALL_SAVE_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_QUOTA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},

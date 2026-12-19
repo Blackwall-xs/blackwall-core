@@ -217,8 +217,9 @@ size_t WindowBucketSlot(int64_t bucket, int64_t ring_size) {
 const char* RunEvidenceCliUsage() {
     return "usage: blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]\n"
            "  Reads one run evidence directory (boot-report.json, frame-log.txt,\n"
-           "  av-sync.json, input.json, memory.json, run.json) and writes one\n"
-           "  blackwall.playability.evidence/1 record the verifier reads.\n"
+           "  av-sync.json, input.json, save.json, memory.json, run.json) and\n"
+           "  writes one blackwall.playability.evidence/1 record the verifier\n"
+           "  reads.\n"
            "  Exit codes: 0 written, 1 usage, 2 missing or invalid input,\n"
            "  3 the output file could not be written.\n";
 }
@@ -294,6 +295,11 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
         out += "{\"present\":";
         out += record.audio_present ? "true" : "false";
         out += "}";
+    }
+
+    if (record.has_save && !record.save_json.empty()) {
+        out += ",\"save\":";
+        out += record.save_json;
     }
 
     out += ",\"memory\":{\"measured\":";
@@ -475,6 +481,10 @@ void RunEvidenceAccumulator::SetAudioEvidenceJson(std::string json) {
     audio_json_ = std::move(json);
 }
 
+void RunEvidenceAccumulator::SetSaveEvidenceJson(std::string json) {
+    save_json_ = std::move(json);
+}
+
 void RunEvidenceAccumulator::SetMemoryBudgetBytes(uint64_t bytes) {
     config_.memory_budget_bytes = bytes;
 }
@@ -578,6 +588,16 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
     record.input_json = input_json_;
     record.audio_present = audio_present_;
     record.audio_json = audio_json_;
+    if (!save_json_.empty()) {
+        record.has_save = true;
+        record.save_json = save_json_;
+    } else if (save_evidence::SaveEvidenceArmed()) {
+        // The save shim runs in its own module; its counters reach this
+        // snapshot through the process-shared page.
+        record.has_save = true;
+        record.save_json =
+            save_evidence::FormatSaveEvidenceJson(save_evidence::SnapshotSaveEvidence());
+    }
     record.memory_measured = memory_measured_;
     record.has_peak_commit = memory_measured_;
     record.peak_commit_bytes = peak_private_commit_bytes_;
@@ -965,7 +985,47 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     }
     record.input_json = input_doc.Dump();
 
-    // 6. memory.json: the memory measurement (memory_headroom). A measured run
+    // 6. save.json: the save evidence (save_present). Required like every
+    //    other artifact: a missing, truncated or malformed file is refused
+    //    naming the file and the criterion, never zero-filled. The document
+    //    is passed through whole as the record's `save` member.
+    if (!LoadArtifact(root, kRunEvidenceSaveFile, "save_present", &text, &refused)) {
+        return refused;
+    }
+    Json save_doc;
+    if (!ParseTaggedObject(kRunEvidenceSaveFile, text, kRunEvidenceSaveSchema, &save_doc,
+                           &refused)) {
+        return refused;
+    }
+    {
+        const auto refuse_save = [](const char* why) {
+            return Refuse(std::string("invalid artifact ") + kRunEvidenceSaveFile + ": " + why);
+        };
+        std::string save_key;
+        if (!StringMember(&save_doc, "key", &save_key)) {
+            return refuse_save("key is missing or not a string");
+        }
+        if (!save_key.empty() && IsPathLike(save_key)) {
+            return refuse_save("key carries a path or whitespace");
+        }
+        const auto is_bool = [&save_doc](const char* key) {
+            bool value = false;
+            return BoolMember(&save_doc, key, &value);
+        };
+        const auto is_count = [&save_doc](const char* key) {
+            uint64_t value = 0;
+            return CountMember(&save_doc, key, &value);
+        };
+        if (!is_bool("present") || !is_count("write_count") ||
+            !is_count("readback_count") || !is_count("bytes_written") ||
+            !is_count("sequence") || !is_bool("readback_ok") || !is_bool("restart_ok")) {
+            return refuse_save("a required member is missing or has the wrong type");
+        }
+    }
+    record.has_save = true;
+    record.save_json = save_doc.Dump();
+
+    // 7. memory.json: the memory measurement (memory_headroom). A measured run
     //    must carry its peak commit and budget; an unmeasured one states only
     //    that it was not measured, and the verifier names the fields it lacks.
     if (!LoadArtifact(root, kRunEvidenceMemoryFile, "memory_headroom", &text, &refused)) {

@@ -407,7 +407,11 @@ void TestEvidenceDocument() {
         "\"seconds\":60.0},\"input\":{\"present\":true},"
         "\"audio\":";
     record += passing_evidence;
-    record += ",\"memory\":{\"measured\":true,\"peak_commit_bytes\":1000,\"budget_bytes\":2000}}";
+    record +=
+        ",\"save\":{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+        "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":64,"
+        "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true},"
+        "\"memory\":{\"measured\":true,\"peak_commit_bytes\":1000,\"budget_bytes\":2000}}";
     const blackwall::bench::PlayabilityVerdict verdict =
         blackwall::bench::VerifyPlayabilityEvidence(record);
     SX_REQUIRE(verdict.status == blackwall::bench::PlayabilityStatus::kPass);
