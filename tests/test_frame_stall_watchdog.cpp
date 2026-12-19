@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "blackwall/runtime/boot_report.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/diagnose_report.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "sx_check.h"
@@ -667,6 +668,88 @@ void TestExitClassStallClassification() {
     SX_REQUIRE(!clean_stall);
 }
 
+void TestChildRunStatePage() {
+    using blackwall::runtime::ChildRunStatePage;
+    using blackwall::runtime::ChildRunStateSnapshot;
+
+    // A page that was not created reads absent.
+    ChildRunStatePage none;
+    SX_REQUIRE(!none.created());
+    SX_REQUIRE(none.name().empty());
+    SX_REQUIRE(!none.Read().present);
+
+#if defined(_WIN32)
+    // The parent creates a page; until a child module marks it ready the page
+    // reads absent, never a zero measurement.
+    ChildRunStatePage page;
+    SX_REQUIRE(page.Create());
+    SX_REQUIRE(page.created());
+    SX_REQUIRE(!page.name().empty());
+    SX_REQUIRE(!page.Read().present);
+    ChildRunStatePage second;
+    SX_REQUIRE(second.Create());
+    SX_REQUIRE(second.name() != page.name());
+
+    // With the page name unset the child-side producers are inert.
+    SetEnv("BLACKWALL_CHILD_RUN_STATE", "");
+    blackwall::runtime::ChildRunStateResetForTest();
+    blackwall::runtime::ChildRunStateMarkReady();
+    blackwall::runtime::ChildRunStateNotePresented();
+    blackwall::runtime::ChildRunStateNoteRefused();
+    SX_REQUIRE(!page.Read().present);
+
+    // A child module that opens the named page marks it ready with zero
+    // frames, which is a measured zero.
+    SetEnv("BLACKWALL_CHILD_RUN_STATE", page.name().c_str());
+    blackwall::runtime::ChildRunStateResetForTest();
+    blackwall::runtime::ChildRunStateMarkReady();
+    ChildRunStateSnapshot ready = page.Read();
+    SX_REQUIRE(ready.present);
+    SX_REQUIRE(ready.frames_presented == 0);
+    SX_REQUIRE(ready.frames_refused == 0);
+    SX_REQUIRE(ready.last_present_tick_ms == 0);
+
+    // Presented and refused frames reach the page; a present stamps the tick.
+    for (int i = 0; i < 3; ++i) blackwall::runtime::ChildRunStateNotePresented();
+    blackwall::runtime::ChildRunStateNoteRefused();
+    const ChildRunStateSnapshot counts = page.Read();
+    SX_REQUIRE(counts.present);
+    SX_REQUIRE(counts.frames_presented == 3);
+    SX_REQUIRE(counts.frames_refused == 1);
+    SX_REQUIRE(counts.last_present_tick_ms > 0);
+    SX_REQUIRE(counts.last_present_tick_ms <=
+               blackwall::runtime::ChildRunStateSteadyNowMs());
+    SX_REQUIRE(!second.Read().present);
+
+    // A producer that opens the page first also marks it ready.
+    SetEnv("BLACKWALL_CHILD_RUN_STATE", second.name().c_str());
+    blackwall::runtime::ChildRunStateResetForTest();
+    blackwall::runtime::ChildRunStateNotePresented();
+    const ChildRunStateSnapshot opened = second.Read();
+    SX_REQUIRE(opened.present);
+    SX_REQUIRE(opened.frames_presented == 1);
+
+    // A page name that maps no page is ignored and changes nothing.
+    SetEnv("BLACKWALL_CHILD_RUN_STATE", "Local\\BlackwallChildRunState-0-0");
+    blackwall::runtime::ChildRunStateResetForTest();
+    blackwall::runtime::ChildRunStateMarkReady();
+    blackwall::runtime::ChildRunStateNotePresented();
+    const ChildRunStateSnapshot still_first = page.Read();
+    SX_REQUIRE(still_first.present);
+    SX_REQUIRE(still_first.frames_presented == 3);
+    const ChildRunStateSnapshot still_second = second.Read();
+    SX_REQUIRE(still_second.present);
+    SX_REQUIRE(still_second.frames_presented == 1);
+
+    SetEnv("BLACKWALL_CHILD_RUN_STATE", "");
+    blackwall::runtime::ChildRunStateResetForTest();
+#else
+    ChildRunStatePage page;
+    SX_REQUIRE(!page.Create());
+    SX_REQUIRE(!page.Read().present);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -683,6 +766,7 @@ int main() {
     TestWaitSlotRegistryAndNamedKinds();
     TestReportFormatter();
     TestExitClassStallClassification();
+    TestChildRunStatePage();
     std::printf("[test_frame_stall_watchdog] all checks passed\n");
     return 0;
 }
