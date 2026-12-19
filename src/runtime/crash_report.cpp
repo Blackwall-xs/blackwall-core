@@ -16,6 +16,7 @@
 #include <exception>
 
 #include "blackwall/runtime/boot_trace.h"
+#include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/crash_symbolizer.h"
 #include "blackwall/runtime/guest_breakpoints.h"
 #include "blackwall/runtime/guest_reg_probe.h"
@@ -840,6 +841,11 @@ LONG WINAPI TraceFilter(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const DWORD code = info->ExceptionRecord->ExceptionCode;
+    // Issue #834: the frame cap's clean stop reaches the guest-call wrapper as
+    // a clean return of 0; it is not a fault and is never traced.
+    if (code == kGuestCleanStopExceptionCode) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     // Debug-print exceptions are HowToPrint traffic, not faults.
     if (code == 0x40010006u || code == 0x4001000Au) {
         return EXCEPTION_CONTINUE_SEARCH;
