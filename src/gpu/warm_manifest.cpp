@@ -557,6 +557,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #575: the compute compiler containment changes how a faulted
+        // compute state is answered at run time; it changes no cached bytes and
+        // no cache identity.
+        {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #833: the console sampler description is decoded into a host
         // sampler at a device call and changes no cached shader bytes and no
