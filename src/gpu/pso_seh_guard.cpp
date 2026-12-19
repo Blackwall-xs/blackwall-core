@@ -102,14 +102,18 @@ void ResolveModule(uint64_t, char* out_name, size_t name_chars, uint64_t* out_ba
 
 // Records the fault the guard caught: resolves the address, prints one line about
 // the address the first time it is seen, and keeps the record for `FaultAt`.
+// Issue #575: the record also carries the compute shape and the refusal the call
+// answers with, so a contained compute fault names the shape it was building.
 void RecordFault(uint32_t exception_code, uint64_t fault_address, const char* what,
-                 uint64_t state_digest, uint64_t shader_hash, BwPsoCompileFault* out_fault) {
+                 uint64_t state_digest, uint64_t shader_hash, uint32_t compute_shape,
+                 long refusal, BwPsoCompileFault* out_fault) {
     BwPsoCompileFault fault{};
     fault.handled = 1;
     fault.code = exception_code;
     fault.fault_address = fault_address;
     fault.state_digest = state_digest;
     fault.shader_hash = shader_hash;
+    fault.compute_shape = compute_shape;
     CopyText(fault.what, sizeof(fault.what), what);
     ResolveModule(fault_address, fault.module, sizeof(fault.module), &fault.module_base);
     if (fault.module_base != 0 && fault_address >= fault.module_base) {
@@ -131,17 +135,33 @@ void RecordFault(uint32_t exception_code, uint64_t fault_address, const char* wh
         ++g_fault_slots_used;
     }
     if (print) {
-        std::fprintf(stderr,
-                     "[Blackwall][d3d12_xs] %s faulted: exception 0x%08lx at %s+0x%llx "
-                     "(address 0x%llx), state %016llx, shader %016llx; the state is "
-                     "refused with E_FAIL\n",
-                     fault.what[0] != '\0' ? fault.what : "pipeline compile",
-                     static_cast<unsigned long>(fault.code),
-                     fault.module[0] != '\0' ? fault.module : "unknown-module",
-                     static_cast<unsigned long long>(fault.module_rva),
-                     static_cast<unsigned long long>(fault.fault_address),
-                     static_cast<unsigned long long>(fault.state_digest),
-                     static_cast<unsigned long long>(fault.shader_hash));
+        if (refusal == BW_PSO_SEH_E_COMPILE_FAULT) {
+            std::fprintf(stderr,
+                         "[Blackwall][d3d12_xs] %s faulted: exception 0x%08lx at %s+0x%llx "
+                         "(address 0x%llx), state %016llx, shader %016llx, shape %s; the "
+                         "state is refused with 0x%08lx\n",
+                         fault.what[0] != '\0' ? fault.what : "pipeline compile",
+                         static_cast<unsigned long>(fault.code),
+                         fault.module[0] != '\0' ? fault.module : "unknown-module",
+                         static_cast<unsigned long long>(fault.module_rva),
+                         static_cast<unsigned long long>(fault.fault_address),
+                         static_cast<unsigned long long>(fault.state_digest),
+                         static_cast<unsigned long long>(fault.shader_hash),
+                         BwPsoComputeShapeName(compute_shape),
+                         static_cast<unsigned long>(static_cast<uint32_t>(refusal)));
+        } else {
+            std::fprintf(stderr,
+                         "[Blackwall][d3d12_xs] %s faulted: exception 0x%08lx at %s+0x%llx "
+                         "(address 0x%llx), state %016llx, shader %016llx; the state is "
+                         "refused with E_FAIL\n",
+                         fault.what[0] != '\0' ? fault.what : "pipeline compile",
+                         static_cast<unsigned long>(fault.code),
+                         fault.module[0] != '\0' ? fault.module : "unknown-module",
+                         static_cast<unsigned long long>(fault.module_rva),
+                         static_cast<unsigned long long>(fault.fault_address),
+                         static_cast<unsigned long long>(fault.state_digest),
+                         static_cast<unsigned long long>(fault.shader_hash));
+        }
         std::fflush(stderr);
     }
     if (out_fault != nullptr) *out_fault = fault;
@@ -175,32 +195,60 @@ static long BwPsoCaptureFaultOf(struct _EXCEPTION_POINTERS* information, uint32_
 
 #endif
 
-extern "C" long BW_PSO_SEH_CALL BwPsoGuardedCompile(BwPsoCompileBody body, void* context,
-                                                    const char* what, uint64_t state_digest,
-                                                    uint64_t shader_hash,
-                                                    BwPsoCompileFault* out_fault) {
+extern "C" long BW_PSO_SEH_CALL BwPsoGuardedComputeCompile(
+    BwPsoCompileBody body, void* context, const char* what, uint64_t state_digest,
+    uint64_t shader_hash, uint32_t compute_shape, int32_t contain, BwPsoCompileFault* out_fault) {
     // Scalars only: this function may not own anything that needs unwinding.
-    long result = BW_PSO_SEH_E_FAIL;
+    const long refusal = contain != 0 ? BW_PSO_SEH_E_COMPILE_FAULT : BW_PSO_SEH_E_FAIL;
+    long result = refusal;
     uint32_t exception_code = 0;
     uint64_t fault_address = 0;
     int32_t faulted = 0;
     if (out_fault != nullptr) std::memset(out_fault, 0, sizeof(*out_fault));
-    if (body == nullptr) return BW_PSO_SEH_E_FAIL;
+    if (body == nullptr) return refusal;
 #if defined(_WIN32)
     __try {
         result = body(context);
     } __except (BwPsoCaptureFaultOf(GetExceptionInformation(), &exception_code, &fault_address)) {
         faulted = 1;
-        result = BW_PSO_SEH_E_FAIL;
+        result = refusal;
     }
 #else
     result = body(context);
 #endif
     if (faulted != 0) {
         g_fault_count.fetch_add(1, std::memory_order_relaxed);
-        RecordFault(exception_code, fault_address, what, state_digest, shader_hash, out_fault);
+        RecordFault(exception_code, fault_address, what, state_digest, shader_hash, compute_shape,
+                    refusal, out_fault);
     }
     return result;
+}
+
+extern "C" long BW_PSO_SEH_CALL BwPsoGuardedCompile(BwPsoCompileBody body, void* context,
+                                                    const char* what, uint64_t state_digest,
+                                                    uint64_t shader_hash,
+                                                    BwPsoCompileFault* out_fault) {
+    // Issue #575: the shared guard, with no shape and the E_FAIL answer every
+    // caller got before the compute containment existed.
+    return BwPsoGuardedComputeCompile(body, context, what, state_digest, shader_hash,
+                                      BW_PSO_COMPUTE_SHAPE_PLAIN, 0, out_fault);
+}
+
+extern "C" const char* BW_PSO_SEH_CALL BwPsoComputeShapeName(uint32_t compute_shape) {
+    const uint32_t shape = compute_shape & (BW_PSO_COMPUTE_SHAPE_SPILL_ARENA |
+                                            BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE);
+    switch (shape) {
+        case BW_PSO_COMPUTE_SHAPE_PLAIN:
+            return "plain";
+        case BW_PSO_COMPUTE_SHAPE_SPILL_ARENA:
+            return "spill-arena";
+        case BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE:
+            return "descriptor-table";
+        case BW_PSO_COMPUTE_SHAPE_SPILL_ARENA | BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE:
+            return "spill-arena+descriptor-table";
+        default:
+            return "unknown-shape";
+    }
 }
 
 extern "C" int32_t BW_PSO_SEH_CALL BwPsoGuardHandlesCode(uint32_t exception_code) {
