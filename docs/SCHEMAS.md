@@ -203,10 +203,12 @@ the producer, the reader or schema document location, and the first-member
 rule. A JSON row states the tag declared by the schema constant or literal in
 its producer, and the rule lists the first top-level member and every required
 top-level member after it in declared order (`optional` marks a member a
-reader tolerates when absent). The two `blackwall-frame-log` rows are the
-versioned text records of [FRAME_LOG.md](FRAME_LOG.md), whose versions are
-stated in the header line and in the session metadata `schema=` token rather
-than in a JSON `schema` member.
+reader tolerates when absent). The `blackwall-frame-log` rows and the
+`blackwall.unclean-end/1` row are the versioned text records: [FRAME_LOG.md](FRAME_LOG.md)
+states its versions in the header line and in the session metadata `schema=`
+token, and the unclean-end marker of
+[LAUNCHER_REQUIREMENTS.md](LAUNCHER_REQUIREMENTS.md) SAFE-4 states its tag on
+its first `key=value` line, rather than in a JSON `schema` member.
 
 | Schema tag | Producer | Reader or schema document | First member rule |
 | :--- | :--- | :--- | :--- |
@@ -226,6 +228,7 @@ than in a JSON `schema` member.
 | `blackwall.bench.title/1` | Stage 4 benchmark harness, `WriteTitleJson` | [`BENCHMARKS.md`](BENCHMARKS.md) section 4.1 | `schema` first, then `title_id`, `build`, `host`, `arms`, `adapters`, `arm_results`, `comparison`, optional `stage4`, optional `gpu_time`, `notes`. |
 | `blackwall-frame-log v3` | `BLACKWALL_FRAME_LOG=1`, `FrameLogWriter` | [`FRAME_LOG.md`](FRAME_LOG.md) | `blackwall-frame-log v3` on the first line, then `frame` records, optional `verdict` record, `session` summary last. |
 | `blackwall-frame-log session schema=1` | `BLACKWALL_FRAME_LOG=1` with session metadata, `FrameLogSessionHeaderLine` | [`FRAME_LOG.md`](FRAME_LOG.md) | `schema=1` first after the fixed `blackwall-frame-log session` prefix, then `build_id`, `adapter`, `resolution`, `target_fps`, `switches`, `session_start_utc`. |
+| `blackwall.unclean-end/1` | `blackwall-unclean-end.marker` in `BLACKWALL_UNCLEAN_END_DIR`, `FormatUncleanEndMarker` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) SAFE-4, [`include/blackwall/runtime/unclean_end_marker.h`](../include/blackwall/runtime/unclean_end_marker.h) | `schema=blackwall.unclean-end/1` first, then `boot_id`, `started_unix_ms`, `safe_mode`, one `key=value` line each. |
 | `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>`, `FormatWarmCacheCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `recorded_states`, `hit_count`, `miss_count`, `corrupt_count`, `blob_bytes`, `coverage_pct`, `missing_or_corrupt`, optional `hotset_coverage`. |
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `drawn_states`, `covered_drawn_states`, `uncovered_drawn_states`, `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states`, `coverage_pct`, `uncovered_hashes`. |
 | `blackwall.memory_hotspots/1` | `--diag-mcp` `memory_hotspots` tool, `MemoryHotspotsJson` | [`include/blackwall/core/memory_hotspots.h`](../include/blackwall/core/memory_hotspots.h) | `schema` first, then `elapsed_ms`, `dirty_pages_total`, `dirty_takes_total`, `dirty_regions_tracked`, `dirty_regions_dropped`, `top_dirty_regions`, `copy`, `stalls`. |

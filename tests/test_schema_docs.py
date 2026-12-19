@@ -180,6 +180,12 @@ EMITTERS = (
             "src/runtime/frame_log.cpp",
             ("build_id", "adapter", "resolution", "target_fps", "switches",
              "session_start_utc"), first_member="schema=1"),
+    Emitter("unclean_end_marker",
+            ("const", "include/blackwall/runtime/unclean_end_marker.h",
+             "kUncleanEndMarkerSchema"),
+            "src/runtime/unclean_end_marker.cpp",
+            ("boot_id", "started_unix_ms", "safe_mode"),
+            first_member="schema=blackwall.unclean-end/1"),
     Emitter("warm_cache_coverage",
             ("literal", "include/blackwall/gpu/warm_manifest.h",
              "blackwall.warm-cache-coverage/1"),
@@ -344,6 +350,46 @@ def parse_related_table(doc_text):
 
 def strip_backticks(text):
     return text.replace("`", "").strip()
+
+
+def related_row_line(doc_text, tag):
+    """Returns the related-schema table row line for tag, or None.
+
+    Only a parsed row of the Related Versioned Schemas table is considered,
+    so a heading or a prose line that names the tag before the table is never
+    returned as the row.
+    """
+    for row in parse_related_table(doc_text):
+        if row["tag"] == tag:
+            return row["line"]
+    return None
+
+
+def mutate_related_row(doc_text, tag, transform):
+    """Applies transform to the related-schema table row line for tag.
+
+    transform returns the replacement row text, or None to delete the whole
+    line. Returns the mutated document text, or None when the table has no
+    row for the tag or the row line does not occur exactly once in the
+    document.
+    """
+    row_line = related_row_line(doc_text, tag)
+    if row_line is None:
+        return None
+    lines = doc_text.splitlines(keepends=True)
+    matches = [
+        index for index, line in enumerate(lines)
+        if line.rstrip("\r\n") == row_line
+    ]
+    if len(matches) != 1:
+        return None
+    index = matches[0]
+    replacement = transform(row_line)
+    if replacement is None:
+        del lines[index]
+    else:
+        lines[index] = replacement + lines[index][len(row_line):]
+    return "".join(lines)
 
 
 def validate_emitter_row(emitter, tag, row):
@@ -534,14 +580,44 @@ class RelatedSchemaDocDriftTest(unittest.TestCase):
         for tag in found:
             self.assertTrue(is_versioned_tag(tag), tag)
 
+    def test_row_lookup_selects_the_table_row_not_a_heading_or_prose(self):
+        tag = "blackwall.crash-evidence/1"
+        row_line = related_row_line(self.doc_text, tag)
+        self.assertIsNotNone(
+            row_line, "docs/SCHEMAS.md related-schema table has no row for %s" % tag
+        )
+        self.assertTrue(row_line.lstrip().startswith("|"), row_line)
+        columns = split_markdown_row(row_line.strip())
+        self.assertEqual(len(columns), 4, row_line)
+        self.assertEqual(strip_backticks(columns[0]), tag)
+        # A heading and a prose line naming the tag before the table (the shape
+        # main's section 3.1 has) must not be taken for the table row.
+        synthetic = (
+            "## 3.1 `%s` additive members\n\n"
+            "The `%s` tag gained additive members in prose.\n\n"
+            "## 9. Related Versioned Schemas\n\n"
+            "| Schema tag | Producer | Reader | First member rule |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `%s` | producer | reader | `schema` first. |\n"
+        ) % (tag, tag, tag)
+        self.assertEqual(
+            related_row_line(synthetic, tag),
+            "| `%s` | producer | reader | `schema` first. |" % tag,
+        )
+        self.assertIsNone(related_row_line(synthetic, "blackwall.doctor/1"))
+
     def test_drift_fails_when_a_doc_row_is_removed(self):
-        removed = None
-        for line in self.doc_text.splitlines(keepends=True):
-            if "`blackwall.crash-evidence/1`" in line:
-                removed = line
-                break
-        self.assertIsNotNone(removed)
-        mutated = self.doc_text.replace(removed, "", 1)
+        tag = "blackwall.crash-evidence/1"
+        row_line = related_row_line(self.doc_text, tag)
+        self.assertIsNotNone(
+            row_line, "docs/SCHEMAS.md related-schema table has no row for %s" % tag
+        )
+        self.assertTrue(row_line.lstrip().startswith("|"), row_line)
+        mutated = mutate_related_row(self.doc_text, tag, lambda line: None)
+        self.assertIsNotNone(mutated)
+        self.assertNotIn(row_line, mutated)
+        self.assertEqual(self.doc_text.count(tag), mutated.count(tag) + 1)
+        self.assertEqual(len(self.doc_text.splitlines()), len(mutated.splitlines()) + 1)
         errors = validate_table(mutated, EMITTERS)
         self.assertTrue(errors)
         self.assertTrue(
@@ -549,10 +625,19 @@ class RelatedSchemaDocDriftTest(unittest.TestCase):
         )
 
     def test_drift_fails_when_a_tag_is_misspelled(self):
-        mutated = self.doc_text.replace(
-            "`blackwall.crash-evidence/1`", "`blackwall.crash-evidence/2`", 1
+        tag = "blackwall.crash-evidence/1"
+        row_line = related_row_line(self.doc_text, tag)
+        self.assertIsNotNone(
+            row_line, "docs/SCHEMAS.md related-schema table has no row for %s" % tag
         )
+        self.assertTrue(row_line.lstrip().startswith("|"), row_line)
+        mutated = mutate_related_row(
+            self.doc_text, tag,
+            lambda line: line.replace("`%s`" % tag, "`blackwall.crash-evidence/2`", 1),
+        )
+        self.assertIsNotNone(mutated)
         self.assertNotEqual(mutated, self.doc_text)
+        self.assertNotIn(row_line, mutated)
         errors = validate_table(mutated, EMITTERS)
         self.assertTrue(errors)
         self.assertTrue(
@@ -565,8 +650,17 @@ class RelatedSchemaDocDriftTest(unittest.TestCase):
         )
 
     def test_drift_fails_when_a_required_member_is_dropped(self):
-        mutated = self.doc_text.replace("`boot_trace`, ", "", 1)
+        tag = "blackwall.crash-evidence/1"
+        row_line = related_row_line(self.doc_text, tag)
+        self.assertIsNotNone(
+            row_line, "docs/SCHEMAS.md related-schema table has no row for %s" % tag
+        )
+        mutated = mutate_related_row(
+            self.doc_text, tag, lambda line: line.replace("`boot_trace`, ", "", 1)
+        )
+        self.assertIsNotNone(mutated)
         self.assertNotEqual(mutated, self.doc_text)
+        self.assertNotIn(row_line, mutated)
         errors = validate_table(mutated, EMITTERS)
         self.assertTrue(errors)
         self.assertTrue(
