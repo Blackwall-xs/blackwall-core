@@ -326,7 +326,99 @@ struct ProcessResult {
     bool started = false;
     unsigned long exit_code = 1;
     std::string output;
+    std::string leaked_letters;  // mappings the child left behind and the harness removed
 };
+
+std::string LowerAscii(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return text;
+}
+
+std::string TrimTargetEnds(std::string value) {
+    while (value.size() > 3 && (value.back() == '\\' || value.back() == '/')) {
+        value.pop_back();
+    }
+    return value;
+}
+
+bool SameMappingTarget(const std::string& a, const std::string& b) {
+    return LowerAscii(TrimTargetEnds(a)) == LowerAscii(TrimTargetEnds(b));
+}
+
+std::string DriveMarkerPath(char letter) {
+    char temp[MAX_PATH + 1] = {};
+    const DWORD len = GetTempPathA(MAX_PATH, temp);
+    if (len == 0 || len > MAX_PATH) return std::string();
+    return std::string(temp) + "blackwall_drive_" + std::string(1, letter) + ".txt";
+}
+
+unsigned long ReadDriveMarkerPid(char letter) {
+    const std::string marker = DriveMarkerPath(letter);
+    if (marker.empty()) return 0;
+    std::ifstream file(marker);
+    if (!file.good()) return 0;
+    std::string line;
+    if (!std::getline(file, line)) return 0;
+    char* end = nullptr;
+    const unsigned long pid = std::strtoul(line.c_str(), &end, 10);
+    return end != line.c_str() ? pid : 0;
+}
+
+void DeleteDriveMarker(char letter) {
+    const std::string marker = DriveMarkerPath(letter);
+    if (!marker.empty()) std::remove(marker.c_str());
+}
+
+bool QueryMappedTarget(char letter, std::string* target) {
+    const char device[3] = {letter, ':', 0};
+    char buffer[1024] = {};
+    const DWORD len = QueryDosDeviceA(device, buffer, static_cast<DWORD>(sizeof(buffer)));
+    if (len == 0) return false;
+    std::string value(buffer);
+    if (value.size() > 4 && value[0] == '\\' && value[1] == '?' && value[2] == '?' &&
+        value[3] == '\\') {
+        value = value.substr(4);
+    }
+    *target = value;
+    return true;
+}
+
+bool RemoveDosMapping(char letter, const std::string& mapped) {
+    const char device[3] = {letter, ':', 0};
+    if (DefineDosDeviceA(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, device,
+                         mapped.c_str()) == 0) {
+        const std::string prefixed = "\\??\\" + mapped;
+        (void)DefineDosDeviceA(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, device,
+                               prefixed.c_str());
+    }
+    std::string still;
+    return !QueryMappedTarget(letter, &still);
+}
+
+// A killed child cannot release its own package drive mapping. Remove every
+// mapping the child left behind (its marker names its pid and the mapping
+// targets the package folder) and return the leaked drive letters, so the test
+// fails visibly but leaves no stale drive on the host.
+std::string ReclaimLeakedChildMappings(const std::string& package_target, unsigned long child_pid) {
+    std::string leaked;
+    if (package_target.empty() || child_pid == 0) return leaked;
+    for (char letter = 'A'; letter <= 'Z'; ++letter) {
+        std::string mapped;
+        const bool present = QueryMappedTarget(letter, &mapped);
+        if (ReadDriveMarkerPid(letter) != child_pid) continue;
+        if (present && SameMappingTarget(mapped, package_target)) {
+            leaked.push_back(letter);
+            RemoveDosMapping(letter, mapped);
+        }
+        std::string still;
+        if (!QueryMappedTarget(letter, &still)) {
+            DeleteDriveMarker(letter);
+        }
+    }
+    return leaked;
+}
 
 ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>& args,
                          const std::string& log_path) {
@@ -353,12 +445,20 @@ ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>&
     CloseHandle(log);
     if (created) {
         result.started = true;
-        WaitForSingleObject(pi.hProcess, 180000);
+        const DWORD wait = WaitForSingleObject(pi.hProcess, 180000);
+        if (wait == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        }
         DWORD exit_code = 1;
         GetExitCodeProcess(pi.hProcess, &exit_code);
         result.exit_code = static_cast<unsigned long>(exit_code);
+        const unsigned long child_pid = static_cast<unsigned long>(pi.dwProcessId);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        const std::string package_target =
+            args.size() >= 2 && args[0] == "boot" ? args[1] : std::string();
+        result.leaked_letters = ReclaimLeakedChildMappings(package_target, child_pid);
     }
     result.output = ReadText(log_path);
     return result;
@@ -572,6 +672,10 @@ void TestFrameStallWatchdogThroughRunner() {
     SX_REQUIRE(stalled.started);
     SX_REQUIRE(stalled.exit_code ==
                static_cast<unsigned long>(blackwall::runtime::kFrameStallExitCode));
+    // The TerminateProcess stall exit must release the package drive mapping
+    // before the process dies; no stale mapping may remain for the harness to
+    // clean up.
+    SX_REQUIRE(stalled.leaked_letters.empty());
     SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] armed"));
     SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] FRAME STALL"));
     SX_REQUIRE(Contains(stalled.output, "frames_presented="));
