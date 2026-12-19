@@ -801,7 +801,9 @@ void LegInputEvidence(const std::filesystem::path& package_dir, const std::files
         "{\"schema\":\"blackwall.playability.evidence/1\",\"title_id\":\"gen9-bringup-input-evidence\","
         "\"tier\":\"60fps\",\"boot_report\":{\"schema\":\"blackwall.boot-report/1\","
         "\"exit_class\":\"clean\",\"frames_presented\":24,\"device_lost\":false,\"fault\":null},"
-        "\"sustained\":{\"presented_fps\":60.0,\"seconds\":60.0},\"input\":";
+        "\"sustained\":{\"presented_fps\":60.0,\"seconds\":60.0},"
+        "\"pacing\":{\"p95_us\":16500,\"p99_us\":18000,\"hitches\":0,\"frames\":3600,"
+        "\"seconds\":60.0},\"input\":";
     record += text;
     record +=
         ",\"audio\":{\"present\":true},"
