@@ -316,9 +316,13 @@ documented safe-mode set in `docs/ENV_SWITCHES.md`.
   as its first member (13.1, documented in [docs/SCHEMAS.md](SCHEMAS.md)).
 - A boot-wide report JSON exists since issue #569 (13.2): `blackwall boot
   --report <path>` writes `blackwall.boot-report/1` on every exit path, and
-  the import-routing journal is now `--run-report`. The child-process path
-  carries no frame counts because the runner cannot query the child's shim,
-  and an in-process fast-fail never reaches the last-chance crash filter.
+  the import-routing journal is now `--run-report`. A child-process boot with
+  the child run-state page (`BLACKWALL_CHILD_RUN_STATE`, issue #747) fills the
+  boot report `frames_presented` and `frames_refused` from the page the child
+  shim publishes, and the frame-stall watchdog covers the child boot; a child
+  that never marked the page ready is reported absent and leaves the frames
+  zero rather than a measured zero. An in-process fast-fail never reaches the
+  last-chance crash filter.
 - `blackwall settings-catalog` exists and emits `blackwall.settings-catalog/1`
   (13.3, verified against `docs/ENV_SWITCHES.md` by `test_settings_catalog`,
   13.5). The safe-mode switch (13.4) exists as `BLACKWALL_SAFE_MODE` and is

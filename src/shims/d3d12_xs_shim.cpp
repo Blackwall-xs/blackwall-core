@@ -80,6 +80,7 @@
 #include "blackwall/core/sharded_counter.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/impact_counter.h"
@@ -106,6 +107,19 @@
 #else
 #define BLACKWALL_RETURN_ADDRESS() __builtin_return_address(0)
 #endif
+
+namespace {
+
+// Issue #747: a child process that loads this shim marks the parent's
+// child-process run-state page ready when the module loads, so a child that
+// loaded the shim and presented nothing leaves a ready page with zero frames,
+// while a child that never loaded the shim leaves the page not ready. Inert
+// when BLACKWALL_CHILD_RUN_STATE is unset or names no page.
+struct ChildRunStateModuleReady {
+    ChildRunStateModuleReady() { blackwall::runtime::ChildRunStateMarkReady(); }
+} g_child_run_state_module_ready;
+
+}  // namespace
 
 // The console-to-PC decisions of docs/D3D12X_TRANSLATION.md, by short name.
 namespace d3d12x = blackwall::gpu::d3d12x;
@@ -1449,6 +1463,10 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     // Issue #617: the present path feeds the shared frame-stall counter. With
     // BLACKWALL_FRAME_STALL_MS unset this is one cached false check.
     if (presented) blackwall::runtime::FrameStallNotePresented();
+    // Issue #747: a refused present is published to the child-process run-state
+    // page. A presented frame is published by InputEvidenceNotePresentedFrame on
+    // the present paths that call it, and by the queue present path directly.
+    if (!presented) blackwall::runtime::ChildRunStateNoteRefused();
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.slot_open) return;
@@ -14923,6 +14941,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                   << ", setRT=" << g_om_set_rt_count.load(std::memory_order_relaxed)
                   << ") -> S_OK\n";
     }
+    // Issue #747: this queue present path does not call the input evidence
+    // counter, so it publishes the presented frame itself. Inert when the page
+    // name is unset.
+    if (presented) blackwall::runtime::ChildRunStateNotePresented();
     PresentPacingEndFrame(presented, pacing_timed_out || !presented);
     MaybePrintStats(n);
     blackwall::MemoryHotspotProfiler::Instance().RollFrame();

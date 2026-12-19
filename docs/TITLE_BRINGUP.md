@@ -405,6 +405,19 @@ seconds, fractional counts, hitches over frames) fails the same way.
 tag is checked as its own tag; a record under any tag other than
 `blackwall.boot-report/1` is refused.
 
+**The child-process run-state page.** A child boot cannot query the child's
+shim in-process, so the parent creates one named shared page for the run and
+passes its name in the child environment (`BLACKWALL_CHILD_RUN_STATE`, issue
+[#747](https://github.com/Blackwall-xs/blackwall-core/issues/747)). The child
+shim marks the page ready at module load and publishes frames presented, frames
+refused and the last present tick there; the parent polls it in its frame-stall
+watchdog thread, so `BLACKWALL_FRAME_STALL_MS` covers a child boot as well as an
+in-process one, and reads it at child exit to fill `frames_presented` and
+`frames_refused` of the boot report. A page the child never marked ready is
+reported absent (`[Blackwall][child-run-state] present=no`) and the frames stay
+zero; a child that loaded the shim and presented nothing reports a ready page
+with zero frames.
+
 **No title meets this bar yet.** No commercial title boots to a frame on this
 runner today (section 1 and issue
 [#274](https://github.com/Blackwall-xs/blackwall-core/issues/274)), so the
