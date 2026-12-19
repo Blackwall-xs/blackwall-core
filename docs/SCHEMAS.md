@@ -209,6 +209,7 @@ is skipped, and at most 16 entries are kept.
 | `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`docs/CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) |
+| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>` (one file; the bundle-root manifest contract) | [`docs/CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle (issue #780)" |
 
 ---
 
