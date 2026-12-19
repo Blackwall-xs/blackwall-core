@@ -320,6 +320,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", "bytes"},
     {"BLACKWALL_COMMIT_VALVE", "bool"},
     {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", "bytes"},
+    {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", "bool"},
     {"BLACKWALL_CONSOLE_RESERVATION", "bool"},
     {"BLACKWALL_CONSOLE_SAMPLER_DECODE", "bool"},
     {"BLACKWALL_CORES", "enum"},
