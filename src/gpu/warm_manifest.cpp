@@ -170,19 +170,27 @@ uint64_t PipelineDigest(const PipelineBookEntry& entry,
     hash = FoldU64(hash, entry.rtv_format);
     hash = FoldU64(hash, entry.sample_count);
     const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
-    for (const std::string* blob : blobs) {
-        if (blob->empty()) {
+    const auto fold_blob = [&hash, &artifacts](const std::string& blob) {
+        if (blob.empty()) {
             hash = FoldU64(hash, 0);
-            continue;
+            return;
         }
-        const auto it = artifacts.find(*blob);
+        const auto it = artifacts.find(blob);
         if (it == artifacts.end()) {
             hash = FoldU64(hash, 0);
-            continue;
+            return;
         }
         hash = FoldU64(hash, 1);
         hash = FoldU64(hash, it->second.size);
         hash = FoldU64(hash, it->second.digest);
+    };
+    for (const std::string* blob : blobs) fold_blob(*blob);
+    // Issue #746: the compute shader slot is folded only when the record
+    // carries one, so a graphics record keeps the digest it always had and a
+    // manifest written before compute states were recorded still verifies.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        hash = FoldU64(hash, entry.cs_digest);
+        fold_blob(entry.cs_blob);
     }
     return hash;
 }
@@ -211,11 +219,19 @@ std::string PipelineLine(const PipelineRecord& record) {
     const PipelineBookEntry& entry = record.entry;
     const std::string vs_blob = entry.vs_blob.empty() ? "-" : entry.vs_blob;
     const std::string ps_blob = entry.ps_blob.empty() ? "-" : entry.ps_blob;
-    return "p " + Hex16(record.key) + " " + Hex16(record.digest) + " " + entry.kind + " " +
-           Hex16(entry.vs_digest) + " " + Hex16(entry.ps_digest) + " " +
-           Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
-           std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
-           vs_blob + " " + ps_blob;
+    std::string line =
+        "p " + Hex16(record.key) + " " + Hex16(record.digest) + " " + entry.kind + " " +
+        Hex16(entry.vs_digest) + " " + Hex16(entry.ps_digest) + " " +
+        Hex16(entry.root_signature_digest) + " " + std::to_string(entry.shader_bytes) + " " +
+        std::to_string(entry.rtv_format) + " " + std::to_string(entry.sample_count) + " " +
+        vs_blob + " " + ps_blob;
+    // Issue #746: a record with a compute shader slot carries two more fields;
+    // a graphics record keeps the twelve-field line it always had.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        const std::string cs_blob = entry.cs_blob.empty() ? "-" : entry.cs_blob;
+        line += " " + Hex16(entry.cs_digest) + " " + cs_blob;
+    }
+    return line;
 }
 
 bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* out) {
@@ -230,7 +246,7 @@ bool ParseArtifactLine(const std::vector<std::string>& fields, ArtifactRecord* o
 }
 
 bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* out) {
-    if (fields.size() != 12 || fields[0] != "p") return false;
+    if ((fields.size() != 12 && fields.size() != 14) || fields[0] != "p") return false;
     if (!ParseHex16(fields[1], &out->key)) return false;
     if (!ParseHex16(fields[2], &out->digest)) return false;
     if (!KindValid(fields[3])) return false;
@@ -256,6 +272,14 @@ bool ParsePipelineLine(const std::vector<std::string>& fields, PipelineRecord* o
         entry.ps_blob.clear();
     } else {
         entry.ps_blob = fields[11];
+    }
+    if (fields.size() == 14) {
+        if (!ParseHex16(fields[12], &entry.cs_digest)) return false;
+        if (fields[13] == "-") {
+            entry.cs_blob.clear();
+        } else {
+            entry.cs_blob = fields[13];
+        }
     }
     return true;
 }
@@ -330,7 +354,7 @@ WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
             continue;
         }
         bool covered = true;
-        const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
+        const std::string* blobs[3] = {&entry.vs_blob, &entry.ps_blob, &entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -471,7 +495,8 @@ WarmManifestVerify VerifyWarmManifest(const std::string& directory) {
     }
     for (const PipelineRecord& record : pipelines) {
         bool ok = true;
-        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        const std::string* blobs[3] = {&record.entry.vs_blob, &record.entry.ps_blob,
+                                       &record.entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
@@ -532,6 +557,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #575: the compute compiler containment changes how a faulted
+        // compute state is answered at run time; it changes no cached bytes and
+        // no cache identity.
+        {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #833: the console sampler description is decoded into a host
         // sampler at a device call and changes no cached shader bytes and no
@@ -892,7 +921,8 @@ WarmCacheCoverageReport ComputeWarmCacheCoverage(const std::string& directory) {
     for (const PipelineRecord& record : pipelines) {
         bool missing = false;
         bool corrupt = false;
-        const std::string* blobs[2] = {&record.entry.vs_blob, &record.entry.ps_blob};
+        const std::string* blobs[3] = {&record.entry.vs_blob, &record.entry.ps_blob,
+                                       &record.entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             if (!IsShaderBlobName(*blob) || artifacts.find(*blob) == artifacts.end()) {
