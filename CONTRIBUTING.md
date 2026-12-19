@@ -298,7 +298,7 @@ refreshed documents. The four documents carry generated regions:
 | [`docs/HANDOFF.md`](docs/HANDOFF.md) | `handoff/milestones` |
 | [`docs/AAA_READINESS.md`](docs/AAA_READINESS.md) | `aaa-readiness/phase-a`, `aaa-readiness/phase-b-early`, `aaa-readiness/phase-b`, `aaa-readiness/phase-c`, `aaa-readiness/phase-d`, `aaa-readiness/phase-e` |
 | [`docs/TIER3_PROGRESS.md`](docs/TIER3_PROGRESS.md) | `tier3-progress/track-1` through `tier3-progress/track-9`, plus `tier3-progress/track-9-early` and `tier3-progress/track-9-mid` |
-| [`docs/FRAME_LOG.md`](docs/FRAME_LOG.md) | `frame-log/frame-stall-watchdog`, `frame-log/bottleneck-verdict`, `frame-log/stage4-report`, and `frame-log/entries` for a new issue-tied section |
+| [`docs/FRAME_LOG.md`](docs/FRAME_LOG.md) | `frame-log/frame-stall-watchdog`, `frame-log/bottleneck-verdict`, `frame-log/stage4-report`, `frame-log/continuous-integration`, and `frame-log/entries` for a new issue-tied section |
 
 Each region sits between `<!-- BLACKWALL_NOTES_START <section key> -->` and
 `<!-- BLACKWALL_NOTES_END <section key> -->`. Text between the markers is

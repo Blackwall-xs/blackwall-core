@@ -70,6 +70,43 @@ jobs:
           ctest --test-dir build -L cpu --output-on-failure
           ctest --test-dir build -L gpu --output-on-failure
 
+      # Issue #652: arm the frame log on the synthetic probe through the default
+      # interactive boot path under WARP for a fixed 120 frames, then gate the
+      # candidate log against the checked-in baseline. The baseline carries no
+      # session metadata line, so it stays comparable when the session metadata
+      # line lands (issue #649) without --allow-mismatch.
+      - name: Boot the probe with the frame log armed
+        shell: bash
+        env:
+          BLACKWALL_FRAME_LOG: "1"
+          BLACKWALL_FRAME_LOG_PATH: frame-log-probe.log
+        run: |
+          ./build/blackwall.exe boot ./build/packages/default_boot_probe --warp --frames 120
+          test -s frame-log-probe.log
+
+      - name: Gate the frame log against the baseline
+        shell: bash
+        run: |
+          ./build/blackwall_frame_log_compare.exe \
+            --baseline tests/fixtures/frame-log-baseline.log \
+            --candidate frame-log-probe.log \
+            --max-period-p95-delta-us 20000 \
+            --max-hitch-delta 3 \
+            --json frame-log-report.json \
+            --quiet
+
+      # Kept even when the gate fails: the report names the threshold that was
+      # exceeded, beside the Stage 4 bench reports.
+      - name: Keep the frame-log report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-log-report
+          path: |
+            frame-log-report.json
+            frame-log-probe.log
+          if-no-files-found: warn
+
       - name: Runner reports its version
         run: ./build/blackwall.exe --version
 

@@ -146,6 +146,10 @@ SECTIONS = {
         "docs/FRAME_LOG.md",
         "judging a log as a Stage 4 report section (issue #650)",
     ),
+    "frame-log/continuous-integration": (
+        "docs/FRAME_LOG.md",
+        "continuous integration section (issue #652)",
+    ),
     "frame-log/entries": (
         "docs/FRAME_LOG.md",
         "append region for new issue-tied frame-log sections",

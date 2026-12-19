@@ -41,7 +41,7 @@ BLACKWALL_TEXT
 title = Frame-stall watchdog on the play path (issue #617, n/frame-stall-watchdog-on-the-play-path-with-named-wait-kinds
 doc = docs/HANDOFF.md
 section = handoff/milestones
-order = 17
+order = 18
 text <<BLACKWALL_TEXT
 * **Frame-stall watchdog on the play path (issue `#617`, `n/frame-stall-watchdog-on-the-play-path-with-named-wait-kinds`):** `FrameStallWatchdog` behind the class B switch `BLACKWALL_FRAME_STALL_MS` (default 0 off) writes one named `[Blackwall][frame-stall]` report block with the elapsed time since the last present, frames presented, named wait slots, shim-result ring, all-thread dump and in-flight pipeline compiles, to stderr and to `BLACKWALL_FRAME_STALL_REPORT` when set, then exits with code 86 classified `stall` in the boot report and `diagnose`; `BLACKWALL_FRAME_STALL_GRACE_MS` gives a recovery window. Covered by `test_frame_stall_watchdog` (`win32;cpu`) and the `stall_probe` boot in `test_boot_report`; the merged tree carries 215/215 CTest targets.
 

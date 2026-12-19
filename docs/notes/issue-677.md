@@ -14,7 +14,7 @@ BLACKWALL_TEXT
 title = Issue #677 (n/fix-schemas-doctor-fields-drift-gate-and-settings-catalog-label
 doc = docs/HANDOFF.md
 section = handoff/milestones
-order = 19
+order = 20
 text <<BLACKWALL_TEXT
 * **Issue #677 (`n/fix-schemas-doctor-fields-drift-gate-and-settings-catalog-label`):** follow-up to the PR #676 review. `docs/SCHEMAS.md` section 1 now lists the `blackwall.doctor/1` members `FormatPreflightDoctorReportJson` actually emits, plus the non-Windows `schema` plus `error` shape, and `TestDoctorSchemaDocMatchesEmitter` compares it with the emitter output. `tests/test_settings_catalog.cpp` adds a reader-derived expected type and clamp table, per-type syntax invariants and type-swap and clamp-swap regression fixtures, so a catalog regression that still uses one of the eight allowed type words fails. `test_settings_catalog` is relabelled `win32;gpu` in `CMakeLists.txt` because it drives the runner and the doctor creates a D3D12 device on Windows; no CTest target is added. 209/209 CTest pass locally with `BLACKWALL_PREFER_WARP=1` over `main` at `6d56b89d`; the label contract audits 217 managed targets (209 `win32`, 8 `linux-safe`, 46 `cpu`, 171 `gpu`, 9 `vulkan`). Tests, docs and one CMake label line only; no A/B applies.
 BLACKWALL_TEXT
