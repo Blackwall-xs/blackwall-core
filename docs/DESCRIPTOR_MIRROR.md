@@ -264,6 +264,71 @@ slots cannot form a pair and stays untwinned too. The typed-UAV probe and
 handoff to the translator is a separate follow-up and is not part of this
 slice.
 
+### 1.5 The console sampler description at the device sampler-create slot (issue #833)
+
+Device vtable slot 61 (`CreateSamplerX`) is the console's sampler creation:
+title start-up calls it with a 27-dword console sampler description and the
+descriptor slot the sampler belongs to. The slot used to answer every call with
+a linear-wrap stand-in. With `BLACKWALL_CONSOLE_SAMPLER_DECODE=1` (exact `1`,
+off by default, read at use) the slot decodes the description into the host
+sampler instead:
+
+- **Readable-length guard.** The block is 108 bytes (27 dwords). The shim asks
+  `IsReadableHostSpan` for all 108 bytes before reading a single word, so a
+  short or stale pointer cannot fault the shim.
+- **Domain guard and fallback.** `PlanConsoleSamplerSlot`
+  (`include/blackwall/gpu/coherence.h`, `src/gpu/coherence.cpp`) decodes only a
+  block whose enumerated fields are inside the console's domains:
+  `words[1]`, `words[2]` and `words[3]` (magnification, minification and mip
+  filter) at most 3, `words[5]` (reduction mode) at most 2, `words[6]` to
+  `words[8]` (address U, V, W) at most 5, and `words[16]` (comparison
+  function) at most 8. Any block that is short, unreadable or out of domain
+  stages the linear-wrap stand-in (`ConsoleLinearWrapSampler`) unchanged and
+  moves the named `fallback` counter; a valid block moves `decoded`. The
+  process-wide counters are `ConsoleSamplerSlotCounters`
+  (`GetConsoleSamplerSlotCounters`), exported as
+  `D3D12XboxGetConsoleSamplerSlotStats` (`D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS`,
+  `Decoded` and `Fallback`), and while the switch is armed the shim `[STATS]`
+  line carries `sampler_decoded=` and `sampler_fallback=`.
+- **The mapping.** `DecodeConsoleSampler` maps the console fields to the host
+  sampler description:
+
+  | Console words | Field | Host field | Mapping |
+  | :--- | :--- | :--- | :--- |
+  | `words[1]`, `words[2]` | magnification, minification filter | `Filter` bits 2 and 4 | 1 or 3 is linear, 0 or 2 is point; 2 or 3 on either axis makes the sampler anisotropic |
+  | `words[3]` | mip filter | `Filter` bit 0 (or the anisotropic mip bit) | 2 is linear mip, any other value is point mip |
+  | `words[5]` | reduction mode | `Filter` bit 7, `ComparisonFunc` | 1 is minimum, 2 is maximum, any other value compares when `words[16]` is 2 to 7 and is plain otherwise |
+  | `words[6]`, `words[7]`, `words[8]` | address U, V, W | `AddressU`, `AddressV`, `AddressW` | 1 to 5 kept as the host mode, 0 or any other value becomes 3 (clamp) |
+  | `words[9]` | min LOD | `MinLOD` | float; a NaN becomes 0, an infinity is clamped to the finite float range |
+  | `words[10]` | max LOD | `MaxLOD` | float; a NaN becomes the min LOD, clamped up to at least the min LOD, and without a mip filter the max LOD is the min LOD |
+  | `words[11]` | mip LOD bias | `MipLODBias` | float; a NaN becomes 0, clamped to plus or minus 15.99609375 |
+  | `words[13]` | max anisotropy | `MaxAnisotropy` | anisotropic: clamped to 1 to 16; otherwise 1 |
+  | `words[16]` | comparison function | `ComparisonFunc` | when the sampler compares, the console value; otherwise 8 (never) |
+  | `words[17]` to `words[20]` | border colour RGBA | `BorderColor[0..3]` | float bits taken as written |
+
+  The host filter word is `(reduction << 7)` over the four filter bits; this
+  slot takes the anisotropic filter with linear mips (0x55), since its fourth
+  argument is not interpreted.
+- **Runtime-coverage static samplers.** An extended root signature's appended
+  runtime-coverage static samplers keep their linear-wrap stand-in unless the
+  switch is armed and a console sampler description has been decoded (by this
+  slot or by `D3D12XboxWriteConsoleSampler`); then each coverage sampler is
+  built from the most recently decoded description, with the static border
+  enum nearest its border colour (`StaticBorderColorOfHostSampler`: opaque
+  white when all three colour channels are at least 0.5, transparent black
+  when the alpha is below 0.5, opaque black otherwise).
+- **The switch-off path.** With the switch unset or any value other than `1`,
+  the slot stages the linear-wrap stand-in, moves no counter, adds no `[STATS]`
+  field and the coverage samplers keep their stand-in. A record no registered
+  heap owns is refused before the decode in both states, as before.
+- **Limits.** The block layout is the reading `DecodeConsoleSampler` already
+  carries, not a measurement of a title binary; the slot's fourth argument is
+  not interpreted; the coverage samplers share one most recently decoded
+  description because the console's sampler block is not carried in a
+  serialized root signature; and no retail title was run. The mapping and the
+  guard are covered device free and through the live COM device proxy in
+  `tests/test_d3d12_xs_abi.cpp`.
+
 ## 2. The pipeline worker pool
 
 The pool is **armed by default** (i378): a graphics pipeline compile is submitted

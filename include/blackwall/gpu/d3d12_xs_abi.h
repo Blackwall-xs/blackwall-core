@@ -1367,6 +1367,19 @@ BLACKWALL_D3D12_API int32_t D3D12XboxInspectConsoleSampler(
     int32_t aniso_point_mip,
     D3D12XBOX_CONSOLE_SAMPLER_INFO* out_info);
 
+// Issue #833: what the device sampler-create slot did with console sampler
+// blocks while BLACKWALL_CONSOLE_SAMPLER_DECODE is armed: blocks decoded into
+// a host sampler and blocks refused by the readable-length or domain guard
+// and staged as the linear-wrap stand-in. Both stay zero while the switch is
+// off. Process wide, cumulative since process start.
+typedef struct D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS {
+    uint64_t Decoded;
+    uint64_t Fallback;
+} D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetConsoleSamplerSlotStats(
+    D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS* out_stats);
+
 // Writes the view a console descriptor names into `heap_handle` at
 // `descriptor_index`. `dxgi_format` is the host format the caller resolved
 // for the resource the descriptor names (0 for a buffer view that is
