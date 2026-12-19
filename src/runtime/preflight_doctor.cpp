@@ -200,7 +200,7 @@ void CheckGpu(GpuCheckResult& result) {
         D3D12_FEATURE_DATA_SHADER_MODEL supported{};
         supported.HighestShaderModel = static_cast<D3D_SHADER_MODEL>(model);
         if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &supported, sizeof(supported)))) {
-            result.shader_model = model;
+            result.shader_model = static_cast<uint32_t>(supported.HighestShaderModel);
             break;
         }
     }
@@ -539,7 +539,7 @@ std::string FormatPreflightDoctorReportText(const PreflightDoctorReport& report)
     out << "  Dedicated VRAM: " << FormatBytes(report.gpu.dedicated_vram_bytes) << "\n";
     out << "  Shared System Memory: " << FormatBytes(report.gpu.shared_system_memory_bytes) << "\n";
     out << "  UMA: " << (report.gpu.is_uma ? "yes" : "no") << "\n";
-    out << "  Feature Level: " << (report.gpu.feature_level >= 0x12000 ? "12_1+" : (report.gpu.feature_level >= 0x1200 ? "12_0" : "11_x")) << "\n";
+    out << "  Feature Level: " << (report.gpu.feature_level >= D3D_FEATURE_LEVEL_12_1 ? "12_1+" : (report.gpu.feature_level >= D3D_FEATURE_LEVEL_12_0 ? "12_0" : "11_x")) << "\n";
     out << "  Shader Model: " << ShaderModelName(report.gpu.shader_model) << "\n";
     out << "  Resource Binding Tier: " << ResourceBindingTierName(report.gpu.resource_binding_tier) << "\n";
     out << "  Raytracing Tier: " << RaytracingTierName(report.gpu.raytracing_tier) << "\n";
