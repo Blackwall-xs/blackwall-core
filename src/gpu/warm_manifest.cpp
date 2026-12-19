@@ -636,6 +636,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // cache identity is carried by the mechanism switches it publishes as
         // 0 (for example BLACKWALL_D3D12X_TRANSLATE), each classified above.
         {"BLACKWALL_SAFE_MODE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #742: the save evidence producer only counts save calls and
+        // writes its document at run end; it changes no cached bytes and no
+        // cache identity.
+        {"BLACKWALL_SAVE_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_QUOTA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},

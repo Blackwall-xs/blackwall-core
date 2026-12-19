@@ -1427,7 +1427,7 @@ endif()
 # #566: XGameSave crash-safe blob updates, quota enforcement and restart
 # persistence over the shim's local-disk containers. Device-free.
 blackwall_add_test(test_xgamesave_persistence tests/test_xgamesave_persistence.cpp)
-target_link_libraries(test_xgamesave_persistence PRIVATE xgameruntime)
+target_link_libraries(test_xgamesave_persistence PRIVATE xgameruntime blackwall_core)
 blackwall_enable_warnings(test_xgamesave_persistence)
 # Issue #623: durable per-user save and PLS roots, one-time legacy migration
 # and filesystem-backed space figures. Device-free.

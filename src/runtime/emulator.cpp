@@ -35,6 +35,7 @@
 #include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/ecoqos.h"
 #include "blackwall/input/input_evidence.h"
+#include "blackwall/runtime/save_evidence.h"
 #include "blackwall/runtime/run_evidence.h"
 
 #if defined(_WIN32)
@@ -685,6 +686,29 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     } input_evidence_guard;
     (void)input_evidence_guard;
+
+    // Issue #742: save evidence is opt-in by environment. With
+    // BLACKWALL_SAVE_EVIDENCE_OUT set to a path, the run starts from cleared
+    // counters, the save shim counts committed writes and read-backs and the
+    // runner writes one `blackwall.save-evidence/1` document there when it
+    // returns, with one stats line; unset, the shim records nothing and no
+    // file is written.
+    blackwall::save_evidence::SaveEvidenceBeginRun();
+    struct SaveEvidenceGuard {
+        ~SaveEvidenceGuard() {
+            const char* path = std::getenv(blackwall::save_evidence::kSaveEvidenceSwitchName);
+            if (path == nullptr || path[0] == '\0') return;
+            const blackwall::save_evidence::SaveEvidenceSnapshot snapshot =
+                blackwall::save_evidence::SnapshotSaveEvidence();
+            std::string error;
+            if (!blackwall::save_evidence::WriteSaveEvidenceDocument(path, snapshot, &error)) {
+                std::cerr << "[Blackwall][save-evidence] document not written: " << error << "\n";
+            }
+            std::cout << blackwall::save_evidence::FormatSaveEvidenceStatsLine(snapshot, path)
+                      << std::endl;
+        }
+    } save_evidence_guard;
+    (void)save_evidence_guard;
 
     if (in_process) {
         StageTimer map_stage(&last_boot_report_, "map");

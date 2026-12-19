@@ -5,11 +5,11 @@
 //
 // The record this reads is the `blackwall.playability.evidence/1` document of
 // docs/TITLE_BRINGUP.md: a run's own measurements (the boot report under the
-// `blackwall.boot-report/1` schema, a sustained frame-rate window, input and
-// audio evidence, and peak commit against a memory budget) filed under a title
-// id and one of the generic Stage 4 performance budget tiers. The verifier
-// names every field it needed and did not find, refuses an unknown schema tag
-// or tier id, and never reads game data or a user path.
+// `blackwall.boot-report/1` schema, a sustained frame-rate window, input,
+// audio and save evidence, and peak commit against a memory budget) filed
+// under a title id and one of the generic Stage 4 performance budget tiers.
+// The verifier names every field it needed and did not find, refuses an
+// unknown schema tag or tier id, and never reads game data or a user path.
 
 #include "blackwall/bench/playability.h"
 
@@ -208,6 +208,7 @@ const char* PlayabilityCriterionName(PlayabilityCriterion criterion) noexcept {
         case PlayabilityCriterion::NoFatalFault: return "no_fatal_fault";
         case PlayabilityCriterion::InputPresent: return "input_present";
         case PlayabilityCriterion::AudioPresent: return "audio_present";
+        case PlayabilityCriterion::SavePresent: return "save_present";
         case PlayabilityCriterion::MemoryHeadroom: return "memory_headroom";
         case PlayabilityCriterion::EvidenceCompleteness: return "evidence_completeness";
     }
@@ -265,6 +266,7 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
     const Json* boot = Member(&doc, "boot_report");
     const Json* input = Member(&doc, "input");
     const Json* audio = Member(&doc, "audio");
+    const Json* save = Member(&doc, "save");
     const Json* sustained = Member(&doc, "sustained");
     const Json* pacing = Member(&doc, "pacing");
     const Json* memory = Member(&doc, "memory");
@@ -508,7 +510,36 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 7. memory_headroom: measured peak commit inside the run's memory budget.
+    // 7. save_present: save evidence is present and both the read-back and the
+    //    restart round-trip checks passed. An absent `save` member or one of
+    //    the wrong type fails this criterion naming every field it needed.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::SavePresent);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        bool present = false;
+        bool readback_ok = false;
+        bool restart_ok = false;
+        const bool has_present = sink.Bool(save, "present", "save.present", &present);
+        const bool has_readback = sink.Bool(save, "readback_ok", "save.readback_ok", &readback_ok);
+        const bool has_restart = sink.Bool(save, "restart_ok", "save.restart_ok", &restart_ok);
+        if (!has_present || !has_readback || !has_restart) {
+            row.detail = "the save evidence is missing or invalid";
+        } else if (!present) {
+            row.detail = "the run recorded no save activity";
+        } else if (!readback_ok && !restart_ok) {
+            row.detail = "no written save was read back identically";
+        } else if (!readback_ok) {
+            row.detail = "the save was not read back identically";
+        } else if (!restart_ok) {
+            row.detail = "a fresh provider on the same root did not read the save back identically";
+        } else {
+            row.passed = true;
+            row.detail = "save written and read back identically, restart round trip passed";
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // 8. memory_headroom: measured peak commit inside the run's memory budget.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::MemoryHeadroom);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
@@ -545,7 +576,7 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 8. evidence_completeness: every required field was present and valid.
+    // 9. evidence_completeness: every required field was present and valid.
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::EvidenceCompleteness);
         if (!title_ok) {

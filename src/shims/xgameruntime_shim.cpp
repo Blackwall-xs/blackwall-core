@@ -9,6 +9,7 @@
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/save_roots.h"
+#include "blackwall/runtime/save_evidence.h"
 
 #include <algorithm>
 #include <atomic>
@@ -159,6 +160,9 @@ struct XGameSaveProvider {
     // answer is bounded by the real disk without a volume query per call.
     bool volume_known = false;
     uint64_t volume_available_free = 0;
+    // Issue #742: this provider session in the save evidence page, zero while
+    // the save evidence switch is unset.
+    blackwall::save_evidence::SaveEvidenceProviderToken evidence_token;
     std::mutex mutex;
 };
 
@@ -1170,6 +1174,8 @@ XGameResult XGameSaveInitializeProvider(
     // An interrupted update can leave staging files behind; opening the
     // provider sweeps them so a restart starts from committed blobs only.
     SweepContainerStagingFiles(p->root_dir);
+    p->evidence_token = blackwall::save_evidence::SaveEvidenceNoteProviderOpened(
+        p->config_id, p->root_dir.string());
     RegisterValidHandle(p);
     *provider = p;
     return XGR_S_OK;
@@ -1600,6 +1606,13 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
         std::error_code remove_ec;
         fs::remove(dir / SanitizeSaveName(del_name), remove_ec);
     }
+    // Issue #742: every committed blob feeds the save evidence record. Inert
+    // while BLACKWALL_SAVE_EVIDENCE_OUT is unset.
+    for (const auto& [blob_name, blob_bytes] : updateContext->pending_writes) {
+        blackwall::save_evidence::SaveEvidenceNoteBlobWritten(
+            provider->evidence_token, updateContext->container->name, blob_name,
+            blob_bytes.empty() ? nullptr : blob_bytes.data(), blob_bytes.size());
+    }
     return XGR_S_OK;
 }
 
@@ -1679,6 +1692,14 @@ XGameResult XGameSaveReadBlobData(
         ++read_count;
     }
 
+    // Issue #742: every blob this call returned feeds the save evidence
+    // record's read-back check. Inert while the switch is unset.
+    for (uint32_t i = 0; i < read_count; ++i) {
+        blackwall::save_evidence::SaveEvidenceNoteBlobRead(
+            provider->evidence_token, container->name, blobNames[i], blobData[i].data,
+            blobData[i].info.size);
+    }
+
     *countOfBlobs = read_count;
     return XGR_S_OK;
 }
@@ -1725,6 +1746,14 @@ XGameResult XGameSaveReadBlobDataAsync(
             }
             required_gdk_size += (name.size() + 1) + bytes.size();
             blobs.emplace_back(name, std::move(bytes));
+        }
+
+        // Issue #742: every blob read feeds the save evidence record's
+        // read-back check. Inert while the switch is unset.
+        for (const auto& [name, bytes] : blobs) {
+            blackwall::save_evidence::SaveEvidenceNoteBlobRead(
+                provider->evidence_token, container->name, name,
+                bytes.empty() ? nullptr : bytes.data(), bytes.size());
         }
 
         // Serialize into st->result_payload for XGameSaveReadBlobDataResult.

@@ -25,6 +25,9 @@
 //                         criterion), no device loss, no fault recorded
 //   input_present         input evidence is present
 //   audio_present         audio evidence is present
+//   save_present          save evidence is present and both the read-back and
+//                         restart round-trip checks passed (`save.present`,
+//                         `save.readback_ok` and `save.restart_ok` true)
 //   memory_headroom       measured peak commit stayed inside the run's budget
 //   evidence_completeness every required field of the record is present
 //
@@ -95,13 +98,14 @@ enum class PlayabilityCriterion : uint32_t {
     NoFatalFault,
     InputPresent,
     AudioPresent,
+    SavePresent,
     MemoryHeadroom,
     EvidenceCompleteness,
 };
 
 // The stable name a verdict carries for `criterion`: `boot`, `first_frame`,
 // `sustained_frame_rate`, `frame_pacing`, `no_fatal_fault`, `input_present`,
-// `audio_present`, `memory_headroom`, `evidence_completeness`.
+// `audio_present`, `save_present`, `memory_headroom`, `evidence_completeness`.
 const char* PlayabilityCriterionName(PlayabilityCriterion criterion) noexcept;
 
 // One criterion's outcome.

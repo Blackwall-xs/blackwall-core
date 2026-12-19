@@ -52,6 +52,7 @@
 #include "blackwall/bench/playability.h"
 #include "blackwall/core/status.h"
 #include "blackwall/runtime/memory_telemetry.h"
+#include "blackwall/runtime/save_evidence.h"
 
 namespace blackwall {
 
@@ -62,6 +63,9 @@ inline constexpr const char* kRunEvidenceAvSyncSchema = "blackwall.av-sync.evide
 inline constexpr const char* kRunEvidenceInputSchema = "blackwall.input-evidence/1";
 inline constexpr const char* kRunEvidenceMemorySchema = "blackwall.run-memory/1";
 inline constexpr const char* kRunEvidenceDirectorySchema = "blackwall.run-evidence-dir/1";
+// Issue #742: the schema of the save evidence document and the save.json
+// directory artifact.
+inline constexpr const char* kRunEvidenceSaveSchema = save_evidence::kSaveEvidenceSchema;
 
 // The switches the live writer reads. `BLACKWALL_TITLE_ID` is the existing
 // title id switch the runner already publishes from the package.
@@ -83,6 +87,7 @@ inline constexpr char kRunEvidenceFrameLogFile[] = "frame-log.txt";
 inline constexpr char kRunEvidenceAvSyncFile[] = "av-sync.json";
 inline constexpr char kRunEvidenceInputFile[] = "input.json";
 inline constexpr char kRunEvidenceMemoryFile[] = "memory.json";
+inline constexpr char kRunEvidenceSaveFile[] = "save.json";
 
 // The exit classes the record's `boot_report.exit_class` states. The verifier
 // (`src/bench/playability.cpp`) accepts any non-empty class for `boot` and
@@ -187,6 +192,12 @@ struct RunEvidenceRecord {
     bool audio_present = false;
     std::string audio_json;
 
+    // Issue #742: the `blackwall.save-evidence/1` document the verifier's
+    // `save_present` criterion reads. Absent (has_save false) when no save
+    // evidence was produced, so the record never invents a save.
+    bool has_save = false;
+    std::string save_json;
+
     bool memory_measured = false;
     bool has_peak_commit = false;
     uint64_t peak_commit_bytes = 0;
@@ -261,6 +272,9 @@ public:
     // A whole `blackwall.av-sync.evidence/1` document, passed through as the
     // record's `audio` member.
     void SetAudioEvidenceJson(std::string json);
+    // A whole `blackwall.save-evidence/1` document, passed through as the
+    // record's `save` member.
+    void SetSaveEvidenceJson(std::string json);
     void SetMemoryBudgetBytes(uint64_t bytes);
     // Issue #582: the adapter's dedicated VRAM, which selects the generic
     // VRAM-band budget. Zero (unknown or software) keeps the lowest band.
@@ -327,6 +341,7 @@ private:
     std::string input_json_;
     bool audio_present_ = false;
     std::string audio_json_;
+    std::string save_json_;
 };
 
 // Issue #582: publish the selected adapter's dedicated VRAM in bytes into the
