@@ -2265,4 +2265,171 @@ MemoryBudgetMeasurement EvaluateMemoryBudget(
     const MemoryBudgetUsage& usage,
     const MemoryBudgetPolicy& policy) noexcept;
 
+// ---------------------------------------------------------------------------
+// The spare-heap trimmer (issue #752)
+// ---------------------------------------------------------------------------
+//
+// The four pools in this tree keep spare memory for per-frame churn, and each
+// has a `Trim` that gives back the slabs and blocks nothing holds: the VRAM
+// slab pool, the placed-texture allocator, the placed shadow-slab pool and the
+// constant buffer pool. Spare memory is only worth returning while the card is
+// under pressure and the churn the spare exists for has gone quiet, so a trim
+// on every tick would fight the pool it is meant to help.
+//
+// `SpareHeapTrimmer` is the gate and the accounting. One tick takes a card
+// usage reading and a millisecond clock, and opens only when the switch is on,
+// the tick interval has elapsed and the reading is at or past the card target.
+// With the gate open each listed pool whose last touch is at least the idle age
+// old is trimmed through its own probe and the bytes its `Trim` answers are
+// counted per pool; a pool touched inside the idle age is skipped and counted
+// with its `Trim` uncalled. A pool with blocks in flight answers its own `Trim`
+// (the pools keep those slabs). The switch `BLACKWALL_TRIM_SPARE_HEAP` arms the
+// worker in `src/runtime/spare_heap_trim.cpp`; only the exact value `1` does.
+// The card target is the warn threshold of the tracked GPU ceiling of the
+// device's VRAM band (`SpareHeapTrimCardTargetBytes`). A zero target is unset
+// and the gate refuses rather than trimming with no pressure reading.
+
+// The switch that arms the periodic spare-heap trimmer. Only the exact value
+// "1" arms it.
+inline constexpr const char* kSpareHeapTrimEnvVar = "BLACKWALL_TRIM_SPARE_HEAP";
+// How long a pool has to go untouched before its spare memory may be trimmed.
+inline constexpr uint64_t kSpareHeapTrimIdleAgeMs = 5000;
+// The least time between two trimmer ticks.
+inline constexpr uint64_t kSpareHeapTrimTickMs = 1000;
+
+// The pools the trimmer drives, one probe each.
+enum class SpareHeapPool : uint32_t {
+    kVramSlabs = 0,
+    kTextureBlocks = 1,
+    kShadowSlabs = 2,
+    kConstantBuffers = 3,
+};
+// One entry per pool kind, indexed by the enum value.
+inline constexpr size_t kSpareHeapPoolCount = 4;
+
+// Stable pool name: "vram-slabs", "texture-blocks", "shadow-slabs" or
+// "constant-buffers".
+const char* SpareHeapPoolName(SpareHeapPool pool) noexcept;
+
+// "1" arms the trimmer; anything else, an unset variable included, leaves it
+// off.
+bool SpareHeapTrimSwitchIsOn(const char* value) noexcept;
+
+// The card-pressure target in bytes for a device of `dedicated_vram_bytes`:
+// the warn threshold (the band policy's warn permille) of the generic tracked
+// GPU ceiling of its VRAM band. An unknown or software adapter (zero) selects
+// the lowest band, so an absent figure never reads as the largest card.
+uint64_t SpareHeapTrimCardTargetBytes(uint64_t dedicated_vram_bytes) noexcept;
+
+struct SpareHeapTrimConfig {
+    // Card pressure: a usage reading at or past this many bytes arms the gate.
+    // Zero is unset and the gate refuses.
+    uint64_t card_target_bytes = 0;
+    // A pool is idle once this long has passed since its last touch.
+    uint64_t idle_age_ms = kSpareHeapTrimIdleAgeMs;
+    // The least time between two ticks; zero ticks every call.
+    uint64_t tick_interval_ms = kSpareHeapTrimTickMs;
+    // The switch value the caller resolved; false keeps every Trim uncalled.
+    bool enabled = false;
+};
+
+// One pool as the trimmer sees it: the spare bytes it holds now (what a Trim
+// would give back), and the Trim itself, which answers the bytes it returned.
+struct SpareHeapPoolProbe {
+    SpareHeapPool pool = SpareHeapPool::kVramSlabs;
+    // Read on every tick so a probe registered once with the runtime worker
+    // sees the pool's live spare bytes. Empty falls back to `spare_bytes`.
+    std::function<uint64_t()> spare_reading;
+    // A fixed reading for a direct Tick caller that has no live reading.
+    uint64_t spare_bytes = 0;
+    std::function<uint64_t()> trim;
+};
+
+enum class SpareHeapTrimGate : uint32_t {
+    // The gate opened: the idle pools were trimmed.
+    kRan = 0,
+    // The switch was off: no Trim was called.
+    kDisabled = 1,
+    // The tick came before the tick interval elapsed: no Trim was called.
+    kInterval = 2,
+    // The card usage reading was below the target (or no target was set): no
+    // Trim was called.
+    kBelowTarget = 3,
+};
+
+// Stable gate name: "ran", "disabled", "interval" or "below-target".
+const char* SpareHeapTrimGateName(SpareHeapTrimGate gate) noexcept;
+
+// What one tick decided and did.
+struct SpareHeapTrimResult {
+    SpareHeapTrimGate gate = SpareHeapTrimGate::kDisabled;
+    bool ran = false;
+    // The bytes each pool's Trim returned this pass, indexed by SpareHeapPool.
+    uint64_t bytes_returned[kSpareHeapPoolCount] = {};
+    uint64_t pools_trimmed = 0;
+    // Pools the idle-age gate kept out of this pass (touched inside the age).
+    uint64_t pools_skipped_active = 0;
+    uint64_t bytes_total = 0;
+};
+
+// The cumulative counters across every tick of one trimmer.
+struct SpareHeapTrimStats {
+    uint64_t ticks = 0;
+    // Passes the gate let through and the ticks the gate skipped, among them
+    // the ticks skipped for each gate reason.
+    uint64_t passes = 0;
+    uint64_t passes_skipped = 0;
+    uint64_t skipped_disabled = 0;
+    uint64_t skipped_interval = 0;
+    uint64_t skipped_below_target = 0;
+    uint64_t pools_trimmed = 0;
+    uint64_t pools_skipped_active = 0;
+    uint64_t bytes_returned[kSpareHeapPoolCount] = {};
+    uint64_t bytes_total = 0;
+};
+
+// The one bounded line a pass logs: the gate, the reading, the bytes returned
+// per pool and the cumulative passes the gate skipped.
+std::string FormatSpareHeapTrimLine(const SpareHeapTrimResult& result,
+                                    const SpareHeapTrimStats& stats, uint64_t usage_bytes,
+                                    uint64_t card_target_bytes);
+
+// The stateful trimmer: holds the gate state, the per-pool last-touch times
+// and the counters. Thread-safe. The caller owns the pools and passes their
+// probes to each tick; the trimmer never keeps a probe between ticks.
+class SpareHeapTrimmer {
+public:
+    using LogSink = std::function<void(const std::string& line)>;
+
+    explicit SpareHeapTrimmer(const SpareHeapTrimConfig& config = {});
+
+    void Configure(const SpareHeapTrimConfig& config);
+    SpareHeapTrimConfig GetConfig() const;
+    // With no sink set a pass that trimmed or skipped a pool writes one
+    // `[Blackwall][spare-trim]` line to stderr.
+    void SetLogSink(LogSink sink);
+
+    // Records that `pool` served work at `now_ms`; the idle age counts from
+    // here. A pool never touched is idle.
+    void NotePoolTouched(SpareHeapPool pool, uint64_t now_ms);
+
+    // One periodic tick against a card usage reading. Opens the gate only when
+    // enabled, the tick interval has elapsed and `usage_bytes` is at or past
+    // the target, and then calls only the probes of pools idle past the age.
+    SpareHeapTrimResult Tick(uint64_t now_ms, uint64_t usage_bytes,
+                             const std::vector<SpareHeapPoolProbe>& pools);
+
+    SpareHeapTrimStats GetStats() const;
+
+private:
+    mutable std::mutex mutex_;
+    SpareHeapTrimConfig config_{};
+    LogSink sink_;
+    SpareHeapTrimStats stats_{};
+    uint64_t last_touched_ms_[kSpareHeapPoolCount] = {};
+    bool pool_touched_[kSpareHeapPoolCount] = {};
+    bool has_ticked_ = false;
+    uint64_t last_tick_ms_ = 0;
+};
+
 }  // namespace blackwall::gpu
