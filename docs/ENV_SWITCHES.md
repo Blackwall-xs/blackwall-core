@@ -30,7 +30,7 @@ Title profiles are versioned (issue #588). The optional `version` key accepts `1
 | `BLACKWALL_D3D_DEBUG_ECHO` | off | A value starting with `1` echoes every debug-print message the device-lost trap intercepts to stderr. | `src/runtime/device_lost_trap.cpp` |
 | `BLACKWALL_D3D_LOST_TRAP` | off | A value starting with `1` installs the device-lost debug-print trap at startup; the trap stays for its message echo and removal stack, while the removal latch records the first removal reason and DRED capture into the boot report without it. | `src/runtime/device_lost_trap.cpp` |
 | `BLACKWALL_D3D12_DEBUG` | off | A value starting with `1` forces the D3D12 debug layer on, including in real-title mode. | `src/shims/d3d12_xs_shim.cpp` |
-| `BLACKWALL_D3D12X_EXTENDED_SLOTS` | off | A value starting with `1` turns on the console extended device and command-list slots. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_D3D12X_EXTENDED_SLOTS` | off | A value starting with `1` turns on the console extended device and command-list slots. A safe-mode run writes `0` to this switch before the shim or guest starts. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_D3D12X_FORMAT_PARITY` | off | A value starting with `1` turns on cross-dimension SRV translation, console render-target stand-in formats and derived PSO rebuild. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_D3D12X_TRANSLATE` | off | A value starting with `1` turns on the console-to-PC D3D12.X translation layer. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_DEFERRED_CMD_LISTS` | off | Exact `1` arms the deferred command-list translation pool and its shim recording path: the command-list record proxies hand each draw, indexed draw and dispatch to `DeferredCmdListRecorder`, the pool workers translate the buffered calls, the translated commands apply to the host list in list order at a barrier, a copy, a host state call, Close or the queue ExecuteCommandLists, a saturated per-list queue or a worker failure falls back inline and counts, and the pool counters `defcmd_seen=`, `defcmd_deferred=`, `defcmd_applied=`, `defcmd_refused=`, `defcmd_fallbacks=` and `defcmd_max_depth=` print on the shim `[STATS]` line while the switch is on; read once per process. | `src/gpu/deferred_cmdlist.cpp`, `src/shims/d3d12_xs_shim.cpp` |
@@ -68,7 +68,7 @@ Title profiles are versioned (issue #588). The optional `version` key accepts `1
 | `BLACKWALL_GPU_DUMP` | unset (off) | Debug probe; when set, dumps the first bytes of the BCPack GPU records buffer to stderr, and a value starting with `t` selects the tables buffer. | `src/gpu/bcpack_gpu.cpp` |
 | `BLACKWALL_GPU_PROBE` | unset (off) | When set, runs a one-group probe dispatch in the BCPack GPU path and marks the probe in its parameters. | `src/gpu/bcpack_gpu.cpp` |
 | `BLACKWALL_GPU_SKIP_DISPATCH` | unset (off) | When set and the probe switch is not set, skips the BCPack GPU compute dispatch and logs it. | `src/gpu/bcpack_gpu.cpp` |
-| `BLACKWALL_GPU_STATE_SHADOW` | off | Exact `1` arms the GPU state shadow wiring; read fresh on each consultation. | `src/gpu/state_shadow_wiring.cpp` (name in `include/blackwall/gpu/state_shadow_wiring.h`) |
+| `BLACKWALL_GPU_STATE_SHADOW` | off | Exact `1` arms the GPU state shadow wiring; read fresh on each consultation. A safe-mode run writes `0` to this switch before the shim or guest starts. | `src/gpu/state_shadow_wiring.cpp` (name in `include/blackwall/gpu/state_shadow_wiring.h`) |
 | `BLACKWALL_GPU_UPLOAD` | on | Exact `0` opts out of the GPU_UPLOAD backing; any other value, empty included, leaves it on. | `src/gpu/coherence.cpp` |
 | `BLACKWALL_GPUVA_FAULTS` | off | A value starting with `1` enables GPU virtual-address fault backfill, speculative page preparation and the per-frame fault drain and log. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_GUEST_BP` | unset (off) | Comma-separated guest breakpoint list of `rva` or `rva:handle` entries in hex; a handle entry counts only hits whose first argument equals the handle. | `src/runtime/guest_breakpoints.cpp` |
@@ -267,10 +267,12 @@ safe mode on, before the guest starts.
 
 - `BLACKWALL_COMMIT_VALVE`
 - `BLACKWALL_CONSOLE_RESERVATION`
+- `BLACKWALL_D3D12X_EXTENDED_SLOTS`
 - `BLACKWALL_D3D12X_FORMAT_PARITY`
 - `BLACKWALL_D3D12X_TRANSLATE`
 - `BLACKWALL_DESCRIPTOR_MIRROR`
 - `BLACKWALL_GPU_DIFF`
+- `BLACKWALL_GPU_STATE_SHADOW`
 - `BLACKWALL_GPU_UPLOAD`
 - `BLACKWALL_GPUVA_FAULTS`
 - `BLACKWALL_PSO_BLOB_CACHE`
