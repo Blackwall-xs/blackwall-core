@@ -48,6 +48,34 @@ an entry and never removed. A book record that names a blob outside the
 runner's shader blob names, or a blob that is absent, is skipped instead of
 being covered.
 
+## Compute pipeline states (issue #746)
+
+A compute state created through either compute entry of the `d3d12_xs` shim
+(`ID3D12Device::CreateComputePipelineState` and
+`D3D12XboxCreateComputePipelineState`) is recorded in the same pipeline book
+once its build succeeds. A compute state has no vertex or pixel stage: it
+carries one translated shader blob, written in the compute slot of the book
+line, the additive `cs` and `cs_blob` members:
+
+```
+{"v":1,...,"kind":"compute",...,"cs":"<hex>","cs_blob":"shader-<hex>.bin"}
+```
+
+A graphics line has no `cs` or `cs_blob` member, so it is the line earlier
+builds wrote and an older reader keeps reading every graphics entry. One
+`kind: compute` entry is written per distinct compute state digest per book
+directory; a state built again or on a second device is not appended a second
+time. The warm loop translates every shader slot a record carries, so
+`warm-pipeline-cache <dir>` counts the compute entry in `entries` and `unique`
+and translates its shader in a non-dry run. The compute blob is an ordinary
+`shader-<hex>.bin` artifact in the manifest, its `p` record carries the two
+additive `cs` fields, and warm-cache coverage counts it like a graphics state.
+
+With `BLACKWALL_PSO_HOTSET_DIR` set, a compute dispatch bind records the
+compute state's digest in the drawn hot set the same way a draw bind records
+a graphics state, in the same `drawn-pipelines.txt` format, so hot-set
+coverage counts the compute states a run dispatched with.
+
 ## Verify mode
 
 Verify reads the manifest, checks its header and body digest, and then:

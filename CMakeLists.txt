@@ -2319,6 +2319,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/warmup-book/pipeline-book.jsonl"
 "
 "{\"v\":1,\"key\":\"0000000000000002\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
 "
+"{\"v\":1,\"key\":\"0000000000000003\",\"kind\":\"compute\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":0,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\",\"cs\":\"0\",\"cs_blob\":\"\"}
+"
 )
 add_test(
     NAME test_warm_pipeline_cache

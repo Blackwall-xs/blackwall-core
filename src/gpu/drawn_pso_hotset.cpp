@@ -35,6 +35,12 @@ void DrawnPsoHotset::RecordDrawn(std::uint64_t hash) {
     ring_[index % ring_.size()].store(hash, std::memory_order_release);
 }
 
+void DrawnPsoHotset::RecordComputeDispatch(std::uint64_t hash) {
+    // Issue #746: a compute state has no draw; the dispatch that binds it is
+    // the use that puts its digest in the same hot set the draws record into.
+    RecordDrawn(hash);
+}
+
 std::vector<std::uint64_t> DrawnPsoHotset::DrainIntoHotset() {
     // One flusher at a time is the caller's rule; the set is under the mutex
     // so the file writer and the readers are safe against it.
@@ -134,8 +140,8 @@ bool DrawnPsoHotset::Save(const std::string& path) const {
         hot = hot_;
     }
     std::string text =
-        "# drawn-pipelines.txt - the graphics pipeline states a run drew with"
-        " (F57, issue #204).\n"
+        "# drawn-pipelines.txt - the pipeline states a run drew or dispatched with"
+        " (F57, issue #204; compute states since issue #746).\n"
         "# One hash per line, sixteen hex digits; a state the run released"
         " after writing its driver blob to disk carries the 'dropped' mark.\n";
     // Sorted, so the file a run writes is the file the same set writes again:

@@ -403,6 +403,10 @@ struct PipelineStateEntry {
     uint64_t root_sig_handle = 0;
     uint32_t rtv_format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
     uint64_t pso_key = 0;
+    // Issue #746: the digest the pipeline book names a compute state by, which
+    // is the digest a dispatch bind records in the drawn hot set. Zero on a
+    // state that never reached a book key space.
+    uint64_t state_digest = 0;
     uint32_t max_payload_bytes = 0;
     uint32_t max_attribute_bytes = 0;
     uint32_t max_recursion_depth = 0;
@@ -4297,7 +4301,9 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
         const std::string* name;
         uint64_t digest;
     };
-    const Blob blobs[2] = {{&entry.vs_blob, entry.vs_digest}, {&entry.ps_blob, entry.ps_digest}};
+    const Blob blobs[3] = {{&entry.vs_blob, entry.vs_digest},
+                           {&entry.ps_blob, entry.ps_digest},
+                           {&entry.cs_blob, entry.cs_digest}};
     bool translated_any = false;
     for (const Blob& blob : blobs) {
         if (blob.name->empty()) continue;
@@ -5169,6 +5175,19 @@ void RecordGraphicsPipelineInBook(
         (std::filesystem::path(book_directory) /
          std::string(blackwall::gpu::kPipelineBookFileName)).string(),
         entry);
+}
+
+// Issue #746: records one built compute state in the pipeline book, beside the
+// graphics recorder above. A compute state carries one translated shader blob,
+// written in the compute slot, and one entry is written per distinct state
+// digest, so a state built again is not appended twice. A run that named no
+// book writes nothing.
+void RecordComputePipelineInBook(
+    const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& cs_raw,
+    const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest) {
+    blackwall::gpu::RecordComputePipelineBookEntry(
+        book_directory, digest, cs_raw, static_cast<uint64_t>(cs_tr.pc_bytecode.size()),
+        root_signature_digest);
 }
 
 // The low 64 bits of the adapter's LUID, which is what a cache file records.
@@ -19236,11 +19255,19 @@ intptr_t CreateComputePipelineStateBody(
     // F22: the console's compute program is translated for the host - lifted out
     // of its XDAT table when the container carries one - before the state is
     // built, and the description is pointed at the module the translation emitted.
+    // Issue #746: the console bytes are kept before the description moves to the
+    // translated module, so the pipeline book records the blob the state came
+    // from.
+    const std::vector<uint8_t> cs_in =
+        desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0
+            ? std::vector<uint8_t>(static_cast<const uint8_t*>(desc.CS.pShaderBytecode),
+                                   static_cast<const uint8_t*>(desc.CS.pShaderBytecode) +
+                                       desc.CS.BytecodeLength)
+            : std::vector<uint8_t>();
     blackwall::ShaderTranslationResult cs_tr{};
-    if (desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0) {
-        const blackwall::Status translated = TranslateComShaderStage(
-            obj, desc.CS.pShaderBytecode, desc.CS.BytecodeLength, cs_tr,
-            root_sig_contract);
+    if (!cs_in.empty()) {
+        const blackwall::Status translated =
+            TranslateComShaderStage(obj, cs_in.data(), cs_in.size(), cs_tr, root_sig_contract);
         if (!translated.ok()) {
             std::cerr << "[Blackwall][d3d12_xs] CreateComputePipelineState: the CS stage was "
                          "refused: " << translated.message << "\n";
@@ -19317,6 +19344,11 @@ intptr_t CreateComputePipelineStateBody(
         }
     }
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
+    // Issue #746: the built state is recorded in the run's pipeline book, with
+    // the console compute shader blob it was built from. A state the device
+    // builds again is not appended a second time.
+    RecordComputePipelineInBook(ShimPipelineBookDirectory(), state_digest, cs_in, cs_tr,
+                                root_sig_contract);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
@@ -29343,6 +29375,12 @@ int32_t D3D12XboxCreateComputePipelineState(
                 PersistPsoBlob(dev, native_dev, library_digest, entry->native);
             }
         }
+        // Issue #746: the built state is recorded in the run's pipeline book,
+        // with the console compute shader blob it was built from, and the digest
+        // the book names it by is what a dispatch bind marks drawn.
+        entry->state_digest = library_digest;
+        RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
+                                    rs_it->second->lift_contract_digest);
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
         dev.pso_cache_key_of_digest[library_digest] = pso_key;
@@ -29420,6 +29458,17 @@ int32_t D3D12XboxDispatchCompute(
     if (pre_submit_reason != S_OK) {
         MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
+    }
+
+    // Issue #746: a dispatch bind is the compute state's use, so the state's
+    // digest joins the drawn hot set once the dispatch has passed validation.
+    // The device lock is already held, so the hot set takes its lock-free
+    // record directly and the residency tracker keeps its own lock.
+    if (pso_it->second->state_digest != 0) {
+        if (!ShimDrawnHotsetDirectory().empty()) {
+            ShimDrawnHotset().RecordComputeDispatch(pso_it->second->state_digest);
+        }
+        dev.pso_residency.MarkDrawn(pso_it->second->state_digest);
     }
 
     // Issue #96: the arena is made before this dispatch records anything, so a

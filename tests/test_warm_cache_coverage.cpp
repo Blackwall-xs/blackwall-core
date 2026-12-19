@@ -480,6 +480,91 @@ void DuplicateRecordsAreJudgedByBestStatus() {
     SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0x10ull);
 }
 
+// Issue #746: a compute pipeline state recorded in the pipeline book is covered
+// by the warm manifest and by the drawn hot set, one entry per distinct state.
+void ComputeStateIsCoveredByTheManifestAndTheHotSet() {
+    TempDirectory temp("bw-coverage-compute");
+    const std::string root = temp.path();
+    const std::vector<uint8_t> shader_a = {'c', 's', '-', 'b', 'y', 't', 'e', 's'};
+    const std::vector<uint8_t> shader_b = {'c', 's', '-', 'b', 'y', 't', 'e', 's', '2'};
+    SX_REQUIRE(RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, 512u, 0xfeedull));
+    // The same state recorded again is not appended twice.
+    SX_REQUIRE(!RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, 512u, 0xfeedull));
+    SX_REQUIRE(RecordComputePipelineBookEntry(root, 0xc002ull, shader_b, 768u, 0xfeedull));
+    SX_REQUIRE(!RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, 512u, 0xfeedull));
+
+    const std::string book_path =
+        (std::filesystem::path(root) / std::string(kPipelineBookFileName)).string();
+    const std::vector<PipelineBookEntry> book = ReadPipelineBook(book_path);
+    SX_REQUIRE(book.size() == 2u);
+    for (const PipelineBookEntry& entry : book) {
+        SX_REQUIRE(entry.kind == "compute");
+        SX_REQUIRE(entry.vs_blob.empty() && entry.ps_blob.empty());
+        SX_REQUIRE(!entry.cs_blob.empty());
+        SX_REQUIRE(entry.cs_digest != 0u);
+        SX_REQUIRE(entry.root_signature_digest == 0xfeedull);
+        SX_REQUIRE(std::filesystem::exists(std::filesystem::path(root) / entry.cs_blob));
+    }
+    SX_REQUIRE(book[0].key == 0xc001ull && book[0].shader_bytes == 512u);
+    SX_REQUIRE(book[1].key == 0xc002ull && book[1].shader_bytes == 768u);
+
+    SX_REQUIRE(BuildWarmManifest(root).ok);
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(root);
+    SX_REQUIRE(coverage.recorded_states == 2u);
+    SX_REQUIRE(coverage.hit_count == 2u);
+    SX_REQUIRE(coverage.miss_count == 0u);
+    SX_REQUIRE(coverage.coverage_pct == 100.0);
+
+    // A dispatch bind's digest in the drawn hot set is counted against the
+    // compute state's manifest record.
+    DrawnPsoHotset hotset;
+    hotset.RecordComputeDispatch(0xc001ull);
+    SX_REQUIRE(hotset.DrainIntoHotset().size() == 1u);
+    SX_REQUIRE(hotset.IsHot(0xc001ull));
+    const std::vector<HotsetEntry> drawn = {HotsetEntry{0xc001ull, false}};
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(coverage, drawn);
+    SX_REQUIRE(hotset_coverage.drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 1u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.coverage_pct == 100.0);
+
+    // A compute state whose blob is gone is a miss in both coverages.
+    SX_REQUIRE(std::filesystem::remove(std::filesystem::path(root) / book[1].cs_blob));
+    const WarmCacheCoverageReport missed = ComputeWarmCacheCoverage(root);
+    SX_REQUIRE(missed.recorded_states == 2u);
+    SX_REQUIRE(missed.hit_count == 1u);
+    SX_REQUIRE(missed.miss_count == 1u);
+    const std::vector<HotsetEntry> drawn_missing = {HotsetEntry{0xc002ull, false}};
+    const HotsetCoverageReport missing_coverage = ComputeHotsetCoverage(missed, drawn_missing);
+    SX_REQUIRE(missing_coverage.missing_drawn_states == 1u);
+    SX_REQUIRE(missing_coverage.covered_drawn_states == 0u);
+}
+
+// Issue #746: a graphics book line is the line it always was, with no compute
+// members, so an older reader keeps reading every graphics entry.
+void GraphicsBookLineCarriesNoComputeSlot() {
+    TempDirectory temp("bw-coverage-graphics-line");
+    const std::string path =
+        (std::filesystem::path(temp.path()) / std::string(kPipelineBookFileName)).string();
+    PipelineBookEntry entry;
+    entry.key = 0x6a11ull;
+    entry.kind = "graphics";
+    entry.vs_digest = 0x51ull;
+    entry.ps_digest = 0x52ull;
+    entry.vs_blob = ShaderBlobName(0x51ull);
+    entry.ps_blob = ShaderBlobName(0x52ull);
+    SX_REQUIRE(AppendPipelineBook(path, entry));
+    std::ifstream in(path, std::ios::binary);
+    const std::string line((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    SX_REQUIRE(line.find("\"kind\":\"graphics\"") != std::string::npos);
+    SX_REQUIRE(line.find("\",\"cs\":") == std::string::npos);
+    SX_REQUIRE(line.find("cs_blob") == std::string::npos);
+    const std::vector<PipelineBookEntry> book = ReadPipelineBook(path);
+    SX_REQUIRE(book.size() == 1u);
+    SX_REQUIRE(book[0].cs_digest == 0u && book[0].cs_blob.empty());
+}
+
 void HotsetFileReaderCountsUnparsedLines() {
     TempDirectory temp("bw-hotset-reader");
     const std::string path =
@@ -520,6 +605,8 @@ int main() {
     AbsentManifestLeavesDrawnUncovered();
     UncoveredHashListIsBounded();
     DuplicateRecordsAreJudgedByBestStatus();
+    ComputeStateIsCoveredByTheManifestAndTheHotSet();
+    GraphicsBookLineCarriesNoComputeSlot();
     HotsetFileReaderCountsUnparsedLines();
     std::cout << "[test_warm_cache_coverage] all checks passed\n";
     return 0;
