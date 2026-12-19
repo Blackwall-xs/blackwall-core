@@ -18,9 +18,14 @@ using blackwall::bench::AdapterMeasurement;
 using blackwall::bench::DefaultStage4Targets;
 using blackwall::bench::EvaluateStage4;
 using blackwall::bench::ParseStage4BudgetTier;
+using blackwall::bench::ParseStage4MemoryBand;
 using blackwall::bench::Stage4BudgetTier;
 using blackwall::bench::Stage4BudgetTierName;
 using blackwall::bench::Stage4BudgetTierTargets;
+using blackwall::bench::Stage4MemoryBand;
+using blackwall::bench::Stage4MemoryBandForDevice;
+using blackwall::bench::Stage4MemoryBandForMeasurement;
+using blackwall::bench::Stage4FailureText;
 using blackwall::bench::Stage4Target;
 using blackwall::bench::Stage4TierBudget;
 using blackwall::bench::Stage4TierBudgetFor;
@@ -569,6 +574,203 @@ void TestBudgetTierTravelsInBothReports() {
     SX_REQUIRE(!Contains(plain_text, "budget_tier:"));
 }
 
+void TestMemoryBandCeilingsComeFromTheBandPolicy() {
+    // Issue #755: the three cost ceilings of a tier come from the memory policy
+    // of the selected band, and no published VRAM selects no band.
+    const Stage4MemoryBand band = Stage4MemoryBandForDevice(16ull * 1024ull * 1024ull * 1024ull);
+    SX_REQUIRE(band.has_band);
+    SX_REQUIRE(band.band == blackwall::gpu::VramBand::k16GiBPlus);
+    SX_REQUIRE(!Stage4MemoryBandForDevice(0).has_band);
+
+    const blackwall::gpu::MemoryBudgetPolicy policy =
+        blackwall::gpu::MemoryBudgetPolicyForBand(band.band);
+    const Stage4TierBudget budget = Stage4TierBudgetFor(Stage4BudgetTier::Fps60, band);
+    SX_REQUIRE(budget.has_memory_band);
+    SX_REQUIRE(Near(budget.bytes_copied_per_frame, static_cast<double>(policy.limits.gpu_bytes)));
+    SX_REQUIRE(Near(budget.peak_rss_bytes, static_cast<double>(policy.limits.rss_bytes)));
+    SX_REQUIRE(Near(budget.peak_commit_bytes, static_cast<double>(policy.limits.commit_bytes)));
+
+    const Stage4Targets targets =
+        Stage4BudgetTierTargets("any-package", Stage4BudgetTier::Fps60, band);
+    SX_REQUIRE(targets.has_memory_band);
+    SX_REQUIRE(targets.memory_band == band.band);
+    SX_REQUIRE(targets.targets.size() == 10);
+    SX_REQUIRE(Contains(targets.source, "16gib-plus"));
+    const Stage4Target* copies = FindTarget(targets, Stage4Metric::BytesCopiedPerFrame);
+    const Stage4Target* rss = FindTarget(targets, Stage4Metric::PeakRssBytes);
+    const Stage4Target* commit = FindTarget(targets, Stage4Metric::PeakCommitBytes);
+    SX_REQUIRE(copies != nullptr &&
+               Near(copies->value, static_cast<double>(policy.limits.gpu_bytes)));
+    SX_REQUIRE(rss != nullptr && Near(rss->value, static_cast<double>(policy.limits.rss_bytes)));
+    SX_REQUIRE(commit != nullptr &&
+               Near(commit->value, static_cast<double>(policy.limits.commit_bytes)));
+
+    // A second band moves all three ceilings: the policy is per band.
+    const Stage4MemoryBand low = Stage4MemoryBandForDevice(1ull * 1024ull * 1024ull * 1024ull);
+    SX_REQUIRE(low.has_band && low.band == blackwall::gpu::VramBand::kUnder4GiB);
+    const Stage4Targets low_targets =
+        Stage4BudgetTierTargets("any-package", Stage4BudgetTier::Fps60, low);
+    SX_REQUIRE(FindTarget(low_targets, Stage4Metric::PeakRssBytes)->value <
+               FindTarget(targets, Stage4Metric::PeakRssBytes)->value);
+    SX_REQUIRE(FindTarget(low_targets, Stage4Metric::PeakCommitBytes)->value <
+               FindTarget(targets, Stage4Metric::PeakCommitBytes)->value);
+    SX_REQUIRE(FindTarget(low_targets, Stage4Metric::BytesCopiedPerFrame)->value <
+               FindTarget(targets, Stage4Metric::BytesCopiedPerFrame)->value);
+}
+
+void TestTierWithoutBandMeasuresTheThreeRows() {
+    // A tier with no band still measures the three cost rows and invents no
+    // ceiling for them.
+    const Stage4Targets targets = Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps30);
+    SX_REQUIRE(!targets.has_memory_band);
+    SX_REQUIRE(targets.targets.size() == 7);
+    const Stage4TierBudget budget = Stage4TierBudgetFor(Stage4BudgetTier::Fps30);
+    SX_REQUIRE(!budget.has_memory_band);
+    SX_REQUIRE(budget.bytes_copied_per_frame == 0.0 && budget.peak_rss_bytes == 0.0 &&
+               budget.peak_commit_bytes == 0.0);
+
+    TitleMeasurement run = MeasurementAt(32.0, 49.0, 65.0);
+    const Stage4Verdict verdict = EvaluateStage4(run, targets, true);
+    SX_REQUIRE(verdict.memory_band.empty());
+    for (const Stage4Metric metric : {Stage4Metric::BytesCopiedPerFrame,
+                                      Stage4Metric::PeakRssBytes,
+                                      Stage4Metric::PeakCommitBytes}) {
+        const Stage4MetricResult* row = FindMetric(verdict, metric);
+        SX_REQUIRE(row != nullptr && row->measured && !row->has_target);
+    }
+    SX_REQUIRE(verdict.targets_met);
+}
+
+void TestMemoryBandSelection() {
+    const Stage4MemoryBand option =
+        Stage4MemoryBandForDevice(16ull * 1024ull * 1024ull * 1024ull);
+    // No adapter publishes VRAM: the documented band option, or no band when
+    // the caller named none.
+    TitleMeasurement none = CompleteMeasurement("some-title");
+    none.adapters[0].dedicated_video_memory = 0;
+    SX_REQUIRE(!Stage4MemoryBandForMeasurement(none, Stage4MemoryBand{}).has_band);
+    const Stage4MemoryBand from_option = Stage4MemoryBandForMeasurement(none, option);
+    SX_REQUIRE(from_option.has_band);
+    SX_REQUIRE(from_option.band == blackwall::gpu::VramBand::k16GiBPlus);
+
+    // An adapter that publishes dedicated VRAM selects its own band, and the
+    // narrowest adapter decides when the report covers several.
+    none.adapters[0].dedicated_video_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    const Stage4MemoryBand from_adapter = Stage4MemoryBandForMeasurement(none, option);
+    SX_REQUIRE(from_adapter.has_band);
+    SX_REQUIRE(from_adapter.band == blackwall::gpu::VramBand::k6To10GiB);
+    none.adapters.push_back(CompleteAdapter("small card", 200.0));
+    none.adapters[1].dedicated_video_memory = 4ull * 1024ull * 1024ull * 1024ull;
+    const Stage4MemoryBand narrowest = Stage4MemoryBandForMeasurement(none, option);
+    SX_REQUIRE(narrowest.has_band);
+    SX_REQUIRE(narrowest.band == blackwall::gpu::VramBand::k4To6GiB);
+}
+
+void TestParseMemoryBand() {
+    const char* names[] = {"under-4gib", "4to6gib", "6to10gib", "10to16gib", "16gib-plus"};
+    for (const char* name : names) {
+        Stage4MemoryBand band{};
+        SX_REQUIRE(ParseStage4MemoryBand(name, band).ok());
+        SX_REQUIRE(band.has_band);
+        SX_REQUIRE(std::string(blackwall::gpu::VramBandName(band.band)) == name);
+    }
+    const char* refused[] = {"", "16gib", "16GiB-plus", "under4gib", "unknown"};
+    for (const char* text : refused) {
+        Stage4MemoryBand kept = Stage4MemoryBandForDevice(1ull * 1024ull * 1024ull * 1024ull);
+        const Status status = ParseStage4MemoryBand(text, kept);
+        SX_REQUIRE(status.code == StatusCode::InvalidArgument);
+        SX_REQUIRE(Contains(status.message, text));
+        SX_REQUIRE(Contains(status.message, "16gib-plus"));
+        SX_REQUIRE(kept.has_band);
+        SX_REQUIRE(kept.band == blackwall::gpu::VramBand::kUnder4GiB);
+    }
+}
+
+void TestMemoryBandFailFlipsTargetsMet() {
+    // 8 GiB of dedicated VRAM selects the 6to10gib band: RSS 4 GiB, commit
+    // 6 GiB, tracked GPU 4 GiB.
+    const Stage4MemoryBand band = Stage4MemoryBandForDevice(8ull * 1024ull * 1024ull * 1024ull);
+    const Stage4Targets targets =
+        Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps60, band);
+    TitleMeasurement run = MeasurementAt(16.0, 24.0, 32.0);
+    run.adapters[0].dedicated_video_memory = 8ull * 1024ull * 1024ull * 1024ull;
+    run.adapters[0].memory.tracked_gpu_bytes = 1ull * 1024ull * 1024ull * 1024ull;
+    run.adapters[0].memory.peak_tracked_gpu_bytes = 1ull * 1024ull * 1024ull * 1024ull;
+
+    const Stage4Verdict passing = EvaluateStage4(run, targets, true);
+    SX_REQUIRE(passing.has_memory_budget);
+    SX_REQUIRE(passing.memory_budget.overall == blackwall::gpu::MemoryBudgetStatus::kPass);
+    SX_REQUIRE(passing.memory_band == "6to10gib");
+    SX_REQUIRE(passing.targets_met);
+    SX_REQUIRE(Stage4Passed(passing));
+    const Stage4MetricResult* copies = FindMetric(passing, Stage4Metric::BytesCopiedPerFrame);
+    SX_REQUIRE(copies != nullptr && copies->has_target && copies->target_met);
+    SX_REQUIRE(Near(copies->target, static_cast<double>(4ull * blackwall::gpu::kMemoryBudgetGiB)));
+    SX_REQUIRE(FindMetric(passing, Stage4Metric::PeakRssBytes)->target_met);
+    SX_REQUIRE(FindMetric(passing, Stage4Metric::PeakCommitBytes)->target_met);
+
+    // A tracked GPU allocation above the band's GPU ceiling fails the band
+    // while every metric row stays inside its ceiling: the targets gate cannot
+    // be met, because the memory band status is a gate input.
+    run.adapters[0].memory.peak_tracked_gpu_bytes = 5ull * blackwall::gpu::kMemoryBudgetGiB;
+    const Stage4Verdict failed = EvaluateStage4(run, targets, true);
+    SX_REQUIRE(failed.memory_budget.overall == blackwall::gpu::MemoryBudgetStatus::kFail);
+    SX_REQUIRE(failed.memory_budget.gpu == blackwall::gpu::MemoryBudgetStatus::kFail);
+    SX_REQUIRE(!failed.targets_met);
+    SX_REQUIRE(!Stage4Passed(failed));
+    SX_REQUIRE(Contains(failed.summary, "memory band 6to10gib status is fail (gpu)"));
+    for (const Stage4MetricResult& row : failed.metrics) {
+        SX_REQUIRE(!row.has_target || row.target_met);
+    }
+    SX_REQUIRE(Contains(Stage4FailureText(failed),
+                        "memory_budget: band 6to10gib status fail (gpu)"));
+
+    // Reported and not enforced: targets_met is still false and the run passes
+    // because the caller did not ask for the thresholds to count.
+    const Stage4Verdict reported = EvaluateStage4(run, targets, false);
+    SX_REQUIRE(!reported.targets_met);
+    SX_REQUIRE(Stage4Passed(reported));
+    SX_REQUIRE(Contains(reported.summary, "not enforced on this run"));
+}
+
+void TestBandOptionGovernsUnpublishedVram() {
+    // A host that publishes no dedicated VRAM is judged at the band option:
+    // the option supplies both the three ceilings and the band the memory
+    // budget status is evaluated at.
+    const Stage4MemoryBand high =
+        Stage4MemoryBandForDevice(16ull * 1024ull * 1024ull * 1024ull);
+    const Stage4MemoryBand low =
+        Stage4MemoryBandForDevice(1ull * 1024ull * 1024ull * 1024ull);
+    const Stage4Targets high_targets =
+        Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps60, high);
+    const Stage4Targets low_targets =
+        Stage4BudgetTierTargets("some-title", Stage4BudgetTier::Fps60, low);
+
+    TitleMeasurement run = MeasurementAt(16.0, 24.0, 32.0);
+    run.adapters[0].dedicated_video_memory = 0;
+    // 5 GiB peak RSS is inside the 16gib-plus RSS ceiling (8 GiB) and above
+    // the under-4gib one (2 GiB).
+    run.adapters[0].memory.rss_bytes = 5ull * blackwall::gpu::kMemoryBudgetGiB;
+    run.adapters[0].memory.peak_rss_bytes = 5ull * blackwall::gpu::kMemoryBudgetGiB;
+
+    const Stage4Verdict at_high = EvaluateStage4(run, high_targets, true);
+    SX_REQUIRE(at_high.memory_budget.band == blackwall::gpu::VramBand::k16GiBPlus);
+    SX_REQUIRE(at_high.memory_budget.overall == blackwall::gpu::MemoryBudgetStatus::kPass);
+    SX_REQUIRE(at_high.memory_band == "16gib-plus");
+    SX_REQUIRE(FindMetric(at_high, Stage4Metric::PeakRssBytes)->target_met);
+    SX_REQUIRE(at_high.targets_met);
+    SX_REQUIRE(Stage4Passed(at_high));
+
+    const Stage4Verdict at_low = EvaluateStage4(run, low_targets, true);
+    SX_REQUIRE(at_low.memory_budget.band == blackwall::gpu::VramBand::kUnder4GiB);
+    SX_REQUIRE(at_low.memory_budget.rss == blackwall::gpu::MemoryBudgetStatus::kFail);
+    SX_REQUIRE(at_low.memory_band == "under-4gib");
+    SX_REQUIRE(!FindMetric(at_low, Stage4Metric::PeakRssBytes)->target_met);
+    SX_REQUIRE(!at_low.targets_met);
+    SX_REQUIRE(!Stage4Passed(at_low));
+    SX_REQUIRE(Contains(at_low.summary, "memory band under-4gib status is fail (rss)"));
+}
+
 }  // namespace
 
 int main() {
@@ -590,6 +792,12 @@ int main() {
     TestBudgetTierThresholdPassAndFail();
     TestBudgetTierDoesNotNeedTheSyntheticLadder();
     TestBudgetTierTravelsInBothReports();
+    TestMemoryBandCeilingsComeFromTheBandPolicy();
+    TestTierWithoutBandMeasuresTheThreeRows();
+    TestMemoryBandSelection();
+    TestParseMemoryBand();
+    TestMemoryBandFailFlipsTargetsMet();
+    TestBandOptionGovernsUnpublishedVram();
     std::printf("test_bench_targets: all checks passed\n");
     return 0;
 }

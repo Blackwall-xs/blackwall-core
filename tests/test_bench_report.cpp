@@ -17,6 +17,10 @@ using blackwall::bench::AdapterComparison;
 using blackwall::bench::AdapterComparisonValue;
 using blackwall::bench::AdapterMeasurement;
 using blackwall::bench::CompareAdapters;
+using blackwall::bench::EvaluateStage4;
+using blackwall::bench::Stage4BudgetTier;
+using blackwall::bench::Stage4BudgetTierTargets;
+using blackwall::bench::Stage4MemoryBandForDevice;
 using blackwall::bench::TitleMeasurement;
 using blackwall::bench::WriteTitleJson;
 using blackwall::bench::WriteTitleText;
@@ -242,6 +246,113 @@ void TestTextReportOmitsEmptySections() {
     SX_REQUIRE(Contains(text, "no discrete adapter"));
 }
 
+// An adapter row with a reading of every Stage 4 metric, published dedicated
+// VRAM and a fixed tracked GPU peak, for the band-ceiling report checks.
+AdapterMeasurement BandAdapter(uint64_t dedicated_vram_bytes, uint64_t peak_tracked_gpu_bytes) {
+    AdapterMeasurement adapter = MakeAdapter(XMemAdapterClass::Discrete, "dGPU");
+    adapter.dedicated_video_memory = dedicated_vram_bytes;
+    adapter.rendered.frames = 100;
+    adapter.rendered.fps = 60.0;
+    adapter.presented.frames = 100;
+    adapter.presented.fps = 60.0;
+    adapter.frame_time.mean_ms = 10.0;
+    adapter.frame_time.p95_ms = 12.0;
+    adapter.frame_time.p99_ms = 14.0;
+    adapter.memory.measured = true;
+    adapter.memory.samples = 100;
+    adapter.memory.rss_bytes = 100ull * 1024ull * 1024ull;
+    adapter.memory.peak_rss_bytes = 100ull * 1024ull * 1024ull;
+    adapter.memory.commit_bytes = 120ull * 1024ull * 1024ull;
+    adapter.memory.peak_commit_bytes = 120ull * 1024ull * 1024ull;
+    adapter.memory.peak_tracked_gpu_bytes = peak_tracked_gpu_bytes;
+    adapter.copies.frames = 100;
+    adapter.copies.bytes_per_frame_mean = 1024ull * 1024ull;
+    blackwall::bench::ResolutionRungMeasurement rung{};
+    rung.internal = blackwall::bench::Resolution{1280, 720};
+    rung.output = blackwall::bench::Resolution{1920, 1080};
+    rung.cache_mode = "warm";
+    rung.frame_time.frames = 100;
+    rung.frame_time.mean_ms = 10.0;
+    rung.frame_time.p95_ms = 12.0;
+    rung.frame_time.p99_ms = 14.0;
+    rung.rendered.frames = 100;
+    rung.rendered.fps = 60.0;
+    rung.presented.frames = 100;
+    rung.presented.fps = 60.0;
+    adapter.rungs.push_back(rung);
+    return adapter;
+}
+
+void TestReportCarriesTheMemoryBandCeilings() {
+    // Issue #755: an 8 GiB adapter selects the 6to10gib band, and the report's
+    // metrics rows carry that band's three cost ceilings.
+    TitleMeasurement measurement{};
+    measurement.title_id = "some-package";
+    measurement.build = "blackwall test (release)";
+    measurement.host = "test host";
+    measurement.arms = {"frame-loop"};
+    measurement.adapters.push_back(
+        BandAdapter(8ull * 1024ull * 1024ull * 1024ull, 1ull * 1024ull * 1024ull * 1024ull));
+
+    const auto band = Stage4MemoryBandForDevice(measurement.adapters[0].dedicated_video_memory);
+    const auto targets = Stage4BudgetTierTargets("some-package", Stage4BudgetTier::Fps60, band);
+    measurement.stage4 = EvaluateStage4(measurement, targets, true);
+    SX_REQUIRE(measurement.stage4.memory_band == "6to10gib");
+    SX_REQUIRE(measurement.stage4.targets_met);
+
+    std::string json;
+    SX_REQUIRE(WriteTitleJson(measurement, json).ok());
+    SX_REQUIRE(Contains(json, "\"memory_band\": \"6to10gib\""));
+    SX_REQUIRE(Contains(json, "\"metric\": \"peak_rss_bytes\""));
+    // 6to10gib: copies (tracked GPU ceiling) 4 GiB, peak RSS 4 GiB, peak
+    // commit 6 GiB, written into the metrics rows as their targets.
+    SX_REQUIRE(Contains(json, "\"target\": 4294967296.000"));
+    SX_REQUIRE(Contains(json, "\"target\": 6442450944.000"));
+    SX_REQUIRE(Contains(json, "\"targets_met\": true"));
+
+    std::string text;
+    SX_REQUIRE(WriteTitleText(measurement, text).ok());
+    SX_REQUIRE(Contains(text, "memory_band: 6to10gib"));
+    SX_REQUIRE(Contains(text, "4096 MiB"));
+    SX_REQUIRE(Contains(text, "verdict: PASS"));
+
+    // A tracked GPU peak above the band's GPU ceiling fails the band: the
+    // report says targets_met false while every metric row is still met.
+    measurement.adapters[0].memory.peak_tracked_gpu_bytes = 5ull * 1024ull * 1024ull * 1024ull;
+    measurement.stage4 = EvaluateStage4(measurement, targets, true);
+    SX_REQUIRE(!measurement.stage4.targets_met);
+    SX_REQUIRE(Contains(measurement.stage4.summary, "memory band 6to10gib status is fail"));
+    std::string failed_json;
+    SX_REQUIRE(WriteTitleJson(measurement, failed_json).ok());
+    SX_REQUIRE(Contains(failed_json, "\"targets_met\": false"));
+    SX_REQUIRE(Contains(failed_json, "\"status\": \"fail\""));
+    std::string failed_text;
+    SX_REQUIRE(WriteTitleText(measurement, failed_text).ok());
+    SX_REQUIRE(Contains(failed_text, "verdict: FAIL"));
+    SX_REQUIRE(Contains(failed_text, "memory band 6to10gib status is fail"));
+
+    // A tier with no band writes an empty memory_band and no memory ceiling.
+    // The same run judged against the two-argument tier keeps the three rows
+    // measured and unthresholded.
+    TitleMeasurement plain{};
+    plain.title_id = "some-package";
+    plain.build = "blackwall test (release)";
+    plain.host = "test host";
+    plain.arms = {"frame-loop"};
+    plain.adapters.push_back(
+        BandAdapter(8ull * 1024ull * 1024ull * 1024ull, 1ull * 1024ull * 1024ull * 1024ull));
+    plain.stage4 = EvaluateStage4(
+        plain, Stage4BudgetTierTargets("some-package", Stage4BudgetTier::Fps60), true);
+    SX_REQUIRE(plain.stage4.memory_band.empty());
+    std::string plain_json;
+    SX_REQUIRE(WriteTitleJson(plain, plain_json).ok());
+    SX_REQUIRE(Contains(plain_json, "\"memory_band\": \"\""));
+    SX_REQUIRE(!Contains(plain_json, "\"target\": 4294967296.000"));
+    std::string plain_text;
+    SX_REQUIRE(WriteTitleText(plain, plain_text).ok());
+    SX_REQUIRE(!Contains(plain_text, "memory_band:"));
+}
+
 }  // namespace
 
 int main() {
@@ -256,6 +367,7 @@ int main() {
     TestReportRefusals();
     TestTextReport();
     TestTextReportOmitsEmptySections();
+    TestReportCarriesTheMemoryBandCeilings();
     std::printf("test_bench_report: all checks passed\n");
     return 0;
 }
