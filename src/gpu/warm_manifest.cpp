@@ -547,6 +547,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_EVIDENCE_TIER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FCAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_FRAME_EVENT_PACING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG_GPU_US", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_FRAME_LOG_PATH", WarmEnvCacheClass::kRuntimeOnly},

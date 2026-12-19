@@ -343,6 +343,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_EVIDENCE_TIER", "enum"},
     {"BLACKWALL_FCAP", "int"},
     {"BLACKWALL_FENCE_WAIT_TIMEOUT_MS", "uint"},
+    {"BLACKWALL_FRAME_EVENT_PACING", "bool"},
     {"BLACKWALL_FRAME_LOG", "bool"},
     {"BLACKWALL_FRAME_LOG_GPU_US", "bool"},
     {"BLACKWALL_FRAME_LOG_PATH", "path"},

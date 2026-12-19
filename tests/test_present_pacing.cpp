@@ -17,6 +17,7 @@
 namespace {
 
 using blackwall::gpu::AveragePresentLatencyUs;
+using blackwall::gpu::FrameWaitResult;
 using blackwall::gpu::PacingConfig;
 using blackwall::gpu::PacingMode;
 using blackwall::gpu::PacingPath;
@@ -604,6 +605,131 @@ void TestPercentileHysteresis() {
     std::printf("[test_present_pacing] percentile hysteresis and the fixed interval hold\n");
 }
 
+// ---------------------------------------------------------------------------
+// Issue #762: the interval period and flags round-trip into the pacer config,
+// and the scheduled frame event carries its handle, kind, offset and flags.
+// ---------------------------------------------------------------------------
+void TestFrameEventConfigRoundTrip() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.max_latency_intervals = 3;
+    config.interval_flags = 0x5u;
+    config.refresh_hz = 60;
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+    SX_REQUIRE(pacer.Config().interval_us == static_cast<uint32_t>(kInterval));
+    SX_REQUIRE(pacer.Config().max_latency_intervals == 3u);
+    SX_REQUIRE(pacer.Config().interval_flags == 0x5u);
+
+    pacer.ScheduleFrameEvent(1u, 2500u, 0x1234u, 0x7u);
+    const auto& event = pacer.FrameEvent();
+    SX_REQUIRE(event.armed);
+    SX_REQUIRE(event.event_kind == 1u);
+    SX_REQUIRE(event.offset_us == 2500u);
+    SX_REQUIRE(event.event_handle == 0x1234u);
+    SX_REQUIRE(event.flags == 0x7u);
+    std::printf("[test_present_pacing] frame interval period, flags and event schedule round-trip\n");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #762: a synthetic loop of frame-event waits and presents paces at the
+// configured interval without waiting past the slot.
+// ---------------------------------------------------------------------------
+void TestFrameEventWaitPresentLoop() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+
+    constexpr int kFrames = 12;
+    for (int i = 0; i < kFrames; ++i) {
+        PacingPath path = PacingPath::Unpaced;
+        SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+        SX_REQUIRE(path == PacingPath::SoftwareTimer);
+        pacer.EndFrame(true);
+    }
+    const PacingTelemetry telemetry = pacer.Snapshot();
+    SX_REQUIRE(telemetry.frames_presented == static_cast<uint64_t>(kFrames));
+    SX_REQUIRE(telemetry.software_waits == static_cast<uint64_t>(kFrames - 1));
+    SX_REQUIRE(telemetry.missed_frames == 0u);
+    SX_REQUIRE(telemetry.late_frames == 0u);
+    SX_REQUIRE(host.now_us == static_cast<int64_t>(kFrames - 1) * kInterval);
+    SX_REQUIRE(host.spin_deadlines.size() == static_cast<size_t>(kFrames - 1));
+    for (size_t i = 0; i < host.spin_deadlines.size(); ++i) {
+        SX_REQUIRE(host.spin_deadlines[i] == static_cast<int64_t>(i + 1) * kInterval);
+        SX_REQUIRE(host.spin_deadlines[i] <= host.now_us);
+    }
+    std::printf("[test_present_pacing] wait+present loop paces one slot per interval\n");
+}
+
+// ---------------------------------------------------------------------------
+// Issue #762: a scheduled event fires the configured offset after the origin,
+// and a wait whose timeout is shorter than the slot returns TimedOut without
+// advancing the schedule, the telemetry or the event signal.
+// ---------------------------------------------------------------------------
+void TestFrameEventOffsetAndTimeout() {
+    FakeHost host;
+    PacingConfig config{};
+    config.interval_us = static_cast<uint32_t>(kInterval);
+    config.mode = PacingMode::Even;
+    PresentPacer pacer = host.MakePacer(config);
+
+    int signals = 0;
+    uintptr_t signaled_handle = 0;
+    int64_t signaled_at = -1;
+    pacer.SetFrameEventSignal([&](uintptr_t handle) {
+        ++signals;
+        signaled_handle = handle;
+        signaled_at = host.now_us;
+    });
+    constexpr uint64_t kOffsetUs = 3000;
+    pacer.ScheduleFrameEvent(0u, kOffsetUs, 0xE1u, 0u);
+
+    PacingPath path = PacingPath::Unpaced;
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+    SX_REQUIRE(signals == 1);
+    SX_REQUIRE(signaled_handle == 0xE1u);
+    SX_REQUIRE(signaled_at == static_cast<int64_t>(kOffsetUs));
+    SX_REQUIRE(host.now_us == static_cast<int64_t>(kOffsetUs));
+    SX_REQUIRE(pacer.OriginUs() == 0);
+    pacer.EndFrame(true);
+
+    const PacingTelemetry before_timeout = pacer.Snapshot();
+    const int64_t before_deadline = host.now_us;
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(5u, &path) == FrameWaitResult::TimedOut);
+    SX_REQUIRE(host.now_us == before_deadline + 5000);
+    SX_REQUIRE(signals == 1);
+    const PacingTelemetry after_timeout = pacer.Snapshot();
+    SX_REQUIRE(after_timeout.frames_presented == before_timeout.frames_presented);
+    SX_REQUIRE(after_timeout.software_waits == before_timeout.software_waits);
+    SX_REQUIRE(after_timeout.missed_frames == before_timeout.missed_frames);
+    SX_REQUIRE(after_timeout.late_frames == before_timeout.late_frames);
+    SX_REQUIRE(after_timeout.timed_out_frames == before_timeout.timed_out_frames);
+
+    // A zero timeout before the slot is also a timeout and does not wait or
+    // move the clock.
+    const int64_t zero_start = host.now_us;
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0u, &path) == FrameWaitResult::TimedOut);
+    SX_REQUIRE(host.now_us == zero_start);
+    SX_REQUIRE(signals == 1);
+
+    // The next infinite wait still takes the original slot one interval after
+    // the origin, and the scheduled event fires its offset after that slot.
+    SX_REQUIRE(pacer.BeginFrameWithTimeout(0xFFFFFFFFu, &path) == FrameWaitResult::SlotOpened);
+    SX_REQUIRE(pacer.LastSlotUs() == kInterval);
+    SX_REQUIRE(signals == 2);
+    SX_REQUIRE(signaled_at == kInterval + static_cast<int64_t>(kOffsetUs));
+    pacer.EndFrame(true);
+    const PacingTelemetry final_stats = pacer.Snapshot();
+    SX_REQUIRE(final_stats.frames_presented == 2u);
+    SX_REQUIRE(final_stats.software_waits == 1u);
+    SX_REQUIRE(final_stats.missed_frames == 0u);
+    SX_REQUIRE(final_stats.late_frames == 0u);
+    std::printf("[test_present_pacing] scheduled event fires at its offset and a short wait times out\n");
+}
+
 }  // namespace
 
 int main() {
@@ -620,6 +746,9 @@ int main() {
     TestAccumulatedWakeErrorDoesNotDrift();
     TestTimeoutExclusion();
     TestPercentileHysteresis();
+    TestFrameEventConfigRoundTrip();
+    TestFrameEventWaitPresentLoop();
+    TestFrameEventOffsetAndTimeout();
     std::printf("[test_present_pacing] OK\n");
     return 0;
 }
