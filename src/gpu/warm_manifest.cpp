@@ -643,6 +643,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_SHADER_HEAP_LIMIT_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADER_OVERRIDE_DIR", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADOW_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SKIP_BINK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SMART_ADAPTER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SPILL_ARENA", WarmEnvCacheClass::kRuntimeOnly},
