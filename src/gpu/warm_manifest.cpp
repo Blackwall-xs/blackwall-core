@@ -529,6 +529,8 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_D3D12X_EXTENDED_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D12X_FORMAT_PARITY", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_D3D12X_TRANSLATE", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #763: the shim recording path reads this once per process; the
+        // recording is runtime only, so it invalidates no cached translation.
         {"BLACKWALL_DEFERRED_CMD_LISTS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #531 folds the probed view-heap limit into the lift cache key, so
         // changing this switch invalidates cached translations.
@@ -607,7 +609,6 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // compile; it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
-        {"BLACKWALL_PIPELINE_WARMUP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WORKERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_EVENTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_TIMING", WarmEnvCacheClass::kRuntimeOnly},

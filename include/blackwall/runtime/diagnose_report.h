@@ -18,6 +18,7 @@
 // guest offset: the ranges and classes come from the lines the runner itself
 // wrote.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -36,6 +37,20 @@ struct DiagnoseOptions {
     unsigned sample_interval_ms = 1000;
     unsigned frames = 1;
     bool prefer_warp = false;
+    // Issue #769: the boot's own launch flags, passed through to the bounded
+    // boot. All unset by default, so a run without them is unchanged.
+    bool safe_mode = false;
+    std::string profile_path;
+    std::string package_drive;
+};
+
+// Issue #769: the launch flags the bounded boot ran with, resolved from the
+// command line. Defaults mean no flag was given and the boot is unchanged.
+struct BootFlags {
+    bool safe_mode = false;
+    std::string profile;        // title profile path, empty when unset
+    std::string package_drive;  // one uppercase letter A-Z, empty when unset
+    unsigned frames = 1;
 };
 
 // The bounded boot's own outcome, as the runner observed it. It is the shared
@@ -58,6 +73,44 @@ struct ArtifactSummary {
 // diagnose document. `present` is true only when the text parsed as a
 // `blackwall.crash-evidence/1` object; a malformed or missing record folds
 // nothing and never fails the report.
+// Issue #766: one entry of the evidence record's `av_trace` object, the tail
+// of the AV trace ring the fault path copied: the call token (`api`), its short
+// detail and the result it returned.
+struct AvTraceEvidenceEntry {
+    uint64_t seq = 0;
+    std::string api;
+    std::string detail;
+    std::string result;
+};
+
+// The evidence record's `av_trace` object. `present` is true only when the
+// record carried an object; an older record without the member keeps the
+// diagnose output unchanged. `entries` is bounded to `kCrashEvidenceAvTraceMax`.
+struct AvTraceEvidence {
+    bool present = false;
+    bool enabled = false;
+    bool readable = true;
+    uint64_t recorded = 0;
+    std::vector<AvTraceEvidenceEntry> entries;
+};
+
+// The evidence record's `dred` object: the deep capture switch and whether a
+// device creation asked the runtime for the capture.
+struct DredEvidence {
+    bool present = false;
+    bool armed = false;
+    bool capture_requested = false;
+    bool readable = true;
+    bool settings = false;
+    bool settings1 = false;
+    bool auto_breadcrumbs = false;
+    bool page_fault = false;
+    bool breadcrumb_context = false;
+};
+
+// The number of `av_trace` entries a diagnose report keeps from one record.
+inline constexpr size_t kCrashEvidenceAvTraceMax = 16;
+
 struct CrashEvidenceInfo {
     bool present = false;
     std::string schema;
@@ -70,6 +123,8 @@ struct CrashEvidenceInfo {
     bool dump_written = false;
     std::vector<std::string> frames;
     std::vector<std::string> switches;
+    AvTraceEvidence av_trace;
+    DredEvidence dred;
 };
 
 // One stub thunk that ran, keyed by `dll!symbol`, with its highest hit count.
@@ -137,6 +192,9 @@ struct Finding {
 
 struct DiagnoseReport {
     std::string package;
+    // Issue #769: the launch flags the bounded boot ran with, emitted as a
+    // `boot_flags` object in JSON and on the Markdown header.
+    BootFlags boot_flags;
     BootOutcome boot;
     // Issue #617: the boot's exit class from the bounded outcome's exit code
     // (`clean`, `guest-fault`, ..., `stall`); a frame-stall exit names `stall`
@@ -172,6 +230,17 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                                    const BootOutcome& outcome,
                                    const ArtifactSummary& artifacts);
 
+// Issue #769: appends the launch flags a bounded boot may carry (safe mode,
+// title profile, package drive) to an argument list that already ends with the
+// frame budget. Absent flags append nothing, so the list is unchanged.
+void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
+                           const std::string& package_drive,
+                           std::vector<std::string>* args);
+
+// Issue #769: the bounded boot's argument list (after the executable) for one
+// diagnose run, including the launch flags the options set.
+std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options);
+
 // The report as one JSON document (no trailing newline).
 std::string FormatDiagnoseJson(const DiagnoseReport& report);
 
@@ -180,9 +249,10 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report);
 std::string FormatDiagnoseMarkdown(const DiagnoseReport& report);
 
 // The command: `blackwall diagnose <package> [--timeout S] [--out DIR]
-// [--warp] [--sample-ms N] [--frames N]`. Runs the bounded headless boot with
-// the forensics armed, aggregates what it left, and writes the two reports and
-// the artifacts. Answers the process exit code.
+// [--warp] [--sample-ms N] [--frames N] [--safe-mode] [--profile PATH]
+// [--package-drive LETTER]`. Runs the bounded headless boot with the forensics
+// armed, aggregates what it left, and writes the two reports and the artifacts.
+// Answers the process exit code.
 int RunDiagnoseCommand(int argc, char** argv);
 
 }  // namespace blackwall::diagnose

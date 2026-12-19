@@ -3,6 +3,8 @@
 
 #include "blackwall/runtime/bounded_boot.h"
 
+#include "blackwall/runtime/virtual_drive.h"
+
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -233,6 +235,12 @@ BoundedBootOutcome RunBoundedBoot(const BoundedBootRequest& request) {
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     CloseHandle(log);
+    // A child killed at the timeout (or one that died abnormally) cannot
+    // release its own DOS package drive mapping, so reclaim any mapping left
+    // behind by a dead Blackwall process.
+    for (char letter = 'A'; letter <= 'Z'; ++letter) {
+        (void)vfs::RecoverStaleDrive(letter);
+    }
     restore();
 #else
     (void)request.label;

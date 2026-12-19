@@ -840,6 +840,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         (void)frame_stall_thread_guard;
         if (frame_stall_config.Enabled()) {
             frame_stall_watchdog.SetExitHook([&]() {
+                // The watchdog exits through TerminateProcess, which runs no
+                // scope guard, atexit handler or exception filter, so release
+                // the package drive mapping before the process is terminated.
+                vfs::UnmapPackageDrive();
                 // Issue #617 review: never query D3D12XboxGetPresentPacingStats
                 // from the exit hook. It takes the shim's PresentPacingState
                 // mutex, which the stalled presenter thread holds across its

@@ -3,6 +3,7 @@
 
 #define _CRT_SECURE_NO_WARNINGS
 
+#include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
 
@@ -454,6 +455,40 @@ bool WriteCrashEvidence(EXCEPTION_POINTERS* info, const char* phase, const char*
         out.Escaped(field);
     }
     out.Raw("}");
+
+    // Issue #766: the last shim results the AV trace ring holds (bounded to its
+    // last 16 entries) and the DRED capture state, each read through a fixed
+    // snapshot that allocates nothing and never waits on a held lock.
+    AvTraceFixedSnapshot av_trace;
+    ReadAvTraceFixed(&av_trace);
+    out.Format(",\"av_trace\":{\"enabled\":%s,\"readable\":%s,\"recorded\":%llu,\"count\":%u,"
+               "\"entries\":[",
+               av_trace.enabled ? "true" : "false", av_trace.readable ? "true" : "false",
+               static_cast<unsigned long long>(av_trace.recorded),
+               static_cast<unsigned>(av_trace.count));
+    for (uint32_t i = 0; i < av_trace.count; ++i) {
+        const AvTraceFixedEntry& entry = av_trace.entries[i];
+        if (i != 0) out.Raw(",");
+        out.Format("{\"seq\":%llu,\"api\":", static_cast<unsigned long long>(entry.seq));
+        FieldText(entry.api, field, sizeof(field));
+        out.Escaped(field);
+        out.Raw(",\"detail\":");
+        FieldText(entry.detail, field, sizeof(field));
+        out.Escaped(field);
+        out.Format(",\"result\":\"0x%llx\"}", static_cast<unsigned long long>(entry.result));
+    }
+    out.Raw("]}");
+
+    gpu::DredCaptureStateFixed dred;
+    ReadDredCaptureStateFixed(&dred);
+    out.Format(",\"dred\":{\"armed\":%s,\"capture_requested\":%s,\"readable\":%s,"
+               "\"settings\":%s,\"settings1\":%s,\"auto_breadcrumbs\":%s,\"page_fault\":%s,"
+               "\"breadcrumb_context\":%s}",
+               dred.armed ? "true" : "false", dred.capture_requested ? "true" : "false",
+               dred.readable ? "true" : "false", dred.settings ? "true" : "false",
+               dred.settings1 ? "true" : "false", dred.auto_breadcrumbs ? "true" : "false",
+               dred.page_fault ? "true" : "false",
+               dred.breadcrumb_context ? "true" : "false");
 
     out.Raw(",\"switches\":[");
     SwitchNameList switches;
@@ -1189,6 +1224,13 @@ void InstallCrashReporter(const std::string& context) {
     // the fault path only reads it.
     char impact_warm[1] = {};
     FormatGlobalImpactSummaryNonBlockingFixed(impact_warm, sizeof(impact_warm), 0);
+    // Issue #766: touch the AV trace and DRED state pages here too, so the
+    // fault path reads pages that already exist instead of mapping them while
+    // the process is faulted.
+    AvTraceFixedSnapshot av_trace_warm;
+    ReadAvTraceFixed(&av_trace_warm);
+    gpu::DredCaptureStateFixed dred_warm;
+    ReadDredCaptureStateFixed(&dred_warm);
     if (g_installed) {
         return;
     }

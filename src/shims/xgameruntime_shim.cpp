@@ -2783,6 +2783,12 @@ int32_t XMemAllocatePhysicalPages(
     if (blackwall::XMemOpenHeapSwitchIsOn(std::getenv("BLACKWALL_XMEM_OPEN_HEAP"))) {
         blackwall::XMemGuestAllocationRouter& router = xmem_runtime.GuestAllocations();
         router.SetEnabled(true);
+        if (!router.HasHeapOpener()) {
+            // Issue #767: the first rung 3 decision builds the live probe from
+            // the registered process device; the support answer is cached per
+            // device and a refusal leaves the shim path unchanged.
+            router.SetHeapOpener(blackwall::MakeXMemLiveHeapOpener());
+        }
         blackwall::XMemRangeDescriptor range = blackwall::MakeXMemGuestAllocationDescriptor(
             static_cast<uint64_t>(first_frame) * (kXMemPageSize / kXMemFramesPerPage), total_bytes,
             blackwall::XMemRangeClass::R2CpuAndGpu);
