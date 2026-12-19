@@ -314,6 +314,19 @@ line, for 3 covered of 3 drawn (100%) and 2 key mismatches reported instead of
 two states silently absent. The same unit test runs in CI, so a regression in
 manifest parsing fails the build.
 
+Issue #841 gates the fixture in the CI `stage4-bench` job as well: the job
+materialises `tests/fixtures/warm-cache/` into `stage4-warm-cache/`, runs
+`blackwall prepare-shaders stage4-warm-cache --verify --coverage-json
+warm-cache-coverage.json`, validates that document with `python
+tools/stage4_perf_gate.py --coverage-json warm-cache-coverage.json` against
+the `warm_cache.hotset_floor_pct` floor of 75 in
+`tools/stage4_baseline.json`, and uploads the JSON as the
+`stage4-warm-cache-coverage` artifact. The Stage 4 bench report itself carries
+the additive `shader_cache` and `pso_cache` sub-objects in its `cache` block,
+measured over the same four generic synthetic shader blob identities (exposed
+as `SyntheticShaderBlobSet` in `include/blackwall/gpu/warm_manifest.h` so the
+bench does not read the test tree) and driven by the existing `--cache-mode`.
+
 ## Translator identity, cache retirement and ownership
 
 Issue #585. A lifted entry is only safe to serve while the translator that

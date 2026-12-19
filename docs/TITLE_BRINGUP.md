@@ -562,10 +562,11 @@ With the switch unset no session exists and the run is unchanged (PR class B).
 **The exit class.** The record's `boot_report.exit_class` is the class the
 runner states for the run, from the vocabulary in
 `include/blackwall/runtime/run_evidence.h`: `clean` only when the guest exited
-with code 0, `guest_exit_nonzero` for a non-zero in-process or child-process
-guest exit, `guest_timeout` for the child-process timeout, `boot_error` for any
-other boot failure, and `unknown` when a session ends without a class from the
-runner. The verifier accepts any non-empty class for `boot` and passes
+with code 0 and no device removal was recorded, `guest_exit_nonzero` for a
+non-zero in-process or child-process guest exit, `guest_timeout` for the
+child-process timeout, `device_lost` when the removal latch recorded a lost
+device (issue #837), `boot_error` for any other boot failure, and `unknown`
+when a session ends without a class from the runner. The verifier accepts any non-empty class for `boot` and passes
 `no_fatal_fault` only for `clean`, so a failed run passes `boot` and fails
 `no_fatal_fault` instead of claiming a clean exit. In an in-process run the
 present pacer runs in the shim module, which links its own copy of the writer;
@@ -617,6 +618,26 @@ switch unset nothing is counted and no document is written; the live run
 evidence session folds the shared page in as the record's `save` member only
 while the switch is armed.
 
+**The update journal (issue #849).** `XGameSaveSubmitUpdate` writes one small
+text journal into the container directory before the first blob replace and
+removes it after the last replace and the deletes
+(`include/blackwall/runtime/save_journal.h`, `src/runtime/save_journal.cpp`).
+The journal is `blackwall-save-journal v1`: an `update-id` line, a `count` line
+and one `blob <name hex> <old hash> <new hash>` line per destination in replace
+order (then the deletes), with the sanitized destination name hex-encoded and
+each hash the 16 lowercase hex digits of the 64-bit FNV-1a digest of the blob
+bytes (`absent` for a blob that does not exist). No path, configuration id or
+title appears in it. The next provider or container open resolves a journal it
+finds: a complete journal is rolled forward (the remaining staged blobs
+replace their destinations, then the deletes run), an incomplete journal (a
+torn write) is rolled back (the journal and staged files are dropped, every
+committed blob stays as it was) and a malformed or unusable journal is
+refused; each is counted once in `SnapshotSaveJournal()` (`replayed`,
+`rolled_back`, `refused`) and logged once as one `[Blackwall][save-journal]`
+line. A clean update leaves no journal file.
+`BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS` is the test hook that stops
+an update between two replaces.
+
 **The live input, audio and device-lost fold (issue #744).** At session finish
 the live writer reads the input evidence document named by
 `BLACKWALL_INPUT_EVIDENCE` and the audio evidence document named by
@@ -632,7 +653,12 @@ and the present path's device-removal HRESULT check record a process-wide flag
 and the first fault line in one page every module of the process maps (keyed by
 the process id), and `RunEvidenceSession::Finish` folds them into
 `boot_report.device_lost` and `boot_report.fault`; the runner also passes the
-boot report's device-lost flag and fault line into `Finish`. With the evidence
+boot report's device-lost flag and fault line into `Finish`. Since issue #837
+the shim's removal latch also publishes the first removal reason from every
+failure report (present, fence, submit, draw and diagnostics) into its own
+shared page, the runner reads it at boot end to fill `device_lost` and
+`device_lost_reason` with the mapped reason without the opt-in debug-print
+trap, and a lost device publishes the `device_lost` exit class. With the evidence
 writer unset the flag is inert, the page is never mapped and the record is the
 one it was.
 
@@ -695,8 +721,8 @@ comes from the runner as above, so a non-zero guest exit is recorded
 `guest_exit_nonzero` and fails `no_fatal_fault`, until the boot report of issue
 #569 lands. On a Vulkan or otherwise unknown adapter the shim publishes no dedicated VRAM,
 so the live record's band stays `under-4gib`. A live record states device loss
-and a fault line only when the device-lost trap, the present path or the runner
-observed them, and folds input or audio evidence only when its switch names a
+and a fault line only when the device-lost trap, the present path, the removal
+latch or the runner observed them, and folds input or audio evidence only when its switch names a
 document; a run with those switches unset still states `input.present: false`
 and `audio.present: false` and fails those criteria rather than inventing them.
 The audio document is consumed from a path; the live audio and video sync

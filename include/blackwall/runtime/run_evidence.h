@@ -137,12 +137,14 @@ bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTeleme
 //   clean               the guest exited with code 0
 //   guest_exit_nonzero  the guest process or in-process guest exited non-zero
 //   guest_timeout       the guest did not exit inside the runner's limit
+//   device_lost         the removal latch recorded a lost device (issue #837)
 //   boot_error          the boot failed before a guest exit status
 //   stall               the frame-stall watchdog ended the run (issue #617)
 //   unknown             the session ended without a class from the runner
 inline constexpr char kRunEvidenceExitClean[] = "clean";
 inline constexpr char kRunEvidenceExitGuestNonZero[] = "guest_exit_nonzero";
 inline constexpr char kRunEvidenceExitGuestTimeout[] = "guest_timeout";
+inline constexpr char kRunEvidenceExitDeviceLost[] = "device_lost";
 inline constexpr char kRunEvidenceExitBootError[] = "boot_error";
 inline constexpr char kRunEvidenceExitStall[] = "stall";
 inline constexpr char kRunEvidenceExitUnknown[] = "unknown";

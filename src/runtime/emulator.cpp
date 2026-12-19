@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/dred_forensics.h"
 #include "blackwall/loader/pe_mapper.h"
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/boot_trace.h"
@@ -207,6 +208,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     last_boot_report_ = runtime::MakeBootReport(config_, requested_mode);
     last_boot_report_status_ = Status::Ok();
     g_device_lost_observed.store(false, std::memory_order_release);
+    // Issue #837: clear the first-removal record for a new boot so a removal
+    // left by an earlier BootPackage call in this process cannot leak in.
+    gpu::ResetDeviceRemovalState();
 
     // Issue #836: the opt-in run evidence directory (`--run-dir DIR`). With the
     // switch unset nothing is created and the boot is the one it was before.
@@ -434,6 +438,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // The BLACKWALL_DISABLE_ECOQOS=0 opt-out restores the host's throttling.
     std::cout << runtime::ConfigurePowerThrottlingFromEnvironment() << std::endl;
 
+#if defined(_WIN32)
+    auto set_env = [](const char* key, const char* value) {
+        SetEnvironmentVariableA(key, value);
+        _putenv_s(key, value);
+    };
+    // Issue #847: publish the mapping engine switch to the shims, so the guest
+    // XMem allocator routes every guest allocation through the range policy on
+    // rungs 1 and 2 whenever the engine is on. A "0" when the switch is off
+    // leaves the shim path unchanged.
+    set_env("BLACKWALL_XMEM_MAPPING", config_.enable_xmem_mapping ? "1" : "0");
+#endif
+
     // N4: the mapping engine is a switch that is off (--xmem-mapping). When it
     // is off the runtime is never built: no store, no adapter query, no log.
     if (config_.enable_xmem_mapping) {
@@ -465,10 +481,6 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     }
 
-    auto set_env = [](const char* key, const char* value) {
-        SetEnvironmentVariableA(key, value);
-        _putenv_s(key, value);
-    };
     // Issue #618: the exit class the run evidence writer states. The present
     // pacer runs in the shim module, which links its own copy of the writer and
     // finalizes when that module unloads, so the runner states the real class
@@ -1191,11 +1203,21 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
         // Issue #569: the frame counts the shim's present schedule holds and
-        // any device removal the trap heard during the run.
+        // any device removal the trap heard during the run. Issue #837: the
+        // removal latch publishes the first removal reason process-wide from
+        // every failure report (present, fence, submit, draw, diagnostics), so
+        // the report learns of a lost device without the opt-in debug trap.
         last_boot_report_.frames = QueryShimFrameCounts();
+        gpu::DeviceRemovalStateFixed removal;
+        gpu::ReadDeviceRemovalStateFixed(&removal);
+        if (removal.readable && removal.removed) {
+            runtime::ApplyBootDeviceRemoval(&last_boot_report_, removal.hresult);
+        }
         if (g_device_lost_observed.load(std::memory_order_acquire)) {
             last_boot_report_.device_lost = true;
-            last_boot_report_.device_lost_reason = "removed";
+            if (last_boot_report_.device_lost_reason == "none") {
+                last_boot_report_.device_lost_reason = "removed";
+            }
         }
         if (!call_st.ok()) {
             last_boot_report_.exit_class = runtime::BootExitClass::BootError;
@@ -1216,6 +1238,17 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             return Status::Error(StatusCode::DeviceError,
                                  "In-process guest exited with non-zero code: " +
                                      std::to_string(exit_code) + " (" + hex_buf + ")");
+        }
+        if (last_boot_report_.device_lost) {
+            // Issue #837: a lost device is a host fault even when the guest
+            // returned zero; the evidence class states the removal and the
+            // unclean-end marker stays so the next run knows the end was not
+            // clean.
+            last_boot_report_.exit_class = runtime::BootExitClass::HostFault;
+            publish_evidence_exit_class(kRunEvidenceExitDeviceLost);
+            return Status::Error(StatusCode::DeviceError,
+                                 "Device lost during the guest run: " +
+                                     last_boot_report_.device_lost_reason);
         }
         last_boot_report_.exit_class = runtime::BootExitClass::Clean;
         publish_evidence_exit_class(kRunEvidenceExitClean);
