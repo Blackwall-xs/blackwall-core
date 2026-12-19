@@ -17,6 +17,19 @@ Emitted by `FormatPreflightDoctorReportJson`
 [`src/runtime/preflight_doctor.cpp`](../src/runtime/preflight_doctor.cpp)).
 Validated via `IsKnownPreflightDoctorSchemaTag`.
 
+The standalone mirror [`tools/preflight_doctor.py`](../tools/preflight_doctor.py)
+(`python tools/preflight_doctor.py [--json]`) emits the same member lists in
+the same order on Windows and the same `schema` plus `error` shape on
+non-Windows hosts. It enumerates DXGI adapters and probes the D3D12 device
+through COM vtable calls at the native doctor's Gen9 thresholds, and checks the
+same colocated and System32 `D3D12Core.dll` locations. `--native-json FILE`
+reads a saved native report, `--prefer-native` runs a built
+`build/blackwall.exe --doctor --json` when one exists, and `--runner-dir DIR`
+sets the directory searched for the colocated runtime. An unknown or missing
+schema tag, a non-object top level, a schema that is not the first member or a
+missing section member is refused with a named `DoctorReportError` on stderr
+and exit code 2 instead of a report.
+
 `"schema": "blackwall.doctor/1"` is always emitted as the **first** top-level
 member on both Windows and non-Windows hosts.
 
@@ -215,7 +228,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 
 | Schema tag | Producer | Reader or schema document | First member rule |
 | :--- | :--- | :--- | :--- |
-| `blackwall.doctor/1` | `blackwall --doctor --json`, `FormatPreflightDoctorReportJson` | [`SCHEMAS.md`](SCHEMAS.md) section 1, `IsKnownPreflightDoctorSchemaTag` | `schema` first, then `gpu`, `agility_sdk`, `os_memory`, `tdr`, `summary` (non-Windows: optional `error` only). |
+| `blackwall.doctor/1` | `blackwall --doctor --json`, `tools/preflight_doctor.py`, `FormatPreflightDoctorReportJson` | [`SCHEMAS.md`](SCHEMAS.md) section 1, `IsKnownPreflightDoctorSchemaTag` | `schema` first, then `gpu`, `agility_sdk`, `os_memory`, `tdr`, `summary` (non-Windows: optional `error` only). |
 | `blackwall.settings-catalog/1` | `blackwall settings-catalog`, `FormatSettingsCatalogJson` | [`SCHEMAS.md`](SCHEMAS.md) section 2, `SettingsCatalog::IsKnownSchemaTag` | `schema` first, then `rows`. |
 | `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py`, `build_matrix` | [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), `validate_matrix` | `schema` first, then `criteria`, `matrix`, `conflicts`. |
 | `blackwall.stage4-gate-summary/1` | `tools/stage4_perf_gate.py --json-summary <path>`, `build_summary` | [`BENCHMARKS.md`](BENCHMARKS.md) section 6.6 | `schema` first, then `title_id`, `host_class`, `legacy_baseline`, `passed`, `exit_code`, `lines`, optional `adapter_pattern`, optional `cpu_count`, optional `ram_class`, optional `known_classes`, optional `error`. |
@@ -226,7 +239,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
 | `blackwall.crash-evidence/1` | fault path beside the minidump, `WriteCrashEvidence` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/crash_report.h`](../include/blackwall/runtime/crash_report.h) | `schema` first, then `phase`, `timestamp_utc`, `process_id`, `exception`, `fault`, `dump_written`, `frames`, `boot_trace`, `switches`. |
-| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
+| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest`; `tools/support_bundle.py`, `assemble` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py), [`tools/support_bundle.py`](../tools/support_bundle.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `boot_report`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
 | `blackwall.matrix/1` | `blackwall matrix <package>`, `FormatMatrixJson` | [`include/blackwall/runtime/matrix_report.h`](../include/blackwall/runtime/matrix_report.h) | `schema` first, then `package`, `timeout_seconds`, `sample_interval_ms`, `frames`, `baseline`, `configs`, `diff`, `failure_mode_changing_toggles`, `progress_changing_toggles`. |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>`, `FormatInputEvidenceJson` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) | `schema` first, then `present`, `counts`, `totals`, `high_water`, `latency_sample_count`, `latency_samples`, `change_events`. |
