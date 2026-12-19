@@ -32,6 +32,7 @@ Both log switches (and the GPU capture switch) are class B changes: with them
 off, `PresentPacer::EndFrame` writes nothing, no timestamp tick is read and the
 pacer reads no extra clock.
 
+<!-- BLACKWALL_NOTES_START frame-log/frame-stall-watchdog -->
 ## Frame-stall watchdog (issue #617)
 
 `BLACKWALL_FRAME_STALL_MS` (default 0 off, positive enables) arms the
@@ -52,6 +53,7 @@ report in which a presented frame recovers the title once; a second stall window
 exits with no second report. With `BLACKWALL_FRAME_STALL_MS` unset the watchdog
 thread never starts, no shared page is mapped and the present path changes
 nothing.
+<!-- BLACKWALL_NOTES_END frame-log/frame-stall-watchdog -->
 
 ## Where a record comes from
 
@@ -240,6 +242,7 @@ The reader refuses a session summary record when:
 - a frame record follows the session line (the summary is the log's last line);
 - the summary's `frames` does not equal the number of frame records.
 
+<!-- BLACKWALL_NOTES_START frame-log/bottleneck-verdict -->
 ## Bottleneck verdict record (issue #645)
 
 The frame log states which limiter owned the run through one optional `verdict`
@@ -305,6 +308,7 @@ entry disagrees with `rule`. An old log without the line parses as before with
 `BottleneckVerdict::present == false`. The line is a v2 record, so a pre-#645
 reader that predates it refuses a new log carrying it as a malformed record;
 backward compatibility (an old log in the current reader) holds.
+<!-- BLACKWALL_NOTES_END frame-log/bottleneck-verdict -->
 
 ### Reading an older log
 
@@ -426,6 +430,7 @@ Both forms are deterministic: identical inputs give identical output, since the
 tool reads no clock, no environment and no host state.
 
 
+<!-- BLACKWALL_NOTES_START frame-log/continuous-integration -->
 ## Continuous integration (issue #652)
 
 CI exercises the frame log end to end in the `build-and-test` job on
@@ -458,6 +463,7 @@ are regression budgets, not a measurement-host claim. A unit test in
 rules above (header, record keys, ascending frame ids, session summary matching
 the records) and that the workflow step names the compare tool, the baseline
 file and the same fixed frame count.
+<!-- BLACKWALL_NOTES_END frame-log/continuous-integration -->
 
 ## Tests
 
@@ -511,6 +517,7 @@ field in both writers.
 `tests/test_tools_gates.py` covers the checked-in frame-log baseline and the CI
 gate step.
 
+<!-- BLACKWALL_NOTES_START frame-log/stage4-report -->
 ## Judging a log as a Stage 4 report
 
 `blackwall_bench --from-frame-log PATH` reads the same records and judges them
@@ -524,3 +531,6 @@ max in milliseconds) is filled and both writers print it (JSON `gpu_time`, text
 `frame-log gpu time (ms)`); a log without `gpu_us` leaves the field unmeasured
 and the report unchanged. It is not a Stage 4 metric row and does not enter any
 gate.
+<!-- BLACKWALL_NOTES_END frame-log/stage4-report -->
+<!-- BLACKWALL_NOTES_START frame-log/entries -->
+<!-- BLACKWALL_NOTES_END frame-log/entries -->

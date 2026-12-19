@@ -1,0 +1,10 @@
+# Doc notes for issue 691
+
+[[entry]]
+title = XMem dirty-watch rollback keeps pre-existing watched entries and covers cross-shard rollback in tests (follow-up Issue #691, n/fix-xmem-dirty-watch...
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-d
+order = 24
+text <<BLACKWALL_TEXT
+- [x] **XMem dirty-watch rollback keeps pre-existing watched entries and covers cross-shard rollback in tests (follow-up [Issue #691](https://github.com/Blackwall-xs/blackwall-core/issues/691), `n/fix-xmem-dirty-watch-rollback-preserve-entries`):** a failed `XMemDirtyPageWatch::Watch` erased `WatchedPage` entries that existed before the call and overwrote their metadata, leaving an already-watched page read-only with no entry, so the next write faulted unhandled. `Watch` now records whether each entry was inserted by this call and erases only those on rollback; a page watched before the call keeps its token, index, original protection and dirty flag, is restored to the protection it already had and stays watchable, and success on an already-watched page leaves the earlier entry in place. Rollback clears the shard dirty bit beside the erase, counts a failed restore `VirtualProtect` in `PageFailureCount` and documents the ascending shard lock order; `Unwatch` gets the same wraparound guards as `Watch`. Tests in `test_f80_hierarchical_writewatch` cover the second overflow guard, cross-shard rollback after earlier pages were protected, restored protections, the failure count and a pre-existing watch surviving the rollback. **210/210** CTest pass with `BLACKWALL_PREFER_WARP=1` over merged `origin/main` at `cccd63e1` (210 Windows CTest targets, 206 `blackwall_add_test` names plus 4 literal `add_test(NAME ...)` blocks, and 218 managed targets: 210 `win32`, 8 `linux-safe`, 47 `cpu`, 171 `gpu`, 9 `vulkan`; this slice adds no CTest target). *Honest gaps:* the cross-shard failure is forced by an uncommitted page rather than an injected hook; no retail title was run. *(no new CTest target; Phase D stays at 100%)*
+BLACKWALL_TEXT
