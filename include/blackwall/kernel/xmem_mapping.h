@@ -852,6 +852,13 @@ struct XMemGuestAllocationRoute {
 using XMemGuestHeapOpenFn = std::function<XMemProbeOutcome(const XMemRangeDescriptor& range,
                                                            XMemGuestHeapPlacement& out_placement)>;
 
+// The live existing-heaps opener for the registered process device. The
+// support probe runs once per device at the first rung 3 decision and is
+// cached by the existing-heaps probe; a missing device, unsupported feature,
+// invalid range or platform refusal answers a non-Ok outcome, leaving the
+// range on the current shim path.
+XMemGuestHeapOpenFn MakeXMemLiveHeapOpener();
+
 class XMemGuestAllocationRouter {
 public:
     explicit XMemGuestAllocationRouter(XMemRangePolicy& policy);

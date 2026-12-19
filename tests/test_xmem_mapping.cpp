@@ -23,6 +23,10 @@
 #include "blackwall/kernel/xmem_mapping.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include "blackwall/gpu/d3d12_backend.h"
 // The runner itself is Windows-only (src/runtime/emulator.cpp is not part of the
 // standalone host build), so the opt-in assertions below compile only there.
@@ -2268,6 +2272,31 @@ void TestGuestRouteProbeOutcomes() {
     }
 }
 
+void TestGuestRouteLiveOpenerWithoutDevice() {
+    // Issue #767: the live opener with no registered process device answers
+    // Skipped at the rung 3 decision and leaves the current shim path alone.
+    XMemSetProcessDevice(nullptr);
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    router.SetEnabled(true);
+    router.SetHeapOpener(MakeXMemLiveHeapOpener());
+    SX_REQUIRE(router.HasHeapOpener());
+    const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+    SX_REQUIRE(route.observed);
+    SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+    SX_REQUIRE(route.probe_outcome == XMemProbeOutcome::Skipped);
+    SX_REQUIRE(route.placement.heap == nullptr);
+    const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+    SX_REQUIRE(stats.probe_skipped == 1);
+    SX_REQUIRE(stats.fell_through == 1);
+    SX_REQUIRE(stats.opened_heap == 0);
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
 void TestGuestRouteRuntimeOwned() {
     XMemRuntime runtime(32ull * 1024ull * 1024ull);
     SX_REQUIRE(runtime.Initialize(DiscreteAdapterInfo()).ok());
@@ -2343,6 +2372,74 @@ void TestD3D12HeapPlanOnAdapter() {
     const XMemAdapterMemoryInfo dxgi_only = QueryXMemAdapterMemoryInfo();
     SX_REQUIRE(!dxgi_only.uma);
 
+    // Issue #767: the live existing-heaps probe caches its support answer per
+    // device and opens over a committed range when the adapter reports the
+    // feature. A refused range leaves the router on the shim path.
+    void* device = backend.NativeDevice();
+    XMemClearProcessDevice(device);
+    XMemSetProcessDevice(device);
+    SX_REQUIRE(XMemProcessDevice() == device);
+    const XMemLiveProbeStats probe_before = XMemLiveProbeStatsSnapshot();
+    XMemExistingHeapSupport support{};
+    const XMemProbeOutcome support_outcome = XMemProbeExistingHeapSupport(device, &support);
+    const XMemLiveProbeStats probe_after = XMemLiveProbeStatsSnapshot();
+    SX_REQUIRE(probe_after.device_probes == probe_before.device_probes + 1);
+    SX_REQUIRE(support_outcome == support.outcome);
+    SX_REQUIRE(support_outcome == XMemProbeOutcome::Ok ||
+               support_outcome == XMemProbeOutcome::Unsupported);
+    XMemExistingHeapSupport cached{};
+    SX_REQUIRE(XMemProbeExistingHeapSupport(device, &cached) == support_outcome);
+    const XMemLiveProbeStats probe_cached = XMemLiveProbeStatsSnapshot();
+    SX_REQUIRE(probe_cached.device_probes == probe_after.device_probes);
+    SX_REQUIRE(probe_cached.device_cache_hits == probe_after.device_cache_hits + 1);
+
+    void* region = VirtualAlloc(nullptr, static_cast<size_t>(kXMemClusterBytes),
+                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    SX_REQUIRE(region != nullptr);
+    {
+        XMemMetrics live_metrics;
+        XMemRangePolicy live_policy(live_metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter live_router(live_policy);
+        live_router.SetEnabled(true);
+        live_router.SetHeapOpener(MakeXMemLiveHeapOpener());
+        XMemRangeDescriptor live_range = MakeXMemGuestAllocationDescriptor(
+            reinterpret_cast<uint64_t>(region), kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+        live_range.gpu_writes = true;
+        const XMemGuestAllocationRoute live_route = live_router.Route(live_range);
+        SX_REQUIRE(live_route.served.rung == XMemRung::OpenedHeap);
+        const XMemLiveProbeStats after_route = XMemLiveProbeStatsSnapshot();
+        SX_REQUIRE(after_route.device_probes == probe_cached.device_probes);
+        if (support_outcome == XMemProbeOutcome::Ok) {
+            SX_REQUIRE(live_route.action == XMemGuestRouteAction::OpenedHeap);
+            SX_REQUIRE(live_route.probe_outcome == XMemProbeOutcome::Ok);
+            SX_REQUIRE(live_route.placement.heap != nullptr);
+            SX_REQUIRE(after_route.opens_ok == probe_cached.opens_ok + 1);
+        } else {
+            SX_REQUIRE(live_route.action == XMemGuestRouteAction::FellThrough);
+            SX_REQUIRE(live_route.probe_outcome == XMemProbeOutcome::Unsupported);
+            SX_REQUIRE(live_route.placement.heap == nullptr);
+        }
+        const XMemGuestAllocationRouter::Stats live_stats = live_router.GetStats();
+        SX_REQUIRE(live_stats.opened_heap + live_stats.fell_through == 1);
+        SX_REQUIRE(live_stats.fell_through == 1 || live_stats.probe_ok == 1);
+
+        if (support_outcome == XMemProbeOutcome::Ok) {
+            const XMemGuestAllocationRoute refused = live_router.Route(MakeXMemGuestAllocationDescriptor(
+                0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+            SX_REQUIRE(refused.served.rung == XMemRung::OpenedHeap);
+            SX_REQUIRE(refused.action == XMemGuestRouteAction::FellThrough);
+            SX_REQUIRE(refused.probe_outcome == XMemProbeOutcome::Refused);
+            SX_REQUIRE(refused.placement.heap == nullptr);
+            SX_REQUIRE(live_router.GetStats().probe_refused == 1);
+            const XMemLiveProbeStats after_refusal = XMemLiveProbeStatsSnapshot();
+            SX_REQUIRE(after_refusal.opens_refused == after_route.opens_refused + 1);
+            SX_REQUIRE(after_refusal.device_probes == probe_cached.device_probes);
+        }
+    }
+    XMemClearProcessDevice(device);
+    SX_REQUIRE(XMemProcessDevice() == nullptr);
+    VirtualFree(region, 0, MEM_RELEASE);
+
     const XMemHeapPlan plan = SelectXMemHeapPlan(info);
     std::string detail;
     const Status st = backend.ValidateXMemHeapPlan(plan, kXMemClusterBytes, detail);
@@ -2413,6 +2510,7 @@ int main(int argc, char** argv) {
         {"guest-route-opened-heap", TestGuestRouteOpenedHeap},
         {"guest-route-staging-copy", TestGuestRouteStagingCopy},
         {"guest-route-probe-outcomes", TestGuestRouteProbeOutcomes},
+        {"guest-route-live-opener-no-device", TestGuestRouteLiveOpenerWithoutDevice},
         {"guest-route-runtime-owned", TestGuestRouteRuntimeOwned},
         {"runtime-selftest", TestRuntimeSelfTest},
         {"runtime-is-opt-in", TestRuntimeIsOptIn},

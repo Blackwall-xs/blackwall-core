@@ -652,6 +652,7 @@ DredSettingsApplied EnableDredSettings() {
             __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
             reinterpret_cast<void**>(&settings))) ||
         !settings) {
+        blackwall::gpu::PublishDredCaptureState(blackwall::gpu::DredCaptureState{});
         return applied;
     }
     applied.settings = 1;
@@ -671,6 +672,17 @@ DredSettingsApplied EnableDredSettings() {
         settings1->Release();
     }
     settings->Release();
+    // Issue #766: publish what this device creation applied so the runner's
+    // crash evidence record carries the DRED capture state beside the AV trace
+    // ring. The record is written in the runner's module on a fault.
+    blackwall::gpu::DredCaptureState state;
+    state.capture_requested = applied.settings != 0;
+    state.settings = applied.settings != 0;
+    state.settings1 = applied.settings1 != 0;
+    state.auto_breadcrumbs = applied.auto_breadcrumbs != 0;
+    state.page_fault = applied.page_fault != 0;
+    state.breadcrumb_context = applied.breadcrumb_context != 0;
+    blackwall::gpu::PublishDredCaptureState(state);
     return applied;
 }
 
@@ -16149,6 +16161,10 @@ std::atomic<uint64_t> g_srv_translation_refusals{0};
 std::atomic<uint64_t> g_rt_format_standins{0};
 std::atomic<uint64_t> g_placed_resource_count{0};
 std::atomic<uint64_t> g_placed_fallback_count{0};
+// Issue #767: the placed-resource path over an opened XMem heap.
+std::atomic<uint64_t> g_opened_heap_placed_resources{0};
+std::atomic<uint64_t> g_opened_heap_placement_refusals{0};
+std::atomic<uint64_t> g_opened_heap_placement_fallbacks{0};
 std::atomic<uint64_t> g_aliased_placement_count{0};
 std::atomic<uint64_t> g_aliased_bytes{0};
 std::atomic<uint64_t> g_heap_refusals{0};
@@ -16184,8 +16200,19 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
     if (!device || size == 0 || !XMemOpenedHeapsEnabled()) {
         return nullptr;
     }
+    // Issue #767: only attempt the opened heap when the adapter reports the
+    // feature. The support probe is cached per device by the live probe; an
+    // unsupported adapter or missing interface falls through to the existing
+    // host heap and copy path and is counted.
+    const blackwall::XMemProbeOutcome support_outcome =
+        blackwall::XMemProbeExistingHeapSupport(device, nullptr);
+    if (support_outcome != blackwall::XMemProbeOutcome::Ok) {
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
     ID3D12Device3* device3 = nullptr;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // F38: named as the type it is rather than `auto`, because the pages this
@@ -16200,6 +16227,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
              .ok() ||
         !range) {
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     if (!runtime.Allocator()
@@ -16207,6 +16235,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
              .ok()) {
         runtime.Allocator().Release(range, static_cast<size_t>(aligned));
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // The range is its own whole allocation, committed, one protection, a buffer,
@@ -16227,6 +16256,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
         blackwall::XMemRung::OpenedHeap) {
         runtime.Allocator().Release(range, static_cast<size_t>(aligned));
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // F71: the promotion path first. The span's pages are promoted into a
@@ -16286,6 +16316,8 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
         if (FAILED(hr) || !heap) {
             device3->Release();
             runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+            g_opened_heap_placement_refusals.fetch_add(1, std::memory_order_relaxed);
+            g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
     }
@@ -16690,7 +16722,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
             obj->null_view_buffer->Release();
             obj->null_view_buffer = nullptr;
         }
-        if (obj->pc_device) obj->pc_device->Release();
+        if (obj->pc_device) {
+            if (obj->owner_device_handle == 0) {
+                blackwall::XMemClearProcessDevice(obj->pc_device);
+            }
+            obj->pc_device->Release();
+        }
         if (obj->pc_adapter) obj->pc_adapter->Release();
         // Stage F78: the device's query heap, readback buffer and resolve list
         // go with the last proxy over it.
@@ -20067,7 +20104,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
     bool record_placement = false;
     bool aliased = false;
     uint64_t aliased_bytes = 0;
-    if (heap->pc_heap && placement_bytes != 0) {
+    // Issue #767: one placed-resource path over the opened heap. The adapter
+    // must report existing heaps, the heap must have been opened over XMem, the
+    // description must be a buffer or a ROW_MAJOR texture (P5), and the placed
+    // resource over the opened heap carries ALLOW_CROSS_ADAPTER (P6). Any
+    // refusal falls back to the existing copy path and is counted.
+    const bool opened_heap = heap->opened_from_xmem;
+    const bool opened_shape_ok =
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bool opened_refused = false;
+    if (opened_heap && !opened_shape_ok) {
+        opened_refused = true;
+    } else if (heap->pc_heap && placement_bytes != 0) {
         blackwall::gpu::HeapPlacementPlan plan;
         {
             std::lock_guard<std::mutex> lock(heap->placements_mutex);
@@ -20076,9 +20125,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
         }
         if (plan.outcome == blackwall::gpu::HeapPlacementOutcome::Placed ||
             plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased) {
+            D3D12_RESOURCE_DESC host_desc = desc;
+            if (opened_heap) {
+                host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                    static_cast<uint32_t>(host_desc.Flags) |
+                    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+            }
             ID3D12Resource* placed = nullptr;
             const HRESULT placed_hr = obj->pc_device->CreatePlacedResource(
-                heap->pc_heap, heapOffset, &desc, state, clear_value, IID_PPV_ARGS(&placed));
+                heap->pc_heap, heapOffset, &host_desc, state, clear_value, IID_PPV_ARGS(&placed));
             if (SUCCEEDED(placed_hr) && placed) {
                 XboxD3D12ResourceProxy* proxy = BuildResourceProxy(
                     obj, placed, desc, title_format, heap->desc.Properties.Type, state, false,
@@ -20092,6 +20147,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
                 aliased = plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased;
                 aliased_bytes = plan.aliased_bytes;
                 g_placed_resource_count.fetch_add(1, std::memory_order_relaxed);
+                if (opened_heap) {
+                    g_opened_heap_placed_resources.fetch_add(1, std::memory_order_relaxed);
+                }
                 // Issue #310: placed resources count like committed ones, the
                 // routing gap covers both (see ReportDeviceResourceServed).
                 ReportDeviceResourceServed();
@@ -20109,7 +20167,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
                 *out = proxy;
                 return 0;
             }
+            if (opened_heap) {
+                opened_refused = true;
+            }
+        } else if (opened_heap) {
+            opened_refused = true;
         }
+    } else if (opened_heap) {
+        opened_refused = true;
+    }
+    if (opened_heap) {
+        if (opened_refused) {
+            g_opened_heap_placement_refusals.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
 
     // The placement was not one the host could make. The title still gets its
@@ -23171,6 +23242,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         // Stage F78: the per-queue timestamp profiler holds one query heap per
         // host device; this is where the device joins it.
         blackwall::gpu::passes::GpuPassProfiler::Global().AttachDevice(pc_dev, pc_dev);
+        blackwall::XMemSetProcessDevice(pc_dev);
         proxy->tdr.dred_auto_breadcrumbs = dred.auto_breadcrumbs;
         proxy->tdr.dred_page_fault = dred.page_fault;
         proxy->tdr.dred.settings = dred.settings != 0;
@@ -23191,6 +23263,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     // device's own wave-lane answer).
     if (SUCCEEDED(hr) && ppvDevice != nullptr && *ppvDevice != nullptr) {
         blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppvDevice);
+        blackwall::XMemSetProcessDevice(*ppvDevice);
     }
 
     if (adapter) adapter->Release();
@@ -23227,6 +23300,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     // resolved once at device creation.
     if (created >= 0 && ppDevice != nullptr && *ppDevice != nullptr) {
         blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppDevice);
+        blackwall::XMemSetProcessDevice(*ppDevice);
     }
     return created;
 #else
@@ -23462,6 +23536,8 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
             return static_cast<int32_t>(st.code);
         }
         ProbeDredSupport(static_cast<ID3D12Device*>(state->backend->NativeDevice()), state->tdr);
+        // Issue #767: the live existing-heaps probe reads the process device.
+        blackwall::XMemSetProcessDevice(state->backend->NativeDevice());
     }
     // Issue #582: publish the selected adapter's dedicated VRAM before the first
     // present so the live run evidence record's memory budget band follows the
@@ -23491,6 +23567,9 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     // carries everything the last frames drew with, and the states released on
     // the way out carry their `dropped` marks.
     FlushDrawnPsoHotset(*it->second);
+    if (it->second->backend) {
+        blackwall::XMemClearProcessDevice(it->second->backend->NativeDevice());
+    }
     g_devices.erase(it);
     return 0;
 }
@@ -24734,6 +24813,12 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->RefusedHeaps = g_heap_refusals.load(std::memory_order_relaxed);
     out_stats->PlacedResources = g_placed_resource_count.load(std::memory_order_relaxed);
     out_stats->CommittedFallbacks = g_placed_fallback_count.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacedResources =
+        g_opened_heap_placed_resources.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacementRefusals =
+        g_opened_heap_placement_refusals.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacementFallbacks =
+        g_opened_heap_placement_fallbacks.load(std::memory_order_relaxed);
     out_stats->AliasedPlacements = g_aliased_placement_count.load(std::memory_order_relaxed);
     out_stats->AliasedBytes = g_aliased_bytes.load(std::memory_order_relaxed);
     const blackwall::XMemPageRegistrySnapshot registry =
