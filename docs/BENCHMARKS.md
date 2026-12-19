@@ -166,6 +166,19 @@ run of one workload are separate results, because a warmed translation changes
 both the frame time and the commit; a comparison against a third party should
 use the warm run, which is the steady state.
 
+Issue #841 adds two additive sub-objects to the same `cache` block:
+`shader_cache` and `pso_cache`, each with `hits`, `misses` and `entries`. They
+are the harness's own in-memory caches over the in-tree synthetic shader blob
+set (`SyntheticShaderBlobSet` in `include/blackwall/gpu/warm_manifest.h`, the
+same four generic blob identities and short contents as
+`tests/fixtures/warm-cache/blobs.txt`; no binary file and no title data) and its
+four synthetic PSO states. Every recorded frame looks up all four shader blobs
+and all four PSO states, so with `--frames 60 --warmup 4` a warm run reports
+`hits` 240, `misses` 0, `entries` 4 in each sub-object, and a cold run clears
+both caches after the warm-up and reports `hits` 236, `misses` 4, `entries` 4
+in each. The two sub-objects follow the existing `--cache-mode`; there is no new
+switch. An older report without the sub-objects still passes the gate.
+
 ### 1.5 Generic VRAM-band memory budgets and long-run growth
 
 Added 2026-12-19 (issue #582). The policy lives in
@@ -370,7 +383,7 @@ Each `adapters[]` entry:
 | `output_resolution` | object | `width`, `height`: the one output resolution every rung presents onto |
 | `cache_mode` | string | `cold` or `warm` |
 | `source` | string | Where the row's numbers came from: `workload` for a harness run, `frame_log` for a report built from a frame log (issue #650) |
-| `cache` | object | `hits`, `misses`, `entries` |
+| `cache` | object | `hits`, `misses`, `entries`, and the additive `shader_cache` and `pso_cache` sub-objects, each with `hits`, `misses`, `entries` (issue #841) |
 | `memory` | object | `measured`, `samples`, `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `peak_commit_bytes`, `observed_peak_rss_bytes`, `observed_peak_commit_bytes`, `page_faults`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `band`, `rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`, and when `measured` is true `rss_status`, `commit_status`, `gpu_status`, `budget_status` (section 1.5) |
 | `rendered_*` | numbers | `rendered_frames`, `rendered_fps`, `rendered_frame_ms_mean`, `rendered_frame_ms_p99`, `rendered_one_percent_low_fps`, `rendered_dropped_presents`, `rendered_coalesced_presents`, `rendered_paced_presents` |
 | `presented_*` | numbers | The same eight fields, measured from the presents instead of the rendered frames |
@@ -389,7 +402,7 @@ Each `rungs[]` entry:
 | `copies` | object | The same `copies` shape as the adapter row |
 | `rendered_*`, `presented_*` | numbers | The same throughput fields as the adapter row |
 | `memory` | object | The same `memory` shape as the adapter row, for this rung, including its band and budget status |
-| `cache` | object | `hits`, `misses`, `entries` for this rung |
+| `cache` | object | `hits`, `misses`, `entries` for this rung, with the same additive `shader_cache` and `pso_cache` sub-objects |
 | `gpu` | object | The D3D12 work the rung executed, below |
 
 Each `gpu` object:
@@ -838,8 +851,17 @@ writes `stage4-bench-cold.json` and the generic 30 fps tier run writes
 (`stage4-bench-report`, `stage4-bench-cold-report`,
 `stage4-bench-30fps-report`) even when a gate step fails, so the report that
 explains a failure is never lost. The cold run exercises the first-run path
-every new user sees: the translation cache is cleared before the recorded
-frames, so the first recorded frame translates and the rest hit. The 30 fps run
+every new user sees: the translation cache and the synthetic shader and PSO
+caches are cleared before the recorded frames, so the first recorded frame
+misses and the rest hit. Issue #841 adds a warm-cache coverage step to the same
+job: it materialises the synthetic warm cache book from
+`tests/fixtures/warm-cache/` into `stage4-warm-cache/`, runs
+`blackwall prepare-shaders stage4-warm-cache --verify --coverage-json
+warm-cache-coverage.json`, gates the coverage JSON with
+`python tools/stage4_perf_gate.py --coverage-json warm-cache-coverage.json`
+(recorded states all hit, and the `hotset_coverage` member reaches the
+baseline's 75% floor: 3 of 4 drawn states covered), and uploads the document as
+the `stage4-warm-cache-coverage` artifact. The 30 fps run
 selects the tier with `--budget-tier 30fps`; its thresholds are reported and not
 enforced on the shared runner, matching the split described below, and the gate
 asserts only that the verdict names the tier and reports all ten Stage 4
@@ -924,11 +946,27 @@ block the gate reads `hits`, `misses` and `entries`. A warm run (`cache_mode`
 a cold run (`cache_mode` `cold`) must report at least `cold_misses_floor`
 misses; a declared `cache_mode` whose counts break that mode's rule fails, and a
 report with no declared `cache_mode` is judged as warm when it has no misses
-and as cold otherwise. A missing `cache` block is tolerated so older reports
-keep passing. In the `host_classes` shape the cache floors live in the selected
+and as cold otherwise. Issue #841 applies the same rules, under the same
+`warm_hits_floor` and `cold_misses_floor`, to the additive `shader_cache` and
+`pso_cache` sub-objects when they are present: a warm report must have more
+hits than misses and reach the warm hits floor in each sub-object, and a cold
+report must reach the cold misses floor in each, so a cold report whose
+`shader_cache` reports zero misses fails. A missing `cache` block, or an older
+`cache` block without the two sub-objects, is tolerated so older reports keep
+passing. In the `host_classes` shape the cache floors live in the selected
 class row's `cache` object (an older top-level `cache` keyed by the class
 `name` still resolves); in the legacy shape the top-level `cache` block is
-keyed by `host_class`; a baseline without one uses floor 1 for each. The counts are
+keyed by `host_class`; a baseline without one uses floor 1 for each.
+
+**Warm-cache coverage floor (issue #841).** With `--coverage-json PATH` the
+gate reads a `blackwall.warm-cache-coverage/1` document instead of a bench
+report. It requires `recorded_states` above zero, `hit_count` above zero and
+`hit_count + miss_count + corrupt_count == recorded_states`, requires the
+`hotset_coverage` member (`blackwall.warm-cache-hotset-coverage/1`, with
+`covered_drawn_states + uncovered_drawn_states == drawn_states` and a matching
+percentage), and requires its `coverage_pct` to reach the baseline's additive
+`warm_cache.hotset_floor_pct` (75 in the shipped baseline). A baseline without
+the `warm_cache` block uses the same 75% default. The counts are
 deterministic for the harness frame loop: on the recorded `--frames 60 --warmup
 4` run the warm path reports hits 60, misses 0, entries 1 and the cold path
 hits 59, misses 1, entries 1, and that spread is recorded in the baseline
@@ -1108,7 +1146,11 @@ numbers, the unmeasured reasons, both tiers and the CLI.
   smoke run is not the measurement.
 - **The translation cache is the harness's own.** It holds ADR 0004 rung
   decisions, not shader or PSO blobs; a cold and a warm run differ in how many
-  rung decisions are reused, which is what the counts report.
+  rung decisions are reused, which is what the counts report. The additive
+  `shader_cache` and `pso_cache` sub-objects are also the harness's own: they
+  count lookups over the synthetic four-blob shader set and its four PSO
+  states, not a title's translated shader or driver PSO blobs. The CI coverage
+  step checks the synthetic warm cache book fixture, not a retail cache.
 - **A rung's range is clamped.** A resolution ladder rung above 32 MiB of
   target bytes is clamped to `kMaxBenchPages`, so the largest rungs of a ladder
   can share a range size at the ceiling. The ladder stops describing a larger

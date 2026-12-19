@@ -13,6 +13,7 @@
 
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/save_evidence.h"
+#include "blackwall/runtime/save_journal.h"
 
 #if defined(_WIN32)
 #  ifndef NOMINMAX
@@ -42,9 +43,11 @@ bool EnsureDirectory(const fs::path& dir) {
     return is_dir && !ec;
 }
 
-// True for a name the save shim reserves: a staging file. Not a blob.
+// True for a name the save shim reserves: a staging file or the update
+// journal. Neither is a blob.
 bool IsReservedSaveMetadataName(const std::string& name) {
-    return name.find(kSaveStagingMarker) != std::string::npos;
+    return name.find(kSaveStagingMarker) != std::string::npos ||
+           name.find(kSaveJournalMarker) != std::string::npos;
 }
 
 // Reads an environment variable without the CRT's deprecated getenv (this
@@ -460,6 +463,10 @@ struct SharedSaveEvidence {
     uint64_t readback_count;
     uint64_t bytes_written;
     uint64_t ledger_ignored;
+    // Issue #849: update journal resolutions, counted once each.
+    uint64_t journal_replayed;
+    uint64_t journal_rolled_back;
+    uint64_t journal_refused;
     uint32_t present;
     uint32_t readback_ok;
     uint32_t restart_ok;
@@ -477,6 +484,9 @@ void ResetPage(SharedSaveEvidence& page) {
     page.readback_count = 0;
     page.bytes_written = 0;
     page.ledger_ignored = 0;
+    page.journal_replayed = 0;
+    page.journal_rolled_back = 0;
+    page.journal_refused = 0;
     page.present = 0;
     page.readback_ok = 0;
     page.restart_ok = 0;
@@ -1057,5 +1067,50 @@ bool WriteSaveEvidenceDocument(const std::string& path, const SaveEvidenceSnapsh
 }
 
 }  // namespace save_evidence
+
+// Issue #849: the update journal resolution counters share the save evidence
+// page, so the shim module's resolutions reach the runner and the test that
+// read them. Unarmed evidence leaves the page in place; these are always
+// counted because crash recovery happens whether or not evidence is armed.
+void SaveJournalNoteReplayed() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.journal_replayed += 1;
+    save_evidence::UnlockPage(page);
+}
+
+void SaveJournalNoteRolledBack() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.journal_rolled_back += 1;
+    save_evidence::UnlockPage(page);
+}
+
+void SaveJournalNoteRefused() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.journal_refused += 1;
+    save_evidence::UnlockPage(page);
+}
+
+SaveJournalStats SnapshotSaveJournal() {
+    SaveJournalStats out;
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    out.replayed = page.journal_replayed;
+    out.rolled_back = page.journal_rolled_back;
+    out.refused = page.journal_refused;
+    save_evidence::UnlockPage(page);
+    return out;
+}
+
+void ResetSaveJournal() {
+    auto& page = *save_evidence::SharedPage();
+    save_evidence::LockPage(page);
+    page.journal_replayed = 0;
+    page.journal_rolled_back = 0;
+    page.journal_refused = 0;
+    save_evidence::UnlockPage(page);
+}
 
 }  // namespace blackwall

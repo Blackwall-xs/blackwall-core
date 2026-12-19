@@ -92,6 +92,77 @@ void UnlockShared(SharedDredState&) {}
 
 #endif
 
+// Issue #837: the first removal reason, in one page every module of the
+// process maps (named by the process id, the same shape as the DRED capture
+// state page). The first non-zero HRESULT wins, so a later failure report from
+// another caller cannot overwrite the reason the run first observed.
+struct SharedDeviceRemovalState {
+    volatile long lock;
+    volatile long removed;
+    volatile long hresult;
+};
+
+#if defined(_WIN32)
+
+SharedDeviceRemovalState* SharedDeviceRemovalPage() {
+    static SharedDeviceRemovalState* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        wchar_t name[64] = L"Local\\BlackwallDeviceRemoval-";
+        size_t at = 0;
+        while (name[at] != L'\0') ++at;
+        unsigned long value = static_cast<unsigned long>(GetCurrentProcessId());
+        wchar_t digits[16] = {};
+        size_t digit_count = 0;
+        do {
+            digits[digit_count++] = static_cast<wchar_t>(L'0' + value % 10ul);
+            value /= 10ul;
+        } while (value != 0ul);
+        while (digit_count > 0 && at + 1 < sizeof(name) / sizeof(name[0])) {
+            name[at++] = digits[--digit_count];
+        }
+        name[at] = L'\0';
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedDeviceRemovalState), name);
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(SharedDeviceRemovalState));
+            if (view != nullptr) {
+                page = static_cast<SharedDeviceRemovalState*>(view);
+            }
+        }
+    });
+    static SharedDeviceRemovalState local{};
+    return page != nullptr ? page : &local;
+}
+
+void LockDeviceRemoval(SharedDeviceRemovalState& page) {
+    while (InterlockedCompareExchange(&page.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+bool TryLockDeviceRemoval(SharedDeviceRemovalState& page) {
+    return InterlockedCompareExchange(&page.lock, 1, 0) == 0;
+}
+
+void UnlockDeviceRemoval(SharedDeviceRemovalState& page) {
+    InterlockedExchange(&page.lock, 0);
+}
+
+#else
+
+SharedDeviceRemovalState* SharedDeviceRemovalPage() {
+    static SharedDeviceRemovalState local{};
+    return &local;
+}
+
+void LockDeviceRemoval(SharedDeviceRemovalState&) {}
+bool TryLockDeviceRemoval(SharedDeviceRemovalState&) { return true; }
+void UnlockDeviceRemoval(SharedDeviceRemovalState&) {}
+
+#endif
+
 std::string Hex64(uint64_t value) {
     char text[32] = {};
     std::snprintf(text, sizeof(text), "0x%016llX", static_cast<unsigned long long>(value));
@@ -252,6 +323,38 @@ void ReadDredCaptureStateFixed(DredCaptureStateFixed* out) {
     out->page_fault = page.page_fault != 0;
     out->breadcrumb_context = page.breadcrumb_context != 0;
     UnlockShared(page);
+}
+
+void PublishDeviceRemoval(int32_t hresult) {
+    if (hresult == 0) return;
+    SharedDeviceRemovalState& page = *SharedDeviceRemovalPage();
+    LockDeviceRemoval(page);
+    if (page.removed == 0) {
+        page.hresult = static_cast<long>(hresult);
+        page.removed = 1;
+    }
+    UnlockDeviceRemoval(page);
+}
+
+void ReadDeviceRemovalStateFixed(DeviceRemovalStateFixed* out) {
+    if (out == nullptr) return;
+    *out = DeviceRemovalStateFixed{};
+    SharedDeviceRemovalState& page = *SharedDeviceRemovalPage();
+    if (!TryLockDeviceRemoval(page)) {
+        out->readable = false;
+        return;
+    }
+    out->removed = page.removed != 0;
+    out->hresult = static_cast<int32_t>(page.hresult);
+    UnlockDeviceRemoval(page);
+}
+
+void ResetDeviceRemovalState() {
+    SharedDeviceRemovalState& page = *SharedDeviceRemovalPage();
+    LockDeviceRemoval(page);
+    page.removed = 0;
+    page.hresult = 0;
+    UnlockDeviceRemoval(page);
 }
 
 bool DredForensics::Empty() const {
