@@ -244,6 +244,13 @@ as the `linux-sanitizers-log` artifact. A sanitizer report fails the job. A
 pre-existing finding is filed as its own issue naming the target and is not
 silenced by dropping an option.
 
+First run (CI run 50433682132): seven of the eight CTest host targets and
+`test_placed_shadow_slab_allocator_host` pass; `test_xmem_mapping_host` fails at
+`tests/test_xmem_mapping.cpp:298`, where the copy-fallback `Reserve` at its
+fixed identity hint fails against AddressSanitizer's reserved address space.
+The pre-existing finding is filed as issue #806. The options stay as stated
+and the target is not skipped.
+
 To reproduce the lane locally on a Linux host:
 
 ```sh

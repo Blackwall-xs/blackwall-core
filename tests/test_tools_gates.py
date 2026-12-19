@@ -1244,6 +1244,7 @@ class TestSanitizerCiLane(unittest.TestCase):
             "UBSAN_OPTIONS",
             "print_stacktrace=1:halt_on_error=1",
             "linux-sanitizers-log",
+            "#806",
         ):
             self.assertIn(needle, testing)
         handoff = self._doc("docs/HANDOFF.md")
@@ -1252,6 +1253,7 @@ class TestSanitizerCiLane(unittest.TestCase):
             "Linux ASan and UBSan (portable host targets)",
             "detect_leaks=1:abort_on_error=1",
             "print_stacktrace=1:halt_on_error=1",
+            "#806",
         ):
             self.assertIn(needle, handoff)
         self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
