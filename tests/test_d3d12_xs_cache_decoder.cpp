@@ -190,6 +190,31 @@ int TestDecodes() {
         SX_CHECK(!st.ok());
         SX_CHECK(st.message.find("Unrecognized shader container magic") != std::string::npos);
     }
+    // Issue #832: a vertex-only stage lifts to a module dxil.dll accepts, the
+    // module a depth-only cache record is built from.
+    {
+        blackwall::ShaderTranslationResult lifted{};
+        const blackwall::Status st =
+            blackwall::TranslateXboxShaderToPc(BareProgram(12u), lifted);
+        SX_CHECK(st.ok());
+        SX_CHECK(!lifted.pc_bytecode.empty());
+        if (st.ok()) {
+            const blackwall::dxil::DxilValidationResult vr =
+                blackwall::dxil::ValidateDxbcContainer(lifted.pc_bytecode);
+            if (!vr.available) {
+                std::cout << "[test_d3d12_xs_cache_decoder] no dxil.dll, the lifted vertex "
+                             "stage is not judged here\n";
+            } else {
+                if (!vr.passed) {
+                    std::fprintf(stderr,
+                                 "[test_d3d12_xs_cache_decoder] dxil.dll refused the lifted "
+                                 "vertex stage: %s\n",
+                                 vr.error.c_str());
+                }
+                SX_CHECK(vr.passed);
+            }
+        }
+    }
 
     // The input-signature blob whose walk ends at its own size: the #301
     // shape, unchanged.
@@ -789,6 +814,59 @@ int TestRecordsLiveOnWarp() {
         return 1;
     }
     CallComObject(pso, kGuestRelease);
+
+    // Issue #832: a record with a vertex stage only is the standard depth-only
+    // shape. It builds and returns a state, moves the depth-only counter once
+    // and leaves the refused-record counter at zero; a record with no vertex
+    // stage is still refused with its own answer and counted as refused.
+    {
+        BlackwallResetPipelineCacheDescStats();
+        D3D12XBOX_PIPELINE_CACHE_DESC_STATS before{};
+        SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&before), 0);
+        SX_CHECK_EQ(before.Seen, uint64_t{0});
+        SX_CHECK_EQ(before.DepthOnly, uint64_t{0});
+
+        const std::vector<uint8_t> vertex_only_record =
+            BuildRecord(root_signature, fixed_function, second_structure, vs_code, vs_meta, {},
+                        {});
+        void* depth_only_pso = nullptr;
+        const intptr_t depth_only_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(vertex_only_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&depth_only_pso));
+        if (depth_only_hr != 0 || depth_only_pso == nullptr) {
+            std::fprintf(stderr,
+                         "[test_d3d12_xs_cache_decoder] the vertex-only record was refused: "
+                         "0x%08llx - a depth-only state must build\n",
+                         static_cast<unsigned long long>(
+                             static_cast<uint32_t>(depth_only_hr)));
+            return 1;
+        }
+        D3D12XBOX_PIPELINE_CACHE_DESC_STATS after{};
+        SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&after), 0);
+        SX_CHECK_EQ(after.Seen, uint64_t{1});
+        SX_CHECK_EQ(after.Created, uint64_t{1});
+        SX_CHECK_EQ(after.Refused, uint64_t{0});
+        SX_CHECK_EQ(after.DepthOnly, uint64_t{1});
+        CallComObject(depth_only_pso, kGuestRelease);
+
+        const std::vector<uint8_t> no_vertex_record =
+            BuildRecord(root_signature, fixed_function, second_structure, {}, {}, ps_code,
+                        ps_meta);
+        void* no_vertex_pso = nullptr;
+        const intptr_t no_vertex_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(no_vertex_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&no_vertex_pso));
+        SX_CHECK_EQ(no_vertex_hr, static_cast<intptr_t>(static_cast<int32_t>(0x80070057u)));
+        SX_CHECK(no_vertex_pso == nullptr);
+        D3D12XBOX_PIPELINE_CACHE_DESC_STATS refused_stats{};
+        SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&refused_stats), 0);
+        SX_CHECK_EQ(refused_stats.Seen, uint64_t{2});
+        SX_CHECK_EQ(refused_stats.Created, uint64_t{1});
+        SX_CHECK_EQ(refused_stats.Refused, uint64_t{1});
+        SX_CHECK_EQ(refused_stats.DepthOnly, uint64_t{1});
+    }
 
     // The record whose stage block decodes to nothing - a program that exports
     // no target - is refused with the record's own answer. The stage is

@@ -22243,6 +22243,10 @@ bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
 std::atomic<uint32_t> g_pso_cache_seen{0};
 std::atomic<uint32_t> g_pso_cache_created{0};
 std::atomic<uint32_t> g_pso_cache_failed{0};
+// Issue #832: graphics states the cache record built from a vertex stage alone
+// (no pixel shader, the depth-only shape), counted apart from the refused
+// records they used to fall into and reported on the records stats line.
+std::atomic<uint32_t> g_pso_cache_depth_only{0};
 // i316: the record's own structure blocks (the fixed-function block and any
 // other lead blob that is not a stage program), skipped and counted so a boot
 // trace can say how many of the slot's blocks were never shader code.
@@ -22342,10 +22346,11 @@ intptr_t CreatePipelineStateCacheDescBody(
     if (TraceEnabled() && (seen % 256u) == 0u) {
         blackwall::gdk::LogDeviceCallTraceNoThrow(
             stderr,
-            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-            "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
-            "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u\n",
+            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u depth_only=%u "
+            "refused=%u struct_blocks=%u dxil_refused=%u dxil_call_failed=%u "
+            "dxil_policy_refused=%u dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u\n",
             seen, g_pso_cache_created.load(std::memory_order_relaxed),
+            g_pso_cache_depth_only.load(std::memory_order_relaxed),
             g_pso_cache_failed.load(std::memory_order_relaxed),
             g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
             g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
@@ -22892,7 +22897,14 @@ intptr_t CreatePipelineStateCacheDescBody(
             }
         }
     }
-    if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
+    // Issue #832: only a null vertex stage is unusable. A record with no pixel
+    // stage is the standard depth-only shape: the vertex stage is translated
+    // alone, the pixel stage stays empty and the host builds the state.
+    const bool has_vertex_stage =
+        desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0;
+    const bool has_pixel_stage =
+        desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0;
+    if (!has_vertex_stage) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record itself goes to the dump dir, so the shape whose
         // second stage never decodes (the fixed-function block's own; issue
@@ -22904,9 +22916,8 @@ intptr_t CreatePipelineStateCacheDescBody(
             seen, reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature));
         if (TraceEnabled()) {
             char reason[96];
-            std::snprintf(reason, sizeof(reason), "no usable vertex or pixel stage (vs=%d ps=%d)",
-                          desc.VS.pShaderBytecode != nullptr ? 1 : 0,
-                          desc.PS.pShaderBytecode != nullptr ? 1 : 0);
+            std::snprintf(reason, sizeof(reason), "no usable vertex stage (vs=%d ps=%d)",
+                          has_vertex_stage ? 1 : 0, has_pixel_stage ? 1 : 0);
             CacheRecordRefused(seen, pDesc, record_size, reason,
                                static_cast<uint32_t>(E_INVALIDARG));
         }
@@ -22927,7 +22938,13 @@ intptr_t CreatePipelineStateCacheDescBody(
     desc.RasterizerState.DepthClipEnable = TRUE;
     desc.DepthStencilState.DepthEnable = FALSE;
     desc.DepthStencilState.StencilEnable = FALSE;
-    if (desc.NumRenderTargets == 0u) {
+    if (!has_pixel_stage) {
+        // Issue #832: the pixel stage stays empty and no render target is
+        // named, the shape the host takes for a depth-only state.
+        desc.PS = {};
+        desc.NumRenderTargets = 0u;
+        for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+    } else if (desc.NumRenderTargets == 0u) {
         desc.NumRenderTargets = 1u;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
@@ -22935,6 +22952,9 @@ intptr_t CreatePipelineStateCacheDescBody(
         ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
     if (hr == 0) {
         g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+        if (!has_pixel_stage) {
+            g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
+        }
         if (TraceEnabled()) {
             char detail[56] = {};
             std::snprintf(detail, sizeof(detail), "rec#%u sz%zu built", seen, record_size);
@@ -24500,6 +24520,42 @@ extern "C" BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
     const char* call_name, intptr_t (*body)(void* context), void* context) {
     if (body == nullptr) return static_cast<intptr_t>(XGR_E_INVALIDARG);
     return RunShimGuestCallBoundary(call_name, [&]() -> intptr_t { return body(context); });
+}
+
+// Issue #832: the pipeline-cache description path counters, process-wide, and
+// a reset for a test that starts from a known state. A diagnostic for the
+// shim tests (NOT retail Xbox ABI): DepthOnly counts the vertex-only records
+// that built a depth-only state and Refused counts the records refused.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats) {
+    if (out_stats == nullptr) return -1;
+    out_stats->Seen = g_pso_cache_seen.load(std::memory_order_relaxed);
+    out_stats->Created = g_pso_cache_created.load(std::memory_order_relaxed);
+    out_stats->Refused = g_pso_cache_failed.load(std::memory_order_relaxed);
+    out_stats->DepthOnly = g_pso_cache_depth_only.load(std::memory_order_relaxed);
+    out_stats->StructBlocks = g_pso_cache_struct_blocks.load(std::memory_order_relaxed);
+    out_stats->DxilRefused = g_pso_cache_dxil_refused.load(std::memory_order_relaxed);
+    out_stats->DxilCallFailed = g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed);
+    out_stats->DxilPolicyRefused =
+        g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed);
+    out_stats->DxilUnvalidated = g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed);
+    out_stats->SigUnderbound = g_pso_cache_sig_underbound.load(std::memory_order_relaxed);
+    out_stats->SigCoverage = g_pso_cache_sig_coverage.load(std::memory_order_relaxed);
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
+    g_pso_cache_seen.store(0, std::memory_order_relaxed);
+    g_pso_cache_created.store(0, std::memory_order_relaxed);
+    g_pso_cache_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_depth_only.store(0, std::memory_order_relaxed);
+    g_pso_cache_struct_blocks.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_call_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_policy_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_unvalidated.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_underbound.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_coverage.store(0, std::memory_order_relaxed);
 }
 
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
@@ -28483,8 +28539,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
-    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0 ||
-        !desc->PS.Bytecode || desc->PS.BytecodeLength == 0) {
+    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0) {
         return -1;
     }
     *out_pso_handle = 0;
@@ -28499,18 +28554,27 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         return -2;
     }
 
+    // Issue #832: a graphics state with no pixel shader is the standard
+    // depth-only shape. The pixel-stage lift and the vertex-to-pixel linkage
+    // repair are skipped when the pixel module is absent; when it is present
+    // both run exactly as before.
+    const bool has_pixel_stage =
+        desc->PS.Bytecode != nullptr && desc->PS.BytecodeLength != 0;
     std::vector<uint8_t> vs_in(
         static_cast<const uint8_t*>(desc->VS.Bytecode),
         static_cast<const uint8_t*>(desc->VS.Bytecode) + desc->VS.BytecodeLength);
-    std::vector<uint8_t> ps_in(
-        static_cast<const uint8_t*>(desc->PS.Bytecode),
-        static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    std::vector<uint8_t> ps_in;
+    if (has_pixel_stage) {
+        ps_in.assign(static_cast<const uint8_t*>(desc->PS.Bytecode),
+                     static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    }
 
     blackwall::ShaderTranslationResult vs_tr{};
     blackwall::ShaderTranslationResult ps_tr{};
     // F49: the pixel shader this state is built from, by the console container's own
     // hash, and the learned-fallback table its lift is answered from.
-    const uint64_t pixel_shader_hash = blackwall::HashShaderBytes(ps_in.data(), ps_in.size());
+    const uint64_t pixel_shader_hash =
+        has_pixel_stage ? blackwall::HashShaderBytes(ps_in.data(), ps_in.size()) : 0;
     const auto learned = LearnedFallbackTable();
     // Issue #576: with the warmup switch armed, the device's lift cache is
     // consulted, so a module the device-creation preload already lifted is
@@ -28525,17 +28589,20 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
-    if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, lift_cache, lift_contract,
-                                                     learned.get());
-        !st.ok()) {
-        return static_cast<int32_t>(st.code);
+    if (has_pixel_stage) {
+        if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, lift_cache, lift_contract,
+                                                         learned.get());
+            !st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
     }
 
     // i322: the same VS-PS linkage fix on the lift the COM creation path runs,
     // before the state is built here. The re-lifted module is owned by `vs_tr`
     // and outlives the compile branches below, including the pool's deferred
     // compile, which copies it.
-    if (vs_tr.pc_bytecode.empty() == false && ps_tr.pc_bytecode.empty() == false) {
+    if (has_pixel_stage && vs_tr.pc_bytecode.empty() == false &&
+        ps_tr.pc_bytecode.empty() == false) {
         D3D12_SHADER_BYTECODE vs_bytes{vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
         D3D12_SHADER_BYTECODE ps_bytes{ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
         if (RepairGraphicsStateLinkage(
@@ -28589,7 +28656,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                                       ? rs_it->second->native_extended
                                       : rs_it->second->native;
         pso_desc.VS = {vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
-        pso_desc.PS = {ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
+        pso_desc.PS = has_pixel_stage
+                          ? D3D12_SHADER_BYTECODE{ps_tr.pc_bytecode.data(),
+                                                  ps_tr.pc_bytecode.size()}
+                          : D3D12_SHADER_BYTECODE{};
         pso_desc.BlendState.AlphaToCoverageEnable = FALSE;
         pso_desc.BlendState.IndependentBlendEnable = FALSE;
         pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -28600,8 +28670,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         pso_desc.DepthStencilState.DepthEnable = FALSE;
         pso_desc.DepthStencilState.StencilEnable = FALSE;
         pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pso_desc.NumRenderTargets = 1;
-        pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        if (has_pixel_stage) {
+            pso_desc.NumRenderTargets = 1;
+            pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        }
         pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
 
         // C3: the attached library is asked before the driver is asked to compile,

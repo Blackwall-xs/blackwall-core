@@ -38,6 +38,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #endif
 
 namespace {
@@ -912,10 +913,32 @@ int RunGuestCallExceptionBoundaryProbe() {
     return 0;
 }
 
+// Issue #832: the pipeline-cache description path counters export, device free.
+// The reset zeroes every counter and a null stats pointer is refused.
+int RunPipelineCacheDescStatsProbe() {
+    SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(nullptr), -1);
+    BlackwallResetPipelineCacheDescStats();
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS stats{};
+    SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&stats), 0);
+    SX_CHECK_EQ(stats.Seen, uint64_t{0});
+    SX_CHECK_EQ(stats.Created, uint64_t{0});
+    SX_CHECK_EQ(stats.Refused, uint64_t{0});
+    SX_CHECK_EQ(stats.DepthOnly, uint64_t{0});
+    SX_CHECK_EQ(stats.StructBlocks, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilRefused, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilCallFailed, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilPolicyRefused, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilUnvalidated, uint64_t{0});
+    SX_CHECK_EQ(stats.SigUnderbound, uint64_t{0});
+    SX_CHECK_EQ(stats.SigCoverage, uint64_t{0});
+    return 0;
+}
+
 int main() {
     // Issue #830: the device-free guest-call exception boundary probe runs
     // before any device exists.
     if (RunGuestCallExceptionBoundaryProbe() != 0) return 1;
+    if (RunPipelineCacheDescStatsProbe() != 0) return 1;
 
     // 1. Direct PC D3D12 creation via D3D12XboxCreateDevice + root signature serialization
 #if defined(_WIN32)
@@ -1129,6 +1152,78 @@ int main() {
     SX_CHECK_EQ(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_tlas), 0);
     SX_CHECK_EQ(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_blas), 0);
     SX_CHECK(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_blas) != 0);
+
+#if defined(_WIN32)
+    // Issue #832: the handle path accepts a graphics state with no pixel
+    // module as the standard depth-only shape, skips the pixel-stage lift and
+    // the VS-PS linkage repair, and still refuses a state with no vertex stage.
+    // A state with both stages keeps its existing shape and build.
+    {
+        const char* const vs_source =
+            "float4 main(uint id : SV_VertexID) : SV_Position {"
+            " return float4((float)id, 0.0f, 0.0f, 1.0f); }";
+        const char* const ps_source =
+            "float4 main(float4 p : SV_Position) : SV_Target0 {"
+            " return float4(1.0f, 0.0f, 0.0f, 1.0f); }";
+        ID3DBlob* vs_blob = nullptr;
+        ID3DBlob* ps_blob = nullptr;
+        ID3DBlob* errors = nullptr;
+        SX_CHECK(SUCCEEDED(D3DCompile(vs_source, std::strlen(vs_source), "bw_depth_vs.hlsl",
+                                      nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs_blob,
+                                      &errors)));
+        if (errors) {
+            errors->Release();
+            errors = nullptr;
+        }
+        SX_CHECK(vs_blob != nullptr);
+        SX_CHECK(SUCCEEDED(D3DCompile(ps_source, std::strlen(ps_source), "bw_depth_ps.hlsl",
+                                      nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps_blob,
+                                      &errors)));
+        if (errors) {
+            errors->Release();
+            errors = nullptr;
+        }
+        SX_CHECK(ps_blob != nullptr);
+
+        D3D12XBOX_ROOT_SIGNATURE_DESC root_desc{};
+        uint64_t root = 0;
+        SX_CHECK_EQ(D3D12XboxCreateRootSignature(dev, &root_desc, &root), 0);
+
+        D3D12XBOX_GRAPHICS_PSO_DESC depth_only{};
+        depth_only.RootSignatureHandle = root;
+        depth_only.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+        depth_only.PS = {nullptr, 0};
+        depth_only.RtvFormat = 0;
+        uint64_t depth_only_pso = 0;
+        const int32_t depth_only_hr =
+            D3D12XboxCreateGraphicsPipelineState(dev, &depth_only, &depth_only_pso);
+        SX_CHECK_EQ(depth_only_hr, 0);
+        SX_CHECK(depth_only_pso != 0);
+        SX_CHECK_EQ(D3D12XboxDestroyPipelineState(dev, depth_only_pso), 0);
+
+        D3D12XBOX_GRAPHICS_PSO_DESC no_vertex{};
+        no_vertex.RootSignatureHandle = root;
+        no_vertex.VS = {nullptr, 0};
+        no_vertex.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+        uint64_t no_vertex_pso = 0;
+        SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(dev, &no_vertex, &no_vertex_pso), -1);
+        SX_CHECK_EQ(no_vertex_pso, uint64_t{0});
+
+        D3D12XBOX_GRAPHICS_PSO_DESC both{};
+        both.RootSignatureHandle = root;
+        both.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+        both.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+        both.RtvFormat = 28;
+        uint64_t both_pso = 0;
+        SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(dev, &both, &both_pso), 0);
+        SX_CHECK(both_pso != 0);
+        SX_CHECK_EQ(D3D12XboxDestroyPipelineState(dev, both_pso), 0);
+
+        SX_CHECK_EQ(D3D12XboxDestroyRootSignature(dev, root), 0);
+        vs_blob->Release();
+        ps_blob->Release();
+    }
+#endif
 
     SX_CHECK_EQ(D3D12XboxDestroyDevice(dev), 0);
 
