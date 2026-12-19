@@ -48,6 +48,9 @@ EXPECTED_SKIPS = {
     "test_d3d12_pipeline_library": "32-lane wave",
 }
 
+SKIP_REPORT_SCHEMA = "blackwall.ctest-skip-report/1"
+DURATION_SUMMARY_SCHEMA = "blackwall.ctest-duration-summary/1"
+
 DURATION_FACTOR = 3.0
 DURATION_MIN_SECONDS = 5.0
 SLOWEST_COUNT = 10
@@ -139,7 +142,7 @@ def build_duration_summary(durations, baseline=None, baseline_name=None,
                     "ratio": round(seconds / base, 2) if base > 0 else None,
                 })
     return {
-        "schema": "blackwall.ctest-duration-summary/1",
+        "schema": DURATION_SUMMARY_SCHEMA,
         "factor": factor, "floor_seconds": floor, "count": len(durations),
         "tests": {name: round(durations[name], 3) for name in sorted(durations)},
         "slowest": [{"test": name, "seconds": round(seconds, 3)}
@@ -194,7 +197,7 @@ def check(logs, expected=None, partial=False, baseline=None, baseline_name=None,
                                 % (test, expected[test]))
 
     report = {
-        "schema": "blackwall.ctest-skip-report/1",
+        "schema": SKIP_REPORT_SCHEMA,
         "logs": [name for name, _ in logs],
         "expected": dict(expected), "blocks": blocks, "skip_parts": skip_parts,
         "skips": [found[test] for test in sorted(found)], "summaries": summaries,
