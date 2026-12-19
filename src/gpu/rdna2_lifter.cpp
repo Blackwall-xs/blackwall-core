@@ -2960,6 +2960,10 @@ Status LiftRdna2ToDxil(
     uint32_t mask_writes_elided = static_cast<uint32_t>(masks.writes_elided);
     uint32_t barriers_elided = 0;
     uint32_t wave_reductions_applied = 0;
+    // Issue #573: how many recovered whole-wave reductions had their latch back
+    // edge emitted as the constant false, so the loop runs its body at most
+    // once and the exit carries the header's intrinsic answer.
+    uint32_t wave_reduction_back_edges_elided = 0;
     // Stage F65: the LDS wave fences emitted after a plain group-shared store,
     // counted only when the caller asked for them.
     uint32_t lds_fences_emitted = 0;
@@ -11427,9 +11431,15 @@ Status LiftRdna2ToDxil(
         // carries out.  The body is still lowered: its blocks stay reachable from
         // the header the program wrote, so the module keeps the shape the IR
         // named and no value is left without a block that defines it.
+        // The recovered reduction this block belongs to, header and latch both:
+        // the header emits the intrinsic and the latch must never take its back
+        // edge. Issue #573: the lookup was the header's alone, so at the latch
+        // it found nothing, the back edge stayed live, and the exit phi carried
+        // the intrinsic from the loop's last iteration instead of the answer the
+        // header computed on the value the loop entered with.
         const WaveReduction* reduction =
-            collapse_reductions ? wave_reductions.ReductionOfHeader(b) : nullptr;
-        if (reduction != nullptr && !block_ended &&
+            collapse_reductions ? wave_reductions.ReductionOfBlock(b) : nullptr;
+        if (reduction != nullptr && reduction->header == b && !block_ended &&
             reduction->shape == WaveReductionShape::kWholeWave) {
             const dxil::V carried = get_val(reduction->carried, i32_t);
             const bool bits_form = reduction->kind == WaveReductionKind::kBitAnd ||
@@ -11461,9 +11471,11 @@ Status LiftRdna2ToDxil(
         if (block_ended) {
             // The block ended inside an instruction; its terminator is already
             // written.
-        } else if (reduction != nullptr && reduction->latch == b) {
+        } else if (reduction != nullptr && reduction->latch == b &&
+                   reduction->shape == WaveReductionShape::kWholeWave) {
             // The back edge of a recovered reduction is never taken: the
             // intrinsic already answered what the loop would have accumulated.
+            ++wave_reduction_back_edges_elided;
             mod.Terminate(cur, dxil::Term::CondBr(mod.Bool(false),
                                                  dxil_blocks[block.exit.taken],
                                                  dxil_blocks[block.exit.not_taken]));
@@ -12978,6 +12990,7 @@ Status LiftRdna2ToDxil(
         report->mask_writes_elided = mask_writes_elided;
         report->barriers_elided = barriers_elided;
         report->wave_reductions = wave_reductions_applied;
+        report->wave_reduction_back_edges_elided = wave_reduction_back_edges_elided;
         // Stage F65: the fences the Intel Arc path asked for.
         report->lds_fences_emitted = lds_fences_emitted;
         // Issue #403: the early-depth declaration and the buffer-load

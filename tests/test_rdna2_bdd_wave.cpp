@@ -610,6 +610,12 @@ int main() {
         SX_CHECK(LiftAndValidate(MakeCompute(ReduceF32Code(), false), Unoptimized(),
                                  "a whole-wave f32 reduction", dxbc, report));
         SX_CHECK(report.wave_reductions == 1u);
+        // Issue #573: the collapse is only the reduction it claims to be when
+        // the latch back edge is the constant false too.  A header that emitted
+        // the intrinsic while the latch still looped left the exit carrying the
+        // intrinsic of the last iteration's accumulator, not of the value the
+        // loop entered with, and the report counts that edge as not elided.
+        SX_CHECK(report.wave_reduction_back_edges_elided == 1u);
 
         // The negative control: the same loop with the accumulator published
         // inside the body is a prefix scan, not a whole-wave reduction, so the
@@ -621,6 +627,7 @@ int main() {
         SX_CHECK(LiftAndValidate(MakeCompute(ReduceF32ScanCode(), false), Unoptimized(),
                                  "a prefix scan", scan_dxbc, scan_report));
         SX_CHECK(scan_report.wave_reductions == 0u);
+        SX_CHECK(scan_report.wave_reduction_back_edges_elided == 0u);
         SX_CHECK(scan_dxbc != dxbc);
     }
 
