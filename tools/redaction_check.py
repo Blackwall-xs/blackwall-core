@@ -141,10 +141,15 @@ ACCOUNT_KEY_WORDS = (
 # A key=value or key: value pair in a log line. The key is a run of name
 # characters; the value is the whole remainder of the line (trailing
 # whitespace aside), so no tail of a matched value stays behind. A value that
-# starts with a placeholder this tool already wrote does not match, so a
-# second pass leaves the output alone.
+# starts with a placeholder this tool already wrote does not match, and the
+# guard allows the whitespace the separator's trailing \s* can leave in front
+# of the placeholder: without it the separator backtracks out of that
+# whitespace, the guard sees the space instead of `<redacted:` and a second
+# pass re-matches the placeholder, dropping the space and reporting a residual
+# on text that is already clean. A placeholder never reads as a key either,
+# since its closing `>` stands between its words and any separator.
 _KEY_SEPARATOR = r"(\s*[:=]\s*)"
-_VALUE = r"(?!<redacted:)[^\r\n]*[^\s\r\n]"
+_VALUE = r"(?![ \t]*<redacted:)[^\r\n]*[^\s\r\n]"
 
 
 def _key_pattern(words):

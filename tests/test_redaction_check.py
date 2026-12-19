@@ -148,6 +148,136 @@ class TestRules(unittest.TestCase):
                     redaction_check.total(redaction_check.residual_counts(redacted)), 0
                 )
 
+    def test_whitespace_separator_redacts_in_one_pass_with_no_residual(self):
+        # Issue #780 review round 2, B4: the separator's trailing whitespace
+        # used to backtrack past the placeholder guard, so the second pass
+        # re-matched its own placeholder and reported a residual.
+        cases = (
+            (
+                "password: hunter2\n",
+                "password: <redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "password = hunter2\n",
+                "password = <redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "password:   hunter2\n",
+                "password:   <redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "token: abc def\n",
+                "token: <redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "api_key: abc\n",
+                "api_key: <redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "secret:\tvalue\n",
+                "secret:\t<redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                'password: "hunter2"\n',
+                "password: <redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "account_id: 12345\n",
+                "account_id: <redacted:account-id>\n",
+                "account-id",
+            ),
+            (
+                "xuid: 2533274812345678\n",
+                "xuid: <redacted:account-id>\n",
+                "account-id",
+            ),
+            (
+                "gamertag: Some Gamertag\n",
+                "gamertag: <redacted:account-id>\n",
+                "account-id",
+            ),
+        )
+        for text, expected, class_name in cases:
+            with self.subTest(text=text):
+                redacted, counts = redaction_check.redact_text(text)
+                self.assertEqual(redacted, expected)
+                classes = redaction_check.class_counts(counts)
+                self.assertEqual(classes[class_name], 1)
+                self.assertEqual(redaction_check.total(counts), 1)
+                self.assertEqual(
+                    redaction_check.total(redaction_check.residual_counts(redacted)), 0
+                )
+
+    def test_authorization_none_is_secret_shaped_per_the_doc(self):
+        # docs/CRASH_EVIDENCE.md: the secret-shaped class covers an
+        # Authorization value that is not a bearer or basic header, and the
+        # key and separator stay. None and a bare scheme word both take it.
+        for text in (
+            "Authorization: none\n",
+            "Authorization: Bearer\n",
+            "Authorization=none\n",
+        ):
+            with self.subTest(text=text):
+                redacted, counts = redaction_check.redact_text(text)
+                expected = "Authorization%s<redacted:secret-shaped>\n" % (
+                    ": " if ": " in text else "="
+                )
+                self.assertEqual(redacted, expected)
+                classes = redaction_check.class_counts(counts)
+                self.assertEqual(classes["secret-shaped"], 1)
+                self.assertEqual(classes["bearer-token"], 0)
+                self.assertEqual(
+                    redaction_check.total(redaction_check.residual_counts(redacted)), 0
+                )
+
+    def test_precedence_holds_with_a_whitespace_separator(self):
+        # docs/CRASH_EVIDENCE.md: an email under an account key takes the
+        # earlier email rule, and the colon rule must not consume the
+        # placeholder that rule left behind.
+        text = "account: user@example.invalid\n"
+        redacted, counts = redaction_check.redact_text(text)
+        self.assertEqual(redacted, "account: <redacted:email>\n")
+        classes = redaction_check.class_counts(counts)
+        self.assertEqual(classes["email"], 1)
+        self.assertEqual(classes["account-id"], 0)
+        self.assertEqual(redaction_check.total(counts), 1)
+        self.assertEqual(
+            redaction_check.total(redaction_check.residual_counts(redacted)), 0
+        )
+
+    def test_whitespace_separator_second_pass_is_byte_identical(self):
+        texts = (
+            "password: hunter2\n",
+            "password = hunter2\r\n",
+            "token: abc def\n",
+            "account_id: 12345\n",
+            "xuid: 2533274812345678\n",
+            "gamertag: Some Gamertag\n",
+            "api_key: abc\n",
+            "secret:\tvalue\n",
+            'password: "hunter2"\n',
+            "Authorization: none\n",
+            "Authorization: Bearer abc1234\n",
+            "Authorization: Basic YWJj\n",
+            "account: user@example.invalid\n",
+        )
+        for text in texts:
+            with self.subTest(text=text):
+                first, _ = redaction_check.redact_text(text)
+                second, counts = redaction_check.redact_text(first)
+                self.assertEqual(first, second)
+                self.assertEqual(redaction_check.total(counts), 0, second)
+                self.assertEqual(
+                    redaction_check.total(redaction_check.residual_counts(second)), 0, second
+                )
+
     def test_rule_order_puts_secret_before_email_and_account_id(self):
         order = [rule[0] for rule in redaction_check.RULES]
         self.assertLess(order.index("secret-assignment"), order.index("email-address"))
@@ -299,6 +429,42 @@ class TestFixtureCli(unittest.TestCase):
             self.assertEqual(summary["classes"], "0")
             self.assertEqual(summary["values"], "0")
             self.assertEqual(hits, [])
+
+    def test_cli_whitespace_separator_forms_exit_0_and_redact_twice_equal_once(self):
+        source = (
+            "password: hunter2\n"
+            "Authorization: none\n"
+            "account_id: 12345\n"
+            "token: abc def\n"
+        )
+        expected = (
+            "password: <redacted:secret-shaped>\n"
+            "Authorization: <redacted:secret-shaped>\n"
+            "account_id: <redacted:account-id>\n"
+            "token: <redacted:secret-shaped>\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            source_path = os.path.join(directory, "source.log")
+            once_path = os.path.join(directory, "once.log")
+            twice_path = os.path.join(directory, "twice.log")
+            with open(source_path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(source)
+            first = run_tool(source_path, "--redacted-out", once_path)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            summary, hits = parse_report(first.stdout)
+            self.assertEqual(summary["classes"], "2")
+            self.assertEqual(summary["values"], "4")
+            self.assertEqual(summary["residual"], "0")
+            self.assertEqual([hit for hit in hits if hit[0].startswith("residual:")], [])
+            self.assertEqual(read_text(once_path), expected)
+            second = run_tool(once_path, "--redacted-out", twice_path)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            summary, hits = parse_report(second.stdout)
+            self.assertEqual(summary["classes"], "0")
+            self.assertEqual(summary["values"], "0")
+            self.assertEqual(summary["residual"], "0")
+            self.assertEqual(hits, [])
+            self.assertEqual(read_text(twice_path), read_text(once_path))
 
     def test_cli_max_bytes_truncates_and_marks_it(self):
         with tempfile.TemporaryDirectory() as directory:
