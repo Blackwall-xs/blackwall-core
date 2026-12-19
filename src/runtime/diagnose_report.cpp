@@ -983,6 +983,16 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
             report.boot_report.fault = parsed.fault;
             report.boot_report.device_lost = parsed.device_lost;
             report.boot_report.device_lost_reason = parsed.device_lost_reason;
+            // Issue #834: the capped boot's presented frame count and cap stop
+            // counter are carried only when the report states them.
+            if (parsed.frames.presented != 0) {
+                report.boot_report.has_frames_presented = true;
+                report.boot_report.frames_presented = parsed.frames.presented;
+            }
+            if (parsed.max_frames_stops != 0) {
+                report.boot_report.has_max_frames_stops = true;
+                report.boot_report.max_frames_stops = parsed.max_frames_stops;
+            }
         } else {
             report.boot_report.state = "malformed";
             report.boot_report.error = parse_error.empty()
@@ -1311,6 +1321,14 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         if (!boot_report.error.empty()) object.Set("error", Json::MakeString(boot_report.error));
         if (boot_report.present) {
             object.Set("exit_class", Json::MakeString(boot_report.exit_class));
+            if (boot_report.has_frames_presented) {
+                object.Set("frames_presented",
+                           Json::MakeNumber(static_cast<double>(boot_report.frames_presented)));
+            }
+            if (boot_report.has_max_frames_stops) {
+                object.Set("max_frames_stops",
+                           Json::MakeNumber(static_cast<double>(boot_report.max_frames_stops)));
+            }
             object.Set("fault_class", Json::MakeString(boot_report.fault_class));
             object.Set("fault_code", Json::MakeString(boot_report.fault_code));
             object.Set("device_lost", Json::MakeBool(boot_report.device_lost));
@@ -1430,8 +1448,14 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
             const std::string code_text = report.boot_report.fault_code.empty()
                                               ? std::string("none")
                                               : CodeText(report.boot_report.fault_code);
-            out << "parsed, exit class `" << CodeText(report.boot_report.exit_class)
-                << "`, fault class `" << CodeText(report.boot_report.fault_class)
+            out << "parsed, exit class `" << CodeText(report.boot_report.exit_class) << "`";
+            if (report.boot_report.has_frames_presented) {
+                out << ", frames " << report.boot_report.frames_presented;
+            }
+            if (report.boot_report.has_max_frames_stops) {
+                out << ", max frames stops " << report.boot_report.max_frames_stops;
+            }
+            out << ", fault class `" << CodeText(report.boot_report.fault_class)
                 << "`, fault code `" << code_text << "`, device lost "
                 << (report.boot_report.device_lost ? "yes" : "no") << " ("
                 << CodeText(report.boot_report.device_lost_reason) << ")";
