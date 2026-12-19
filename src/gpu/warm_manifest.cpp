@@ -609,7 +609,6 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // compile; it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
-        {"BLACKWALL_PIPELINE_WARMUP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WORKERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_EVENTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_TIMING", WarmEnvCacheClass::kRuntimeOnly},
@@ -664,6 +663,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRACE_AV", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRIM_DRIVER_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TRIM_SPARE_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_UAV_WRITEBACK", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #564 sets the lift's unsupported-opcode option, which is folded
         // into the lift key, so changing this switch invalidates cached
