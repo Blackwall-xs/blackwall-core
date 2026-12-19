@@ -24,12 +24,14 @@ namespace {
 
 using blackwall::diagnose::ArtifactSummary;
 using blackwall::diagnose::BootOutcome;
+using blackwall::diagnose::BuildDiagnoseBootArgs;
 using blackwall::diagnose::BuildDiagnoseReport;
 using blackwall::diagnose::DiagnoseOptions;
 using blackwall::diagnose::DiagnoseReport;
 using blackwall::diagnose::FormatDiagnoseJson;
 using blackwall::diagnose::FormatDiagnoseMarkdown;
 using blackwall::diagnose::RefusalClass;
+using blackwall::diagnose::RunDiagnoseCommand;
 using blackwall::diagnose::SyncObject;
 using blackwall::diagnose::StubHit;
 using blackwall::diag::Json;
@@ -895,6 +897,126 @@ void TestCrashClassificationInDiagnose() {
     }
 }
 
+// Issue #769: the bounded boot's launch flags pass through to the diagnose
+// boot argument list and are carried into the diagnose JSON and Markdown.
+void TestBootLaunchFlags() {
+    DiagnoseOptions defaults;
+    defaults.package = "bundle";
+    const DiagnoseReport plain =
+        BuildDiagnoseReport("", defaults, BootOutcome{}, ArtifactSummary{});
+    SX_REQUIRE(!plain.boot_flags.safe_mode);
+    SX_REQUIRE(plain.boot_flags.profile.empty());
+    SX_REQUIRE(plain.boot_flags.package_drive.empty());
+    SX_REQUIRE(plain.boot_flags.frames == 1u);
+
+    // No flag given: the argument list is the one the command always built.
+    const std::vector<std::string> base_args = BuildDiagnoseBootArgs(defaults);
+    SX_REQUIRE(base_args.size() == 11);
+    SX_REQUIRE(base_args[0] == "boot");
+    SX_REQUIRE(base_args[1] == "bundle");
+    SX_REQUIRE(base_args[4] == "--gpu");
+    SX_REQUIRE(base_args[9] == "--frames");
+    SX_REQUIRE(base_args[10] == "1");
+    for (const std::string& arg : base_args) {
+        SX_REQUIRE(arg != "--safe-mode");
+        SX_REQUIRE(arg != "--profile");
+        SX_REQUIRE(arg != "--package-drive");
+    }
+
+    // The resolved defaults are still named in the JSON and the Markdown header.
+    const std::string plain_json = FormatDiagnoseJson(plain);
+    SX_REQUIRE(plain_json.find("\"boot_flags\":{\"safe_mode\":false,\"profile\":\"\","
+                               "\"package_drive\":\"\",\"frames\":1}") !=
+               std::string::npos);
+    const std::string plain_markdown = FormatDiagnoseMarkdown(plain);
+    SX_REQUIRE(plain_markdown.find("- Boot flags: safe mode off, profile -, package drive -, "
+                                   "frames 1") != std::string::npos);
+
+    // Safe mode, a title profile, a package drive and the frame budget are
+    // appended after the frame budget and carried into the report.
+    DiagnoseOptions flagged;
+    flagged.package = "bundle";
+    flagged.safe_mode = true;
+    flagged.profile_path = "profiles/demo.json";
+    flagged.package_drive = "H";
+    flagged.frames = 3;
+    flagged.prefer_warp = true;
+    const std::vector<std::string> args = BuildDiagnoseBootArgs(flagged);
+    SX_REQUIRE(args.size() == 16);
+    SX_REQUIRE(args[4] == "--warp");
+    SX_REQUIRE(args[9] == "--frames");
+    SX_REQUIRE(args[10] == "3");
+    SX_REQUIRE(args[11] == "--safe-mode");
+    SX_REQUIRE(args[12] == "--profile");
+    SX_REQUIRE(args[13] == "profiles/demo.json");
+    SX_REQUIRE(args[14] == "--package-drive");
+    SX_REQUIRE(args[15] == "H");
+
+    const DiagnoseReport report =
+        BuildDiagnoseReport("", flagged, BootOutcome{}, ArtifactSummary{});
+    SX_REQUIRE(report.boot_flags.safe_mode);
+    SX_REQUIRE(report.boot_flags.profile == "profiles/demo.json");
+    SX_REQUIRE(report.boot_flags.package_drive == "H");
+    SX_REQUIRE(report.boot_flags.frames == 3u);
+
+    const std::string json = FormatDiagnoseJson(report);
+    Json document;
+    std::string error;
+    SX_REQUIRE(Json::Parse(json, &document, &error));
+    const Json* boot_flags = document.Find("boot_flags");
+    SX_REQUIRE(boot_flags != nullptr && boot_flags->type == Json::Type::kObject);
+    const Json* safe_mode = boot_flags->Find("safe_mode");
+    SX_REQUIRE(safe_mode != nullptr && safe_mode->type == Json::Type::kBool);
+    SX_REQUIRE(safe_mode->boolean);
+    const Json* profile = boot_flags->Find("profile");
+    SX_REQUIRE(profile != nullptr && profile->text == "profiles/demo.json");
+    const Json* package_drive = boot_flags->Find("package_drive");
+    SX_REQUIRE(package_drive != nullptr && package_drive->text == "H");
+    const Json* frames = boot_flags->Find("frames");
+    SX_REQUIRE(frames != nullptr && frames->number == 3.0);
+
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("- Boot flags: safe mode on, profile `profiles/demo.json`, "
+                             "package drive `H`, frames 3") != std::string::npos);
+
+    // A profile path with a backtick or a newline cannot break the Markdown line.
+    DiagnoseOptions crafted = flagged;
+    crafted.profile_path = "evil`tick\nline";
+    const DiagnoseReport crafted_report =
+        BuildDiagnoseReport("", crafted, BootOutcome{}, ArtifactSummary{});
+    const std::string crafted_markdown = FormatDiagnoseMarkdown(crafted_report);
+    SX_REQUIRE(crafted_markdown.find("- Boot flags: safe mode on, profile `evil'tick line`, "
+                                     "package drive `H`, frames 3") != std::string::npos);
+}
+
+int CallDiagnoseCommand(const std::vector<std::string>& args) {
+    std::vector<std::string> owned = args;
+    std::vector<char*> argv;
+    argv.reserve(owned.size());
+    for (std::string& arg : owned) argv.push_back(arg.data());
+    return RunDiagnoseCommand(static_cast<int>(argv.size()), argv.data());
+}
+
+// Issue #769: a malformed package drive or an empty or missing profile path is
+// a usage error (exit 2), never a boot.
+void TestMalformedLaunchFlagsAreUsageErrors() {
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "HH"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "1"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    std::string("H:") + "\\"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    ""}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "H", "--package-drive"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--profile",
+                                    ""}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--profile"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--safe-mode",
+                                    "--package-drive", "HH"}) == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -908,5 +1030,7 @@ int main() {
     TestFrameStallExitCodeClassified();
     TestCrashClassificationRuleTable();
     TestCrashClassificationInDiagnose();
+    TestBootLaunchFlags();
+    TestMalformedLaunchFlagsAreUsageErrors();
     return 0;
 }
