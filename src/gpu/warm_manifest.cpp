@@ -518,6 +518,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #747: the child run-state page carries run counters only and
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_CHILD_RUN_STATE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
@@ -610,6 +613,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // compile; it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #576: the in-run preload reads the recorded book at device creation;
+        // it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_WARMUP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WORKERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_EVENTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_TIMING", WarmEnvCacheClass::kRuntimeOnly},
@@ -661,6 +667,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STRUCTURAL_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SYNC_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #772: the metadata buffer is written and bound at a table bind
+        // and changes no cached shader bytes and no cache identity.
+        {"BLACKWALL_TABLE_INDIRECTION_METADATA", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_DETILE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_STREAM_PRESSURE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", WarmEnvCacheClass::kRuntimeOnly},
