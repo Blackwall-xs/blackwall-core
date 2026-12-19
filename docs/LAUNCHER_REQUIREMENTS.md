@@ -117,7 +117,7 @@ documentation.
 
 | Fact | Available today | Contract the launcher consumes |
 | :--- | :--- | :--- |
-| Host capability report | `blackwall --doctor --json` prints one JSON object with `gpu`, `agility_sdk`, `os_memory`, `tdr` and `summary` sections, plus `"schema": "blackwall.doctor/1"` as its first member (implemented, follow-up 13.1). The launcher refuses an unknown schema tag and tolerates unknown members. | The launcher reads `gpu.vendor_id`, `gpu.dedicated_vram_bytes`, `gpu.is_uma`, `gpu.gpu_upload_heap_supported`, `gpu.recommended_profile`, `agility_sdk.feature_tier`, `os_memory.commit_headroom_bytes`, `os_memory.pagefile_warning`, `tdr.tdr_warning` and `summary.overall_pass` for its first-run page, VRAM band and warnings. |
+| Host capability report | `blackwall --doctor --json` prints one JSON object with `gpu`, `agility_sdk`, `os_memory`, `tdr` and `summary` sections, plus `"schema": "blackwall.doctor/1"` as its first member (implemented, follow-up 13.1). The launcher refuses an unknown schema tag and tolerates unknown members. The standalone mirror `tools/preflight_doctor.py [--json]` emits the same `blackwall.doctor/1` member lists without a build, probes the GPU through DXGI and D3D12 COM vtable calls, checks the same colocated and System32 `D3D12Core.dll` locations, and refuses an unknown or missing schema tag with a named error; `--native-json FILE` validates a saved native report and `--prefer-native` runs a built runner when one exists. | The launcher reads `gpu.vendor_id`, `gpu.dedicated_vram_bytes`, `gpu.is_uma`, `gpu.gpu_upload_heap_supported`, `gpu.recommended_profile`, `agility_sdk.feature_tier`, `os_memory.commit_headroom_bytes`, `os_memory.pagefile_warning`, `tdr.tdr_warning` and `summary.overall_pass` for its first-run page, VRAM band and warnings. |
 | Runtime version | `blackwall --version` prints the runner version banner | the launcher caches the answer keyed by the runner file's hash and rejects a runner whose version banner does not start with the expected product identity. A replaced runner file invalidates the cache. |
 | Boot plan | implemented (issue #777): `blackwall boot <package_dir> --print-plan` prints one `blackwall.boot-plan/1` document (planned stage, resolved profile source, mode flags, safe-mode set, requested and available package drive, effective switches and the command line) and exits 0 without mapping or starting anything | the launcher refuses an unknown schema tag and tolerates unknown members; it reads the plan to show the resolved launch before spawning the runner (ENV-7) |
 | Boot report | implemented (issue #569): `blackwall boot --report <path>` writes the boot-wide report on every boot exit path (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`); the old import-routing run report is `--run-report` | `blackwall.boot-report/1` (follow-up 13.2, implemented): one JSON object per boot with `schema`, `runner_version`, `exit_class` (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error`), frame counts (`frames_presented`, `frames_refused`, `frames_missed`, `frames_late`), `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, the `warm_cache` counters, the `stages` timings and the `switches` in effect, plus the optional `audio_silent_fallback` object (`occurred`, `count`, issue #768) written only when the run fell back to the silent XAudio2 output. A reader (`ParseBootReportJson`) refuses another schema tag and tolerates new members. Since issue #848 `blackwall diagnose` and `blackwall matrix` pass `--report` to every bounded boot they run and the diagnose report carries the parsed fields in a `boot_report` object (see [docs/SCHEMAS.md](SCHEMAS.md) section 9). |
@@ -345,6 +345,15 @@ documented safe-mode set in `docs/ENV_SWITCHES.md`.
   design statements for future work.
 - `blackwall --doctor --json` exists and emits `"schema": "blackwall.doctor/1"`
   as its first member (13.1, documented in [docs/SCHEMAS.md](SCHEMAS.md)).
+- The standalone mirror `tools/preflight_doctor.py` emits the same
+  `blackwall.doctor/1` member lists on Windows and the same `schema` plus
+  `error` shape on non-Windows hosts, probes the GPU through DXGI and D3D12
+  COM vtable calls at the native Gen9 thresholds, and checks the same colocated
+  and System32 `D3D12Core.dll` locations. Its answers are still a second
+  implementation checked by schema parity and host runs, not proven identical
+  to the native doctor on every driver; the launcher can consume a native
+  report through `--native-json` or `--prefer-native` when a build is present.
+  The launcher-side call is not coded anywhere because no launcher exists yet.
 - A boot-wide report JSON exists since issue #569 (13.2): `blackwall boot
   --report <path>` writes `blackwall.boot-report/1` on every exit path, and
   the import-routing journal is now `--run-report`. A child-process boot with

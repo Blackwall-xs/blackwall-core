@@ -9,6 +9,7 @@ Standard library only: unittest + tempfile. No tracked files are mutated.
 import json
 import os
 import pathlib
+import platform
 import re
 import shutil
 import subprocess
@@ -1504,6 +1505,37 @@ class TestSanitizerCiLane(unittest.TestCase):
         self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
 
 
+SCHEMAS_DOC = os.path.join(REPO_ROOT, "docs", "SCHEMAS.md")
+
+
+def doctor_schema_members():
+    """Reads the blackwall.doctor/1 Windows member table from docs/SCHEMAS.md."""
+    with open(SCHEMAS_DOC, encoding="utf-8") as handle:
+        text = handle.read()
+    section = text.split("## 1. `blackwall.doctor/1`", 1)[1]
+    section = section.split("### Non-Windows output", 1)[0]
+    rows = {}
+    for line in section.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or cells[1] != "object":
+            continue
+        rows[cells[0].strip("`")] = tuple(re.findall(r"`([^`]+)`", cells[2]))
+    return rows
+
+
+def minimal_doctor_document():
+    document = {"schema": preflight_doctor.DOCTOR_SCHEMA}
+    for section, members in preflight_doctor.DOCTOR_SECTION_MEMBERS.items():
+        document[section] = {
+            member: ([] if member in ("warnings", "errors") else False)
+            for member in members
+        }
+    document["summary"] = {"overall_pass": True, "has_warnings": False, "has_errors": False}
+    return document
+
+
 class TestPreflightDoctor(unittest.TestCase):
     def test_instantiation(self):
         doctor = preflight_doctor.PreflightDoctor()
@@ -1519,12 +1551,99 @@ class TestPreflightDoctor(unittest.TestCase):
             text=True,
         )
         report = json.loads(result.stdout)
-        self.assertIn("gpu", report)
-        self.assertIn("agility_sdk", report)
-        self.assertIn("os_memory", report)
-        self.assertIn("tdr", report)
-        self.assertIn("summary", report)
-        self.assertIsInstance(report["summary"], dict)
+        self.assertEqual(next(iter(report)), "schema")
+        self.assertEqual(report["schema"], preflight_doctor.DOCTOR_SCHEMA)
+        if platform.system() == "Windows":
+            self.assertEqual(
+                list(report),
+                ["schema", "gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+            )
+            self.assertIsInstance(report["summary"], dict)
+            self.assertIsInstance(report["summary"]["has_warnings"], bool)
+            self.assertIsInstance(report["summary"]["has_errors"], bool)
+        else:
+            self.assertEqual(list(report), ["schema", "error"])
+            self.assertEqual(report["error"], preflight_doctor.DOCTOR_NON_WINDOWS_ERROR)
+
+    def test_schema_members_match_native_doctor_schema(self):
+        expected = doctor_schema_members()
+        self.assertEqual(
+            list(expected),
+            ["gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+        )
+        doctor = preflight_doctor.PreflightDoctor()
+        doctor.collect_sections()
+        document = doctor.build_report_document()
+        self.assertEqual(
+            list(document),
+            ["schema", "gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+        )
+        for section, members in expected.items():
+            self.assertEqual(tuple(document[section]), members, section)
+        self.assertIsInstance(document["summary"]["overall_pass"], bool)
+        self.assertIsInstance(document["summary"]["has_warnings"], bool)
+        self.assertIsInstance(document["summary"]["has_errors"], bool)
+        self.assertIs(preflight_doctor.validate_doctor_report(document), document)
+
+    def test_unknown_schema_tag_is_refused_with_named_error(self):
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.parse_doctor_report_json(json.dumps({"schema": "blackwall.doctor/99"}))
+        message = str(ctx.exception)
+        self.assertIn("doctor report refused", message)
+        self.assertIn("unknown schema tag", message)
+        self.assertIn("blackwall.doctor/99", message)
+
+    def test_missing_schema_tag_is_refused(self):
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.parse_doctor_report_json(json.dumps({"gpu": {}}))
+        self.assertIn("unknown schema tag missing", str(ctx.exception))
+
+    def test_missing_section_member_is_refused(self):
+        document = minimal_doctor_document()
+        del document["gpu"]["adapter_description"]
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.validate_doctor_report(document)
+        self.assertIn("section gpu is missing members adapter_description", str(ctx.exception))
+
+    def test_failed_feature_probe_records_named_error(self):
+        errors = []
+        self.assertFalse(
+            preflight_doctor.interpret_probe_result(0x80004005, "D3D12_FEATURE_SHADER_MODEL", errors)
+        )
+        self.assertEqual(
+            errors,
+            ["CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL) failed: HRESULT 0x80004005"],
+        )
+        self.assertTrue(
+            preflight_doctor.interpret_probe_result(0, "D3D12_FEATURE_SHADER_MODEL", errors)
+        )
+        self.assertEqual(len(errors), 1)
+
+    def test_native_json_cli_refuses_unknown_schema_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "report.json", json.dumps({"schema": "blackwall.doctor/99"}))
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "preflight_doctor.py"),
+                 "--native-json", path, "--json"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, preflight_doctor.DOCTOR_REFUSED_EXIT)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown schema tag", result.stderr)
+
+    def test_native_json_cli_accepts_valid_report(self):
+        document = minimal_doctor_document()
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "report.json", json.dumps(document))
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "preflight_doctor.py"),
+                 "--native-json", path, "--json"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), document)
 
     def test_format_bytes(self):
         self.assertEqual(preflight_doctor.format_bytes(0), "0.00 B")
