@@ -4531,11 +4531,13 @@ std::shared_ptr<const ShimPipelineFamilyBook> ShimPipelineFamilyBookEntries() {
 // pre-request must never mark the state bad in the frame pool, because the
 // state's own creation still has to compile it.
 blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory ShimFamilyCompileFactory(
-    blackwall::rdna2::LiftCache* lift_cache) {
-    if (!ShimPipelineFamilyPrefetchArmed() || lift_cache == nullptr) return {};
+    std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache) {
+    if (!ShimPipelineFamilyPrefetchArmed() || !lift_cache) return {};
     const std::shared_ptr<const ShimPipelineFamilyBook> book = ShimPipelineFamilyBookEntries();
     if (!book || book->by_key.empty()) return {};
     const std::string directory = book->directory;
+    // The cache is captured by shared ownership, so a pre-requested sibling's
+    // lift job keeps it alive even after its device is torn down.
     return [book, directory, lift_cache](uint64_t sibling_key)
                -> blackwall::gpu::PipelineWorkerPool::Compile {
         const auto it = book->by_key.find(sibling_key);
@@ -17229,16 +17231,19 @@ struct XboxD3D12DeviceProxy {
     // the module a state becomes is worth not lifting again, and a run that wants
     // it on disk answers through the pipeline library instead.
     std::mutex lift_cache_mutex;
-    std::unique_ptr<blackwall::rdna2::LiftCache> lift_cache;
+    // Issue #642: the cache is held through a shared pointer because a queued
+    // or running family pre-request lift job keeps the cache alive after this
+    // proxy has been released.
+    std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache;
     // Issue #576: this proxy's in-run preload of the recorded pipeline book.
     // Declared after the lift cache so its workers are waited on before the
     // cache they write into is destroyed.
     std::shared_ptr<blackwall::gpu::PipelinePreloadRun> preload_run;
 
-    blackwall::rdna2::LiftCache& LiftCacheRef() {
+    std::shared_ptr<blackwall::rdna2::LiftCache> LiftCacheRef() {
         std::lock_guard<std::mutex> lock(lift_cache_mutex);
-        if (!lift_cache) lift_cache = std::make_unique<blackwall::rdna2::LiftCache>();
-        return *lift_cache;
+        if (!lift_cache) lift_cache = std::make_shared<blackwall::rdna2::LiftCache>();
+        return lift_cache;
     }
 
     // The proxy lift cache's own hit and miss counts, or false when no lift has
@@ -18689,8 +18694,9 @@ blackwall::Status TranslateComShaderStage(XboxD3D12DeviceProxy* device, const vo
     // held for the whole call, so a record made on another thread cannot free it
     // underneath the lift.
     const auto learned = LearnedFallbackTable();
+    const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache = device->LiftCacheRef();
     const blackwall::Status translate_st = blackwall::TranslateXboxShaderToPc(
-        console, translated, &device->LiftCacheRef(), contract_digest, learned.get(),
+        console, translated, lift_cache.get(), contract_digest, learned.get(),
         stage_metadata, extra_outputs);
     return translate_st;
 }
@@ -19208,7 +19214,7 @@ intptr_t CreateGraphicsPipelineStateBody(
         }
         hr = CompileGraphicsPipelineWithPool(
             obj->pc_device, desc, GraphicsPipelineKey(desc), &pc_pso,
-            ShimFamilyCompileFactory(&obj->LiftCacheRef()), manifest_key);
+            ShimFamilyCompileFactory(obj->LiftCacheRef()), manifest_key);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
         }
@@ -25129,7 +25135,9 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         // states; with the switch off nothing here runs.
         ResolveShimPipelineWarmup();
         if (ShimPipelineWarmupArmed()) {
-            proxy->preload_run = StartShimPipelinePreload(proxy->LiftCacheRef());
+            const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
+                proxy->LiftCacheRef();
+            proxy->preload_run = StartShimPipelinePreload(*lift_cache);
         }
         *ppvDevice = proxy;
         return S_OK;
@@ -28536,7 +28544,9 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     // recorded book is preloaded into it as well when the switch arms it.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed()) {
-        proxy->preload_run = StartShimPipelinePreload(proxy->LiftCacheRef());
+        const std::shared_ptr<blackwall::rdna2::LiftCache> lift_cache =
+            proxy->LiftCacheRef();
+        proxy->preload_run = StartShimPipelinePreload(*lift_cache);
     }
     *out_guest_device = proxy;
     return 0;
@@ -29444,11 +29454,15 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     // lift contract both the preload and this path key by.
     // Issue #642: the family pre-request also lifts recorded siblings into the
     // same cache, so the handle path consults it while either switch is armed.
-    blackwall::rdna2::LiftCache* lift_cache =
-        ((ShimPipelineWarmupArmed() || ShimPipelineFamilyPrefetchArmed()) &&
-         dev.backend != nullptr)
-            ? &dev.backend->LiftCache()
-            : nullptr;
+    // The cache is held through a shared pointer because the family factory
+    // captures it by value: a sibling lift job queued or running when this
+    // device is destroyed keeps the cache alive instead of touching a freed one.
+    std::shared_ptr<blackwall::rdna2::LiftCache> family_lift_cache;
+    if ((ShimPipelineWarmupArmed() || ShimPipelineFamilyPrefetchArmed()) &&
+        dev.backend != nullptr) {
+        family_lift_cache = dev.backend->LiftCacheShared();
+    }
+    blackwall::rdna2::LiftCache* lift_cache = family_lift_cache.get();
     const uint64_t family_shader_identity =
         blackwall::HashShaderBytes(vs_in.data(), vs_in.size());
     const uint64_t lift_contract = lift_cache ? rs_it->second->lift_contract_digest : 0ull;
@@ -29638,7 +29652,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
             }
             hr = CompileGraphicsPipelineWithPool(
                 native_dev, pso_desc, library_digest, &entry->native,
-                ShimFamilyCompileFactory(lift_cache));
+                ShimFamilyCompileFactory(family_lift_cache));
             if (FAILED(hr) || !entry->native) {
                 entry->native = nullptr;
                 retry_under_twin();

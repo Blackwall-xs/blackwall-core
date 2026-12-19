@@ -42,6 +42,15 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Issue #642: a family pre-request lift job is queued in its own job-key
+// namespace, salted apart from the manifest pipeline key it pre-requests. The
+// sibling's own pooled compile later submits under the manifest key itself, so
+// a lift job that had taken that key would refuse that submission and leave the
+// caller to compile on the title thread. A failure of a lift job is booked
+// against its salted key too, never against the manifest key the real compile
+// uses.
+constexpr uint64_t kFamilyPrefetchJobSalt = 0xCBF29CE484222325ull;
+
 // Issue #616: the per-thread marker set by the pool's own worker threads.
 thread_local bool t_pipeline_worker = false;
 
@@ -1153,16 +1162,17 @@ bool PipelineWorkerPool::SubmitWithFamily(uint64_t key, Compile compile,
         std::lock_guard<std::mutex> lock(impl_->mutex);
         for (auto& pending : ready) {
             const uint64_t sibling = pending.first;
+            const uint64_t job_key = sibling ^ kFamilyPrefetchJobSalt;
             if (impl_->bad.count(sibling) != 0 ||
                 impl_->device_lost_excluded_keys.count(sibling) != 0 ||
-                impl_->jobs.count(sibling) != 0) {
+                impl_->jobs.count(sibling) != 0 || impl_->jobs.count(job_key) != 0) {
                 impl_->family_queue_refused.fetch_add(1, std::memory_order_relaxed);
                 continue;
             }
             Impl::Job sibling_job;
             sibling_job.compile = std::move(pending.second);
-            impl_->jobs.emplace(sibling, std::move(sibling_job));
-            impl_->queue.push_back(sibling);
+            impl_->jobs.emplace(job_key, std::move(sibling_job));
+            impl_->queue.push_back(job_key);
             impl_->submitted.fetch_add(1, std::memory_order_relaxed);
             impl_->family_queued.fetch_add(1, std::memory_order_relaxed);
             queued = true;

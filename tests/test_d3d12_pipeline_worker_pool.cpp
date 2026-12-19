@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1466,8 +1467,10 @@ void TheFamilyPrefetchQueuesSiblingsOnce() {
         SX_REQUIRE(stats.submitted == 3u);
         SX_REQUIRE(stats.compiled == 3u);
         SX_REQUIRE(pool.IsDone(primary));
-        SX_REQUIRE(pool.IsDone(sibling_one));
-        SX_REQUIRE(pool.IsDone(sibling_two));
+        // The sibling lift jobs sit in their own job-key namespace, so they do
+        // not stand in for the states' own pooled compiles.
+        SX_REQUIRE(!pool.IsDone(sibling_one));
+        SX_REQUIRE(!pool.IsDone(sibling_two));
         {
             std::lock_guard<std::mutex> lock(calls_mutex);
             SX_REQUIRE(sibling_calls.size() == 2u);
@@ -1575,7 +1578,8 @@ void TheFamilyPrefetchQueuesSiblingsOnce() {
         SX_REQUIRE(bad_compile_calls.load() == 0);
         SX_REQUIRE(good_compile_calls.load() == 1);
         SX_REQUIRE(!pool.IsDone(bad_sibling));
-        SX_REQUIRE(pool.IsDone(good_sibling));
+        // The lift job does not occupy the manifest key of the good sibling.
+        SX_REQUIRE(!pool.IsDone(good_sibling));
     }
 
     // With the switch off the same submission queues nothing and moves no
@@ -1614,6 +1618,98 @@ void TheFamilyPrefetchQueuesSiblingsOnce() {
     }
 }
 
+// Issue #642: a pre-requested sibling's lift job must not hold the sibling's
+// own manifest pipeline key. After the lift job has finished, the state's own
+// submission is accepted and its compile runs once on a pool worker instead of
+// being refused and falling back to the calling thread.
+void AFamilySiblingIsCompiledByThePoolAfterItsLiftJob() {
+    PipelineWorkerPool pool(1, 5000);
+    pool.SetFamilyPrefetchArmed(true);
+    const uint64_t identity = 0x6425a0ull;
+    const uint64_t primary = 0x642501ull;
+    const uint64_t sibling = 0x642502ull;
+    SX_REQUIRE(pool.RecordFamily({primary, identity}));
+    SX_REQUIRE(pool.RecordFamily({sibling, identity}));
+    std::atomic<int> lift_calls{0};
+    std::atomic<int> lift_on_worker{0};
+    const PipelineWorkerPool::FamilyCompileFactory factory =
+        [&lift_calls, &lift_on_worker, sibling](uint64_t sibling_key)
+        -> PipelineWorkerPool::Compile {
+        if (sibling_key != sibling) return {};
+        return [&lift_calls, &lift_on_worker]() -> Status {
+            lift_calls.fetch_add(1);
+            if (OnPipelineWorkerThread()) lift_on_worker.fetch_add(1);
+            return Status::Ok();
+        };
+    };
+    SX_REQUIRE(pool.SubmitWithFamily(
+        primary, []() -> Status { return Status::Ok(); }, factory));
+    pool.Drain();
+    SX_REQUIRE(lift_calls.load() == 1);
+    SX_REQUIRE(lift_on_worker.load() == 1);
+    std::atomic<int> real_calls{0};
+    std::atomic<int> real_on_worker{0};
+    SX_REQUIRE(pool.SubmitWithFamily(
+        sibling,
+        [&real_calls, &real_on_worker]() -> Status {
+            real_calls.fetch_add(1);
+            if (OnPipelineWorkerThread()) real_on_worker.fetch_add(1);
+            return Status::Ok();
+        },
+        factory));
+    const PipelineAwaitResult awaited = pool.Await(sibling);
+    SX_REQUIRE(awaited.outcome == PipelineWait::kReady);
+    SX_REQUIRE(real_calls.load() == 1);
+    SX_REQUIRE(real_on_worker.load() == 1);
+    SX_REQUIRE(pool.IsDone(sibling));
+    const PipelinePoolStats stats = pool.Stats();
+    SX_REQUIRE(stats.family_hits == 1u);
+    SX_REQUIRE(stats.family_queued == 1u);
+    SX_REQUIRE(stats.family_queue_refused == 0u);
+    SX_REQUIRE(stats.submitted == 3u);
+    SX_REQUIRE(stats.compiled == 3u);
+}
+
+// Issue #642: a sibling lift compile captures its device's lift cache through a
+// shared pointer. The pool keeps a queued or running compile alive after the
+// submitter drops its own reference, and releases it once the job finishes.
+void AQueuedFamilyLiftJobKeepsItsCacheAlive() {
+    PipelineWorkerPool pool(1, 5000);
+    pool.SetFamilyPrefetchArmed(true);
+    const uint64_t identity = 0x6426a0ull;
+    const uint64_t primary = 0x642601ull;
+    const uint64_t sibling = 0x642602ull;
+    SX_REQUIRE(pool.RecordFamily({primary, identity}));
+    SX_REQUIRE(pool.RecordFamily({sibling, identity}));
+    auto cache = std::make_shared<int>(0x642);
+    std::weak_ptr<int> watch = cache;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    {
+        const PipelineWorkerPool::FamilyCompileFactory factory =
+            [cache, &entered, &release, sibling](uint64_t sibling_key)
+            -> PipelineWorkerPool::Compile {
+            if (sibling_key != sibling) return {};
+            return [cache, &entered, &release]() -> Status {
+                (void)cache;
+                entered.store(true);
+                while (!release.load()) SleepMicros(100);
+                return Status::Ok();
+            };
+        };
+        SX_REQUIRE(pool.SubmitWithFamily(
+            primary, []() -> Status { return Status::Ok(); }, factory));
+    }
+    // The factory is gone; only the pool's queued job holds the capture now.
+    cache.reset();
+    for (int i = 0; i < 500 && !entered.load(); ++i) SleepMicros(100);
+    SX_REQUIRE(entered.load());
+    SX_REQUIRE(!watch.expired());
+    release.store(true);
+    pool.Drain();
+    SX_REQUIRE(watch.expired());
+}
+
 }  // namespace
 
 int main() {
@@ -1647,6 +1743,8 @@ int main() {
     TheBookPreloadHandlesAMissingBook();
     ThePreloadKeepsFramePoolKeysSeparate();
     TheFamilyPrefetchQueuesSiblingsOnce();
+    AFamilySiblingIsCompiledByThePoolAfterItsLiftJob();
+    AQueuedFamilyLiftJobKeepsItsCacheAlive();
     std::cout << "[test_d3d12_pipeline_worker_pool] all checks passed\n";
     return 0;
 }

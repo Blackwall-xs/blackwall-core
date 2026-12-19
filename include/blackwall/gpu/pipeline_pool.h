@@ -503,7 +503,9 @@ public:
     // shader family, looks up the recorded siblings (at most 64) and queues
     // each one the pool still needs, with the compile `sibling_compile(sibling_key)`
     // answers. No wait is added or changed: every sibling is an ordinary job on
-    // the same workers. `family_key`, when non-zero, names the family record
+    // the same workers, queued under a salted job key of its own so the
+    // sibling's manifest pipeline key stays free for its own pooled compile.
+    // `family_key`, when non-zero, names the family record
     // for a caller whose pool key differs from its manifest pipeline key. With
     // the pre-request off, SubmitWithFamily is Submit and moves no family counter.
     bool RecordFamily(const PipelineFamilyKey& key);

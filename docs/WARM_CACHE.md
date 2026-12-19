@@ -177,11 +177,15 @@ A 65th family key is counted (`family_cap_spilled`) and dropped from the lookup;
 a sibling already queued, finished, remembered bad or excluded by device loss
 is refused and counted (`family_queue_refused`), never queued; `family_hits`
 and `family_queued` count first submissions that found siblings and siblings
-queued. A failed sibling lift is logged and answered Ok, so the frame pool's
-bad set and the faulted store are never touched by a pre-request. No wait is
-added or changed, and a run with no book has no recorded siblings to pre-request.
-The switch is runtime-only: it leaves the warm cache identity and cached bytes
-unchanged.
+queued. Each queued sibling lift job is tracked under a salted job key of its
+own, so the sibling's later submission under its manifest key is accepted and
+compiled by a worker. A failed sibling lift is logged and answered Ok, so the
+frame pool's bad set and the faulted store are never touched by a pre-request.
+No wait is added or changed, and a run with no book has no recorded siblings to
+pre-request. The book snapshot is read once per run, so a sibling recorded live
+after that snapshot is selected, refused for having no recorded blobs and
+counted in `family_queue_refused` rather than queued. The switch is
+runtime-only: it leaves the warm cache identity and cached bytes unchanged.
 
 ## Cache classification of the runner switches
 

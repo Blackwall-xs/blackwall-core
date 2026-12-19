@@ -322,15 +322,19 @@ pool. A sibling already queued, finished, remembered bad or excluded by device
 loss is not queued and is counted as `family_queue_refused`; `family_hits` and
 `family_queued` count first submissions that found siblings and siblings
 queued. The family is marked looked at on its first accepted submission, so the
-same siblings are never queued twice. No wait is added or changed: a sibling is
-an ordinary job on the same workers and the title's own bounded wait is the one
-it was. `PipelinePoolStats` exposes `family_hits`, `family_queued`,
+same siblings are never queued twice. Each queued sibling lift job is tracked
+under a salted job key of its own, so the sibling's own later pool submission
+under its manifest key is accepted and compiled by a worker. No wait is added
+or changed: a sibling is an ordinary job on the same workers and the title's
+own bounded wait is the one it was. `PipelinePoolStats` exposes `family_hits`, `family_queued`,
 `family_queue_refused` and `family_cap_spilled`. With the switch off the pool
 never reads the index, queues no sibling and moves no family counter. A run
 with no book still records its live states, but the sibling compiler has no
 recorded blobs to lift, so nothing is queued from a family that has only live
-states. The switch is classified runtime-only: it changes no cached bytes and
-no cache identity.
+states. The book snapshot is read once per run, so a sibling recorded live
+after that snapshot is selected, refused by the factory for having no recorded
+blobs, and counted in `family_queue_refused` instead of queued. The switch is
+classified runtime-only: it changes no cached bytes and no cache identity.
 
 ## 3. The pipeline book and the offline warm-up
 
