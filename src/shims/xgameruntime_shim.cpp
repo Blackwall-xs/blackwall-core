@@ -2515,8 +2515,18 @@ bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
 
 namespace {
 
+// Issue #847: the section options the guest XMem allocator builds once from
+// the environment switches (BLACKWALL_XMEM_VEH_WATCH, BLACKWALL_XMEM_FILEBACKED
+// and BLACKWALL_XMEM_SECTION_DIR). The unified manager and every routed guest
+// allocation's range descriptor share these options.
+const blackwall::XMemSectionOptions& GuestXMemSectionOptions() {
+    static const blackwall::XMemSectionOptions options =
+        blackwall::XMemSectionOptionsFromEnvironment();
+    return options;
+}
+
 blackwall::UnifiedMemoryManager& GetUnifiedMem() {
-    static blackwall::UnifiedMemoryManager mgr;
+    static blackwall::UnifiedMemoryManager mgr(GuestXMemSectionOptions());
     return mgr;
 }
 
@@ -2802,15 +2812,22 @@ int32_t XMemAllocatePhysicalPages(
     // The plan the adapter gets is the plan these pages are served under; asking
     // for the shared runtime initializes it once, from DXGI, for both DLLs.
     blackwall::XMemRuntime& xmem_runtime = blackwall::SharedXMemRuntime();
-    // Issue #638: behind the existing open-heap switch, route this guest
-    // allocation's range descriptor through the per-range policy. The shim page
-    // table still serves the allocation; only when the policy takes rung 3 and
-    // the existing-heaps probe accepts the range is it recorded on an opened
-    // heap. With the switch off none of this runs and the path is unchanged.
-    if (blackwall::XMemOpenHeapSwitchIsOn(std::getenv("BLACKWALL_XMEM_OPEN_HEAP"))) {
+    // Issue #638 and #847: when the mapping engine is enabled (or the existing
+    // open-heap switch is), route this guest allocation's range descriptor
+    // through the per-range policy, so rungs 1 and 2 are decided and counted as
+    // well as the heap rung. The shim page table still serves the allocation;
+    // only when the policy takes rung 3 and the existing-heaps probe accepts
+    // the range is it recorded on an opened heap. The heap rung stays behind
+    // BLACKWALL_XMEM_OPEN_HEAP: with it off the router records the rung and
+    // falls through to the shim page table, counted. With neither switch armed
+    // none of this runs and the path is unchanged.
+    const bool xmem_engine_on = blackwall::XMemSwitchIsOn(std::getenv("BLACKWALL_XMEM_MAPPING"));
+    const bool open_heap_on =
+        blackwall::XMemOpenHeapSwitchIsOn(std::getenv("BLACKWALL_XMEM_OPEN_HEAP"));
+    if (xmem_engine_on || open_heap_on) {
         blackwall::XMemGuestAllocationRouter& router = xmem_runtime.GuestAllocations();
         router.SetEnabled(true);
-        if (!router.HasHeapOpener()) {
+        if (open_heap_on && !router.HasHeapOpener()) {
             // Issue #767: the first rung 3 decision builds the live probe from
             // the registered process device; the support answer is cached per
             // device and a refusal leaves the shim path unchanged.
@@ -2818,23 +2835,44 @@ int32_t XMemAllocatePhysicalPages(
         }
         blackwall::XMemRangeDescriptor range = blackwall::MakeXMemGuestAllocationDescriptor(
             static_cast<uint64_t>(first_frame) * (kXMemPageSize / kXMemFramesPerPage), total_bytes,
-            blackwall::XMemRangeClass::R2CpuAndGpu);
+            blackwall::XMemRangeClass::R2CpuAndGpu, GuestXMemSectionOptions());
 #if defined(_WIN32)
         range.committed = section->handle != nullptr;
 #else
         range.committed = !section->fallback_storage.empty();
 #endif
+        // The armed state of the dirty-page watch and file-backed switches is
+        // logged once process-wide, and only when at least one is armed.
+        static std::once_flag guest_options_logged;
+        std::call_once(guest_options_logged, [&range]() {
+            if (!range.dirty_page_watch && !range.file_backed_sections) {
+                return;
+            }
+            char line[192] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][xmem] guest-allocation options watch=%s backing=%s\n",
+                          range.dirty_page_watch ? "on" : "off",
+                          range.file_backed_sections ? "file-backed" : "pagefile-backed");
+            std::fputs(line, stderr);
+            std::fflush(stderr);
+        });
         const blackwall::XMemGuestAllocationRoute route = router.Route(range);
         if (TraceEnabled()) {
-            char line[256] = {};
+            char line[384] = {};
             std::snprintf(line, sizeof(line),
                           "[Blackwall][xmem] guest-route base=0x%llX bytes=0x%llX rung=%s "
-                          "action=%s probe=%s\n",
+                          "action=%s probe=%s placement=0x%llX+0x%llX heap=%s watch=%s "
+                          "backing=%s\n",
                           static_cast<unsigned long long>(range.base),
                           static_cast<unsigned long long>(range.size),
                           blackwall::XMemRungName(route.served.rung),
                           blackwall::XMemGuestRouteActionName(route.action),
-                          blackwall::XMemProbeOutcomeName(route.probe_outcome));
+                          blackwall::XMemProbeOutcomeName(route.probe_outcome),
+                          static_cast<unsigned long long>(route.placement.base),
+                          static_cast<unsigned long long>(route.placement.size),
+                          route.placement.heap ? "yes" : "no",
+                          range.dirty_page_watch ? "on" : "off",
+                          range.file_backed_sections ? "file-backed" : "pagefile-backed");
             std::fputs(line, stderr);
             std::fflush(stderr);
         }
