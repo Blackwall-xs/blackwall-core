@@ -1682,5 +1682,83 @@ class TestPreflightDoctor(unittest.TestCase):
         self.assertEqual(preflight_doctor.mesh_shader_tier_name(5), "unknown (5)")
 
 
+class TestConformanceFindingsBaseline(unittest.TestCase):
+    """Issue #857: the checked-in conformance findings fixture contract."""
+
+    FIXTURES = (
+        "baseline.json",
+        "run-known.json",
+        "run-new-finding.json",
+        "run-fixed.json",
+        "run-other-adapter.json",
+    )
+    OUTCOMES = ("pass", "skip", "finding", "fail")
+
+    def load(self, name):
+        path = os.path.join(REPO_ROOT, "tests", "fixtures", "conformance", name)
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_every_fixture_is_generic_and_follows_the_schema(self):
+        for name in self.FIXTURES:
+            doc = self.load(name)
+            self.assertEqual(list(doc.keys()), ["schema", "adapters"], name)
+            self.assertEqual(doc["schema"], "blackwall.conformance-findings/1", name)
+            self.assertIsInstance(doc["adapters"], list, name)
+            self.assertGreaterEqual(len(doc["adapters"]), 1, name)
+            for adapter in doc["adapters"]:
+                self.assertEqual(
+                    list(adapter.keys()),
+                    ["vendor", "device_family_class", "driver_version_class", "cases"],
+                    name,
+                )
+                self.assertRegex(adapter["vendor"], r"^0x[0-9a-f]{4}$", name)
+                self.assertTrue(adapter["device_family_class"], name)
+                self.assertRegex(
+                    adapter["driver_version_class"], r"^(n/a|[0-9]+\.[0-9]+)$", name
+                )
+                self.assertIsInstance(adapter["cases"], list, name)
+                for case in adapter["cases"]:
+                    self.assertEqual(list(case.keys()), ["case", "outcome"], name)
+                    self.assertIn(case["outcome"], self.OUTCOMES, name)
+            text = json.dumps(doc)
+            self.assertNotIn("title", text.lower(), name)
+            self.assertNotIn("rva", text.lower(), name)
+
+    def test_baseline_records_the_development_host_class_and_findings(self):
+        doc = self.load("baseline.json")
+        self.assertEqual(len(doc["adapters"]), 2)
+        adapter = doc["adapters"][0]
+        self.assertEqual(
+            (
+                adapter["vendor"],
+                adapter["device_family_class"],
+                adapter["driver_version_class"],
+            ),
+            ("0x1002", "RDNA 2", "32.0"),
+        )
+        outcomes = {case["case"]: case["outcome"] for case in adapter["cases"]}
+        self.assertEqual(
+            sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
+            [
+                "cfg_divergence",
+                "global_atomic",
+                "lds_atomics",
+                "trig_preop_f64",
+                "wave_reduce_u32",
+            ],
+        )
+        self.assertEqual(outcomes["descriptor_table"], "skip")
+        self.assertNotIn("fail", outcomes.values())
+        warp = doc["adapters"][1]
+        self.assertEqual(
+            (warp["vendor"], warp["device_family_class"], warp["driver_version_class"]),
+            ("0x1414", "warp", "10.0"),
+        )
+        self.assertEqual(
+            sorted({case["outcome"] for case in warp["cases"]}), ["skip"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

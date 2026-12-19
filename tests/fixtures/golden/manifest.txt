@@ -1,0 +1,6 @@
+blackwall-golden 1 hash=fnv1a64-rgb8
+# Each image is an RGB8 PPM fixture compared by tests/test_golden_frame_corpus
+# (WARP raster and compute readback) and by tools/frame_diff.py.
+# hash is the 64-bit FNV-1a of the RGB8 pixel bytes in row-major order.
+image id=clear-textured-raster file=clear-textured-raster.ppm width=64 height=64 rule=tolerance max_channel_delta=4 max_differing_fraction=0.02 hash=0x7657cd9f27285fac reason=known clear colour plus a rasterised procedural checker triangle
+image id=compute-readback file=compute-readback.ppm width=16 height=16 rule=exact max_channel_delta=0 max_differing_fraction=0 hash=0x3a334b44dfb8c7a5 reason=compute dispatch writing an RGBA8 gradient read back through a UAV

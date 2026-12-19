@@ -213,7 +213,8 @@ Section 3 above is the compatibility matrix; this related-schema table is
 section 4, the playability pacing member section is section 5, the
 save evidence document section 6, the boot-report silent-fallback
 member section 7, the boot-plan section 8, the diagnose boot-report
-member section 9 and the title profile document section 10. Every
+member section 9, the title profile document section 10 and the conformance
+findings summary section 11. Every
 versioned schema tag emitted in the source tree has one row here: the tag,
 the producer, the reader or schema document location, and the first-member
 rule. A JSON row states the tag declared by the schema constant or literal in
@@ -239,7 +240,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
 | `blackwall.crash-evidence/1` | fault path beside the minidump, `WriteCrashEvidence` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/crash_report.h`](../include/blackwall/runtime/crash_report.h) | `schema` first, then `phase`, `timestamp_utc`, `process_id`, `exception`, `fault`, `dump_written`, `frames`, `boot_trace`, `switches`. |
-| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
+| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest`; `tools/support_bundle.py`, `assemble` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py), [`tools/support_bundle.py`](../tools/support_bundle.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `boot_report`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
 | `blackwall.matrix/1` | `blackwall matrix <package>`, `FormatMatrixJson` | [`include/blackwall/runtime/matrix_report.h`](../include/blackwall/runtime/matrix_report.h) | `schema` first, then `package`, `timeout_seconds`, `sample_interval_ms`, `frames`, `baseline`, `configs`, `diff`, `failure_mode_changing_toggles`, `progress_changing_toggles`. |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>`, `FormatInputEvidenceJson` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) | `schema` first, then `present`, `counts`, `totals`, `high_water`, `latency_sample_count`, `latency_samples`, `change_events`. |
@@ -254,6 +255,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.memory_hotspots/1` | `--diag-mcp` `memory_hotspots` tool, `MemoryHotspotsJson` | [`include/blackwall/core/memory_hotspots.h`](../include/blackwall/core/memory_hotspots.h) | `schema` first, then `elapsed_ms`, `dirty_pages_total`, `dirty_takes_total`, `dirty_regions_tracked`, `dirty_regions_dropped`, `top_dirty_regions`, `copy`, `stalls`. |
 | `blackwall.run-report.v1` | `blackwall boot --run-report <path>`, `WriteRunReportJson` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`include/blackwall/loader/import_router.h`](../include/blackwall/loader/import_router.h) | `schema` first, then `import_routing`, `stub_calls`, `stub_hits_total`. |
 | `blackwall.title-profile/1` | user-supplied `profiles/<title_id>.json`, read by `LoadTitleProfile` (no emitter; valid example `tests/fixtures/title-profile/valid-v1.json`) | [`SCHEMAS.md`](SCHEMAS.md) section 10, [`include/blackwall/runtime/title_profile.h`](../include/blackwall/runtime/title_profile.h) | `version` first, then `prefer_warp`, `gpu_backend`, `shader_override_dir`, `skip_bink`, `frame_rate`, `hdr10`, `present_vsync`, `in_process`, `import_routing`, `tls_slot0_redirect`, `headless`, `guest_cpu_topology`, `package_drive`, `require_drive`, `safe_mode`, `d3d12x_extended_slots`, `d3d12x_format_parity`, `d3d12x_translate`, `descriptor_mirror`, `gpu_state_shadow`, `pso_evict`, `shader_heap_ceiling`, `spill_arena`, `split_submissions`, `thread_placement`, `vram_slabs`, `xmem_open_heap`; every key is optional. |
+| `blackwall.conformance-findings/1` | `tests/test_rdna2_gpu_conformance.cpp`, `FindingsSummaryJson` | [`SCHEMAS.md`](SCHEMAS.md) section 11, [`include/blackwall/gpu/conformance_findings.h`](../include/blackwall/gpu/conformance_findings.h), `ParseFindingsSummary` | `schema` first, then `adapters`. |
 
 [`tests/test_schema_docs.py`](../tests/test_schema_docs.py) is the drift test for
 the table. It records the grep list it runs over `include/`, `src/` and
@@ -535,3 +537,50 @@ reason>` on stderr for a file the parser refuses or cannot open; exit status
 stderr for a usage error. The parser entry is `ValidateTitleProfileFile`; the
 handler is `RunProfileValidateCli` in the same header, wired to
 `blackwall profile` in [`src/main.cpp`](../src/main.cpp).
+
+---
+
+## 11. `blackwall.conformance-findings/1` conformance findings summary and baseline
+
+The RDNA2 GPU conformance runner
+([`tests/test_rdna2_gpu_conformance.cpp`](../tests/test_rdna2_gpu_conformance.cpp))
+closes every live run with one machine-readable line beside its human log:
+
+```
+[blackwall-conformance-findings] {"schema":"blackwall.conformance-findings/1",...}
+```
+
+The document is produced by `FindingsSummaryJson` and read by
+`ParseFindingsSummary`
+([`include/blackwall/gpu/conformance_findings.h`](../include/blackwall/gpu/conformance_findings.h)).
+The checked-in baseline
+([`tests/fixtures/conformance/baseline.json`](../tests/fixtures/conformance/baseline.json))
+is the same document shape recorded from a known adapter class, so one reader
+parses both. The reader refuses a missing or unknown schema tag, a wrong member
+type and an unknown outcome.
+
+An adapter class is the triple `vendor` (the PCI vendor ID as lowercase
+`0x%04x`), `device_family_class` (the generation the AMD and Intel PCI
+classifiers name, `warp` for the software adapter, or the vendor class name)
+and `driver_version_class` (the two most significant 16-bit fields of the DXGI
+UMD version, `major.minor`, or `n/a` when the adapter answered no version). The
+document carries no title data, title name, package path or user path.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `schema` | string | Always `blackwall.conformance-findings/1` and always first. |
+| `adapters` | array | One object per adapter that offered a device, in run order. |
+| `adapters[].vendor` | string | PCI vendor ID as lowercase `0x%04x` (WARP: `0x1414`). |
+| `adapters[].device_family_class` | string | Device family class: `RDNA 2`, `RDNA 3`, `Xe-HPG`, `warp`, `nvidia`, `intel`, `amd`, `other` or `unknown`. |
+| `adapters[].driver_version_class` | string | Driver version class `major.minor`, or `n/a` when the adapter answered no version. |
+| `adapters[].cases` | array | One object per case the adapter offered an outcome for, in case order. |
+| `adapters[].cases[].case` | string | The conformance case name. |
+| `adapters[].cases[].outcome` | string | `pass`, `skip`, `finding` or `fail`. |
+
+Triage mode (`BLACKWALL_CONFORMANCE_TRIAGE`) compares a recorded summary with
+the baseline per adapter class: `known` is a recorded finding the baseline
+records as a finding, `new` a recorded finding the baseline does not record for
+that class (a class the baseline lacks included), `fixed` a baseline finding
+the run records as a pass, and `changed` any other outcome difference. The
+baseline update rule is in
+[`RDNA2_GPU_CONFORMANCE.md`](RDNA2_GPU_CONFORMANCE.md#findings-baseline-and-triage).

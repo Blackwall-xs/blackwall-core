@@ -1182,6 +1182,99 @@ Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, Host
     return Status::Ok();
 }
 
+namespace {
+
+std::atomic<uint64_t> g_console_sampler_decoded{0};
+std::atomic<uint64_t> g_console_sampler_fallback{0};
+
+}  // namespace
+
+ConsoleSamplerSlotCounters GetConsoleSamplerSlotCounters() {
+    ConsoleSamplerSlotCounters counters;
+    counters.decoded = g_console_sampler_decoded.load(std::memory_order_relaxed);
+    counters.fallback = g_console_sampler_fallback.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void ResetConsoleSamplerSlotCounters() {
+    g_console_sampler_decoded.store(0, std::memory_order_relaxed);
+    g_console_sampler_fallback.store(0, std::memory_order_relaxed);
+}
+
+void AddConsoleSamplerSlotDecoded() {
+    g_console_sampler_decoded.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AddConsoleSamplerSlotFallback() {
+    g_console_sampler_fallback.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ConsoleSamplerBlockValid(const uint32_t words[27]) {
+    if (!words) {
+        return false;
+    }
+    // Filter words (magnification, minification, mip): the four console values.
+    if (words[1] > 3u || words[2] > 3u || words[3] > 3u) return false;
+    // Reduction mode: plain, minimum or maximum.
+    if (words[5] > 2u) return false;
+    // Address U, V, W: the console default (0) to mirror once (5).
+    for (size_t i = 6u; i <= 8u; ++i) {
+        if (words[i] > 5u) return false;
+    }
+    // Comparison function: 0 to 8 (never is the plain sampler).
+    return words[16] <= 8u;
+}
+
+HostSamplerDesc ConsoleLinearWrapSampler() {
+    HostSamplerDesc desc;
+    desc.filter = 0x15u;  // D3D12_FILTER_MIN_MAG_MIP_LINEAR
+    desc.address_u = 1u;  // D3D12_TEXTURE_ADDRESS_MODE_WRAP
+    desc.address_v = 1u;
+    desc.address_w = 1u;
+    desc.max_anisotropy = 1u;
+    desc.comparison_func = 8u;  // D3D12_COMPARISON_FUNC_NEVER
+    desc.min_lod = 0.0f;
+    desc.max_lod = 3.402823466e+38f;  // D3D12_FLOAT32_MAX
+    return desc;
+}
+
+ConsoleSamplerSlotPlan PlanConsoleSamplerSlot(const uint32_t* words,
+                                               uint64_t readable_bytes,
+                                               bool aniso_point_mip) {
+    ConsoleSamplerSlotPlan plan;
+    plan.desc = ConsoleLinearWrapSampler();
+    if (words == nullptr || readable_bytes < kConsoleSamplerBlockBytes) {
+        return plan;
+    }
+    // Copy exactly the 27 dwords the guard confirmed, never past them.
+    uint32_t block[27] = {};
+    std::memcpy(block, words, sizeof(block));
+    if (!ConsoleSamplerBlockValid(block)) {
+        return plan;
+    }
+    HostSamplerDesc decoded{};
+    if (!DecodeConsoleSampler(block, aniso_point_mip, decoded).ok()) {
+        return plan;
+    }
+    plan.desc = decoded;
+    plan.decoded = true;
+    return plan;
+}
+
+uint32_t StaticBorderColorOfHostSampler(const HostSamplerDesc& desc) {
+    const float r = desc.border_color[0];
+    const float g = desc.border_color[1];
+    const float b = desc.border_color[2];
+    const float a = desc.border_color[3];
+    if (r == r && g == g && b == b && r >= 0.5f && g >= 0.5f && b >= 0.5f) {
+        return 2u;  // D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE
+    }
+    if (a == a && a < 0.5f) {
+        return 0u;  // D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK
+    }
+    return 1u;  // D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK
+}
+
 // ---------------------------------------------------------------------------
 // The host's views of the console's descriptors
 // ---------------------------------------------------------------------------

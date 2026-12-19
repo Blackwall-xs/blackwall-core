@@ -757,6 +757,44 @@ struct HostSamplerDesc {
 // console's `CreateSamplerX` takes).
 Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, HostSamplerDesc& out);
 
+// Issue #833: the console sampler-create slot reads a 27-dword description
+// block. A block readable in full whose enumerated fields are in the console's
+// domains decodes into the host sampler; a short, unreadable or out-of-domain
+// block falls back to the linear-wrap stand-in and is counted.
+inline constexpr uint64_t kConsoleSamplerBlockBytes = 27u * 4u;
+
+// Process-wide counters: one block decoded, one block refused by the guard.
+struct ConsoleSamplerSlotCounters {
+    uint64_t decoded = 0;
+    uint64_t fallback = 0;
+};
+ConsoleSamplerSlotCounters GetConsoleSamplerSlotCounters();
+void ResetConsoleSamplerSlotCounters();
+void AddConsoleSamplerSlotDecoded();
+void AddConsoleSamplerSlotFallback();
+
+// Whether the filter, reduction-mode, address-mode and comparison-function
+// words are inside the console's domains. Float fields are not judged here;
+// the decoder clamps or falls back for each of them.
+bool ConsoleSamplerBlockValid(const uint32_t words[27]);
+
+// The linear-wrap stand-in the slot stages when a block does not decode.
+HostSamplerDesc ConsoleLinearWrapSampler();
+
+// The host sampler description the slot stages for a block with
+// `readable_bytes` readable behind `words`.
+struct ConsoleSamplerSlotPlan {
+    HostSamplerDesc desc;
+    bool decoded = false;  // false: the linear-wrap stand-in is staged
+};
+ConsoleSamplerSlotPlan PlanConsoleSamplerSlot(const uint32_t* words,
+                                               uint64_t readable_bytes,
+                                               bool aniso_point_mip);
+
+// The D3D12_STATIC_BORDER_COLOR number nearest a host sampler description's
+// border colour (0 transparent black, 1 opaque black, 2 opaque white).
+uint32_t StaticBorderColorOfHostSampler(const HostSamplerDesc& desc);
+
 // The buffer view a decoded console descriptor becomes: the element
 // arithmetic the host's buffer views take, which the console's raw size and
 // stride do not match on their own.
