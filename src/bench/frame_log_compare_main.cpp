@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // `blackwall_frame_log_compare` - the offline comparison of two versioned frame
-// logs (docs/FRAME_LOG.md, issues #529, #568, #589, #645 and #757).
+// logs (docs/FRAME_LOG.md, issues #529, #568, #589, #645, #757 and #855).
 //
 // It reads a baseline log and a candidate log, prints the frame-time median,
 // p95 and p99 of each, the frame-period statistics (mean, p95, p99, 1 percent
@@ -42,6 +42,9 @@ void PrintUsage() {
         "  --max-period-low1-delta-us N  fail when the candidate frame-period 1 percent low exceeds the baseline by more\n"
         "  --max-hitch-delta N       fail when the candidate hitch count exceeds the baseline by more than N\n"
         "                            (a negative delta budget is accepted; it fails on any regression)\n"
+        "  --max-gpu-p95-delta-us N  fail when the candidate GPU p95 exceeds the baseline by more\n"
+        "                            (both logs need gpu_us records; otherwise the row is not compared)\n"
+        "  --gpu-hitch-threshold-us N  gpu_us above which a frame counts as a GPU hitch\n"
         "  --json PATH               also write the report as JSON (\"-\" for stdout)\n"
         "  --quiet                   print only the threshold verdict\n"
         "  --allow-mismatch          proceed even when baseline and candidate session\n"
@@ -112,6 +115,12 @@ bool ParseOptions(int argc, char** argv, Options* options) {
                    number >= 0) {
             options->comparison.check_hitch_delta = true;
             options->comparison.max_hitch_delta = number;
+        } else if (arg == "--max-gpu-p95-delta-us" && next(&value) && ParseInt(value, &number)) {
+            options->comparison.check_gpu_p95 = true;
+            options->comparison.max_gpu_p95_delta_us = number;
+        } else if (arg == "--gpu-hitch-threshold-us" && next(&value) && ParseInt(value, &number) &&
+                   number >= 0) {
+            options->comparison.gpu_hitch_threshold_us = static_cast<uint64_t>(number);
         } else if (arg == "--allow-mismatch") {
             options->allow_mismatch = true;
         } else if (arg == "--help" || arg == "-h") {

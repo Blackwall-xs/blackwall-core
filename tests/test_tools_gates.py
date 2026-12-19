@@ -1363,10 +1363,12 @@ class TestFrameLogCiBaseline(unittest.TestCase):
             "--candidate frame-log-probe.log",
             "--max-period-p95-delta-us",
             "--max-hitch-delta",
+            "--max-gpu-p95-delta-us 20000",
             "--json frame-log-report.json",
             "--quiet",
             "BLACKWALL_FRAME_LOG: \"1\"",
             "BLACKWALL_FRAME_LOG_PATH",
+            "BLACKWALL_FRAME_LOG_GPU_US: \"1\"",
             "upload-artifact",
             "name: frame-log-report",
             "windows-latest",
@@ -1381,6 +1383,16 @@ class TestFrameLogCiBaseline(unittest.TestCase):
         frames = int(match.group(1))
         _, session = self._parse_baseline(self._baseline_text())
         self.assertEqual(session["frames"], frames)
+        # Issue #855: the GPU p95 budget sits on the same gate step and the boot
+        # step arms the GPU timestamp switch, so the candidate is a v3 log with
+        # the GPU path on. The baseline records no gpu_us, so the gate reports
+        # the GPU row as not compared with a named reason until one does.
+        self.assertIn("--max-gpu-p95-delta-us 20000", block)
+        probe_step = block.index("Boot the probe with the frame log armed")
+        gate_step = block.index("Gate the frame log against the baseline")
+        self.assertLess(probe_step, gate_step)
+        self.assertIn("BLACKWALL_FRAME_LOG_GPU_US: \"1\"",
+                      block[probe_step:gate_step])
 
 
 class TestSanitizerCiLane(unittest.TestCase):
