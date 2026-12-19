@@ -521,6 +521,74 @@ void TestDegradedSaveEvidence() {
     SX_REQUIRE(restart_row != nullptr && Contains(restart_row->detail, "fresh provider"));
 }
 
+// Issue #835: the additive restart_scope and ledger_ignored members of the
+// save evidence document. An older save.json without them still parses (the
+// passing fixture above proves it); a document that carries them passes
+// through whole; an unknown restart_scope value or a non-count ledger_ignored
+// is refused naming save.json.
+void TestSaveEvidenceAdditiveMembers() {
+    {
+        TempDirectory temp("bw-run-evidence-save-ledger");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":0,\"readback_count\":1,\"bytes_written\":0,"
+            "\"sequence\":2,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"restart_scope\":\"cross_process\",\"ledger_ignored\":1}";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        const PlayabilityVerdict verdict = VerifyBuilt(result);
+        SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+        SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::SavePresent));
+        SX_REQUIRE(Contains(result.record_json, "\"restart_scope\":\"cross_process\""));
+        SX_REQUIRE(Contains(result.record_json, "\"ledger_ignored\":1"));
+    }
+    {
+        TempDirectory temp("bw-run-evidence-save-process-scope");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":4,"
+            "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"restart_scope\":\"process\",\"ledger_ignored\":0}";
+        WriteFixture(temp, fixture);
+        const PlayabilityVerdict verdict =
+            VerifyBuilt(BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps));
+        SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+    }
+    {
+        TempDirectory temp("bw-run-evidence-save-scope-bad");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":4,"
+            "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"restart_scope\":\"global\"}";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(Contains(result.error, "save.json"));
+        SX_REQUIRE(Contains(result.error, "restart_scope"));
+    }
+    {
+        TempDirectory temp("bw-run-evidence-save-ledger-bad");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":4,"
+            "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"ledger_ignored\":\"one\"}";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(Contains(result.error, "save.json"));
+        SX_REQUIRE(Contains(result.error, "ledger_ignored"));
+    }
+}
+
 void TestDegradedMemoryOverBudgetAndUnmeasured() {
     TempDirectory temp("bw-run-evidence-memory");
     RunFixture over;
@@ -1474,6 +1542,7 @@ int main() {
     TestDegradedFaultFailsNoFatalFault();
     TestDegradedInputAndAudio();
     TestDegradedSaveEvidence();
+    TestSaveEvidenceAdditiveMembers();
     TestDegradedMemoryOverBudgetAndUnmeasured();
     TestMissingArtifactNamesFileAndCriterion();
     TestWrongSchemaTagsAndFieldsRefused();

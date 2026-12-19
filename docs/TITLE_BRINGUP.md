@@ -384,13 +384,17 @@ run evidence writer is armed (issue
 [#742](https://github.com/Blackwall-xs/blackwall-core/issues/742)): the
 generated redacted `key`, `present`, the write and read-back counts,
 `bytes_written`, the monotone `sequence`, `readback_ok` and `restart_ok` (the
-restart round-trip verdict). `save_present` passes only when `save.present` is
-true and both `save.readback_ok` and `save.restart_ok` are true: a blob written
-by the run was read back identically, and a fresh save provider opened on the
-same root read a previously written blob back byte for byte. A record without
-the member still parses and fails `save_present`, naming `save.present`,
-`save.readback_ok` and `save.restart_ok` as missing fields; a member of the
-wrong type fails the same way and never refuses the record.
+restart round-trip verdict), and the additive `restart_scope` (`process` or
+`cross_process`) and `ledger_ignored` members of issue
+[#835](https://github.com/Blackwall-xs/blackwall-core/issues/835).
+`save_present` passes only when `save.present` is true and both
+`save.readback_ok` and `save.restart_ok` are true: a blob written by the run
+was read back identically, and a fresh save provider opened on the same root
+read a previously written blob back byte for byte, in this process or through
+the persisted ledger in an earlier process. A record without the member still
+parses and fails `save_present`, naming `save.present`, `save.readback_ok` and
+`save.restart_ok` as missing fields; a member of the wrong type fails the same
+way and never refuses the record.
 
 **The performance budget tiers.** `tier` names one of the two generic
 performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
@@ -582,7 +586,7 @@ zero-filled or invented:
 | `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) and `frame_pacing` (period statistics when the log has frame records; `pacing` stays absent for a log with none) |
 | `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
-| `save.json` | `blackwall.save-evidence/1` (`key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`) | `save_present` (passed through whole as `save`) |
+| `save.json` | `blackwall.save-evidence/1` (`key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`, optional `restart_scope`, optional `ledger_ignored`) | `save_present` (passed through whole as `save`) |
 | `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
 
 **The save evidence producer.** With `BLACKWALL_SAVE_EVIDENCE_OUT` set to a
@@ -595,8 +599,20 @@ page (`include/blackwall/runtime/save_evidence.h`, implemented in
 redacted key (16 lowercase hex digits of a 64-bit FNV-1a digest of the first
 configuration id opened, never the id, a title name or a user path), `present`,
 the counts, the monotone `sequence`, `readback_ok` when a blob read back matched
-the bytes this run wrote, and `restart_ok` when a fresh provider opened on the
-same root read back a blob written in an earlier provider session. With the
+the bytes recorded for the same root, container and blob, `restart_ok` when a
+fresh provider opened on the same root read back a blob written in an earlier
+provider session, and the additive `restart_scope` and `ledger_ignored` members.
+**The ledger (issue #835).** Beside the save root marker, at the save root path
+with the suffix `.blackwall-save-ledger`, the shim keeps one small text ledger
+(a `blackwall-save-ledger v1` header and one line per committed blob with the
+redacted entry id, content hash, byte count and sequence; no configuration id,
+container or blob name, title name, user path or blob bytes). It is written
+when a blob is committed, best-effort so a failed write never fails a save
+call, and read once per run when a provider opens. An entry not already
+recorded by this process is a foreign entry from an earlier process: a
+read-back matching it sets `restart_ok` and `restart_scope` `cross_process`,
+while a same-process reopen keeps `restart_scope` `process`. A truncated or
+malformed ledger is ignored and counted in `ledger_ignored`. With the
 switch unset nothing is counted and no document is written; the live run
 evidence session folds the shared page in as the record's `save` member only
 while the switch is armed.
@@ -684,7 +700,8 @@ whichever is fewer), so its `pacing.frames` can be smaller than the sustained
 window's frame count on a run above 273 presented frames per second. No retail
 title has written a record, so the pacing criterion is exercised by the
 synthetic records and the built fixtures only. The save evidence restart verdict
-is judged inside one process by reopening a fresh provider on the same root; a
-verdict across separate processes would need a persisted digest and is not
-claimed, and in a child-process boot the runner's page does not carry the guest
-process's save counters.
+is judged inside one process by reopening a fresh provider on the same root and
+across processes through the persisted ledger beside the save root, exercised
+by a simulated second process session in the tests rather than a real two-launch
+title round trip, and in a child-process boot the runner's page does not carry
+the guest process's save counters.
