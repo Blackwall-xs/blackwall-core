@@ -288,6 +288,27 @@ BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
     const char* call_name,
     intptr_t (*body)(void* context),
     void* context);
+// Issue #832: the pipeline-cache description path counters, process-wide (the
+// records seen, the states created, the records refused, the vertex-only
+// depth-only states, the record structure blocks skipped and the DXIL and
+// signature counters), and a reset for a test that starts from a known count.
+// A diagnostic for the shim tests (NOT retail Xbox ABI).
+typedef struct D3D12XBOX_PIPELINE_CACHE_DESC_STATS {
+    uint64_t Seen;
+    uint64_t Created;
+    uint64_t Refused;
+    uint64_t DepthOnly;
+    uint64_t StructBlocks;
+    uint64_t DxilRefused;
+    uint64_t DxilCallFailed;
+    uint64_t DxilPolicyRefused;
+    uint64_t DxilUnvalidated;
+    uint64_t SigUnderbound;
+    uint64_t SigCoverage;
+} D3D12XBOX_PIPELINE_CACHE_DESC_STATS;
+BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats);
+BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats();
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
 // real-title device or a guest device). Returns 0 and writes the counts, or -1
 // for a pointer that is not a device proxy this shim made.

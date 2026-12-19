@@ -716,6 +716,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_XMA_NO_AVX2", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMA_SYNC_DECODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_FILEBACKED", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_MAPPING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_OPEN_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_SECTION_DIR", WarmEnvCacheClass::kRuntimeOnly},
@@ -1059,6 +1060,7 @@ void WriteHotsetCoverageFields(CoverageJsonWriter& writer, const HotsetCoverageR
     writer.Field("absent_drawn_states", report.absent_drawn_states);
     writer.Field("corrupt_drawn_states", report.corrupt_drawn_states);
     writer.Field("missing_drawn_states", report.missing_drawn_states);
+    writer.Field("key_mismatch_drawn_states", report.key_mismatch_drawn_states);
     writer.Field("coverage_pct", report.coverage_pct);
     writer.Name("uncovered_hashes");
     writer.OpenArray();
@@ -1129,22 +1131,45 @@ HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report
         }
     }
     // A set sorts and deduplicates the hot set: a repeated drawn hash is one
-    // state, and a zero hash is not a state.
-    std::set<uint64_t> drawn;
+    // state, and a zero hash is not a state. The manifest pipeline key recorded
+    // beside a hash is folded into the same state; a repeated line with a key
+    // fills in one the earlier line did not carry.
+    std::map<uint64_t, uint64_t> drawn;
     for (const HotsetEntry& entry : hotset) {
-        if (entry.hash != 0) drawn.insert(entry.hash);
+        if (entry.hash == 0) continue;
+        const auto inserted = drawn.emplace(entry.hash, entry.manifest_key);
+        if (!inserted.second && inserted.first->second == 0 && entry.manifest_key != 0) {
+            inserted.first->second = entry.manifest_key;
+        }
     }
     out.drawn_states = static_cast<uint64_t>(drawn.size());
-    for (uint64_t hash : drawn) {
+    for (const auto& [hash, manifest_key] : drawn) {
+        const bool has_manifest_key = manifest_key != 0 && manifest_key != hash;
+        if (has_manifest_key) ++out.key_mismatch_drawn_states;
+        // Match on either identity the line carries: the draw-time digest and
+        // the manifest pipeline key both name a record of `report`. When both
+        // match records, the best status wins, the same rule duplicate records
+        // of one key follow.
+        bool matched = false;
+        WarmCacheStateStatus status = WarmCacheStateStatus::kMiss;
+        const auto consider = [&best, &matched, &status](uint64_t key) {
+            const auto it = best.find(key);
+            if (it == best.end()) return;
+            if (!matched || StateStatusRank(it->second) < StateStatusRank(status)) {
+                status = it->second;
+            }
+            matched = true;
+        };
+        consider(hash);
+        if (has_manifest_key) consider(manifest_key);
         bool uncovered = false;
-        const auto it = best.find(hash);
-        if (it == best.end()) {
+        if (!matched) {
             ++out.absent_drawn_states;
             uncovered = true;
-        } else if (it->second == WarmCacheStateStatus::kHit) {
+        } else if (status == WarmCacheStateStatus::kHit) {
             ++out.covered_drawn_states;
         } else {
-            if (it->second == WarmCacheStateStatus::kCorrupt) {
+            if (status == WarmCacheStateStatus::kCorrupt) {
                 ++out.corrupt_drawn_states;
             } else {
                 ++out.missing_drawn_states;

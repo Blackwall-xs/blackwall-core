@@ -484,6 +484,18 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // The BLACKWALL_DISABLE_ECOQOS=0 opt-out restores the host's throttling.
     std::cout << runtime::ConfigurePowerThrottlingFromEnvironment() << std::endl;
 
+#if defined(_WIN32)
+    auto set_env = [](const char* key, const char* value) {
+        SetEnvironmentVariableA(key, value);
+        _putenv_s(key, value);
+    };
+    // Issue #847: publish the mapping engine switch to the shims, so the guest
+    // XMem allocator routes every guest allocation through the range policy on
+    // rungs 1 and 2 whenever the engine is on. A "0" when the switch is off
+    // leaves the shim path unchanged.
+    set_env("BLACKWALL_XMEM_MAPPING", config_.enable_xmem_mapping ? "1" : "0");
+#endif
+
     // N4: the mapping engine is a switch that is off (--xmem-mapping). When it
     // is off the runtime is never built: no store, no adapter query, no log.
     if (config_.enable_xmem_mapping) {
@@ -515,10 +527,6 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     }
 
-    auto set_env = [](const char* key, const char* value) {
-        SetEnvironmentVariableA(key, value);
-        _putenv_s(key, value);
-    };
     // Issue #618: the exit class the run evidence writer states. The present
     // pacer runs in the shim module, which links its own copy of the writer and
     // finalizes when that module unloads, so the runner states the real class

@@ -162,6 +162,12 @@ struct XMemRangeDescriptor {
     // reading it here refused every R2 range before the R2 row could decide.
     // The field stays because a caller still describes its range with it.
     bool gpu_writes = false;          // P7 as accepted: the GPU writes the range at all
+    // The run's section options, carried on the range so the router can arm
+    // the dirty-page watch and report the backing for this allocation (issue
+    // #847). Both are false unless the run set the switch, so a descriptor
+    // that leaves them alone is the pagefile-backed, unwatched default.
+    bool dirty_page_watch = false;     // BLACKWALL_XMEM_VEH_WATCH armed
+    bool file_backed_sections = false; // BLACKWALL_XMEM_FILEBACKED or SECTION_DIR armed
 };
 
 // P8 as accepted: the probe did not cross 4 GiB, so neither does the predicate.
@@ -779,31 +785,38 @@ private:
 //
 // The per-range policy above decides and counts, but no guest allocation was
 // routed through it: the `xgameruntime` shim page table still answers every
-// guest `XMem` call. This router is the wiring between the two. Behind the
-// existing opt-in switch (`BLACKWALL_XMEM_OPEN_HEAP`, off by default) it feeds
-// each guest allocation's range descriptor to `XMemRangePolicy::Apply`, records
-// the rung, and for a rung 3 decision asks the existing-heaps probe to open a
-// heap over the range. When the probe accepts, the range is recorded as placed
-// on that heap; every other answer, and every other rung, falls through to the
-// current shim path unchanged. With the switch off the router observes nothing
-// and calls neither the policy nor the probe, so a run behaves exactly as it
-// did before this wiring existed.
+// guest `XMem` call. This router is the wiring between the two. When the
+// mapping engine is armed (issue #847) the caller enables the router so every
+// guest allocation's range descriptor reaches `XMemRangePolicy::Apply` for
+// rungs 1 and 2 as well as the existing heap rung; a rung 3 decision asks the
+// existing-heaps probe (the `BLACKWALL_XMEM_OPEN_HEAP` switch, off by default)
+// to open a heap over the range. When the probe accepts, the range is recorded
+// as placed on that heap; every other answer, and every other rung, falls
+// through to the current shim path unchanged. With the router disabled it
+// observes nothing and calls neither the policy nor the probe, so a run behaves
+// exactly as it did before this wiring existed.
 //
 // The router makes no platform call: the probe is injected, which is what lets
 // a device-free test drive it with a synthetic adapter memory description and
 // a synthetic heap probe.
 
-// The opt-in switch parser. On when the value is non-empty and not exactly
-// "0", which is the rule the `d3d12_xs` open-heap switch already used.
+// The shared runtime switch parser. On when the value is non-empty and not
+// exactly "0", which is the rule the `d3d12_xs` open-heap switch already used.
+bool XMemSwitchIsOn(const char* value) noexcept;
+
+// The opt-in open-heap switch parser, the shared rule under its old name.
 bool XMemOpenHeapSwitchIsOn(const char* value) noexcept;
 
 // A descriptor for one whole guest allocation: its own allocation, committed,
 // one protection, a buffer, with the cross-adapter flag the switch states for
-// the run's placed resources. A caller that needs a different class, shape or
-// size changes the returned descriptor before routing it.
+// the run's placed resources. The section options stamp the dirty-page watch
+// and file-backed flags; the default empty options leave both off. A caller
+// that needs a different class, shape or size changes the returned descriptor
+// before routing it.
 inline XMemRangeDescriptor MakeXMemGuestAllocationDescriptor(
     uint64_t base, uint64_t size,
-    XMemRangeClass range_class = XMemRangeClass::R2CpuAndGpu) noexcept {
+    XMemRangeClass range_class = XMemRangeClass::R2CpuAndGpu,
+    const XMemSectionOptions& options = {}) noexcept {
     XMemRangeDescriptor range{};
     range.base = base;
     range.size = size;
@@ -814,6 +827,8 @@ inline XMemRangeDescriptor MakeXMemGuestAllocationDescriptor(
     range.committed = true;
     range.one_protection = true;
     range.cross_adapter_flag = true;
+    range.dirty_page_watch = options.dirty_page_tracking;
+    range.file_backed_sections = options.file_backed_sections;
     return range;
 }
 
@@ -874,8 +889,16 @@ public:
     // both allocation fields zero, fed to the policy, and a rung 3 decision is
     // offered to the probe. The policy counters always record the rung; the
     // probe's answer decides whether the range is recorded on an opened heap or
-    // falls through.
+    // falls through. Every observed call records the rung, the placement and
+    // the action: the placement is the probe's opened heap on an accepted rung
+    // 3 and the range's own base and size where the page table serves it. A
+    // descriptor that carries the watch option registers its range with the
+    // process dirty-page watch (issue #847).
     XMemGuestAllocationRoute Route(XMemRangeDescriptor range);
+
+    // The ranges registered with the dirty-page watch by armed routes.
+    size_t WatchedRangeCount() const;
+    bool IsRangeWatched(uint64_t base, uint64_t size) const;
 
     struct Stats {
         uint64_t observed = 0;
@@ -890,6 +913,12 @@ public:
         uint64_t probe_unsupported = 0;
         uint64_t probe_skipped = 0;
         uint64_t probe_failed = 0;
+        // Issue #847: the option switches an observed allocation carried and
+        // the ranges an armed allocation registered with the dirty watch.
+        uint64_t armed_dirty_page_watch = 0;
+        uint64_t armed_file_backed = 0;
+        uint64_t watched_ranges = 0;
+        uint64_t watched_range_bytes = 0;
     };
     Stats GetStats() const;
 
@@ -899,6 +928,7 @@ private:
     XMemGuestHeapOpenFn opener_;
     mutable std::mutex mutex_;
     Stats stats_{};
+    std::vector<std::pair<uint64_t, uint64_t>> watched_ranges_;
 };
 
 // Owns one page store, one allocator, one metrics block and the heap plan.

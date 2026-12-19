@@ -18,7 +18,10 @@
 //  * one warm-start summary line carries the expected, loaded, mismatched and
 //    skipped counters, and a warm-up refreshes the manifest it just verified;
 //  * the cache classification of every runner switch matches the runner switch
-//    table in docs/ENV_SWITCHES.md, with no missing, extra or duplicate name.
+//    table in docs/ENV_SWITCHES.md, with no missing, extra or duplicate name;
+//  * issue #852: a hot set line whose manifest column names a recorded pipeline
+//    key is covered from that key, raises the key-mismatch count, and an old
+//    single-hash line of the same key answers as it did.
 
 #include "sx_check.h"
 
@@ -254,6 +257,52 @@ void ADamagedManifestTrustsNothing() {
         std::filesystem::path(root) / PipelineBookShaderBlobName(0x1111ull)));
 }
 
+// Issue #852: the manifest pipeline key is what the manifest's p record is
+// keyed by, so a hot set line carrying it is covered even when its draw-time
+// digest is not in the manifest, while a single-hash line answers as before.
+void TheManifestKeyInTheHotSetResolvesTheRecordedPipeline() {
+    TempDirectory temp("bw-warm-manifest-hotset-key");
+    const std::string root = temp.path();
+    const std::string vs_blob = PipelineBookShaderBlobName(0x1111ull);
+    SX_REQUIRE(WriteBytes((std::filesystem::path(root) / vs_blob).string(), "vs-bytes"));
+    WritePipeline(root, 0x7777ull, "graphics", vs_blob, "");
+    SX_REQUIRE(BuildWarmManifest(root).ok);
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(root);
+    SX_REQUIRE(coverage.recorded_states == 1u);
+    SX_REQUIRE(coverage.hit_count == 1u);
+
+    const std::string path =
+        (std::filesystem::path(root) / std::string(kDrawnPipelinesFileName)).string();
+    SX_REQUIRE(WriteBytes(path, "00000000deadbeef manifest 0000000000007777\n"));
+    std::vector<HotsetEntry> hotset;
+    uint64_t unparsed = 99;
+    SX_REQUIRE(LoadDrawnHotsetFile(path, &hotset, &unparsed));
+    SX_REQUIRE(unparsed == 0u);
+    SX_REQUIRE(hotset.size() == 1u);
+    SX_REQUIRE(hotset[0].hash == 0xdeadbeefull);
+    SX_REQUIRE(hotset[0].manifest_key == 0x7777ull);
+    const HotsetCoverageReport covered = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(covered.drawn_states == 1u);
+    SX_REQUIRE(covered.covered_drawn_states == 1u);
+    SX_REQUIRE(covered.uncovered_drawn_states == 0u);
+    SX_REQUIRE(covered.absent_drawn_states == 0u);
+    SX_REQUIRE(covered.key_mismatch_drawn_states == 1u);
+    SX_REQUIRE(covered.coverage_pct == 100.0);
+
+    // The old single-hash line: the recorded pipeline key as the hash alone is
+    // still covered and raises no mismatch.
+    SX_REQUIRE(WriteBytes(path, "0000000000007777\n"));
+    SX_REQUIRE(LoadDrawnHotsetFile(path, &hotset, &unparsed));
+    SX_REQUIRE(unparsed == 0u);
+    SX_REQUIRE(hotset.size() == 1u);
+    SX_REQUIRE(hotset[0].manifest_key == 0u);
+    const HotsetCoverageReport single = ComputeHotsetCoverage(coverage, hotset);
+    SX_REQUIRE(single.drawn_states == 1u);
+    SX_REQUIRE(single.covered_drawn_states == 1u);
+    SX_REQUIRE(single.key_mismatch_drawn_states == 0u);
+    SX_REQUIRE(single.coverage_pct == 100.0);
+}
+
 void TheWarmStartSummaryLineCarriesTheFourCounters() {
     WarmManifestVerify sample;
     sample.present = true;
@@ -361,6 +410,7 @@ int main() {
     TheOwnershipGuardRefusesAForeignEntry();
     ADamagedManifestTrustsNothing();
     TheWarmStartSummaryLineCarriesTheFourCounters();
+    TheManifestKeyInTheHotSetResolvesTheRecordedPipeline();
     TheEnvClassificationStaysInSyncWithTheSwitchList();
     std::cout << "[test_i532_warm_manifest] all checks passed\n";
     return 0;
