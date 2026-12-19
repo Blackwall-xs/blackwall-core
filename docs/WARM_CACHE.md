@@ -48,6 +48,40 @@ an entry and never removed. A book record that names a blob outside the
 runner's shader blob names, or a blob that is absent, is skipped instead of
 being covered.
 
+## Compute pipeline states (issue #746)
+
+A compute state created through either compute entry of the `d3d12_xs` shim
+(`ID3D12Device::CreateComputePipelineState` and
+`D3D12XboxCreateComputePipelineState`) is recorded in the same pipeline book
+once its build succeeds. A compute state has no vertex or pixel stage: it
+carries one translated shader blob, written in the compute slot of the book
+line, the additive `cs` and `cs_blob` members:
+
+```
+{"v":1,...,"kind":"compute",...,"cs":"<hex>","cs_blob":"shader-<hex>.bin"}
+```
+
+A graphics line has no `cs` or `cs_blob` member, so it is the line earlier
+builds wrote and an older reader keeps reading every graphics entry. One
+`kind: compute` entry is written per distinct compute state digest per book
+directory; a state built again or on a second device is not appended a second
+time. The warm loop translates every shader slot a record carries, so
+`warm-pipeline-cache <dir>` counts the compute entry in `entries` and `unique`
+and translates its shader in a non-dry run. The compute blob is an ordinary
+`shader-<hex>.bin` artifact in the manifest, its `p` record carries the two
+additive `cs` fields, and warm-cache coverage counts it like a graphics state.
+
+With `BLACKWALL_PSO_HOTSET_DIR` set, a compute dispatch bind records the
+compute state's digest in the drawn hot set the same way a draw bind records
+a graphics state, in the same `drawn-pipelines.txt` format, so hot-set
+coverage counts the compute states a run dispatched with. The line carries
+the state's digest as its hash and, since issue #852, the manifest pipeline
+key beside it; for a compute state the digest the book records is that
+manifest pipeline key, so the two columns hold the same value. The handle
+compute path names the state by the library digest that folds the translated
+module and the root signature blob digest, which is the same key the COM
+compute proxy carries as its manifest pipeline key.
+
 ## Verify mode
 
 Verify reads the manifest, checks its header and body digest, and then:
@@ -160,6 +194,56 @@ wave is narrower than the lifted module's wave refuses the driver compile of
 that state, as the Gen9 bring-up harness records. The book-to-device identity
 check is the recorded blob digest and the root signature contract digest; the
 book carries no adapter or driver identity.
+
+## Asynchronous PSO blob writer and read-ahead prefetch
+
+Issue #577. The per-state driver blob cache (`blackwall::gpu::PsoBlobCache`,
+`src/gpu/pipeline_pool.cpp`) writes a blob inline on the calling thread and reads
+each blob from disk when a state is created. Two optional paths sit behind
+switches, both off by default (class B), so with them unset the cache behaves as
+it did before.
+
+`BLACKWALL_PSO_BLOB_ASYNC=1` (exact `1`) arms the asynchronous writer. Each
+store is copied into a bounded queue and written by one writer thread through
+the same temporary file and atomic replace the inline path uses. The queue is
+FIFO and capped by pending bytes (64 MiB by default, header and payload of every
+queued or writing store). A store the cap cannot hold is dropped, counted and
+answers false immediately; the caller never waits for the writer to make room.
+`PsoBlobCache::FlushPending(bound_ms)` waits at most the bound (2000 ms by
+default) for the queue to drain and reports the pending count, pending bytes,
+cumulative dropped count and whether the queue was empty. Device teardown calls
+it, and the cache destructor waits the same bound before dropping what is left
+and joining the writer. Pointing the cache at another directory drops its queued
+stores; a write already running for the old directory is ignored when it
+finishes.
+
+`BLACKWALL_PSO_BLOB_PREFETCH=1` (exact `1`) arms the read-ahead prefetch. When
+the device's blob cache is first pointed at its directory, the per-state blob
+entries of that directory's `warm-manifest.txt` (`b psoblob` lines) are selected
+in manifest order up to a budget of recorded file bytes (16 MiB by default) and
+read into a buffer. Each entry must pass the manifest's recorded size and
+content digest and the blob's own header version, header checksum, key and
+current scope; an entry that fails any check is refused, counted and left out of
+the buffer, and its file is left for the normal load refusal path to delete. A
+load the buffer holds is answered without touching the disk; a load it does not
+hold falls through to the file. A new store of the same state drops its buffered
+copy.
+
+The counters are on `PsoBlobCacheStats` and on `D3D12XBOX_PIPELINE_CACHE_STATS`
+(`D3D12XboxGetPipelineCacheStats`): `PsoBlobPending`, `PsoBlobPendingBytes`,
+`PsoBlobDropped`, `PsoPrefetchHits`, `PsoPrefetchMisses`, `PsoPrefetchedBytes`
+(payload bytes read ahead and validated) and `PsoPrefetchRefused`. All are zero
+while the two switches are off. The warm manifest read-ahead plan is a plain
+device-free function, `PlanWarmPsoBlobPrefetch` (`include/blackwall/gpu/warm_manifest.h`),
+which selects the entries in manifest order within the byte budget and optional
+entry count and reports a missing or damaged manifest without failing.
+
+Limits: the prefetch reads only what the manifest records, so it needs a manifest
+built for the current directory; the byte budget is counted on recorded file
+sizes and the buffer holds whole payloads; the writer's drop path favours never
+stalling the caller over keeping every store, so a store can be lost under
+sustained pressure and is reported as `PsoBlobDropped`; and no retail title was
+run, so the evidence is the unit tests (`test_i532_warm_manifest`).
 
 ## Cache classification of the runner switches
 

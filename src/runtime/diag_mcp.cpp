@@ -302,7 +302,9 @@ std::string ToolPsoSummary(const Json& args, bool* is_error) {
         ++kinds[entry.kind];
         ++root_signatures[entry.root_signature_digest];
         total_shader_bytes += entry.shader_bytes;
-        if (!entry.vs_blob.empty() || !entry.ps_blob.empty()) ++shaders_with_blobs;
+        if (!entry.vs_blob.empty() || !entry.ps_blob.empty() || !entry.cs_blob.empty()) {
+            ++shaders_with_blobs;
+        }
     }
     Json kind_rows = Json::MakeObject();
     for (const auto& [kind, count] : kinds) {
