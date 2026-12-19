@@ -3,9 +3,15 @@
 
 #include "blackwall/runtime/save_roots.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <system_error>
+
+#include "blackwall/core/atomic_write.h"
+#include "blackwall/runtime/save_evidence.h"
 
 #if defined(_WIN32)
 #  ifndef NOMINMAX
@@ -408,5 +414,357 @@ bool ComputePlsSpace(const fs::path& pls_root, PlsSpaceFigures* out) {
     *out = figures;
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// Issue #742: the save evidence record and its producer
+// ---------------------------------------------------------------------------
+
+namespace save_evidence {
+
+namespace {
+
+// The bounded table of blobs written in this process. A read-back that names
+// the same root, container and blob compares its bytes against the recorded
+// digest; the table is bounded so a long run never grows it.
+constexpr uint32_t kSaveEvidenceBlobSlots = 16;
+
+struct RecordedBlob {
+    uint64_t entry_id;
+    uint64_t session;
+    uint64_t bytes;
+    uint64_t content_hash;
+    uint32_t used;
+};
+
+// One page every module of the process maps, keyed by the process id, so the
+// counts the xgameruntime DLL makes reach the runner and the test that read
+// the snapshot. The lock guards every field beside the two atomics; save
+// calls are rare, so the spin lock is never on a hot path.
+struct SharedSaveEvidence {
+    std::atomic<uint32_t> lock;
+    std::atomic<uint32_t> armed;
+    uint64_t sequence;
+    uint64_t next_session;
+    uint64_t write_count;
+    uint64_t readback_count;
+    uint64_t bytes_written;
+    uint32_t present;
+    uint32_t readback_ok;
+    uint32_t restart_ok;
+    uint32_t next_slot;
+    char key[24];
+    RecordedBlob blobs[kSaveEvidenceBlobSlots];
+};
+
+void ResetPage(SharedSaveEvidence& page) {
+    page.sequence = 0;
+    page.next_session = 0;
+    page.write_count = 0;
+    page.readback_count = 0;
+    page.bytes_written = 0;
+    page.present = 0;
+    page.readback_ok = 0;
+    page.restart_ok = 0;
+    page.next_slot = 0;
+    page.key[0] = '\0';
+    for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
+        page.blobs[i] = RecordedBlob{0, 0, 0, 0, 0};
+    }
+}
+
+#if defined(_WIN32)
+
+SharedSaveEvidence* SharedPage() {
+    static SharedSaveEvidence* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::wstring name = std::wstring(L"Local\\BlackwallSaveEvidence-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedSaveEvidence), name.c_str());
+        void* view = nullptr;
+        if (mapping != nullptr && mapping != INVALID_HANDLE_VALUE) {
+            view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedSaveEvidence));
+        }
+        // The mapping handle stays open for the life of the process so every
+        // module that maps the same named section reaches the same memory.
+        if (view != nullptr) {
+            page = static_cast<SharedSaveEvidence*>(view);
+        }
+    });
+    // A host that refused the mapping still counts, into this module's copy.
+    static SharedSaveEvidence local{};
+    return page != nullptr ? page : &local;
+}
+
+void LockPage(SharedSaveEvidence& page) {
+    while (page.lock.exchange(1, std::memory_order_acquire) != 0) {
+        YieldProcessor();
+    }
+}
+
+void UnlockPage(SharedSaveEvidence& page) { page.lock.store(0, std::memory_order_release); }
+
+#else
+
+SharedSaveEvidence* SharedPage() {
+    static SharedSaveEvidence local{};
+    return &local;
+}
+
+void LockPage(SharedSaveEvidence&) {}
+void UnlockPage(SharedSaveEvidence&) {}
+
+#endif
+
+// This module's own copy of the armed flag: -1 undecided, 0 off, 1 on. The
+// page's flag is the source of truth, so a module whose cache says off still
+// counts as soon as the runner or a test arms the page.
+std::atomic<int> g_armed{-1};
+
+bool EnvironmentArmed() {
+    std::string raw;
+    return ReadEnvValue(kSaveEvidenceSwitchName, &raw) && !raw.empty();
+}
+
+uint64_t Fnv1a64Update(uint64_t hash, const void* data, size_t size) {
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= static_cast<uint64_t>(bytes[i]);
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+uint64_t Fnv1a64(const void* data, size_t size) {
+    return Fnv1a64Update(14695981039346656037ull, data, size);
+}
+
+uint64_t Fnv1a64String(const std::string& text) {
+    return Fnv1a64(text.data(), text.size());
+}
+
+// The table entry one root, container and blob name share. The root path is
+// hashed and the names are folded in, so no path or name is ever stored.
+uint64_t BlobEntryId(uint64_t root, const std::string& container, const std::string& blob) {
+    uint64_t hash = Fnv1a64Update(14695981039346656037ull, &root, sizeof(root));
+    hash = Fnv1a64Update(hash, container.data(), container.size());
+    const uint8_t separator = 0xff;
+    hash = Fnv1a64Update(hash, &separator, 1);
+    hash = Fnv1a64Update(hash, blob.data(), blob.size());
+    return hash;
+}
+
+}  // namespace
+
+bool SaveEvidenceArmed() {
+    SharedSaveEvidence& page = *SharedPage();
+    if (page.armed.load(std::memory_order_relaxed) != 0) {
+        g_armed.store(1, std::memory_order_relaxed);
+        return true;
+    }
+    int state = g_armed.load(std::memory_order_relaxed);
+    if (state < 0) {
+        state = EnvironmentArmed() ? 1 : 0;
+        if (state != 0) {
+            page.armed.store(1, std::memory_order_relaxed);
+        }
+        g_armed.store(state, std::memory_order_relaxed);
+    }
+    return state != 0;
+}
+
+void SaveEvidenceBeginRun() {
+    SharedSaveEvidence& page = *SharedPage();
+    if (page.armed.load(std::memory_order_relaxed) == 0 && !EnvironmentArmed()) {
+        return;
+    }
+    page.armed.store(1, std::memory_order_relaxed);
+    g_armed.store(1, std::memory_order_relaxed);
+    LockPage(page);
+    ResetPage(page);
+    UnlockPage(page);
+}
+
+std::string SaveEvidenceKeyForConfiguration(const std::string& configuration_id) {
+    const uint64_t digest = Fnv1a64String(configuration_id);
+    char hex[kSaveEvidenceKeyHexDigits + 1] = {};
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(digest));
+    std::string key(kSaveEvidenceKeyPrefix);
+    key += hex;
+    return key;
+}
+
+SaveEvidenceProviderToken SaveEvidenceNoteProviderOpened(const std::string& configuration_id,
+                                                         const std::string& root_path) {
+    SaveEvidenceProviderToken token;
+    if (!SaveEvidenceArmed()) {
+        return token;
+    }
+    const uint64_t root_id = Fnv1a64String(root_path);
+    SharedSaveEvidence& page = *SharedPage();
+    LockPage(page);
+    const uint64_t session = ++page.next_session;
+    if (page.key[0] == '\0') {
+        const std::string key = SaveEvidenceKeyForConfiguration(configuration_id);
+        const size_t copy = key.size() < sizeof(page.key) - 1 ? key.size() : sizeof(page.key) - 1;
+        std::memcpy(page.key, key.data(), copy);
+        page.key[copy] = '\0';
+    }
+    page.present = 1;
+    page.sequence += 1;
+    token.session = session;
+    token.root = root_id;
+    UnlockPage(page);
+    return token;
+}
+
+void SaveEvidenceNoteBlobWritten(const SaveEvidenceProviderToken& provider,
+                                 const std::string& container, const std::string& blob,
+                                 const uint8_t* bytes, size_t size) {
+    if (provider.session == 0 || !SaveEvidenceArmed()) {
+        return;
+    }
+    const uint64_t entry_id = BlobEntryId(provider.root, container, blob);
+    const uint64_t digest = Fnv1a64(bytes, size);
+    SharedSaveEvidence& page = *SharedPage();
+    LockPage(page);
+    page.present = 1;
+    page.sequence += 1;
+    page.write_count += 1;
+    const uint64_t added = static_cast<uint64_t>(size);
+    page.bytes_written = added > UINT64_MAX - page.bytes_written ? UINT64_MAX
+                                                                 : page.bytes_written + added;
+    uint32_t slot_index = kSaveEvidenceBlobSlots;
+    for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
+        if (page.blobs[i].used != 0 && page.blobs[i].entry_id == entry_id) {
+            slot_index = i;
+            break;
+        }
+    }
+    if (slot_index == kSaveEvidenceBlobSlots) {
+        slot_index = page.next_slot % kSaveEvidenceBlobSlots;
+        page.next_slot = (slot_index + 1u) % kSaveEvidenceBlobSlots;
+    }
+    RecordedBlob& slot = page.blobs[slot_index];
+    slot.entry_id = entry_id;
+    slot.session = provider.session;
+    slot.bytes = added;
+    slot.content_hash = digest;
+    slot.used = 1;
+    UnlockPage(page);
+}
+
+void SaveEvidenceNoteBlobRead(const SaveEvidenceProviderToken& provider,
+                              const std::string& container, const std::string& blob,
+                              const uint8_t* bytes, size_t size) {
+    if (provider.session == 0 || !SaveEvidenceArmed()) {
+        return;
+    }
+    const uint64_t entry_id = BlobEntryId(provider.root, container, blob);
+    const uint64_t digest = Fnv1a64(bytes, size);
+    SharedSaveEvidence& page = *SharedPage();
+    LockPage(page);
+    page.present = 1;
+    page.sequence += 1;
+    page.readback_count += 1;
+    for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
+        const RecordedBlob& slot = page.blobs[i];
+        if (slot.used == 0 || slot.entry_id != entry_id) {
+            continue;
+        }
+        if (slot.bytes != static_cast<uint64_t>(size) || slot.content_hash != digest) {
+            continue;
+        }
+        page.readback_ok = 1;
+        if (slot.session != provider.session) {
+            page.restart_ok = 1;
+        }
+    }
+    UnlockPage(page);
+}
+
+SaveEvidenceSnapshot SnapshotSaveEvidence() {
+    SaveEvidenceSnapshot out;
+    SharedSaveEvidence& page = *SharedPage();
+    LockPage(page);
+    size_t key_length = 0;
+    while (key_length < sizeof(page.key) && page.key[key_length] != '\0') {
+        ++key_length;
+    }
+    out.key.assign(page.key, key_length);
+    out.present = page.present != 0;
+    out.write_count = page.write_count;
+    out.readback_count = page.readback_count;
+    out.bytes_written = page.bytes_written;
+    out.sequence = page.sequence;
+    out.readback_ok = page.readback_ok != 0;
+    out.restart_ok = page.restart_ok != 0;
+    UnlockPage(page);
+    return out;
+}
+
+std::string FormatSaveEvidenceJson(const SaveEvidenceSnapshot& snapshot) {
+    std::string out;
+    out += "{\"schema\":\"";
+    out += kSaveEvidenceSchema;
+    out += "\",\"key\":\"";
+    out += snapshot.key;
+    out += "\",\"present\":";
+    out += snapshot.present ? "true" : "false";
+    out += ",\"write_count\":";
+    out += std::to_string(snapshot.write_count);
+    out += ",\"readback_count\":";
+    out += std::to_string(snapshot.readback_count);
+    out += ",\"bytes_written\":";
+    out += std::to_string(snapshot.bytes_written);
+    out += ",\"sequence\":";
+    out += std::to_string(snapshot.sequence);
+    out += ",\"readback_ok\":";
+    out += snapshot.readback_ok ? "true" : "false";
+    out += ",\"restart_ok\":";
+    out += snapshot.restart_ok ? "true" : "false";
+    out += "}";
+    return out;
+}
+
+std::string FormatSaveEvidenceStatsLine(const SaveEvidenceSnapshot& snapshot,
+                                        const std::string& document_path) {
+    std::string line = "[Blackwall][save-evidence] present=";
+    line += snapshot.present ? "yes" : "no";
+    line += " writes=";
+    line += std::to_string(snapshot.write_count);
+    line += " readbacks=";
+    line += std::to_string(snapshot.readback_count);
+    line += " bytes_written=";
+    line += std::to_string(snapshot.bytes_written);
+    line += " sequence=";
+    line += std::to_string(snapshot.sequence);
+    line += " readback_ok=";
+    line += snapshot.readback_ok ? "yes" : "no";
+    line += " restart_ok=";
+    line += snapshot.restart_ok ? "yes" : "no";
+    line += " document=";
+    line += document_path;
+    return line;
+}
+
+bool WriteSaveEvidenceDocument(const std::string& path, const SaveEvidenceSnapshot& snapshot,
+                               std::string* error) {
+    std::string text = FormatSaveEvidenceJson(snapshot);
+    text.push_back('\n');
+    const AtomicWriteOutcome outcome = WriteFileAtomicWithRetry(path, text.data(), text.size());
+    if (!outcome.ok) {
+        if (error != nullptr) {
+            char detail[64] = {};
+            std::snprintf(detail, sizeof(detail), " (error %lu)", outcome.last_error);
+            *error = "cannot write " + path + detail;
+        }
+        return false;
+    }
+    return true;
+}
+
+}  // namespace save_evidence
 
 }  // namespace blackwall

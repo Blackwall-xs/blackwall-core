@@ -15,9 +15,15 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "blackwall/bench/playability.h"
+#include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/run_evidence.h"
+#include "blackwall/runtime/save_evidence.h"
 
 // The GDK ABI header declares the console's anonymous struct/union forms,
 // which MSVC warns about under its own extensions switch; this target is held
@@ -522,6 +528,195 @@ bool CorruptStagingCleanup(XUserHandle user, const fs::path& save_base) {
     return true;
 }
 
+// Issue #742: the save evidence producer. Armed by BLACKWALL_SAVE_EVIDENCE_OUT,
+// the shim counts committed writes and read-backs in the process-shared page,
+// the document is emitted, and a playability record folded from the live page
+// passes save_present when a write was read back and a fresh provider reopened
+// on the same root read it back byte for byte. A missing or truncated save
+// fails the criterion.
+bool SaveEvidenceRoundTrip(XUserHandle user, const fs::path& save_base,
+                           const fs::path& sandbox) {
+    namespace save_evidence = blackwall::save_evidence;
+    using save_evidence::SaveEvidenceSnapshot;
+    const char* config = "00000000-0000-0000-0000-00005ca00570";
+    const fs::path document_path = sandbox / "save-evidence.json";
+    SetEnvVar(save_evidence::kSaveEvidenceSwitchName, document_path.string().c_str());
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(save_evidence::SaveEvidenceArmed());
+
+    const std::string profile = "v1 profile: level=1 hp=100";
+    const std::string world = Repeated('W', 48);
+    XGameSaveProviderHandle provider = nullptr;
+    CHECK(OpenProvider(user, config, &provider));
+    XGameSaveContainerHandle container = nullptr;
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(SubmitBlobs(container, {{"profile.dat", profile}, {"world.dat", world}}) ==
+          XGR_S_OK);
+
+    // The two committed blobs are counted and no read-back has happened yet.
+    const SaveEvidenceSnapshot after_write = save_evidence::SnapshotSaveEvidence();
+    CHECK(after_write.present);
+    CHECK(after_write.write_count == 2u);
+    CHECK(after_write.bytes_written == profile.size() + world.size());
+    CHECK(after_write.readback_count == 0u);
+    CHECK(!after_write.readback_ok);
+    CHECK(!after_write.restart_ok);
+    CHECK(after_write.sequence == 3u);
+
+    // Reading both blobs back in the same provider session passes the
+    // read-back check and not the restart verdict.
+    std::string read;
+    CHECK(ReadBlob(container, "profile.dat", &read) && read == profile);
+    CHECK(ReadBlob(container, "world.dat", &read) && read == world);
+    const SaveEvidenceSnapshot after_read = save_evidence::SnapshotSaveEvidence();
+    CHECK(after_read.readback_count == 2u);
+    CHECK(after_read.readback_ok);
+    CHECK(!after_read.restart_ok);
+    CHECK(after_read.sequence == 5u);
+    CHECK(after_read.sequence > after_write.sequence);
+
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+
+    // A fresh provider on the same root reads both blobs back byte for byte.
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(ReadBlob(container, "profile.dat", &read) && read == profile);
+    CHECK(ReadBlob(container, "world.dat", &read) && read == world);
+    const SaveEvidenceSnapshot after_restart = save_evidence::SnapshotSaveEvidence();
+    CHECK(after_restart.readback_count == 4u);
+    CHECK(after_restart.readback_ok);
+    CHECK(after_restart.restart_ok);
+    CHECK(after_restart.sequence == 8u);
+    CHECK(after_restart.sequence > after_read.sequence);
+
+    // The key is generated and redacted: never the configuration id, never a
+    // user path.
+    const std::string expected_key =
+        save_evidence::SaveEvidenceKeyForConfiguration(config);
+    CHECK(after_restart.key == expected_key);
+    CHECK(expected_key.rfind(save_evidence::kSaveEvidenceKeyPrefix, 0) == 0);
+    CHECK(expected_key.size() ==
+          std::string(save_evidence::kSaveEvidenceKeyPrefix).size() +
+              save_evidence::kSaveEvidenceKeyHexDigits);
+    for (size_t i = std::string(save_evidence::kSaveEvidenceKeyPrefix).size();
+         i < expected_key.size(); ++i) {
+        const char ch = expected_key[i];
+        CHECK((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'));
+    }
+
+    // Emit the JSON document and check it parses with its schema.
+    std::string error;
+    CHECK(save_evidence::WriteSaveEvidenceDocument(document_path.string(), after_restart,
+                                                   &error));
+    std::ifstream document_file(document_path, std::ios::binary);
+    CHECK(document_file.good());
+    const std::string written((std::istreambuf_iterator<char>(document_file)),
+                              std::istreambuf_iterator<char>());
+    CHECK(written == save_evidence::FormatSaveEvidenceJson(after_restart) + "\n");
+    CHECK(written.find(config) == std::string::npos);
+    CHECK(written.find(save_base.string()) == std::string::npos);
+    CHECK(written.find(sandbox.string()) == std::string::npos);
+    blackwall::diag::Json save_doc;
+    std::string parse_error;
+    CHECK(blackwall::diag::Json::Parse(written, &save_doc, &parse_error));
+    const blackwall::diag::Json* schema = save_doc.Find("schema");
+    CHECK(schema != nullptr && schema->type == blackwall::diag::Json::Type::kString);
+    CHECK(schema->text == save_evidence::kSaveEvidenceSchema);
+
+    // The live accumulator folds the page into the playability record; the
+    // verifier passes save_present and the whole record.
+    const auto playability_record = [&]() {
+        blackwall::RunEvidenceConfig record_config;
+        record_config.title_id = "synthetic-save-round-trip";
+        record_config.tier = blackwall::bench::PlayabilityTier::k60Fps;
+        record_config.memory_budget_bytes = 8589934592ull;
+        blackwall::RunEvidenceAccumulator accumulator(record_config);
+        accumulator.MarkRunStart(0);
+        accumulator.SetExitClass("clean");
+        accumulator.SetInputPresent(true);
+        accumulator.SetAudioPresent(true);
+        accumulator.SampleMemoryBytes(128ull * 1024ull * 1024ull, 2048ull * 1024ull * 1024ull);
+        for (int i = 0; i <= 3600; ++i) {
+            accumulator.RecordPacerFrame(static_cast<int64_t>(i) * 1000000 / 60, true);
+        }
+        return accumulator.RecordJson();
+    };
+    const std::string record = playability_record();
+    CHECK(record.find("\"save\":{") != std::string::npos);
+    CHECK(record.find(config) == std::string::npos);
+    const blackwall::bench::PlayabilityVerdict verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(record);
+    CHECK(verdict.status == blackwall::bench::PlayabilityStatus::kPass);
+    CHECK(verdict.passed());
+    CHECK(verdict.missing_fields.empty());
+    const blackwall::bench::PlayabilityCriterionResult* save_row =
+        verdict.Find(blackwall::bench::PlayabilityCriterion::SavePresent);
+    CHECK(save_row != nullptr && save_row->passed);
+
+    // Truncate the saved blob on disk: a fresh run writes nothing and reads the
+    // truncated bytes back, so save_present fails honestly.
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+    const fs::path profile_path = save_base / config / "slot_0" / "profile.dat";
+    {
+        std::ofstream out(profile_path, std::ios::binary | std::ios::trunc);
+        out.write(profile.data(), 4);
+        CHECK(out.good());
+    }
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(ReadBlob(container, "profile.dat", &read) && read == profile.substr(0, 4));
+    const SaveEvidenceSnapshot truncated_snapshot = save_evidence::SnapshotSaveEvidence();
+    CHECK(truncated_snapshot.present);
+    CHECK(truncated_snapshot.write_count == 0u);
+    CHECK(truncated_snapshot.readback_count == 1u);
+    CHECK(!truncated_snapshot.readback_ok);
+    CHECK(!truncated_snapshot.restart_ok);
+    const blackwall::bench::PlayabilityVerdict truncated_verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(playability_record());
+    CHECK(truncated_verdict.status == blackwall::bench::PlayabilityStatus::kCriteriaFailed);
+    const blackwall::bench::PlayabilityCriterionResult* truncated_row =
+        truncated_verdict.Find(blackwall::bench::PlayabilityCriterion::SavePresent);
+    CHECK(truncated_row != nullptr && !truncated_row->passed);
+    CHECK(truncated_row->detail.find("no written save was read back identically") !=
+          std::string::npos);
+
+    // A missing saved blob fails the same way.
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+    std::error_code ec;
+    fs::remove(profile_path, ec);
+    CHECK(!ec);
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(!ReadBlob(container, "profile.dat", &read));
+    const SaveEvidenceSnapshot missing_snapshot = save_evidence::SnapshotSaveEvidence();
+    CHECK(missing_snapshot.present);
+    CHECK(missing_snapshot.readback_count == 0u);
+    CHECK(!missing_snapshot.readback_ok);
+    CHECK(!missing_snapshot.restart_ok);
+    const blackwall::bench::PlayabilityVerdict missing_verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(playability_record());
+    CHECK(missing_verdict.status == blackwall::bench::PlayabilityStatus::kCriteriaFailed);
+    const blackwall::bench::PlayabilityCriterionResult* missing_row =
+        missing_verdict.Find(blackwall::bench::PlayabilityCriterion::SavePresent);
+    CHECK(missing_row != nullptr && !missing_row->passed);
+
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    SetEnvVar(save_evidence::kSaveEvidenceSwitchName, nullptr);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -561,6 +756,7 @@ int main() {
     QuotaEnforcement(user, save_base);
     MidWriteInterruption(user, save_base);
     CorruptStagingCleanup(user, save_base);
+    SaveEvidenceRoundTrip(user, save_base, sandbox);
 
     XUserCloseHandle(user);
     XTaskQueueCloseHandle(queue);

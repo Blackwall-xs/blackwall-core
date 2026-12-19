@@ -1139,12 +1139,14 @@ struct PresentPacingState {
     // What the title asked for, and whether it asked at all.
     uint32_t title_interval_us = 0;
     uint32_t title_period = 1;
+    uint32_t title_interval_flags = 0;
     bool title_stated = false;
     // What the pacer was last configured with, so a title that restates the same
     // interval every frame does not restart the counters.
     bool applied = false;
     uint32_t applied_interval_us = 0;
     uint32_t applied_period = 0;
+    uint32_t applied_interval_flags = 0;
     uint32_t applied_refresh_hz = 0;
     bool applied_hardware_vblank = false;
     uint32_t applied_pace_mode = 0;
@@ -1167,6 +1169,20 @@ PresentPacingState& PresentPacing() {
 // `--fcap N` (the `BLACKWALL_FCAP` the runner publishes) states a frame rate to
 // hold instead of the title's own: a positive N is that rate, `0` turns pacing
 // off, and the runner's default `-1` leaves the title's interval alone.
+// Issue #762: the documented timeout result of D3D12XboxWaitFrameEventXEx,
+// HRESULT_FROM_WIN32(WAIT_TIMEOUT). A timed-out wait leaves the output token
+// and the schedule alone.
+constexpr int32_t kFrameEventWaitTimeout = static_cast<int32_t>(0x80070102u);
+
+// Issue #762: frame-event pacing is class C, on by default on the present path.
+// Exact `0` restores the immediate frame event signal and immediate wait the
+// runner had before this stage; absent, empty or any other value leaves it on.
+// Read at use, like the present VSync switch beside it.
+bool FrameEventPacingEnabled() {
+    const char* v = std::getenv("BLACKWALL_FRAME_EVENT_PACING");
+    return !(v && v[0] == '0');
+}
+
 constexpr int64_t kFcapUnstated = -1;
 int64_t FcapIntervalUs() {
     static const int64_t value = []() -> int64_t {
@@ -1313,8 +1329,10 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
         0u;
 #endif
     const PresentPaceChoice pace = ReadPresentPace();
+    const uint32_t interval_flags = state.title_interval_flags;
     if (state.applied && state.applied_interval_us == static_cast<uint32_t>(interval_us) &&
-        state.applied_period == period && state.applied_refresh_hz == refresh_hz &&
+        state.applied_period == period && state.applied_interval_flags == interval_flags &&
+        state.applied_refresh_hz == refresh_hz &&
         state.applied_hardware_vblank == hardware_vblank &&
         state.applied_pace_mode == static_cast<uint32_t>(pace.mode) &&
         state.applied_fixed_interval_us == pace.fixed_interval_us) {
@@ -1330,10 +1348,22 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
         state.pacer.SetTimerWait(&PresentPacingTimerWait);
         state.pacer.SetVblankWait(&PresentPacingVblankWait);
 #endif
+        // Issue #762: the scheduled frame event's handle is the title's Win32
+        // event, signaled from the pacer when the origin slot opens.
+        state.pacer.SetFrameEventSignal([](uintptr_t event_handle) {
+#if defined(_WIN32)
+            if (event_handle != 0) {
+                SetEvent(static_cast<HANDLE>(reinterpret_cast<void*>(event_handle)));
+            }
+#else
+            (void)event_handle;
+#endif
+        });
     }
     blackwall::gpu::PacingConfig config{};
     config.interval_us = static_cast<uint32_t>(interval_us);
     config.max_latency_intervals = period;
+    config.interval_flags = interval_flags;
     config.refresh_hz = refresh_hz;
     config.hardware_vblank = hardware_vblank;
     config.mode = pace.mode;
@@ -1342,6 +1372,7 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
     state.applied = true;
     state.applied_interval_us = config.interval_us;
     state.applied_period = period;
+    state.applied_interval_flags = config.interval_flags;
     state.applied_refresh_hz = refresh_hz;
     state.applied_hardware_vblank = hardware_vblank;
     state.applied_pace_mode = static_cast<uint32_t>(config.mode);
@@ -1353,18 +1384,31 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
               << (effective_interval == 0 ? " (uncapped)" : "") << "\n";
 }
 
-void PresentPacingSetInterval(uint32_t interval_us, uint32_t period) {
+void PresentPacingSetInterval(uint32_t interval_us, uint32_t period, uint32_t flags = 0) {
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] pacing interval set to " << interval_us
-                  << " us (period " << period << ", fcap " << FcapIntervalUs() << ")"
+                  << " us (period " << period << ", flags " << flags << ", fcap "
+                  << FcapIntervalUs() << ")"
                   << "\n";
     }
     state.title_interval_us = interval_us <= 1000000 ? interval_us : 0;
     state.title_period = period == 0 ? 1u : period;
+    state.title_interval_flags = flags;
     state.title_stated = true;
     PresentPacingApplyLocked(state);
+}
+
+// Issue #762: ScheduleFrameEventX records the event handle, its kind and the
+// offset from the frame origin; the pacer signals the handle when the origin
+// slot opens, offset microseconds later.
+void PresentPacingScheduleFrameEvent(uint32_t event_kind, uint64_t offset_us,
+                                     uintptr_t event_handle, uint32_t flags) {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (!state.applied) PresentPacingApplyLocked(state);
+    state.pacer.ScheduleFrameEvent(event_kind, offset_us, event_handle, flags);
 }
 
 #if defined(_WIN32)
@@ -1435,14 +1479,22 @@ void PresentPacingAttachSwapChain(IDXGISwapChain* swap_chain) {
 #endif
 
 // Waits for the frame origin: one slot per call, because a title that asks for
-// two frame origins in a row is asking for two frames. Blocks for as long as the
-// schedule says, which is why no other lock is held across it.
-void PresentPacingWaitFrameOrigin() {
+// two frame origins in a row is asking for two frames. A finite timeout that
+// expires before the slot returns false and leaves the schedule and slot state
+// untouched. Issue #762.
+bool PresentPacingWaitFrameOriginTimeout(uint32_t timeout_ms) {
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.applied) PresentPacingApplyLocked(state);
-    state.pacer.BeginFrame();
+    const blackwall::gpu::FrameWaitResult result =
+        state.pacer.BeginFrameWithTimeout(timeout_ms, nullptr);
+    if (result == blackwall::gpu::FrameWaitResult::TimedOut) return false;
     state.slot_open = true;
+    return true;
+}
+
+void PresentPacingWaitFrameOrigin() {
+    (void)PresentPacingWaitFrameOriginTimeout(0xFFFFFFFFu);
 }
 
 // Takes the present's slot, unless the frame already has one: a title that waited
@@ -20838,26 +20890,38 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandListX(
 std::atomic<uint32_t> g_frame_interval_us{0};
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetFrameIntervalX(
-    void* /*self*/, uintptr_t pOutput, uintptr_t intervalUs, uintptr_t period) {
+    void* /*self*/, uintptr_t pOutput, uintptr_t intervalUs, uintptr_t period, uintptr_t flags) {
     // The period is the allowed latency in intervals, not a rate divisor.
     const uint32_t interval_us = intervalUs <= 1000000 ? static_cast<uint32_t>(intervalUs) : 0;
     g_frame_interval_us.store(interval_us, std::memory_order_relaxed);
     // F21: the interval is the frame schedule, whether the display's vblank or the
-    // runner's timer ends up holding the frame.
-    PresentPacingSetInterval(interval_us, static_cast<uint32_t>(period));
+    // runner's timer ends up holding the frame. Issue #762: the period and flags
+    // round-trip into the pacer configuration.
+    PresentPacingSetInterval(interval_us, static_cast<uint32_t>(period),
+                             static_cast<uint32_t>(flags));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::SetFrameIntervalX(out=0x" << std::hex << pOutput
-                  << ", interval_us=" << std::dec << intervalUs << ", period=" << period << ") -> S_OK\n";
+                  << ", interval_us=" << std::dec << intervalUs << ", period=" << period
+                  << ", flags=" << flags << ") -> S_OK\n";
     }
     return 0;
 }
 
 // Observed Xbox device slot 79 (+0x278): ScheduleFrameEventX(eventType, offset, pEvent, flags).
 intptr_t BLACKWALL_GDK_CALLBACK ProxyScheduleFrameEventX(
-    void* /*self*/, uintptr_t eventType, uintptr_t offset, uintptr_t pEvent) {
+    void* /*self*/, uintptr_t eventType, uintptr_t offset, uintptr_t pEvent, uintptr_t flags) {
+    // Issue #762: the handle, kind, offset and flags are recorded on the pacer
+    // and the handle is signaled from there when the frame origin slot opens.
+    if (FrameEventPacingEnabled()) {
+        PresentPacingScheduleFrameEvent(static_cast<uint32_t>(eventType),
+                                        static_cast<uint64_t>(offset),
+                                        static_cast<uintptr_t>(pEvent),
+                                        static_cast<uint32_t>(flags));
+    }
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::ScheduleFrameEventX(type=" << eventType
-                  << ", offset=" << offset << ", event=0x" << std::hex << pEvent << std::dec << ") -> S_OK\n";
+                  << ", offset=" << offset << ", event=0x" << std::hex << pEvent
+                  << ", flags=0x" << flags << std::dec << ") -> S_OK\n";
     }
     return 0;
 }
@@ -21068,7 +21132,22 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetResidencyPriority(
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
     void* /*self*/, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
     uintptr_t flags, uintptr_t pToken) {
-    if (eventType == 0) WaitForFrameOrigin();
+    if (FrameEventPacingEnabled()) {
+        const uint32_t timeout_ms = timeoutMs > 0xFFFFFFFFu
+                                        ? 0xFFFFFFFFu
+                                        : static_cast<uint32_t>(timeoutMs);
+        if (!PresentPacingWaitFrameOriginTimeout(timeout_ms)) {
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::WaitFrameEventX(type="
+                          << eventType << ", timeout=0x" << std::hex << timeoutMs
+                          << ", flags=0x" << flags << std::dec
+                          << ") -> timeout\n";
+            }
+            return static_cast<intptr_t>(kFrameEventWaitTimeout);
+        }
+    } else if (eventType == 0) {
+        WaitForFrameOrigin();
+    }
     uint64_t tok = g_frame_pipeline_token.fetch_add(1, std::memory_order_relaxed);
     if (pToken) {
         *reinterpret_cast<uint64_t*>(pToken) = tok;
@@ -23461,8 +23540,8 @@ std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
     vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228
     vtbl[73] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandListX);                // +0x248
-    vtbl[78] = &ProxySetFrameIntervalX;                                                // +0x270
-    vtbl[79] = &ProxyScheduleFrameEventX;                                              // +0x278
+    vtbl[78] = reinterpret_cast<ComVtableFn>(&ProxySetFrameIntervalX);                // +0x270
+    vtbl[79] = reinterpret_cast<ComVtableFn>(&ProxyScheduleFrameEventX);              // +0x278
     vtbl[80] = reinterpret_cast<ComVtableFn>(&ProxyWaitFrameEventX);                   // +0x280
     // F8: the console's own device methods, past the shared prefix. Each answers
     // `E_NOTIMPL` while the extended-slot switch is off, which is what the stub
@@ -24283,7 +24362,8 @@ int32_t D3D12XboxSetFrameIntervalX(uint64_t device_handle, uint32_t interval, ui
     it->second->frame_interval_flags = flags;
     // F21: the interval is the schedule PresentX holds each frame to, whichever
     // clock ends up holding it. Frame statistics and the pacing share it.
-    PresentPacingSetInterval(interval, 1u);
+    // Issue #762: the flags round-trip into the pacer configuration.
+    PresentPacingSetInterval(interval, 1u, flags);
     return 0;
 }
 
@@ -24291,12 +24371,20 @@ int32_t D3D12XboxScheduleFrameEventX(uint64_t device_handle,
                                      uint32_t frame_event,
                                      uint64_t offset_us,
                                      void* event_handle) {
-    (void)frame_event;
-    (void)offset_us;
-    std::lock_guard<std::mutex> lock(g_mutex);
-    auto it = g_devices.find(device_handle);
-    if (it == g_devices.end()) {
-        return -2;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(device_handle);
+        if (it == g_devices.end()) {
+            return -2;
+        }
+    }
+    // Issue #762: the event is recorded on the pacer and signaled from there
+    // when the frame origin slot opens, offset microseconds later. With the
+    // switch off the handle is signaled at once, exactly as before.
+    if (FrameEventPacingEnabled()) {
+        PresentPacingScheduleFrameEvent(frame_event, offset_us,
+                                        reinterpret_cast<uintptr_t>(event_handle), 0u);
+        return 0;
     }
 #if defined(_WIN32)
     if (event_handle) {
@@ -24309,7 +24397,8 @@ int32_t D3D12XboxScheduleFrameEventX(uint64_t device_handle,
 }
 
 int32_t D3D12XboxWaitFrameEventX(uint64_t device_handle, uint64_t* out_frame_token) {
-    return D3D12XboxWaitFrameEventXEx(device_handle, D3D12XBOX_FRAME_EVENT_ORIGIN, 0, out_frame_token);
+    return D3D12XboxWaitFrameEventXEx(device_handle, D3D12XBOX_FRAME_EVENT_ORIGIN, 0xFFFFFFFFu,
+                                      out_frame_token);
 }
 
 int32_t D3D12XboxWaitFrameEventXEx(uint64_t device_handle,
@@ -24317,9 +24406,23 @@ int32_t D3D12XboxWaitFrameEventXEx(uint64_t device_handle,
                                    uint32_t timeout_ms,
                                    D3D12XBOX_FRAME_PIPELINE_TOKEN* out_frame_token) {
     (void)frame_event;
-    (void)timeout_ms;
     if (!out_frame_token) {
         return -1;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(device_handle);
+        if (it == g_devices.end()) {
+            return -2;
+        }
+    }
+    if (FrameEventPacingEnabled()) {
+        // Issue #762: the wait takes the frame origin slot on the pacer and
+        // honors the timeout. A timeout leaves *out_frame_token and the device's
+        // token counter unchanged, and returns HRESULT_FROM_WIN32(WAIT_TIMEOUT).
+        if (!PresentPacingWaitFrameOriginTimeout(timeout_ms)) {
+            return kFrameEventWaitTimeout;
+        }
     }
     std::lock_guard<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);

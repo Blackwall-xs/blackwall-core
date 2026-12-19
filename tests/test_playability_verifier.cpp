@@ -120,6 +120,10 @@ struct Evidence {
     bool input_present = true;
     bool include_audio = true;
     bool audio_present = true;
+    bool include_save = true;
+    bool save_present = true;
+    bool save_readback_ok = true;
+    bool save_restart_ok = true;
     bool include_memory = true;
     bool memory_measured = true;
     double peak_commit_bytes = 3435973836.0;
@@ -169,6 +173,15 @@ struct Evidence {
         if (include_audio) {
             json += std::string(",\"audio\":{\"present\":") +
                     (audio_present ? "true" : "false") + "}";
+        }
+        if (include_save) {
+            json += std::string(",\"save\":{\"schema\":\"blackwall.save-evidence/1\",") +
+                    "\"key\":\"save-0123456789abcdef\",\"present\":" +
+                    (save_present ? "true" : "false") +
+                    ",\"write_count\":2,\"readback_count\":2,\"bytes_written\":4096," +
+                    "\"sequence\":6,\"readback_ok\":" +
+                    (save_readback_ok ? "true" : "false") + ",\"restart_ok\":" +
+                    (save_restart_ok ? "true" : "false") + "}";
         }
         if (include_memory) {
             json += std::string(",\"memory\":{\"measured\":") +
@@ -247,7 +260,7 @@ void TestPassingFixture() {
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
     SX_REQUIRE(verdict.ExitCode() == 0);
-    SX_REQUIRE(verdict.criteria.size() == 9);
+    SX_REQUIRE(verdict.criteria.size() == 10);
     SX_REQUIRE(verdict.missing_fields.empty());
     SX_REQUIRE(verdict.title_id == "synthetic-playable-run");
     SX_REQUIRE(verdict.tier == "60fps");
@@ -261,6 +274,7 @@ void TestPassingFixture() {
         PlayabilityCriterion::NoFatalFault,
         PlayabilityCriterion::InputPresent,
         PlayabilityCriterion::AudioPresent,
+        PlayabilityCriterion::SavePresent,
         PlayabilityCriterion::MemoryHeadroom,
         PlayabilityCriterion::EvidenceCompleteness,
     };
@@ -279,6 +293,7 @@ void TestPassingFixture() {
     SX_REQUIRE(Contains(text, "playability verdict: PASS"));
     SX_REQUIRE(Contains(text, "boot: PASS"));
     SX_REQUIRE(Contains(text, "frame_pacing: PASS"));
+    SX_REQUIRE(Contains(text, "save_present: PASS"));
     SX_REQUIRE(Contains(text, "evidence_completeness: PASS"));
     SX_REQUIRE(Contains(text, "tier: 60fps"));
 }
@@ -551,8 +566,81 @@ void TestUnknownMembersIgnored() {
     const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(json);
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
-    SX_REQUIRE(verdict.criteria.size() == 9);
+    SX_REQUIRE(verdict.criteria.size() == 10);
     SX_REQUIRE(verdict.missing_fields.empty());
+}
+
+void TestSavePresentCriterion() {
+    // The passing default record passes save_present and names the criterion.
+    const PlayabilityVerdict passing = VerifyPlayabilityEvidence(Evidence{}.Build());
+    SX_REQUIRE(passing.passed());
+    SX_REQUIRE(RowPassed(passing, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Row(passing, PlayabilityCriterion::SavePresent).name == "save_present");
+    SX_REQUIRE(
+        Contains(Row(passing, PlayabilityCriterion::SavePresent).detail, "restart round trip"));
+
+    // An older record without the member parses and fails save_present naming
+    // every field it needed, never refusing the record.
+    Evidence no_save;
+    no_save.include_save = false;
+    const PlayabilityVerdict old_record = VerifyPlayabilityEvidence(no_save.Build());
+    SX_REQUIRE(old_record.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(old_record.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(
+        Contains(Row(old_record, PlayabilityCriterion::SavePresent).detail, "missing or invalid"));
+    SX_REQUIRE(HasMissing(old_record, "save.present"));
+    SX_REQUIRE(HasMissing(old_record, "save.readback_ok"));
+    SX_REQUIRE(HasMissing(old_record, "save.restart_ok"));
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(old_record.summary, "save_present"));
+
+    // Present false fails with the no-activity detail.
+    Evidence absent;
+    absent.save_present = false;
+    const PlayabilityVerdict absent_verdict = VerifyPlayabilityEvidence(absent.Build());
+    SX_REQUIRE(!RowPassed(absent_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(absent_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "no save activity"));
+
+    // A failed read-back check fails even with the restart verdict true.
+    Evidence no_readback;
+    no_readback.save_readback_ok = false;
+    const PlayabilityVerdict readback_verdict = VerifyPlayabilityEvidence(no_readback.Build());
+    SX_REQUIRE(!RowPassed(readback_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(readback_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "not read back"));
+
+    // A failed restart check fails with the read-back passed.
+    Evidence no_restart;
+    no_restart.save_restart_ok = false;
+    const PlayabilityVerdict restart_verdict = VerifyPlayabilityEvidence(no_restart.Build());
+    SX_REQUIRE(!RowPassed(restart_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(restart_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "fresh provider"));
+
+    // Both checks false: named as no identical read-back.
+    Evidence neither;
+    neither.save_readback_ok = false;
+    neither.save_restart_ok = false;
+    const PlayabilityVerdict neither_verdict = VerifyPlayabilityEvidence(neither.Build());
+    SX_REQUIRE(!RowPassed(neither_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(neither_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "no written save was read back identically"));
+
+    // A save member that is not an object names all three fields.
+    std::string json = Evidence{}.Build();
+    const std::string needle = "\"save\":{";
+    const size_t at = json.find(needle);
+    SX_REQUIRE(at != std::string::npos);
+    const size_t end = json.find("},\"memory\"", at);
+    SX_REQUIRE(end != std::string::npos);
+    json.replace(at, end + 1 - at, "\"save\":null");
+    const PlayabilityVerdict raw_verdict = VerifyPlayabilityEvidence(json);
+    SX_REQUIRE(raw_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(HasMissing(raw_verdict, "save.present"));
+    SX_REQUIRE(HasMissing(raw_verdict, "save.readback_ok"));
+    SX_REQUIRE(HasMissing(raw_verdict, "save.restart_ok"));
 }
 
 void TestFramePacingCriterion() {
@@ -813,6 +901,7 @@ int main() {
     TestFailingInputAndAudio();
     TestFailingMemoryHeadroom();
     TestFramePacingCriterion();
+    TestSavePresentCriterion();
     TestEvidenceCompleteness();
     TestUnknownMembersIgnored();
     TestMalformedAndRefusals();
