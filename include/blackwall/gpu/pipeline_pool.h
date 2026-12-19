@@ -45,7 +45,7 @@
 
 namespace blackwall::gpu {
 
-// The bounded wait, in milliseconds, and the two switches that reach the shim
+// The bounded wait, in milliseconds, and the switches that reach the shim
 // through the environment. The shim is a DLL with its own copy of this library,
 // so the runner publishes these before any title or shim is loaded.
 inline constexpr std::string_view kPipelineWaitEnvVar = "BLACKWALL_PIPELINE_WAIT_MS";
