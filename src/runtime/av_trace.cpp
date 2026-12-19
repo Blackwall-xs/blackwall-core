@@ -133,6 +133,33 @@ bool TryLockPage(SharedAvTrace&) { return true; }
 
 #endif
 
+// Issue #823: the fault print path reads the ring through a fixed snapshot
+// under the same try-lock contract ReadAvTraceFixed uses. A fault inside
+// AvTraceRecord on the faulting thread leaves the page lock held, so the old
+// spinning read here hung the armed fault path; this one marks the ring busy
+// and returns at once, and it allocates nothing inside the fault.
+struct AvTraceRingFixed {
+    bool readable = false;
+    size_t count = 0;
+    AvTraceEntry entries[kCapacity];
+};
+
+void ReadAvTraceRingFixed(AvTraceRingFixed& out) {
+    out.readable = false;
+    out.count = 0;
+    SharedAvTrace& page = *SharedAvTracePage();
+    if (!TryLockPage(page)) return;
+    out.readable = true;
+    const long long taken = page.taken < 0 ? 0 : page.taken;
+    const long long first = taken >= static_cast<long long>(kCapacity)
+                                ? taken - static_cast<long long>(kCapacity) + 1
+                                : 1;
+    for (long long i = first; i <= taken && out.count < kCapacity; ++i) {
+        out.entries[out.count++] = page.entries[static_cast<size_t>((i - 1) % kCapacity)];
+    }
+    UnlockPage(page);
+}
+
 // The armed answer. -1 means "not decided yet"; the first reader takes it from
 // the environment, and an explicit SetArmed always wins over it. The shared
 // page's `armed` field is the one source of truth every module answers from:
@@ -322,11 +349,26 @@ void AvTraceNoteFault(const EXCEPTION_POINTERS* info, const char* phase) {
     std::snprintf(header, sizeof(header), "[Blackwall][av-trace] %s: last shim results\n",
                   phase ? phase : "fault");
     AppendLine(header);
-    const std::string snapshot = AvTraceSnapshot();
-    if (snapshot.empty()) {
+    // Issue #823: read under a try-lock and format from stack buffers, so a
+    // lock the faulting thread holds itself marks the ring busy instead of
+    // spinning the fault block forever.
+    AvTraceRingFixed ring{};
+    ReadAvTraceRingFixed(ring);
+    if (!ring.readable) {
+        AppendLine("  (ring busy: lock held, entries unreadable)\n");
+    } else if (ring.count == 0) {
         AppendLine("  (ring empty: no shim result recorded)\n");
     } else {
-        AppendLine(snapshot.c_str());
+        for (size_t i = 0; i < ring.count; ++i) {
+            const AvTraceEntry& slot = ring.entries[i];
+            char line[192] = {};
+            std::snprintf(line, sizeof(line),
+                          "shim[%llu] thread %u api=%s detail=%s result=0x%llX\n",
+                          static_cast<unsigned long long>(slot.seq), slot.thread,
+                          slot.api[0] ? slot.api : "?", slot.detail[0] ? slot.detail : "-",
+                          static_cast<unsigned long long>(slot.result));
+            AppendLine(line);
+        }
     }
     // A fatal fault that never reaches the unhandled filter still leaves the
     // start-up trace in the same block, so the report names the last file,

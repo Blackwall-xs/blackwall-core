@@ -4,6 +4,7 @@
 #include "blackwall/gpu/coherence.h"
 
 #include "blackwall/core/memory_hotspots.h"
+#include "blackwall/gpu/xg_layout.h"
 #include "blackwall/kernel/xmemory.h"
 
 #include <algorithm>
@@ -1278,6 +1279,113 @@ Status PlanConsoleBufferSrv(
         out.first_element = 0;
         out.num_elements = 0;
     }
+    return Status::Ok();
+}
+
+Status PlanConsoleAddressSrv(
+    const void* record,
+    size_t record_bytes,
+    const ConsoleAddressRange* ranges,
+    size_t range_count,
+    HostAddressSrvPlan& out) {
+    out = HostAddressSrvPlan{};
+    if (!record || record_bytes != kConsoleAddressViewBytes) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A console address view record is 64 bytes");
+    }
+    const auto* raw = static_cast<const uint8_t*>(record);
+    uint32_t format = 0;
+    uint32_t dimension = 0;
+    uint32_t stride = 0;
+    uint32_t reserved = 0;
+    uint64_t size = 0;
+    uint64_t address = 0;
+    std::memcpy(&format, raw + 0x00, 4);
+    std::memcpy(&dimension, raw + 0x04, 4);
+    std::memcpy(&stride, raw + 0x08, 4);
+    std::memcpy(&reserved, raw + 0x0C, 4);
+    std::memcpy(&size, raw + 0x10, 8);
+    std::memcpy(&address, raw + 0x28, 8);
+    out.address = address;
+    // The record's shape is part of the contract: an unknown dimension or a
+    // reserved word that is not zero is not a record this tree can read.
+    if (dimension > 2u || reserved != 0u) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A console address view record states a known dimension");
+    }
+    out.view_dimension = dimension;
+    out.raw = dimension == 2u;
+    uint64_t element_bytes = 4;
+    if (dimension == 2u) {
+        // A raw buffer is R32_TYPELESS with no stride, as the console
+        // descriptor writer spells it.
+        out.format = kConsoleAddressSrvFormatR32Typeless;
+        out.structure_stride = 0;
+        element_bytes = 4;
+    } else if (dimension == 1u) {
+        if (stride == 0 || (stride % 4u) != 0u || stride > 2048u) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "A structured address view stride is a multiple of four below 2048");
+        }
+        out.format = 0;  // DXGI_FORMAT_UNKNOWN
+        out.structure_stride = stride;
+        element_bytes = stride;
+    } else {
+        if (format == 0u) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "A typed address view names a format");
+        }
+        out.format = format;
+        out.structure_stride = 0;
+        element_bytes = xg::FormatBytesPerElement(format);
+        if (element_bytes == 0) element_bytes = 4;
+    }
+    // Address zero names no memory, and so does an address no range holds.
+    if (address == 0 || ranges == nullptr || range_count == 0) {
+        out.outcome = ConsoleAddressSrvOutcome::kUnbacked;
+        return Status::Ok();
+    }
+    // Resolve against every range: a host-backed range wins, and among equals
+    // the smallest one wins, so a sub-range carving is preferred over a parent
+    // covering the same bytes. A page pool without host backing is still a
+    // range, but it cannot become a host view.
+    bool found = false;
+    size_t best_index = kNoConsoleAddressRange;
+    uint64_t best_size = 0;
+    for (size_t i = 0; i < range_count; ++i) {
+        const ConsoleAddressRange& range = ranges[i];
+        if (range.base == 0 || range.size == 0 || address < range.base) continue;
+        const uint64_t offset = address - range.base;
+        if (offset >= range.size) continue;
+        if (!range.host_backed) continue;
+        if (!found || range.size < best_size) {
+            found = true;
+            best_index = i;
+            best_size = range.size;
+        }
+    }
+    if (!found) {
+        out.outcome = ConsoleAddressSrvOutcome::kUnbacked;
+        return Status::Ok();
+    }
+    const ConsoleAddressRange& range = ranges[best_index];
+    const uint64_t offset = address - range.base;
+    const uint64_t remaining = range.size - offset;
+    uint64_t view_bytes = size == 0 ? remaining : (size < remaining ? size : remaining);
+    const uint64_t aligned_offset = offset - (offset % element_bytes);
+    const uint64_t first_element = aligned_offset / element_bytes;
+    const uint64_t num_elements = view_bytes / element_bytes;
+    if (first_element > 0xFFFFFFFFull) {
+        out.outcome = ConsoleAddressSrvOutcome::kUnbacked;
+        return Status::Ok();
+    }
+    out.outcome = ConsoleAddressSrvOutcome::kCreated;
+    out.range_index = best_index;
+    out.range_offset = offset;
+    out.size_in_bytes = view_bytes;
+    out.first_element = static_cast<uint32_t>(first_element);
+    out.num_elements =
+        static_cast<uint32_t>(num_elements > 0xFFFFFFFFull ? 0xFFFFFFFFull : num_elements);
     return Status::Ok();
 }
 

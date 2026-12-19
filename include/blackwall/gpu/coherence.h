@@ -2387,6 +2387,80 @@ MemoryBudgetMeasurement EvaluateMemoryBudget(
     const MemoryBudgetPolicy& policy) noexcept;
 
 // ---------------------------------------------------------------------------
+// The console address view (d3d12_xs address-view slot)
+// ---------------------------------------------------------------------------
+//
+// The console's address-view creation builds a shader resource view over a
+// console address that no resource object names. The runner holds address
+// ranges it can back: the resource ranges a title registered and the GPU
+// address pools a title created. This planner resolves the record's address
+// against those ranges, decides whether a host view can be built, and derives
+// the host SRV shape from the record without touching a device.
+
+// The console's address-view record is a fixed 64-byte structure. This tree's
+// reading of its fields:
+//   +0x00 uint32 format     the view's DXGI_FORMAT word (0 for a structured view)
+//   +0x04 uint32 dimension  0 typed buffer, 1 structured buffer, 2 raw buffer
+//   +0x08 uint32 stride     structured element stride in bytes, 0 otherwise
+//   +0x0C uint32 reserved   must be 0
+//   +0x10 uint64 size       bytes the view covers, 0 means to the range's end
+//   +0x28 uint64 address    the console address the view names
+inline constexpr size_t kConsoleAddressViewBytes = 64;
+inline constexpr size_t kNoConsoleAddressRange = static_cast<size_t>(-1);
+inline constexpr uint32_t kConsoleAddressSrvFormatR32Typeless = 39;
+
+// One console address range a range registry backs. `host_backed` says a host
+// resource serves the range; a range a page pool registers without a host
+// resource is carried so the resolver still sees it, but it cannot become a
+// host view.
+struct ConsoleAddressRange {
+    uint64_t base = 0;
+    uint64_t size = 0;
+    bool host_backed = false;
+};
+
+enum class ConsoleAddressSrvOutcome : uint32_t {
+    kCreated = 0,   // a host-backed range holds the address
+    kUnbacked = 1,  // no host-backed range holds the address
+};
+
+// The host SRV an address view becomes, decided device-free.
+struct HostAddressSrvPlan {
+    ConsoleAddressSrvOutcome outcome = ConsoleAddressSrvOutcome::kUnbacked;
+    // The range that resolved the address, or kNoConsoleAddressRange.
+    size_t range_index = kNoConsoleAddressRange;
+    // The console address the record named.
+    uint64_t address = 0;
+    // Bytes from the backing range's base to the address.
+    uint64_t range_offset = 0;
+    // Bytes the view covers after clamping to the range's end.
+    uint64_t size_in_bytes = 0;
+    // The DXGI format the host SRV is written with (R32_TYPELESS for a raw
+    // buffer, DXGI_FORMAT_UNKNOWN value 0 for a structured buffer).
+    uint32_t format = 0;
+    // 0 typed buffer, 1 structured buffer, 2 raw buffer.
+    uint32_t view_dimension = 0;
+    uint32_t structure_stride = 0;
+    uint32_t first_element = 0;
+    uint32_t num_elements = 0;
+    bool raw = false;
+};
+
+// Plans the host SRV of one console address-view record. A record shorter or
+// longer than kConsoleAddressViewBytes, a malformed dimension, a typed view
+// with no format, or a structured view with a stride the host cannot take is
+// refused with InvalidArgument. An address no host-backed range holds, or a
+// null record, is `kUnbacked` with an Ok status: the caller writes the null
+// view. When several ranges hold the address, the smallest host-backed range
+// wins so a sub-range carving does not lose to a covering parent range.
+Status PlanConsoleAddressSrv(
+    const void* record,
+    size_t record_bytes,
+    const ConsoleAddressRange* ranges,
+    size_t range_count,
+    HostAddressSrvPlan& out);
+
+// ---------------------------------------------------------------------------
 // The spare-heap trimmer (issue #752)
 // ---------------------------------------------------------------------------
 //

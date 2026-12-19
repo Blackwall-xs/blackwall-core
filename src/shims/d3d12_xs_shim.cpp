@@ -82,6 +82,7 @@
 #include "blackwall/core/sharded_counter.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_section_promotion.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/impact_counter.h"
@@ -108,6 +109,19 @@
 #else
 #define BLACKWALL_RETURN_ADDRESS() __builtin_return_address(0)
 #endif
+
+namespace {
+
+// Issue #747: a child process that loads this shim marks the parent's
+// child-process run-state page ready when the module loads, so a child that
+// loaded the shim and presented nothing leaves a ready page with zero frames,
+// while a child that never loaded the shim leaves the page not ready. Inert
+// when BLACKWALL_CHILD_RUN_STATE is unset or names no page.
+struct ChildRunStateModuleReady {
+    ChildRunStateModuleReady() { blackwall::runtime::ChildRunStateMarkReady(); }
+} g_child_run_state_module_ready;
+
+}  // namespace
 
 // The console-to-PC decisions of docs/D3D12X_TRANSLATION.md, by short name.
 namespace d3d12x = blackwall::gpu::d3d12x;
@@ -1553,6 +1567,10 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     // Issue #617: the present path feeds the shared frame-stall counter. With
     // BLACKWALL_FRAME_STALL_MS unset this is one cached false check.
     if (presented) blackwall::runtime::FrameStallNotePresented();
+    // Issue #747: a refused present is published to the child-process run-state
+    // page. A presented frame is published by InputEvidenceNotePresentedFrame on
+    // the present paths that call it, and by the queue present path directly.
+    if (!presented) blackwall::runtime::ChildRunStateNoteRefused();
     PresentPacingState& state = PresentPacing();
     std::lock_guard<std::mutex> lock(state.mutex);
     if (!state.slot_open) return;
@@ -11476,6 +11494,13 @@ std::atomic<uint64_t> g_flush_count{0};
 std::atomic<uint64_t> g_flush_us{0};
 std::atomic<uint64_t> g_frame_epoch{0};
 std::atomic<uint64_t> g_flushed_epoch{~0ull};
+// Issue #748: the outcomes of the console's address-view creation (device slot
+// 70), cumulative since process start: a host SRV built over a backed console
+// address, the null view written for an address no range backs, and a
+// destination record that names no descriptor slot of any live heap.
+std::atomic<uint64_t> g_address_srv_created{0};
+std::atomic<uint64_t> g_address_srv_unbacked{0};
+std::atomic<uint64_t> g_address_srv_bad_handle{0};
 
 bool StatsEnabled() {
     static const bool enabled = []() {
@@ -11616,12 +11641,20 @@ void MaybePrintStats(uint64_t frame) {
         }
 #endif
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+        // Issue #748: the console address-view outcomes, cumulative since
+        // process start, named on the line instead of a bare null-view note.
+        const uint64_t srv_addr_created = g_address_srv_created.load(std::memory_order_relaxed);
+        const uint64_t srv_addr_unbacked = g_address_srv_unbacked.load(std::memory_order_relaxed);
+        const uint64_t srv_addr_bad_handle =
+            g_address_srv_bad_handle.load(std::memory_order_relaxed);
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "structural=%llu structural_refused=%llu %s%s%s%s%s%s\n",
+                     "structural=%llu structural_refused=%llu "
+                     "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
+                     "%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11633,7 +11666,10 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(unsupported.diagnosed),
                      static_cast<unsigned long long>(unsupported.refused),
                      static_cast<unsigned long long>(structural.diagnosed),
-                     static_cast<unsigned long long>(structural.refused), stall_fields,
+                     static_cast<unsigned long long>(structural.refused),
+                     static_cast<unsigned long long>(srv_addr_created),
+                     static_cast<unsigned long long>(srv_addr_unbacked),
+                     static_cast<unsigned long long>(srv_addr_bad_handle), stall_fields,
                      mip_residency_fields, shadow_slab_fields, deferred_cmd_fields,
                      spill_guard_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
@@ -15912,6 +15948,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                   << ", setRT=" << g_om_set_rt_count.load(std::memory_order_relaxed)
                   << ") -> S_OK\n";
     }
+    // Issue #747: this queue present path does not call the input evidence
+    // counter, so it publishes the presented frame itself. Inert when the page
+    // name is unset.
+    if (presented) blackwall::runtime::ChildRunStateNotePresented();
     PresentPacingEndFrame(presented, pacing_timed_out || !presented);
     MaybePrintStats(n);
     blackwall::MemoryHotspotProfiler::Instance().RollFrame();
@@ -23499,32 +23539,141 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
 // Slot 70 (+0x230): create a view over memory the resource does not name -
 // the console's address views. Call shape (six call sites funnel through one
 // helper): (device, resource desc, 64-byte view desc, dst record) with the
-// console address at view desc +0x28. The shim answers with a null view in
-// the record the title names, which is the answer the console itself gives
-// for a view of nothing; a real view over the pool's bytes is a later stage.
+// console address at view desc +0x28. The record names the view's format,
+// dimension, stride and byte size; the console address is resolved against
+// the ranges the runner can back: the resource ranges registered with
+// D3D12XboxRegisterResourceRange, the GPU address pools the address-resource
+// slot created, and the page-pool registry (a page pool names no host
+// resource, so it cannot become a host view). A backed address yields a real
+// host SRV at the translated slot; an address no range backs, or a record the
+// planner refuses, writes the null view. Each outcome is counted for the
+// [STATS] line: created, unbacked and bad handle (a destination record that
+// names no slot of a live heap, or a heap whose pool has no room).
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     void* self, uintptr_t /*pResDesc*/, uintptr_t pViewDesc, uintptr_t dstRecord) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (!obj || !obj->pc_device) return static_cast<intptr_t>(E_INVALIDARG);
-    const uint64_t address =
+    const uint8_t* view_record =
         (pViewDesc != 0 && pViewDesc >= 0x10000ull)
-            ? *reinterpret_cast<const uint64_t*>(pViewDesc + 0x28)
-            : 0;
+            ? reinterpret_cast<const uint8_t*>(pViewDesc)
+            : nullptr;
+    uint64_t address = 0;
+    if (view_record != nullptr) {
+        std::memcpy(&address, view_record + 0x28, sizeof(address));
+    }
     static std::atomic<uint64_t> g_address_srv_count{0};
     const uint64_t n = g_address_srv_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (TraceEnabled() && n <= 16) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSrvAtAddressX(#" << n
-                  << ", addr=0x" << std::hex << address << std::dec << ", dst=0x" << std::hex
-                  << dstRecord << std::dec << ") -> null view\n";
+    const auto trace_outcome = [&](const char* outcome) {
+        if (TraceEnabled() && n <= 16) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSrvAtAddressX(#" << n
+                      << ", addr=0x" << std::hex << address << std::dec << ", dst=0x"
+                      << std::hex << dstRecord << std::dec << ") -> " << outcome << "\n";
+        }
+    };
+    if (dstRecord == 0) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
     }
-    if (dstRecord == 0) return 0;
     D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dstRecord)};
     // A destination outside every registered heap is not a host descriptor
     // slot at all, so nothing is written and the desktop driver is never asked
     // to write a descriptor over memory it does not own.
-    if (!IsKnownDescriptorHandle(h)) return 0;
-    if (!TranslateMirroredDescriptorHandle(h)) return 0;
+    if (!IsKnownDescriptorHandle(h)) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
+    }
+    XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+    uint32_t mirrored_slot = 0;
+    if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
+    }
+
+    // Gather the console address ranges this device can resolve against. The
+    // host resources are referenced for the duration of the view creation, so
+    // a concurrent release cannot free one underneath the host call.
+    std::vector<blackwall::gpu::ConsoleAddressRange> ranges;
+    std::vector<ID3D12Resource*> range_resources;
+    if (obj->owner_device_handle != 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(obj->owner_device_handle);
+        if (it != g_devices.end()) {
+            for (const auto& range : it->second->resource_ranges) {
+                if (!range.resource || range.gpu_address == 0 || range.size == 0) continue;
+                auto* res = static_cast<ID3D12Resource*>(range.resource);
+                res->AddRef();
+                ranges.push_back(blackwall::gpu::ConsoleAddressRange{range.gpu_address, range.size,
+                                                                    true});
+                range_resources.push_back(res);
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_address_pool_mutex);
+        for (const AddressResourcePool& pool : g_address_pools) {
+            if (pool.base == 0 || pool.size == 0) continue;
+            ID3D12Resource* res =
+                (pool.owner != nullptr && pool.owner->pc_res != nullptr) ? pool.owner->pc_res
+                                                                         : nullptr;
+            if (res != nullptr) res->AddRef();
+            ranges.push_back(
+                blackwall::gpu::ConsoleAddressRange{pool.base, pool.size, res != nullptr});
+            range_resources.push_back(res);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_page_pool_mutex);
+        for (const PagePoolEntry& pool : g_page_pools) {
+            if (!pool.alive || pool.base == 0 || pool.pages == 0) continue;
+            ranges.push_back(blackwall::gpu::ConsoleAddressRange{
+                pool.base, static_cast<uint64_t>(pool.pages) * 65536ull, false});
+            range_resources.push_back(nullptr);
+        }
+    }
+
+    blackwall::gpu::HostAddressSrvPlan plan{};
+    bool plan_ok = false;
+    if (view_record != nullptr) {
+        plan_ok = blackwall::gpu::PlanConsoleAddressSrv(
+                      view_record, blackwall::gpu::kConsoleAddressViewBytes, ranges.data(),
+                      ranges.size(), plan)
+                      .ok();
+    }
+    bool created = false;
+    ID3D12Resource* view_resource = nullptr;
+    if (plan_ok && plan.outcome == blackwall::gpu::ConsoleAddressSrvOutcome::kCreated &&
+        plan.range_index < range_resources.size()) {
+        view_resource = range_resources[plan.range_index];
+    }
+    const uint64_t resource_token = reinterpret_cast<uint64_t>(view_resource);
+    if (view_resource != nullptr) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = static_cast<DXGI_FORMAT>(plan.format);
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Buffer.FirstElement = plan.first_element;
+        desc.Buffer.NumElements = plan.num_elements;
+        desc.Buffer.StructureByteStride = plan.structure_stride;
+        obj->pc_device->CreateShaderResourceView(view_resource, &desc, h);
+        created = true;
+    }
+    for (ID3D12Resource* res : range_resources) {
+        if (res != nullptr) res->Release();
+    }
+
+    if (created) {
+        g_address_srv_created.fetch_add(1, std::memory_order_relaxed);
+        NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                              blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                              resource_token);
+        trace_outcome("created");
+        return 0;
+    }
+
     // The (null, null) pair is refused with a device removal; a live 2D
     // description over a null resource is the null view the runtime accepts.
     D3D12_SHADER_RESOURCE_VIEW_DESC null_desc{};
@@ -23535,6 +23684,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     if (ID3D12Resource* null_res = obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
         obj->pc_device->CreateShaderResourceView(null_res, &null_desc, h);
     }
+    NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                          blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                          blackwall::gpu::kNoKeptDescriptorResource);
+    g_address_srv_unbacked.fetch_add(1, std::memory_order_relaxed);
+    trace_outcome(plan_ok || view_record == nullptr ? "unbacked (null view)"
+                                                    : "unbacked (bad descriptor, null view)");
     return 0;
 #else
     (void)self; (void)pViewDesc; (void)dstRecord;
