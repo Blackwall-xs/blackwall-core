@@ -87,6 +87,7 @@
 #include "blackwall/kernel/xmem_section_promotion.h"
 #include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/impact_counter.h"
 #include "blackwall/runtime/low4g_cushion.h"
@@ -1652,6 +1653,132 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     if (!state.slot_open) return;
     state.pacer.EndFrame(presented, timed_out);
     state.slot_open = false;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #834: the published maximum-frames cap in the present path.
+//
+// The switch BLACKWALL_MAX_FRAMES is read once per shim module, only when it
+// names a plain decimal above zero. With it set the present path counts every
+// successful presented frame and, on the Nth, raises one stop request: one
+// named log line, one increment of the max-frames counter, the child-process
+// page note and the clean wind-down. The clean wind-down is the exit code 0
+// the synthetic titles get by returning from their guest entry: an in-process
+// run raises kGuestCleanStopExceptionCode which SehCallGuest answers as a
+// return of 0, and a child-process run exits with code 0, so the runner writes
+// the boot report as Clean with the presented frame count. With the switch
+// unset every hook is one cached zero check and the paths are unchanged.
+// ---------------------------------------------------------------------------
+std::atomic<int64_t> g_frame_cap_limit{-1};  // -1 unread, 0 disabled, >0 limit
+std::atomic<uint64_t> g_frame_cap_presented{0};
+std::atomic<uint64_t> g_frame_cap_stops{0};
+std::atomic<bool> g_frame_cap_stop_requested{false};
+// The thread the runner entered the guest on, published by
+// BlackwallSetFrameCapGuestThread. Zero when no runner stated it. A stop on
+// this thread unwinds the guest call through its SEH frame; a stop on any
+// other thread is held until the runner observes it and ends the boot cleanly.
+std::atomic<uint32_t> g_frame_cap_guest_thread{0};
+
+uint32_t FrameCapLimit() {
+    int64_t cached = g_frame_cap_limit.load(std::memory_order_acquire);
+    if (cached >= 0) return static_cast<uint32_t>(cached);
+    uint32_t parsed_limit = 0;
+    const char* value = std::getenv("BLACKWALL_MAX_FRAMES");
+    if (value != nullptr && value[0] != '\0') {
+        bool digits = true;
+        for (const char* p = value; *p != '\0'; ++p) {
+            if (*p < '0' || *p > '9') {
+                digits = false;
+                break;
+            }
+        }
+        if (digits) {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(value, &end, 10);
+            if (end != value && *end == '\0' && parsed > 0 && parsed <= 0xFFFFFFFFull) {
+                parsed_limit = static_cast<uint32_t>(parsed);
+            }
+        }
+    }
+    g_frame_cap_limit.store(static_cast<int64_t>(parsed_limit), std::memory_order_release);
+    return parsed_limit;
+}
+
+struct FrameCapStop {
+    bool requested = false;
+    uint32_t limit = 0;
+    uint64_t presented = 0;
+};
+
+// Counts one successful presented frame while the cap is set. The Nth frame
+// asks for the stop once, increments the max-frames counter and returns the
+// event for the caller to log and act on after releasing its locks.
+FrameCapStop FrameCapNotePresented() {
+    FrameCapStop event;
+    const uint32_t limit = FrameCapLimit();
+    if (limit == 0) return event;
+    const uint64_t count =
+        g_frame_cap_presented.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count != limit) return event;
+    bool expected = false;
+    if (!g_frame_cap_stop_requested.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel)) {
+        return event;
+    }
+    g_frame_cap_stops.fetch_add(1, std::memory_order_relaxed);
+    event.requested = true;
+    event.limit = limit;
+    event.presented = count;
+    return event;
+}
+
+void FrameCapApplyStop(const FrameCapStop& stop) {
+    if (!stop.requested) return;
+    blackwall::runtime::ChildRunStateNoteFrameCapStop();
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::cerr << "[Blackwall][frame-cap] stop_requested max_frames=" << stop.limit
+              << " frames_presented=" << stop.presented << std::endl;
+#if defined(_WIN32)
+    const char* in_process = std::getenv("BLACKWALL_IN_PROCESS");
+    if (in_process != nullptr && std::strcmp(in_process, "1") == 0) {
+        const uint32_t guest_thread = g_frame_cap_guest_thread.load(std::memory_order_acquire);
+        const uint32_t self = static_cast<uint32_t>(GetCurrentThreadId());
+        if (guest_thread != 0 && guest_thread == self) {
+            // Tear down every device the run's frames left open before the clean
+            // stop unwinds the guest call, the way a synthetic title's own wind-down
+            // calls D3D12XboxDestroyDevice before returning 0, so no device outlives
+            // its process-wide pool in static teardown.
+            std::vector<uint64_t> handles;
+            {
+                std::lock_guard<std::mutex> lock(g_mutex);
+                handles.reserve(g_devices.size());
+                for (const auto& entry : g_devices) handles.push_back(entry.first);
+            }
+            for (uint64_t handle : handles) (void)D3D12XboxDestroyDevice(handle);
+            RaiseException(blackwall::kGuestCleanStopExceptionCode, 0, 0, nullptr);
+            return;
+        }
+        // Issue #834 review: the present happened on a thread the guest entry's
+        // SEH frame does not cover (a title render thread), so raising the clean
+        // stop here would escape as an unhandled exception. Hold this thread at
+        // the stop point so no further frame is presented; the runner watches
+        // MaxFramesStops through D3D12XboxGetFrameCapStats, writes the Clean boot
+        // report from its monitor thread and ends the process with exit code 0.
+        // Unknown guest thread (no runner handshake) takes this path too: never
+        // let the stop escape unhandled.
+        for (;;) ::Sleep(1000);
+    }
+    if (in_process != nullptr && std::strcmp(in_process, "0") == 0) {
+        // Child-process run: stamp the clean exit code a synthetic title's
+        // return 0 produces. TerminateProcess, not ExitProcess, because the
+        // shim's worker threads may still be alive and DLL detach would replace
+        // the code with a fast-fail; stdio is flushed first.
+        std::fflush(nullptr);
+        ::TerminateProcess(::GetCurrentProcess(), 0);
+        ::ExitProcess(0);
+        return;
+    }
+#endif
 }
 
 // The console-to-PC translation layer is a class B change: off unless a run
@@ -5142,7 +5269,11 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
 
 // Records one built state in the pipeline book, with the console shader blobs it
 // was built from beside it, so the offline warm-up can translate them without
-// the title. A run that named no book writes nothing.
+// the title. A run that named no book writes nothing. A stage the state does not
+// carry (issue #832: a depth-only graphics state has no pixel shader) is recorded
+// with digest 0 and an empty blob name, and names no file, so the book never
+// holds a phantom hash of an empty buffer or a zero-byte blob and both readers
+// skip the absent stage instead of failing the entry.
 void RecordGraphicsPipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& vs_raw,
     const std::vector<uint8_t>& ps_raw, const blackwall::ShaderTranslationResult& vs_tr,
@@ -5168,15 +5299,19 @@ void RecordGraphicsPipelineInBook(
     blackwall::gpu::PipelineBookEntry entry;
     entry.key = digest;
     entry.kind = "graphics";
-    entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
-    entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+    if (!vs_raw.empty()) {
+        entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
+        entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
+    }
+    if (!ps_raw.empty()) {
+        entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+        entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
+    }
     entry.root_signature_digest = root_signature_digest;
     entry.shader_bytes =
         static_cast<uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
     entry.rtv_format = rtv_format;
     entry.sample_count = sample_count;
-    entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
-    entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
     blackwall::gpu::AppendPipelineBook(
         (std::filesystem::path(book_directory) /
          std::string(blackwall::gpu::kPipelineBookFileName)).string(),
@@ -16275,6 +16410,7 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     PresentPacingEndFrame(presented, pacing_timed_out || !presented);
     MaybePrintStats(n);
     blackwall::MemoryHotspotProfiler::Instance().RollFrame();
+    if (presented) FrameCapApplyStop(FrameCapNotePresented());
     return 0;
 }
 
@@ -22426,6 +22562,10 @@ bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
 std::atomic<uint32_t> g_pso_cache_seen{0};
 std::atomic<uint32_t> g_pso_cache_created{0};
 std::atomic<uint32_t> g_pso_cache_failed{0};
+// Issue #832: graphics states the cache record built from a vertex stage alone
+// (no pixel shader, the depth-only shape), counted apart from the refused
+// records they used to fall into and reported on the records stats line.
+std::atomic<uint32_t> g_pso_cache_depth_only{0};
 // i316: the record's own structure blocks (the fixed-function block and any
 // other lead blob that is not a stage program), skipped and counted so a boot
 // trace can say how many of the slot's blocks were never shader code.
@@ -22716,11 +22856,12 @@ intptr_t CreatePipelineStateCacheDescBody(
     if (TraceEnabled() && (seen % 256u) == 0u) {
         blackwall::gdk::LogDeviceCallTraceNoThrow(
             stderr,
-            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-            "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
-            "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u desc_decoded=%u "
-            "desc_defaulted=%u\n",
+            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u depth_only=%u "
+            "refused=%u struct_blocks=%u dxil_refused=%u dxil_call_failed=%u "
+            "dxil_policy_refused=%u dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u "
+            "desc_decoded=%u desc_defaulted=%u\n",
             seen, g_pso_cache_created.load(std::memory_order_relaxed),
+            g_pso_cache_depth_only.load(std::memory_order_relaxed),
             g_pso_cache_failed.load(std::memory_order_relaxed),
             g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
             g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
@@ -23343,7 +23484,14 @@ intptr_t CreatePipelineStateCacheDescBody(
             }
         }
     }
-    if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
+    // Issue #832: only a null vertex stage is unusable. A record with no pixel
+    // stage is the standard depth-only shape: the vertex stage is translated
+    // alone, the pixel stage stays empty and the host builds the state.
+    const bool has_vertex_stage =
+        desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0;
+    const bool has_pixel_stage =
+        desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0;
+    if (!has_vertex_stage) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record itself goes to the dump dir, so the shape whose
         // second stage never decodes is measurable without another boot.
@@ -23354,9 +23502,8 @@ intptr_t CreatePipelineStateCacheDescBody(
             seen, reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature));
         if (TraceEnabled()) {
             char reason[96];
-            std::snprintf(reason, sizeof(reason), "no usable vertex or pixel stage (vs=%d ps=%d)",
-                          desc.VS.pShaderBytecode != nullptr ? 1 : 0,
-                          desc.PS.pShaderBytecode != nullptr ? 1 : 0);
+            std::snprintf(reason, sizeof(reason), "no usable vertex stage (vs=%d ps=%d)",
+                          has_vertex_stage ? 1 : 0, has_pixel_stage ? 1 : 0);
             CacheRecordRefused(seen, pDesc, record_size, reason,
                                static_cast<uint32_t>(E_INVALIDARG));
         }
@@ -23378,16 +23525,33 @@ intptr_t CreatePipelineStateCacheDescBody(
     desc.RasterizerState.DepthClipEnable = TRUE;
     desc.DepthStencilState.DepthEnable = FALSE;
     desc.DepthStencilState.StencilEnable = FALSE;
-    if (desc.NumRenderTargets == 0u) {
+    if (!has_pixel_stage) {
+        // Issue #832: the pixel stage stays empty and no render target is
+        // named, the shape the host takes for a depth-only state.
+        desc.PS = {};
+        desc.NumRenderTargets = 0u;
+        for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+    } else if (desc.NumRenderTargets == 0u) {
         desc.NumRenderTargets = 1u;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
     ApplyCacheFixedFunctionState(cache_fx, desc);
+    if (!has_pixel_stage) {
+        // Issue #832 over the issue #831 decode: a depth-only state names no
+        // render target, whatever render-target words the record's
+        // fixed-function block carries, so the host never sees render targets
+        // beside an empty pixel stage.
+        desc.NumRenderTargets = 0u;
+        for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+    }
     CaptureLastCacheDescFixedFunction(desc, cache_fx);
     const intptr_t hr =
         ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
     if (hr == 0) {
         g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+        if (!has_pixel_stage) {
+            g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
+        }
         if (TraceEnabled()) {
             char detail[56] = {};
             std::snprintf(detail, sizeof(detail), "rec#%u sz%zu built", seen, record_size);
@@ -24955,6 +25119,42 @@ extern "C" BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
     return RunShimGuestCallBoundary(call_name, [&]() -> intptr_t { return body(context); });
 }
 
+// Issue #832: the pipeline-cache description path counters, process-wide, and
+// a reset for a test that starts from a known state. A diagnostic for the
+// shim tests (NOT retail Xbox ABI): DepthOnly counts the vertex-only records
+// that built a depth-only state and Refused counts the records refused.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats) {
+    if (out_stats == nullptr) return -1;
+    out_stats->Seen = g_pso_cache_seen.load(std::memory_order_relaxed);
+    out_stats->Created = g_pso_cache_created.load(std::memory_order_relaxed);
+    out_stats->Refused = g_pso_cache_failed.load(std::memory_order_relaxed);
+    out_stats->DepthOnly = g_pso_cache_depth_only.load(std::memory_order_relaxed);
+    out_stats->StructBlocks = g_pso_cache_struct_blocks.load(std::memory_order_relaxed);
+    out_stats->DxilRefused = g_pso_cache_dxil_refused.load(std::memory_order_relaxed);
+    out_stats->DxilCallFailed = g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed);
+    out_stats->DxilPolicyRefused =
+        g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed);
+    out_stats->DxilUnvalidated = g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed);
+    out_stats->SigUnderbound = g_pso_cache_sig_underbound.load(std::memory_order_relaxed);
+    out_stats->SigCoverage = g_pso_cache_sig_coverage.load(std::memory_order_relaxed);
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
+    g_pso_cache_seen.store(0, std::memory_order_relaxed);
+    g_pso_cache_created.store(0, std::memory_order_relaxed);
+    g_pso_cache_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_depth_only.store(0, std::memory_order_relaxed);
+    g_pso_cache_struct_blocks.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_call_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_policy_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_unvalidated.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_underbound.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_coverage.store(0, std::memory_order_relaxed);
+}
+
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
 // real-title device or a guest device), so a harness can assert that a module
 // the device-creation preload lifted is answered from the proxy's own cache
@@ -25392,7 +25592,7 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     if (width == 0 || height == 0) {
         return -1;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
         return -2;
@@ -25447,6 +25647,10 @@ int32_t D3D12XboxPresentVulkanFrame(uint64_t device_handle,
     // F57: the hot set is flushed every so many presents, so the file a later
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
+    // Issue #834: the Vulkan bring-up present feeds the maximum-frames cap too.
+    const FrameCapStop cap_stop = FrameCapNotePresented();
+    lock.unlock();
+    FrameCapApplyStop(cap_stop);
     return 0;
 #endif
 }
@@ -25580,7 +25784,7 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     // lock across a vblank wait would stop every other call on every device. A
     // title that waited for the frame origin already took it.
     PresentPacingPresentBegin();
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(g_mutex);
     auto it = g_devices.find(device_handle);
     if (it == g_devices.end()) {
         PresentPacingEndFrame(false);
@@ -25650,6 +25854,11 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
     // run reads never trails the frame by more than the window.
     if (dev.presented_frame_count % kHotsetFlushFrames == 0) FlushDrawnPsoHotset(dev);
     PresentPacingEndFrame(true, pacing_timed_out);
+    // Issue #834: the Nth presented frame requests the clean wind-down after
+    // the device lock and the pacing lock are both released.
+    const FrameCapStop cap_stop = FrameCapNotePresented();
+    lock.unlock();
+    FrameCapApplyStop(cap_stop);
     return 0;
 }
 
@@ -25684,6 +25893,29 @@ int32_t D3D12XboxResetPresentPacingStats(void) {
     std::lock_guard<std::mutex> lock(state.mutex);
     state.pacer.Reset();
     return 0;
+}
+
+// Issue #834: the maximum-frames cap counters the present path keeps.
+int32_t D3D12XboxGetFrameCapStats(D3D12XBOX_FRAME_CAP_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->MaxFrames = FrameCapLimit();
+    out_stats->FramesPresented =
+        g_frame_cap_presented.load(std::memory_order_relaxed);
+    out_stats->MaxFramesStops = g_frame_cap_stops.load(std::memory_order_relaxed);
+    return 0;
+}
+
+void BlackwallSetFrameCapGuestThread(uint32_t thread_id) {
+    g_frame_cap_guest_thread.store(thread_id, std::memory_order_release);
+}
+
+void BlackwallResetFrameCapForTest(void) {
+    g_frame_cap_limit.store(-1, std::memory_order_release);
+    g_frame_cap_presented.store(0, std::memory_order_relaxed);
+    g_frame_cap_stops.store(0, std::memory_order_relaxed);
+    g_frame_cap_stop_requested.store(false, std::memory_order_release);
+    g_frame_cap_guest_thread.store(0, std::memory_order_release);
 }
 
 int32_t D3D12XboxGetFrameStatisticsX(uint64_t device_handle,
@@ -28967,8 +29199,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
-    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0 ||
-        !desc->PS.Bytecode || desc->PS.BytecodeLength == 0) {
+    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0) {
         return -1;
     }
     *out_pso_handle = 0;
@@ -28983,18 +29214,27 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         return -2;
     }
 
+    // Issue #832: a graphics state with no pixel shader is the standard
+    // depth-only shape. The pixel-stage lift and the vertex-to-pixel linkage
+    // repair are skipped when the pixel module is absent; when it is present
+    // both run exactly as before.
+    const bool has_pixel_stage =
+        desc->PS.Bytecode != nullptr && desc->PS.BytecodeLength != 0;
     std::vector<uint8_t> vs_in(
         static_cast<const uint8_t*>(desc->VS.Bytecode),
         static_cast<const uint8_t*>(desc->VS.Bytecode) + desc->VS.BytecodeLength);
-    std::vector<uint8_t> ps_in(
-        static_cast<const uint8_t*>(desc->PS.Bytecode),
-        static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    std::vector<uint8_t> ps_in;
+    if (has_pixel_stage) {
+        ps_in.assign(static_cast<const uint8_t*>(desc->PS.Bytecode),
+                     static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    }
 
     blackwall::ShaderTranslationResult vs_tr{};
     blackwall::ShaderTranslationResult ps_tr{};
     // F49: the pixel shader this state is built from, by the console container's own
     // hash, and the learned-fallback table its lift is answered from.
-    const uint64_t pixel_shader_hash = blackwall::HashShaderBytes(ps_in.data(), ps_in.size());
+    const uint64_t pixel_shader_hash =
+        has_pixel_stage ? blackwall::HashShaderBytes(ps_in.data(), ps_in.size()) : 0;
     const auto learned = LearnedFallbackTable();
     // Issue #576: with the warmup switch armed, the device's lift cache is
     // consulted, so a module the device-creation preload already lifted is
@@ -29009,17 +29249,20 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
-    if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, lift_cache, lift_contract,
-                                                     learned.get());
-        !st.ok()) {
-        return static_cast<int32_t>(st.code);
+    if (has_pixel_stage) {
+        if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, lift_cache, lift_contract,
+                                                         learned.get());
+            !st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
     }
 
     // i322: the same VS-PS linkage fix on the lift the COM creation path runs,
     // before the state is built here. The re-lifted module is owned by `vs_tr`
     // and outlives the compile branches below, including the pool's deferred
     // compile, which copies it.
-    if (vs_tr.pc_bytecode.empty() == false && ps_tr.pc_bytecode.empty() == false) {
+    if (has_pixel_stage && vs_tr.pc_bytecode.empty() == false &&
+        ps_tr.pc_bytecode.empty() == false) {
         D3D12_SHADER_BYTECODE vs_bytes{vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
         D3D12_SHADER_BYTECODE ps_bytes{ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
         if (RepairGraphicsStateLinkage(
@@ -29073,7 +29316,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                                       ? rs_it->second->native_extended
                                       : rs_it->second->native;
         pso_desc.VS = {vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
-        pso_desc.PS = {ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
+        pso_desc.PS = has_pixel_stage
+                          ? D3D12_SHADER_BYTECODE{ps_tr.pc_bytecode.data(),
+                                                  ps_tr.pc_bytecode.size()}
+                          : D3D12_SHADER_BYTECODE{};
         pso_desc.BlendState.AlphaToCoverageEnable = FALSE;
         pso_desc.BlendState.IndependentBlendEnable = FALSE;
         pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -29084,8 +29330,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         pso_desc.DepthStencilState.DepthEnable = FALSE;
         pso_desc.DepthStencilState.StencilEnable = FALSE;
         pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pso_desc.NumRenderTargets = 1;
-        pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        if (has_pixel_stage) {
+            pso_desc.NumRenderTargets = 1;
+            pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        }
         pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
 
         // C3: the attached library is asked before the driver is asked to compile,
