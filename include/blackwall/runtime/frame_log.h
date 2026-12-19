@@ -11,6 +11,9 @@
 // version header, compared by the offline tool on mismatch.
 // Issue #757: schema v3 adds the optional per-frame `gpu_us` field, fed from
 // a bounded per-frame timestamp query pair behind `BLACKWALL_FRAME_LOG_GPU_US`.
+// Issue #855: the comparison takes a GPU p95 delta budget and an optional GPU
+// hitch threshold over `gpu_us`, and reports the GPU rows as not compared with
+// a named reason when either log carries no GPU time.
 //
 // The log is a header line, one line per presented frame and (in schema v2 and
 // later) one session summary line when the writer closes, written only when the
@@ -414,6 +417,17 @@ struct FrameLogComparisonOptions {
     int64_t max_period_low1_delta_us = 0;
     bool check_hitch_delta = false;
     int64_t max_hitch_delta = 0;
+    // GPU duration thresholds (issue #855). The GPU series is over the records
+    // that carried `gpu_us` only. A GPU budget is evaluated only when both logs
+    // carry GPU time; when either log carries none the GPU rows are reported as
+    // not compared with a named reason and no violation is raised, so a log
+    // without GPU time never passes the GPU gate silently. `check_gpu_p95` is
+    // the one-sided regression budget on the GPU p95 delta, like the frame
+    // period budget above. `gpu_hitch_threshold_us`, when set, counts a record
+    // whose `gpu_us` is strictly above the threshold as a GPU hitch.
+    bool check_gpu_p95 = false;
+    int64_t max_gpu_p95_delta_us = 0;
+    std::optional<uint64_t> gpu_hitch_threshold_us;
 };
 
 struct FrameLogComparison {
@@ -427,6 +441,16 @@ struct FrameLogComparison {
     // replaces either with the log's recorded verdict when it carries one.
     BottleneckVerdict baseline_verdict;
     BottleneckVerdict candidate_verdict;
+    // Issue #855: the GPU comparison rows. `gpu_compared` is true only when
+    // both logs carry `gpu_us` records, so the GPU p95 delta and the GPU hitch
+    // counts exist; when it is false, `gpu_not_compared_reason` names the side
+    // that carried no GPU time and no GPU budget is evaluated.
+    bool gpu_compared = false;
+    std::string gpu_not_compared_reason;
+    // GPU hitches per log (records whose `gpu_us` is strictly above the
+    // requested threshold); both stay zero when no threshold is set.
+    size_t baseline_gpu_hitches = 0;
+    size_t candidate_gpu_hitches = 0;
     std::vector<FrameTimingWindow> windows;
     // One line per threshold the comparison exceeded; empty when none was.
     std::vector<std::string> violations;
