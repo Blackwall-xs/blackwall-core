@@ -81,7 +81,10 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     std::fprintf(stderr, "[Blackwall][warmup] %s\n",
                  DescribeWarmStartManifestLine(summary.manifest).c_str());
     std::fflush(stderr);
-    PipelineWorkerPool pool(plan.workers, options.wait_ms);
+    // Issue #753: the faulted list sits beside the warm manifest in the book
+    // directory this warm-up was given, so the pool loads it at construction.
+    PipelineWorkerPool pool(plan.workers, options.wait_ms, kDefaultSlowPipelineMicros,
+                            kDefaultBadPipelineStrikes, options.book_directory);
     // The journal a previous run wrote is loaded first, so a state it already
     // found bad is skipped before this process pays to find out again.
     pool.LoadJournal(

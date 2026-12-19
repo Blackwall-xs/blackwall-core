@@ -1,6 +1,10 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// std::getenv is the switch reader the rest of the tree uses; MSVC marks it
+// deprecated without this, which this file's warning policy turns into an error.
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/gpu/warm_manifest.h"
 
 #include <algorithm>
@@ -273,7 +277,7 @@ bool IsBlackwallWarmArtifactName(std::string_view name) {
 bool IsBlackwallWarmFileName(std::string_view name) {
     if (IsBlackwallWarmArtifactName(name)) return true;
     return name == kPipelineBookFileName || name == kPipelineJournalFileName ||
-           name == kWarmManifestFileName;
+           name == kPipelineFaultedListFileName || name == kWarmManifestFileName;
 }
 
 WarmManifestBuildResult BuildWarmManifest(const std::string& directory) {
@@ -598,6 +602,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PACKAGE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_BOOK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #753: the faulted-pipeline list is bookkeeping beside the warm
+        // manifest; arming it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #616: the stall bound decides when a caller stops waiting for a
         // compile; it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
@@ -687,6 +694,28 @@ bool IsCacheAffectingEnvSwitch(std::string_view name) {
         }
     }
     return false;
+}
+
+// Issue #753: the warm cache identity digest. Only the switches classified
+// cache-affecting above enter it, so a logging, pacing, memory-policy or path
+// switch leaves the identity (and the faulted-pipeline list keyed by it)
+// unchanged. Unset and an empty value read the same.
+uint64_t WarmCacheIdentity() {
+    uint64_t hash = kFnvOffset;
+    hash = FoldString(hash, "blackwall.warm.identity/1");
+    for (const WarmEnvSwitchClass& entry : WarmEnvSwitchClassifications()) {
+        if (entry.cache_class != WarmEnvCacheClass::kCacheAffecting) continue;
+        hash = FoldString(hash, entry.name);
+        const char* value = std::getenv(entry.name);
+        hash = FoldString(hash, value == nullptr ? "" : value);
+    }
+    return hash;
+}
+
+std::string WarmCacheFaultedListPath(const std::string& directory) {
+    if (directory.empty()) return {};
+    return (std::filesystem::path(directory) /
+            std::string(kPipelineFaultedListFileName)).string();
 }
 
 // ---------------------------------------------------------------------------

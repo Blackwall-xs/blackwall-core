@@ -125,6 +125,11 @@ CHANGELOG_DOCS = (
     "docs/HANDOFF.md",
     "docs/TIER3_PROGRESS.md",
 )
+# Per-issue note files hold the same per-PR changelog entries the three living
+# docs carry, rendered into their marked regions by tools/generate_doc_notes.py.
+# They quote the figures of the branch or merge they landed on, so they get the
+# same current-state wording exemption as the changelog docs themselves.
+CHANGELOG_NOTE_PREFIX = "docs/notes/"
 CURRENT_TEST_BASELINE = re.compile(
     r"Test Baseline:\s*(\d+)/(\d+)\s+CTest (?:tests passing|targets)"
 )
@@ -225,7 +230,16 @@ def gate_g1_hits(files):
 
 def gate_g2_hits(files):
     failures = []
-    markdown = [f for f in files if f.lower().endswith(".md") and os.path.isfile(f)]
+    # docs/notes/issue-<n>.md files are fragments rendered into their target
+    # document, so their relative links resolve from that document, not from
+    # docs/notes/. The rendered document is in this list and is link-checked.
+    markdown = [
+        f
+        for f in files
+        if f.lower().endswith(".md")
+        and os.path.isfile(f)
+        and not f.replace("\\", "/").startswith(CHANGELOG_NOTE_PREFIX)
+    ]
     for rel in markdown:
         text = read_text(rel)
         if text is None:
@@ -333,7 +347,11 @@ def gate_g4_current_state_failures(rel, number, line, facts, profile):
                     "CMakeLists.txt and the tracker say %s"
                     % (rel, number, "/".join(str(v) for v in got), "/".join(str(v) for v in expected))
                 )
-    if rel in CHANGELOG_DOCS or rel == FROZEN_BASELINE_HISTORY:
+    if (
+        rel in CHANGELOG_DOCS
+        or rel.startswith(CHANGELOG_NOTE_PREFIX)
+        or rel == FROZEN_BASELINE_HISTORY
+    ):
         return failures
     for windows in CURRENT_STATE_WINDOWS.findall(plain):
         if int(windows) != profile["windows"]:
