@@ -432,3 +432,23 @@ marked excluded by device loss only, and `device_lost_skips` for the
 submissions and caller compiles refused by that mark. The clean path never
 asks the query and keeps its existing answer, and a run whose compiles are all
 clean or all genuine faults reads and writes the faulted store as it did.
+
+### Device-removed wait wake
+
+Issue #839 makes the wait answer a device removal while the compile is still in
+flight. `PipelineWorkerPool::Await` takes an optional device-removed predicate
+(`PipelineDeviceRemovedPredicate`) and a poll interval (25 ms by default,
+`kDefaultPipelineDevicePollMs`); while the call waits on an unfinished compile
+it asks the predicate outside the pool's lock at most once per interval, never
+past the wait bound and never when no thread is waiting. An answered removal
+wakes every waiter parked on the pool at that moment with
+`PipelineWait::kDeviceLost`, so a waiting key no longer sits out the compile
+timeout while the device is gone. The shim's pooled graphics compile passes
+`GetDeviceRemovedReason() != S_OK` for its device and answers the removal
+reason on that status instead of compiling the state on a removed device. The
+removal is not latched for later waits: an await that starts afterwards waits
+on its own predicate. A clean compile that finishes first answers `kReady`
+exactly as it did, a wait with no predicate is the single bounded wait it was,
+and a key with no compile in flight polls nothing. `PipelinePoolStats` names
+`removal_wakes` for awaits answered with the device-removed status and
+`poll_iterations` for the predicate polls the wait path ran.

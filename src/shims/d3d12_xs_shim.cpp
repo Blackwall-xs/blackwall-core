@@ -5013,7 +5013,11 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
         }
         return blackwall::Status::Ok();
     }, device_gone);
-    const blackwall::gpu::PipelineAwaitResult awaited = ShimPipelinePool().Await(key);
+    // Issue #839: the same device-removal query wakes this wait as soon as the
+    // device is gone, instead of holding the title's thread out to the pool's
+    // wait bound before it compiles the state on a dead device.
+    const blackwall::gpu::PipelineAwaitResult awaited =
+        ShimPipelinePool().Await(key, device_gone);
     {
         std::lock_guard<std::mutex> lock(deferred->mutex);
         // A ready answer only belongs to this call when this call's compile is
@@ -5035,6 +5039,14 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
         // saw before this path existed.
         std::lock_guard<std::mutex> lock(deferred->mutex);
         return deferred->hr;
+    }
+    if (awaited.outcome == blackwall::gpu::PipelineWait::kDeviceLost) {
+        // Issue #839: the device was removed while this call waited, so the
+        // wait woke with the device-removed status. Answer the device's own
+        // removal reason, or the DXGI device-removed code when the query saw
+        // no reason, rather than compiling the state on a removed device.
+        const HRESULT reason = native_dev->GetDeviceRemovedReason();
+        return reason != S_OK ? reason : static_cast<HRESULT>(0x887A0005u);
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.
