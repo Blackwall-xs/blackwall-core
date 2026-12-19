@@ -53,6 +53,8 @@
 #include <windows.h>
 #endif
 
+#include "blackwall/gpu/dred_forensics.h"
+#include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/diag_mcp.h"
 
@@ -220,12 +222,59 @@ int RunCrashChild(int argc, char** argv) {
 // and allocate once, to prove the counter works), `fault` (arm it and fault,
 // expecting zero allocations) or `fault-exhausted` (the same with every
 // allocation failing, the simulated exhausted heap).
+// Issue #766: the child that fills the AV trace ring and publishes a DRED
+// capture state before an unhandled fault. `mode` is `plain` or `locked`;
+// `locked` holds the AV trace page lock across the fault, the state a shim
+// faulting inside AvTraceRecord would leave behind.
+int RunEvidenceChild(int argc, char** argv) {
+    if (argc < 4) return 2;
+    const std::string dump_dir = argv[2];
+    const int records = std::atoi(argv[3]);
+    const bool hold_lock = argc > 4 && std::strcmp(argv[4], "locked") == 0;
+    _putenv_s("BLACKWALL_MINIDUMP_DIR", dump_dir.c_str());
+    _putenv_s("BLACKWALL_DRED", "1");
+    blackwall::InstallCrashReporter("evidence child");
+    if (!blackwall::CrashReporterInstalled()) return 7;
+    blackwall::gpu::DredCaptureState dred;
+    dred.capture_requested = true;
+    dred.settings = true;
+    dred.settings1 = true;
+    dred.auto_breadcrumbs = true;
+    dred.page_fault = true;
+    dred.breadcrumb_context = true;
+    blackwall::gpu::PublishDredCaptureState(dred);
+    blackwall::AvTraceSetArmedForTest(true);
+    for (int i = 0; i < records; ++i) {
+        char detail[32] = {};
+        std::snprintf(detail, sizeof(detail), "size=0x%x", i);
+        blackwall::AvTraceRecord("XMemAlloc", detail,
+                                 static_cast<uint64_t>(0x1000) + static_cast<uint64_t>(i));
+    }
+    HANDLE mapping = nullptr;
+    void* view = nullptr;
+    if (hold_lock) {
+        const std::wstring name =
+            L"Local\\BlackwallAvTrace-" + std::to_wstring(GetCurrentProcessId());
+        mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+        if (mapping != nullptr) {
+            view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG));
+            if (view != nullptr) {
+                InterlockedExchange(static_cast<volatile LONG*>(view), 1);
+            }
+        }
+    }
+    volatile int* nothing = nullptr;
+    *nothing = 1;  // ACCESS_VIOLATION, unhandled
+    return 0;
+}
+
 int RunZeroAllocChild(int argc, char** argv) {
     if (argc < 5) return 2;
     const std::string dump_dir = argv[2];
     const std::string counter_path = argv[3];
     const std::string mode = argv[4];
     _putenv_s("BLACKWALL_MINIDUMP_DIR", dump_dir.c_str());
+    _putenv_s("BLACKWALL_DRED", "1");
     const HANDLE file =
         CreateFileA(counter_path.c_str(), GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, CREATE_ALWAYS,
@@ -249,6 +298,24 @@ int RunZeroAllocChild(int argc, char** argv) {
     page->fail_allocations = mode == "fault-exhausted" ? 1 : 0;
     blackwall::InstallCrashReporter("zero heap child");
     if (!blackwall::CrashReporterInstalled()) return 7;
+    // Issue #766: fill the ring and publish the DRED state so the record the
+    // fault path writes carries both objects while the zero-allocation check
+    // is armed. These calls run before the counter is armed.
+    blackwall::gpu::DredCaptureState dred;
+    dred.capture_requested = true;
+    dred.settings = true;
+    dred.settings1 = true;
+    dred.auto_breadcrumbs = true;
+    dred.page_fault = true;
+    dred.breadcrumb_context = true;
+    blackwall::gpu::PublishDredCaptureState(dred);
+    blackwall::AvTraceSetArmedForTest(true);
+    for (int i = 0; i < 20; ++i) {
+        char detail[32] = {};
+        std::snprintf(detail, sizeof(detail), "size=0x%x", i);
+        blackwall::AvTraceRecord("XMemAlloc", detail,
+                                 static_cast<uint64_t>(0x1000) + static_cast<uint64_t>(i));
+    }
     g_counting_page = page;
     InterlockedExchange(&page->armed, 1);
     volatile int* nothing = nullptr;
@@ -804,6 +871,43 @@ void TestZeroAllocCrashReport() {
         CHECK_CONTAINS(report, "test_crash_report.exe+0x");
         CHECK_CONTAINS(report, "\n  #0 0x");
         CHECK_CONTAINS(text, report);
+        // Issue #766: the record the same fault path wrote carries the bounded
+        // AV trace tail and the DRED state, with zero heap use counted above.
+        std::string evidence_text;
+        for (const std::string& name : ListFiles(dump_dir)) {
+            if (name.rfind("blackwall-crash-evidence-", 0) == 0 && name.size() > 5 &&
+                name.compare(name.size() - 5, 5, ".json") == 0) {
+                evidence_text = ReadFileText(dump_dir + "\\" + name);
+            }
+        }
+        CHECK(!evidence_text.empty());
+        blackwall::diag::Json evidence_doc;
+        std::string evidence_error;
+        CHECK(blackwall::diag::Json::Parse(evidence_text, &evidence_doc, &evidence_error));
+        const auto* av_object = evidence_doc.Find("av_trace");
+        CHECK(av_object != nullptr &&
+              av_object->type == blackwall::diag::Json::Type::kObject);
+        if (av_object != nullptr) {
+            const auto* av_count = av_object->Find("count");
+            const auto* av_entries = av_object->Find("entries");
+            CHECK(av_count != nullptr &&
+                  av_count->type == blackwall::diag::Json::Type::kNumber &&
+                  av_count->number == 16.0);
+            CHECK(av_entries != nullptr &&
+                  av_entries->type == blackwall::diag::Json::Type::kArray &&
+                  av_entries->array.size() == 16u);
+        }
+        const auto* dred_object = evidence_doc.Find("dred");
+        CHECK(dred_object != nullptr &&
+              dred_object->type == blackwall::diag::Json::Type::kObject);
+        if (dred_object != nullptr) {
+            const auto* armed = dred_object->Find("armed");
+            const auto* requested = dred_object->Find("capture_requested");
+            CHECK(armed != nullptr && armed->type == blackwall::diag::Json::Type::kBool &&
+                  armed->boolean);
+            CHECK(requested != nullptr &&
+                  requested->type == blackwall::diag::Json::Type::kBool && requested->boolean);
+        }
         // No host path, no title name and no guest address in the report.
         CHECK(report.find(dump_dir) == std::string::npos);
         CHECK(report.find("Users") == std::string::npos);
@@ -825,6 +929,142 @@ void TestZeroAllocCrashReport() {
         std::filesystem::remove_all(dump_dir, cleanup_error);
     }
     std::remove(counter_path.c_str());
+}
+
+// Issue #766: a real child fault after 20 recorded AV trace calls leaves a
+// record holding the last 16 entries (bounded, oldest first) and the DRED
+// capture state. A second child that faults while holding the trace page lock
+// leaves the AV trace section unreadable instead of blocking.
+void TestEvidenceAvTraceAndDred() {
+    char exe[MAX_PATH] = {};
+    CHECK(GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0);
+    const std::string dump_dir = TempDirectory("blackwall_evidence_avtrace_test");
+    const std::string stderr_path = TempPath("blackwall_evidence_avtrace.txt");
+    CHECK(!dump_dir.empty());
+    CHECK(!stderr_path.empty());
+    std::string text;
+    DWORD exit_code = 0;
+    CHECK(RunChildCommand(exe, "--evidence-child \"" + dump_dir + "\" 20", stderr_path, &text,
+                          &exit_code));
+    CHECK(exit_code == 0xC0000005u);
+    std::string evidence_name;
+    for (const std::string& name : ListFiles(dump_dir)) {
+        if (name.rfind("blackwall-crash-evidence-", 0) == 0 && name.size() > 5 &&
+            name.compare(name.size() - 5, 5, ".json") == 0) {
+            evidence_name = name;
+        }
+    }
+    CHECK(!evidence_name.empty());
+    const std::string evidence = ReadFileText(dump_dir + "\\" + evidence_name);
+    blackwall::diag::Json doc;
+    std::string parse_error;
+    CHECK(blackwall::diag::Json::Parse(evidence, &doc, &parse_error));
+    const auto* av = doc.Find("av_trace");
+    CHECK(av != nullptr && av->type == blackwall::diag::Json::Type::kObject);
+    if (av != nullptr) {
+        const auto* enabled = av->Find("enabled");
+        const auto* readable = av->Find("readable");
+        const auto* recorded = av->Find("recorded");
+        const auto* count = av->Find("count");
+        const auto* entries = av->Find("entries");
+        CHECK(enabled != nullptr && enabled->type == blackwall::diag::Json::Type::kBool &&
+              enabled->boolean);
+        CHECK(readable != nullptr && readable->type == blackwall::diag::Json::Type::kBool &&
+              readable->boolean);
+        CHECK(recorded != nullptr && recorded->type == blackwall::diag::Json::Type::kNumber &&
+              recorded->number == 20.0);
+        CHECK(count != nullptr && count->type == blackwall::diag::Json::Type::kNumber &&
+              count->number == 16.0);
+        CHECK(entries != nullptr && entries->type == blackwall::diag::Json::Type::kArray &&
+              entries->array.size() == 16u);
+        if (entries != nullptr && entries->array.size() == 16u) {
+            const auto* first_seq = entries->array.front().Find("seq");
+            const auto* last_seq = entries->array.back().Find("seq");
+            CHECK(first_seq != nullptr && first_seq->number == 5.0);
+            CHECK(last_seq != nullptr && last_seq->number == 20.0);
+            const auto* newest_api = entries->array.back().Find("api");
+            const auto* newest_detail = entries->array.back().Find("detail");
+            const auto* newest_result = entries->array.back().Find("result");
+            CHECK(newest_api != nullptr && newest_api->type == blackwall::diag::Json::Type::kString &&
+                  newest_api->text == "XMemAlloc");
+            CHECK(newest_detail != nullptr &&
+                  newest_detail->text == "size=0x13");
+            CHECK(newest_result != nullptr &&
+                  newest_result->type == blackwall::diag::Json::Type::kString &&
+                  newest_result->text == "0x1013");
+        }
+    }
+    const auto* dred = doc.Find("dred");
+    CHECK(dred != nullptr && dred->type == blackwall::diag::Json::Type::kObject);
+    if (dred != nullptr) {
+        const char* flags[] = {"armed", "capture_requested", "readable", "settings",
+                               "settings1", "auto_breadcrumbs", "page_fault",
+                               "breadcrumb_context"};
+        for (const char* flag : flags) {
+            const auto* member = dred->Find(flag);
+            CHECK(member != nullptr && member->type == blackwall::diag::Json::Type::kBool &&
+                  member->boolean);
+        }
+    }
+    // The record still names no host path and no backslash.
+    CHECK(evidence.find(dump_dir) == std::string::npos);
+    CHECK(evidence.find("Users") == std::string::npos);
+    CHECK(evidence.find("\\\\") == std::string::npos);
+    std::remove(stderr_path.c_str());
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(dump_dir, cleanup_error);
+}
+
+void TestEvidenceAvTraceLockHeld() {
+    char exe[MAX_PATH] = {};
+    CHECK(GetModuleFileNameA(nullptr, exe, MAX_PATH) > 0);
+    const std::string dump_dir = TempDirectory("blackwall_evidence_lock_test");
+    const std::string stderr_path = TempPath("blackwall_evidence_lock.txt");
+    CHECK(!dump_dir.empty());
+    CHECK(!stderr_path.empty());
+    std::string text;
+    DWORD exit_code = 0;
+    CHECK(RunChildCommand(exe,
+                          "--evidence-child \"" + dump_dir + "\" 20 locked", stderr_path,
+                          &text, &exit_code));
+    CHECK(exit_code == 0xC0000005u);
+    std::string evidence_name;
+    for (const std::string& name : ListFiles(dump_dir)) {
+        if (name.rfind("blackwall-crash-evidence-", 0) == 0 && name.size() > 5 &&
+            name.compare(name.size() - 5, 5, ".json") == 0) {
+            evidence_name = name;
+        }
+    }
+    CHECK(!evidence_name.empty());
+    const std::string evidence = ReadFileText(dump_dir + "\\" + evidence_name);
+    blackwall::diag::Json doc;
+    std::string parse_error;
+    CHECK(blackwall::diag::Json::Parse(evidence, &doc, &parse_error));
+    const auto* av = doc.Find("av_trace");
+    CHECK(av != nullptr && av->type == blackwall::diag::Json::Type::kObject);
+    if (av != nullptr) {
+        const auto* readable = av->Find("readable");
+        const auto* count = av->Find("count");
+        const auto* entries = av->Find("entries");
+        CHECK(readable != nullptr && readable->type == blackwall::diag::Json::Type::kBool &&
+              !readable->boolean);
+        CHECK(count != nullptr && count->type == blackwall::diag::Json::Type::kNumber &&
+              count->number == 0.0);
+        CHECK(entries != nullptr && entries->type == blackwall::diag::Json::Type::kArray &&
+              entries->array.empty());
+    }
+    // The DRED section has its own page and stays readable.
+    const auto* dred = doc.Find("dred");
+    CHECK(dred != nullptr && dred->type == blackwall::diag::Json::Type::kObject);
+    if (dred != nullptr) {
+        const auto* readable = dred->Find("readable");
+        const auto* requested = dred->Find("capture_requested");
+        CHECK(readable != nullptr && readable->boolean);
+        CHECK(requested != nullptr && requested->boolean);
+    }
+    std::remove(stderr_path.c_str());
+    std::error_code cleanup_error;
+    std::filesystem::remove_all(dump_dir, cleanup_error);
 }
 
 // Issue #774: the report log is opened for append at install, so two crashes on
@@ -867,6 +1107,9 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--zero-alloc-child") == 0) {
         return RunZeroAllocChild(argc, argv);
     }
+    if (argc > 1 && std::strcmp(argv[1], "--evidence-child") == 0) {
+        return RunEvidenceChild(argc, argv);
+    }
 #else
     (void)argc;
     (void)argv;
@@ -881,6 +1124,8 @@ int main(int argc, char** argv) {
     TestRetentionKeepsNewestAndSparesForeign();
     TestRetentionCountsBothFileKinds();
     TestZeroAllocCrashReport();
+    TestEvidenceAvTraceAndDred();
+    TestEvidenceAvTraceLockHeld();
     TestCrashReportLogAppends();
 #else
     std::printf("[crash-report] Windows-only child report skipped on this host\n");
