@@ -860,6 +860,10 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                                    const ArtifactSummary& artifacts) {
     DiagnoseReport report;
     report.package = options.package;
+    report.boot_flags.safe_mode = options.safe_mode;
+    report.boot_flags.profile = options.profile_path;
+    report.boot_flags.package_drive = options.package_drive;
+    report.boot_flags.frames = options.frames;
     report.boot = outcome;
     // Issue #617: only a frame-stall exit names an exit class, so the JSON and
     // Markdown of every other run stay byte-identical to the pre-#617 report.
@@ -1023,6 +1027,41 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
 }
 
 // ---------------------------------------------------------------------------
+// The bounded boot's argument list (issue #769)
+// ---------------------------------------------------------------------------
+
+void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
+                           const std::string& package_drive,
+                           std::vector<std::string>* args) {
+    if (safe_mode) args->push_back("--safe-mode");
+    if (!profile_path.empty()) {
+        args->push_back("--profile");
+        args->push_back(profile_path);
+    }
+    if (!package_drive.empty()) {
+        args->push_back("--package-drive");
+        args->push_back(package_drive);
+    }
+}
+
+std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options) {
+    std::vector<std::string> args = {"boot",
+                                     options.package,
+                                     "--headless",
+                                     "--in-process",
+                                     options.prefer_warp ? "--warp" : "--gpu",
+                                     "--boot-trace",
+                                     "--import-routing",
+                                     "--tls-slot0-redirect",
+                                     "--trace",
+                                     "--frames",
+                                     std::to_string(options.frames)};
+    AppendBootLaunchFlags(options.safe_mode, options.profile_path, options.package_drive,
+                          &args);
+    return args;
+}
+
+// ---------------------------------------------------------------------------
 // JSON
 // ---------------------------------------------------------------------------
 
@@ -1032,6 +1071,15 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     root.Set("schema", Json::MakeString("blackwall.diagnose/1"));
     root.Set("package", Json::MakeString(report.package));
     root.Set("verdict", Json::MakeString(report.verdict));
+
+    // Issue #769: the launch flags the bounded boot ran with, always present
+    // with their defaults when no flag was given.
+    Json boot_flags = Json::MakeObject();
+    boot_flags.Set("safe_mode", Json::MakeBool(report.boot_flags.safe_mode));
+    boot_flags.Set("profile", Json::MakeString(report.boot_flags.profile));
+    boot_flags.Set("package_drive", Json::MakeString(report.boot_flags.package_drive));
+    boot_flags.Set("frames", Json::MakeNumber(static_cast<double>(report.boot_flags.frames)));
+    root.Set("boot_flags", std::move(boot_flags));
 
     Json boot = Json::MakeObject();
     boot.Set("ran", Json::MakeBool(report.boot.ran));
@@ -1189,6 +1237,16 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
     if (!report.boot_exit_class.empty()) out << ", exit class " << report.boot_exit_class;
     out << ", " << report.boot.wall_ms << " ms\n";
     if (!report.boot.log_path.empty()) out << "- Log: `" << report.boot.log_path << "`\n";
+    const std::string profile_text =
+        report.boot_flags.profile.empty()
+            ? std::string("-")
+            : "`" + CodeText(report.boot_flags.profile) + "`";
+    out << "- Boot flags: safe mode " << (report.boot_flags.safe_mode ? "on" : "off")
+        << ", profile " << profile_text << ", package drive "
+        << (report.boot_flags.package_drive.empty()
+                ? std::string("-")
+                : "`" + CodeText(report.boot_flags.package_drive) + "`")
+        << ", frames " << report.boot_flags.frames << "\n";
     out << "- Artifacts: " << report.artifacts.dxil_modules << " DXIL module(s), "
         << report.artifacts.pso_states << " refused PSO state(s), "
         << report.artifacts.minidumps << " minidump(s)\n";
