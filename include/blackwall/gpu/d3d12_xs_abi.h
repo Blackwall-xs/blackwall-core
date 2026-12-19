@@ -1397,6 +1397,19 @@ BLACKWALL_D3D12_API int32_t D3D12XboxInspectConsoleSampler(
     int32_t aniso_point_mip,
     D3D12XBOX_CONSOLE_SAMPLER_INFO* out_info);
 
+// Issue #833: what the device sampler-create slot did with console sampler
+// blocks while BLACKWALL_CONSOLE_SAMPLER_DECODE is armed: blocks decoded into
+// a host sampler and blocks refused by the readable-length or domain guard
+// and staged as the linear-wrap stand-in. Both stay zero while the switch is
+// off. Process wide, cumulative since process start.
+typedef struct D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS {
+    uint64_t Decoded;
+    uint64_t Fallback;
+} D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetConsoleSamplerSlotStats(
+    D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS* out_stats);
+
 // Writes the view a console descriptor names into `heap_handle` at
 // `descriptor_index`. `dxgi_format` is the host format the caller resolved
 // for the resource the descriptor names (0 for a buffer view that is
@@ -1419,6 +1432,35 @@ BLACKWALL_D3D12_API int32_t D3D12XboxWriteConsoleSampler(
     uint32_t descriptor_index,
     const uint32_t words[27],
     int32_t aniso_point_mip);
+
+// Issue #833 test harness probe (NOT retail Xbox ABI): the static samplers of
+// the runtime-coverage twin built for a guest root-signature blob under the
+// live BLACKWALL_CONSOLE_SAMPLER_DECODE state and the remembered console sampler
+// description. It serializes the twin exactly as the twin builder does and
+// reads the samplers back out of the serialized form, so a test can assert the
+// appended static samplers device free. Writes up to `capacity` samplers
+// starting at the first one and answers the twin's total static sampler count,
+// or -1 on a host without D3D12 or a blob the twin refuses.
+typedef struct D3D12XBOX_RUNTIME_COVERAGE_SAMPLER {
+    uint32_t Filter;
+    uint32_t AddressU;
+    uint32_t AddressV;
+    uint32_t AddressW;
+    float MipLodBias;
+    uint32_t MaxAnisotropy;
+    uint32_t ComparisonFunc;
+    uint32_t BorderColor;  // D3D12_STATIC_BORDER_COLOR
+    float MinLod;
+    float MaxLod;
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t ShaderVisibility;
+} D3D12XBOX_RUNTIME_COVERAGE_SAMPLER;
+BLACKWALL_D3D12_API int32_t BlackwallGetRuntimeCoverageStaticSamplers(
+    const void* guest_blob,
+    size_t guest_bytes,
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER* out_samplers,
+    uint32_t capacity);
 
 // ---------------------------------------------------------------------------
 // Bindless descriptor tables and root signature remapping (stage C2)

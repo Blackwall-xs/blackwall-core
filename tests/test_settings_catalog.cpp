@@ -318,6 +318,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_COMMIT_VALVE", "bool"},
     {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", "bytes"},
     {"BLACKWALL_CONSOLE_RESERVATION", "bool"},
+    {"BLACKWALL_CONSOLE_SAMPLER_DECODE", "bool"},
     {"BLACKWALL_CORES", "enum"},
     {"BLACKWALL_D3D_DEBUG_ECHO", "bool"},
     {"BLACKWALL_D3D_LOST_TRAP", "bool"},
