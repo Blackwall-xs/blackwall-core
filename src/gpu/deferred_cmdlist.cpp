@@ -10,6 +10,7 @@
 #include <list>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,7 @@ bool DeferredCmdListEnabled() {
 bool IsDeferrableCallKind(DeferredCallKind kind) {
     switch (kind) {
         case DeferredCallKind::kDraw:
+        case DeferredCallKind::kDrawIndexed:
         case DeferredCallKind::kDispatch:
             return true;
         default:
@@ -173,11 +175,12 @@ bool DeferredCmdListPool::TranslateList(uint32_t list_id,
                                         const DeferredCall* calls,
                                         size_t count,
                                         const Translator& translator,
-                                        const Applier& applier) {
+                                        const Applier& applier,
+                                        uint32_t first_index) {
     if (count == 0) {
         return true;
     }
-    if (!calls || !translator) {
+    if (!calls || !translator || !applier) {
         return false;
     }
 
@@ -268,7 +271,7 @@ bool DeferredCmdListPool::TranslateList(uint32_t list_id,
                 break;
             }
             RecordedCommand command;
-            if (!translate_inline(call, static_cast<uint32_t>(i), &command)) {
+            if (!translate_inline(call, first_index + static_cast<uint32_t>(i), &command)) {
                 ok = false;
                 break;
             }
@@ -281,7 +284,7 @@ bool DeferredCmdListPool::TranslateList(uint32_t list_id,
             // Switch off, or the pool was never started: every call is
             // translated inline on the calling thread in list order.
             RecordedCommand command;
-            if (!translate_inline(call, static_cast<uint32_t>(i), &command)) {
+            if (!translate_inline(call, first_index + static_cast<uint32_t>(i), &command)) {
                 ok = false;
                 break;
             }
@@ -296,7 +299,7 @@ bool DeferredCmdListPool::TranslateList(uint32_t list_id,
             // translation now and is applied behind the calls already waiting,
             // so the stream keeps the order the list recorded.
             RecordedCommand command;
-            if (!translate_inline(call, static_cast<uint32_t>(i), &command)) {
+            if (!translate_inline(call, first_index + static_cast<uint32_t>(i), &command)) {
                 ok = false;
                 break;
             }
@@ -313,7 +316,7 @@ bool DeferredCmdListPool::TranslateList(uint32_t list_id,
 
         slots.emplace_back();
         Impl::Slot& slot = slots.back();
-        slot.index = static_cast<uint32_t>(i);
+        slot.index = first_index + static_cast<uint32_t>(i);
         slot.call = call;
         bool queued = false;
         {
@@ -332,7 +335,7 @@ bool DeferredCmdListPool::TranslateList(uint32_t list_id,
             // waiting, so the stream keeps list order.
             slots.pop_back();
             RecordedCommand command;
-            if (!translate_inline(call, static_cast<uint32_t>(i), &command)) {
+            if (!translate_inline(call, first_index + static_cast<uint32_t>(i), &command)) {
                 ok = false;
                 break;
             }
@@ -386,6 +389,203 @@ bool DeferredCmdListPool::TranslateList(uint32_t list_id,
 DeferredCmdListStats DeferredCmdListPool::GetStats() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->stats;
+}
+
+// ---------------------------------------------------------------------------
+// The recording path (issue #763)
+// ---------------------------------------------------------------------------
+
+struct DeferredCmdListRecorder::Impl {
+    // One open list: the deferrable calls waiting for its next drain and the
+    // position the next call of the list holds. `pending` is swapped out before
+    // the pool sees it, so the pool never holds a pointer into this table.
+    struct ListState {
+        std::vector<DeferredCall> pending;
+        uint32_t next_index = 0;
+    };
+
+    Impl(uint32_t workers, uint32_t queue_depth, bool is_armed)
+        : pool(workers, queue_depth, is_armed), armed(is_armed) {}
+
+    DeferredCmdListPool pool;
+    bool armed = false;
+    bool workers_started = false;
+    mutable std::mutex mutex;
+    std::unordered_map<uint32_t, ListState> lists;
+
+    // Starts the workers the first time an armed recorder needs them. Called
+    // without `mutex` held; `workers_started` keeps the pool's own lock off
+    // the per-call path.
+    bool EnsureStarted() {
+        if (!armed) {
+            return true;
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!workers_started) {
+            workers_started = true;
+            return pool.Start();
+        }
+        return true;
+    }
+
+    // Reserves the next position of `list_id` and takes the calls waiting in
+    // its buffer, leaving the buffer empty. Called with `mutex` held.
+    std::vector<DeferredCall> TakePending(uint32_t list_id, uint32_t* first_index) {
+        std::vector<DeferredCall> batch;
+        ListState& state = lists[list_id];
+        batch.swap(state.pending);
+        *first_index = state.next_index;
+        state.next_index += static_cast<uint32_t>(batch.size());
+        return batch;
+    }
+};
+
+DeferredCmdListRecorder::DeferredCmdListRecorder(uint32_t workers, uint32_t queue_depth,
+                                                 bool armed)
+    : impl_(std::make_unique<Impl>(workers, queue_depth, armed)) {}
+
+DeferredCmdListRecorder::~DeferredCmdListRecorder() {
+    Stop();
+}
+
+bool DeferredCmdListRecorder::armed() const {
+    return impl_->armed;
+}
+
+bool DeferredCmdListRecorder::working() const {
+    return impl_->armed && impl_->pool.started();
+}
+
+void DeferredCmdListRecorder::Stop() {
+    impl_->pool.Stop();
+}
+
+bool DeferredCmdListRecorder::Record(uint32_t list_id,
+                                     const DeferredCall& call,
+                                     const Translator& translator,
+                                     const Applier& applier) {
+    if (!translator || !applier) {
+        return false;
+    }
+    Impl& impl = *impl_;
+
+    if (!impl.armed) {
+        // Switch off: the call is translated and applied inline on the calling
+        // thread, and the pool is never touched, so its counters stay zero.
+        RecordedCommand command;
+        if (!translator(call, command)) {
+            return false;
+        }
+        uint32_t index = 0;
+        {
+            std::lock_guard<std::mutex> lock(impl.mutex);
+            Impl::ListState& state = impl.lists[list_id];
+            index = state.next_index++;
+        }
+        command.list_id = list_id;
+        command.index = index;
+        applier(command);
+        return true;
+    }
+
+    if (!IsDeferrableCallKind(call.kind)) {
+        // A barrier (a barrier, a copy, anything else the pool cannot defer):
+        // every call the list deferred before it reaches the applier first,
+        // and then the call itself is translated inline in its own place.
+        if (!Drain(list_id, translator, applier)) {
+            return false;
+        }
+        if (!impl.EnsureStarted()) {
+            return false;
+        }
+        uint32_t index = 0;
+        {
+            std::lock_guard<std::mutex> lock(impl.mutex);
+            index = impl.lists[list_id].next_index++;
+        }
+        return impl.pool.TranslateList(list_id, &call, 1, translator, applier, index);
+    }
+
+    bool batch_full = false;
+    {
+        std::lock_guard<std::mutex> lock(impl.mutex);
+        if (!impl.workers_started) {
+            // Started under the same lock that publishes the flag, so a
+            // concurrent Drain never sees the flag set before the workers
+            // exist and falls back inline by accident.
+            impl.workers_started = true;
+            impl.pool.Start();
+        }
+        Impl::ListState& state = impl.lists[list_id];
+        state.pending.push_back(call);
+        batch_full = state.pending.size() >= kDefaultDeferredPendingBatch;
+    }
+    if (batch_full) {
+        // The buffer is bounded: the call that filled it makes the list drain,
+        // so a recording with no barrier between its draws cannot grow it.
+        return Drain(list_id, translator, applier);
+    }
+    return true;
+}
+
+bool DeferredCmdListRecorder::Drain(uint32_t list_id,
+                                    const Translator& translator,
+                                    const Applier& applier) {
+    if (!translator || !applier) {
+        return false;
+    }
+    Impl& impl = *impl_;
+    std::vector<DeferredCall> batch;
+    uint32_t first_index = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl.mutex);
+        auto it = impl.lists.find(list_id);
+        if (it == impl.lists.end() || it->second.pending.empty()) {
+            return true;
+        }
+        batch = impl.TakePending(list_id, &first_index);
+    }
+    if (!impl.EnsureStarted()) {
+        return false;
+    }
+    // The batch is the recorder's own copy now, so the mutex is dropped and
+    // other lists record and drain while this one waits for its workers.
+    return impl.pool.TranslateList(list_id, batch.data(), batch.size(), translator, applier,
+                                   first_index);
+}
+
+void DeferredCmdListRecorder::Discard(uint32_t list_id) {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->lists.erase(list_id);
+}
+
+void DeferredCmdListRecorder::DiscardAll() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->lists.clear();
+}
+
+size_t DeferredCmdListRecorder::pending_calls(uint32_t list_id) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto it = impl_->lists.find(list_id);
+    return it == impl_->lists.end() ? 0u : it->second.pending.size();
+}
+
+size_t DeferredCmdListRecorder::pending_lists() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    size_t count = 0;
+    for (const auto& entry : impl_->lists) {
+        if (!entry.second.pending.empty()) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+DeferredCmdListStats DeferredCmdListRecorder::GetStats() const {
+    if (!impl_->armed) {
+        return DeferredCmdListStats{};
+    }
+    return impl_->pool.GetStats();
 }
 
 }  // namespace blackwall::gpu
