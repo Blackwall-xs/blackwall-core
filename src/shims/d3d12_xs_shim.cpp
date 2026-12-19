@@ -29435,6 +29435,13 @@ int32_t D3D12XboxCreateComputePipelineState(
     entry->is_compute = true;
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->pso_key = pso_key;
+    // Issue #746: the digest the pipeline book names this compute state by is
+    // computed before the cache lookup, so a handle served from the PSO cache
+    // carries the same digest as the one that built the state and a dispatch
+    // through either records the drawn hot set.
+    const uint64_t library_digest =
+        CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull), rs_it->second->blob_digest);
+    entry->state_digest = library_digest;
     entry->uses_spill_arena = cs_tr.uses_spill_arena;
     // Issue #96: the arena of a spill-using device is made when the state that
     // reads it is made, so the buffer a dispatch writes is never created in the
@@ -29472,9 +29479,6 @@ int32_t D3D12XboxCreateComputePipelineState(
         // C3: the attached library is asked first, and what it does not hold is
         // compiled and stored. The name follows the translated module and the
         // serialized root signature only, so it is the same in a later run.
-        const uint64_t library_digest =
-            CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull),
-                      rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
         if (dev.active_library && dev.active_library->native) {
             ID3D12PipelineState* from_library = nullptr;
@@ -29533,9 +29537,8 @@ int32_t D3D12XboxCreateComputePipelineState(
             }
         }
         // Issue #746: the built state is recorded in the run's pipeline book,
-        // with the console compute shader blob it was built from, and the digest
-        // the book names it by is what a dispatch bind marks drawn.
-        entry->state_digest = library_digest;
+        // with the console compute shader blob it was built from. The digest
+        // the book names it by is the state_digest set above for both paths.
         RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
                                     rs_it->second->lift_contract_digest);
         entry->native->AddRef();
