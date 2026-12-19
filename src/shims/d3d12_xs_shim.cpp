@@ -569,7 +569,7 @@ struct TdrTracker {
     // Appends a command to the ring, keeping the newest
     // `D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY` entries.
     void Record(uint32_t kind, uint32_t command_list_id, uint64_t pso, uint64_t root_sig,
-                uint32_t argument_count) {
+                uint32_t argument_count, uint32_t reserved = 0) {
         std::lock_guard<std::mutex> lock(mutex);
         CommandBreadcrumbRecord& slot = ring[ring_write];
         slot.sequence = next_sequence++;
@@ -578,9 +578,18 @@ struct TdrTracker {
         slot.pipeline_state_handle = pso;
         slot.root_signature_handle = root_sig;
         slot.argument_count = argument_count;
-        slot.reserved = 0;
+        slot.reserved = reserved;
         ring_write = (ring_write + 1) % ring.size();
         ++recorded;
+    }
+
+    // Issue #846: appends a host command-allocator refusal to the same ring a
+    // command takes. The list type the title asked for rides the argument-count
+    // word and the HRESULT the host answered rides the reserved word, so both
+    // the breadcrumb export and the formatted block carry the code.
+    void RecordAllocatorRefusal(uint32_t list_type, int32_t failure_code) {
+        Record(D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED, 0, 0, 0, list_type,
+               static_cast<uint32_t>(failure_code));
     }
 
     // A submission is the point after which the ring is what a removed device was
@@ -11534,6 +11543,15 @@ std::atomic<uint64_t> g_flushed_epoch{~0ull};
 std::atomic<uint64_t> g_address_srv_created{0};
 std::atomic<uint64_t> g_address_srv_unbacked{0};
 std::atomic<uint64_t> g_address_srv_bad_handle{0};
+// Issue #846: the title-facing command-allocator creation outcomes, cumulative
+// since process start: allocators the host made, inert allocators handed to a
+// device with no host adapter (the null-device case), and creations a present
+// host device refused. The last two are printed on the [STATS] line as
+// cmdalloc_null_device= and cmdalloc_host_refused=.
+std::atomic<uint64_t> g_command_allocator_created{0};
+std::atomic<uint64_t> g_command_allocator_null_device{0};
+std::atomic<uint64_t> g_command_allocator_host_refused{0};
+std::atomic<int32_t> g_command_allocator_last_refusal{0};
 // Issue #831: the pipeline-cache records whose fixed-function block decoded at
 // least one host-valid field, and the ones that kept the documented defaults
 // (no block, a refused block, or a block stating no field), plus the field
@@ -11696,6 +11714,14 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(deferred.max_queue_depth));
         }
 #endif
+        // Issue #846: the two command-allocator outcome counts, always present
+        // so a stats run states both the null-device fallback and the host
+        // refusal paths even when neither happened.
+        char command_allocator_fields[96] = {};
+        FormatCommandAllocatorStatsFields(
+            command_allocator_fields, sizeof(command_allocator_fields),
+            g_command_allocator_null_device.load(std::memory_order_relaxed),
+            g_command_allocator_host_refused.load(std::memory_order_relaxed));
         // Issue #830: the host exceptions contained at the guest-call boundary,
         // also present when the count is still zero, so a stats run always says
         // whether the boundary held.
@@ -11736,7 +11762,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11754,7 +11780,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_bad_handle),
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
-                     host_exception_fields, stall_fields, mip_residency_fields,
+                     command_allocator_fields, host_exception_fields, stall_fields,
+                     mip_residency_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
                      hazard_gate_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
@@ -18158,38 +18185,74 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
         type != D3D12_COMMAND_LIST_TYPE_COPY) {
         type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     }
-    ID3D12CommandAllocator* pc_alloc = nullptr;
-    HRESULT hr = E_FAIL;
-    if (obj->pc_device) {
-        hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
+    if (obj->pc_device == nullptr) {
+        // Issue #846: this proxy carries no host device at all (the null-device
+        // case). A synthetic device that was never bound to an adapter still has
+        // to answer its title, so it keeps the inert proxy allocator and success.
+        // The failure stays in the trace instead of faulting on a null vtable;
+        // the stub answers S_OK-shaped calls and refuses the rest. This path is
+        // counted apart from a host refusal and is unchanged from before.
+        auto* stub = new XboxD3D12CommandAllocatorProxy();
+        stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
+        stub->pc_alloc = nullptr;
+        *out = stub;
+        g_command_allocator_null_device.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] CreateCommandAllocator FALLBACK stub (hr=0x%08x, pc_device=%p)\n",
+                     static_cast<unsigned>(E_FAIL), static_cast<void*>(nullptr));
+        std::fflush(stderr);
+        return 0;
     }
+    ID3D12CommandAllocator* pc_alloc = nullptr;
+    const HRESULT hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandAllocator(type="
                   << static_cast<uint32_t>(type_raw) << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << ", pc_alloc=" << pc_alloc;
-        if (obj->pc_device && FAILED(hr)) {
+        if (FAILED(hr)) {
             std::cerr << ", removed_reason=0x"
                       << static_cast<uint32_t>(obj->pc_device->GetDeviceRemovedReason());
         }
         std::cerr << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_alloc) {
-        // The host refused the allocator (device-removed or an unsupported list
-        // type), or this proxy carries no host device at all - the null-device
-        // case leaves `hr` at E_FAIL on purpose, because a synthetic device that
-        // was never bound to an adapter still has to answer its title. Either
-        // way the title gets an inert proxy allocator, so initialization runs on
-        // and the failure stays in the trace instead of faulting on a null
-        // vtable. The stub answers S_OK-shaped calls and refuses the rest.
-        auto* stub = new XboxD3D12CommandAllocatorProxy();
-        stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
-        stub->pc_alloc = nullptr;
-        *out = stub;
-        std::fprintf(stderr, "[Blackwall][d3d12_xs] CreateCommandAllocator FALLBACK stub (hr=0x%08x, pc_device=%p)\n",
-                     static_cast<unsigned>(hr), obj->pc_device ? (void*)obj->pc_device : nullptr);
+        // Issue #846: a host device is present and refused the allocator
+        // (device removed, or a list type it will not create). The title gets
+        // the host failure code with a null out pointer, so the device-removed
+        // reason reaches it instead of a success that hides the refusal. The
+        // failure is recorded with its code on the device's removal-diagnostic
+        // ring (the handle-based device's tracker when this proxy fronts one,
+        // which is the one the TDR diagnostics export reads), in the shim result
+        // ring, and on the run evidence device-lost flag when it names a loss.
+        const HRESULT refusal = FAILED(hr) ? hr : E_FAIL;
+        const uint32_t refusal_code = static_cast<uint32_t>(refusal);
+        g_command_allocator_host_refused.fetch_add(1, std::memory_order_relaxed);
+        g_command_allocator_last_refusal.store(static_cast<int32_t>(refusal),
+                                               std::memory_order_relaxed);
+        TdrTracker* tracker = &obj->tdr;
+        if (obj->owner_device_handle != 0) {
+            if (TdrTracker* owner = TdrOfDeviceHandle(obj->owner_device_handle)) {
+                tracker = owner;
+            }
+        }
+        tracker->RecordAllocatorRefusal(static_cast<uint32_t>(type), static_cast<int32_t>(refusal));
+        if (blackwall::runtime::BootCodeNamesDeviceLost(refusal_code)) {
+            tracker->MarkRemoved(static_cast<int32_t>(refusal));
+            char fault_line[96];
+            std::snprintf(fault_line, sizeof(fault_line),
+                          "device lost: CreateCommandAllocator returned 0x%08X",
+                          static_cast<unsigned>(refusal_code));
+            blackwall::NoteRunEvidenceDeviceLost(fault_line);
+        }
+        blackwall::AvTraceRecord("CreateCommandAllocator", "host refused",
+                                 static_cast<uint64_t>(refusal_code));
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] CreateCommandAllocator REFUSED (hr=0x%08x, type=%u)\n",
+                     static_cast<unsigned>(refusal_code), static_cast<unsigned>(type_raw));
         std::fflush(stderr);
-        return 0;
+        return static_cast<intptr_t>(refusal);
     }
+    g_command_allocator_created.fetch_add(1, std::memory_order_relaxed);
     auto* proxy = new XboxD3D12CommandAllocatorProxy();
     proxy->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
     proxy->pc_alloc = pc_alloc;
@@ -27951,6 +28014,28 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
 #endif
 }
 
+int32_t D3D12XboxCreateNullHostGuestDevice(void** out_guest_device) {
+    if (!out_guest_device) {
+        return -1;
+    }
+    *out_guest_device = nullptr;
+#if defined(_WIN32)
+    // Issue #846: a title-facing device proxy that carries no host adapter, so a
+    // harness can drive the null-device command-allocator fallback. Only the
+    // proxy object and its vtable are set up; no host device exists behind it.
+    auto* proxy = new XboxD3D12DeviceProxy();
+    proxy->lpVtbl = kXboxDeviceProxyVtbl.data();
+    proxy->sdk_version = 0x20004u;
+    proxy->pc_device = nullptr;
+    proxy->pc_adapter = nullptr;
+    proxy->owner_device_handle = 0;
+    *out_guest_device = proxy;
+    return 0;
+#else
+    return -3;
+#endif
+}
+
 int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     void* guest_heap,
     D3D12XBOX_DESCRIPTOR_MIRROR_STATS* out_stats) {
@@ -30723,6 +30808,27 @@ int32_t D3D12XboxResetSharedHandleStats(void) {
     return 0;
 }
 
+// Issue #846: the command-allocator creation counters, cumulative since process
+// start and shared by every device proxy this shim makes.
+int32_t D3D12XboxGetCommandAllocatorStats(D3D12XBOX_COMMAND_ALLOCATOR_STATS* out_stats) {
+    if (!out_stats) return -1;
+    *out_stats = D3D12XBOX_COMMAND_ALLOCATOR_STATS{};
+    out_stats->Created = g_command_allocator_created.load(std::memory_order_relaxed);
+    out_stats->NullDeviceFallbacks =
+        g_command_allocator_null_device.load(std::memory_order_relaxed);
+    out_stats->HostRefusals = g_command_allocator_host_refused.load(std::memory_order_relaxed);
+    out_stats->LastRefusalCode = g_command_allocator_last_refusal.load(std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t D3D12XboxResetCommandAllocatorStats(void) {
+    g_command_allocator_created.store(0, std::memory_order_relaxed);
+    g_command_allocator_null_device.store(0, std::memory_order_relaxed);
+    g_command_allocator_host_refused.store(0, std::memory_order_relaxed);
+    g_command_allocator_last_refusal.store(0, std::memory_order_relaxed);
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: the vtable slot telemetry and the TDR diagnostics exports
 // ---------------------------------------------------------------------------
@@ -30791,6 +30897,9 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
         out->LastCommandListId = record.command_list_id;
         out->LastPipelineStateHandle = record.pipeline_state_handle;
         out->LastRootSignatureHandle = record.root_signature_handle;
+        // Issue #846: the reserved word of the newest entry, which holds the
+        // host failure code when that entry is a refused allocator creation.
+        out->LastCommandReserved = record.reserved;
     }
 }
 

@@ -569,6 +569,13 @@ int TestTdrCapture() {
     }
     SX_CHECK(created);
 
+    // Issue #846: the title-facing guest proxy over this device, so the host
+    // refusal can be driven through the COM command-allocator slot once the
+    // device is removed.
+    void* guest = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest), 0);
+    SX_CHECK(guest != nullptr);
+
     std::vector<uint8_t> compute;
     SX_CHECK(blackwall::CompileHlslToDxbc(kComputeSource, "main", "cs_5_0", compute).ok());
     uint64_t graphics_root = 0;
@@ -635,6 +642,39 @@ int TestTdrCapture() {
                                  sizeof(after));
     SX_CHECK_EQ(refusal, static_cast<int32_t>(0x887A0005u));
 
+    // Issue #846: a host device that has been removed refuses a title-facing
+    // command-allocator creation with its removal code, leaves the out pointer
+    // null, and records the refusal with the code on the device's removal ring.
+    D3D12XBOX_TDR_DIAGNOSTICS before_allocator{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &before_allocator), 0);
+    using CreateAllocFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    const IID allocator_refusal_iid = __uuidof(ID3D12CommandAllocator);
+    void* refused_allocator = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+    const intptr_t allocator_refusal = GuestSlot<CreateAllocFn>(guest, 9)(
+        guest, D3D12_COMMAND_LIST_TYPE_DIRECT,
+        reinterpret_cast<uintptr_t>(&allocator_refusal_iid),
+        reinterpret_cast<uintptr_t>(&refused_allocator));
+    SX_CHECK_EQ(static_cast<uint32_t>(static_cast<int32_t>(allocator_refusal)), 0x887A0005u);
+    SX_CHECK(refused_allocator == nullptr);
+    D3D12XBOX_TDR_DIAGNOSTICS after_allocator{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &after_allocator), 0);
+    SX_CHECK_EQ(after_allocator.BreadcrumbsRecorded, before_allocator.BreadcrumbsRecorded + 1);
+    SX_CHECK_EQ(after_allocator.LastCommandKind,
+                uint32_t{D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED});
+    SX_CHECK_EQ(after_allocator.LastCommandReserved, uint32_t{0x887A0005u});
+    D3D12XBOX_COMMAND_BREADCRUMB refusal_crumbs[D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY] = {};
+    uint32_t refusal_crumb_count = 0;
+    SX_CHECK_EQ(D3D12XboxGetCommandBreadcrumbs(device, refusal_crumbs,
+                                               D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY,
+                                               &refusal_crumb_count),
+                0);
+    SX_CHECK(refusal_crumb_count >= 1);
+    SX_CHECK_EQ(refusal_crumbs[refusal_crumb_count - 1].Kind,
+                uint32_t{D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED});
+    SX_CHECK_EQ(refusal_crumbs[refusal_crumb_count - 1].ArgumentCount,
+                uint32_t{D3D12_COMMAND_LIST_TYPE_DIRECT});
+    SX_CHECK_EQ(refusal_crumbs[refusal_crumb_count - 1].Reserved, uint32_t{0x887A0005u});
+
     // The formatted summary is the same diagnostics as text. Its length is
     // answered whether or not a buffer is given.
     const int32_t needed = D3D12XboxFormatTdrDiagnostics(device, nullptr, 0);
@@ -647,11 +687,14 @@ int TestTdrCapture() {
     SX_CHECK(summary.find("device removed: yes") != std::string::npos);
     SX_CHECK(summary.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos);
     SX_CHECK(summary.find("dispatch") != std::string::npos);
+    SX_CHECK(summary.find("create-command-allocator-refused") != std::string::npos);
     // A buffer one byte short is truncated and still terminated.
     char short_text[8] = {};
     SX_CHECK_EQ(D3D12XboxFormatTdrDiagnostics(device, short_text, sizeof(short_text)), needed);
     SX_CHECK_EQ(std::strlen(short_text), sizeof(short_text) - 1u);
 
+    using ReleaseFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    GuestSlot<ReleaseFn>(guest, 2)(guest, 0, 0, 0);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     std::cout << "[test_title_bringup_tdr] the TDR capture: removal reason, breadcrumb ring and "
                  "formatted summary agree, and the next submission was refused with the removal "
