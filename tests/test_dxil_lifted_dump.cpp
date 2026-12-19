@@ -139,6 +139,25 @@ int main() {
             FormatLoopCapReportLine(0x1122334455667788ull, loops);
         SX_REQUIRE(line.find("1122334455667788") != std::string::npos);
         SX_REQUIRE(line.find("loops 1,3") != std::string::npos);
+
+        // Issue #840: the report also carries the count of loops the
+        // literal-counted exemption took off the cap.  A program with no
+        // capped loop and one exempt loop still gets its line, naming the
+        // zero capped loops and the exempt count.
+        SX_REQUIRE(report.Record(0x0102030405060708ull, {}, 1u));
+        SX_REQUIRE(report.programs() == 3u);
+        SX_REQUIRE(report.entries() == 3u);
+        SX_REQUIRE(report.exempt_entries() == 1u);
+        SX_REQUIRE(report.ExemptOf(0x0102030405060708ull) == 1u);
+        SX_REQUIRE(report.ExemptOf(0x1122334455667788ull) == 0u);
+        const std::string exempt_line =
+            FormatLoopCapReportLine(0x0102030405060708ull, {}, 1u);
+        SX_REQUIRE(exempt_line.find("loops none") != std::string::npos);
+        SX_REQUIRE(exempt_line.find("exempt 1") != std::string::npos);
+        const std::string capped_line =
+            FormatLoopCapReportLine(0x1122334455667788ull, loops, 2u);
+        SX_REQUIRE(capped_line.find("loops 1,3") != std::string::npos);
+        SX_REQUIRE(capped_line.find("exempt 2") != std::string::npos);
     }
 
     // 6. Issue #527 review note 8: a long report-on run cannot grow the sink

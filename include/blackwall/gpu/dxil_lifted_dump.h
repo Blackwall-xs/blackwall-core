@@ -92,19 +92,29 @@ public:
     // reported (its stored loop list is left as it was) or when the bound was
     // already reached (the program is counted in refused() and dropped).
     bool Record(uint64_t program_hash, const std::vector<uint32_t>& loop_indices);
+    // The same, also recording how many loops of the program the literal-counted
+    // exemption took off the cap (issue #840): the cap report then names the
+    // exempt count beside the capped loop indices.
+    bool Record(uint64_t program_hash, const std::vector<uint32_t>& loop_indices,
+                uint32_t exempt_loops);
 
     // How many distinct programs were recorded, and the total loop entries.
     uint32_t programs() const noexcept;
     uint32_t entries() const noexcept;
+    // Total exempt loops recorded across the programs.
+    uint32_t exempt_entries() const noexcept;
     // Distinct programs refused because the bound was already reached.
     uint32_t refused() const noexcept;
     bool Reported(uint64_t program_hash) const;
     std::vector<uint32_t> LoopsOf(uint64_t program_hash) const;
+    uint32_t ExemptOf(uint64_t program_hash) const;
 
 private:
     mutable std::mutex mutex_;
     std::map<uint64_t, std::vector<uint32_t>> programs_;
+    std::map<uint64_t, uint32_t> exempt_;
     uint32_t entries_ = 0;
+    uint32_t exempt_entries_ = 0;
     uint32_t refused_ = 0;
 };
 
@@ -112,5 +122,10 @@ private:
 // digits followed by each capped loop index, sorted and comma separated.
 std::string FormatLoopCapReportLine(uint64_t program_hash,
                                     const std::vector<uint32_t>& loop_indices);
+// The same line with the count of loops the literal-counted exemption took off
+// the cap appended as ` exempt <n>` (issue #840).
+std::string FormatLoopCapReportLine(uint64_t program_hash,
+                                    const std::vector<uint32_t>& loop_indices,
+                                    uint32_t exempt_loops);
 
 }  // namespace blackwall
