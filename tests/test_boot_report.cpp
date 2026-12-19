@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 // Issue #569: the boot-wide report under the `blackwall.boot-report/1` schema.
 // Covers the report builder, the JSON reader (it refuses an unknown schema tag
 // and tolerates unknown future members), the armed guest-fault writer, a
@@ -21,10 +23,13 @@
 #include <vector>
 
 #include "blackwall/core/config.h"
+#include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
+#include "blackwall/runtime/safe_mode.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -659,6 +664,272 @@ void TestFaultedSyntheticGuestThroughRunner() {
     std::remove(child_path.c_str());
     std::remove(log_path.c_str());
 }
+
+// Issue #777: an environment variable that is unset for one test and restored
+// afterwards, so the plan resolution sees a known environment and leaves the
+// test process as it found it.
+class ScopedEnvVar {
+public:
+    explicit ScopedEnvVar(const char* name) : name_(name) {
+        const char* value = std::getenv(name);
+        if (value != nullptr) {
+            present_ = true;
+            value_ = value;
+        }
+        Unset();
+    }
+    ~ScopedEnvVar() {
+        if (!present_) {
+            Unset();
+            return;
+        }
+        SetEnvironmentVariableA(name_, value_.c_str());
+        _putenv_s(name_, value_.c_str());
+    }
+
+private:
+    void Unset() {
+        SetEnvironmentVariableA(name_, nullptr);
+        _putenv_s(name_, "");
+    }
+    const char* name_;
+    bool present_ = false;
+    std::string value_;
+};
+
+bool EnvVarIsSet(const char* name) { return std::getenv(name) != nullptr; }
+
+void WriteTextFile(const std::string& path, const std::string& content) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    SX_REQUIRE(out.good());
+    out << content;
+    SX_REQUIRE(out.good());
+}
+
+void TestBootPlanInProcess() {
+    // Issue #777: the resolved plan, in process. The environment is cleared so
+    // the resolved values come from the configuration and the profile only.
+    ScopedEnvVar env_gpu_backend("BLACKWALL_GPU_BACKEND");
+    ScopedEnvVar env_safe_mode("BLACKWALL_SAFE_MODE");
+    ScopedEnvVar env_package_drive("BLACKWALL_PACKAGE_DRIVE");
+    ScopedEnvVar env_headless("BLACKWALL_HEADLESS");
+    ScopedEnvVar env_in_process("BLACKWALL_IN_PROCESS");
+    ScopedEnvVar env_import_routing("BLACKWALL_IMPORT_ROUTING");
+    ScopedEnvVar env_tls_redirect("BLACKWALL_TLS_SLOT0_REDIRECT");
+
+    const uint32_t in_use_before = blackwall::vfs::PackageDriveLettersInUse();
+    const char free_letter = blackwall::vfs::PickPackageDriveLetter('G', in_use_before);
+    SX_REQUIRE(free_letter != 0);
+    const uint32_t free_bit = 1u << static_cast<uint32_t>(free_letter - 'A');
+    SX_REQUIRE((in_use_before & free_bit) == 0);
+
+    const std::string profile_path = TempPath("blackwall_boot_plan_profile.json");
+    WriteTextFile(profile_path,
+                  std::string("{\"version\": 1, \"safe_mode\": true, \"headless\": false, ") +
+                      "\"import_routing\": false, \"package_drive\": \"" + free_letter +
+                      "\"}");
+
+    blackwall::EmulatorConfig config;
+    config.profile_path = profile_path;
+    config.headless = true;    // explicit flag beats the profile's false
+    config.safe_mode = false;  // explicit --no-safe-mode beats the profile's true
+    blackwall::runtime::BootPlan plan;
+    const blackwall::Status status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), config, true, &plan);
+    if (!status.ok()) {
+        std::fprintf(stderr, "[test_boot_report] boot plan: %s\n", status.message.c_str());
+    }
+    SX_REQUIRE(status.ok());
+    SX_REQUIRE(plan.stage == "play");
+    SX_REQUIRE(!plan.title_id.empty());
+    SX_REQUIRE(plan.profile_source == "explicit");
+    SX_REQUIRE(plan.profile_path_given);
+    SX_REQUIRE(plan.profile_path == profile_path);
+    SX_REQUIRE(plan.profile_loaded);
+    SX_REQUIRE(plan.profile_schema_version == 1);
+    SX_REQUIRE(plan.mode.headless);
+    SX_REQUIRE(plan.mode.in_process);
+    SX_REQUIRE(!plan.mode.import_routing);
+    SX_REQUIRE(plan.mode.tls_slot0_redirect);
+    SX_REQUIRE(!plan.safe_mode);
+    SX_REQUIRE(plan.safe_mode_set.size() == blackwall::SafeModeDisabledSwitches().size());
+    SX_REQUIRE(!plan.safe_mode_set.empty());
+    SX_REQUIRE(plan.safe_mode_set.front() == "BLACKWALL_COMMIT_VALVE");
+    SX_REQUIRE(plan.safe_mode_set.back() == "BLACKWALL_XMEM_OPEN_HEAP");
+    SX_REQUIRE(plan.requested_drive == free_letter);
+    SX_REQUIRE(plan.available_drive == free_letter);
+    SX_REQUIRE(!plan.drive_collision);
+    SX_REQUIRE(!plan.require_drive);
+    SX_REQUIRE(!plan.would_refuse);
+    SX_REQUIRE(plan.switches.gpu_backend == "vulkan");
+    SX_REQUIRE(plan.switches.headless);
+    SX_REQUIRE(plan.switches.in_process);
+    SX_REQUIRE(!plan.switches.import_routing);
+    // No side effects: --vulkan was reported, not published to the process
+    // environment, and the available drive letter is still free.
+    SX_REQUIRE(!EnvVarIsSet("BLACKWALL_GPU_BACKEND"));
+    SX_REQUIRE((blackwall::vfs::PackageDriveLettersInUse() & free_bit) == 0);
+
+    const std::string json = blackwall::runtime::FormatBootPlanJson(
+        plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
+    SX_REQUIRE(Contains(json, "\"schema\": \"blackwall.boot-plan/1\""));
+    SX_REQUIRE(Contains(json, "\"stage\": \"play\""));
+    SX_REQUIRE(Contains(json, "\"source\": \"explicit\""));
+    SX_REQUIRE(Contains(json, "\"loaded\": true"));
+    SX_REQUIRE(Contains(json, "\"schema_version\": 1"));
+    SX_REQUIRE(Contains(json, "blackwall_boot_plan_profile.json"));
+    SX_REQUIRE(Contains(json, "\"requested\": \"" + std::string(1, free_letter) + "\""));
+    SX_REQUIRE(Contains(json, "\"available\": \"" + std::string(1, free_letter) + "\""));
+    SX_REQUIRE(Contains(json, "\"safe_mode\": false"));
+    SX_REQUIRE(Contains(json, "\"gpu_backend\": \"vulkan\""));
+    SX_REQUIRE(Contains(json, "\"command_line\": \"blackwall boot "));
+    std::remove(profile_path.c_str());
+
+    // Without --profile the default per-title lookup is named by source and no
+    // profile path is printed. With --vulkan absent the backend defaults to
+    // D3D12 because the environment was cleared.
+    blackwall::EmulatorConfig implicit_config;
+    blackwall::runtime::BootPlan implicit_plan;
+    const blackwall::Status implicit_status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), implicit_config, false, &implicit_plan);
+    SX_REQUIRE(implicit_status.ok());
+    SX_REQUIRE(implicit_plan.profile_source == "title-id");
+    SX_REQUIRE(!implicit_plan.profile_path_given);
+    SX_REQUIRE(implicit_plan.profile_path.empty());
+    SX_REQUIRE(implicit_plan.switches.gpu_backend == "d3d12");
+    const std::string implicit_json = blackwall::runtime::FormatBootPlanJson(
+        implicit_plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
+    SX_REQUIRE(Contains(implicit_json, "\"source\": \"title-id\""));
+    SX_REQUIRE(!Contains(implicit_json, "\"path\""));
+    SX_REQUIRE(!Contains(implicit_json, "profiles"));
+
+    // A profile that the schema refuses is refused here with the boot's own
+    // message.
+    const std::string bad_profile_path = TempPath("blackwall_boot_plan_bad_profile.json");
+    WriteTextFile(bad_profile_path, "{\"version\": 1, \"unknown_key\": true}");
+    blackwall::EmulatorConfig bad_config;
+    bad_config.profile_path = bad_profile_path;
+    blackwall::runtime::BootPlan bad_plan;
+    const blackwall::Status bad_status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), bad_config, false, &bad_plan);
+    SX_REQUIRE(!bad_status.ok());
+    SX_REQUIRE(Contains(bad_status.message, "title profile rejected:"));
+    SX_REQUIRE(Contains(bad_status.message, "unknown title profile key 'unknown_key'"));
+    std::remove(bad_profile_path.c_str());
+}
+
+void TestBootPrintPlanThroughRunner() {
+    // Issue #777: the built runner prints the resolved plan and exits 0 without
+    // mapping the image: no package drive outcome line, no guest exit, no boot
+    // report member, and the requested drive letter is still free on the host
+    // after the run.
+    const std::string log_path = TempPath("blackwall_boot_plan_runner.log");
+    const uint32_t in_use_before = blackwall::vfs::PackageDriveLettersInUse();
+    const char free_letter = blackwall::vfs::PickPackageDriveLetter('G', in_use_before);
+    SX_REQUIRE(free_letter != 0);
+    const uint32_t free_bit = 1u << static_cast<uint32_t>(free_letter - 'A');
+    const std::string letter(1, free_letter);
+    const std::string package = PackagePath("default_boot_probe");
+    const std::string profile_path = TempPath("blackwall_boot_plan_runner_profile.json");
+    WriteTextFile(profile_path,
+                  std::string("{\"version\": 1, \"safe_mode\": true, ") +
+                      "\"package_drive\": \"" + letter + "\"}");
+
+    const ProcessResult ok = RunProcess(
+        RunnerExe(),
+        {"boot", package, "--print-plan", "--profile", profile_path, "--mode", "interactive",
+         "--headless", "--in-process", "--import-routing", "--tls-slot0-redirect",
+         "--safe-mode", "--gpu", "--vulkan", "--package-drive", letter, "--thread-placement",
+         "--cores", "0-3", "--reserved-cores", "1", "--cpu-topology", "8c16t", "--fcap", "60",
+         "--frames", "12", "--xmem-mapping", "--readiness-gate", "--shader-heap-ceiling",
+         "--trace", "--boot-trace", "--stats", "--force-relocate"},
+        log_path);
+    SX_REQUIRE(ok.started);
+    if (ok.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] print-plan output:\n%s\n", ok.output.c_str());
+    }
+    SX_REQUIRE(ok.exit_code == 0);
+    // The output is the one JSON document and starts at its opening brace.
+    SX_REQUIRE(!ok.output.empty() && ok.output.front() == '{');
+    SX_REQUIRE(ok.output.back() == '\n');
+    SX_REQUIRE(Contains(ok.output, "\"schema\": \"blackwall.boot-plan/1\""));
+    SX_REQUIRE(Contains(ok.output, "\"runner_version\":"));
+    SX_REQUIRE(Contains(ok.output, "\"stage\": \"play\""));
+    SX_REQUIRE(Contains(ok.output, "\"source\": \"explicit\""));
+    SX_REQUIRE(Contains(ok.output, "\"loaded\": true"));
+    SX_REQUIRE(Contains(ok.output, "blackwall_boot_plan_runner_profile.json"));
+    SX_REQUIRE(Contains(ok.output, "\"headless\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"in_process\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"import_routing\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"tls_slot0_redirect\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"safe_mode\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"BLACKWALL_COMMIT_VALVE\""));
+    SX_REQUIRE(Contains(ok.output, "\"BLACKWALL_XMEM_OPEN_HEAP\""));
+    SX_REQUIRE(Contains(ok.output, "\"requested\": \"" + letter + "\""));
+    SX_REQUIRE(Contains(ok.output, "\"available\": \"" + letter + "\""));
+    SX_REQUIRE(Contains(ok.output, "\"collision\": false"));
+    SX_REQUIRE(Contains(ok.output, "\"require_drive\": false"));
+    SX_REQUIRE(Contains(ok.output, "\"would_refuse\": false"));
+    SX_REQUIRE(Contains(ok.output, "\"prefer_warp\": false"));
+    SX_REQUIRE(Contains(ok.output, "\"gpu_backend\": \"vulkan\""));
+    SX_REQUIRE(Contains(ok.output, "\"trace\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"boot_trace\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"stats\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"fps_cap\": 60"));
+    SX_REQUIRE(Contains(ok.output, "\"max_frames\": 12"));
+    SX_REQUIRE(Contains(ok.output, "\"force_relocate\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"xmem_mapping\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"readiness_gate\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"shader_heap_ceiling\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"thread_placement\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"cores\": \"0-3\""));
+    SX_REQUIRE(Contains(ok.output, "\"reserved_cores\": \"1\""));
+    SX_REQUIRE(Contains(ok.output, "\"guest_cpu_topology\": \"8c16t\""));
+    SX_REQUIRE(Contains(ok.output, "\"command_line\": \"blackwall boot "));
+    // No map stage ran: no package drive outcome line, no guest exit line, no
+    // boot report member, and the drive letter is still free on the host.
+    SX_REQUIRE(!Contains(ok.output, "[Blackwall][vfs]"));
+    SX_REQUIRE(!Contains(ok.output, "status=mapped"));
+    SX_REQUIRE(!Contains(ok.output, "Guest exited"));
+    SX_REQUIRE(!Contains(ok.output, "\"exit_class\""));
+    SX_REQUIRE(!Contains(ok.output, "\"stages\""));
+    SX_REQUIRE((blackwall::vfs::PackageDriveLettersInUse() & free_bit) == 0);
+
+    // A second run without --profile names the default lookup by source and
+    // prints no profile path at all.
+    const ProcessResult implicit =
+        RunProcess(RunnerExe(), {"boot", package, "--print-plan", "--gpu"}, log_path);
+    SX_REQUIRE(implicit.started);
+    SX_REQUIRE(implicit.exit_code == 0);
+    SX_REQUIRE(Contains(implicit.output, "\"schema\": \"blackwall.boot-plan/1\""));
+    SX_REQUIRE(Contains(implicit.output, "\"source\": \"title-id\""));
+    SX_REQUIRE(!Contains(implicit.output, "\"path\""));
+    SX_REQUIRE(!Contains(implicit.output, "profiles"));
+
+    // An unknown switch value is still refused with the normal error.
+    const ProcessResult refused = RunProcess(
+        RunnerExe(), {"boot", package, "--print-plan", "--mode", "bogus"}, log_path);
+    SX_REQUIRE(refused.started);
+    SX_REQUIRE(refused.exit_code == 1);
+    SX_REQUIRE(Contains(refused.output, "--mode needs interactive or child"));
+    SX_REQUIRE(!Contains(refused.output, "blackwall.boot-plan/1"));
+
+    // A malformed profile is refused with the boot's own error and prints no
+    // plan.
+    const std::string bad_profile_path = TempPath("blackwall_boot_plan_runner_bad.json");
+    WriteTextFile(bad_profile_path, "{\"version\": 1, \"unknown_key\": true}");
+    const ProcessResult bad_profile = RunProcess(
+        RunnerExe(),
+        {"boot", package, "--print-plan", "--profile", bad_profile_path}, log_path);
+    SX_REQUIRE(bad_profile.started);
+    SX_REQUIRE(bad_profile.exit_code == 1);
+    SX_REQUIRE(Contains(bad_profile.output, "title profile rejected:"));
+    SX_REQUIRE(!Contains(bad_profile.output, "blackwall.boot-plan/1"));
+
+    std::remove(profile_path.c_str());
+    std::remove(bad_profile_path.c_str());
+    std::remove(log_path.c_str());
+}
 #endif  // _WIN32
 
 }  // namespace
@@ -673,6 +944,8 @@ int main() {
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
+    TestBootPlanInProcess();
+    TestBootPrintPlanThroughRunner();
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
 #endif

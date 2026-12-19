@@ -160,6 +160,7 @@ covers the rules with standard library `unittest` only.
 | `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`docs/CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) |
+| `blackwall.boot-plan/1` | `blackwall boot <package_dir> --print-plan`, `FormatBootPlanJson` | [`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h) |
 
 ---
 
@@ -189,3 +190,41 @@ An older record without `pacing` still parses and fails `frame_pacing`, naming
 `pacing.seconds` as missing fields. The offline directory builder fills `pacing`
 from `frame-log.txt` when the log has frame records; a log with none leaves the
 member out rather than writing zeros.
+
+---
+
+## 5. `blackwall.boot-plan/1` (`blackwall boot --print-plan`)
+
+Emitted by `FormatBootPlanJson`
+([`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h),
+[`src/runtime/boot_plan.cpp`](../src/runtime/boot_plan.cpp)), wired to
+`blackwall boot <package_dir> --print-plan` in [`src/main.cpp`](../src/main.cpp).
+It is the headless boot plan of [`docs/LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md)
+ENV-7 (follow-up 13.6, issue #777): the runner prints one document and exits 0
+without mapping the guest image, mapping a package drive letter, reserving the
+console address space, publishing a switch or creating a window.
+
+`"schema": "blackwall.boot-plan/1"` is always the first top-level member. Every
+top-level member follows, in emitted order:
+
+| Top-level member | Type | Contents |
+| :--- | :--- | :--- |
+| `schema` | string | Always `"blackwall.boot-plan/1"`. A consumer refuses any other tag and tolerates unknown additive members. |
+| `runner_version` | string | The runner version string (`blackwall::kVersionString`). |
+| `stage` | string | The planned stage; `"play"` for `boot`. |
+| `package_root` | string | Absolute package directory given on the command line. |
+| `title_id` | string | The title id read from the package config; never a title name. |
+| `profile` | object | Resolved title profile: `source` (`"explicit"` for `--profile`, `"title-id"` for the default per-title lookup), `loaded` (bool), `path` (string, present only when `--profile` was given explicitly) and `schema_version` (number, present only when a profile file was loaded). The default lookup path is never printed. |
+| `mode` | object | The four resolved boot-mode switches: `headless`, `in_process`, `import_routing`, `tls_slot0_redirect` (booleans). |
+| `safe_mode` | bool | The resolved safe mode, with precedence explicit flag > `BLACKWALL_SAFE_MODE` > profile key `safe_mode` > off. |
+| `safe_mode_set` | array of strings | The enumerated class B switches a safe-mode run turns off, in `docs/ENV_SWITCHES.md` safe-mode set order. |
+| `package_drive` | object | `requested` (letter or empty), `available` (first free host letter above the preference from the host drive mask, or empty), `collision` (bool, `available` differs from `requested`), `require_drive` (bool) and `would_refuse` (bool, `require_drive` with a collision). Nothing is mapped. |
+| `switches` | object | The effective switches of `EffectiveBootSwitches` (`include/blackwall/runtime/boot_report.h`), same member names as the `switches` object of `blackwall.boot-report/1` section 4; `gpu_backend` is resolved without publishing `BLACKWALL_GPU_BACKEND`. |
+| `command_line` | string | The invocation reconstructed as `blackwall` plus the arguments after the program name, with arguments that carry a space or a quote quoted and inner quotes escaped with a backslash. |
+
+Any refusal keeps the runner's normal exit code 1 and error line: an unknown or
+malformed switch value, a package that cannot be inspected and a title profile
+the schema refuses (`[boot] Error: title profile rejected: ...`).
+`tests/test_boot_report.cpp` resolves a plan in process and runs the built
+runner with and without `--profile`, with an unknown switch value and with a
+malformed profile.
