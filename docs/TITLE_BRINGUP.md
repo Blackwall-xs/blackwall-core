@@ -562,10 +562,11 @@ With the switch unset no session exists and the run is unchanged (PR class B).
 **The exit class.** The record's `boot_report.exit_class` is the class the
 runner states for the run, from the vocabulary in
 `include/blackwall/runtime/run_evidence.h`: `clean` only when the guest exited
-with code 0, `guest_exit_nonzero` for a non-zero in-process or child-process
-guest exit, `guest_timeout` for the child-process timeout, `boot_error` for any
-other boot failure, and `unknown` when a session ends without a class from the
-runner. The verifier accepts any non-empty class for `boot` and passes
+with code 0 and no device removal was recorded, `guest_exit_nonzero` for a
+non-zero in-process or child-process guest exit, `guest_timeout` for the
+child-process timeout, `device_lost` when the removal latch recorded a lost
+device (issue #837), `boot_error` for any other boot failure, and `unknown`
+when a session ends without a class from the runner. The verifier accepts any non-empty class for `boot` and passes
 `no_fatal_fault` only for `clean`, so a failed run passes `boot` and fails
 `no_fatal_fault` instead of claiming a clean exit. In an in-process run the
 present pacer runs in the shim module, which links its own copy of the writer;
@@ -652,7 +653,12 @@ and the present path's device-removal HRESULT check record a process-wide flag
 and the first fault line in one page every module of the process maps (keyed by
 the process id), and `RunEvidenceSession::Finish` folds them into
 `boot_report.device_lost` and `boot_report.fault`; the runner also passes the
-boot report's device-lost flag and fault line into `Finish`. With the evidence
+boot report's device-lost flag and fault line into `Finish`. Since issue #837
+the shim's removal latch also publishes the first removal reason from every
+failure report (present, fence, submit, draw and diagnostics) into its own
+shared page, the runner reads it at boot end to fill `device_lost` and
+`device_lost_reason` with the mapped reason without the opt-in debug-print
+trap, and a lost device publishes the `device_lost` exit class. With the evidence
 writer unset the flag is inert, the page is never mapped and the record is the
 one it was.
 
@@ -715,8 +721,8 @@ comes from the runner as above, so a non-zero guest exit is recorded
 `guest_exit_nonzero` and fails `no_fatal_fault`, until the boot report of issue
 #569 lands. On a Vulkan or otherwise unknown adapter the shim publishes no dedicated VRAM,
 so the live record's band stays `under-4gib`. A live record states device loss
-and a fault line only when the device-lost trap, the present path or the runner
-observed them, and folds input or audio evidence only when its switch names a
+and a fault line only when the device-lost trap, the present path, the removal
+latch or the runner observed them, and folds input or audio evidence only when its switch names a
 document; a run with those switches unset still states `input.present: false`
 and `audio.present: false` and fails those criteria rather than inventing them.
 The audio document is consumed from a path; the live audio and video sync
