@@ -31,6 +31,11 @@ struct MatrixOptions {
     unsigned timeout_seconds = 120;
     unsigned sample_interval_ms = 1000;
     unsigned frames = 1;
+    // Issue #769: launch flags forwarded to every configuration's bounded
+    // boot. All unset by default, so a run without them is unchanged.
+    bool safe_mode = false;
+    std::string profile_path;
+    std::string package_drive;
 };
 
 // One configuration of the matrix: the baseline, or exactly one isolation
@@ -117,6 +122,8 @@ std::string BaselineId(const std::vector<MatrixRunResult>& results);
 // The command: `blackwall matrix <package> [options]`. Runs one bounded boot
 // per selected configuration, aggregates each, and writes `matrix.json` and
 // `matrix.txt` under the artifact directory. Answers the process exit code.
+// Issue #769: `--safe-mode`, `--profile PATH`, `--package-drive LETTER` and
+// `--frames N` reach every configuration's bounded boot.
 int RunMatrixCommand(int argc, char** argv);
 
 }  // namespace blackwall::matrix
