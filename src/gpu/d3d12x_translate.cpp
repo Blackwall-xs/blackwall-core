@@ -1383,7 +1383,8 @@ BulkCopyPlan PlanBulkDescriptorCopy(std::uint32_t num_dst_runs,
     return plan;
 }
 
-TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes) {
+TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_t slot_bytes,
+                                          std::uint32_t console_parameters) {
     TableIndirectionPlan plan;
     if (slot_count == 0u) {
         plan.diagnostic = "a bindless table of no slots has no indirection";
@@ -1410,8 +1411,26 @@ TableIndirectionPlan PlanTableIndirection(std::uint32_t slot_count, std::uint32_
         slot.rtas_structure_marker = false;
         plan.slots.push_back(slot);
     }
+    // Issue #772: the metadata parameter sits after the console's own
+    // parameters, so the console's slot order and every index the title uses
+    // stay where they were.
+    plan.root_parameter = console_parameters;
     plan.ok = true;
     return plan;
+}
+
+std::vector<std::uint32_t> EncodeTableIndirectionMetadata(const TableIndirectionPlan& plan) {
+    std::vector<std::uint32_t> words;
+    if (!plan.ok) {
+        return words;
+    }
+    words.reserve(static_cast<std::size_t>(plan.slots.size()) * kTableIndirectionWordsPerSlot);
+    for (const TableSlotMetadata& slot : plan.slots) {
+        words.push_back(slot.alignment_shift);
+        words.push_back(slot.stride);
+        words.push_back(slot.rtas_structure_marker ? 1u : 0u);
+    }
+    return words;
 }
 
 // ---------------------------------------------------------------------------

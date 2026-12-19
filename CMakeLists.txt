@@ -909,7 +909,11 @@ endif()
 blackwall_add_test(test_boot_report tests/test_boot_report.cpp)
 blackwall_enable_warnings(test_boot_report)
 if(WIN32)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe blackwall d3d12_xs xgameruntime)
+    # Issue #768: the boot report reads the silent XAudio2 output fallback fact
+    # from the loaded xaudio2_9 shim, so the test links the shim and drives the
+    # device-free fallback hook.
+    target_link_libraries(test_boot_report PRIVATE xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -1817,6 +1821,11 @@ blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_add_test(test_i753_pipeline_faulted_list tests/test_i753_pipeline_faulted_list.cpp)
 blackwall_enable_warnings(test_i753_pipeline_faulted_list)
 set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cpu")
+# Issue #576: the recorded pipeline book is preloaded at device creation and the
+# synthetic frame on WARP reuses the preloaded state with no duplicate lift and
+# no second driver compile.
+blackwall_add_test(test_pipeline_preload_warp tests/test_pipeline_preload_warp.cpp)
+target_link_libraries(test_pipeline_preload_warp PRIVATE d3d12_xs)
 # Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
 # slot handover and the late answer, over a fake blocking sink.
 blackwall_add_test(test_i616_pipeline_compile_stall tests/test_i616_pipeline_compile_stall.cpp)

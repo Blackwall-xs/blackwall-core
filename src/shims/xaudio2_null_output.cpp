@@ -89,6 +89,14 @@ std::atomic<uint64_t> g_effect_runs{0};
 std::atomic<uint64_t> g_effect_refusals{0};
 std::atomic<uint64_t> g_effect_crashes{0};
 
+// Issue #768: process-wide record of the silent output fallback. Every null
+// engine created here is one fallback (the host engine create failed, the
+// mastering voice fell back, or the switch forced silence); the boot report
+// and diagnose read the flag and counter back through
+// BlackwallXAudio2SilentOutputStats.
+std::atomic<uint64_t> g_silent_fallbacks{0};
+std::atomic<uint32_t> g_silent_fallback{0};
+
 template <typename Ret, typename... Args>
 Ret VCall(void* object, int slot, Args... args) {
     void** vtable = *reinterpret_cast<void***>(object);
@@ -817,6 +825,14 @@ extern "C" int32_t BlackwallXAudio2EffectStats(XAUDIO2_EFFECT_STATS* out_stats) 
     return 0;
 }
 
+extern "C" int32_t BlackwallXAudio2SilentOutputStats(XAUDIO2_SILENT_OUTPUT_STATS* out_stats) {
+    if (!out_stats) return kInvalidArg;
+    out_stats->SilentFallbacks = g_silent_fallbacks.load(std::memory_order_relaxed);
+    out_stats->SilentFallback = g_silent_fallback.load(std::memory_order_acquire);
+    out_stats->Reserved = 0;
+    return 0;
+}
+
 extern "C" void* BlackwallCreateNullXAudio2() {
     auto* e = new NullEngine;
     e->vtbl = kNullEngineVtbl;
@@ -837,6 +853,11 @@ extern "C" void* BlackwallCreateNullXAudio2() {
         delete e;
         return nullptr;
     }
+    g_silent_fallbacks.fetch_add(1, std::memory_order_relaxed);
+    g_silent_fallback.store(1, std::memory_order_release);
+    std::fprintf(stderr,
+                 "[Blackwall][xaudio2_9] silent output fallback: no host audio device, every sample "
+                 "is discarded\n");
     return e;
 }
 
@@ -850,6 +871,14 @@ extern "C" int32_t BlackwallXAudio2EffectStats(XAUDIO2_EFFECT_STATS* out_stats) 
         out_stats->EffectsRefused = 0;
         out_stats->EffectsCrashed = 0;
     }
+    return 0;
+}
+
+extern "C" int32_t BlackwallXAudio2SilentOutputStats(XAUDIO2_SILENT_OUTPUT_STATS* out_stats) {
+    if (!out_stats) return static_cast<int32_t>(0x80070057u);
+    out_stats->SilentFallbacks = 0;
+    out_stats->SilentFallback = 0;
+    out_stats->Reserved = 0;
     return 0;
 }
 
