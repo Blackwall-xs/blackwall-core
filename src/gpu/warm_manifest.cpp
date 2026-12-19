@@ -613,6 +613,12 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // Issue #753: the faulted-pipeline list is bookkeeping beside the warm
         // manifest; arming it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #593: the per-frame compile wait budget and the free-memory gate
+        // for large compiles decide when a frame defers or refuses a compile;
+        // they change no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_FRAME_BUDGET_MS", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_LARGE_COMPILE_KB", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PIPELINE_MEMORY_RESERVE_MB", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #616: the stall bound decides when a caller stops waiting for a
         // compile; it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},

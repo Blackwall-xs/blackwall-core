@@ -772,6 +772,149 @@ std::string WarmStartPreloadCeiling::Describe() const {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #593: the per-frame compile wait budget and the free-memory gate
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A plain decimal in [0, ceiling], or zero when the value is unset, empty, an
+// unparsable word or zero itself. A value past the ceiling saturates it. The
+// switches default to off, so zero is the off answer for every one of them.
+uint64_t ParseGateDecimal(const char* value, uint64_t ceiling) {
+    if (value == nullptr || value[0] == '\0') return 0;
+    uint64_t parsed = 0;
+    if (!ParseSaturatedDecimal(value, ceiling, &parsed)) return 0;
+    return parsed;
+}
+
+}  // namespace
+
+const char* CompileGateReasonName(CompileGateReason reason) noexcept {
+    switch (reason) {
+        case CompileGateReason::kWaitBudget: return "wait-budget";
+        case CompileGateReason::kMemoryReserve: return "memory-reserve";
+        case CompileGateReason::kNone: break;
+    }
+    return "none";
+}
+
+uint32_t PipelineFrameBudgetMsFromValue(const char* value) {
+    return static_cast<uint32_t>(ParseGateDecimal(value, kMaxPipelineFrameBudgetMs));
+}
+
+uint32_t PipelineMemoryReserveMbFromValue(const char* value) {
+    return static_cast<uint32_t>(ParseGateDecimal(value, kMaxPipelineMemoryReserveMb));
+}
+
+uint64_t PipelineLargeCompileBytesFromValue(const char* value) {
+    const uint64_t parsed = ParseGateDecimal(value, kMaxPipelineLargeCompileKb);
+    if (parsed == 0) return kDefaultLargeCompileBytes;
+    return parsed * 1024ull;
+}
+
+CompileGateReason EvaluateCompileMemoryGate(uint64_t compile_bytes,
+                                            uint64_t free_memory_bytes,
+                                            uint64_t large_compile_bytes,
+                                            uint64_t memory_reserve_bytes) noexcept {
+    if (memory_reserve_bytes == 0) return CompileGateReason::kNone;
+    if (large_compile_bytes == 0) large_compile_bytes = kDefaultLargeCompileBytes;
+    if (compile_bytes < large_compile_bytes) return CompileGateReason::kNone;
+    // An unknown free figure never refuses, and free memory exactly at the
+    // reserve passes: the gate refuses only below it.
+    if (free_memory_bytes == 0 || free_memory_bytes >= memory_reserve_bytes) {
+        return CompileGateReason::kNone;
+    }
+    return CompileGateReason::kMemoryReserve;
+}
+
+uint64_t QueryHostPipelineFreeMemoryBytes() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) != 0) {
+        return static_cast<uint64_t>(status.ullAvailPhys);
+    }
+#endif
+    return 0;
+}
+
+PipelineFrameGate::PipelineFrameGate(PipelineFrameGateLimits limits,
+                                     PipelineFreeMemoryQuery free_memory) {
+    budget_us_ = static_cast<uint64_t>(limits.frame_budget_ms) * 1000ull;
+    memory_reserve_bytes_ = limits.memory_reserve_bytes;
+    large_compile_bytes_ = limits.large_compile_bytes == 0 ? kDefaultLargeCompileBytes
+                                                          : limits.large_compile_bytes;
+    free_memory_ = free_memory ? std::move(free_memory) : PipelineFreeMemoryQuery();
+}
+
+void PipelineFrameGate::BeginFrame() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    waited_this_frame_us_ = 0;
+    deferred_keys_.clear();
+    ++stats_.frames;
+}
+
+CompileGateReason PipelineFrameGate::AdmitCompile(uint64_t compile_bytes) {
+    uint64_t free_bytes = 0;
+    if (free_memory_) {
+        try {
+            free_bytes = free_memory_();
+        } catch (...) {
+            free_bytes = 0;
+        }
+    }
+    return AdmitCompileWithFreeMemory(compile_bytes, free_bytes);
+}
+
+CompileGateReason PipelineFrameGate::AdmitCompileWithFreeMemory(uint64_t compile_bytes,
+                                                                uint64_t free_memory_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stats_.gate_checks;
+    const CompileGateReason reason = EvaluateCompileMemoryGate(
+        compile_bytes, free_memory_bytes, large_compile_bytes_, memory_reserve_bytes_);
+    if (reason == CompileGateReason::kNone) {
+        ++stats_.gate_passes;
+    } else {
+        ++stats_.gate_refusals;
+    }
+    return reason;
+}
+
+uint64_t PipelineFrameGate::RemainingWaitBudgetMicros() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (budget_us_ == 0) return std::numeric_limits<uint64_t>::max();
+    return waited_this_frame_us_ >= budget_us_ ? 0ull : budget_us_ - waited_this_frame_us_;
+}
+
+uint64_t PipelineFrameGate::waited_this_frame_us() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return waited_this_frame_us_;
+}
+
+void PipelineFrameGate::NoteWait(uint64_t waited_us) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    waited_this_frame_us_ += waited_us;
+    ++stats_.waits;
+    stats_.wait_micros += waited_us;
+}
+
+void PipelineFrameGate::NoteDeferral(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    deferred_keys_.push_back(key);
+    ++stats_.deferrals;
+}
+
+std::vector<uint64_t> PipelineFrameGate::DeferredKeys() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return deferred_keys_;
+}
+
+PipelineFrameGateStats PipelineFrameGate::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
 // PipelineWorkerPool
 // ---------------------------------------------------------------------------
 
@@ -994,6 +1137,10 @@ struct PipelineWorkerPool::Impl {
     uint64_t removal_epoch = 0;
     std::atomic<uint64_t> removal_wakes{0};
     std::atomic<uint64_t> poll_iterations{0};
+    // Issue #593: total parked wait time in microseconds and the awaits the
+    // frame wait budget deferred.
+    std::atomic<uint64_t> wait_micros{0};
+    std::atomic<uint64_t> deferred{0};
     FaultedPipelineStore faulted;
 };
 
@@ -1047,6 +1194,18 @@ bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
 PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key,
                                               PipelineDeviceRemovedPredicate device_removed,
                                               uint32_t poll_ms) {
+    return AwaitGated(key, std::move(device_removed), poll_ms, nullptr);
+}
+
+PipelineAwaitResult PipelineWorkerPool::AwaitInFrame(uint64_t key, PipelineFrameGate& gate,
+                                                     PipelineDeviceRemovedPredicate device_removed,
+                                                     uint32_t poll_ms) {
+    return AwaitGated(key, std::move(device_removed), poll_ms, &gate);
+}
+
+PipelineAwaitResult PipelineWorkerPool::AwaitGated(uint64_t key,
+                                                   PipelineDeviceRemovedPredicate device_removed,
+                                                   uint32_t poll_ms, PipelineFrameGate* gate) {
     PipelineAwaitResult result;
     std::unique_lock<std::mutex> lock(impl_->mutex);
     impl_->awaits.fetch_add(1, std::memory_order_relaxed);
@@ -1075,10 +1234,34 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key,
         result.waited_before = true;
         return result;
     }
+    // Issue #593: a frame whose wait budget is already spent defers a state
+    // that is still compiling without parking at all, and leaves the key's one
+    // wait unspent so a later frame may wait for it. The deferral is recorded
+    // in the gate in the order it happened.
+    const bool budget_armed = gate != nullptr && gate->wait_budget_armed();
+    if (budget_armed && gate->RemainingWaitBudgetMicros() == 0) {
+        impl_->deferred.fetch_add(1, std::memory_order_relaxed);
+        gate->NoteDeferral(key);
+        result.outcome = PipelineWait::kDeferred;
+        return result;
+    }
     impl_->waited.insert(key);
     impl_->waits.fetch_add(1, std::memory_order_relaxed);
     const Clock::time_point start = Clock::now();
-    const auto deadline = start + std::chrono::milliseconds(impl_->wait_ms);
+    const auto pool_deadline = start + std::chrono::milliseconds(impl_->wait_ms);
+    auto deadline = pool_deadline;
+    // True when the frame's remaining wait budget, not the pool's own wait
+    // bound, is what ends this wait: the expiry is then a deferral, not a
+    // timeout, and the key keeps its one wait for the next frame.
+    bool budget_limited = false;
+    if (budget_armed) {
+        const uint64_t remaining_us = gate->RemainingWaitBudgetMicros();
+        const auto budget_deadline = start + std::chrono::microseconds(remaining_us);
+        if (budget_deadline < deadline) {
+            deadline = budget_deadline;
+            budget_limited = true;
+        }
+    }
     // Issue #839: the removal epoch this wait starts under. A poll that answers
     // true bumps it and wakes every waiter parked at that moment; an await that
     // starts later captures the bumped epoch and waits on its own predicate.
@@ -1136,6 +1319,8 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key,
         }
     }
     result.waited_us = MicrosSince(start);
+    impl_->wait_micros.fetch_add(result.waited_us, std::memory_order_relaxed);
+    if (budget_armed) gate->NoteWait(result.waited_us);
     if (job.state == Impl::State::kDone) {
         result.outcome = PipelineWait::kReady;
     } else if (job.state == Impl::State::kFailed) {
@@ -1145,11 +1330,31 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key,
         // count the wake, and leave the timeout counter alone.
         result.outcome = PipelineWait::kDeviceLost;
         impl_->removal_wakes.fetch_add(1, std::memory_order_relaxed);
+    } else if (budget_limited) {
+        // Issue #593: the frame's wait budget ran out while the compile was
+        // still running. The state is deferred to a later frame, the key keeps
+        // its one wait for it, and the pool's own timeout counter stays put.
+        impl_->waited.erase(key);
+        impl_->deferred.fetch_add(1, std::memory_order_relaxed);
+        if (gate != nullptr) gate->NoteDeferral(key);
+        result.outcome = PipelineWait::kDeferred;
     } else {
         result.outcome = PipelineWait::kTimedOut;
         impl_->timeouts.fetch_add(1, std::memory_order_relaxed);
     }
     return result;
+}
+
+bool PipelineWorkerPool::SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
+                                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost) {
+    // Issue #593: the free-memory gate is asked before anything is queued, so a
+    // refused large compile starts no work and is counted as a refusal. With the
+    // reserve switch off the gate is never asked and the submission is Submit.
+    if (gate.memory_gate_armed() &&
+        gate.AdmitCompile(compile_bytes) != CompileGateReason::kNone) {
+        return false;
+    }
+    return Submit(key, std::move(compile), std::move(device_lost));
 }
 
 Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile,
@@ -1236,6 +1441,8 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.device_lost_skips = impl_->device_lost_skips.load(std::memory_order_relaxed);
     stats.removal_wakes = impl_->removal_wakes.load(std::memory_order_relaxed);
     stats.poll_iterations = impl_->poll_iterations.load(std::memory_order_relaxed);
+    stats.wait_micros = impl_->wait_micros.load(std::memory_order_relaxed);
+    stats.deferred = impl_->deferred.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         const PipelineFaultedListStats faulted = impl_->faulted.Stats();
