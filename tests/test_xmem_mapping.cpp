@@ -38,6 +38,22 @@ void FillPattern(uint8_t* dst, size_t bytes, uint8_t seed) {
     }
 }
 
+// The one frame the store holds beyond the invalid PFN 0. A test that leaves a
+// single allocated frame reads its PFN here, including on the copy-fallback
+// path, where DescribeSpan (exact-view pages only) cannot name it.
+XMemPfn SoleAllocatedPfn(const XMemPhysicalPageStore& store) {
+    XMemPfn found = kXMemInvalidPfn;
+    size_t count = 0;
+    for (XMemPfn pfn = 1; pfn < store.CapacityPages(); ++pfn) {
+        if (store.IsAllocated(pfn)) {
+            found = pfn;
+            ++count;
+        }
+    }
+    SX_REQUIRE(count == 1);
+    return found;
+}
+
 // ---------------------------------------------------------------------------
 // Physical page frame store
 // ---------------------------------------------------------------------------
@@ -397,9 +413,12 @@ void TestIdentityAllocator() {
     SX_REQUIRE(snapshot.page_ops >= 7);
 }
 
-// Defect: PFN aliasing was untracked, so tearing down one alias freed a frame
-// that another address still used.
-void TestPfnBoundAtMostOnce() {
+// Issue #771: one physical frame at two game addresses. The binding table keys
+// on frame and view with an alias count, so a second bind of one frame adds a
+// view instead of being refused. Before this change the table refused the
+// second bind because no alias count existed, and tearing down one alias would
+// have freed a frame another address still used.
+void TestFrameAliasMapping() {
     XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
     XMemMetrics metrics;
     XMemVirtualAllocator allocator(store, metrics);
@@ -411,46 +430,274 @@ void TestPfnBoundAtMostOnce() {
 
     std::vector<XMemPfn> frame;
     SX_REQUIRE(store.AllocatePages(1, frame).ok());
-    const size_t used = store.UsedPageCount();
+    const size_t baseline = store.UsedPageCount();
 
-    // The same frame at two addresses is refused, and nothing stays bound.
-    SX_REQUIRE(!allocator.MapScatter({{base, frame[0]},
-                                      {static_cast<uint8_t*>(base) + kXMemPageBytes, frame[0]}})
-                    .ok());
-    SX_REQUIRE(allocator.MappedPageCount() == 0);
-
-    // The same frame twice in one Map call is refused as well.
-    SX_REQUIRE(!allocator.Map(base, {frame[0], frame[0]}).ok());
-    SX_REQUIRE(allocator.MappedPageCount() == 0);
-
-    // A PFN that is not allocated at all is refused.
+    // A PFN that is not allocated at all is still refused.
     SX_REQUIRE(!allocator.Map(base, {kXMemInvalidPfn}).ok());
-    SX_REQUIRE(!allocator.MapScatter({{base, frame[0] + 1}}).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 0);
 
-    // Distinct frames still map, and binding a frame that is already bound is
-    // refused even through a second call.
-    std::vector<XMemPfn> extra;
-    SX_REQUIRE(store.AllocatePages(1, extra).ok());
-    SX_REQUIRE(allocator.MapScatter({{base, frame[0]}, {other, extra[0]}}).ok());
+    // The same frame at two addresses succeeds: one frame, two views.
+    SX_REQUIRE(allocator.MapScatter({{base, frame[0]},
+                                     {static_cast<uint8_t*>(base) + kXMemPageBytes, frame[0]}})
+                   .ok());
     SX_REQUIRE(allocator.MappedPageCount() == 2);
-    SX_REQUIRE(!allocator.Map(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(other) + kXMemPageBytes),
-                              {frame[0]})
-                    .ok());
+    SX_REQUIRE(allocator.IsMapped(base));
+    SX_REQUIRE(allocator.IsMapped(static_cast<uint8_t*>(base) + kXMemPageBytes));
+    // A second bind at an address that already holds a view is still refused.
+    SX_REQUIRE(!allocator.Map(base, {frame[0]}).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 2);
 
-    // Frames bound by Map stay the caller's: Decommit unbinds but does not free.
-    SX_REQUIRE(allocator.Decommit(base, 2 * kXMemPageBytes).ok());
+    // Metrics carry the alias count: one frame is aliased across two views.
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(snapshot.max_frame_aliases == 2);
+    SX_REQUIRE(snapshot.alias_bindings_total == 1);
+
+    if (XMemVirtualAllocator::ExactHostVaSupported()) {
+        // Two views of one frame share its pages: a write through one is
+        // visible through the other.
+        auto* first = static_cast<uint8_t*>(base);
+        auto* second = first + kXMemPageBytes;
+        FillPattern(first, 4096, 0x41);
+        SX_REQUIRE(second[0] == 0x41);
+        SX_REQUIRE(second[255] == static_cast<uint8_t>(0x41 + 255));
+        second[kXMemPageBytes - 1] = 0x5E;
+        SX_REQUIRE(first[kXMemPageBytes - 1] == 0x5E);
+    }
+
+    // Freeing one view leaves the other view mapped and valid.
+    SX_REQUIRE(allocator.Decommit(base, kXMemPageBytes).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 1);
-    SX_REQUIRE(store.UsedPageCount() == used + 1);
+    SX_REQUIRE(!allocator.IsMapped(base));
+    SX_REQUIRE(allocator.IsMapped(static_cast<uint8_t*>(base) + kXMemPageBytes));
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+    SX_REQUIRE(snapshot.max_frame_aliases == 2);
+    // Caller-owned frame: not freed while a view is mapped, nor after.
+    SX_REQUIRE(store.UsedPageCount() == baseline);
     SX_REQUIRE(store.IsAllocated(frame[0]));
-    // extra[0] is still bound at other, so it may not go back to the store yet:
-    // unbind that page first, then free both caller-owned frames.
-    SX_REQUIRE(allocator.Decommit(other, 2 * kXMemPageBytes).ok());
+
+    // The last view goes: one frame, no views left.
+    SX_REQUIRE(allocator.Unmap(static_cast<uint8_t*>(base) + kXMemPageBytes, kXMemPageBytes).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 0);
-    SX_REQUIRE(store.FreePages({frame[0], extra[0]}).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+    SX_REQUIRE(store.IsAllocated(frame[0]));
+    SX_REQUIRE(store.FreePages(frame).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+
+    // The same frame twice in one Map call is two views as well, and a third
+    // view at another reservation adds one more alias.
+    std::vector<XMemPfn> shared_frame;
+    SX_REQUIRE(store.AllocatePages(1, shared_frame).ok());
+    const size_t shared_baseline = store.UsedPageCount();
+    SX_REQUIRE(allocator.Map(other, {shared_frame[0], shared_frame[0]}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(allocator.Map(base, {shared_frame[0]}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 3);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(snapshot.max_frame_aliases == 3);
+    SX_REQUIRE(snapshot.alias_bindings_total == 3);
+    if (XMemVirtualAllocator::ExactHostVaSupported()) {
+        auto* at_base = static_cast<uint8_t*>(base);
+        auto* at_other = static_cast<uint8_t*>(other);
+        at_base[7] = 0xB3;
+        SX_REQUIRE(at_other[7] == 0xB3);
+        SX_REQUIRE(at_other[kXMemPageBytes + 7] == 0xB3);
+        at_other[kXMemPageBytes * 2 - 1] = 0x4C;
+        SX_REQUIRE(at_base[kXMemPageBytes - 1] == 0x4C);
+    }
+    // Dropping one view leaves two views of the frame alive; unmap of the
+    // other reservation drops both of its views in one batch and leaves none.
+    SX_REQUIRE(allocator.Decommit(base, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(allocator.Unmap(other, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+    SX_REQUIRE(store.UsedPageCount() == shared_baseline);
+    SX_REQUIRE(store.FreePages(shared_frame).ok());
     SX_REQUIRE(allocator.Release(other, 2 * kXMemPageBytes).ok());
     SX_REQUIRE(allocator.Release(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Issue #771: a frame allocated by Commit and bound at a second address by Map.
+// The frame belongs to the allocator through every view, so the second view
+// keeps its contents when one view goes and the frame returns to the store only
+// when the last view is dropped. Dropping two views of the frame in one Unmap
+// batch frees the frame once, not zero and not twice.
+void TestCommittedFrameAliasReleasesOnLastView() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* base = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), 2 * kXMemPageBytes, Page64K(), &base).ok());
+    void* other = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64KSecond), kXMemPageBytes, Page64K(), &other).ok());
+    const size_t baseline = store.UsedPageCount();
+
+    SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    const XMemPfn committed = SoleAllocatedPfn(store);
+
+    // Second view over the committed frame at another reservation, third view
+    // one page into the committed reservation.
+    SX_REQUIRE(allocator.Map(other, {committed}).ok());
+    SX_REQUIRE(allocator.Map(static_cast<uint8_t*>(base) + kXMemPageBytes, {committed}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 3);
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(snapshot.max_frame_aliases == 3);
+    SX_REQUIRE(snapshot.alias_bindings_total == 2);
+
+    if (XMemVirtualAllocator::ExactHostVaSupported()) {
+        auto* committed_bytes = static_cast<uint8_t*>(base);
+        auto* other_bytes = static_cast<uint8_t*>(other);
+        committed_bytes[3] = 0x6A;
+        SX_REQUIRE(other_bytes[3] == 0x6A);
+        SX_REQUIRE(committed_bytes[kXMemPageBytes + 3] == 0x6A);
+        other_bytes[kXMemPageBytes - 1] = 0xD1;
+        SX_REQUIRE(committed_bytes[kXMemPageBytes - 1] == 0xD1);
+    }
+
+    // Freeing the second view leaves the committed frame allocated and mapped.
+    SX_REQUIRE(allocator.Unmap(other, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(allocator.IsMapped(base));
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+
+    // One Unmap drops both remaining views of the committed frame in a single
+    // batch: the last alias returns the frame to the store exactly once.
+    SX_REQUIRE(allocator.Unmap(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+
+    // The same through Decommit: one view dropped, frame held; last view
+    // dropped, frame returns to the store.
+    SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+    const XMemPfn recommitted = SoleAllocatedPfn(store);
+    SX_REQUIRE(allocator.Map(other, {recommitted}).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    SX_REQUIRE(allocator.Decommit(base, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 1);
+    SX_REQUIRE(allocator.IsMapped(other));
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    SX_REQUIRE(allocator.Decommit(other, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+
+    SX_REQUIRE(allocator.Release(other, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.Release(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Issue #771: the copy-fallback path keeps working for both views of an aliased
+// frame. Each fallback view is a private identity page seeded from the store on
+// bind and copied back to the store on unbind, so the frame alias count tracks
+// the two views and the last unbind returns an owned frame to the store.
+void TestFrameAliasCopyFallback() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    std::vector<XMemPfn> frame;
+    SX_REQUIRE(store.AllocatePages(1, frame).ok());
+    const size_t baseline = store.UsedPageCount();
+
+    std::vector<uint8_t> seed(kXMemPageBytes);
+    FillPattern(seed.data(), seed.size(), 0x33);
+    SX_REQUIRE(store.CopyPageToStore(frame[0], seed.data(), seed.size()).ok());
+
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(true);
+    {
+        XMemVirtualAllocator allocator(store, metrics);
+        void* base = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), kXMemPageBytes, Page64K(), &base).ok());
+        void* other = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64KSecond), kXMemPageBytes, Page64K(), &other).ok());
+
+        // Two views of one caller-owned frame; each bind copies the store page
+        // into its own private identity page.
+        SX_REQUIRE(allocator.Map(base, {frame[0]}).ok());
+        SX_REQUIRE(allocator.Map(other, {frame[0]}).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 2);
+        auto* first = static_cast<uint8_t*>(base);
+        auto* second = static_cast<uint8_t*>(other);
+        SX_REQUIRE(first[0] == 0x33);
+        SX_REQUIRE(second[0] == 0x33);
+        XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.aliased_frames == 1);
+        SX_REQUIRE(snapshot.max_frame_aliases == 2);
+        SX_REQUIRE(snapshot.alias_bindings_total == 1);
+        SX_REQUIRE(snapshot.bytes_copied_total == 2 * kXMemPageBytes);
+
+        // Each view writes its own private page; freeing one view copies its
+        // page back to the store and leaves the other view mapped and valid.
+        FillPattern(first, 4096, 0x71);
+        FillPattern(second, 4096, 0x92);
+        SX_REQUIRE(second[0] == 0x92);
+        SX_REQUIRE(allocator.Unmap(base, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 1);
+        SX_REQUIRE(allocator.IsMapped(other));
+        SX_REQUIRE(second[0] == 0x92);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.aliased_frames == 0);
+        SX_REQUIRE(snapshot.bytes_copied_total == 3 * kXMemPageBytes);
+        uint8_t probe[8] = {};
+        SX_REQUIRE(store.CopyPageFromStore(frame[0], probe, sizeof(probe)).ok());
+        SX_REQUIRE(probe[0] == 0x71);
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+
+        // Dropping the last view copies its page back as well; the frame stays
+        // the caller's to free.
+        SX_REQUIRE(allocator.Unmap(other, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 0);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.bytes_copied_total == 4 * kXMemPageBytes);
+        SX_REQUIRE(store.CopyPageFromStore(frame[0], probe, sizeof(probe)).ok());
+        SX_REQUIRE(probe[0] == 0x92);
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+        SX_REQUIRE(store.FreePages(frame).ok());
+        SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+
+        // A committed frame aliased at a second address in fallback mode: the
+        // first view dropping leaves the frame allocated, the last returns it.
+        SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+        const XMemPfn committed = SoleAllocatedPfn(store);
+        SX_REQUIRE(allocator.Map(other, {committed}).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 2);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.aliased_frames == 1);
+        SX_REQUIRE(snapshot.alias_bindings_total == 2);
+        SX_REQUIRE(allocator.Unmap(other, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 1);
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+        SX_REQUIRE(allocator.Unmap(base, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 0);
+        SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+        SX_REQUIRE(allocator.Release(other, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.Release(base, kXMemPageBytes).ok());
+
+        // Teardown with two views of one committed frame: the destructor drops
+        // both fallback views, copies both back, and returns the frame once.
+        {
+            XMemVirtualAllocator torn_down(store, metrics);
+            void* range = nullptr;
+            SX_REQUIRE(torn_down.Reserve(nullptr, 2 * kXMemPageBytes, Page64K(), &range).ok());
+            SX_REQUIRE(torn_down.Commit(range, kXMemPageBytes, Page64K()).ok());
+            SX_REQUIRE(store.UsedPageCount() == baseline);
+            const XMemPfn torn_pfn = SoleAllocatedPfn(store);
+            SX_REQUIRE(torn_down.Map(static_cast<uint8_t*>(range) + kXMemPageBytes, {torn_pfn}).ok());
+            SX_REQUIRE(torn_down.MappedPageCount() == 2);
+        }
+        SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+    }
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(false);
     SX_REQUIRE(store.UsedPageCount() == 1);
 }
 
@@ -614,10 +861,12 @@ void TestReleaseByInteriorAddress() {
 // address reported mapped pages for a call that failed.
 //
 // The rollback is reached here through Map, where a bind can be made to fail on
-// demand (the second frame is already bound elsewhere). Map and MapScatter roll
-// their bound pages back through the same RollbackBinding that Commit uses, but
-// their frames are caller-owned, so this call exercises the unbind half of the
-// decision and frees nothing. The frame-ownership half that Commit adds on top
+// demand (the second entry names a frame that is not allocated). Map and
+// MapScatter roll their bound pages back through the same RollbackBinding that
+// Commit uses, but their frames are caller-owned, so this call exercises the
+// unbind half of the decision and frees nothing. The first entry is an alias of
+// a frame another address already holds, so the rollback also has to drop only
+// the alias it added. The frame-ownership half that Commit adds on top
 // is where a frame could be handed back while an address still holds it, and it
 // is covered separately by TestFramesToFree, which drives
 // blackwall::detail::FramesToFree over every combination of bound and
@@ -638,17 +887,26 @@ void TestFailedMapRollsBackBindings() {
     SX_REQUIRE(store.AllocatePages(2, frames).ok());
     const size_t used = store.UsedPageCount();
 
-    // The second frame is bound at other, so binding it again must be refused.
-    SX_REQUIRE(allocator.Map(other, {frames[1]}).ok());
+    // One frame at two addresses is legal now, so the bind is made to fail on
+    // demand with a frame that is not allocated at all: the first entry binds
+    // frames[0], itself an alias of the view at other, and the second entry is
+    // refused.
+    SX_REQUIRE(allocator.Map(other, {frames[0]}).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 1);
 
-    const Status failed = allocator.Map(base, {frames[0], frames[1]});
+    const Status failed = allocator.Map(base, {frames[0], kXMemInvalidPfn});
     SX_REQUIRE(!failed.ok());
     SX_REQUIRE(failed.code == StatusCode::InvalidArgument);
     // The first page was bound before the failure and had to be rolled back.
     SX_REQUIRE(!allocator.IsMapped(base));
     SX_REQUIRE(allocator.MappedPageCount() == 1);
     SX_REQUIRE(allocator.IsMapped(other));
+    // The rollback dropped the alias it added and left the frame's first view
+    // with its own count, so the frame is no longer aliased.
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+    SX_REQUIRE(snapshot.max_frame_aliases == 2);
+    SX_REQUIRE(snapshot.alias_bindings_total == 1);
     // Nothing was freed: the frames are caller-owned, and the rollback did not
     // touch the store.
     SX_REQUIRE(store.UsedPageCount() == used);
@@ -658,9 +916,9 @@ void TestFailedMapRollsBackBindings() {
     // The rolled-back frame is not wedged: it can be bound again, which is
     // exactly what a stale binding (or a frame returned to the store while still
     // bound) would prevent.
-    SX_REQUIRE(allocator.Map(base, {frames[0]}).ok());
+    SX_REQUIRE(allocator.Map(base, {frames[0], frames[1]}).ok());
     SX_REQUIRE(allocator.IsMapped(base));
-    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(allocator.MappedPageCount() == 3);
 
     SX_REQUIRE(allocator.Decommit(base, 2 * kXMemPageBytes).ok());
     SX_REQUIRE(allocator.Decommit(other, kXMemPageBytes).ok());
@@ -692,6 +950,11 @@ void TestFramesToFree() {
         o.owned = owned;
         o.bound = bound;
         o.unbound = unbound;
+        return o;
+    };
+    const auto kept = [&outcome](XMemPfn pfn, bool owned, bool bound, bool unbound) {
+        detail::XMemFrameOutcome o = outcome(pfn, owned, bound, unbound);
+        o.keep_allocated = true;
         return o;
     };
 
@@ -761,6 +1024,20 @@ void TestFramesToFree() {
                                      outcome(58, true, false, false),
                                      outcome(59, true, true, true),
                                      outcome(58, true, true, true)}) == (std::vector<XMemPfn>{59, 58}));
+
+    // Issue #771: a frame another live view or a retained frame table entry
+    // still holds stays allocated even when this view's unbind succeeded.
+    SX_REQUIRE(detail::FramesToFree({kept(61, true, true, true)}).empty());
+    SX_REQUIRE(detail::FramesToFree({kept(62, true, false, false)}).empty());
+    // Two views of one owned frame dropped in the same batch and both unbound:
+    // the frame comes back once, in its first position.
+    SX_REQUIRE(detail::FramesToFree({outcome(63, true, true, true),
+                                     outcome(64, true, true, true),
+                                     outcome(63, true, true, true)}) == (std::vector<XMemPfn>{63, 64}));
+    // One kept occurrence vetoes the PFN for the whole batch, so a frame one
+    // remaining view still holds is never freed while that view lives.
+    SX_REQUIRE(detail::FramesToFree({outcome(65, true, true, true),
+                                     kept(65, true, true, true)}).empty());
 
     // Exhaustive over three allocator-owned frames, every combination of bound
     // and unbound, compared against a list built from the rule stated above.
@@ -1089,11 +1366,30 @@ void TestMetricsFrames() {
     SX_REQUIRE(rolled.bytes_copied_frame == 0);
     SX_REQUIRE(rolled.bytes_copied_total == 12288);
 
+    // Frame alias counters: three views over one frame, then dropped back to
+    // one and to none. Two binds added an alias, the peak was three views.
+    metrics.RecordFrameAlias(1);
+    metrics.RecordFrameAlias(2);
+    metrics.RecordFrameAlias(3);
+    const XMemMetricsSnapshot aliased = metrics.Snapshot(3, 1);
+    SX_REQUIRE(aliased.aliased_frames == 1);
+    SX_REQUIRE(aliased.max_frame_aliases == 3);
+    SX_REQUIRE(aliased.alias_bindings_total == 2);
+    metrics.RecordFrameAliasReleased(2);
+    SX_REQUIRE(metrics.Snapshot(3, 1).aliased_frames == 1);
+    metrics.RecordFrameAliasReleased(1);
+    SX_REQUIRE(metrics.Snapshot(3, 1).aliased_frames == 0);
+    metrics.RecordFrameAliasReleased(0);
+    SX_REQUIRE(metrics.Snapshot(3, 1).aliased_frames == 0);
+
     metrics.Reset();
     const XMemMetricsSnapshot cleared = metrics.Snapshot(0, 0);
     SX_REQUIRE(cleared.page_ops == 0);
     SX_REQUIRE(cleared.bytes_copied_total == 0);
     SX_REQUIRE(cleared.failed_copies_total == 0);
+    SX_REQUIRE(cleared.aliased_frames == 0);
+    SX_REQUIRE(cleared.max_frame_aliases == 0);
+    SX_REQUIRE(cleared.alias_bindings_total == 0);
 }
 
 void TestHeapPlanSelection() {
@@ -1987,7 +2283,9 @@ int main(int argc, char** argv) {
         {"concurrent-copy", TestConcurrentCopyAndClusterRelease},
         {"reserve-hint", TestReserveHintContracts},
         {"identity-allocator", TestIdentityAllocator},
-        {"pfn-bound-once", TestPfnBoundAtMostOnce},
+        {"frame-alias-mapping", TestFrameAliasMapping},
+        {"committed-frame-alias", TestCommittedFrameAliasReleasesOnLastView},
+        {"frame-alias-copy-fallback", TestFrameAliasCopyFallback},
         {"unmap-returns-frames", TestUnmapReturnsCommittedFrames},
         {"decommit-bounds", TestDecommitStaysInsideReservation},
         {"unmap-bounds", TestUnmapStaysInsideReservation},
