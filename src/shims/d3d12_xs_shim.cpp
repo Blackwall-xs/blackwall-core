@@ -3897,8 +3897,10 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
 // one rule covers both caches.
 // Diagnostic: a per-thread tag every instrumented diagnostic line carries, so
 // lines from concurrent compiles can be paired in the trace.
-static std::string DiagTag() {
-    char tag[24];
+// Issue #830: formatted into a fixed per-thread buffer, so reading the tag
+// allocates nothing on a trace path.
+static const char* DiagTag() {
+    static thread_local char tag[24];
     std::snprintf(tag, sizeof(tag), "t%lu", (unsigned long)GetCurrentThreadId());
     return tag;
 }
@@ -11498,6 +11500,19 @@ std::atomic<uint64_t> g_address_srv_created{0};
 std::atomic<uint64_t> g_address_srv_unbacked{0};
 std::atomic<uint64_t> g_address_srv_bad_handle{0};
 
+// Issue #830: host exceptions contained at the guest-call boundary of the
+// pipeline-state creation and pipeline-cache description callbacks, counted
+// once per contained throw and shown on the [STATS] line as hostexc=.
+std::atomic<uint64_t> g_contained_host_exceptions{0};
+
+// Runs one shim callback body inside the guest-call exception boundary defined
+// in blackwall/gdk/xgameruntime_abi.h, against this module's own counter.
+template <typename Body>
+intptr_t RunShimGuestCallBoundary(const char* call_name, Body&& body) noexcept {
+    return blackwall::gdk::RunGuestCallBoundary(call_name, g_contained_host_exceptions,
+                                                std::forward<Body>(body));
+}
+
 bool StatsEnabled() {
     static const bool enabled = []() {
         const char* v = std::getenv("BLACKWALL_STATS");
@@ -11622,6 +11637,13 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(deferred.max_queue_depth));
         }
 #endif
+        // Issue #830: the host exceptions contained at the guest-call boundary,
+        // also present when the count is still zero, so a stats run always says
+        // whether the boundary held.
+        char host_exception_fields[48] = {};
+        blackwall::gdk::FormatContainedHostExceptionStatsField(
+            host_exception_fields, sizeof(host_exception_fields),
+            g_contained_host_exceptions.load(std::memory_order_relaxed));
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         // Issue #748: the console address-view outcomes, cumulative since
         // process start, named on the line instead of a bare null-view note.
@@ -11636,7 +11658,7 @@ void MaybePrintStats(uint64_t frame) {
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
-                     "%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11651,8 +11673,9 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(structural.refused),
                      static_cast<unsigned long long>(srv_addr_created),
                      static_cast<unsigned long long>(srv_addr_unbacked),
-                     static_cast<unsigned long long>(srv_addr_bad_handle), stall_fields,
-                     mip_residency_fields, shadow_slab_fields, deferred_cmd_fields,
+                     static_cast<unsigned long long>(srv_addr_bad_handle),
+                     host_exception_fields, stall_fields, mip_residency_fields,
+                     shadow_slab_fields, deferred_cmd_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -18395,7 +18418,7 @@ bool RepairGraphicsStateLinkage(
     return true;
 }
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
+intptr_t CreateGraphicsPipelineStateBody(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -18648,16 +18671,21 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     }
     if (!twin_built) persist_blob();
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] " << DiagTag()
-                  << " XboxID3D12Device::CreateGraphicsPipelineState("
-                  << "vs=" << desc.VS.BytecodeLength << ", ps=" << desc.PS.BytecodeLength
-                  << ", rtvs=" << desc.NumRenderTargets << ", rtv0=" << desc.RTVFormats[0]
-                  << ", dsv=" << desc.DSVFormat << ", depth=" << desc.DepthStencilState.DepthEnable
-                  << ", cull=" << desc.RasterizerState.CullMode
-                  << ", topo=" << desc.PrimitiveTopologyType
-                  << ", blend0=" << desc.BlendState.RenderTarget[0].BlendEnable
-                  << ") -> 0x"
-                  << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+        // Issue #830: one fixed-buffer snprintf + fputs line through the
+        // non-throwing helper, the same text the trace always printed, with no
+        // std::cerr hex/dec state on the shared error stream.
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr,
+            "[Blackwall][d3d12_xs] %s XboxID3D12Device::CreateGraphicsPipelineState("
+            "vs=%zu, ps=%zu, rtvs=%u, rtv0=%d, dsv=%d, depth=%d, cull=%d, topo=%d, "
+            "blend0=%d) -> 0x%x\n",
+            DiagTag(), desc.VS.BytecodeLength, desc.PS.BytecodeLength, desc.NumRenderTargets,
+            static_cast<int>(desc.RTVFormats[0]), static_cast<int>(desc.DSVFormat),
+            static_cast<int>(desc.DepthStencilState.DepthEnable),
+            static_cast<int>(desc.RasterizerState.CullMode),
+            static_cast<int>(desc.PrimitiveTopologyType),
+            static_cast<int>(desc.BlendState.RenderTarget[0].BlendEnable),
+            static_cast<uint32_t>(hr));
     }
     // i311: the host refusing the guest's own signature with E_INVALIDARG is
     // the console pairing's under-bind; the retry under the twin is shared with
@@ -18702,6 +18730,16 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// Issue #830: the guest-call callback body above runs inside the catch-all
+// host-exception boundary: a host exception is counted, logged as one named
+// line and answered with E_FAIL instead of unwinding across the guest call.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+    return RunShimGuestCallBoundary("CreateGraphicsPipelineState", [&]() -> intptr_t {
+        return CreateGraphicsPipelineStateBody(self, pDesc, riid, ppPso);
+    });
 }
 
 // F8: CreateDerivedPipelineState. The console builds a state from one already
@@ -18965,7 +19003,7 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyAllocateUploadMemory(
 #endif
 }
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
+intptr_t CreateComputePipelineStateBody(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -19065,8 +19103,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
         library.library->native->StorePipeline(library_name.c_str(), pc_pso);
     }
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x"
-                  << std::hex << static_cast<uint32_t>(hr) << std::dec << "\n";
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr,
+            "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x%x\n",
+            static_cast<uint32_t>(hr));
     }
     // i311: the same retry-under-the-twin the graphics state gets, for the
     // compute pairing the console refuses the same way.
@@ -19094,6 +19134,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
 #else
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// Issue #830: the compute creation callback body runs inside the same
+// catch-all host-exception boundary as the graphics one.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+    return RunShimGuestCallBoundary("CreateComputePipelineState", [&]() -> intptr_t {
+        return CreateComputePipelineStateBody(self, pDesc, riid, ppPso);
+    });
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandList(
@@ -21356,9 +21405,11 @@ HRESULT CreateHostPipelineLibrary(ID3D12Device* native_device, std::vector<uint8
         // D3D12_ERROR_ADAPTER_NOT_FOUND, and it covers a corrupt file the same way
         // rather than turning a stale cache into a failed boot.
         if (TraceEnabled()) {
-            std::cerr << "[Blackwall][d3d12_xs] CreatePipelineLibrary(blob=" << blob.size()
-                      << " bytes) -> 0x" << std::hex << static_cast<uint32_t>(hr) << std::dec
-                      << ", rebuilding an empty library\n";
+            blackwall::gdk::LogDeviceCallTraceNoThrow(
+                stderr,
+                "[Blackwall][d3d12_xs] CreatePipelineLibrary(blob=%zu bytes) -> 0x%x, "
+                "rebuilding an empty library\n",
+                blob.size(), static_cast<uint32_t>(hr));
         }
         library = nullptr;
         // The refused bytes are released with the vector, because the library
@@ -21390,7 +21441,7 @@ XboxD3D12PipelineLibraryProxy* WrapHostPipelineLibrary(ID3D12PipelineLibrary* li
 }
 #endif
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
+intptr_t CreatePipelineLibraryBody(
     void* self, uintptr_t pLibraryBlob, uintptr_t BlobLength, uintptr_t ppLibrary) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -21413,9 +21464,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
     ID3D12PipelineLibrary* library = nullptr;
     const HRESULT hr = CreateHostPipelineLibrary(obj->pc_device, blob, &library, nullptr);
     if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePipelineLibrary(blob="
-                  << BlobLength << ") -> 0x" << std::hex << static_cast<uint32_t>(hr)
-                  << std::dec << "\n";
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr, "[Blackwall][d3d12_xs] XboxID3D12Device::CreatePipelineLibrary(blob=%llu) -> "
+                    "0x%x\n",
+            static_cast<unsigned long long>(BlobLength), static_cast<uint32_t>(hr));
     }
     if (FAILED(hr) || !library) return static_cast<intptr_t>(hr);
     *out = WrapHostPipelineLibrary(library, obj->pc_device, std::move(blob));
@@ -21427,6 +21479,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
     (void)ppLibrary;
     return static_cast<intptr_t>(static_cast<int32_t>(0x887A0004u));  // DXGI_ERROR_UNSUPPORTED
 #endif
+}
+
+// Issue #830: the pipeline-cache library creation callback body runs inside the
+// same catch-all host-exception boundary as the pipeline-state creation ones.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
+    void* self, uintptr_t pLibraryBlob, uintptr_t BlobLength, uintptr_t ppLibrary) {
+    return RunShimGuestCallBoundary("CreatePipelineLibrary", [&]() -> intptr_t {
+        return CreatePipelineLibraryBody(self, pLibraryBlob, BlobLength, ppLibrary);
+    });
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
@@ -21678,13 +21739,11 @@ void CacheRefusedBlockTrace(uint32_t record_index, uintptr_t record_handle, uint
     if (bytes == nullptr || s_hex_logged.fetch_add(1, std::memory_order_relaxed) >= 16u) return;
     const size_t dump_bytes = size < 64u ? size : 64u;
     char hex[3 * 16 + 1] = {};
-    char line[256] = {};
-    std::snprintf(line, sizeof(line),
-                  "[Blackwall][d3d12_xs] cache rec#%u @0x%llx block %u (%zu bytes), first %zu "
-                  "bytes:\n",
-                  record_index, static_cast<unsigned long long>(record_handle), block_index, size,
-                  dump_bytes);
-    std::fputs(line, stderr);
+    blackwall::gdk::LogDeviceCallTraceNoThrow(
+        stderr,
+        "[Blackwall][d3d12_xs] cache rec#%u @0x%llx block %u (%zu bytes), first %zu bytes:\n",
+        record_index, static_cast<unsigned long long>(record_handle), block_index, size,
+        dump_bytes);
     for (size_t row = 0; row < dump_bytes; row += 16u) {
         size_t used = 0;
         hex[0] = 0;
@@ -21692,8 +21751,7 @@ void CacheRefusedBlockTrace(uint32_t record_index, uintptr_t record_handle, uint
             used += static_cast<size_t>(std::snprintf(hex + used, sizeof(hex) - used, "%02X ",
                                                       static_cast<const uint8_t*>(bytes)[i]));
         }
-        std::snprintf(line, sizeof(line), "  +0x%02zx %s\n", row, hex);
-        std::fputs(line, stderr);
+        blackwall::gdk::LogDeviceCallTraceNoThrow(stderr, "  +0x%02zx %s\n", row, hex);
     }
     std::fflush(stderr);
 }
@@ -21908,11 +21966,9 @@ void CacheRecordRefused(uint32_t record_index, uintptr_t record_handle, size_t r
     if (s_refusal_lines.fetch_add(1, std::memory_order_relaxed) < 32u) {
         char identity[64] = {};
         CacheRecordIdentity(record_index, record_handle, record_size, identity, sizeof(identity));
-        char line[256] = {};
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] pipeline-cache record %s refused: %s (hr=0x%08x)\n",
-                      identity, reason, hresult);
-        std::fputs(line, stderr);
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr, "[Blackwall][d3d12_xs] pipeline-cache record %s refused: %s (hr=0x%08x)\n",
+            identity, reason, hresult);
         std::fflush(stderr);
     }
     char detail[56] = {};
@@ -22189,7 +22245,7 @@ blackwall::dxil::DxilPassthroughPolicy DxilPassthroughPolicyForRun() {
 std::atomic<uint32_t> g_pso_cache_sig_underbound{0};
 std::atomic<uint32_t> g_pso_cache_sig_coverage{0};
 
-intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
+intptr_t CreatePipelineStateCacheDescBody(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
@@ -22203,21 +22259,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     // many cache records were answered without a line per record.
     const uint32_t seen = g_pso_cache_seen.fetch_add(1, std::memory_order_relaxed) + 1;
     if (TraceEnabled() && (seen % 256u) == 0u) {
-        char line[256];
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-                      "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
-                      "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u\n",
-                      seen, g_pso_cache_created.load(std::memory_order_relaxed),
-                      g_pso_cache_failed.load(std::memory_order_relaxed),
-                      g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed),
-                      g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed),
-                      g_pso_cache_sig_underbound.load(std::memory_order_relaxed),
-                      g_pso_cache_sig_coverage.load(std::memory_order_relaxed));
-        std::fputs(line, stderr);
+        blackwall::gdk::LogDeviceCallTraceNoThrow(
+            stderr,
+            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
+            "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
+            "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u\n",
+            seen, g_pso_cache_created.load(std::memory_order_relaxed),
+            g_pso_cache_failed.load(std::memory_order_relaxed),
+            g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed),
+            g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed),
+            g_pso_cache_sig_underbound.load(std::memory_order_relaxed),
+            g_pso_cache_sig_coverage.load(std::memory_order_relaxed));
     }
     const auto read_q = [pDesc](size_t off) -> uintptr_t {
         uintptr_t v = 0;
@@ -22455,11 +22510,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             } else if (TraceEnabled()) {
                 static std::atomic<uint32_t> s_meta_logged{0};
                 if (s_meta_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    std::cerr << "[Blackwall][d3d12_xs] pipeline-cache block " << i << " ("
-                              << blocks[i].metadata_size
-                              << " bytes) metadata was refused: "
-                              << (decoded.message.empty() ? "unknown reason" : decoded.message.c_str())
-                              << "\n";
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u (%zu bytes) metadata was "
+                        "refused: %s\n",
+                        i, blocks[i].metadata_size,
+                        decoded.message.empty() ? "unknown reason" : decoded.message.c_str());
                 }
                 CacheRefusedBlockDump(seen, pDesc, i, blocks[i].metadata_size,
                                       blocks[i].metadata, "refused-meta", nullptr, 0u);
@@ -22482,15 +22538,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
             }
             static std::atomic<uint32_t> s_logged{0};
             if (TraceEnabled() && s_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-                char line[256];
-                std::snprintf(line, sizeof(line),
-                              "[Blackwall][d3d12_xs] pipeline-cache rec#%u @0x%llx block %u (%zu "
-                              "bytes) %s: %s\n",
-                              seen, static_cast<unsigned long long>(pDesc), i, blocks[i].size,
-                              record_structure ? "record structure block, skipped"
-                                               : "was refused",
-                              st.message.empty() ? "unknown reason" : st.message.c_str());
-                std::fputs(line, stderr);
+                blackwall::gdk::LogDeviceCallTraceNoThrow(
+                    stderr,
+                    "[Blackwall][d3d12_xs] pipeline-cache rec#%u @0x%llx block %u (%zu "
+                    "bytes) %s: %s\n",
+                    seen, static_cast<unsigned long long>(pDesc), i, blocks[i].size,
+                    record_structure ? "record structure block, skipped" : "was refused",
+                    st.message.empty() ? "unknown reason" : st.message.c_str());
             }
             if (TraceEnabled()) {
                 CacheRefusedBlockTrace(seen, pDesc, i, blocks[i].size,
@@ -22557,12 +22611,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     translated[i].pc_bytecode.size());
                 static std::atomic<uint32_t> s_dxil_call_logged{0};
                 if (TraceEnabled() && s_dxil_call_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    char line[288];
-                    std::snprintf(line, sizeof(line),
-                                  "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
-                                  "failed (0x%08x), module passed through\n",
-                                  i, vr.call_hr);
-                    std::fputs(line, stderr);
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
+                        "failed (0x%08x), module passed through\n",
+                        i, vr.call_hr);
                 }
             } else if (outcome == blackwall::dxil::DxilModuleOutcome::kCallFailedRefused) {
                 g_pso_cache_dxil_policy_refused.fetch_add(1, std::memory_order_relaxed);
@@ -22572,12 +22625,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     translated[i].pc_bytecode.size());
                 static std::atomic<uint32_t> s_dxil_policy_logged{0};
                 if (TraceEnabled() && s_dxil_policy_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    char line[288];
-                    std::snprintf(line, sizeof(line),
-                                  "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
-                                  "failed (0x%08x), module refused by pass-through policy\n",
-                                  i, vr.call_hr);
-                    std::fputs(line, stderr);
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u validator call "
+                        "failed (0x%08x), module refused by pass-through policy\n",
+                        i, vr.call_hr);
                 }
                 continue;
             } else if (outcome == blackwall::dxil::DxilModuleOutcome::kJudgedRefusal) {
@@ -22588,12 +22640,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
                     translated[i].pc_bytecode.size());
                 static std::atomic<uint32_t> s_dxil_logged{0};
                 if (TraceEnabled() && s_dxil_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
-                    char line[288];
-                    std::snprintf(line, sizeof(line),
-                                  "[Blackwall][d3d12_xs] pipeline-cache block %u module failed DXIL "
-                                  "validation: %s\n",
-                                  i, vr.error.c_str());
-                    std::fputs(line, stderr);
+                    blackwall::gdk::LogDeviceCallTraceNoThrow(
+                        stderr,
+                        "[Blackwall][d3d12_xs] pipeline-cache block %u module failed DXIL "
+                        "validation: %s\n",
+                        i, vr.error.c_str());
                 }
                 continue;
             }
@@ -22829,6 +22880,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     (void)self; (void)pDesc; (void)riid; (void)ppPso;
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 #endif
+}
+
+// Issue #830: the pipeline-cache description callback body runs inside the
+// same catch-all host-exception boundary as the pipeline-state creation ones.
+intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
+    void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
+    return RunShimGuestCallBoundary("CreatePipelineStateCacheDesc", [&]() -> intptr_t {
+        return CreatePipelineStateCacheDescBody(self, pDesc, riid, ppPso);
+    });
 }
 
 #if defined(_WIN32)
@@ -24339,6 +24399,26 @@ extern "C" BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount() {
 
 extern "C" BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount() {
     g_guarded_graphics_compiles.exchange(0, std::memory_order_relaxed);
+}
+
+// Issue #830: how many host exceptions the guest-call boundary has contained in
+// this process, a reset for a test that starts from a known count, and a probe
+// that runs a caller-supplied step through the same boundary the pipeline-state
+// creation and pipeline-cache description callbacks use. The probe is a test
+// harness entry point (NOT retail Xbox ABI): it injects a throwing step device
+// free, and the callback is handed the step's context and answers intptr_t.
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallContainedHostExceptionCount() {
+    return g_contained_host_exceptions.load(std::memory_order_relaxed);
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetContainedHostExceptionCount() {
+    g_contained_host_exceptions.store(0, std::memory_order_relaxed);
+}
+
+extern "C" BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
+    const char* call_name, intptr_t (*body)(void* context), void* context) {
+    if (body == nullptr) return static_cast<intptr_t>(XGR_E_INVALIDARG);
+    return RunShimGuestCallBoundary(call_name, [&]() -> intptr_t { return body(context); });
 }
 
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the

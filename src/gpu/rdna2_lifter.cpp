@@ -1703,6 +1703,11 @@ Status LiftRdna2ToDxil(
         program.sgprs);
     if (!st.ok()) return st;
 
+    // Issue #840: a join tail inside a natural loop that a branch enters from
+    // the side is copied once per entry arm before the structuring runs, so
+    // every arm owns its own tail rather than sharing one merged tail.
+    (void)DuplicateSideEnteredLoopTails(ir);
+
     // The structuring comes before any lowering: it names the order the blocks
     // are emitted in and refuses a graph the lowering could not follow, so a
     // caller sees a stated reason instead of a module the validator rejects.
@@ -11589,6 +11594,9 @@ Status LiftRdna2ToDxil(
     std::vector<uint32_t> guarded_loop_indices;
     std::vector<size_t> guarded_headers;
     std::map<size_t, dxil::V> loop_counter;
+    // Issue #840: for a loop whose body holds a group barrier the increment is
+    // emitted in the guard block ahead of the body, and this is that value.
+    std::map<size_t, dxil::V> loop_ahead;
     std::map<size_t, std::vector<size_t>> loop_latches;
     // A block whose terminator the guard moved into a continuation: the edge the
     // block used to carry is the continuation's now, so a phi that names the
@@ -11605,6 +11613,18 @@ Status LiftRdna2ToDxil(
     // First the guards, so a header that is also a latch of another loop has
     // already moved its edge when the counters below are wired.
     LiteralCountedLookup literal_counted(ir);
+    auto loop_has_group_barrier = [&](const LoopRegion& loop) {
+        for (size_t b : loop.blocks) {
+            if (b >= ir.blocks.size()) continue;
+            for (const IrInst& inst : ir.blocks[b].insts) {
+                const std::string_view name = inst.machine.name != nullptr
+                                                  ? std::string_view(inst.machine.name)
+                                                  : std::string_view{};
+                if (name == "s_barrier" || name.rfind("ds_gws", 0) == 0) return true;
+            }
+        }
+        return false;
+    };
     for (size_t loop_index = 0; loop_index < control_flow.loops.size(); ++loop_index) {
         const LoopRegion& loop = control_flow.loops[loop_index];
         const size_t header = loop.header;
@@ -11615,6 +11635,34 @@ Status LiftRdna2ToDxil(
         // and no stage-scaled guard is put on it.
         if (literal_counted.Qualifies(loop)) {
             ++loop_literal_exempt;
+            continue;
+        }
+        const size_t hb = dxil_blocks[header];
+        if (loop_has_group_barrier(loop) && block_end[header] == hb &&
+            mod.Terminator(hb).has_value()) {
+            // Issue #840: the loop body holds a group barrier, so the bound
+            // goes in front of the body rather than at the back edge: the
+            // header's body and its own terminator move to a continuation
+            // block, and the header keeps its phis and the edges that enter it
+            // as the guard block.  The increment and the exit test are then
+            // emitted before the first instruction of the body, hence before
+            // any group barrier in it.
+            const size_t body = mod.NewBlock();
+            mod.MoveBody(hb, body);
+            loop_counter[header] = mod.EmitPhi(hb, i32_t);
+            loop_ahead[header] = mod.EmitBin(hb, dxil::Bin::Add, loop_counter[header],
+                                             mod.I32(1u));
+            loop_latches[header] = loop.latches;
+            guarded_headers.push_back(header);
+            const size_t abort_block = mod.NewBlock();
+            mod.Terminate(abort_block, dxil::Term::Ret());
+            const dxil::V within = mod.EmitCmp(hb, dxil::pred::kUltI, loop_counter[header],
+                                              mod.I32(loop_counter_cap));
+            mod.Terminate(hb, dxil::Term::CondBr(within, body, abort_block));
+            moved_terminator[hb] = body;
+            block_end[header] = body;
+            guarded_loop_indices.push_back(static_cast<uint32_t>(loop_index));
+            ++loop_guards;
             continue;
         }
         const size_t base = carried_edge_block(block_end[header]);
@@ -11649,9 +11697,9 @@ Status LiftRdna2ToDxil(
             program.code.empty()
                 ? kLiftCacheFnvOffsetBasis
                 : LiftCacheChecksum(program.code.data(), program.code.size());
-        if (report_sink.Record(program_hash, guarded_loop_indices)) {
+        if (report_sink.Record(program_hash, guarded_loop_indices, loop_literal_exempt)) {
             const std::string line =
-                FormatLoopCapReportLine(program_hash, guarded_loop_indices);
+                FormatLoopCapReportLine(program_hash, guarded_loop_indices, loop_literal_exempt);
             std::lock_guard<std::mutex> lock(report_print_mutex);
             std::fprintf(stderr, "[Blackwall][d3d12_xs] %s\n", line.c_str());
         }
@@ -11664,12 +11712,19 @@ Status LiftRdna2ToDxil(
         std::vector<std::pair<dxil::V, size_t>> incoming;
         incoming.reserve(header_ir.preds.size());
         std::map<size_t, dxil::V> increments;
+        const auto ahead = loop_ahead.find(header);
         for (size_t pred : header_ir.preds) {
             const auto edge = edge_end.find({pred, header});
             const size_t edge_block = carried_edge_block(
                 edge != edge_end.end() ? edge->second : block_end[pred]);
             if (std::find(latches.begin(), latches.end(), pred) == latches.end()) {
                 incoming.emplace_back(mod.I32(0u), edge_block);
+                continue;
+            }
+            if (ahead != loop_ahead.end()) {
+                // The increment was emitted in the guard block ahead of the
+                // body; every back edge carries it.
+                incoming.emplace_back(ahead->second, edge_block);
                 continue;
             }
             auto known = increments.find(edge_block);
