@@ -77,7 +77,7 @@ regions end to end through real hardware.
 
 **Findings (reported, not fixed):**
 
-1. `trig_preop_f64` - fixed (issue #574). The final scale in the
+1. `trig_preop_f64` - lowering fixed (issue #574). The final scale in the
    `v_trig_preop_f64` lowering double-counted the 1023 exponent bias
    (`1023 - 53 - shift` instead of `-53 - shift`), so the executed result was
    the unscaled 53-bit window where the scaled result was expected. The
@@ -313,7 +313,7 @@ the record now carries as unlisted. See
 
 ## Honest limits
 
-- The five findings are logged, not fixed.
+- The three remaining findings (`trig_preop_f64`, `lds_atomics`, `global_atomic`) are logged, not fixed.
 - The findings baseline is a recorded observation of one adapter class, not a
   measurement of another class: a class the baseline does not carry treats
   every finding as new until a reviewed baseline update records it.
