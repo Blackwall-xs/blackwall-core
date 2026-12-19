@@ -709,13 +709,16 @@ void TestChildRunStatePage() {
     SX_REQUIRE(ready.frames_refused == 0);
     SX_REQUIRE(ready.last_present_tick_ms == 0);
 
-    // Presented and refused frames reach the page; a present stamps the tick.
+    // Presented, refused frames and maximum-frames cap stops reach the page;
+    // a present stamps the tick.
     for (int i = 0; i < 3; ++i) blackwall::runtime::ChildRunStateNotePresented();
     blackwall::runtime::ChildRunStateNoteRefused();
+    blackwall::runtime::ChildRunStateNoteFrameCapStop();
     const ChildRunStateSnapshot counts = page.Read();
     SX_REQUIRE(counts.present);
     SX_REQUIRE(counts.frames_presented == 3);
     SX_REQUIRE(counts.frames_refused == 1);
+    SX_REQUIRE(counts.max_frames_stops == 1);
     SX_REQUIRE(counts.last_present_tick_ms > 0);
     SX_REQUIRE(counts.last_present_tick_ms <=
                blackwall::runtime::ChildRunStateSteadyNowMs());
