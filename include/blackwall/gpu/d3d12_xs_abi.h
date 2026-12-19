@@ -598,6 +598,13 @@ typedef struct D3D12XBOX_HEAP_PLACEMENT_STATS {
     uint64_t StreamedRangeCarves;
     uint64_t StreamedRangeFallbacks;
     uint64_t StreamedRangeSlabBytes;
+    // Issue #767: the placed-resource path over an opened XMem heap. A resource
+    // placed over the opened heap is counted once it succeeds, a refusal on
+    // that path is counted when it happens, and a fallback to the existing
+    // copy path is counted each time it is taken.
+    uint64_t OpenedHeapPlacedResources;
+    uint64_t OpenedHeapPlacementRefusals;
+    uint64_t OpenedHeapPlacementFallbacks;
 } D3D12XBOX_HEAP_PLACEMENT_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetHeapPlacementStats(
