@@ -403,3 +403,123 @@ for it, no switch arms it and no default path changes, so no A/B measurement
 applies. `tests/test_streamed_buffer_range_pool.cpp` (`cpu` label) covers
 alignment, reuse, fence-deferred retirement, the overflow and exhaustion
 refusals and teardown through the callbacks.
+
+## Pipeline-cache fixed-function block (issue #831)
+
+The console pipeline-cache record (device slot 57) carries the state the host
+graphics pipeline description needs beyond the stage programs. Before issue
+#831 the shim built every state with the same stand-ins: one render target in
+`R8G8B8A8_UNORM`, a solid no-cull rasterizer with depth clipping, colour writes
+on the first target, depth and stencil off, the default blend and a sample count
+of one. Depth order, back faces, blending and multiple render targets therefore
+rendered wrongly even when the state built.
+
+The record's own fixed-function state rides one of the two lead blocks. A lead
+block whose first word is the fixed-function tag decodes with
+`DecodePipelineCacheFixedFunction` (`include/blackwall/gpu/shader_ir.h`,
+`src/gpu/shader_ir.cpp`) and is applied over the documented defaults by
+`ApplyCacheFixedFunctionState` (`src/shims/d3d12_xs_shim.cpp`). The structural
+shape is checked first by `ValidatePipelineCacheFixedFunctionStructure`
+(`src/gpu/structural_validators.cpp`) under the existing
+`BLACKWALL_STRUCTURAL_POLICY` switch, with the container kind `cache-fx`, so a
+`reject` policy refuses a malformed block before the decoder reads a field.
+The layout is this tree's reading of the block, not a measurement of a title
+binary.
+
+### Word table
+
+All words are little-endian 32-bit values. The block is 416 bytes (`0x1A0`),
+bounded at 1024 bytes, and a block that carries a group must end at or past
+that group's fixed end offset.
+
+| Offset | Field | Meaning |
+|---|---|---|
+| `0x00` | tag | `0x46465742` (`BWFF`); a block without it is not a fixed-function block |
+| `0x04` | size | the block's own byte length, equal to the length the record names |
+| `0x08` | version | 1 |
+| `0x0C` | group mask | bits 0..5 name the rasterizer, depth-stencil, blend, render-target, sample and topology groups; bits 6..31 are reserved and refused |
+| `0x10` | `fill_mode` | `2` wireframe, `3` solid; default solid (`3`) |
+| `0x14` | `cull_mode` | `1` none, `2` front, `3` back; default none (`1`) |
+| `0x18` | `front_counter_clockwise` | boolean |
+| `0x1C` | `depth_clip_enable` | boolean; default on |
+| `0x20` | `multisample_enable` | boolean |
+| `0x24` | `antialiased_line_enable` | boolean |
+| `0x28` | `forced_sample_count` | `1`, `2`, `4`, `8` or `16` |
+| `0x2C` | `conservative_raster` | boolean; on maps to `D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON` |
+| `0x30` | `depth_enable` | boolean; default off |
+| `0x34` | `depth_write_mask` | `1` all (zero is the absent word and keeps the default ZERO) |
+| `0x38` | `depth_func` | comparison function `1..8`; fallback `ALWAYS` (`8`) when depth is enabled |
+| `0x3C` | `stencil_enable` | boolean; default off |
+| `0x40` | `stencil_read_mask` | `1..255`; default 0 |
+| `0x44` | `stencil_write_mask` | `1..255`; default 0 |
+| `0x48` | front stencil fail op | stencil op `1..8`; fallback `KEEP` (`1`) when stencil is enabled |
+| `0x4C` | front stencil depth-fail op | stencil op |
+| `0x50` | front stencil pass op | stencil op |
+| `0x54` | front stencil func | comparison function `1..8`; fallback `ALWAYS` when stencil is enabled |
+| `0x58` | back stencil fail op | stencil op |
+| `0x5C` | back stencil depth-fail op | stencil op |
+| `0x60` | back stencil pass op | stencil op |
+| `0x64` | back stencil func | comparison function |
+| `0x68` | `independent_blend_enable` | boolean; default off |
+| `0x6C + i * 0x20` | blend target `i` (`0..7`) | `+0x00` blend enable, `+0x04` src blend, `+0x08` dest blend, `+0x0C` blend op, `+0x10` src blend alpha, `+0x14` dest blend alpha, `+0x18` blend op alpha, `+0x1C` render-target write mask |
+| `0x16C` | `num_render_targets` | `1..8`; default 1 |
+| `0x170 + i * 4` | render-target format `i` (`0..7`) | DXGI format `1..190`; default `R8G8B8A8_UNORM` (`28`) for target 0 |
+| `0x190` | depth-stencil format | `20`, `40`, `45` or `55` (the four depth formats); default `DXGI_FORMAT_UNKNOWN` (no depth format) |
+| `0x194` | `sample_count` | `1`, `2`, `4`, `8`, `16` or `32`; default 1 |
+| `0x198` | `sample_quality` | must be zero; any stated word is refused and the default 0 stays |
+| `0x19C` | `primitive_topology_type` | `1..4`; default triangle (`3`) |
+
+### Validation, defaults and fallbacks
+
+A word of zero is "not stated": the field keeps the default the shim already
+set for it. A stated word is checked against the host's enum table. A valid word
+replaces the default and counts as one decoded field. A refused word keeps the
+default and counts as one defaulted field; it does not fail the block. When a
+record states an enable and leaves a dependent word unstated or refused, the
+decoder supplies the host-valid fallback so the state the host receives is one
+it accepts: blend factors `ONE` and blend ops `ADD` for an enabled blend target,
+depth function `ALWAYS` for an enabled depth test, stencil ops `KEEP` and
+stencil functions `ALWAYS` for an enabled stencil test. A stated render-target
+count above one whose target formats leave a slot unstated fills that slot with
+`R8G8B8A8_UNORM` and counts it. All other blend factors, ops and functions stay
+zero when their enable is not stated, which is the state before this issue.
+
+A block that fails the header shape, tag, size word, version, reserved group
+bits or group bounds returns `ShaderError` with a named reason and leaves the
+decoded state cleared, so the record keeps every default. The shim logs one
+capped trace line naming the record and the reason, dumps the refused block to
+`BLACKWALL_CACHE_DUMP_DIR` with the role `refused-fixedfn` when that directory
+is set, and still builds the state. A render-target format word is accepted
+when it is a non-zero DXGI format in `1..190`; a word outside that range is
+refused and the slot keeps its default. The depth-stencil slot accepts only the
+four depth formats.
+
+### Counters and harness probe
+
+Per record the shim counts the fields the block decoded and the fields it
+defaulted. The pipeline-cache record trace line carries the record totals as
+`desc_decoded=` and `desc_defaulted=`, and the shim `[STATS]` line carries the
+same cumulative totals as `cachedesc_decoded=` and `cachedesc_defaulted=`
+(`src/shims/d3d12_xs_shim.cpp`). One capped trace line per decoded or refused
+record names the record identity and the field counts. The synthetic harness
+probe `BlackwallGetLastCacheDescFixedFunction`
+(`include/blackwall/gpu/d3d12_xs_abi.h`) returns the fixed-function fields of
+the last description the callback built plus the same record and field counts,
+so a test can assert what reached the host description.
+
+`tests/test_d3d12_xs_cache_decoder.cpp` covers the decoder device-free (all six
+groups, depth test, stencil, cull, fill, blend factors, two render-target
+formats, sample count and topology; refused enum words and the host-valid
+fallbacks; zeroed and garbage blocks; each validator rule) and live on WARP (a
+record whose fixed-function block states those fields builds a state whose
+captured description carries them; a zeroed block and a tag block with a bad
+size word still build with the defaults and increment the defaulted counter; the
+existing record shapes still build and the lifted stage programs still pass
+`dxil.dll`).
+
+Not verified: the block layout is this tree's reading, not measured from a
+title binary; no retail title was run; the decoder does not know a host's
+per-format multisample quality levels, so a non-zero quality word is always
+refused to the standard zero; and a render-target format the host refuses at
+state creation still fails that record's state creation rather than retrying
+with defaults.

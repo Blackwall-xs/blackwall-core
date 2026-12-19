@@ -295,6 +295,58 @@ BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
     void* xbox_device,
     uint64_t* out_hits,
     uint64_t* out_misses);
+// Issue #831: the fixed-function state the pipeline-cache description callback
+// last built into its host graphics description, plus that callback's decoded
+// and defaulted record counters, so a harness can assert that a record's own
+// fixed-function fields reached the description. A synthetic test harness probe
+// (NOT retail Xbox ABI). The enum-valued members carry the host's numeric
+// D3D12_* values, and the blend/format members are indexed by render target.
+// Returns 0 and writes the snapshot, or -1 on a host without a D3D12 device.
+typedef struct D3D12XBOX_CACHE_DESC_FIXED_FUNCTION {
+    uint32_t FillMode;
+    uint32_t CullMode;
+    uint32_t FrontCounterClockwise;
+    uint32_t DepthClipEnable;
+    uint32_t MultisampleEnable;
+    uint32_t AntialiasedLineEnable;
+    uint32_t ForcedSampleCount;
+    uint32_t ConservativeRaster;
+    uint32_t DepthEnable;
+    uint32_t DepthWriteMask;
+    uint32_t DepthFunc;
+    uint32_t StencilEnable;
+    uint32_t StencilReadMask;
+    uint32_t StencilWriteMask;
+    uint32_t FrontFaceStencilFailOp;
+    uint32_t FrontFaceStencilDepthFailOp;
+    uint32_t FrontFaceStencilPassOp;
+    uint32_t FrontFaceStencilFunc;
+    uint32_t BackFaceStencilFailOp;
+    uint32_t BackFaceStencilDepthFailOp;
+    uint32_t BackFaceStencilPassOp;
+    uint32_t BackFaceStencilFunc;
+    uint32_t IndependentBlendEnable;
+    uint32_t BlendEnable[8];
+    uint32_t SrcBlend[8];
+    uint32_t DestBlend[8];
+    uint32_t BlendOp[8];
+    uint32_t SrcBlendAlpha[8];
+    uint32_t DestBlendAlpha[8];
+    uint32_t BlendOpAlpha[8];
+    uint32_t RenderTargetWriteMask[8];
+    uint32_t NumRenderTargets;
+    uint32_t RTVFormats[8];
+    uint32_t DSVFormat;
+    uint32_t SampleCount;
+    uint32_t SampleQuality;
+    uint32_t PrimitiveTopologyType;
+    uint32_t DecodedFields;
+    uint32_t DefaultedFields;
+    uint32_t DecodedRecords;
+    uint32_t DefaultedRecords;
+} D3D12XBOX_CACHE_DESC_FIXED_FUNCTION;
+BLACKWALL_D3D12_API int32_t BlackwallGetLastCacheDescFixedFunction(
+    D3D12XBOX_CACHE_DESC_FIXED_FUNCTION* out_state);
 // Issue #751: the counters of the ray tracing unbuilt-structure policy,
 // process-wide (drops, clears and build generations seen) and a reset that
 // zeroes the counters, the build generation record and the one-time log flag.
