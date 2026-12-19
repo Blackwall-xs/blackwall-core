@@ -109,6 +109,90 @@ class TestRules(unittest.TestCase):
         redacted, _ = redaction_check.redact_text("account_id=2535410000000001\n")
         self.assertEqual(redacted, "account_id=<redacted:account-id>\n")
 
+    def test_whole_value_is_replaced_with_no_tail(self):
+        cases = (
+            ("gamertag=Some Gamertag\n", "gamertag=<redacted:account-id>\n", "account-id"),
+            ("secret=a b c\n", "secret=<redacted:secret-shaped>\n", "secret-shaped"),
+            ("password=abc,def\n", "password=<redacted:secret-shaped>\n", "secret-shaped"),
+            ("api_key=abc;def\n", "api_key=<redacted:secret-shaped>\n", "secret-shaped"),
+            (
+                "Authorization: Bearer abc1234\n",
+                "<redacted:bearer-token>\n",
+                "bearer-token",
+            ),
+            ("Authorization: Basic YWJj\n", "<redacted:bearer-token>\n", "bearer-token"),
+            (
+                "token=Bearer abcdefghijklmno\n",
+                "token=<redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "secret=user@example.invalid\n",
+                "secret=<redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+            (
+                "account_token=abc123\n",
+                "account_token=<redacted:secret-shaped>\n",
+                "secret-shaped",
+            ),
+        )
+        for text, expected, class_name in cases:
+            with self.subTest(text=text):
+                redacted, counts = redaction_check.redact_text(text)
+                self.assertEqual(redacted, expected)
+                classes = redaction_check.class_counts(counts)
+                self.assertEqual(classes[class_name], 1)
+                self.assertEqual(redaction_check.total(counts), 1)
+                self.assertEqual(
+                    redaction_check.total(redaction_check.residual_counts(redacted)), 0
+                )
+
+    def test_rule_order_puts_secret_before_email_and_account_id(self):
+        order = [rule[0] for rule in redaction_check.RULES]
+        self.assertLess(order.index("secret-assignment"), order.index("email-address"))
+        self.assertLess(order.index("secret-assignment"), order.index("account-id-field"))
+        self.assertLess(order.index("bearer-header"), order.index("secret-assignment"))
+        for text, class_name in (
+            ("secret=user@example.invalid\n", "secret-shaped"),
+            ("account_token=abc123\n", "secret-shaped"),
+            ("Authorization: Bearer abc1234\n", "bearer-token"),
+        ):
+            with self.subTest(text=text):
+                redacted, counts = redaction_check.redact_text(text)
+                self.assertEqual(redaction_check.class_counts(counts)[class_name], 1, redacted)
+
+    def test_residual_scan_flags_a_value_tail(self):
+        for text in (
+            "gamertag=<redacted:account-id> Gamertag\n",
+            "Authorization: <redacted:secret-shaped> abc1234\n",
+            "token=<redacted:secret-shaped> abcdefghijklmno\n",
+        ):
+            with self.subTest(text=text):
+                residual = redaction_check.residual_counts(text)
+                self.assertGreater(residual.get("value-tail", 0), 0)
+                self.assertGreater(redaction_check.total(residual), 0)
+
+    def test_run_exits_1_when_a_matched_value_leaves_a_tail(self):
+        original = redaction_check.redact_text
+
+        def leaky(text):
+            redacted, counts = original(text)
+            return redacted.replace(
+                "gamertag=<redacted:account-id>",
+                "gamertag=<redacted:account-id> Gamertag",
+            ), counts
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "leaky.log")
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write("gamertag=Some Gamertag\n")
+            redaction_check.redact_text = leaky
+            try:
+                self.assertEqual(redaction_check.run(path, None, None, 0), 1)
+            finally:
+                redaction_check.redact_text = original
+
     def test_benign_frame_log_lines_unchanged(self):
         text = (
             "frame=0 cpu_us=500 gpu_wait_us=0 gpu_us=1200 present_mode=software "
@@ -234,7 +318,7 @@ class TestFixtureCli(unittest.TestCase):
             entry = manifest["files"][0]
             self.assertEqual(entry["bytes"], 200)
             self.assertTrue(entry["truncated"])
-            self.assertEqual(os.path.getsize(redacted_path), 200)
+            self.assertLessEqual(os.path.getsize(redacted_path), 200)
 
     def test_cli_list_rules_matches_constants(self):
         result = run_tool("--list-rules")
@@ -292,14 +376,15 @@ class TestDocDrift(unittest.TestCase):
                 rows.append(match.group(1))
         self.assertEqual(rows, list(redaction_check.CLASSES))
 
-    def test_rule_ids_in_doc_table_match_checker_rules(self):
+    def test_rule_ids_in_doc_table_match_checker_rules_in_order(self):
         section = self._section("### Redaction classes", "### Never collected")
-        documented = set()
+        documented = []
         for line in section.splitlines():
             match = re.match(r"^\| `([a-z-]+)` \|.*\| (.*) \| `<redacted:", line)
             if match:
-                documented.update(re.findall(r"`([a-z-]+)`", match.group(2)))
-        self.assertEqual(documented, set(redaction_check.RULES_BY_ID))
+                documented.extend(re.findall(r"`([a-z-]+)`", match.group(2)))
+        self.assertEqual(documented, [rule[0] for rule in redaction_check.RULES])
+        self.assertEqual(set(documented), set(redaction_check.RULES_BY_ID))
 
     def test_bundle_layout_caps_match_checker_constants(self):
         section = self._section("### Support bundle layout and caps", "### `blackwall.support-bundle-manifest/1`")

@@ -125,24 +125,28 @@ test; none is a real credential, mailbox, account or user folder.
 
 A matched value is replaced whole with its placeholder: a partial mask (`a***z`)
 never appears. On a `key=value` log line the key and separator stay and the
-value is replaced, so a line still says which field was hidden. Rules run in the
-fixed order of this table, a placeholder never matches a rule, and a second
-pass over redacted text leaves it unchanged.
+whole value is replaced to the end of the line (a closing quote and anything
+after it included), so no tail of a matched value stays behind. Rules run
+in the fixed order of this table, a placeholder never matches a rule, and a
+second pass over redacted text leaves it unchanged.
 
 | Class | What is hidden | Rule ids | Placeholder |
 | :--- | :--- | :--- | :--- |
 | `user-folder` | A drive-letter `Users` path (`<drive>:\Users\<name>`), a rooted `Users` or `home` path (`\Users\<name>`, `/Users/<name>`, `/home/<name>`), or a profile environment reference (`%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%TMP%`). The path root and the folder name go together. | `user-folder-drive-path`, `user-folder-rooted-path`, `user-folder-env-reference` | `<redacted:user-folder>` |
-| `secret-shaped` | Any value under a key whose name carries a credential word (`password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `credential`, `authorization`, `private_key`, `signature`), whether or not the value looks like a credential; and any token with one of the public credential prefixes the checker lists itself (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `AKIA`, `ASIA`, `sk-`, `xoxb-`, `xoxp-`) and a body of 12 or more characters. | `secret-assignment`, `secret-prefix` | `<redacted:secret-shaped>` |
-| `bearer-token` | An `Authorization` bearer or basic header, scheme word and value together, and a JWT-shaped three-part token wherever it appears. | `bearer-header`, `basic-header`, `jwt-token` | `<redacted:bearer-token>` |
+| `bearer-token` | An `Authorization` bearer or basic header of any scheme-word token length, scheme word and value together, and a JWT-shaped three-part token wherever it appears. | `bearer-header`, `basic-header`, `jwt-token` | `<redacted:bearer-token>` |
+| `secret-shaped` | Any value under a key whose name carries a credential word (`password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `credential`, `authorization`, `private_key`, `signature`), whether or not the value looks like a credential, including an `Authorization` value that is not a bearer or basic header; and any token with one of the public credential prefixes the checker lists itself (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `AKIA`, `ASIA`, `sk-`, `xoxb-`, `xoxp-`) and a body of 12 or more characters. | `secret-assignment`, `secret-prefix` | `<redacted:secret-shaped>` |
 | `email` | An email address. | `email-address` | `<redacted:email>` |
 | `account-id` | Any value under a key that names an account, user id, player id, gamertag, XUID or Live id. | `account-id-field` | `<redacted:account-id>` |
 
 **When unsure, hide more.** Any value under a sensitive key is hidden even when
 it reads like ordinary text (`password_hint` or `token`: hide the value). A value
-two rules could match takes the earlier rule in the table. Text a rule cannot
-classify keeps its bytes; the reviewer reads the report first and drops a line
-that still looks personal. The credential prefixes in the table are this
-project's own short list; no external pattern list or regex is included.
+two rules could match takes the earlier rule in the table: an `Authorization`
+bearer or basic header is `bearer-token`, while `secret=user@example.invalid`
+and `account_token=abc123` are `secret-shaped` because the secret rules come
+before the email and account-id rules. Text a rule cannot classify keeps its
+bytes; the reviewer reads the report first and drops a line that still looks
+personal. The credential prefixes in the table are this project's own short
+list; no external pattern list or regex is included.
 
 ### Never collected
 
@@ -207,8 +211,8 @@ so one input always renders byte-identical output:
       "truncated": false,
       "classes_redacted": {
         "user-folder": 2,
-        "secret-shaped": 3,
         "bearer-token": 3,
+        "secret-shaped": 3,
         "email": 1,
         "account-id": 1
       }
@@ -231,7 +235,8 @@ redacted text, `--manifest-out` writes the single-file
 `blackwall.support-bundle-manifest/1` document, and `--max-bytes N` keeps the
 first `N` bytes like the per-file cap (0 keeps the whole file). Exit status is
 `0` when the residual scan finds no class left, `1` if redacted text still
-matches a class (a rule bug, never expected), and `2` on a usage error or an
+matches a class or a redacted key value still carries a tail after its
+placeholder (a rule bug, never expected), and `2` on a usage error or an
 unreadable input. The checker opens no network connection and reads no title or
 package.
 
@@ -245,10 +250,10 @@ class=user-folder rule=user-folder-env-reference count=1
 class=bearer-token rule=bearer-header count=1
 class=bearer-token rule=basic-header count=1
 class=bearer-token rule=jwt-token count=1
-class=email rule=email-address count=1
-class=account-id rule=account-id-field count=1
 class=secret-shaped rule=secret-assignment count=2
 class=secret-shaped rule=secret-prefix count=1
+class=email rule=email-address count=1
+class=account-id rule=account-id-field count=1
 ```
 
 `tests/test_redaction_check.py` (standard library `unittest`, run in the CI

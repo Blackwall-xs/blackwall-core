@@ -14,11 +14,11 @@ The redaction classes, written as our own list:
 
   user-folder   A user's home folder: a drive or rooted Users path, or the
                 Windows profile environment reference.
+  bearer-token  An Authorization bearer or basic header, or a JWT-shaped
+                three-part token anywhere in the line.
   secret-shaped Any value under a key whose name names a credential, and any
                 token carrying one of the public credential prefixes this file
                 lists itself.
-  bearer-token  An Authorization bearer or basic header, or a JWT-shaped
-                three-part token anywhere in the line.
   email         An email address.
   account-id    Any value under a key whose name names an account, user,
                 player, gamertag, XUID or Live id.
@@ -68,8 +68,8 @@ RULES_VERSION = 1
 
 CLASSES = (
     "user-folder",
-    "secret-shaped",
     "bearer-token",
+    "secret-shaped",
     "email",
     "account-id",
 )
@@ -139,11 +139,12 @@ ACCOUNT_KEY_WORDS = (
 )
 
 # A key=value or key: value pair in a log line. The key is a run of name
-# characters; the value is any run without whitespace, comma or semicolon, and
-# never a placeholder this tool already wrote, so a second pass leaves the
-# output alone.
+# characters; the value is the whole remainder of the line (trailing
+# whitespace aside), so no tail of a matched value stays behind. A value that
+# starts with a placeholder this tool already wrote does not match, so a
+# second pass leaves the output alone.
 _KEY_SEPARATOR = r"(\s*[:=]\s*)"
-_VALUE = r"(?!<redacted:)([^\s,;]+)"
+_VALUE = r"(?!<redacted:)[^\r\n]*[^\s\r\n]"
 
 
 def _key_pattern(words):
@@ -184,15 +185,15 @@ RULES = (
     (
         "bearer-header",
         "bearer-token",
-        "an Authorization bearer header is hidden whole, scheme word and token",
-        re.compile(r"(?i)\bAuthorization\s*[:=]\s*Bearer\s+[A-Za-z0-9._~+/=-]{8,}"),
+        "an Authorization bearer header is hidden whole, scheme word and token, of any token length",
+        re.compile(r"(?i)\bAuthorization\s*[:=]\s*Bearer\s+[A-Za-z0-9._~+/=-]+"),
         "whole",
     ),
     (
         "basic-header",
         "bearer-token",
-        "an Authorization basic header is hidden whole, scheme word and value",
-        re.compile(r"(?i)\bAuthorization\s*[:=]\s*Basic\s+[A-Za-z0-9+/]{8,}={0,2}"),
+        "an Authorization basic header is hidden whole, scheme word and value, of any value length",
+        re.compile(r"(?i)\bAuthorization\s*[:=]\s*Basic\s+[A-Za-z0-9+/]+={0,2}"),
         "whole",
     ),
     (
@@ -203,23 +204,9 @@ RULES = (
         "whole",
     ),
     (
-        "email-address",
-        "email",
-        "an email address is hidden whole",
-        re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
-        "whole",
-    ),
-    (
-        "account-id-field",
-        "account-id",
-        "a value under an account, user, player, gamertag or XUID key is hidden",
-        re.compile(_key_pattern(ACCOUNT_KEY_WORDS)),
-        "value",
-    ),
-    (
         "secret-assignment",
         "secret-shaped",
-        "a value under a password, secret, token, key or credential key is hidden",
+        "the whole value under a password, secret, token, key or credential key is hidden",
         re.compile(_key_pattern(SENSITIVE_KEY_WORDS)),
         "value",
     ),
@@ -233,9 +220,41 @@ RULES = (
         ),
         "whole",
     ),
+    (
+        "email-address",
+        "email",
+        "an email address is hidden whole",
+        re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"),
+        "whole",
+    ),
+    (
+        "account-id-field",
+        "account-id",
+        "the whole value under an account, user, player, gamertag or XUID key is hidden",
+        re.compile(_key_pattern(ACCOUNT_KEY_WORDS)),
+        "value",
+    ),
 )
 
 RULES_BY_ID = {rule[0]: rule for rule in RULES}
+
+# A residual scan also fails when a key value that was already replaced still
+# carries a tail after its placeholder, the partial-mask bug a truncated value
+# pattern would leave behind. This rule is a safety net, not a redaction rule.
+_TAIL_PATTERN = re.compile(
+    r"(?i)\b[A-Za-z0-9_.-]*(?:%s)\s*[:=]\s*<redacted:[a-z-]+>[ \t]+\S"
+    % "|".join(
+        re.escape(word) for word in SENSITIVE_KEY_WORDS + ACCOUNT_KEY_WORDS
+    )
+)
+RESIDUAL_TAIL_RULES = (
+    (
+        "value-tail",
+        "secret-shaped",
+        "a redacted key value still carries text after its placeholder",
+        _TAIL_PATTERN,
+    ),
+)
 
 
 def _apply_rule(text, rule):
@@ -270,9 +289,11 @@ def class_counts(rule_counts):
 
 
 def residual_counts(text):
-    """Count every rule hit in text without replacing anything."""
+    """Count every rule hit and every leftover value tail in text."""
     counts = {}
     for rule in RULES:
+        counts[rule[0]] = len(rule[3].findall(text))
+    for rule in RESIDUAL_TAIL_RULES:
         counts[rule[0]] = len(rule[3].findall(text))
     return counts
 
@@ -323,7 +344,7 @@ def format_report(source_name, rule_counts, classes, residual):
                 "class=%s rule=%s count=%d" % (rule[1], rule[0], count)
             )
     if total(residual) > 0:
-        for rule in RULES:
+        for rule in RULES + RESIDUAL_TAIL_RULES:
             count = residual.get(rule[0], 0)
             if count > 0:
                 lines.append("residual class=%s rule=%s count=%d" % (rule[1], rule[0], count))
