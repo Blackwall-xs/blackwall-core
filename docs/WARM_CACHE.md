@@ -101,6 +101,46 @@ One strict summary line is printed on every outcome:
 [prepare-shaders] result=<word> exit=<code> expected=N loaded=N mismatched=N skipped=N warmed=N failed=N
 ```
 
+## In-run preload at device creation
+
+Issue #576. `BLACKWALL_PIPELINE_WARMUP` (exact `1`, off by default) wires the
+recorded pipeline book into device creation. With the switch armed and
+`BLACKWALL_PIPELINE_BOOK` naming a directory, device creation reads the book,
+plans the recorded states (`PlanPipelinePreload`) against the pipeline worker
+pool's bad set, admits them through the same warm-start preload ceiling the
+offline warm-up uses (`BLACKWALL_PRELOAD_CARD_TENTHS`,
+`BLACKWALL_PRELOAD_RAM_FLOOR_MB`) and submits each admitted state to the
+pipeline worker pool (`PipelinePreloadRun::Start`). Each worker reads the
+recorded shader blobs from the book directory, refuses a blob whose digest does
+not match the digest the book recorded for it, holds one compile-job gate slot
+and lifts the blob into the device's lifted-DXIL cache under the book's root
+signature digest as the lift contract. Device creation returns while the
+workers run, so the lift is off the frame critical path; the handle pipeline
+creation paths consult the same cache when the switch is armed, so a state the
+preload lifted is answered from the cache without a second lift.
+
+One line is logged at device creation:
+
+```
+[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom>
+```
+
+`D3D12XboxGetPipelineCacheStats` reports the same counters in the
+`PsoPreloadEntries`, `PsoPreloadUnique`, `PsoPreloadAdmitted`,
+`PsoPreloadSubmitted`, `PsoPreloaded`, `PsoPreloadDeferred`,
+`PsoPreloadRefused`, `PsoPreloadCancelled`, `PsoPreloadAdmittedBytes` and
+`PsoPreloadStopReason` fields, plus the device lift cache's `LiftCacheHits` and
+`LiftCacheMisses`. A state refused by the ceiling or by a bad record is left to
+on-demand loading and never fails the device creation.
+
+Limits: the preload lifts recorded shader modules; it does not build host
+pipeline states at device creation, because the book records shader blobs and
+root signature digests, not the full pipeline description. A host whose widest
+wave is narrower than the lifted module's wave refuses the driver compile of
+that state, as the Gen9 bring-up harness records. The book-to-device identity
+check is the recorded blob digest and the root signature contract digest; the
+book carries no adapter or driver identity.
+
 ## Cache classification of the runner switches
 
 Every runner switch in `docs/ENV_SWITCHES.md` is classified once in

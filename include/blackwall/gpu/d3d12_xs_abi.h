@@ -1109,6 +1109,30 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoColdEvictions;
     uint64_t PsoHostResidentGraphics;
     uint64_t PsoCompilerFaults;
+    // Issue #576: the in-run preload of the recorded pipeline book at device
+    // creation. `PsoPreloaded` counts the recorded states whose lift finished
+    // (or was already held by the pool), `PsoPreloadDeferred` counts the ones
+    // the warm-start ceiling left for on-demand loading, and `PsoPreloadRefused`
+    // counts the ones refused (no recorded blob, remembered bad, a blob that
+    // does not match the book, or a failed lift). `PsoPreloadAdmitted`,
+    // `PsoPreloadSubmitted`, `PsoPreloadCancelled`, `PsoPreloadEntries`,
+    // `PsoPreloadUnique`, `PsoPreloadAdmittedBytes` and
+    // `PsoPreloadStopReason` (a PreloadStopReason value) complete the counter
+    // set, and `LiftCacheHits` and `LiftCacheMisses` are the device lift
+    // cache's own counts, so a frame that reuses a preloaded module shows a hit
+    // and no second miss.
+    uint64_t PsoPreloadEntries;
+    uint64_t PsoPreloadUnique;
+    uint64_t PsoPreloadAdmitted;
+    uint64_t PsoPreloadSubmitted;
+    uint64_t PsoPreloaded;
+    uint64_t PsoPreloadDeferred;
+    uint64_t PsoPreloadRefused;
+    uint64_t PsoPreloadCancelled;
+    uint64_t PsoPreloadAdmittedBytes;
+    uint64_t PsoPreloadStopReason;
+    uint64_t LiftCacheHits;
+    uint64_t LiftCacheMisses;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {

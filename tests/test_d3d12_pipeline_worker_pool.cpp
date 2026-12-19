@@ -852,6 +852,189 @@ void TheBookWarmupKeepsTheCeilingFromItsOptions() {
     SX_REQUIRE(summary.skipped_no_blob == 2u);
 }
 
+// Issue #576: the preload switch is exact "1" and nothing else arms it.
+void TheWarmupSwitchIsExactOne() {
+    SX_REQUIRE(PipelineWarmupFromValue("1"));
+    SX_REQUIRE(!PipelineWarmupFromValue(nullptr));
+    SX_REQUIRE(!PipelineWarmupFromValue(""));
+    SX_REQUIRE(!PipelineWarmupFromValue("0"));
+    SX_REQUIRE(!PipelineWarmupFromValue("true"));
+    SX_REQUIRE(!PipelineWarmupFromValue("on"));
+    SX_REQUIRE(!PipelineWarmupFromValue("10"));
+    SX_REQUIRE(!PipelineWarmupFromValue(" 1"));
+}
+
+// Issue #576: the planner and admission driven with a fake compile sink. It
+// covers the ceiling stop, the refusals (bad key, no recorded blob, a failed
+// compile sink) and the duplicate record, and a second run proves a state the
+// pool already holds is never compiled again.
+void ThePreloadPlansAdmissionAndRefusal() {
+    constexpr uint64_t gib = 1024ull * 1024ull * 1024ull;
+    PipelineWorkerPool pool(2, 100);
+    // A key the pool remembers as bad, so the plan refuses it before the sink.
+    pool.MarkBad(0x7105ull);
+    SX_REQUIRE(pool.IsBad(0x7105ull));
+
+    auto make_entry = [](uint64_t key, uint64_t bytes, bool vs_blob, bool ps_blob) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = bytes;
+        if (vs_blob) entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x5a5aull);
+        if (ps_blob) entry.ps_blob = PipelineBookShaderBlobName(key ^ 0xa5a5ull);
+        return entry;
+    };
+    std::vector<PipelineBookEntry> book;
+    book.push_back(make_entry(0x7101ull, 100, true, true));
+    book.push_back(make_entry(0x7101ull, 100, true, true));  // duplicate key
+    book.push_back(make_entry(0x7102ull, 100, true, false));
+    book.push_back(make_entry(0x7105ull, 100, true, true));  // remembered bad
+    book.push_back(make_entry(0x7103ull, 100, false, false));  // no blob
+    book.push_back(make_entry(0x7104ull, 100, false, true));
+    book.push_back(make_entry(0x7106ull, 200, true, false));
+    book.push_back(make_entry(0x7107ull, 200, true, false));  // over the ceiling
+    book.push_back(make_entry(0x7108ull, 50, true, false));   // latched deferred
+
+    PreloadCeilingLimits limits;
+    PreloadMemoryFacts facts;
+    facts.card_budget_bytes = 1000u;
+    facts.card_used_bytes = 0u;  // 600 bytes of card room at six tenths
+    facts.free_physical_ram_bytes = 8 * gib;
+    facts.commit_headroom_bytes = 8 * gib;
+    WarmStartPreloadCeiling ceiling(limits, facts);
+
+    std::atomic<int> compiled{0};
+    auto run = PipelinePreloadRun::Start(
+        book, pool,
+        [&compiled](const PipelineBookEntry& entry) -> Status {
+            compiled.fetch_add(1);
+            if (entry.key == 0x7104ull) {
+                return Status::Error(StatusCode::ShaderError, "synthetic lift failure");
+            }
+            return Status::Ok();
+        },
+        &ceiling);
+    SX_REQUIRE(run != nullptr);
+    pool.Drain();
+    const PipelinePreloadStats stats = run->Stats();
+    SX_REQUIRE(stats.entries == 9u);
+    SX_REQUIRE(stats.unique == 8u);
+    // 0x7101, 0x7102, 0x7104 and 0x7106 fit under the 600-byte ceiling: 500 bytes.
+    SX_REQUIRE(stats.admitted == 4u);
+    SX_REQUIRE(stats.submitted == 4u);
+    SX_REQUIRE(stats.admitted_bytes == 500u);
+    // One sink call failed, so three preloaded and three refused (the bad key,
+    // the record with no blob and the failed lift).
+    SX_REQUIRE(stats.preloaded == 3u);
+    SX_REQUIRE(stats.refused == 3u);
+    SX_REQUIRE(stats.deferred == 2u);
+    SX_REQUIRE(stats.cancelled == 0u);
+    SX_REQUIRE(stats.preloaded + stats.refused + stats.deferred + stats.cancelled ==
+               stats.unique);
+    SX_REQUIRE(stats.stop == PreloadStopReason::kCardBudget);
+    // The duplicate record never reached the sink, so four calls for eight keys.
+    SX_REQUIRE(compiled.load() == 4);
+    SX_REQUIRE(pool.IsBad(0x7104ull));
+
+    // A second run over the same book with a ceiling that admits nothing
+    // compiles nothing: the three built keys are already done, the failed and
+    // bad keys are refused before the sink, and the remaining states are left
+    // deferred by the ceiling.
+    compiled.store(0);
+    PreloadMemoryFacts tight;
+    tight.card_budget_bytes = 1000u;
+    tight.card_used_bytes = 999u;  // the card budget refuses every new state
+    tight.free_physical_ram_bytes = 8 * gib;
+    tight.commit_headroom_bytes = 8 * gib;
+    WarmStartPreloadCeiling second_ceiling(limits, tight);
+    auto second = PipelinePreloadRun::Start(
+        book, pool,
+        [&compiled](const PipelineBookEntry&) -> Status {
+            compiled.fetch_add(1);
+            return Status::Ok();
+        },
+        &second_ceiling);
+    pool.Drain();
+    const PipelinePreloadStats again = second->Stats();
+    SX_REQUIRE(again.unique == 8u);
+    SX_REQUIRE(again.preloaded == 3u);
+    SX_REQUIRE(again.refused == 3u);
+    SX_REQUIRE(again.deferred == 2u);
+    SX_REQUIRE(again.submitted == 0u);
+    SX_REQUIRE(again.stop == PreloadStopReason::kCardBudget);
+    SX_REQUIRE(compiled.load() == 0);
+}
+
+// Issue #576: a cancellation request stops admission at the next state; the
+// states already planned stay with the pool and nothing is compiled twice.
+void ThePreloadCancelsBeforeAdmission() {
+    PipelineWorkerPool pool(2, 100);
+    std::vector<PipelineBookEntry> book;
+    for (uint32_t i = 0; i < 5; ++i) {
+        PipelineBookEntry entry;
+        entry.key = 0x7200ull + i;
+        entry.kind = "graphics";
+        entry.shader_bytes = 64u;
+        entry.vs_blob = PipelineBookShaderBlobName(entry.key);
+        book.push_back(entry);
+    }
+    // The request arrives after the first state was checked, so one state is
+    // admitted and the remaining four count as cancelled.
+    std::atomic<int> polls{0};
+    std::atomic<int> compiled{0};
+    auto run = PipelinePreloadRun::Start(
+        book, pool,
+        [&compiled](const PipelineBookEntry&) -> Status {
+            compiled.fetch_add(1);
+            return Status::Ok();
+        },
+        nullptr, [&polls]() { return polls.fetch_add(1) > 0; });
+    pool.Drain();
+    const PipelinePreloadStats stats = run->Stats();
+    SX_REQUIRE(stats.unique == 5u);
+    SX_REQUIRE(stats.admitted == 1u);
+    SX_REQUIRE(stats.submitted == 1u);
+    SX_REQUIRE(stats.preloaded == 1u);
+    SX_REQUIRE(stats.cancelled == 4u);
+    SX_REQUIRE(stats.deferred == 0u);
+    SX_REQUIRE(stats.refused == 0u);
+    SX_REQUIRE(stats.stop == PreloadStopReason::kNone);
+    SX_REQUIRE(compiled.load() == 1);
+
+    // Cancel() latches the same request on the run itself.
+    run->Cancel();
+    SX_REQUIRE(run->cancelled());
+
+    // A plan with no ceiling admits every state with a blob.
+    PipelineWorkerPool open_pool(2, 100);
+    const PipelinePreloadPlan open = PlanPipelinePreload(book, open_pool, nullptr);
+    SX_REQUIRE(open.stats.unique == 5u);
+    SX_REQUIRE(open.stats.admitted == 5u);
+    SX_REQUIRE(open.admitted.size() == 5u);
+}
+
+// Issue #576: the book preload helper is an empty run for a directory with no
+// book and does not error when the switch is off or the directory is missing.
+void TheBookPreloadHandlesAMissingBook() {
+    TempDirectory temp("bw-pipeline-preload-empty");
+    PipelineWorkerPool pool(2, 100);
+    std::atomic<int> compiled{0};
+    auto run = StartPipelineBookPreload(
+        temp.path(), pool,
+        [&compiled](const PipelineBookEntry&) -> Status {
+            compiled.fetch_add(1);
+            return Status::Ok();
+        },
+        PreloadMemoryFacts{});
+    SX_REQUIRE(run != nullptr);
+    pool.Drain();
+    const PipelinePreloadStats stats = run->Stats();
+    SX_REQUIRE(stats.entries == 0u);
+    SX_REQUIRE(stats.unique == 0u);
+    SX_REQUIRE(stats.preloaded == 0u);
+    SX_REQUIRE(compiled.load() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -877,6 +1060,10 @@ int main() {
     ThePreloadCeilingStopsAtSixTenthsWithFloors();
     TheWarmupStopsPreloadingAtTheCeiling();
     TheBookWarmupKeepsTheCeilingFromItsOptions();
+    TheWarmupSwitchIsExactOne();
+    ThePreloadPlansAdmissionAndRefusal();
+    ThePreloadCancelsBeforeAdmission();
+    TheBookPreloadHandlesAMissingBook();
     std::cout << "[test_d3d12_pipeline_worker_pool] all checks passed\n";
     return 0;
 }

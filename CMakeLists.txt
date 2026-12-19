@@ -1782,6 +1782,11 @@ blackwall_add_test(test_i585_translator_cache_retirement tests/test_i585_transla
 blackwall_enable_warnings(test_i585_translator_cache_retirement)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
 blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
+# Issue #576: the recorded pipeline book is preloaded at device creation and the
+# synthetic frame on WARP reuses the preloaded state with no duplicate lift and
+# no second driver compile.
+blackwall_add_test(test_pipeline_preload_warp tests/test_pipeline_preload_warp.cpp)
+target_link_libraries(test_pipeline_preload_warp PRIVATE d3d12_xs)
 # Issue #616: the bounded compile dispatcher - the switch, the named refusal, the
 # slot handover and the late answer, over a fake blocking sink.
 blackwall_add_test(test_i616_pipeline_compile_stall tests/test_i616_pipeline_compile_stall.cpp)

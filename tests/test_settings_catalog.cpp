@@ -392,7 +392,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_PIPELINE_COMPILE_JOBS", "uint"},
     {"BLACKWALL_PIPELINE_STALL_MS", "uint"},
     {"BLACKWALL_PIPELINE_WAIT_MS", "uint"},
-    {"BLACKWALL_PIPELINE_WARMUP", "string"},
+    {"BLACKWALL_PIPELINE_WARMUP", "bool"},
     {"BLACKWALL_PIPELINE_WORKERS", "uint"},
     {"BLACKWALL_PIX3_EVENTS", "bool"},
     {"BLACKWALL_PIX3_TIMING", "bool"},

@@ -39,6 +39,26 @@ bool ReadBlob(const std::filesystem::path& path, std::vector<uint8_t>& out) {
 
 }  // namespace
 
+std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
+    const std::string& book_directory,
+    PipelineWorkerPool& pool,
+    const std::function<Status(const PipelineBookEntry&)>& compile,
+    const PreloadMemoryFacts& memory_facts) {
+    // Issue #576: the in-run preload reads the same ceiling switches the
+    // offline warm-up does, so a boot and an offline warm-up stop at the same
+    // place on the same machine.
+    const std::string tenths_name(kPreloadCardTenthsEnvVar);
+    const std::string floor_name(kPreloadRamFloorEnvVar);
+    PreloadCeilingLimits limits;
+    limits.card_tenths = PreloadCardTenthsFromValue(std::getenv(tenths_name.c_str()));
+    limits.ram_floor_bytes = PreloadRamFloorBytesFromValue(std::getenv(floor_name.c_str()));
+    WarmStartPreloadCeiling ceiling(limits, memory_facts);
+    const std::filesystem::path directory(book_directory);
+    const std::vector<PipelineBookEntry> book =
+        ReadPipelineBook((directory / std::string(kPipelineBookFileName)).string());
+    return PipelinePreloadRun::Start(book, pool, compile, &ceiling);
+}
+
 WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     WarmupSummary summary;
     const std::filesystem::path directory(options.book_directory);

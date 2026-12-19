@@ -51,7 +51,13 @@ namespace blackwall::gpu {
 inline constexpr std::string_view kPipelineWaitEnvVar = "BLACKWALL_PIPELINE_WAIT_MS";
 inline constexpr std::string_view kPipelineWorkersEnvVar = "BLACKWALL_PIPELINE_WORKERS";
 inline constexpr std::string_view kPipelineBookEnvVar = "BLACKWALL_PIPELINE_BOOK";
+// Issue #576: the in-run preload switch. Exact "1" arms the preload of the
+// recorded pipeline book at device creation; unset, empty or any other value
+// leaves device creation unchanged.
 inline constexpr std::string_view kPipelineWarmupEnvVar = "BLACKWALL_PIPELINE_WARMUP";
+
+// The switch reader: true only for the exact spelling "1".
+bool PipelineWarmupFromValue(const char* value);
 
 // The wait a run gets without asking: five seconds. The pool is armed by
 // default (i378), so graphics-state creation runs on the pool's workers and not
@@ -447,6 +453,100 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
                                WarmStartPreloadCeiling* ceiling = nullptr);
+
+// ---------------------------------------------------------------------------
+// Issue #576: the in-run preload of recorded pipeline states at device creation
+// ---------------------------------------------------------------------------
+//
+// The pipeline book a previous run left names the states it built and the
+// console shader blobs they came from. A title boot that creates thousands of
+// pipeline states otherwise pays for their lifting on the frame critical path.
+// The preload plans the recorded states, admits them through the same
+// warm-start preload ceiling the offline warm-up uses, and submits each
+// admitted state to the pipeline worker pool so the lifting runs on the pool's
+// workers instead of the title's thread. The device's lifted-DXIL cache is
+// where the preload leaves the module, so the frame's creation of the same
+// state is answered from the cache and the lift is not paid a second time.
+//
+// Nothing here reads a title. The switch and its book directory are the
+// caller's: with the switch off the caller never calls in, so device creation
+// is the one it was.
+
+// What the planner decided about one recorded state.
+enum class PreloadEntryOutcome : uint8_t {
+    kAdmitted = 0,   // admitted by the ceiling and handed to the worker pool
+    kDeferred = 1,   // the preload ceiling stopped the preload at this state
+    kRefused = 2,    // remembered bad, no recorded blob, pool refusal or failed compile
+    kCancelled = 3,  // the cancellation request stopped the preload before it
+};
+
+// The counters one preload reports. `entries` and `unique` describe the book,
+// `admitted` is what the ceiling let through and `submitted` is what the pool
+// accepted; `preloaded`, `deferred`, `refused` and `cancelled` are the outcome
+// of every unique state and add up to `unique` once the workers are done.
+struct PipelinePreloadStats {
+    uint64_t entries = 0;
+    uint64_t unique = 0;
+    uint64_t admitted = 0;
+    uint64_t submitted = 0;
+    uint64_t preloaded = 0;
+    uint64_t deferred = 0;
+    uint64_t refused = 0;
+    uint64_t cancelled = 0;
+    uint64_t admitted_bytes = 0;
+    PreloadStopReason stop = PreloadStopReason::kNone;
+};
+
+// One plan over a book: the counts and the states the ceiling admitted.
+struct PipelinePreloadPlan {
+    PipelinePreloadStats stats;
+    std::vector<PipelineBookEntry> admitted;
+};
+
+// Plans `book` against `pool` and `ceiling` and runs no compile. A duplicate
+// key is planned once; a key the pool already remembers as bad is refused; an
+// entry that names no recorded blob is refused; a key the pool already built
+// in this process counts as preloaded and is not submitted again; `cancelled`
+// is polled before every state and stops the plan when it answers true, with
+// each remaining state counted cancelled; and every remaining state is
+// admitted through `ceiling`, where the first refusal defers that state and
+// every later one to on-demand loading.
+PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
+                                        PipelineWorkerPool& pool,
+                                        WarmStartPreloadCeiling* ceiling,
+                                        const std::function<bool()>& cancelled = {});
+
+// One in-run preload: the plan, the submission of its admitted states to the
+// pool's workers, and the live counters. `Start` never waits for a worker, so
+// device creation returns while the lifts run; a caller that wants the outcome
+// waits on the pool (`Drain`) or polls `Stats()`. The counters are safe to read
+// from any thread while the workers run.
+class PipelinePreloadRun {
+public:
+    PipelinePreloadRun() = default;
+
+    // Plans `book` and submits each admitted state to `pool`. `compile` runs on
+    // a worker thread, once per submitted key; a failed compile is refused and
+    // remembered by the pool. `compile` must outlive the submitted work.
+    static std::shared_ptr<PipelinePreloadRun> Start(
+        const std::vector<PipelineBookEntry>& book,
+        PipelineWorkerPool& pool,
+        const std::function<Status(const PipelineBookEntry&)>& compile,
+        WarmStartPreloadCeiling* ceiling = nullptr,
+        const std::function<bool()>& cancelled = {});
+
+    // Stops the plan at the next state it has not admitted yet. States already
+    // submitted stay with the pool; nothing is taken back.
+    void Cancel();
+    bool cancelled() const;
+
+    // The plan and submission counts plus the live completion counts.
+    PipelinePreloadStats Stats() const;
+
+private:
+    struct Impl;
+    std::shared_ptr<Impl> impl_;
+};
 
 // ---------------------------------------------------------------------------
 // F29: the per-PSO driver blob cache
