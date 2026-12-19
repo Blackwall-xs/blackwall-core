@@ -2173,6 +2173,14 @@ blackwall_enable_warnings(test_rdna2_gpu_conformance)
 blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
 blackwall_enable_warnings(test_conformance_triage)
 set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
+# Issue #572: device-free test for the two atomics conformance reference rules
+# and the single global UAV binding both lowered kernels carry. It pins the
+# rules to hand-computed answers, lifts both programs, checks one binding each,
+# and validates both containers when dxil.dll is present; it passes without
+# dxil.dll and without any adapter.
+blackwall_add_test(test_rdna2_atomics_ref tests/test_rdna2_atomics_ref.cpp)
+blackwall_enable_warnings(test_rdna2_atomics_ref)
+set_tests_properties(test_rdna2_atomics_ref PROPERTIES LABELS "win32;cpu")
 
 # #346: the software RDNA2 compute reference oracle. The clean-room step
 # executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers

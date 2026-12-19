@@ -1742,8 +1742,6 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
             [
                 "cfg_divergence",
-                "global_atomic",
-                "lds_atomics",
                 "trig_preop_f64",
                 "wave_reduce_u32",
             ],
