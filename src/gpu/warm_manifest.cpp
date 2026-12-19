@@ -661,6 +661,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // writes its document at run end; it changes no cached bytes and no
         // cache identity.
         {"BLACKWALL_SAVE_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #849: the second interrupt test point of the save journal,
+        // read at use; it changes no warm-cache identity or cached bytes.
+        {"BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_QUOTA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
@@ -1166,6 +1169,19 @@ std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report) {
     WriteHotsetCoverageFields(writer, report);
     writer.CloseObject();
     return writer.Take();
+}
+
+const std::vector<SyntheticShaderBlob>& SyntheticShaderBlobSet() {
+    // Issue #841: mirrors tests/fixtures/warm-cache/blobs.txt. The keys are
+    // synthetic identities and the bytes are generic fixture text; no binary
+    // and no title data.
+    static const std::vector<SyntheticShaderBlob> kBlobs = {
+        {0x000000000000a001ull, "shader-000000000000a001.bin", "blackwall-fixture-blob-a"},
+        {0x000000000000a002ull, "shader-000000000000a002.bin", "blackwall-fixture-blob-b"},
+        {0x000000000000a003ull, "shader-000000000000a003.bin", "blackwall-fixture-blob-c"},
+        {0x000000000000a004ull, "shader-000000000000a004.bin", "blackwall-fixture-blob-d"},
+    };
+    return kBlobs;
 }
 
 }  // namespace blackwall::gpu

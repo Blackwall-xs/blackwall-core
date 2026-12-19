@@ -1114,16 +1114,25 @@ typedef struct D3D12XBOX_TDR_DIAGNOSTICS {
     // is zero learned nothing, which is the honest state of a run with no removal.
     uint32_t LearnedPixelShaderEntries;
     uint32_t LearnedPixelShadersRecorded;
+    // Issue #837: the removal latch's DRED capture counters. `DredCaptured` is
+    // 1 once the first removal captured, `DredSkippedAlreadyCaptured` counts
+    // later removal reports that found the capture already taken and queried
+    // nothing, and `DredFailed` is 1 when the first capture found no DRED
+    // output to read. A healthy device leaves all three zero.
+    uint32_t DredCaptured;
+    uint32_t DredSkippedAlreadyCaptured;
+    uint32_t DredFailed;
     // Issue #846: the reserved word of the newest ring entry. It holds the host
     // failure code when the newest entry is a refused allocator creation.
     uint32_t LastCommandReserved;
     uint32_t Reserved2;
 } D3D12XBOX_TDR_DIAGNOSTICS;
 
-// What a device's diagnostics hold right now, captured again on this call: the
-// host's removal reason, DRED's own output when the device is removed, and the
-// last commands the ring recorded. A device that is still healthy answers
-// `DeviceRemoved` 0 with the reason `S_OK`.
+// What a device's diagnostics hold: the host's removal reason, the DRED capture
+// the removal latch stored at the first removal report, and the last commands
+// the ring recorded. A read after a removal returns that stored copy and asks
+// DRED nothing again. A device that is still healthy answers `DeviceRemoved` 0
+// with the reason `S_OK`.
 BLACKWALL_D3D12_API int32_t D3D12XboxGetTdrDiagnostics(
     uint64_t device_handle,
     D3D12XBOX_TDR_DIAGNOSTICS* out_diagnostics);

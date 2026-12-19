@@ -72,8 +72,6 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
     std::ostringstream out;
     out << "Blackwall TDR diagnostics\n";
     out << "  device removed: " << (diagnostics.DeviceRemoved ? "yes" : "no") << "\n";
-    out << "  removal reason: " << DeviceRemovalReasonName(diagnostics.DeviceRemovedReason)
-        << " (" << Hex32(static_cast<uint32_t>(diagnostics.DeviceRemovedReason)) << ")\n";
     out << "  DRED supported: " << (diagnostics.DredSupported ? "yes" : "no");
     if (diagnostics.DredSupported) {
         out << " (auto-breadcrumbs "
@@ -137,6 +135,10 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
     if (forensics != nullptr && !forensics->Empty()) {
         out << "\n" << gpu::FormatDredForensics(*forensics) << "\n";
     }
+    // Issue #837: the removal reason is the block's last line, so a reader that
+    // keeps the tail of the formatted snapshot keeps the reason with it.
+    out << "  removal reason: " << DeviceRemovalReasonName(diagnostics.DeviceRemovedReason)
+        << " (" << Hex32(static_cast<uint32_t>(diagnostics.DeviceRemovedReason)) << ")\n";
     std::string text = out.str();
     // One trailing newline is stripped so the caller decides where the block ends.
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) text.pop_back();

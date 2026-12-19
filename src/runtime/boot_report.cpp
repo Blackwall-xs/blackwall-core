@@ -213,6 +213,15 @@ bool BootCodeNamesDeviceLost(uint32_t hresult) noexcept {
            hresult == kDxgiDeviceReset || hresult == kDxgiDriverInternalError;
 }
 
+void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult) {
+    if (report == nullptr || hresult == 0) return;
+    report->device_lost = true;
+    report->device_lost_reason = BootDeviceLostReasonName(static_cast<uint32_t>(hresult));
+    if (report->exit_class == BootExitClass::Clean) {
+        report->exit_class = BootExitClass::HostFault;
+    }
+}
+
 BootSwitches EffectiveBootSwitches(const EmulatorConfig& config,
                                    const BootModeSettings& mode) {
     BootSwitches switches;

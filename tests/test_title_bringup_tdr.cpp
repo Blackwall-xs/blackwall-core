@@ -597,11 +597,17 @@ int TestTdrCapture() {
     D3D12XBOX_TDR_DIAGNOSTICS healthy{};
     SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &healthy), 0);
     SX_CHECK_EQ(healthy.DeviceRemoved, uint32_t{0});
+    // Issue #837: a healthy device captures no DRED output at all.
+    SX_CHECK_EQ(healthy.DredCaptured, uint32_t{0});
+    SX_CHECK_EQ(healthy.DredSkippedAlreadyCaptured, uint32_t{0});
+    SX_CHECK_EQ(healthy.DredFailed, uint32_t{0});
     SX_CHECK(healthy.BreadcrumbsRecorded >= 2);
     SX_CHECK_EQ(healthy.LastCommandKind, uint32_t{D3D12XBOX_COMMAND_KIND_DISPATCH});
     SX_CHECK_EQ(healthy.LastPipelineStateHandle, compute_pso);
 
-    // The removal itself: this device only, through the host's own simulation.
+    // Issue #837: a new removal record for this test, then the removal itself:
+    // this device only, through the host's own simulation.
+    blackwall::gpu::ResetDeviceRemovalState();
     void* native = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native), 0);
     SX_CHECK(native != nullptr);
@@ -612,12 +618,45 @@ int TestTdrCapture() {
     device5->Release();
     host_device->Release();
 
+    // Issue #837: the first removal report comes from a present call with the
+    // debug-print trap unset. It latches the one DRED capture and publishes the
+    // reason process-wide; the diagnostics read after it must return the stored
+    // copy without issuing a second DRED query.
+    D3D12XBOX_PRESENT_PLANE_PARAMETERS removed_present{};
+    SX_CHECK_EQ(D3D12XboxPresentX(device, &removed_present),
+                static_cast<int32_t>(0x887A0005u));
+    blackwall::gpu::DeviceRemovalStateFixed published_removal;
+    blackwall::gpu::ReadDeviceRemovalStateFixed(&published_removal);
+    SX_CHECK(published_removal.readable);
+    SX_CHECK(published_removal.removed);
+    SX_CHECK_EQ(published_removal.hresult, static_cast<int32_t>(0x887A0005u));
+
     D3D12XBOX_TDR_DIAGNOSTICS removed{};
     SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &removed), 0);
     SX_CHECK_EQ(removed.DeviceRemoved, uint32_t{1});
     SX_CHECK_EQ(removed.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
     SX_CHECK(removed.BreadcrumbsRecorded >= 2);
     SX_CHECK_EQ(removed.LastCommandKind, uint32_t{D3D12XBOX_COMMAND_KIND_DISPATCH});
+    // One DRED capture, one skipped later report, and the stored capture is what
+    // the second diagnostics read returns.
+    SX_CHECK_EQ(removed.DredSkippedAlreadyCaptured, uint32_t{1});
+    if (removed.DredSupported) {
+        SX_CHECK_EQ(removed.DredCaptured, uint32_t{1});
+        SX_CHECK_EQ(removed.DredFailed, uint32_t{0});
+    } else {
+        SX_CHECK_EQ(removed.DredCaptured, uint32_t{0});
+        SX_CHECK_EQ(removed.DredFailed, uint32_t{1});
+    }
+    D3D12XBOX_TDR_DIAGNOSTICS stored_again{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(device, &stored_again), 0);
+    SX_CHECK_EQ(stored_again.DeviceRemoved, uint32_t{1});
+    SX_CHECK_EQ(stored_again.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(stored_again.DredCaptured, removed.DredCaptured);
+    SX_CHECK_EQ(stored_again.DredFailed, removed.DredFailed);
+    SX_CHECK_EQ(stored_again.DredSkippedAlreadyCaptured, uint32_t{2});
+    SX_CHECK_EQ(stored_again.DredAutoBreadcrumbNodes, removed.DredAutoBreadcrumbNodes);
+    SX_CHECK_EQ(stored_again.DredPageFaultAddress, removed.DredPageFaultAddress);
+    SX_CHECK_EQ(stored_again.DredDeviceState, removed.DredDeviceState);
     std::cout << "[test_title_bringup_tdr] the removed device reports "
               << blackwall::runtime::DeviceRemovalReasonName(removed.DeviceRemovedReason)
               << ", " << removed.BreadcrumbsRecorded << " breadcrumbs, DRED "
@@ -688,6 +727,12 @@ int TestTdrCapture() {
     SX_CHECK(summary.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos);
     SX_CHECK(summary.find("dispatch") != std::string::npos);
     SX_CHECK(summary.find("create-command-allocator-refused") != std::string::npos);
+    // Issue #837: the removal reason is the formatted block's last line.
+    const size_t last_newline = summary.rfind('\n');
+    SX_CHECK(last_newline != std::string::npos);
+    const std::string last_line = summary.substr(last_newline + 1);
+    SX_CHECK(last_line.find("removal reason:") != std::string::npos);
+    SX_CHECK(last_line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos);
     // A buffer one byte short is truncated and still terminated.
     char short_text[8] = {};
     SX_CHECK_EQ(D3D12XboxFormatTdrDiagnostics(device, short_text, sizeof(short_text)), needed);
@@ -1011,6 +1056,41 @@ int TestDredForensics() {
         blackwall::gpu::ReadDredCaptureStateFixed(&read_back);
         SX_CHECK(read_back.readable);
         SX_CHECK(read_back.capture_requested);
+    }
+
+    // Issue #837: the removal state publication keeps the first reason and
+    // resets cleanly for a new boot.
+    {
+        blackwall::gpu::ResetDeviceRemovalState();
+        blackwall::gpu::DeviceRemovalStateFixed removal;
+        blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+        SX_CHECK(removal.readable);
+        SX_CHECK(!removal.removed);
+        SX_CHECK_EQ(removal.hresult, int32_t{0});
+        blackwall::gpu::PublishDeviceRemoval(static_cast<int32_t>(0x887A0005u));
+        blackwall::gpu::PublishDeviceRemoval(static_cast<int32_t>(0x887A0006u));
+        blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+        SX_CHECK(removal.readable);
+        SX_CHECK(removal.removed);
+        SX_CHECK_EQ(removal.hresult, static_cast<int32_t>(0x887A0005u));
+        blackwall::gpu::ResetDeviceRemovalState();
+        blackwall::gpu::ReadDeviceRemovalStateFixed(&removal);
+        SX_CHECK(!removal.removed);
+        SX_CHECK_EQ(removal.hresult, int32_t{0});
+    }
+
+    // Issue #837: the formatted snapshot ends with the removal reason line.
+    {
+        D3D12XBOX_TDR_DIAGNOSTICS tail_diagnostics{};
+        tail_diagnostics.DeviceRemoved = 1;
+        tail_diagnostics.DeviceRemovedReason = static_cast<int32_t>(0x887A0005u);
+        const std::string snapshot =
+            blackwall::runtime::FormatTdrSnapshot(tail_diagnostics, nullptr, 0, nullptr);
+        const size_t last_newline = snapshot.rfind('\n');
+        SX_CHECK(last_newline != std::string::npos);
+        const std::string last_line = snapshot.substr(last_newline + 1);
+        SX_CHECK(last_line.find("removal reason:") != std::string::npos);
+        SX_CHECK(last_line.find("DXGI_ERROR_DEVICE_REMOVED") != std::string::npos);
     }
 
     std::cout << "[test_title_bringup_tdr] F49 DRED forensics: "
