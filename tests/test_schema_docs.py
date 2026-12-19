@@ -23,7 +23,9 @@ tools/ only (tests and docs are not emitters) for:
 and, for the frame-log text records, the header prefix and version constants
 kFrameLogHeaderPrefix, kFrameLogVersion and kFrameLogSessionMetadataVersion.
 A tag without a major version (blackwall-frame-log-compare) is not a
-versioned schema tag and is not matched.
+versioned schema tag and is not matched. A versioned-looking literal that is
+not a document tag is listed in NON_SCHEMA_LITERALS with its reason, so the
+grep list still fails on any new unclassified versioned literal.
 
 Standard library only: unittest, json, re and pathlib. No tracked file is
 mutated. The compatibility-matrix row is checked against the tool's own
@@ -56,6 +58,12 @@ SCHEMA_GREPS = (
 PYTHON_CONSTANT_FLAGS = re.MULTILINE
 
 VERSIONED_TAG = re.compile(r"blackwall[.-][a-z0-9._-]+(?:/[0-9]+|\.v[0-9]+)\Z")
+# Versioned-looking literals the grep list finds that are not document schema
+# tags. Each one states why; adding a new one here is a reviewed decision.
+NON_SCHEMA_LITERALS = {
+    "blackwall.warm.identity/1":
+        "format string folded into the FNV-1a warm cache identity digest, not a document",
+}
 # The frame-log text records state their version in the header line and in the
 # session metadata schema= token rather than in a JSON schema member.
 FRAME_LOG_TAG = re.compile(r"blackwall-frame-log(?: v[0-9]+| session schema=[0-9]+)\Z")
@@ -411,11 +419,14 @@ def validate_source_grep(found, emitters):
         else:
             declared.add(tag)
     for tag in sorted(found):
-        if tag not in declared:
+        if tag not in declared and tag not in NON_SCHEMA_LITERALS:
             errors.append("source emits %s with no emitter declaration" % tag)
     for tag in sorted(declared):
         if tag not in found:
             errors.append("declared %s was not found by the recorded grep list" % tag)
+    for tag in sorted(NON_SCHEMA_LITERALS):
+        if tag not in found:
+            errors.append("excluded literal %s is no longer in the source tree" % tag)
     return errors
 
 
@@ -508,7 +519,8 @@ class RelatedSchemaDocDriftTest(unittest.TestCase):
     def test_every_versioned_tag_in_source_has_a_row(self):
         found = harvest_source_tags()
         self.assertEqual(validate_source_grep(found, EMITTERS), [])
-        self.assertEqual(sorted(self.rows_by_tag), sorted(found))
+        document_tags = found.keys() - NON_SCHEMA_LITERALS.keys()
+        self.assertEqual(sorted(self.rows_by_tag), sorted(document_tags))
 
     def test_grep_list_matches_the_versioned_tag_shape(self):
         found = harvest_source_tags()
@@ -516,6 +528,9 @@ class RelatedSchemaDocDriftTest(unittest.TestCase):
         self.assertIn("blackwall.crash-evidence/1", found)
         # An unversioned tag is not a versioned schema tag and stays out.
         self.assertNotIn("blackwall-frame-log-compare", found)
+        # A versioned identity format string is found and explicitly excluded.
+        self.assertIn("blackwall.warm.identity/1", found)
+        self.assertIn("blackwall.warm.identity/1", NON_SCHEMA_LITERALS)
         for tag in found:
             self.assertTrue(is_versioned_tag(tag), tag)
 
