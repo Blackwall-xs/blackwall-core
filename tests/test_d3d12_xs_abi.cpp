@@ -101,6 +101,7 @@ constexpr int kDevCreateCommittedResource2 = 70;
 constexpr int kDevCreatePlacedResource1 = 71;
 constexpr int kDevCreatePlacedResource2 = 72;
 constexpr int kDevCheckFeatureSupport = 13;
+constexpr int kDevSetResidencyPriority = 45;
 constexpr int kDevSuspendX = 84;
 constexpr int kDevResumeX = 85;
 
@@ -848,6 +849,210 @@ int RunOutOfLineHeaderLive() {
     return 0;
 }
 
+// Issue #578: one clear and readback frame on a fresh allocator and list, used
+// twice by the WARP forwarding probe so the pixel bytes before and after the
+// SetResidencyPriority call can be compared. Returns 0 on success.
+int RunClearReadbackFrame(void* device, void* queue, void* fence, void* target, uintptr_t rtv,
+                          void* readback, uint64_t fence_value,
+                          D3D12_RESOURCE_STATES before_state,
+                          std::vector<uint8_t>* out_pixels) {
+    void* allocator = nullptr;
+    if (CallSlot(device, kDevCreateCommandAllocator, uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                 static_cast<void*>(nullptr), &allocator) != 0 || !allocator) {
+        return 1;
+    }
+    void* list = nullptr;
+    if (CallSlot(device, kDevCreateCommandList, uintptr_t{0},
+                 uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, allocator,
+                 static_cast<void*>(nullptr), static_cast<void*>(nullptr), &list) != 0 || !list) {
+        return 1;
+    }
+    if (before_state != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = static_cast<ID3D12Resource*>(target);
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = before_state;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (CallSlot(list, kF43ListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0}) != 0) {
+            return 1;
+        }
+    }
+    const float clear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    CallSlot(list, kF43ListClearRenderTargetView, rtv, clear, uintptr_t{0},
+             static_cast<void*>(nullptr));
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = static_cast<ID3D12Resource*>(target);
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if (CallSlot(list, kF43ListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0}) != 0) {
+        return 1;
+    }
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = static_cast<ID3D12Resource*>(readback);
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    dst.PlacedFootprint.Footprint.Width = kF43Width;
+    dst.PlacedFootprint.Footprint.Height = kF43Height;
+    dst.PlacedFootprint.Footprint.Depth = 1;
+    dst.PlacedFootprint.Footprint.RowPitch = kF43Width * 4u;
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = static_cast<ID3D12Resource*>(target);
+    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    src.SubresourceIndex = 0;
+    if (CallSlot(list, kF43ListCopyTextureRegion, &dst, uintptr_t{0}, uintptr_t{0},
+                 uintptr_t{0}, &src, static_cast<void*>(nullptr)) != 0) {
+        return 1;
+    }
+    if (CallSlot(list, kF43ListClose) != 0) return 1;
+    void* lists[] = {list};
+    if (CallSlot(queue, kF43QueueExecuteCommandLists, uintptr_t{1}, lists, uintptr_t{0}) != 0) {
+        return 1;
+    }
+    if (CallSlot(queue, kF43QueueSignal, fence, fence_value, uintptr_t{0}) != 0) return 1;
+    int spins = 0;
+    while (static_cast<uint64_t>(CallSlot(fence, kF43FenceGetCompletedValue)) < fence_value &&
+           spins < 20000) {
+        Sleep(1);
+        ++spins;
+    }
+    if (spins >= 20000) return 1;
+    const uint64_t readback_bytes = static_cast<uint64_t>(kF43Width) * kF43Height * 4u;
+    void* mapped = nullptr;
+    D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_bytes)};
+    if (CallSlot(readback, kF43ResMap, uintptr_t{0}, &read_range, &mapped) != 0 || !mapped) {
+        return 1;
+    }
+    const auto* pixels = static_cast<const uint8_t*>(mapped);
+    out_pixels->assign(pixels, pixels + readback_bytes);
+    D3D12_RANGE no_write{0, 0};
+    if (CallSlot(readback, kF43ResUnmap, uintptr_t{0}, &no_write) != 0) return 1;
+    ReleaseGuest(list);
+    ReleaseGuest(allocator);
+    return 0;
+}
+
+// Issue #578: SetResidencyPriority forwarding on a WARP title device. The
+// class B switch is armed for this probe only. Invalid calls are refused with
+// E_INVALIDARG and counted, a supported priority is forwarded to the host
+// resource and recorded, and a clear and readback recorded before and after the
+// call produces byte-identical pixels.
+int RunResidencyPriorityWarpProbe() {
+    const char* previous_real = std::getenv("BLACKWALL_REAL_TITLE");
+    const std::string saved_real = previous_real ? previous_real : "";
+    const char* previous_policy = std::getenv("BLACKWALL_RESIDENCY_PRIORITY_POLICY");
+    const std::string saved_policy = previous_policy ? previous_policy : "";
+    _putenv_s("BLACKWALL_REAL_TITLE", "1");
+    _putenv_s("BLACKWALL_RESIDENCY_PRIORITY_POLICY", "1");
+    SX_CHECK_EQ(D3D12XboxResetResidencyPriorityStats(), 0);
+
+    void* device = nullptr;
+    ASSERT_OK((CreateParityDevice(0x20001u, &device)));
+    D3D12XBOX_RESIDENCY_PRIORITY_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetResidencyPriorityStats(&stats), 0);
+    SX_CHECK_EQ(stats.Applied, uint64_t{0});
+
+    void* null_objects[] = {nullptr};
+    uint32_t normal_word = static_cast<uint32_t>(D3D12_RESIDENCY_PRIORITY_NORMAL);
+    SX_CHECK_EQ(CallSlot(device, kDevSetResidencyPriority, uintptr_t{1}, null_objects,
+                         &normal_word), kInvalidArg);
+    SX_CHECK_EQ(CallSlot(device, kDevSetResidencyPriority, uintptr_t{0},
+                         static_cast<void*>(nullptr), static_cast<void*>(nullptr)),
+                kInvalidArg);
+    SX_CHECK_EQ(D3D12XboxGetResidencyPriorityStats(&stats), 0);
+    SX_CHECK_EQ(stats.Refused, uint64_t{2});
+    SX_CHECK_EQ(stats.Requests, uint64_t{0});
+
+    D3D12_RESOURCE_DESC target_desc{};
+    target_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    target_desc.Width = kF43Width;
+    target_desc.Height = kF43Height;
+    target_desc.DepthOrArraySize = 1;
+    target_desc.MipLevels = 1;
+    target_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    target_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    target_desc.SampleDesc.Count = 1;
+    D3D12_HEAP_PROPERTIES target_props{};
+    target_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    void* target = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommittedResource, &target_props, uintptr_t{0},
+                        &target_desc, uintptr_t{D3D12_RESOURCE_STATE_RENDER_TARGET},
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &target)));
+    D3D12_DESCRIPTOR_HEAP_DESC rtv_heap_desc{};
+    rtv_heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    rtv_heap_desc.NumDescriptors = 1;
+    void* rtv_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &rtv_heap_desc,
+                        static_cast<void*>(nullptr), &rtv_heap)));
+    const uintptr_t rtv = static_cast<uintptr_t>(CallSlot(rtv_heap, kF43HeapCpuStart));
+    ASSERT_OK((CallSlot(device, kDevCreateRenderTargetView, target, static_cast<void*>(nullptr),
+                        rtv)));
+    const uint64_t readback_bytes = static_cast<uint64_t>(kF43Width) * kF43Height * 4u;
+    void* readback = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_READBACK, readback_bytes,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+    SX_CHECK(readback != nullptr);
+
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandQueue, &queue_desc,
+                        static_cast<void*>(nullptr), &queue)));
+    void* fence = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                        static_cast<void*>(nullptr), &fence)));
+
+    SX_CHECK_EQ(D3D12XboxGetResidencyPriorityStats(&stats), 0);
+    SX_CHECK(stats.Applied >= 2u);
+    SX_CHECK(stats.AppliedRenderTarget >= 1u);
+    SX_CHECK_EQ(stats.HostFailures, uint64_t{0});
+
+    std::vector<uint8_t> before;
+    SX_CHECK_EQ(RunClearReadbackFrame(device, queue, fence, target, rtv, readback, 1u,
+                                      D3D12_RESOURCE_STATE_RENDER_TARGET, &before), 0);
+
+    void* request_objects[] = {target};
+    uint32_t bad_word = 0x12345678u;
+    SX_CHECK_EQ(CallSlot(device, kDevSetResidencyPriority, uintptr_t{1}, request_objects,
+                         &bad_word), kInvalidArg);
+    SX_CHECK_EQ(D3D12XboxGetResidencyPriorityStats(&stats), 0);
+    SX_CHECK_EQ(stats.Refused, uint64_t{3});
+    SX_CHECK_EQ(stats.Requests, uint64_t{0});
+
+    uint32_t maximum_word = static_cast<uint32_t>(D3D12_RESIDENCY_PRIORITY_MAXIMUM);
+    ASSERT_OK((CallSlot(device, kDevSetResidencyPriority, uintptr_t{1}, request_objects,
+                        &maximum_word)));
+    SX_CHECK_EQ(D3D12XboxGetResidencyPriorityStats(&stats), 0);
+    SX_CHECK_EQ(stats.Requests, uint64_t{1});
+    SX_CHECK_EQ(stats.HostFailures, uint64_t{0});
+    SX_CHECK(stats.Applied >= 3u);
+    SX_CHECK(stats.AppliedRenderTarget >= 2u);
+
+    std::vector<uint8_t> after;
+    SX_CHECK_EQ(RunClearReadbackFrame(device, queue, fence, target, rtv, readback, 2u,
+                                      D3D12_RESOURCE_STATE_COPY_SOURCE, &after), 0);
+    SX_CHECK_EQ(before.size(), static_cast<size_t>(readback_bytes));
+    SX_CHECK(before == after);
+    const size_t centre = ((size_t{kF43Height} / 2) * kF43Width + kF43Width / 2) * 4;
+    SX_CHECK(std::abs(static_cast<int>(after[centre + 0]) - 64) <= 2);
+    SX_CHECK(std::abs(static_cast<int>(after[centre + 1]) - 128) <= 2);
+    SX_CHECK(std::abs(static_cast<int>(after[centre + 2]) - 191) <= 2);
+    SX_CHECK_EQ(after[centre + 3], uint8_t{255});
+
+    ReleaseGuest(readback);
+    ReleaseGuest(rtv_heap);
+    ReleaseGuest(target);
+    ReleaseGuest(fence);
+    ReleaseGuest(queue);
+    ReleaseGuest(device);
+    _putenv_s("BLACKWALL_RESIDENCY_PRIORITY_POLICY", saved_policy.c_str());
+    _putenv_s("BLACKWALL_REAL_TITLE", saved_real.c_str());
+    std::cout << "[test_d3d12_xs_abi] #578: SetResidencyPriority forwarded on WARP and the "
+                 "clear output is byte-identical before and after\n";
+    return 0;
+}
+
 }  // namespace
 #endif  // _WIN32
 
@@ -1431,6 +1636,7 @@ int main() {
     // the live proxies a title is handed.
     if (CheckOutOfLineHeaderContract() != 0) return 1;
     if (RunOutOfLineHeaderLive() != 0) return 1;
+    if (RunResidencyPriorityWarpProbe() != 0) return 1;
 #endif
 
     std::cout << "[PASS] test_d3d12_xs_abi (adapter=" << rt_caps.AdapterName

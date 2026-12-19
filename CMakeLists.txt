@@ -172,6 +172,7 @@ add_library(blackwall_core STATIC
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
     src/gpu/mip_residency_guard.cpp
+    src/gpu/residency_policy.cpp
     src/gpu/placed_shadow_slab_allocator.cpp
     src/gpu/texture_stream_pressure.cpp
     src/gpu/texture_pressure_wiring.cpp
@@ -1219,6 +1220,13 @@ blackwall_enable_warnings(test_placed_shadow_slab_allocator)
 blackwall_add_test(test_mip_residency_guard tests/test_mip_residency_guard.cpp)
 set_tests_properties(test_mip_residency_guard PROPERTIES LABELS "win32;cpu")
 blackwall_enable_warnings(test_mip_residency_guard)
+# Issue #578: the card-memory residency priority policy (class mapping, recorded
+# requested and applied priority, invalid input and the budget pressure decision
+# that protects the frame working set). Device-free and portable, so cpu lane.
+blackwall_add_test(test_i578_residency_policy tests/test_i578_residency_policy.cpp)
+set_tests_properties(test_i578_residency_policy PROPERTIES LABELS "win32;cpu")
+blackwall_enable_warnings(test_i578_residency_policy)
+blackwall_enable_warnings_for_source(src/gpu/residency_policy.cpp)
 # Issue #685: the streamed buffer range pool over abstract slab handles, with
 # first-fit coalescing, fence-deferred retirement and fail-closed allocation.
 # Device-free and deterministic, so it runs in the cpu lane.

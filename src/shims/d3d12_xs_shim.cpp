@@ -51,6 +51,7 @@
 #include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/mip_dedup.h"
 #include "blackwall/gpu/mip_residency_guard.h"
+#include "blackwall/gpu/residency_policy.h"
 #include "blackwall/gpu/texture_pressure_wiring.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_stall.h"
@@ -128,6 +129,181 @@ struct ChildRunStateModuleReady {
 
 // The console-to-PC decisions of docs/D3D12X_TRANSLATION.md, by short name.
 namespace d3d12x = blackwall::gpu::d3d12x;
+
+#if defined(_WIN32)
+// Issue #578: the process-wide card-memory residency priority policy state.
+// The policy itself is the device-free ResidencyPriorityPolicy; this wiring
+// keeps the host pageable each tracked resource proxy maps to, so a creation,
+// a title SetResidencyPriority request and a frame boundary can forward the
+// priority to the host object. One mutex guards the policy and the table, and
+// is held across the host call so a concurrent release cannot free a pageable
+// that is being forwarded.
+struct ResidencyPolicyPageable {
+    ID3D12Device* device = nullptr;
+    ID3D12Pageable* pageable = nullptr;
+};
+
+struct ResidencyPolicyState {
+    std::mutex mutex;
+    blackwall::gpu::ResidencyPriorityPolicy policy;
+    std::unordered_map<uint64_t, ResidencyPolicyPageable> pageables;
+};
+
+ResidencyPolicyState& SharedResidencyPolicyState() {
+    static ResidencyPolicyState* state = new ResidencyPolicyState();
+    return *state;
+}
+
+// ID3D12Device1 carries SetResidencyPriority; a host device that does not
+// expose it answers E_NOINTERFACE, which the policy counts as a host failure.
+HRESULT ForwardResidencyPriority(ID3D12Device* device, UINT count,
+                                 ID3D12Pageable* const* objects,
+                                 const D3D12_RESIDENCY_PRIORITY* priorities) {
+    if (!device) return E_INVALIDARG;
+    ID3D12Device1* device1 = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12Device1),
+                                      reinterpret_cast<void**>(&device1))) ||
+        !device1) {
+        return E_NOINTERFACE;
+    }
+    const HRESULT hr = device1->SetResidencyPriority(count, objects, priorities);
+    device1->Release();
+    return hr;
+}
+
+bool ResidencyPolicyArmed() {
+    return blackwall::gpu::ResidencyPriorityPolicyEnabled();
+}
+
+uint64_t ResidencyPolicyIdFor(void* object) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(object));
+}
+
+uint64_t ResidencyPolicyBytesForDesc(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc) {
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return desc.Width;
+    if (!device) return 0;
+    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (info.SizeInBytes == ~0ull) return 0;
+    return info.SizeInBytes;
+}
+
+void RegisterResidencyPolicyObject(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                   blackwall::gpu::ResidencyResourceClass resource_class,
+                                   uint64_t bytes) {
+    if (!ResidencyPolicyArmed() || !object || !device || !pageable) return;
+    auto& state = SharedResidencyPolicyState();
+    const uint64_t id = ResidencyPolicyIdFor(object);
+    blackwall::gpu::ResidencyPriority applied =
+        blackwall::gpu::PriorityForClass(resource_class);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.policy.RegisterResource(id, resource_class, bytes);
+        blackwall::gpu::ResidencyResourceRecord record;
+        if (state.policy.GetResource(id, &record)) {
+            applied = record.applied_priority;
+        }
+        state.pageables[id] = ResidencyPolicyPageable{device, pageable};
+        ID3D12Pageable* const objects[1] = {pageable};
+        D3D12_RESIDENCY_PRIORITY host_priority =
+            static_cast<D3D12_RESIDENCY_PRIORITY>(blackwall::gpu::ResidencyPriorityRaw(applied));
+        if (FAILED(ForwardResidencyPriority(device, 1, objects, &host_priority))) {
+            state.policy.NoteHostFailure();
+        }
+    }
+}
+
+void RegisterResidencyPolicyResource(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                     const D3D12_RESOURCE_DESC& desc, uint32_t orig_flags,
+                                     D3D12_HEAP_TYPE heap_type, bool tiled) {
+    if (!ResidencyPolicyArmed() || !object || !device || !pageable) return;
+    blackwall::gpu::ResidencyResourceInputs inputs;
+    inputs.allow_render_target =
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) != 0;
+    inputs.allow_depth_stencil =
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    inputs.is_buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    inputs.upload_heap = heap_type == D3D12_HEAP_TYPE_UPLOAD;
+    inputs.tiled = tiled;
+    inputs.mip_levels = desc.MipLevels;
+    inputs.bytes = ResidencyPolicyBytesForDesc(device, desc);
+    const blackwall::gpu::ResidencyResourceClass resource_class =
+        blackwall::gpu::ClassifyResidencyResource(inputs);
+    RegisterResidencyPolicyObject(object, device, pageable, resource_class, inputs.bytes);
+}
+
+void RegisterResidencyPolicyHeap(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                 uint64_t bytes) {
+    RegisterResidencyPolicyObject(object, device, pageable,
+                                  blackwall::gpu::ResidencyResourceClass::kOther, bytes);
+}
+
+void UnregisterResidencyPolicyObject(void* object) {
+    if (!object) return;
+    auto& state = SharedResidencyPolicyState();
+    const uint64_t id = ResidencyPolicyIdFor(object);
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.policy.HasResource(id) || state.pageables.find(id) != state.pageables.end()) {
+        state.policy.UnregisterResource(id);
+        state.pageables.erase(id);
+    }
+}
+
+bool QueryResidencyPolicyBudget(ID3D12Device* device, uint64_t* budget_bytes,
+                                uint64_t* used_bytes) {
+    if (!device || !budget_bytes || !used_bytes) return false;
+    IDXGIDevice* dxgi_device = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice),
+                                      reinterpret_cast<void**>(&dxgi_device))) ||
+        !dxgi_device) {
+        return false;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    const HRESULT adapter_hr = dxgi_device->GetAdapter(&adapter);
+    dxgi_device->Release();
+    if (FAILED(adapter_hr) || !adapter) return false;
+    IDXGIAdapter3* adapter3 = nullptr;
+    const HRESULT adapter3_hr =
+        adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3));
+    adapter->Release();
+    if (FAILED(adapter3_hr) || !adapter3) return false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    const HRESULT query_hr =
+        adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+    adapter3->Release();
+    if (FAILED(query_hr)) return false;
+    *budget_bytes = info.Budget;
+    *used_bytes = info.CurrentUsage;
+    return true;
+}
+
+void ServiceResidencyPolicyFrameBoundary(ID3D12Device* device) {
+    if (!ResidencyPolicyArmed() || !device) return;
+    uint64_t budget_bytes = 0;
+    uint64_t used_bytes = 0;
+    const bool has_budget = QueryResidencyPolicyBudget(device, &budget_bytes, &used_bytes);
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const blackwall::gpu::ResidencyPolicyDecision decision = state.policy.OnFrameBoundary(
+        has_budget ? budget_bytes : 0, has_budget ? used_bytes : 0);
+    for (const blackwall::gpu::ResidencyPriorityChange& change : decision.changes) {
+        auto it = state.pageables.find(change.resource_id);
+        if (it == state.pageables.end() || !it->second.pageable) continue;
+        ID3D12Device* call_device = it->second.device ? it->second.device : device;
+        ID3D12Pageable* const objects[1] = {it->second.pageable};
+        D3D12_RESIDENCY_PRIORITY priority =
+            static_cast<D3D12_RESIDENCY_PRIORITY>(change.to_raw);
+        if (FAILED(ForwardResidencyPriority(call_device, 1, objects, &priority))) {
+            state.policy.NoteHostFailure();
+        }
+    }
+}
+
+blackwall::gpu::ResidencyPriorityStats ResidencyPolicyStatsSnapshot() {
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.policy.GetStats();
+}
+#endif
 
 namespace {
 // Each thread gets its own ring for each heap type, eliminating mutex contention
@@ -5907,6 +6083,8 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
             blackwall::SharedXMemPageRegistry().Unregister(
                 reinterpret_cast<uint64_t>(obj->pc_heap));
         }
+        // Issue #578: the released heap leaves the residency priority table.
+        UnregisterResidencyPolicyObject(obj);
         // The reference taken in ProxyCreateHeap, through the proxy's own
         // vtable because the device is the title's object and not a host one.
         if (obj->owner_device) {
@@ -9726,6 +9904,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
         // Issue #764: a released texture's resident mip chain goes with it.
         SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
+        // Issue #578: the released proxy leaves the residency priority table.
+        UnregisterResidencyPolicyObject(obj);
         // F8: the address this resource carried is no longer one the runner can
         // resolve, so a bottom-of-pipe write to it is refused from here on.
         ForgetBottomOfPipeRange(obj);
@@ -11730,6 +11910,22 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(mip_residency.oom_refusals));
         }
 #endif
+        // Issue #578: the residency priority policy counters, printed only while
+        // BLACKWALL_RESIDENCY_PRIORITY_POLICY arms the policy, so the line with
+        // the switch off is the one it was.
+        char residency_policy_fields[160] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::ResidencyPriorityPolicyEnabled()) {
+            const blackwall::gpu::ResidencyPriorityStats residency_stats =
+                ResidencyPolicyStatsSnapshot();
+            std::snprintf(residency_policy_fields, sizeof(residency_policy_fields),
+                          "resprio_applied=%llu resprio_demote=%llu resprio_refused=%llu ",
+                          static_cast<unsigned long long>(residency_stats.applied),
+                          static_cast<unsigned long long>(residency_stats.demotions),
+                          static_cast<unsigned long long>(residency_stats.invalid_requests +
+                                                         residency_stats.unknown_resources));
+        }
+#endif
         // Issue #765: the placed shadow slab allocator and streamed range pool
         // counters, printed only while BLACKWALL_SHADOW_SLAB_ALLOCATOR arms the
         // wiring, so the line with the switch off is the one it was.
@@ -11826,7 +12022,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11845,8 +12041,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      host_exception_fields, stall_fields, mip_residency_fields,
-                     shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
-                     hazard_gate_fields,
+                     residency_policy_fields, shadow_slab_fields, deferred_cmd_fields,
+                     spill_guard_fields, hazard_gate_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -15943,6 +16139,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
             PresentPacingEndFrame(false, true);
             return static_cast<intptr_t>(removed);
         }
+        // Issue #578: a frame boundary consults the card-memory residency
+        // priority policy while the class B switch is on.
+        ServiceResidencyPolicyFrameBoundary(obj->pc_device);
     }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
@@ -17561,6 +17760,12 @@ XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Reso
     if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         RecordCbvBufferRange(proxy);
     }
+#if defined(_WIN32)
+    // Issue #578: behind the class B switch the proxy is classified and gets
+    // its class residency priority on the host resource at creation.
+    RegisterResidencyPolicyResource(proxy, obj ? obj->pc_device : nullptr, pc_res, desc,
+                                     orig_flags, heap_type, /*tiled=*/false);
+#endif
     return proxy;
 }
 
@@ -20896,6 +21101,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
     // heap, and a placement then falls back to a committed resource of its own.
     const HRESULT heap_hr = CreateHostHeapForDesc(obj, proxy);
     g_heap_count.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+    // Issue #578: a created heap joins the residency priority table behind
+    // the class B switch, with an Other-class priority on the host heap.
+    RegisterResidencyPolicyHeap(proxy, obj->pc_device, proxy->pc_heap, proxy->desc.SizeInBytes);
+#endif
     if (TraceEnabled()) {
         const auto& d = proxy->desc;
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateHeap(size=0x" << std::hex << d.SizeInBytes
@@ -21805,6 +22015,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
     // A reserved resource is backed by tiles from a heap the CPU cannot map.
     proxy->cpu_mappable = false;
     AttachTiledResource(proxy);
+    // Issue #578: a reserved resource is streaming by class; behind the class
+    // B switch it receives the LOW priority on the host resource at creation.
+    RegisterResidencyPolicyResource(proxy, obj->pc_device, pc_res, desc,
+                                     static_cast<uint32_t>(desc.Flags),
+                                     D3D12_HEAP_TYPE_DEFAULT, /*tiled=*/true);
     *out = proxy;
     return 0;
 #else
@@ -21818,9 +22033,109 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetStablePowerState(
     return 0;  // S_OK
 }
 
+// Issue #578: Validate and forward SetResidencyPriority. With the class B
+// switch off the call keeps the original S_OK no-op answer. With the switch on
+// every object must be a known resource or heap proxy and every priority word a
+// supported D3D12_RESIDENCY_PRIORITY value; the call is refused whole with
+// E_INVALIDARG and counted otherwise. The supported priorities are forwarded to
+// the host resource or heap in one host call, and each object records the
+// requested and, on host success, the applied priority.
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetResidencyPriority(
-    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*pPriorities*/) {
-    return 0;  // S_OK
+    void* self, uintptr_t numObjects, uintptr_t ppObjects, uintptr_t pPriorities) {
+#if defined(_WIN32)
+    if (!ResidencyPolicyArmed()) return 0;
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    void** objects = reinterpret_cast<void**>(ppObjects);
+    const uint32_t* priority_words = reinterpret_cast<const uint32_t*>(pPriorities);
+    auto& state = SharedResidencyPolicyState();
+    if (!obj || !obj->pc_device || numObjects == 0 || !objects || !priority_words) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.policy.NoteInvalidRequest();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    struct RequestItem {
+        void* proxy = nullptr;
+        uint64_t id = 0;
+        uint32_t raw = 0;
+        blackwall::gpu::ResidencyPriority priority = blackwall::gpu::ResidencyPriority::kNormal;
+        ID3D12Pageable* pageable = nullptr;
+    };
+    std::vector<RequestItem> items;
+    items.reserve(static_cast<size_t>(numObjects));
+    for (uintptr_t i = 0; i < numObjects; ++i) {
+        void* candidate = objects[i];
+        if (!candidate) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        const ComVtableFn* candidate_vtbl =
+            *reinterpret_cast<const ComVtableFn* const*>(candidate);
+        ID3D12Pageable* pageable = nullptr;
+        if (candidate_vtbl == kXboxResourceProxyVtbl.data()) {
+            auto* resource = static_cast<XboxD3D12ResourceProxy*>(candidate);
+            pageable = resource->pc_res;
+        } else if (candidate_vtbl == kXboxHeapProxyVtbl.data()) {
+            auto* heap = static_cast<XboxD3D12HeapProxy*>(candidate);
+            pageable = heap->pc_heap;
+        } else {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        if (!pageable) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        blackwall::gpu::ResidencyPriority mapped = blackwall::gpu::ResidencyPriority::kNormal;
+        if (!blackwall::gpu::ResidencyPriorityFromRaw(priority_words[i], &mapped)) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        RequestItem item;
+        item.proxy = candidate;
+        item.id = ResidencyPolicyIdFor(candidate);
+        item.raw = priority_words[i];
+        item.priority = mapped;
+        item.pageable = pageable;
+        items.push_back(item);
+    }
+    std::vector<ID3D12Pageable*> host_objects;
+    std::vector<D3D12_RESIDENCY_PRIORITY> host_priorities;
+    host_objects.reserve(items.size());
+    host_priorities.reserve(items.size());
+    for (const RequestItem& item : items) {
+        host_objects.push_back(item.pageable);
+        host_priorities.push_back(static_cast<D3D12_RESIDENCY_PRIORITY>(item.raw));
+    }
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const HRESULT hr = ForwardResidencyPriority(
+        obj->pc_device, static_cast<UINT>(host_objects.size()), host_objects.data(),
+        host_priorities.data());
+    const bool host_ok = SUCCEEDED(hr);
+    for (const RequestItem& item : items) {
+        if (!state.policy.HasResource(item.id)) {
+            state.policy.RegisterResource(item.id, blackwall::gpu::ResidencyResourceClass::kOther,
+                                          0);
+        }
+        auto binding = state.pageables.find(item.id);
+        if (binding == state.pageables.end()) {
+            state.pageables[item.id] = ResidencyPolicyPageable{obj->pc_device, item.pageable};
+        } else {
+            binding->second.pageable = item.pageable;
+            if (!binding->second.device) binding->second.device = obj->pc_device;
+        }
+        if (!state.policy.RequestPriority(item.id, item.raw).ok()) continue;
+        state.policy.CompleteRequest(item.id, host_ok, item.priority);
+    }
+    if (FAILED(hr)) return static_cast<intptr_t>(hr);
+    return 0;
+#else
+    (void)self; (void)numObjects; (void)ppObjects; (void)pPriorities;
+    return 0;
+#endif
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
@@ -25674,6 +25989,8 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
                 PresentPacingEndFrame(false);
                 return static_cast<int32_t>(removed);
             }
+            // Issue #578: the handle-based present is a frame boundary too.
+            ServiceResidencyPolicyFrameBoundary(present_device);
         }
     }
 #endif
@@ -26699,6 +27016,18 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
     // Issue #580: a headless frame boundary consults the commit-headroom valve
     // the same way a present does.
     ServiceCommitValve();
+    // Issue #578: and it consults the residency priority policy too.
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (auto& entry : g_devices) {
+            if (!entry.second || !entry.second->backend) continue;
+            if (auto* present_device =
+                    static_cast<ID3D12Device*>(entry.second->backend->NativeDevice())) {
+                ServiceResidencyPolicyFrameBoundary(present_device);
+                break;
+            }
+        }
+    }
 #endif
     return 0;
 }
@@ -26981,6 +27310,50 @@ int32_t D3D12XboxGetBarrierStats(D3D12XBOX_BARRIER_STATS* out_stats) {
     out_stats->Broad = g_barriers_broad.load(std::memory_order_relaxed);
     out_stats->Coalesced = g_barriers_coalesced.load(std::memory_order_relaxed);
     out_stats->Redundant = g_barriers_redundant.load(std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #578: the card-memory residency priority policy counters. Every field
+// stays zero while the class B switch is off.
+int32_t D3D12XboxGetResidencyPriorityStats(D3D12XBOX_RESIDENCY_PRIORITY_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+#if defined(_WIN32)
+    if (!ResidencyPolicyArmed()) return 0;
+    const blackwall::gpu::ResidencyPriorityStats stats = ResidencyPolicyStatsSnapshot();
+    out_stats->Requests = stats.requests;
+    out_stats->Applied = stats.applied;
+    out_stats->Demotions = stats.demotions;
+    out_stats->Restorations = stats.restorations;
+    out_stats->Refused = stats.invalid_requests + stats.unknown_resources;
+    out_stats->HostFailures = stats.host_failures;
+    out_stats->PressureFrames = stats.pressure_frames;
+    out_stats->DemotedBytes = stats.demoted_bytes;
+    out_stats->AppliedRenderTarget =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kRenderTarget)];
+    out_stats->AppliedDepthStencil =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kDepthStencil)];
+    out_stats->AppliedFrameConstant =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kFrameConstant)];
+    out_stats->AppliedStreaming =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kStreaming)];
+    out_stats->AppliedOther =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kOther)];
+#endif
+    return 0;
+}
+
+int32_t D3D12XboxResetResidencyPriorityStats(void) {
+#if defined(_WIN32)
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.policy.ResetStats();
+#endif
     return 0;
 }
 
