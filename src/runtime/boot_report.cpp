@@ -22,11 +22,16 @@
 #include <fstream>
 #include <string_view>
 
+#include "blackwall/audio/xaudio2_abi.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/version.hpp"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace blackwall::runtime {
 
@@ -95,6 +100,29 @@ void FillFaultFields(BootReport* report, bool guest, uint32_t code) {
     report->fault_code = hex;
     report->fault = std::string(guest ? "guest " : "host ") + report->fault_class + " (" +
                     report->fault_code + ")";
+}
+
+// Issue #768: the silent XAudio2 output fallback fact as the loaded xaudio2_9
+// shim holds it. The shim is a DLL with its own copy of this library, so its
+// process-wide flag and counter are reachable only through the query it
+// exports; the formatter asks the module already loaded into this process. No
+// module loaded (the child path, or a boot that never called audio) leaves the
+// fact false, and the report emits no member.
+BootAudioSilentFallback QueryAudioSilentFallback() {
+    BootAudioSilentFallback fact;
+#if defined(_WIN32)
+    HMODULE shim = GetModuleHandleA("xaudio2_9.dll");
+    if (shim == nullptr) return fact;
+    using QuerySilentStatsFn = int32_t (*)(XAUDIO2_SILENT_OUTPUT_STATS*);
+    const QuerySilentStatsFn query = reinterpret_cast<QuerySilentStatsFn>(
+        GetProcAddress(shim, "BlackwallXAudio2SilentOutputStats"));
+    if (query == nullptr) return fact;
+    XAUDIO2_SILENT_OUTPUT_STATS stats{};
+    if (query(&stats) != 0) return fact;
+    fact.count = stats.SilentFallbacks;
+    fact.occurred = stats.SilentFallback != 0 || stats.SilentFallbacks != 0;
+#endif
+    return fact;
 }
 
 constexpr uint32_t kDxgiDeviceRemoved = 0x887A0005u;
@@ -268,6 +296,23 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
     out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
 
+    // Issue #768: additive member, written only when the run fell back to the
+    // silent XAudio2 output engine; a run with no fallback keeps the earlier
+    // document byte for byte.
+    BootAudioSilentFallback silent_fallback = report.audio_silent_fallback;
+    const BootAudioSilentFallback live_fallback = QueryAudioSilentFallback();
+    if (live_fallback.occurred) {
+        silent_fallback.occurred = true;
+        if (live_fallback.count > silent_fallback.count) silent_fallback.count = live_fallback.count;
+    }
+    if (silent_fallback.occurred || silent_fallback.count != 0) {
+        if (silent_fallback.count == 0) silent_fallback.count = 1;
+        out += "  \"audio_silent_fallback\": {\n";
+        out += "    \"occurred\": true,\n";
+        out += "    \"count\": " + JsonCount(silent_fallback.count) + "\n";
+        out += "  },\n";
+    }
+
     char pct[32] = {};
     std::snprintf(pct, sizeof(pct), "%.3f", report.warm_cache.coverage_pct);
     out += "  \"warm_cache\": {\n";
@@ -431,6 +476,18 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
     if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
     if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
+
+    // Issue #768: the silent fallback member is optional; an older document
+    // without it reads a false, zero fact.
+    const diag::Json* audio_fallback = doc.Find("audio_silent_fallback");
+    if (audio_fallback != nullptr) {
+        if (audio_fallback->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"audio_silent_fallback\" is not an object";
+            return false;
+        }
+        if (!read_bool(audio_fallback, "occurred", &report.audio_silent_fallback.occurred)) return false;
+        if (!read_count(audio_fallback, "count", &report.audio_silent_fallback.count)) return false;
+    }
 
     const diag::Json* warm = doc.Find("warm_cache");
     if (warm != nullptr) {

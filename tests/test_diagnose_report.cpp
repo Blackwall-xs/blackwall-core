@@ -895,6 +895,86 @@ void TestCrashClassificationInDiagnose() {
     }
 }
 
+// Issue #768: a run whose XAudio2 mastering voice fell back to the silent null
+// output engine gets one ranked finding naming the fallback, and a log with no
+// fallback line keeps its report.
+void TestSilentAudioFallbackFinding() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = 0;
+    outcome.wall_ms = 900;
+
+    const std::string fallback_line =
+        "[Blackwall][xaudio2_9] silent output fallback: no host audio device, every sample is "
+        "discarded\n";
+    const std::string log =
+        "[Blackwall][xaudio2_9] CreateMasteringVoice failed on the host (0x80070490): no audio "
+        "device, using silent output\n" +
+        fallback_line;
+    const DiagnoseReport report = BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(report.silent_audio_fallbacks == 1u);
+    std::string title;
+    std::string detail;
+    int64_t score = 0;
+    size_t audio_findings = 0;
+    for (const auto& finding : report.findings) {
+        if (finding.kind != "audio") continue;
+        ++audio_findings;
+        title = finding.title;
+        detail = finding.detail;
+        score = finding.score;
+    }
+    SX_REQUIRE(audio_findings == 1u);
+    SX_REQUIRE(score == 95);
+    SX_REQUIRE(title.find("silent XAudio2 output fallback") != std::string::npos);
+    SX_REQUIRE(detail.find("every sample was discarded") != std::string::npos);
+
+    const std::string json = FormatDiagnoseJson(report);
+    Json document;
+    std::string error;
+    SX_REQUIRE(Json::Parse(json, &document, &error));
+    const Json* findings = document.Find("ranked_findings");
+    SX_REQUIRE(findings != nullptr && findings->type == Json::Type::kArray);
+    bool saw_audio = false;
+    for (const Json& row : findings->array) {
+        const Json* kind = row.Find("kind");
+        if (kind != nullptr && kind->type == Json::Type::kString && kind->text == "audio") {
+            saw_audio = true;
+            const Json* row_title = row.Find("title");
+            SX_REQUIRE(row_title != nullptr && row_title->type == Json::Type::kString);
+            SX_REQUIRE(row_title->text.find("silent XAudio2 output fallback") != std::string::npos);
+        }
+    }
+    SX_REQUIRE(saw_audio);
+    SX_REQUIRE(FormatDiagnoseMarkdown(report).find("silent XAudio2 output fallback") !=
+               std::string::npos);
+
+    // Two silent engines count two, in one finding.
+    const DiagnoseReport two =
+        BuildDiagnoseReport(fallback_line + fallback_line, options, outcome, ArtifactSummary{});
+    SX_REQUIRE(two.silent_audio_fallbacks == 2u);
+    size_t two_audio = 0;
+    for (const auto& finding : two.findings) {
+        if (finding.kind == "audio") {
+            ++two_audio;
+            SX_REQUIRE(finding.detail.find("2 silent output engine") != std::string::npos);
+        }
+    }
+    SX_REQUIRE(two_audio == 1u);
+
+    // The mastering stderr line alone (no silent fallback line) is not a fact.
+    const DiagnoseReport clean = BuildDiagnoseReport(
+        "[Blackwall][xaudio2_9] CreateMasteringVoice failed on the host (0x80070490): no audio "
+        "device, using silent output\n",
+        options, outcome, ArtifactSummary{});
+    SX_REQUIRE(clean.silent_audio_fallbacks == 0u);
+    for (const auto& finding : clean.findings) {
+        SX_REQUIRE(finding.kind != "audio");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -908,5 +988,6 @@ int main() {
     TestFrameStallExitCodeClassified();
     TestCrashClassificationRuleTable();
     TestCrashClassificationInDiagnose();
+    TestSilentAudioFallbackFinding();
     return 0;
 }

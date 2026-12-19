@@ -103,6 +103,17 @@ struct BootWarmCacheStats {
     double coverage_pct = 0.0;
 };
 
+// Issue #768: the silent XAudio2 output fallback fact. `occurred` is true when
+// the run created a silent null output engine (no host audio device, or the
+// switch forced silence), and `count` is how many silent engines were created.
+// The formatter reads the process-wide flag and counter the xaudio2_9 shim
+// exports and emits the member only when a fallback occurred, so a run with no
+// fallback keeps the pre-#768 document. A reader tolerates the member absent.
+struct BootAudioSilentFallback {
+    bool occurred = false;
+    uint64_t count = 0;
+};
+
 // One timed stage of the boot, in whole milliseconds.
 struct BootStageTiming {
     std::string stage;  // "inspect", "prepare", "map", "guest", "spawn", "wait"
@@ -147,6 +158,9 @@ struct BootReport {
     std::string fault_code;
     bool device_lost = false;
     std::string device_lost_reason = "none";  // BootDeviceLostReasonName
+    // Issue #768: emitted as `audio_silent_fallback` only when a fallback
+    // occurred; absent from the document when no silent engine was created.
+    BootAudioSilentFallback audio_silent_fallback;
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
     BootSwitches switches;
