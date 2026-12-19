@@ -172,6 +172,16 @@ struct RunEvidenceRecord {
     double presented_fps = 0.0;
     double sustained_seconds = 0.0;
 
+    // Issue #741: the frame-period statistics sample the verifier's
+    // `frame_pacing` criterion reads. Absent (has_pacing false) when no frame
+    // period could be measured, so the record never zero-fills the member.
+    bool has_pacing = false;
+    uint64_t pacing_p95_us = 0;
+    uint64_t pacing_p99_us = 0;
+    uint64_t pacing_hitches = 0;
+    uint64_t pacing_frames = 0;
+    double pacing_seconds = 0.0;
+
     bool input_present = false;
     std::string input_json;
     bool audio_present = false;
