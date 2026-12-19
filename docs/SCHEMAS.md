@@ -274,3 +274,31 @@ way and never refuses the record. The offline directory builder requires
 `save.json` and passes the document through whole as the record's `save`
 member; a missing, truncated or malformed `save.json` is refused naming the
 file and the criterion.
+
+---
+
+## 6. `blackwall.boot-report/1` `audio_silent_fallback` member (issue #768)
+
+Emitted by `FormatBootReportJson`
+([`include/blackwall/runtime/boot_report.h`](../include/blackwall/runtime/boot_report.h),
+[`src/runtime/boot_report.cpp`](../src/runtime/boot_report.cpp)) only when the run
+created a silent null XAudio2 output engine: the host audio output was
+unavailable (`CreateMasteringVoice` fell back to silent output), the host
+engine create failed, or `BLACKWALL_XAUDIO2_SILENT=1` forced silence. Every
+sample such a run produced was discarded. The member is additive: a run with no
+silent fallback writes the document unchanged, without the member, and the
+reader `ParseBootReportJson` tolerates the member absent (reading a false, zero
+fact) and refuses it when it is present but not an object or a known inner
+member has the wrong type.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `occurred` | boolean | True when the silent fallback happened in this process. |
+| `count` | number | Whole count of silent null engines created, at least one when `occurred` is true, from the xaudio2_9 shim's process-wide `BlackwallXAudio2SilentOutputStats` query (ordinal 26). |
+
+The formatter reads the fact from the `xaudio2_9.dll` module already loaded in
+the process at format time. A boot on the child-process path, where the parent
+has no loaded shim, writes the member absent; the diagnosing log line
+`[Blackwall][xaudio2_9] silent output fallback: no host audio device, every
+sample is discarded` is what `blackwall diagnose` counts into its ranked
+`audio` finding.
