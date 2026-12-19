@@ -33,4 +33,15 @@ Repository gates run with `python tools/check_gates.py` (`G1` hygiene, `G2` docs
 push and pull request. [CONTRIBUTING.md](../CONTRIBUTING.md) section 10 states
 the G5 rules and how to add an allowlisted asset.
 
+## Per-issue doc notes
+
+The per-issue entries of [HANDOFF.md](HANDOFF.md),
+[AAA_READINESS.md](AAA_READINESS.md), [TIER3_PROGRESS.md](TIER3_PROGRESS.md) and
+[FRAME_LOG.md](FRAME_LOG.md) live in `docs/notes/issue-<n>.md`, one file per
+issue, and are rendered between `BLACKWALL_NOTES` markers by
+`tools/generate_doc_notes.py`, called from `python tools/generate_status.py`.
+Add or edit your issue's note file and run the generator; do not edit the marked
+regions by hand. The note file format and the section keys are in
+[CONTRIBUTING.md](../CONTRIBUTING.md#per-issue-doc-notes-docsnotes).
+
 The plan, the glossary, the architecture decision records and the reverse-engineering studies live in [`plan/`](plan/README.md), which the archived planning repository was folded into. The core language decision is [ADR 0001](plan/adr/0001-cplusplus-core-language.md): C++20/CMake, GPL-3.0-or-later.
