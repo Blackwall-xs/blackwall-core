@@ -276,6 +276,18 @@ BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device);
 // one behind unreleased. The reset lets a test start from a known count.
 BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount();
 BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount();
+// Issue #830: how many host exceptions the guest-call boundary has contained in
+// this process, a reset for a test that starts from a known count, and a probe
+// that runs a caller-supplied step (an intptr_t-returning body with a context)
+// through the same boundary the pipeline-state creation and pipeline-cache
+// description callbacks use. A null body answers E_INVALIDARG; a throwing step
+// answers E_FAIL and increments the count once.
+BLACKWALL_D3D12_API uint64_t BlackwallContainedHostExceptionCount();
+BLACKWALL_D3D12_API void BlackwallResetContainedHostExceptionCount();
+BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
+    const char* call_name,
+    intptr_t (*body)(void* context),
+    void* context);
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
 // real-title device or a guest device). Returns 0 and writes the counts, or -1
 // for a pointer that is not a device proxy this shim made.

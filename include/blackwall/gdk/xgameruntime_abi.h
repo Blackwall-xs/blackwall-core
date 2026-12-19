@@ -5,6 +5,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <atomic>
 
 #if defined(_WIN32)
 #  if defined(BLACKWALL_BUILDING_XGAMERUNTIME)
@@ -1249,3 +1252,103 @@ BLACKWALL_XGR_API void UninitializeApiImpl();
 BLACKWALL_XGR_API XGameResult QueryApiImpl(const void* api_id, const void* riid, void** out_impl);
 
 }  // extern "C"
+
+// ---------------------------------------------------------------------------
+// Guest-call exception boundary and the non-throwing device-call trace line
+// ---------------------------------------------------------------------------
+//
+// A callback declared BLACKWALL_GDK_CALLBACK is reached from guest code through
+// a vtable slot or an export, so a host C++ exception raised inside it must not
+// unwind across the guest-call boundary: the title expects an HRESULT answer,
+// not a run ended at the throw site. RunGuestCallBoundary below runs one
+// callback body, contains std::exception and every other host throw, counts it,
+// logs one named line and answers E_FAIL.
+//
+// LogDeviceCallTraceNoThrow formats one trace line into a fixed stack buffer
+// with snprintf and writes it with fputs. It never touches a C++ stream, never
+// allocates and never throws, so a trace statement cannot end a run on a
+// failing stream or an exhausted heap; it answers whether the whole line was
+// written. The shim's device-call trace statements use it instead of building
+// a std::cerr chain whose hex/dec manipulators are shared state.
+
+namespace blackwall::gdk {
+
+// The largest device-call trace line the fixed buffer holds, including the
+// trailing null. A longer line is truncated, still null-terminated, and the
+// helper answers false.
+inline constexpr size_t kDeviceCallTraceLineMax = 512;
+
+// E_FAIL (0x80004005) as the intptr_t an HRESULT-returning callback hands back.
+inline constexpr intptr_t kGuestCallFailureHresult =
+    static_cast<intptr_t>(static_cast<int32_t>(0x80004005u));
+
+// Formats one line with snprintf into a fixed stack buffer and writes it with
+// fputs. Never a C++ stream, never an allocation, never a throw. A null stream
+// or format answers false and writes nothing. True only when the line fit the
+// buffer and fputs reported success.
+template <typename... Args>
+inline bool LogDeviceCallTraceNoThrow(FILE* stream, const char* format, Args... args) noexcept {
+    if (stream == nullptr || format == nullptr) return false;
+    char line[kDeviceCallTraceLineMax];
+    const int written = std::snprintf(line, sizeof(line), format, args...);
+    if (written < 0) return false;
+    if (std::fputs(line, stream) < 0) return false;
+    return static_cast<size_t>(written) < sizeof(line);
+}
+
+// Copies `text` into `out` as one physical line: control characters become
+// spaces and the text is bounded to capacity - 1 characters with a trailing
+// null.
+inline void CopySingleLineText(char* out, size_t capacity, const char* text) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    size_t at = 0;
+    if (text != nullptr) {
+        for (; text[at] != '\0' && at + 1 < capacity; ++at) {
+            const unsigned char c = static_cast<unsigned char>(text[at]);
+            out[at] = c < 0x20u || c == 0x7Fu ? ' ' : static_cast<char>(c);
+        }
+    }
+    out[at] = '\0';
+}
+
+// Runs one guest-call callback body inside the catch-all boundary. A
+// std::exception or any other throw is contained here: the counter increments
+// once, one named line goes to `stream` (stderr by default) and the answer is
+// E_FAIL. A body that returns normally answers what it returned and writes
+// nothing. Nothing the body threw escapes this function.
+template <typename Body>
+inline intptr_t RunGuestCallBoundary(const char* call_name, std::atomic<uint64_t>& contained,
+                                     Body&& body, FILE* stream = stderr) noexcept {
+    const char* name = call_name != nullptr ? call_name : "unknown call";
+    try {
+        return static_cast<intptr_t>(body());
+    } catch (const std::exception& exception) {
+        contained.fetch_add(1, std::memory_order_relaxed);
+        char detail[160];
+        CopySingleLineText(detail, sizeof(detail), exception.what());
+        LogDeviceCallTraceNoThrow(stream,
+                                  "[Blackwall][d3d12_xs] host exception contained at %s: %s\n",
+                                  name, detail[0] != '\0' ? detail : "std::exception");
+        return kGuestCallFailureHresult;
+    } catch (...) {
+        contained.fetch_add(1, std::memory_order_relaxed);
+        LogDeviceCallTraceNoThrow(stream,
+                                  "[Blackwall][d3d12_xs] host exception contained at %s: "
+                                  "unknown host exception\n",
+                                  name);
+        return kGuestCallFailureHresult;
+    }
+}
+
+// Formats the contained-host-exception field the shim [STATS] line carries
+// ("hostexc=<count> "), so the stats line and the device-free test read the
+// same text.
+inline void FormatContainedHostExceptionStatsField(char* out, size_t capacity,
+                                                   uint64_t contained) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(out, capacity, "hostexc=%llu ",
+                                      static_cast<unsigned long long>(contained));
+    if (written < 0) out[0] = '\0';
+}
+
+}  // namespace blackwall::gdk
