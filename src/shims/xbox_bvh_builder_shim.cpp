@@ -96,6 +96,9 @@ int32_t XboxBvhBuildBlas(const SCARLETT_BVH_BUILD_DESC* desc, uint64_t* out_blas
     std::lock_guard<std::mutex> lock(g_bvh_mutex);
     const uint64_t handle = g_next_bvh_handle++;
     g_blas_map[handle] = std::move(entry);
+    // i751: a bottom level build records a build generation for its handle,
+    // which a top level build or a dispatch naming it later consults.
+    blackwall::RecordRtBuildGeneration(handle);
     *out_blas_handle = handle;
     return 0;
 }
@@ -118,6 +121,7 @@ int32_t XboxBvhUpdateBlas(uint64_t blas_handle, const SCARLETT_BVH_BUILD_DESC* d
     }
     it->second.triangles = std::move(new_tris);
     it->second.bvh = std::move(rebuilt);
+    blackwall::RecordRtBuildGeneration(blas_handle);
     return 0;
 }
 
@@ -126,6 +130,23 @@ int32_t XboxBvhBuildTlas(const uint64_t* blas_handles,
                          uint64_t* out_tlas_handle) {
     if (!blas_handles || blas_count == 0 || !out_tlas_handle) {
         return -1;
+    }
+    // i751: with the policy armed, a top level build that names a bottom level
+    // nothing has built is dropped: no host build runs and the output handle is
+    // cleared to the empty root.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop) {
+        for (uint32_t i = 0; i < blas_count; ++i) {
+            const uint64_t blas = blas_handles[i];
+            const bool unbuilt = blas == 0 || blackwall::RtBuildGeneration(blas) == 0;
+            if (unbuilt &&
+                blackwall::ConsultRtUnbuiltPolicy(blas, true, rt_policy,
+                                                  "XboxBvhBuildTlas")
+                    .drop) {
+                *out_tlas_handle = 0;
+                return 0;
+            }
+        }
     }
 
     std::vector<blackwall::RtTriangle> combined;
@@ -151,6 +172,7 @@ int32_t XboxBvhBuildTlas(const uint64_t* blas_handles,
     std::lock_guard<std::mutex> lock(g_bvh_mutex);
     const uint64_t handle = g_next_bvh_handle++;
     g_tlas_map[handle] = std::move(tlas);
+    blackwall::RecordRtBuildGeneration(handle);
     *out_tlas_handle = handle;
     return 0;
 }
@@ -189,6 +211,17 @@ int32_t XboxBvhTraceSingleRay(uint64_t tlas_handle,
     }
     std::memset(out_hit, 0, sizeof(*out_hit));
     std::lock_guard<std::mutex> lock(g_bvh_mutex);
+    // i751: with the policy armed, a trace naming a structure with no build
+    // generation is dropped: the hit stays cleared (a miss on the empty valid
+    // root) and no traversal runs.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(tlas_handle, false, rt_policy,
+                                          "XboxBvhTraceSingleRay")
+            .drop) {
+        std::memset(out_hit, 0, sizeof(*out_hit));
+        return 0;
+    }
     auto it = g_tlas_map.find(tlas_handle);
     if (it == g_tlas_map.end()) {
         return -2;
@@ -221,6 +254,19 @@ int32_t XboxBvhDispatchRays(uint64_t tlas_handle,
     }
 
     std::lock_guard<std::mutex> lock(g_bvh_mutex);
+    // i751: with the policy armed, a dispatch naming a structure with no build
+    // generation is dropped: the frame hash output is cleared, no image file is
+    // written and the scene is not rendered.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(tlas_handle, false, rt_policy,
+                                          "XboxBvhDispatchRays")
+            .drop) {
+        if (out_frame_hash) {
+            *out_frame_hash = 0;
+        }
+        return 0;
+    }
     auto it = g_tlas_map.find(tlas_handle);
     if (it == g_tlas_map.end()) {
         return -2;
@@ -251,6 +297,7 @@ int32_t XboxBvhDispatchRays(uint64_t tlas_handle,
 int32_t XboxBvhDestroy(uint64_t handle) {
     std::lock_guard<std::mutex> lock(g_bvh_mutex);
     if (g_blas_map.erase(handle) > 0 || g_tlas_map.erase(handle) > 0) {
+        blackwall::ForgetRtBuildGeneration(handle);
         return 0;
     }
     return -2;
@@ -1120,11 +1167,24 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
         std::memcpy(instances.data(), reinterpret_cast<const void*>(desc.inputs.descs),
                     static_cast<size_t>(bytes));
         auto* values = reinterpret_cast<D3D12_RAYTRACING_INSTANCE_DESC*>(instances.data());
+        // i751: with the policy armed, an instance naming a structure no build
+        // generation was recorded for is dropped and counted here, before the
+        // host is handed a top level over an empty bottom level.
+        const blackwall::RtUnbuiltPolicy rt_policy =
+            blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
         for (uint64_t i = 0; i < count; ++i) {
             const uint64_t guest = values[i].AccelerationStructure;
             // The newest generation of the instance's structure, including one
             // a batch earlier in this recording staged: a top level built after
             // a bottom level in the same batch has to point at its new address.
+            if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+                blackwall::RtBuildGeneration(guest) == 0) {
+                if (blackwall::ConsultRtUnbuiltPolicy(guest, true, rt_policy,
+                                                      "XboxBvhBuilder::Build")
+                        .drop) {
+                    return false;
+                }
+            }
             bvh_rt::StructureGenerations<ID3D12Resource>::Generation target;
             if (!ctx.generations().Find(guest, &target) || target.result == nullptr) {
                 return false;
@@ -1369,9 +1429,14 @@ bool BuildOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate, bool all
         // keep: the structure the address holds is the answer.
         for (ID3D12Resource* resource : keep_alive) resource->Release();
         ReleaseLeases(ctx, &leases, false, 0);
+        blackwall::RecordRtBuildGeneration(desc.dest_va);
         return true;
     }
     const bool ok = for_caller ? true : ctx.Submit();
+    if (ok) {
+        // i751: one build generation for the structure address the build wrote.
+        blackwall::RecordRtBuildGeneration(desc.dest_va);
+    }
     if (for_caller) {
         // The title's frame submits the list; the builder never sees its fence,
         // so the whole recording publishes now and the generations it replaces
@@ -1420,14 +1485,17 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
     ctx.scratch_pool().BeginCall();
     ctx.generations().BeginCall();
     std::vector<uint64_t> recorded;
+    std::vector<uint64_t> answered;
     std::vector<ID3D12Resource*> keep_alive;
     std::vector<bvh_rt::ScratchLease<ID3D12Resource>> leases;
     uint32_t deduped_count = 0;
     recorded.reserve(count);
+    answered.reserve(count);
     keep_alive.reserve(static_cast<size_t>(count) * 4u);
     for (uint32_t i = 0; i < count; ++i) {
         bool deduped = false;
         if (RecordOne(ctx, descs[i], rehydrate, &keep_alive, &leases, allow_dedup, &deduped)) {
+            answered.push_back(descs[i].dest_va);
             if (deduped) {
                 ++deduped_count;
             } else {
@@ -1443,6 +1511,9 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
         ReleaseLeases(ctx, &leases, false, 0);
         // A batch of nothing but cache hits was answered: nothing needed
         // recording, and that is a success, not a failure.
+        for (const uint64_t dest_va : answered) {
+            blackwall::RecordRtBuildGeneration(dest_va);
+        }
         return deduped_count > 0;
     }
     const bool for_caller = ctx.recording_for_caller();
@@ -1466,6 +1537,13 @@ bool BuildBatched(DxrContext& ctx, const XbBuildDesc* descs, uint32_t count, boo
             ctx.generations().AbandonStaged();
         }
         ReleaseLeases(ctx, &leases, true, ctx.last_fence_value());
+    }
+    if (ok) {
+        // i751: one build generation for every structure address the batch
+        // answered (a build the submission failed left unrecorded).
+        for (const uint64_t dest_va : answered) {
+            blackwall::RecordRtBuildGeneration(dest_va);
+        }
     }
     return ok;
 }
@@ -1704,8 +1782,9 @@ bool DiscardStructure(DxrContext& ctx, uint64_t guest_va) {
         return false;
     }
     // The structure and its content are gone, so no cache entry of the
-    // address survives the discard.
+    // address survives the discard, and i751 forgets its build generation.
     ctx.dedup().Forget(guest_va);
+    blackwall::ForgetRtBuildGeneration(guest_va);
     return true;
 }
 
@@ -2035,6 +2114,14 @@ void BwXboxBvhCopyAs(
     if (!Ctx().Ensure(self->device)) {
         return;
     }
+    // i751: with the policy armed, a copy whose source has no build generation
+    // is dropped rather than handed the host driver as an empty source.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(src_va, true, rt_policy, "XboxBvhBuilder::Copy")
+            .drop) {
+        return;
+    }
     DxrContext& ctx = Ctx();
     auto& generations = ctx.generations();
     generations.BeginCall();
@@ -2081,10 +2168,12 @@ void BwXboxBvhCopyAs(
     ctx.dedup().Forget(dest_va);
     if (caller_list.active()) {
         generations.PublishDeferred();
+        blackwall::RecordRtBuildGeneration(dest_va);
     } else {
         const bool ok = ctx.Submit();
         if (ok) {
             generations.PublishFenced(ctx.last_fence_value(), ctx.fence_completed());
+            blackwall::RecordRtBuildGeneration(dest_va);
         } else {
             generations.AbandonStaged();
         }

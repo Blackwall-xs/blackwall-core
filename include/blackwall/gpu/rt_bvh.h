@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -97,5 +98,124 @@ private:
 
 // Creates a deterministic 3D Cornell-style test scene (reflective floor + colored walls + floating prism).
 std::vector<RtTriangle> BuildDefaultRtTestScene();
+
+// ---------------------------------------------------------------------------
+// Issue #751 - the ray tracing unbuilt-structure policy
+// ---------------------------------------------------------------------------
+//
+// A ray dispatch or a build that names an acceleration structure nothing has
+// built yet hands the host driver an empty structure, which is the documented
+// device-removal shape on the discrete AMD path. The policy below is the
+// runner's answer: the work is dropped, counted, whatever the call had already
+// written is cleared, and the call answers an empty, valid root (the bounds of
+// an acceleration structure with no geometry) instead of handing the driver an
+// empty structure.
+//
+// The build generation record is keyed by structure address. An address that
+// has never been built answers generation 0; every recorded build raises its
+// generation by one. The record also holds the frame each build landed on, so
+// the policy can hold a fresh build for `hold_frames` frames before work that
+// names it passes.
+//
+// The switch BLACKWALL_RT_UNBUILT_POLICY forces either side of the policy:
+//   forward (unset, empty, 0, off, false, no, forward, or anything else):
+//       today's forward path; nothing is dropped and every call reaches the
+//       host exactly as it did before this policy existed.
+//   drop (1, on, true, yes, drop, case-insensitive): the policy is armed.
+
+inline constexpr const char* kRtUnbuiltPolicyEnv = "BLACKWALL_RT_UNBUILT_POLICY";
+inline constexpr uint32_t kRtUnbuiltDefaultHoldFrames = 0;
+
+enum class RtUnbuiltPolicyMode : uint8_t {
+    kForward = 0,  // the default: unchanged behaviour
+    kDrop = 1,     // the policy is armed
+};
+
+// The mode a raw switch value names. Unset, empty, 0, off, false, no, forward
+// and any unrecognised value select kForward; 1, on, true, yes and drop select
+// kDrop.
+RtUnbuiltPolicyMode ResolveRtUnbuiltPolicyMode(const char* env_value) noexcept;
+const char* RtUnbuiltPolicyModeName(RtUnbuiltPolicyMode mode) noexcept;
+
+// The policy value type: the mode the switch resolved to, the two drop halves,
+// whether a dropped call's written outputs are cleared, and how many frames a
+// build generation is held before work naming it passes.
+struct RtUnbuiltPolicy {
+    RtUnbuiltPolicyMode mode = RtUnbuiltPolicyMode::kForward;
+    bool drop_unbuilt_builds = false;
+    bool drop_unbuilt_dispatches = false;
+    bool clear_written_outputs = false;
+    uint32_t hold_frames = kRtUnbuiltDefaultHoldFrames;
+};
+
+RtUnbuiltPolicy ResolveRtUnbuiltPolicy(const char* env_value) noexcept;
+RtUnbuiltPolicy ResolveRtUnbuiltPolicyFromEnvironment() noexcept;
+
+// What the policy answers for one structure address, computed by the pure
+// EvaluateRtUnbuiltStructure and returned by the record's consultation.
+struct RtUnbuiltDecision {
+    bool drop = false;
+    bool clear_outputs = false;
+    bool unbuilt = false;  // no build generation recorded for the address
+    bool held = false;     // built, but fewer than hold_frames since the build
+    uint32_t generation = 0;
+    uint32_t frames_since_build = 0;
+    RtAabb empty_root{};   // the empty, valid root a dropped call answers
+};
+
+// The pure decision for one structure whose build generation is `generation`
+// (0 when nothing built it) and which was built `frames_since_build` frames
+// ago. `is_build` selects the build half of the policy from the dispatch half.
+RtUnbuiltDecision EvaluateRtUnbuiltStructure(const RtUnbuiltPolicy& policy, bool is_build,
+                                             uint32_t generation,
+                                             uint32_t frames_since_build) noexcept;
+
+// The policy's counters: every dropped call, every dropped call whose written
+// outputs were cleared, and every build generation recorded.
+struct RtUnbuiltCounters {
+    uint64_t drops = 0;
+    uint64_t clears = 0;
+    uint64_t builds_seen = 0;
+};
+
+// The empty, valid root: the root bounds of an acceleration structure with no
+// geometry, the empty axis-aligned box (min 1e30, max -1e30 on every axis)
+// that no ray intersects. Its 24 bytes are the same ones a default-constructed
+// RtAabb and BvhAccelerationStructure::RootBounds() of an unbuilt tree answer.
+RtAabb EmptyRtRootBounds() noexcept;
+
+// The one bounded line the first drop of the process logs.
+std::string FormatRtUnbuiltDropLine(const char* entry_point, uint64_t structure_address,
+                                    bool is_build, const RtUnbuiltPolicy& policy,
+                                    const RtUnbuiltDecision& decision,
+                                    const RtUnbuiltCounters& counters);
+
+// The process-wide build generation record, keyed by structure address. It
+// lives in one page shared by every module of the process (the runner and each
+// shim DLL statically link blackwall_core, so a module-local table would hide
+// the builder shim's builds from the ray entry points), and the Windows build
+// maps that page by process id. Address 0 and ~0 are reserved: 0 means no
+// structure address and is never recorded.
+uint32_t RecordRtBuildGeneration(uint64_t structure_address) noexcept;
+bool ForgetRtBuildGeneration(uint64_t structure_address) noexcept;
+uint32_t RtBuildGeneration(uint64_t structure_address) noexcept;
+uint32_t RtBuildFramesSinceBuild(uint64_t structure_address) noexcept;
+void AdvanceRtBuildFrame() noexcept;
+uint64_t RtBuildFrame() noexcept;
+
+// Consults the record for one structure address and accounts the outcome. A
+// drop increments the drops counter, and the clears counter when the policy
+// clears written outputs; the first drop of the process logs one line through
+// the log sink (stderr by default).
+RtUnbuiltDecision ConsultRtUnbuiltPolicy(uint64_t structure_address, bool is_build,
+                                         const RtUnbuiltPolicy& policy,
+                                         const char* entry_point);
+
+RtUnbuiltCounters RtUnbuiltPolicyCounters() noexcept;
+// Zeroes every counter, every generation and the one-time log flag. For tests.
+void ResetRtUnbuiltPolicyState() noexcept;
+// Replaces the log destination. With none set the first drop writes its line
+// to stderr.
+void SetRtUnbuiltLogSink(std::function<void(const std::string& line)> sink);
 
 }  // namespace blackwall
