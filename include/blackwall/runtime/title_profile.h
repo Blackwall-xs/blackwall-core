@@ -100,10 +100,21 @@ bool ResolveClassBSwitch(const std::optional<bool>& explicit_value,
 // it, an unknown key is refused naming the key, and a duplicate key is refused.
 Status LoadTitleProfile(const std::string& path, TitleProfile& out);
 
+// Issue #777: the same load, and `loaded` is set to true only when a profile
+// file was opened and parsed; a missing file leaves the profile untouched and
+// answers Ok with `loaded` false.
+Status LoadTitleProfile(const std::string& path, TitleProfile& out, bool* loaded);
+
 // Resolves `profiles/<title_id>.json` under the user config/data dir
 // (%LOCALAPPDATA%\Blackwall\profiles on Windows, ~/.config/blackwall/profiles
 // elsewhere) and loads it. Missing file is not an error.
 Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out);
+
+// Issue #777: the same default lookup, and `loaded` is set to true only when a
+// profile file was opened and parsed. The lookup path itself is never
+// returned, so a caller that prints a resolved plan prints no user path.
+Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out,
+                                  bool* loaded);
 
 // Publishes any profile field that is not already set in the process
 // environment, so CLI flags and existing environment variables keep
