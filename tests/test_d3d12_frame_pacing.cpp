@@ -152,6 +152,31 @@ int main() {
                     after.ms);
     }
 
+    // -----------------------------------------------------------------------
+    // 4. Issue #762: a frame-event wait whose timeout is shorter than the slot
+    //    returns the documented timeout result and does not advance the token.
+    //    The 200 ms interval puts the next slot far beyond the 1 ms timeout.
+    // -----------------------------------------------------------------------
+    SX_REQUIRE(Call(device, kDevSetFrameIntervalX, static_cast<void*>(nullptr),
+                    uintptr_t{200000}, uintptr_t{1}, uintptr_t{1}) == 0);
+    uint64_t anchor_token = 0;
+    SX_REQUIRE(Call(device, kDevWaitFrameEventX, uintptr_t{0}, uintptr_t{INFINITE},
+                    static_cast<void*>(nullptr), uintptr_t{0}, &anchor_token) == 0);
+    uint64_t timeout_token = 0xDEADBEEFull;
+    const intptr_t timeout_hr = Call(device, kDevWaitFrameEventX, uintptr_t{0}, uintptr_t{1},
+                                     static_cast<void*>(nullptr), uintptr_t{0}, &timeout_token);
+    SX_REQUIRE(timeout_hr == static_cast<intptr_t>(static_cast<int32_t>(0x80070102u)));
+    SX_REQUIRE(timeout_token == 0xDEADBEEFull);
+    // Restore the fast interval and take the next immediate origin: its token is
+    // the one after the anchor, so the timed-out wait did not consume one.
+    SX_REQUIRE(Call(device, kDevSetFrameIntervalX, static_cast<void*>(nullptr),
+                    uintptr_t{kIntervalUs}, uintptr_t{1}, uintptr_t{0}) == 0);
+    uint64_t next_token = 0;
+    SX_REQUIRE(Call(device, kDevWaitFrameEventX, uintptr_t{0}, uintptr_t{INFINITE},
+                    static_cast<void*>(nullptr), uintptr_t{0}, &next_token) == 0);
+    SX_REQUIRE(next_token == anchor_token + 1);
+    std::printf("test_d3d12_frame_pacing: frame-event timeout left the token unchanged\n");
+
     std::printf("test_d3d12_frame_pacing: OK\n");
     return 0;
 }

@@ -170,6 +170,11 @@ void WriteRunEvidenceFixture(const TempDirectory& temp, const std::string& memor
     WriteFile(temp.file(blackwall::kRunEvidenceInputFile),
               std::string("{\"schema\":\"") + blackwall::kRunEvidenceInputSchema +
                   "\",\"present\":true}");
+    WriteFile(temp.file(blackwall::kRunEvidenceSaveFile),
+              std::string("{\"schema\":\"") + blackwall::kRunEvidenceSaveSchema +
+                  "\",\"key\":\"save-0123456789abcdef\",\"present\":true,"
+                  "\"write_count\":1,\"readback_count\":1,\"bytes_written\":4096,"
+                  "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true}");
     WriteFile(temp.file(blackwall::kRunEvidenceMemoryFile), memory_json);
 }
 
@@ -472,6 +477,11 @@ void TestSessionReportCarriesMemoryBudgetAndGrowth() {
     acc.SetExitClass("clean");
     acc.SetInputPresent(true);
     acc.SetAudioPresent(true);
+    acc.SetSaveEvidenceJson(
+        std::string("{\"schema\":\"") + blackwall::kRunEvidenceSaveSchema +
+        "\",\"key\":\"save-0123456789abcdef\",\"present\":true,"
+        "\"write_count\":1,\"readback_count\":1,\"bytes_written\":4096,"
+        "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true}");
     for (int step = 0; step < 120; ++step) {
         const uint64_t grow = static_cast<uint64_t>(step) * kMiB;
         acc.SampleMemoryBytes(1 * kGiB + grow / 4, 6 * kGiB + grow, 4 * kGiB + grow / 2);

@@ -268,6 +268,15 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"device_lost\": " + JsonBool(report.device_lost) + ",\n";
     out += "  \"device_lost_reason\": " + JsonEscape(report.device_lost_reason) + ",\n";
 
+    out += "  \"unclean_end\": {\n";
+    out += "    \"marker_found\": " + JsonBool(report.unclean_end.marker_found) + ",\n";
+    out += "    \"boot_id\": " + JsonStringOrNull(report.unclean_end.boot_id) + ",\n";
+    out += "    \"started_unix_ms\": " + JsonCount(report.unclean_end.started_unix_ms) +
+           ",\n";
+    out += "    \"safe_mode_retry_armed\": " +
+           JsonBool(report.unclean_end.safe_mode_retry_armed) + "\n";
+    out += "  },\n";
+
     char pct[32] = {};
     std::snprintf(pct, sizeof(pct), "%.3f", report.warm_cache.coverage_pct);
     out += "  \"warm_cache\": {\n";
@@ -431,6 +440,27 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
     if (!read_bool(&doc, "device_lost", &report.device_lost)) return false;
     if (!read_string(&doc, "device_lost_reason", &report.device_lost_reason)) return false;
+
+    // Issue #759: the unclean-end members are additive; a document written
+    // before them parses with the defaults, a wrong type is refused.
+    const diag::Json* unclean = doc.Find("unclean_end");
+    if (unclean != nullptr) {
+        if (unclean->type != diag::Json::Type::kObject) {
+            *err = "boot report member \"unclean_end\" is not an object";
+            return false;
+        }
+        if (!read_bool(unclean, "marker_found", &report.unclean_end.marker_found)) {
+            return false;
+        }
+        if (!read_string(unclean, "boot_id", &report.unclean_end.boot_id)) return false;
+        if (!read_count(unclean, "started_unix_ms", &report.unclean_end.started_unix_ms)) {
+            return false;
+        }
+        if (!read_bool(unclean, "safe_mode_retry_armed",
+                       &report.unclean_end.safe_mode_retry_armed)) {
+            return false;
+        }
+    }
 
     const diag::Json* warm = doc.Find("warm_cache");
     if (warm != nullptr) {

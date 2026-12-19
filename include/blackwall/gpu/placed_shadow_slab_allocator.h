@@ -25,30 +25,19 @@
 // `slab_id` obtained from `Allocate` remains valid for `Free` even after
 // retirement. Look up the slab by `slab_id`, never by table index.
 //
-// `PlacedShadowSlabAllocator` vs `ShadowSlabPool`
-// (include/blackwall/gpu/coherence.h:1792-1860, src/gpu/coherence.cpp:2893-3091):
-// both carve small shadow buffers out of large slabs, and both are unwired. No
-// runtime path calls either one. `ShadowSlabPool` is exercised only by
-// tests/test_f80_hierarchical_writewatch.cpp and `PlacedShadowSlabAllocator`
-// only by tests/test_placed_shadow_slab_allocator.cpp; the D3D12.X shim does
-// not call the F80 slab pool yet (docs/AAA_READINESS.md, F80 entry). Both stay
-// in the tree for now under ADR 0005
-// (docs/plan/adr/0005-two-shadow-slab-allocators.md), which also binds the
-// follow-up: whichever allocator gets the first runtime call site becomes the
-// single slab pool and the other is removed.
+// History: `ShadowSlabPool` lived beside this allocator in coherence.h as a
+// second slab pool (ADR 0005, docs/plan/adr/0005-two-shadow-slab-allocators.md).
+// Issue #765 gave this allocator its first runtime call site (the D3D12.X shim
+// carves small shadow staging buffers from it behind
+// BLACKWALL_SHADOW_SLAB_ALLOCATOR), so the duplicate ShadowSlabPool was removed
+// and this is the single slab pool.
 //
-//   * ShadowSlabPool is the thread-safe pool owned by the coherence layer. It
-//     guards its state with a mutex, addresses slabs by a stable uint32_t slot
-//     that Trim never reuses, keeps an explicit live-placement table, answers
-//     with an outcome enum (Placed/Standalone/Refused), and exposes
-//     Release/Trim/Reset/GetStats.
-//
-//   * PlacedShadowSlabAllocator is the thread-hostile, device-free allocator for
-//     small shadow allocations (Issue #682). One allocator serves one lane and
-//     the caller serializes on the lane's own lock. It answers with Status, uses
-//     stable int64_t slab ids that survive table compaction in
-//     RetireUnusedSlabs (hence the stable-id lookup above), and exposes
-//     Allocate/Free/RetireUnusedSlabs/Stats.
+// The allocator is device-free: slabs are abstract bookkeeping and the caller
+// materialises one host resource per stable slab id. One allocator serves one
+// allocation lane and the caller serializes on the lane's own lock. It answers
+// with Status, uses stable int64_t slab ids that survive table compaction in
+// RetireUnusedSlabs (hence the stable-id lookup below), and exposes
+// Allocate/Free/RetireUnusedSlabs/Stats.
 
 #include <cstddef>
 #include <cstdint>
@@ -207,6 +196,11 @@ public:
     std::size_t RetireUnusedSlabs();
 
     SlabAllocatorStats Stats() const noexcept;
+
+    // True when `slab_id` names a slab the allocator still keeps (false for a
+    // retired slab, `kNullSlabId`, or an id never issued). Lets a caller
+    // release the host resource behind each retired slab once.
+    bool HasSlab(std::int64_t slab_id) const;
 
     std::size_t slab_bytes() const noexcept { return slab_bytes_; }
     std::size_t alignment() const noexcept { return alignment_; }

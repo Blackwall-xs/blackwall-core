@@ -48,6 +48,23 @@ enum class PacingMode : uint8_t {
     Percentile = 2,  // rolling-window percentile limiter with hysteresis
 };
 
+// What a finite frame-event wait did. A timeout leaves the schedule and the
+// token stream untouched, so the next call still sees the same slot.
+enum class FrameWaitResult : uint8_t {
+    SlotOpened = 0,
+    TimedOut = 1,
+};
+
+// Issue #762: what ScheduleFrameEventX registered for the frame origin. The
+// pacer signals the handle offset microseconds after the origin slot opens.
+struct FrameEventConfig {
+    uint32_t event_kind = 0;   // D3D12XBOX_FRAME_EVENT_ORIGIN / VSYNC
+    uint32_t flags = 0;
+    uint64_t offset_us = 0;
+    uintptr_t event_handle = 0;
+    bool armed = false;
+};
+
 // What the pacer holds. `interval_us` of zero leaves the frames unpaced, which is
 // what a title that never asked for an interval gets, unless a fixed interval is
 // selected by the switch.
@@ -55,6 +72,7 @@ struct PacingConfig {
     uint32_t interval_us = 0;
     uint32_t refresh_hz = 0;            // the output's own rate, 0 when unknown
     uint32_t max_latency_intervals = 1; // SetFrameIntervalX's `period`
+    uint32_t interval_flags = 0;        // SetFrameIntervalX's `flags`
     bool hardware_vblank = false;       // a present target that answers WaitForVBlank
     // The tail of a timer wait that is busy-spun on the clock instead of slept:
     // a waitable timer lands within a scheduler tick of its deadline, and the
@@ -118,6 +136,10 @@ public:
     // frame carries no `gpu_us`. The present path reads no tick with the
     // BLACKWALL_FRAME_LOG_GPU_US switch off.
     using GpuTickFn = std::function<bool(passes::FrameGpuTicks* tick)>;
+    // Issue #762: signals a scheduled frame event. In the shim this is SetEvent
+    // on the handle the title passed to ScheduleFrameEventX; a device-free test
+    // installs its own hook and reads the clock when it is called.
+    using FrameEventSignalFn = std::function<void(uintptr_t event_handle)>;
 
     PresentPacer();
 
@@ -133,9 +155,22 @@ public:
     // Installs the per-frame GPU tick source. With no source, or with
     // BLACKWALL_FRAME_LOG_GPU_US off, `EndFrame` records no `gpu_us`.
     void SetGpuTicks(GpuTickFn ticks);
+    // Issue #762: installs the hook that signals a scheduled frame event.
+    void SetFrameEventSignal(FrameEventSignalFn signal);
 
     // Blocks until this frame's slot. Answers the path the frame took.
     PacingPath BeginFrame();
+    // Issue #762: the frame-event wait. `timeout_ms` is UINT32_MAX for an
+    // infinite wait; a shorter wait that expires before the slot opens returns
+    // TimedOut without touching the schedule, the telemetry or the event hook.
+    FrameWaitResult BeginFrameWithTimeout(uint32_t timeout_ms,
+                                          PacingPath* out_path = nullptr);
+
+    // Issue #762: records the event handle, kind, offset and flags to signal at
+    // each frame origin. The schedule stays armed until replaced.
+    void ScheduleFrameEvent(uint32_t event_kind, uint64_t offset_us,
+                            uintptr_t event_handle, uint32_t flags = 0);
+    const FrameEventConfig& FrameEvent() const { return frame_event_; }
 
     // Records the frame against the slot BeginFrame held: its latency past the
     // slot, and whether the host took the present. A timed-out frame is counted
@@ -158,6 +193,7 @@ private:
 
     int64_t NowUs() const;
     void SleepTo(int64_t deadline_us);
+    void SignalScheduledFrameEvent(int64_t origin_us);
     int64_t EffectiveAskedIntervalUs() const;
     void PushSample(uint32_t sample_us);
     uint32_t MedianSampleUs() const;
@@ -177,6 +213,8 @@ private:
     VblankFn vblank_wait_;
     GpuTickFn gpu_ticks_;
     passes::FrameGpuTimestampPair gpu_pair_;
+    FrameEventSignalFn frame_event_signal_;
+    FrameEventConfig frame_event_{};
     // A target that refused WaitForVBlank once is not asked again: a lost output
     // does not turn every later frame into a failed call.
     bool vblank_available_ = false;

@@ -203,12 +203,14 @@ is skipped, and at most 16 entries are kept.
 | `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/run_evidence.h`](../include/blackwall/runtime/run_evidence.h) |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h) |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) |
+| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h) |
 | `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness` | [`docs/AV_SYNC.md`](AV_SYNC.md) |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness | [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 | `blackwall.frame-log` | `BLACKWALL_FRAME_LOG=1` | [`docs/FRAME_LOG.md`](FRAME_LOG.md) |
 | `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`docs/CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) |
+| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>` (one file; the bundle-root manifest contract) | [`docs/CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle (issue #780)" |
 
 ---
 
@@ -238,3 +240,37 @@ An older record without `pacing` still parses and fails `frame_pacing`, naming
 `pacing.seconds` as missing fields. The offline directory builder fills `pacing`
 from `frame-log.txt` when the log has frame records; a log with none leaves the
 member out rather than writing zeros.
+
+---
+
+## 5. `blackwall.save-evidence/1` save evidence document and the `save` member
+
+Written at run end when `BLACKWALL_SAVE_EVIDENCE_OUT` names a path
+([`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h),
+[`src/runtime/save_roots.cpp`](../src/runtime/save_roots.cpp),
+[`src/shims/xgameruntime_shim.cpp`](../src/shims/xgameruntime_shim.cpp)), and
+folded whole into the `save` member of a `blackwall.playability.evidence/1`
+record by the live session and, from `save.json`, by the offline directory
+builder.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `schema` | string | Always `blackwall.save-evidence/1`. |
+| `key` | string | Generated redacted key: `save-` followed by 16 lowercase hex digits of a 64-bit FNV-1a digest of the first save configuration id opened in the run. Never the configuration id, a title name or a user path. |
+| `present` | boolean | True when the save shim served any provider open, committed blob write or blob read-back during the run. |
+| `write_count` | number | Blobs committed by successful save updates. |
+| `readback_count` | number | Blobs returned successfully by a save read-back. |
+| `bytes_written` | number | Total bytes of the committed blobs. |
+| `sequence` | number | Monotone event counter: each provider open, committed blob write and blob read-back increments it by one. |
+| `readback_ok` | boolean | True when a blob read back matched the bytes this run wrote for the same root, container and blob. |
+| `restart_ok` | boolean | The restart round-trip verdict: true when a fresh provider opened on the same root read back a blob written through an earlier provider session with the same bytes. |
+
+**The `save_present` criterion.** `blackwall_playability_verify` passes
+`save_present` only when `save.present` is true and both `save.readback_ok` and
+`save.restart_ok` are true. A record without the `save` member still parses and
+fails `save_present`, naming `save.present`, `save.readback_ok` and
+`save.restart_ok` as missing fields; a member of the wrong type fails the same
+way and never refuses the record. The offline directory builder requires
+`save.json` and passes the document through whole as the record's `save`
+member; a missing, truncated or malformed `save.json` is refused naming the
+file and the criterion.
