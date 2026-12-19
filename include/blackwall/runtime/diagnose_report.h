@@ -18,6 +18,7 @@
 // guest offset: the ranges and classes come from the lines the runner itself
 // wrote.
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -72,6 +73,44 @@ struct ArtifactSummary {
 // diagnose document. `present` is true only when the text parsed as a
 // `blackwall.crash-evidence/1` object; a malformed or missing record folds
 // nothing and never fails the report.
+// Issue #766: one entry of the evidence record's `av_trace` object, the tail
+// of the AV trace ring the fault path copied: the call token (`api`), its short
+// detail and the result it returned.
+struct AvTraceEvidenceEntry {
+    uint64_t seq = 0;
+    std::string api;
+    std::string detail;
+    std::string result;
+};
+
+// The evidence record's `av_trace` object. `present` is true only when the
+// record carried an object; an older record without the member keeps the
+// diagnose output unchanged. `entries` is bounded to `kCrashEvidenceAvTraceMax`.
+struct AvTraceEvidence {
+    bool present = false;
+    bool enabled = false;
+    bool readable = true;
+    uint64_t recorded = 0;
+    std::vector<AvTraceEvidenceEntry> entries;
+};
+
+// The evidence record's `dred` object: the deep capture switch and whether a
+// device creation asked the runtime for the capture.
+struct DredEvidence {
+    bool present = false;
+    bool armed = false;
+    bool capture_requested = false;
+    bool readable = true;
+    bool settings = false;
+    bool settings1 = false;
+    bool auto_breadcrumbs = false;
+    bool page_fault = false;
+    bool breadcrumb_context = false;
+};
+
+// The number of `av_trace` entries a diagnose report keeps from one record.
+inline constexpr size_t kCrashEvidenceAvTraceMax = 16;
+
 struct CrashEvidenceInfo {
     bool present = false;
     std::string schema;
@@ -84,6 +123,8 @@ struct CrashEvidenceInfo {
     bool dump_written = false;
     std::vector<std::string> frames;
     std::vector<std::string> switches;
+    AvTraceEvidence av_trace;
+    DredEvidence dred;
 };
 
 // One stub thunk that ran, keyed by `dll!symbol`, with its highest hit count.

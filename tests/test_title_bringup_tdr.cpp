@@ -918,6 +918,58 @@ int TestDredForensics() {
         blackwall::runtime::FormatTdrSnapshot(diagnostics, nullptr, 0, nullptr);
     SX_CHECK(plain.find("DRED forensics") == std::string::npos);
 
+    // Issue #766: the capture state the crash evidence record reads back. The
+    // shim publishes what a device creation applied; the fixed read returns it
+    // with `armed` from BLACKWALL_DRED, and a held page lock marks the section
+    // unreadable instead of waiting.
+    {
+        blackwall::gpu::DredCaptureState published;
+        published.capture_requested = true;
+        published.settings = true;
+        published.settings1 = true;
+        published.auto_breadcrumbs = true;
+        published.page_fault = true;
+        published.breadcrumb_context = true;
+        blackwall::gpu::PublishDredCaptureState(published);
+        blackwall::gpu::DredCaptureStateFixed read_back;
+        blackwall::gpu::ReadDredCaptureStateFixed(&read_back);
+        SX_CHECK(read_back.readable);
+        SX_CHECK(read_back.armed == blackwall::gpu::DredEnabled());
+        SX_CHECK(read_back.capture_requested);
+        SX_CHECK(read_back.settings);
+        SX_CHECK(read_back.settings1);
+        SX_CHECK(read_back.auto_breadcrumbs);
+        SX_CHECK(read_back.page_fault);
+        SX_CHECK(read_back.breadcrumb_context);
+#if defined(_WIN32)
+        const std::wstring name =
+            L"Local\\BlackwallDredState-" + std::to_wstring(GetCurrentProcessId());
+        HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+        SX_CHECK(mapping != nullptr);
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG));
+            SX_CHECK(view != nullptr);
+            if (view != nullptr) {
+                volatile LONG* lock = static_cast<volatile LONG*>(view);
+                InterlockedExchange(lock, 1);
+                const ULONGLONG start = GetTickCount64();
+                blackwall::gpu::ReadDredCaptureStateFixed(&read_back);
+                const ULONGLONG elapsed = GetTickCount64() - start;
+                InterlockedExchange(lock, 0);
+                SX_CHECK(!read_back.readable);
+                SX_CHECK(!read_back.capture_requested);
+                SX_CHECK(elapsed < 1000);
+                UnmapViewOfFile(view);
+            }
+            CloseHandle(mapping);
+        }
+#endif
+        // The read goes back to the published values once the lock is free.
+        blackwall::gpu::ReadDredCaptureStateFixed(&read_back);
+        SX_CHECK(read_back.readable);
+        SX_CHECK(read_back.capture_requested);
+    }
+
     std::cout << "[test_title_bringup_tdr] F49 DRED forensics: "
               << forensics.breadcrumbs.size() << " node(s), last completed "
               << forensics.LastCompletedCommand() << " of "
