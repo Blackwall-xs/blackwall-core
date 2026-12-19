@@ -13,6 +13,13 @@
     "presented_fps": 60.2,
     "seconds": 60.0
   },
+  "pacing": {
+    "p95_us": 16500,
+    "p99_us": 18000,
+    "hitches": 0,
+    "frames": 3600,
+    "seconds": 60.0
+  },
   "input": {
     "present": true
   },

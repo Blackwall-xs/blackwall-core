@@ -611,6 +611,7 @@ Status RunSyntheticBenchmark(XMemRuntime& runtime, const BenchOptions& options,
     out.r2_rung = result.rung;
     out.output_resolution = options.output_resolution;
     out.cache_mode = CacheModeName(options.cache_mode);
+    out.source = kReportSourceWorkload;
     out.cache = result.cache;
     out.memory = result.memory;
     out.rendered = result.rendered;
@@ -647,6 +648,7 @@ Status RunResolutionLadder(XMemRuntime& runtime, const BenchOptions& options,
     DescribeAdapter(runtime, out);
     out.output_resolution = options.output_resolution;
     out.cache_mode = CacheModeName(options.cache_mode);
+    out.source = kReportSourceWorkload;
 
     // The rung that matches the output resolution is the one the adapter row
     // reports; the last rung stands in when none matches.
