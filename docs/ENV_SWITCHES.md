@@ -195,6 +195,7 @@ These switches are read only by the test harness or the synthetic test titles un
 | `BLACKWALL_GEN9_XVD` | `gen9_bringup_assets.xvd` | Path to the gen9_bringup XVD asset. | `tests/synthetic_games/gen9_bringup/main.cpp` |
 | `BLACKWALL_REF_ORACLE_STRICT` | off | A value starting with `1` makes reference-oracle differences fail the test. | `tests/test_rdna2_ref_oracle.cpp` |
 | `BLACKWALL_TEST_BC` | 1 | Lowest BC format number the BCPack GPU decode parity test runs. | `tests/test_bcpack_gpu.cpp` |
+| `BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK` | off | A value starting with `1` makes the guest XAudio2 shim's host mastering-voice create report a device failure, so `test_xaudio2` and `test_boot_report` drive the real silent output fallback branch with no audio device present. | `src/shims/xaudio2_guest.cpp`, `tests/test_xaudio2.cpp`, `tests/test_boot_report.cpp` |
 | `BLACKWALL_XMA_TEST_COMPLETION_HOLD_MS` | 0 (off) | Holds a decoded XMA2 job for the stated milliseconds between block registration and the host submit, so `test_xaudio2_guest` can race a flush or a voice destroy against an in-flight completion. | `src/shims/xaudio2_guest.cpp`, `tests/test_xaudio2_guest.cpp` |
 | `BLACKWALL_XMA_TEST_STALL_MS` | 0 (off) | Holds each XMA2 decode worker job for the stated milliseconds before decoding, so `test_xaudio2_guest` can prove submit returns and the block ceiling refuses while the worker is stalled. | `src/shims/xaudio2_guest.cpp`, `tests/test_xaudio2_guest.cpp` |
 
