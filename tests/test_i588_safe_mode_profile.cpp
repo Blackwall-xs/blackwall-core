@@ -139,6 +139,18 @@ void TestSafeModeSetMatchesDocumentation() {
     // Same size, same order, same names.
     SX_REQUIRE(SafeModeSetMatches(documented, implemented));
 
+    // Issue #861: the two class B switches a title profile can arm are named
+    // entries of the set, so a profile cannot keep either one on under safe
+    // mode.
+    auto in_set = [&implemented](const char* name) {
+        for (const char* entry : implemented) {
+            if (std::string(entry) == name) return true;
+        }
+        return false;
+    };
+    SX_REQUIRE(in_set("BLACKWALL_D3D12X_EXTENDED_SLOTS"));
+    SX_REQUIRE(in_set("BLACKWALL_GPU_STATE_SHADOW"));
+
     // No duplicate entry, every entry is a documented runner switch row, and
     // the safe-mode switch itself is a row and not one of its own disabled set.
     bool saw_safe_mode_row = false;
@@ -179,7 +191,9 @@ const char* kSafeModeNames[] = {"BLACKWALL_SAFE_MODE", "BLACKWALL_CONSOLE_RESERV
                                 "BLACKWALL_UAV_WRITEBACK", "BLACKWALL_GPU_UPLOAD",
                                 "BLACKWALL_PSO_BLOB_CACHE",
                                 "BLACKWALL_ROOT_BINDING_PROMOTION",
-                                "BLACKWALL_D3D12X_TRANSLATE"};
+                                "BLACKWALL_D3D12X_TRANSLATE",
+                                "BLACKWALL_D3D12X_EXTENDED_SLOTS",
+                                "BLACKWALL_GPU_STATE_SHADOW"};
 
 void ClearEnvironment() {
     for (const char* name : kSafeModeNames) {
@@ -359,6 +373,10 @@ void TestProfileClassBKeysYieldToSafeMode() {
     SX_REQUIRE(GetEnvironment("BLACKWALL_DESCRIPTOR_MIRROR") == "1");
     SX_REQUIRE(GetEnvironment("BLACKWALL_SHADER_HEAP_CEILING") == "1");
     SX_REQUIRE(GetEnvironment("BLACKWALL_VRAM_SLABS") == "1");
+    // Issue #861: the profile arms both newer switches first, so the 0 below is
+    // the safe-mode override and not an absent value.
+    SX_REQUIRE(GetEnvironment("BLACKWALL_D3D12X_EXTENDED_SLOTS") == "1");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_GPU_STATE_SHADOW") == "1");
     const bool safe_mode = blackwall::ResolveSafeMode(blackwall::EmulatorConfig{}, safe_profile);
     SX_REQUIRE(safe_mode);
     blackwall::PublishSafeModeEnvironment(safe_mode);
@@ -369,10 +387,12 @@ void TestProfileClassBKeysYieldToSafeMode() {
         }
         SX_REQUIRE(GetEnvironment(name) == "0");
     }
+    // Issue #861: safe mode with a profile enabling each of the two newer
+    // class B switches publishes the disabled value for them.
+    SX_REQUIRE(GetEnvironment("BLACKWALL_D3D12X_EXTENDED_SLOTS") == "0");
+    SX_REQUIRE(GetEnvironment("BLACKWALL_GPU_STATE_SHADOW") == "0");
     // A class B key outside the safe-mode set keeps the value the profile gave it.
-    SX_REQUIRE(GetEnvironment("BLACKWALL_GPU_STATE_SHADOW") == "1");
     SX_REQUIRE(GetEnvironment("BLACKWALL_PSO_EVICT") == "1");
-    SX_REQUIRE(GetEnvironment("BLACKWALL_D3D12X_EXTENDED_SLOTS") == "1");
     SX_REQUIRE(GetEnvironment("BLACKWALL_THREAD_PLACEMENT") == "1");
 
     // Control: safe mode off writes only the state variable, so the profile

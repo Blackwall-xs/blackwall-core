@@ -256,6 +256,11 @@ EMITTERS = (
             TITLE_PROFILE_KEYS,
             first_member="version",
             fixture=("title-profile", TITLE_PROFILE_FIXTURE)),
+    Emitter("conformance_findings",
+            ("const", "include/blackwall/gpu/conformance_findings.h", "kFindingsSchema"),
+            "include/blackwall/gpu/conformance_findings.h",
+            ("adapters",),
+            fixture=("json", "tests/fixtures/conformance/baseline.json")),
 )
 
 
