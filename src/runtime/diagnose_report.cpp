@@ -905,7 +905,10 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
         } else if (Contains(line, "commit-headroom shed") && memory_class.empty()) {
             memory_class = "commit-headroom";
         }
-        if (Contains(line, "[Blackwall][device-lost] ")) device_lost_observed = true;
+        // Only the trap's removal observation counts, never its startup arming
+        // notice (`[Blackwall][device-lost] trap installed`), so a clean run
+        // with BLACKWALL_D3D_LOST_TRAP armed keeps its pre-#758 report.
+        if (Contains(line, "[Blackwall][device-lost] thread ")) device_lost_observed = true;
         if (fault_seen.seen && i > fault_seen.line_index) {
             if (Contains(line, "[Blackwall][av-trace] stack[")) {
                 ParseStackLine(line, &fault);

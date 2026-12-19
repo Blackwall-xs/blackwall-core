@@ -870,6 +870,28 @@ void TestCrashClassificationInDiagnose() {
         SX_REQUIRE(!bad.crash_classification.matched);
         SX_REQUIRE(FormatDiagnoseJson(bad) == clean_json);
         SX_REQUIRE(FormatDiagnoseMarkdown(bad) == clean_markdown);
+
+        // The trap's startup arming notice is not a removal observation: a
+        // clean run with BLACKWALL_D3D_LOST_TRAP armed keeps the pre-#758
+        // JSON and Markdown.
+        const DiagnoseReport armed = BuildDiagnoseReport(
+            "[Blackwall][device-lost] trap installed\n", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(!armed.crash_classification.matched);
+        SX_REQUIRE(FormatDiagnoseJson(armed) == clean_json);
+        SX_REQUIRE(FormatDiagnoseMarkdown(armed) == clean_markdown);
+    }
+    // The trap's removal observation line still classifies the run.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        const DiagnoseReport report = BuildDiagnoseReport(
+            "[Blackwall][device-lost] thread 4321: DXGI_ERROR_DEVICE_REMOVED\n", options,
+            outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::Medium);
     }
 }
 
