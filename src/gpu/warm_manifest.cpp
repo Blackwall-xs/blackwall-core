@@ -589,6 +589,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #845: the device-slot answers change no cached bytes or cache
+        // identity.
+        {"BLACKWALL_INPUT_DEVICE_SLOTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_INPUT_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #850: the poll cadence starts a background input sampler and
         // changes no cached bytes or cache identity.
