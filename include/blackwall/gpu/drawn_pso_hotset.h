@@ -12,11 +12,13 @@
 // one fetch_add and one store per draw, no mutex, no allocation.
 //
 // A flusher drains the ring - every so many frames, and once more when the run
-// leaves - into the hot set, the set of graphics states the run drew with.
-// The hot set is written to `drawn-pipelines.txt` in the directory the run
-// names, and a later run reads it back, so the states a title drew with last
-// time are known before this one has drawn anything: a warm-up can keep them
-// resident and a caller can spare them from a release.
+// leaves - into the hot set, the set of pipeline states the run drew or
+// dispatched with: the graphics states a frame draws with and, since issue
+// #746, the compute states a dispatch binds. The hot set is written to
+// `drawn-pipelines.txt` in the directory the run names, and a later run reads
+// it back, so the states a title used last time are known before this one has
+// done anything: a warm-up can keep them resident and a caller can spare them
+// from a release.
 //
 // The release half lives with the residency tracker: after a flush, a graphics
 // state the hot set does not name is released as soon as its per-PSO driver
@@ -89,6 +91,11 @@ public:
     // recorded for a hash is the one the set keeps.
     void RecordDrawn(std::uint64_t hash, std::uint64_t manifest_key);
 
+    // Issue #746: records one compute state a dispatch bound, with the
+    // manifest pipeline key beside its digest (issue #852). It shares the same
+    // ring and hot set the draws use, so warm-cache and hot-set coverage count
+    // the compute states a run really dispatched with as well.
+    void RecordComputeDispatch(std::uint64_t hash, std::uint64_t manifest_key);
     // Drains the ring into the hot set and answers the hashes that joined it
     // in this drain, oldest first, duplicates collapsed. One flusher at a
     // time. A ring the flusher did not reach for a whole lap keeps its newest
