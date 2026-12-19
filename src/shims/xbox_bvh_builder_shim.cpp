@@ -1177,16 +1177,24 @@ bool RecordOne(DxrContext& ctx, const XbBuildDesc& desc, bool rehydrate,
             // The newest generation of the instance's structure, including one
             // a batch earlier in this recording staged: a top level built after
             // a bottom level in the same batch has to point at its new address.
+            bvh_rt::StructureGenerations<ID3D12Resource>::Generation target;
+            const bool present =
+                ctx.generations().Find(guest, &target) && target.result != nullptr;
+            // A generation staged earlier in this batch (not published yet) is
+            // a structure the batch built: its build generation is recorded
+            // when the batch answers, after this loop, so the shared record
+            // still reads 0 for it here. A published generation with a zero
+            // record (an evicted entry) still reads as unbuilt and is dropped.
+            const bool staged_here = present && !target.published;
             if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
-                blackwall::RtBuildGeneration(guest) == 0) {
+                blackwall::RtBuildGeneration(guest) == 0 && !staged_here) {
                 if (blackwall::ConsultRtUnbuiltPolicy(guest, true, rt_policy,
                                                       "XboxBvhBuilder::Build")
                         .drop) {
                     return false;
                 }
             }
-            bvh_rt::StructureGenerations<ID3D12Resource>::Generation target;
-            if (!ctx.generations().Find(guest, &target) || target.result == nullptr) {
+            if (!present) {
                 return false;
             }
             values[i].AccelerationStructure = target.result->GetGPUVirtualAddress();
