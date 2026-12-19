@@ -203,6 +203,7 @@ is skipped, and at most 16 entries are kept.
 | `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/run_evidence.h`](../include/blackwall/runtime/run_evidence.h) |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h) |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) |
+| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h) |
 | `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness` | [`docs/AV_SYNC.md`](AV_SYNC.md) |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness | [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 | `blackwall.frame-log` | `BLACKWALL_FRAME_LOG=1` | [`docs/FRAME_LOG.md`](FRAME_LOG.md) |
@@ -243,7 +244,41 @@ member out rather than writing zeros.
 
 ---
 
-## 5. `blackwall.boot-plan/1` (`blackwall boot --print-plan`)
+## 5. `blackwall.save-evidence/1` save evidence document and the `save` member
+
+Written at run end when `BLACKWALL_SAVE_EVIDENCE_OUT` names a path
+([`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h),
+[`src/runtime/save_roots.cpp`](../src/runtime/save_roots.cpp),
+[`src/shims/xgameruntime_shim.cpp`](../src/shims/xgameruntime_shim.cpp)), and
+folded whole into the `save` member of a `blackwall.playability.evidence/1`
+record by the live session and, from `save.json`, by the offline directory
+builder.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `schema` | string | Always `blackwall.save-evidence/1`. |
+| `key` | string | Generated redacted key: `save-` followed by 16 lowercase hex digits of a 64-bit FNV-1a digest of the first save configuration id opened in the run. Never the configuration id, a title name or a user path. |
+| `present` | boolean | True when the save shim served any provider open, committed blob write or blob read-back during the run. |
+| `write_count` | number | Blobs committed by successful save updates. |
+| `readback_count` | number | Blobs returned successfully by a save read-back. |
+| `bytes_written` | number | Total bytes of the committed blobs. |
+| `sequence` | number | Monotone event counter: each provider open, committed blob write and blob read-back increments it by one. |
+| `readback_ok` | boolean | True when a blob read back matched the bytes this run wrote for the same root, container and blob. |
+| `restart_ok` | boolean | The restart round-trip verdict: true when a fresh provider opened on the same root read back a blob written through an earlier provider session with the same bytes. |
+
+**The `save_present` criterion.** `blackwall_playability_verify` passes
+`save_present` only when `save.present` is true and both `save.readback_ok` and
+`save.restart_ok` are true. A record without the `save` member still parses and
+fails `save_present`, naming `save.present`, `save.readback_ok` and
+`save.restart_ok` as missing fields; a member of the wrong type fails the same
+way and never refuses the record. The offline directory builder requires
+`save.json` and passes the document through whole as the record's `save`
+member; a missing, truncated or malformed `save.json` is refused naming the
+file and the criterion.
+
+---
+
+## 6. `blackwall.boot-plan/1` (`blackwall boot --print-plan`)
 
 Emitted by `FormatBootPlanJson`
 ([`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h),
