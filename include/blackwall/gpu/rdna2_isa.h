@@ -379,6 +379,22 @@ bool TwoOverPiBit(int index);
 // infinity and a NaN all take the same path.
 uint64_t TrigPreopF64Bits(uint64_t s0_bits, uint32_t s1);
 
+// The rule of the conformance runner's `lds_atomics` case (issue #572), one
+// lane's four dwords in its own UAV slot: the lane first writes its own number
+// into its shared-memory slot, then adds one (the returning add reads the lane
+// number it wrote), then compare-exchanges the incremented value for 9 (the
+// returning compare-exchange reads `lane + 1`), reads the slot back (9), writes
+// the lane number over it again and reads that back (the lane number). The
+// program initializes the slot itself, because shared memory is not
+// zero-initialized between dispatches.
+std::array<uint32_t, 4> LdsAtomicsLaneDwords(uint32_t lane);
+
+// The rule of the conformance runner's `global_atomic` case (issue #572): each
+// of `lanes` lanes adds `lane + 1` to one device counter, so after the barrier
+// the counter reads the sum of the first `lanes` positive integers, which
+// every lane records in its own four-dword slot. The sum wraps in 32 bits.
+uint32_t GlobalAtomicCounter(uint32_t lanes);
+
 // The rule of `v_lerp_u8`: `(s0.u8 * s1.u8 + (s2.u8 << 8) + 0x80) >> 8`.
 uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c);
 

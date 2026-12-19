@@ -1738,14 +1738,13 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             ("0x1002", "RDNA 2", "32.0"),
         )
         outcomes = {case["case"]: case["outcome"] for case in adapter["cases"]}
-        # Issue #573 fixed cfg_divergence and wave_reduce_u32 on the discrete
-        # adapter, so the baseline records them as passes; the three findings
-        # left are the cases still open on this host.
+        # Issue #572 fixed lds_atomics and global_atomic, and issue #573 fixed
+        # cfg_divergence and wave_reduce_u32 on the discrete adapter, so the
+        # baseline records them as passes; trig_preop_f64 is the one finding
+        # still open on this host.
         self.assertEqual(
             sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
             [
-                "global_atomic",
-                "lds_atomics",
                 "trig_preop_f64",
             ],
         )

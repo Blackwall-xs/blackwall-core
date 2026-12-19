@@ -557,6 +557,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #575: the compute compiler containment changes how a faulted
+        // compute state is answered at run time; it changes no cached bytes and
+        // no cache identity.
+        {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #833: the console sampler description is decoded into a host
         // sampler at a device call and changes no cached shader bytes and no
@@ -689,6 +693,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_RESERVED_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #578: the residency priority policy assigns and demotes host
+        // resource priorities; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_RESIDENCY_PRIORITY_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_ROOT_BINDING_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RT_DUMP", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #751: the unbuilt-structure policy drops unbuilt ray work and
