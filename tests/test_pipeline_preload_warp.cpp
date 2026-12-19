@@ -204,13 +204,14 @@ int main() {
     SX_REQUIRE(_putenv_s("BLACKWALL_PRELOAD_RAM_FLOOR_MB", "16") == 0);
 
     // The recorded console program, written beside the book the way a previous
-    // run's book recording leaves it.
+    // run's book recording leaves it. Issue #746: a compute entry carries its
+    // one translated shader blob in the compute slot (cs_blob).
     const std::vector<uint8_t> container = BuildFspxContainer(MakeRdna2ComputeProgram());
-    const uint64_t ps_digest =
+    const uint64_t cs_digest =
         blackwall::HashShaderBytes(container.data(), container.size());
-    const std::string ps_blob_name =
-        blackwall::gpu::PipelineBookShaderBlobName(ps_digest);
-    SX_REQUIRE(WriteBlob((std::filesystem::path(book_dir) / ps_blob_name).string(), container));
+    const std::string cs_blob_name =
+        blackwall::gpu::PipelineBookShaderBlobName(cs_digest);
+    SX_REQUIRE(WriteBlob((std::filesystem::path(book_dir) / cs_blob_name).string(), container));
 
     // The root signature the state will be built under, serialized exactly as
     // the handle root signature creation serializes the console description
@@ -245,11 +246,11 @@ int main() {
     blackwall::gpu::PipelineBookEntry entry;
     entry.key = 0x5760ull;
     entry.kind = "compute";
-    entry.ps_digest = ps_digest;
+    entry.cs_digest = cs_digest;
     entry.root_signature_digest = root_signature_digest;
     entry.shader_bytes = container.size();
     entry.sample_count = 1u;
-    entry.ps_blob = ps_blob_name;
+    entry.cs_blob = cs_blob_name;
     const std::string book_path =
         (std::filesystem::path(book_dir) /
          std::string(blackwall::gpu::kPipelineBookFileName))
@@ -367,22 +368,27 @@ int main() {
 
     // Issue #576 fix round 1 (B3): a second synthetic device fills its own lift
     // cache. Its own counters report the preload, its own lift cache shows the
-    // one lift miss, and the first device's counters do not move.
+    // one lift miss, and the first device's counters do not move. Issue #746: a
+    // state the first device built through the handle API was also recorded in
+    // the book (kind "compute", one shader blob), so a book that holds that
+    // record too preloads two states of the same program: the first lifts and
+    // the second is answered from this device's own lift cache.
+    const uint32_t recorded_states = pso != 0 ? 2u : 1u;
     {
         D3D12XBOX_PIPELINE_CACHE_STATS stats2{};
         uint64_t device2 = 0;
         SX_REQUIRE(D3D12XboxCreateSyntheticDevice(&params, &device2) == 0 && device2 != 0);
         SX_REQUIRE(WaitForPreload(device2, &stats2));
         // The book also carries the shader lifts the first device recorded into
-        // it (kind "shader", no blob, refused by the plan); the recorded state
-        // is still admitted, submitted and lifted into this device's own cache.
-        SX_REQUIRE(stats2.PsoPreloadEntries >= 1u);
-        SX_REQUIRE(stats2.PsoPreloadAdmitted == 1u);
-        SX_REQUIRE(stats2.PsoPreloadSubmitted == 1u);
-        SX_REQUIRE(stats2.PsoPreloaded == 1u);
+        // it (kind "shader", no blob, refused by the plan); the recorded states
+        // are still admitted, submitted and lifted into this device's own cache.
+        SX_REQUIRE(stats2.PsoPreloadEntries >= recorded_states);
+        SX_REQUIRE(stats2.PsoPreloadAdmitted == recorded_states);
+        SX_REQUIRE(stats2.PsoPreloadSubmitted == recorded_states);
+        SX_REQUIRE(stats2.PsoPreloaded == recorded_states);
         SX_REQUIRE(stats2.PsoPreloadDeferred == 0u);
         SX_REQUIRE(stats2.LiftCacheMisses == 1u);
-        SX_REQUIRE(stats2.LiftCacheHits == 0u);
+        SX_REQUIRE(stats2.LiftCacheHits == recorded_states - 1u);
         SX_REQUIRE(stats2.CacheMisses == 0u);
         D3D12XBOX_PIPELINE_CACHE_STATS first_again{};
         SX_REQUIRE(D3D12XboxGetPipelineCacheStats(device, &first_again) == 0);
@@ -412,7 +418,7 @@ int main() {
         uint64_t proxy_misses = 0;
         SX_REQUIRE(WaitForProxyPreload(proxy, &proxy_hits, &proxy_misses));
         SX_REQUIRE(proxy_misses == 1u);
-        SX_REQUIRE(proxy_hits == 0u);
+        SX_REQUIRE(proxy_hits == recorded_states - 1u);
         // The COM CreateRootSignature over the very blob the book recorded the
         // digest of: ProxyCreateRootSignature keys it with HashShaderBytes.
         void* rs_proxy = nullptr;

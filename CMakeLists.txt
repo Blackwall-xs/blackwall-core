@@ -145,6 +145,7 @@ add_library(blackwall_core STATIC
     src/gpu/vulkan_present.cpp
     src/gpu/frame_capture.cpp
     src/gpu/frame_replay.cpp
+    src/gpu/live_frame_capture.cpp
     src/gpu/rt_bvh.cpp
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp
@@ -204,6 +205,7 @@ add_library(blackwall_core STATIC
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
     src/runtime/av_sync_harness.cpp
+    src/runtime/av_sync_live.cpp
     src/runtime/input_evidence.cpp
     src/runtime/timer_resolution.cpp
     src/runtime/ecoqos.cpp
@@ -570,6 +572,7 @@ target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
+blackwall_enable_warnings_for_source(src/runtime/av_sync_live.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_plan.cpp)
 blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
@@ -1986,6 +1989,11 @@ blackwall_add_test(test_mesh_shader_emulate tests/test_mesh_shader_emulate.cpp)
 blackwall_enable_warnings(test_mesh_shader_emulate)
 blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
+# Issue #628: the live frame capture of the D3D12.X shim. The byte cap and the
+# switch need no device; the live half drives two indexed triangles through the
+# guest COM path on WARP and replays the capture against a reference frame.
+blackwall_add_test(test_live_frame_capture tests/test_live_frame_capture.cpp)
+target_link_libraries(test_live_frame_capture PRIVATE d3d12_xs)
 # Issue #854: the synthetic golden frame corpus. Renders one clear and textured
 # raster scene and one compute readback scene on the default software-raster
 # (WARP) adapter, compares each against the committed manifest and PPM
@@ -2358,6 +2366,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/warmup-book/pipeline-book.jsonl"
 "{\"v\":1,\"key\":\"0000000000000001\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
 "
 "{\"v\":1,\"key\":\"0000000000000002\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
+"
+"{\"v\":1,\"key\":\"0000000000000003\",\"kind\":\"compute\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":0,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\",\"cs\":\"0\",\"cs_blob\":\"\"}
 "
 )
 add_test(

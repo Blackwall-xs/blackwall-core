@@ -1340,6 +1340,22 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoPreloadStopReason;
     uint64_t LiftCacheHits;
     uint64_t LiftCacheMisses;
+    // Issue #577: the per-state blob cache's asynchronous writer and read-ahead
+    // prefetch. `PsoBlobPending` and `PsoBlobPendingBytes` are the stores queued
+    // for the writer or being written at this moment, `PsoBlobDropped` the
+    // stores the pending-bytes cap refused; `PsoPrefetchHits` and
+    // `PsoPrefetchMisses` are the loads the read-ahead buffer answered and the
+    // loads it did not hold while it was armed, `PsoPrefetchedBytes` the blob
+    // payload bytes it read ahead and validated, and `PsoPrefetchRefused` the
+    // recorded entries refused by their size, digest or header version check.
+    // All zero while the two switches are off.
+    uint64_t PsoBlobPending;
+    uint64_t PsoBlobPendingBytes;
+    uint64_t PsoBlobDropped;
+    uint64_t PsoPrefetchHits;
+    uint64_t PsoPrefetchMisses;
+    uint64_t PsoPrefetchedBytes;
+    uint64_t PsoPrefetchRefused;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
