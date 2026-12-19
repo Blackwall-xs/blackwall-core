@@ -2,17 +2,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/d3d12x_out_of_line.h"
+#include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/runtime/av_trace.h"
 
 #define SX_CHECK(cond)                                                          \
@@ -39,6 +47,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
 #endif
 
 namespace {
@@ -1069,10 +1078,32 @@ int RunGuestCallExceptionBoundaryProbe() {
     return 0;
 }
 
+// Issue #832: the pipeline-cache description path counters export, device free.
+// The reset zeroes every counter and a null stats pointer is refused.
+int RunPipelineCacheDescStatsProbe() {
+    SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(nullptr), -1);
+    BlackwallResetPipelineCacheDescStats();
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS stats{};
+    SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&stats), 0);
+    SX_CHECK_EQ(stats.Seen, uint64_t{0});
+    SX_CHECK_EQ(stats.Created, uint64_t{0});
+    SX_CHECK_EQ(stats.Refused, uint64_t{0});
+    SX_CHECK_EQ(stats.DepthOnly, uint64_t{0});
+    SX_CHECK_EQ(stats.StructBlocks, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilRefused, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilCallFailed, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilPolicyRefused, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilUnvalidated, uint64_t{0});
+    SX_CHECK_EQ(stats.SigUnderbound, uint64_t{0});
+    SX_CHECK_EQ(stats.SigCoverage, uint64_t{0});
+    return 0;
+}
+
 int main() {
     // Issue #830: the device-free guest-call exception boundary probe runs
     // before any device exists.
     if (RunGuestCallExceptionBoundaryProbe() != 0) return 1;
+    if (RunPipelineCacheDescStatsProbe() != 0) return 1;
     // Issue #846: the command-allocator fallback split, before the parity device
     // is created.
 #if defined(_WIN32)
@@ -1291,6 +1322,198 @@ int main() {
     SX_CHECK_EQ(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_tlas), 0);
     SX_CHECK_EQ(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_blas), 0);
     SX_CHECK(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_blas) != 0);
+
+#if defined(_WIN32)
+    // Issue #832: the handle path accepts a graphics state with no pixel
+    // module as the standard depth-only shape, skips the pixel-stage lift and
+    // the VS-PS linkage repair, and still refuses a state with no vertex stage.
+    // A state with both stages keeps its existing shape and build.
+    {
+        // A pipeline book directory, armed before the first recorded handle
+        // state, so the depth-only state's book line is checked beside the
+        // two-stage one and both are driven through the offline warm-up and the
+        // in-run preload.
+        const std::filesystem::path book_dir =
+            std::filesystem::path(BLACKWALL_BINARY_DIR) /
+            ("bw-pr878-book-" + std::to_string(GetCurrentProcessId()));
+        std::error_code book_ec;
+        std::filesystem::remove_all(book_dir, book_ec);
+        SX_CHECK(std::filesystem::create_directories(book_dir, book_ec));
+        SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WARMUP", "0") == 0);
+        SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_BOOK", book_dir.string().c_str()) == 0);
+
+        const char* const vs_source =
+            "float4 main(uint id : SV_VertexID) : SV_Position {"
+            " return float4((float)id, 0.0f, 0.0f, 1.0f); }";
+        const char* const ps_source =
+            "float4 main(float4 p : SV_Position) : SV_Target0 {"
+            " return float4(1.0f, 0.0f, 0.0f, 1.0f); }";
+        ID3DBlob* vs_blob = nullptr;
+        ID3DBlob* ps_blob = nullptr;
+        ID3DBlob* errors = nullptr;
+        SX_CHECK(SUCCEEDED(D3DCompile(vs_source, std::strlen(vs_source), "bw_depth_vs.hlsl",
+                                      nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs_blob,
+                                      &errors)));
+        if (errors) {
+            errors->Release();
+            errors = nullptr;
+        }
+        SX_CHECK(vs_blob != nullptr);
+        SX_CHECK(SUCCEEDED(D3DCompile(ps_source, std::strlen(ps_source), "bw_depth_ps.hlsl",
+                                      nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps_blob,
+                                      &errors)));
+        if (errors) {
+            errors->Release();
+            errors = nullptr;
+        }
+        SX_CHECK(ps_blob != nullptr);
+
+        D3D12XBOX_ROOT_SIGNATURE_DESC root_desc{};
+        uint64_t root = 0;
+        SX_CHECK_EQ(D3D12XboxCreateRootSignature(dev, &root_desc, &root), 0);
+
+        D3D12XBOX_GRAPHICS_PSO_DESC depth_only{};
+        depth_only.RootSignatureHandle = root;
+        depth_only.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+        depth_only.PS = {nullptr, 0};
+        depth_only.RtvFormat = 0;
+        uint64_t depth_only_pso = 0;
+        const int32_t depth_only_hr =
+            D3D12XboxCreateGraphicsPipelineState(dev, &depth_only, &depth_only_pso);
+        SX_CHECK_EQ(depth_only_hr, 0);
+        SX_CHECK(depth_only_pso != 0);
+        SX_CHECK_EQ(D3D12XboxDestroyPipelineState(dev, depth_only_pso), 0);
+
+        D3D12XBOX_GRAPHICS_PSO_DESC no_vertex{};
+        no_vertex.RootSignatureHandle = root;
+        no_vertex.VS = {nullptr, 0};
+        no_vertex.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+        uint64_t no_vertex_pso = 0;
+        SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(dev, &no_vertex, &no_vertex_pso), -1);
+        SX_CHECK_EQ(no_vertex_pso, uint64_t{0});
+
+        D3D12XBOX_GRAPHICS_PSO_DESC both{};
+        both.RootSignatureHandle = root;
+        both.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+        both.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+        both.RtvFormat = 28;
+        uint64_t both_pso = 0;
+        SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(dev, &both, &both_pso), 0);
+        SX_CHECK(both_pso != 0);
+        SX_CHECK_EQ(D3D12XboxDestroyPipelineState(dev, both_pso), 0);
+
+        // Issue #832 fix: the depth-only book record names no pixel shader with
+        // digest 0 and an empty blob name, writes no zero-byte blob and never
+        // records the empty-buffer hash; the two-stage record keeps both blobs.
+        const std::filesystem::path book_path =
+            book_dir / std::string(blackwall::gpu::kPipelineBookFileName);
+        const std::vector<blackwall::gpu::PipelineBookEntry> book =
+            blackwall::gpu::ReadPipelineBook(book_path.string());
+        SX_CHECK_EQ(book.size(), size_t{2});
+        const blackwall::gpu::PipelineBookEntry* depth_entry = nullptr;
+        const blackwall::gpu::PipelineBookEntry* both_entry = nullptr;
+        for (const blackwall::gpu::PipelineBookEntry& entry : book) {
+            if (entry.ps_digest == 0) {
+                depth_entry = &entry;
+            } else {
+                both_entry = &entry;
+            }
+        }
+        SX_CHECK(depth_entry != nullptr);
+        SX_CHECK(both_entry != nullptr);
+        SX_CHECK(depth_entry->vs_digest != 0);
+        SX_CHECK(!depth_entry->vs_blob.empty());
+        SX_CHECK(depth_entry->ps_digest == 0);
+        SX_CHECK(depth_entry->ps_blob.empty());
+        SX_CHECK(both_entry->vs_digest != 0);
+        SX_CHECK(!both_entry->vs_blob.empty());
+        SX_CHECK(both_entry->ps_digest != 0);
+        SX_CHECK(!both_entry->ps_blob.empty());
+        SX_CHECK(std::filesystem::exists(book_dir / depth_entry->vs_blob, book_ec));
+        SX_CHECK(std::filesystem::file_size(book_dir / depth_entry->vs_blob, book_ec) > 0);
+        SX_CHECK(std::filesystem::exists(book_dir / both_entry->vs_blob, book_ec));
+        SX_CHECK(std::filesystem::exists(book_dir / both_entry->ps_blob, book_ec));
+        SX_CHECK(std::filesystem::file_size(book_dir / both_entry->ps_blob, book_ec) > 0);
+        SX_CHECK(!std::filesystem::exists(
+            book_dir / blackwall::gpu::PipelineBookShaderBlobName(0xcbf29ce484222325ull),
+            book_ec));
+        {
+            std::ifstream in(book_path);
+            SX_CHECK(in.good());
+            const std::string text((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            SX_CHECK(text.find("cbf29ce484222325") == std::string::npos);
+            SX_CHECK(text.find("\"ps\":\"0000000000000000\"") != std::string::npos);
+            SX_CHECK(text.find("\"ps_blob\":\"\"") != std::string::npos);
+        }
+
+        // Offline warm-up over that book translates the vertex stage alone for
+        // the depth-only record (one shader) and both stages for the two-stage
+        // record (three shaders in all), fails nothing and marks no key bad.
+        {
+            blackwall::gpu::WarmupOptions options;
+            options.book_directory = book_dir.string();
+            options.workers = 1;
+            options.wait_ms = 5000;
+            const blackwall::gpu::WarmupSummary summary =
+                blackwall::gpu::WarmPipelineBook(options);
+            SX_CHECK_EQ(summary.report.entries, uint64_t{2});
+            SX_CHECK_EQ(summary.report.unique, uint64_t{2});
+            SX_CHECK_EQ(summary.report.warmed, uint64_t{2});
+            SX_CHECK_EQ(summary.report.failed, uint64_t{0});
+            SX_CHECK_EQ(summary.report.skipped_bad, uint64_t{0});
+            SX_CHECK_EQ(summary.shaders_translated, uint64_t{3});
+            blackwall::gpu::PipelineWorkerPool check_pool(
+                1, 5000, blackwall::gpu::kDefaultSlowPipelineMicros,
+                blackwall::gpu::kDefaultBadPipelineStrikes);
+            SX_CHECK(check_pool.LoadJournal(
+                (book_dir / std::string(blackwall::gpu::kPipelineJournalFileName)).string()));
+            SX_CHECK(!check_pool.IsBad(depth_entry->key));
+            SX_CHECK(!check_pool.IsBad(both_entry->key));
+        }
+
+        // In-run preload at device creation lifts the same book without a
+        // refusal, so the depth-only record preloads its vertex stage alone.
+        {
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WARMUP", "1") == 0);
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WAIT_MS", "5000") == 0);
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WORKERS", "2") == 0);
+            D3D12XBOX_CREATE_DEVICE_PARAMETERS preload_params{};
+            preload_params.Version = 1;
+            preload_params.PreferWarp = 1;
+            uint64_t preload_dev = 0;
+            SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&preload_params, &preload_dev), 0);
+            SX_CHECK(preload_dev != 0);
+            D3D12XBOX_PIPELINE_CACHE_STATS preload_stats{};
+            bool preload_done = false;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (std::chrono::steady_clock::now() < deadline) {
+                SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(preload_dev, &preload_stats), 0);
+                if ((preload_stats.PsoPreloadSubmitted > 0 &&
+                     preload_stats.PsoPreloaded >= preload_stats.PsoPreloadSubmitted) ||
+                    preload_stats.PsoPreloadDeferred > 0 ||
+                    preload_stats.PsoPreloadCancelled > 0) {
+                    preload_done = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            SX_CHECK(preload_done);
+            SX_CHECK_EQ(preload_stats.PsoPreloadEntries, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloadAdmitted, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloadSubmitted, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloaded, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloadRefused, uint64_t{0});
+            SX_CHECK_EQ(D3D12XboxDestroyDevice(preload_dev), 0);
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WARMUP", "0") == 0);
+        }
+
+        SX_CHECK_EQ(D3D12XboxDestroyRootSignature(dev, root), 0);
+        vs_blob->Release();
+        ps_blob->Release();
+    }
+#endif
 
     SX_CHECK_EQ(D3D12XboxDestroyDevice(dev), 0);
 

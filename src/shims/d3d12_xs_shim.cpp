@@ -3694,12 +3694,24 @@ struct XboxD3D12SimpleObjectProxy {
     // answered for another.  Zero on every object that is not a root
     // signature.
     uint64_t root_sig_blob_digest = 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, the CacheDigest of the serialized blob (the same value the
+    // handle path's root signature entry keeps as its blob_digest). The
+    // manifest pipeline key folds it, so a state built on this surface names
+    // the state the handle-created book entry names. Zero on every object that
+    // is not a root signature.
+    uint64_t root_sig_manifest_digest = 0;
     // F29: the stable digest of the state, and the handle of the handle-based device
     // that built it. Both are zero on an object that is not a pipeline state and on
     // a state built by a COM device this shim does not track, which is then never a
     // candidate for a sweep. A bind of the state marks it, which is what keeps a
     // state the title draws with resident.
     uint64_t pso_cache_digest = 0;
+    // Issue #852: the manifest pipeline key of the state this proxy wraps, the
+    // identity the pipeline book and the warm manifest name it by. Zero on a
+    // state whose key is unknown and on every object that is not a pipeline
+    // state.
+    uint64_t pso_manifest_key = 0;
     uint64_t owner_device_handle = 0;
     // A command signature's indirect arguments (Tier 3, Track 3): the bytes
     // of one record and what the record runs, so that the command list can
@@ -5139,7 +5151,11 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
 
 // Records one built state in the pipeline book, with the console shader blobs it
 // was built from beside it, so the offline warm-up can translate them without
-// the title. A run that named no book writes nothing.
+// the title. A run that named no book writes nothing. A stage the state does not
+// carry (issue #832: a depth-only graphics state has no pixel shader) is recorded
+// with digest 0 and an empty blob name, and names no file, so the book never
+// holds a phantom hash of an empty buffer or a zero-byte blob and both readers
+// skip the absent stage instead of failing the entry.
 void RecordGraphicsPipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& vs_raw,
     const std::vector<uint8_t>& ps_raw, const blackwall::ShaderTranslationResult& vs_tr,
@@ -5165,15 +5181,19 @@ void RecordGraphicsPipelineInBook(
     blackwall::gpu::PipelineBookEntry entry;
     entry.key = digest;
     entry.kind = "graphics";
-    entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
-    entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+    if (!vs_raw.empty()) {
+        entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
+        entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
+    }
+    if (!ps_raw.empty()) {
+        entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+        entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
+    }
     entry.root_signature_digest = root_signature_digest;
     entry.shader_bytes =
         static_cast<uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
     entry.rtv_format = rtv_format;
     entry.sample_count = sample_count;
-    entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
-    entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
     blackwall::gpu::AppendPipelineBook(
         (std::filesystem::path(book_directory) /
          std::string(blackwall::gpu::kPipelineBookFileName)).string(),
@@ -5564,13 +5584,15 @@ void ShedForCommitHeadroom(D3D12XsDeviceState& dev) {
 }
 
 // Marks one state of a device as bound or drawn with, which is what keeps a state a
-// title uses out of a sweep. A key this shim never tracked is ignored.
-void MarkPsoDrawn(uint64_t device_handle, uint64_t key) {
+// title uses out of a sweep. A key this shim never tracked is ignored. Issue
+// #852: the manifest pipeline key rides beside the draw-time digest into the
+// hot set line so coverage can match on either identity.
+void MarkPsoDrawn(uint64_t device_handle, uint64_t key, uint64_t manifest_key) {
     // F57: the hot path's record lands before any lock is taken: two atomic
     // stores are the whole cost of knowing what the run drew with, and the
     // marks the tracker keeps under its own lock are the flusher's business.
     if (key != 0 && !ShimDrawnHotsetDirectory().empty()) {
-        ShimDrawnHotset().RecordDrawn(key);
+        ShimDrawnHotset().RecordDrawn(key, manifest_key);
     }
     if (device_handle == 0 || key == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -12379,7 +12401,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
             // are what a sweep consults, so a state that was built once and never
             // bound is the first to go.
             if (pso->pso_cache_digest != 0 && pso->owner_device_handle != 0) {
-                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest);
+                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest,
+                             pso->pso_manifest_key);
             }
             // Remembered so the GPU indirect clamping pass, which binds a state
             // of its own, can put the title's back before `ExecuteIndirect`.
@@ -18446,6 +18469,23 @@ uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc
 }
 #endif
 
+// Issue #852: the manifest pipeline key of a graphics state - the identity the
+// pipeline book records the state under and the warm manifest lists as its
+// pipeline key. The handle creation path and the COM device proxy fold the same
+// fields in the same order (both translated modules, the colour format, the
+// sample count and the root signature digest the book records), so a state
+// built from the same description answers the same key on either surface. This
+// is not the draw-time state digest, which names the state's caches.
+uint64_t GraphicsManifestPipelineKey(uint64_t vs_translated_hash, uint64_t ps_translated_hash,
+                                     uint32_t rtv_format, uint32_t sample_count,
+                                     uint64_t root_signature_blob_digest) {
+    uint64_t key = CacheFold(vs_translated_hash, ps_translated_hash);
+    key = CacheFold(key, rtv_format);
+    key = CacheFold(key, sample_count);
+    key = CacheFold(key, root_signature_blob_digest);
+    return key;
+}
+
 // i314: the VS-PS linkage repair, run before the state is handed to the host.
 // The console pairing's remaining E_INVALIDARG class after the root-coverage
 // twin: the pixel stage's ISG1 declares an input row the vertex stage's OSG1
@@ -18703,6 +18743,13 @@ intptr_t CreateGraphicsPipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
+            : 0;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -18806,6 +18853,18 @@ intptr_t CreateGraphicsPipelineStateBody(
     // carries and the per-state blob on disk - so it is computed once.
     const uint64_t state_digest =
         ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr);
+    // Issue #852: the manifest pipeline key the hot set line carries beside the
+    // draw-time digest. The colour format and sample count take the same
+    // defaults the handle creation path gives them, so both surfaces name the
+    // same state by the same manifest key.
+    const uint32_t manifest_rtv_format = static_cast<uint32_t>(desc.RTVFormats[0]) != 0
+                                             ? static_cast<uint32_t>(desc.RTVFormats[0])
+                                             : 28u;
+    const uint32_t manifest_sample_count =
+        desc.SampleDesc.Count != 0 ? static_cast<uint32_t>(desc.SampleDesc.Count) : 1u;
+    const uint64_t manifest_key = GraphicsManifestPipelineKey(
+        vs_tr.translated_hash, ps_tr.translated_hash, manifest_rtv_format,
+        manifest_sample_count, root_sig_manifest_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     if (library.library != nullptr && library.library->native != nullptr) {
@@ -18959,6 +19018,7 @@ intptr_t CreateGraphicsPipelineStateBody(
     // F29: what a bind of this state marks, and which device's residency it
     // belongs to.
     proxy->pso_cache_digest = state_digest;
+    proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
     // is off, and 0 as well when the description names no shader stages.
@@ -19278,6 +19338,13 @@ intptr_t CreateComputePipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
+            : 0;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -19387,6 +19454,9 @@ intptr_t CreateComputePipelineStateBody(
     // F29: a compute state is marked when a dispatch binds it, but the tracker
     // never names one for eviction, so this is telemetry rather than a candidate.
     proxy->pso_cache_digest = state_digest;
+    // Issue #852: the compute manifest pipeline key folds the same translated
+    // module and root signature digest the handle compute path records.
+    proxy->pso_manifest_key = CacheFold(state_digest, root_sig_manifest_digest);
     proxy->owner_device_handle = obj->owner_device_handle;
     *out = proxy;
     return 0;
@@ -19935,6 +20005,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     // is the contract digest a lift under this signature is keyed by.
     proxy->root_sig_blob_digest = blackwall::HashShaderBytes(
         reinterpret_cast<const uint8_t*>(pBlob), static_cast<size_t>(blobLen));
+    // Issue #852: the pipeline book's root signature digest is the CacheDigest
+    // of the serialized blob, so the manifest pipeline key computed on the COM
+    // path matches the one the handle path records from the same bytes.
+    proxy->root_sig_manifest_digest =
+        CacheDigest(reinterpret_cast<const void*>(pBlob), static_cast<size_t>(blobLen));
     // i311: the serialized bytes are kept so the runtime-coverage twin can be
     // built the first time a state under this signature is refused. A signature
     // every state under it binds whole keeps the plain one everywhere.
@@ -22422,6 +22497,10 @@ bool MergeCacheStageSignatures(const std::vector<uint8_t>& vs_blob,
 std::atomic<uint32_t> g_pso_cache_seen{0};
 std::atomic<uint32_t> g_pso_cache_created{0};
 std::atomic<uint32_t> g_pso_cache_failed{0};
+// Issue #832: graphics states the cache record built from a vertex stage alone
+// (no pixel shader, the depth-only shape), counted apart from the refused
+// records they used to fall into and reported on the records stats line.
+std::atomic<uint32_t> g_pso_cache_depth_only{0};
 // i316: the record's own structure blocks (the fixed-function block and any
 // other lead blob that is not a stage program), skipped and counted so a boot
 // trace can say how many of the slot's blocks were never shader code.
@@ -22712,11 +22791,12 @@ intptr_t CreatePipelineStateCacheDescBody(
     if (TraceEnabled() && (seen % 256u) == 0u) {
         blackwall::gdk::LogDeviceCallTraceNoThrow(
             stderr,
-            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
-            "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
-            "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u desc_decoded=%u "
-            "desc_defaulted=%u\n",
+            "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u depth_only=%u "
+            "refused=%u struct_blocks=%u dxil_refused=%u dxil_call_failed=%u "
+            "dxil_policy_refused=%u dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u "
+            "desc_decoded=%u desc_defaulted=%u\n",
             seen, g_pso_cache_created.load(std::memory_order_relaxed),
+            g_pso_cache_depth_only.load(std::memory_order_relaxed),
             g_pso_cache_failed.load(std::memory_order_relaxed),
             g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
             g_pso_cache_dxil_refused.load(std::memory_order_relaxed),
@@ -23339,7 +23419,14 @@ intptr_t CreatePipelineStateCacheDescBody(
             }
         }
     }
-    if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
+    // Issue #832: only a null vertex stage is unusable. A record with no pixel
+    // stage is the standard depth-only shape: the vertex stage is translated
+    // alone, the pixel stage stays empty and the host builds the state.
+    const bool has_vertex_stage =
+        desc.VS.pShaderBytecode != nullptr && desc.VS.BytecodeLength != 0;
+    const bool has_pixel_stage =
+        desc.PS.pShaderBytecode != nullptr && desc.PS.BytecodeLength != 0;
+    if (!has_vertex_stage) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record itself goes to the dump dir, so the shape whose
         // second stage never decodes is measurable without another boot.
@@ -23350,9 +23437,8 @@ intptr_t CreatePipelineStateCacheDescBody(
             seen, reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature));
         if (TraceEnabled()) {
             char reason[96];
-            std::snprintf(reason, sizeof(reason), "no usable vertex or pixel stage (vs=%d ps=%d)",
-                          desc.VS.pShaderBytecode != nullptr ? 1 : 0,
-                          desc.PS.pShaderBytecode != nullptr ? 1 : 0);
+            std::snprintf(reason, sizeof(reason), "no usable vertex stage (vs=%d ps=%d)",
+                          has_vertex_stage ? 1 : 0, has_pixel_stage ? 1 : 0);
             CacheRecordRefused(seen, pDesc, record_size, reason,
                                static_cast<uint32_t>(E_INVALIDARG));
         }
@@ -23374,16 +23460,33 @@ intptr_t CreatePipelineStateCacheDescBody(
     desc.RasterizerState.DepthClipEnable = TRUE;
     desc.DepthStencilState.DepthEnable = FALSE;
     desc.DepthStencilState.StencilEnable = FALSE;
-    if (desc.NumRenderTargets == 0u) {
+    if (!has_pixel_stage) {
+        // Issue #832: the pixel stage stays empty and no render target is
+        // named, the shape the host takes for a depth-only state.
+        desc.PS = {};
+        desc.NumRenderTargets = 0u;
+        for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+    } else if (desc.NumRenderTargets == 0u) {
         desc.NumRenderTargets = 1u;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
     ApplyCacheFixedFunctionState(cache_fx, desc);
+    if (!has_pixel_stage) {
+        // Issue #832 over the issue #831 decode: a depth-only state names no
+        // render target, whatever render-target words the record's
+        // fixed-function block carries, so the host never sees render targets
+        // beside an empty pixel stage.
+        desc.NumRenderTargets = 0u;
+        for (UINT i = 0; i < 8u; ++i) desc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
+    }
     CaptureLastCacheDescFixedFunction(desc, cache_fx);
     const intptr_t hr =
         ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
     if (hr == 0) {
         g_pso_cache_created.fetch_add(1, std::memory_order_relaxed);
+        if (!has_pixel_stage) {
+            g_pso_cache_depth_only.fetch_add(1, std::memory_order_relaxed);
+        }
         if (TraceEnabled()) {
             char detail[56] = {};
             std::snprintf(detail, sizeof(detail), "rec#%u sz%zu built", seen, record_size);
@@ -24949,6 +25052,42 @@ extern "C" BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
     const char* call_name, intptr_t (*body)(void* context), void* context) {
     if (body == nullptr) return static_cast<intptr_t>(XGR_E_INVALIDARG);
     return RunShimGuestCallBoundary(call_name, [&]() -> intptr_t { return body(context); });
+}
+
+// Issue #832: the pipeline-cache description path counters, process-wide, and
+// a reset for a test that starts from a known state. A diagnostic for the
+// shim tests (NOT retail Xbox ABI): DepthOnly counts the vertex-only records
+// that built a depth-only state and Refused counts the records refused.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats) {
+    if (out_stats == nullptr) return -1;
+    out_stats->Seen = g_pso_cache_seen.load(std::memory_order_relaxed);
+    out_stats->Created = g_pso_cache_created.load(std::memory_order_relaxed);
+    out_stats->Refused = g_pso_cache_failed.load(std::memory_order_relaxed);
+    out_stats->DepthOnly = g_pso_cache_depth_only.load(std::memory_order_relaxed);
+    out_stats->StructBlocks = g_pso_cache_struct_blocks.load(std::memory_order_relaxed);
+    out_stats->DxilRefused = g_pso_cache_dxil_refused.load(std::memory_order_relaxed);
+    out_stats->DxilCallFailed = g_pso_cache_dxil_call_failed.load(std::memory_order_relaxed);
+    out_stats->DxilPolicyRefused =
+        g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed);
+    out_stats->DxilUnvalidated = g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed);
+    out_stats->SigUnderbound = g_pso_cache_sig_underbound.load(std::memory_order_relaxed);
+    out_stats->SigCoverage = g_pso_cache_sig_coverage.load(std::memory_order_relaxed);
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats() {
+    g_pso_cache_seen.store(0, std::memory_order_relaxed);
+    g_pso_cache_created.store(0, std::memory_order_relaxed);
+    g_pso_cache_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_depth_only.store(0, std::memory_order_relaxed);
+    g_pso_cache_struct_blocks.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_call_failed.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_policy_refused.store(0, std::memory_order_relaxed);
+    g_pso_cache_dxil_unvalidated.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_underbound.store(0, std::memory_order_relaxed);
+    g_pso_cache_sig_coverage.store(0, std::memory_order_relaxed);
 }
 
 // Issue #576: the lift cache hit and miss counts of a COM device proxy (the
@@ -28985,8 +29124,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
-    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0 ||
-        !desc->PS.Bytecode || desc->PS.BytecodeLength == 0) {
+    if (!desc || !out_pso_handle || !desc->VS.Bytecode || desc->VS.BytecodeLength == 0) {
         return -1;
     }
     *out_pso_handle = 0;
@@ -29001,18 +29139,27 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         return -2;
     }
 
+    // Issue #832: a graphics state with no pixel shader is the standard
+    // depth-only shape. The pixel-stage lift and the vertex-to-pixel linkage
+    // repair are skipped when the pixel module is absent; when it is present
+    // both run exactly as before.
+    const bool has_pixel_stage =
+        desc->PS.Bytecode != nullptr && desc->PS.BytecodeLength != 0;
     std::vector<uint8_t> vs_in(
         static_cast<const uint8_t*>(desc->VS.Bytecode),
         static_cast<const uint8_t*>(desc->VS.Bytecode) + desc->VS.BytecodeLength);
-    std::vector<uint8_t> ps_in(
-        static_cast<const uint8_t*>(desc->PS.Bytecode),
-        static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    std::vector<uint8_t> ps_in;
+    if (has_pixel_stage) {
+        ps_in.assign(static_cast<const uint8_t*>(desc->PS.Bytecode),
+                     static_cast<const uint8_t*>(desc->PS.Bytecode) + desc->PS.BytecodeLength);
+    }
 
     blackwall::ShaderTranslationResult vs_tr{};
     blackwall::ShaderTranslationResult ps_tr{};
     // F49: the pixel shader this state is built from, by the console container's own
     // hash, and the learned-fallback table its lift is answered from.
-    const uint64_t pixel_shader_hash = blackwall::HashShaderBytes(ps_in.data(), ps_in.size());
+    const uint64_t pixel_shader_hash =
+        has_pixel_stage ? blackwall::HashShaderBytes(ps_in.data(), ps_in.size()) : 0;
     const auto learned = LearnedFallbackTable();
     // Issue #576: with the warmup switch armed, the device's lift cache is
     // consulted, so a module the device-creation preload already lifted is
@@ -29027,17 +29174,20 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
-    if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, lift_cache, lift_contract,
-                                                     learned.get());
-        !st.ok()) {
-        return static_cast<int32_t>(st.code);
+    if (has_pixel_stage) {
+        if (auto st = blackwall::TranslateXboxShaderToPc(ps_in, ps_tr, lift_cache, lift_contract,
+                                                         learned.get());
+            !st.ok()) {
+            return static_cast<int32_t>(st.code);
+        }
     }
 
     // i322: the same VS-PS linkage fix on the lift the COM creation path runs,
     // before the state is built here. The re-lifted module is owned by `vs_tr`
     // and outlives the compile branches below, including the pool's deferred
     // compile, which copies it.
-    if (vs_tr.pc_bytecode.empty() == false && ps_tr.pc_bytecode.empty() == false) {
+    if (has_pixel_stage && vs_tr.pc_bytecode.empty() == false &&
+        ps_tr.pc_bytecode.empty() == false) {
         D3D12_SHADER_BYTECODE vs_bytes{vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
         D3D12_SHADER_BYTECODE ps_bytes{ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
         if (RepairGraphicsStateLinkage(
@@ -29091,7 +29241,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
                                       ? rs_it->second->native_extended
                                       : rs_it->second->native;
         pso_desc.VS = {vs_tr.pc_bytecode.data(), vs_tr.pc_bytecode.size()};
-        pso_desc.PS = {ps_tr.pc_bytecode.data(), ps_tr.pc_bytecode.size()};
+        pso_desc.PS = has_pixel_stage
+                          ? D3D12_SHADER_BYTECODE{ps_tr.pc_bytecode.data(),
+                                                  ps_tr.pc_bytecode.size()}
+                          : D3D12_SHADER_BYTECODE{};
         pso_desc.BlendState.AlphaToCoverageEnable = FALSE;
         pso_desc.BlendState.IndependentBlendEnable = FALSE;
         pso_desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -29102,8 +29255,10 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         pso_desc.DepthStencilState.DepthEnable = FALSE;
         pso_desc.DepthStencilState.StencilEnable = FALSE;
         pso_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pso_desc.NumRenderTargets = 1;
-        pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        if (has_pixel_stage) {
+            pso_desc.NumRenderTargets = 1;
+            pso_desc.RTVFormats[0] = static_cast<DXGI_FORMAT>(rtv_fmt);
+        }
         pso_desc.SampleDesc.Count = desc->SampleCount ? desc->SampleCount : 1u;
 
         // C3: the attached library is asked before the driver is asked to compile,
@@ -29112,10 +29267,9 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // sample count and the serialized root signature - so a state an earlier
         // run stored is found again, while the handles this session happens to use
         // play no part in it.
-        uint64_t library_digest = CacheFold(vs_tr.translated_hash, ps_tr.translated_hash);
-        library_digest = CacheFold(library_digest, rtv_fmt);
-        library_digest = CacheFold(library_digest, pso_desc.SampleDesc.Count);
-        library_digest = CacheFold(library_digest, rs_it->second->blob_digest);
+        const uint64_t library_digest = GraphicsManifestPipelineKey(
+            vs_tr.translated_hash, ps_tr.translated_hash, rtv_fmt, pso_desc.SampleDesc.Count,
+            rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
         // Stage CORE-E3 (the PR #73 nit): whether the library answered this state.
         // A state it already holds is not stored again, because a store of a state
