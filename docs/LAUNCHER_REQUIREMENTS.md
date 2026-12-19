@@ -177,7 +177,7 @@ diagnose and matrix option and now also appears in `boot_flags`.
 | SAFE-1 | A play run that exits non-zero is retried once, in the same session, with the safe-mode configuration applied. Never more than one retry. A user setting disables the retry. |
 | SAFE-2 | Both runs write their own log. The launcher names both log paths in the failure it shows, with the safe-mode log identifiable by name. |
 | SAFE-3 | `[runner]` Safe mode needs a runner-side switch or minimal profile that turns off the risky defaults the runner owns. Implemented (issue #588): `BLACKWALL_SAFE_MODE` (or the `safe_mode` title profile key, or `--safe-mode`) turns off the enumerated class B mechanisms listed in the safe-mode set of `docs/ENV_SWITCHES.md`, the switch is a row in that table, and the mapping table above carries its `safe_mode` row. The launcher must not emulate safe mode by inventing undocumented variables. |
-| SAFE-4 | `[runner]` A runner run terminated abnormally leaves a marker the runner can read on the next start, so a forced end also offers the safe-mode run once. |
+| SAFE-4 | `[runner]` A runner run terminated abnormally leaves a marker the runner can read on the next start, so a forced end also offers the safe-mode run once. Implemented (issue #759): with `BLACKWALL_UNCLEAN_END_DIR` set, the runner writes one `blackwall-unclean-end.marker` record (`schema=blackwall.unclean-end/1`, a per-boot id token, the UTC start time and the resolved safe-mode state, no title name and no path) before the guest starts and deletes it only on a clean exit, including the frame-stall watchdog's controlled exit. A stale marker found at start is reported once in the `unclean_end` members of `blackwall.boot-report/1` and, when its run was not already a safe-mode run, arms the one-time `BLACKWALL_SAFE_MODE_RETRY` flag; an explicit `--no-safe-mode` or `BLACKWALL_SAFE_MODE=0` still wins. A marker write or delete failure is logged and never aborts the boot. |
 
 ---
 
@@ -307,7 +307,7 @@ the minimum contract is:
 ## 13. Runner-side follow-ups
 
 These are the runner-side deliverables the requirements above depend on.
-Items 13.1, 13.2, 13.3, 13.4, 13.5 and 13.6 are implemented.
+Items 13.1, 13.2, 13.3, 13.4, 13.5, 13.6 and 13.7 are implemented.
 
 | ID | Deliverable | Owner | Status & Why |
 | :--- | :--- | :--- | :--- |
@@ -316,7 +316,8 @@ Items 13.1, 13.2, 13.3, 13.4, 13.5 and 13.6 are implemented.
 | 13.3 | A settings catalog source of truth: the switch table stays `docs/ENV_SWITCHES.md`, plus `blackwall settings-catalog` printing `blackwall.settings-catalog/1` (documented in [docs/SCHEMAS.md](SCHEMAS.md)) | `[runner]` | Implemented (`FormatSettingsCatalogJson`, `src/runtime/settings_catalog.cpp`, wired in `src/main.cpp`); one source for validation, so the launcher cannot drift from the runner's switch list |
 | 13.4 | The safe-mode switch `[runner]` needs, plus its row in `docs/ENV_SWITCHES.md` and the launch mapping table | `[runner]` | Implemented (issue #588): `BLACKWALL_SAFE_MODE` (profile key `safe_mode`, CLI `--safe-mode`/`--no-safe-mode`), its row and the documented safe-mode set in `docs/ENV_SWITCHES.md`, and the `safe_mode` row of the mapping table above; verified by `test_i588_safe_mode_profile` |
 | 13.5 | A test (`tests/test_settings_catalog.cpp`) that runs `blackwall settings-catalog` and checks every row against `docs/ENV_SWITCHES.md` | `[runner]` | Implemented; keeps the single source honest |
-| 13.6 | The headless boot-plan printer of ENV-7: `blackwall boot <package_dir> --print-plan` prints one `blackwall.boot-plan/1` JSON document with the planned stage, the resolved profile source, the four mode flags, the safe-mode set, the requested and available package drive, the effective switches and the reconstructed command line, exits 0 and maps nothing (issue #777) | `[runner]` | Implemented (`ResolveBootPlan` and `FormatBootPlanJson`, `include/blackwall/runtime/boot_plan.h`, `src/runtime/boot_plan.cpp`, wired in `src/main.cpp`); verified by `test_boot_report`, which resolves a plan in process and runs the built runner with and without `--profile`, with an unknown switch value and with a malformed profile |
+| 13.6 | The runner-owned unclean-end marker SAFE-4 needs, the `BLACKWALL_UNCLEAN_END_DIR` directory switch (default unset, marker off) and the one-time `BLACKWALL_SAFE_MODE_RETRY` flag, both rows in `docs/ENV_SWITCHES.md` | `[runner]` | Implemented (issue #759): `include/blackwall/runtime/unclean_end_marker.h`, `src/runtime/unclean_end_marker.cpp`, wired in `src/runtime/emulator.cpp`; a stale marker is reported in the `unclean_end` members of `blackwall.boot-report/1` and arms safe mode once; verified by `test_unclean_end_marker` and `test_boot_report` |
+| 13.7 | The headless boot-plan printer of ENV-7: `blackwall boot <package_dir> --print-plan` prints one `blackwall.boot-plan/1` JSON document with the planned stage, the resolved profile source, the four mode flags, the safe-mode set, the requested and available package drive, the effective switches and the reconstructed command line, exits 0 and maps nothing (issue #777) | `[runner]` | Implemented (`ResolveBootPlan` and `FormatBootPlanJson`, `include/blackwall/runtime/boot_plan.h`, `src/runtime/boot_plan.cpp`, wired in `src/main.cpp`); verified by `test_boot_report`, which resolves a plan in process and runs the built runner with and without `--profile`, with an unknown switch value and with a malformed profile |
 
 The safe-mode switch of 13.4 has its `BLACKWALL_SAFE_MODE` row and the
 documented safe-mode set in `docs/ENV_SWITCHES.md`.
@@ -334,7 +335,7 @@ documented safe-mode set in `docs/ENV_SWITCHES.md`.
   the import-routing journal is now `--run-report`. The child-process path
   carries no frame counts because the runner cannot query the child's shim,
   and an in-process fast-fail never reaches the last-chance crash filter.
-- `blackwall boot <package_dir> --print-plan` exists (issue #777, 13.6) and
+- `blackwall boot <package_dir> --print-plan` exists (issue #777, 13.7) and
   prints `blackwall.boot-plan/1`. It describes the play stage only, the
   available package drive is the first free host letter above the preference
   from the drive mask (not a mapping attempt), and `--dry-run` on the warm-up

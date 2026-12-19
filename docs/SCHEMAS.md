@@ -249,7 +249,7 @@ Emitted by `FormatBootPlanJson`
 [`src/runtime/boot_plan.cpp`](../src/runtime/boot_plan.cpp)), wired to
 `blackwall boot <package_dir> --print-plan` in [`src/main.cpp`](../src/main.cpp).
 It is the headless boot plan of [`docs/LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md)
-ENV-7 (follow-up 13.6, issue #777): the runner prints one document and exits 0
+ENV-7 (follow-up 13.7, issue #777): the runner prints one document and exits 0
 without mapping the guest image, mapping a package drive letter, reserving the
 console address space, publishing a switch or creating a window.
 

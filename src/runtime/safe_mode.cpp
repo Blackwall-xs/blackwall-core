@@ -79,8 +79,20 @@ bool ResolveSafeMode(const EmulatorConfig& config, const TitleProfile& profile) 
     if (ParseSafeModeEnvironmentBool(std::getenv(kSafeModeEnvSwitchName), env_value)) {
         return env_value;
     }
+    // Issue #759: the one-time retry flag arms safe mode once. It ranks below
+    // the explicit override and BLACKWALL_SAFE_MODE, so an explicit
+    // no-safe-mode still wins, and above the title profile key.
+    bool retry_value = false;
+    if (ParseSafeModeEnvironmentBool(std::getenv(kSafeModeRetryEnvSwitchName), retry_value) &&
+        retry_value) {
+        return true;
+    }
     if (profile.safe_mode.has_value()) return *profile.safe_mode;
     return false;
+}
+
+void PublishSafeModeRetryArm(bool armed) noexcept {
+    SetProcessEnvironmentValue(kSafeModeRetryEnvSwitchName, armed ? "1" : "0");
 }
 
 void PublishSafeModeEnvironment(bool enabled) noexcept {

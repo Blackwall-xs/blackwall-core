@@ -227,6 +227,7 @@ add_library(blackwall_core STATIC
     src/runtime/av_trace.cpp
     src/runtime/title_profile.cpp
     src/runtime/safe_mode.cpp
+    src/runtime/unclean_end_marker.cpp
     src/runtime/save_roots.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
@@ -567,6 +568,7 @@ blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_plan.cpp)
+blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_stall_watchdog.cpp)
@@ -888,6 +890,13 @@ blackwall_enable_warnings(test_i588_safe_mode_profile)
 if(WIN32)
     add_dependencies(test_i588_safe_mode_profile blackwall default_boot_probe d3d12_xs xgameruntime)
 endif()
+# Issue #759: the runner-owned unclean-end marker. Device-free: the marker
+# record and its write, stale read, clean clear and second-boot behaviour in a
+# temporary directory, a refused delete that never fails, the boot report
+# unclean_end members and the one-time safe-mode retry precedence.
+blackwall_add_test(test_unclean_end_marker tests/test_unclean_end_marker.cpp)
+blackwall_enable_warnings(test_unclean_end_marker)
+set_tests_properties(test_unclean_end_marker PROPERTIES LABELS "win32;cpu")
 # Issue #563: the named boot modes, the four profile keys, their precedence and
 # a default interactive boot of the synthetic probe guest.
 blackwall_add_test(test_boot_mode_defaults tests/test_boot_mode_defaults.cpp)
