@@ -867,6 +867,16 @@ enforced on the shared runner, matching the split described below, and the gate
 asserts only that the verdict names the tier and reports all ten Stage 4
 metrics. Passing `--require-targets` on that run stays a quiet-host exercise.
 
+Issue #887 wraps each of the three bench runs and its gate in
+`tools/stage4_bench_retry.py`: one attempt runs the bench plus
+`tools/stage4_perf_gate.py` on its report, a failing attempt is followed by a
+fresh bench run, up to 3 attempts total, and the first attempt whose gate exits
+0 is accepted. Thresholds, tolerances and the baseline are unchanged, so a
+deterministic regression still fails all three attempts. Each attempt writes
+the same report file, so the uploaded artifact is the accepted attempt or the
+last attempt when all fail, and every attempt's report path, verdict and
+failing gate lines are in the job log.
+
 The job gates the measured-per-title gate and reports the thresholds without
 enforcing them, which is the division section 6.2 describes, and then runs the
 runner-class regression gate (`tools/stage4_perf_gate.py` against

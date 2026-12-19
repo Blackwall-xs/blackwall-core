@@ -41,6 +41,7 @@ jobs:
           python3 -m unittest tests/test_doc_notes.py
           python3 -m unittest tests/test_gates_asset_policy.py
           python3 -m unittest tests/test_stage4_perf_gate.py
+          python3 -m unittest tests/test_stage4_bench_retry.py
           python3 -m unittest tests/test_test_labels.py
           python3 -m unittest tests/test_compatibility_matrix.py
           python3 -m unittest tests/test_schema_docs.py
@@ -146,23 +147,39 @@ jobs:
       - name: Build the benchmark harness and the runner
         run: cmake --build build --target blackwall_bench blackwall
 
-      - name: Run the Stage 4 frame loop
-        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+      # Issue #887: the shared windows-latest runner can produce one anomalous
+      # frame-time sample (PR #881 measured frame_time_p99_ms 103.448 ms against
+      # the 45 ms ceiling while the mean, cache, tier and measured-per-title
+      # checks all passed; a rerun on the same head measured 14.9-15.6 ms and
+      # passed). Each gate below runs the bench and tools/stage4_perf_gate.py
+      # together through tools/stage4_bench_retry.py: up to 3 attempts total,
+      # a fresh bench run per attempt, the first passing attempt accepted, the
+      # job fails only when a regression fails every attempt. Thresholds and
+      # baseline are unchanged, so a deterministic regression still fails all
+      # attempts. Every attempt's bench and gate output is in the job log with
+      # the report path, the verdict and the failing gate lines. Each attempt
+      # writes the same report file, so the uploaded artifact is the accepted
+      # attempt, or the last attempt when all fail. The cold and 30 fps steps
+      # run even when an earlier gate failed so every report still uploads.
+      - name: Run the Stage 4 frame loop and performance regression gate (up to 3 attempts)
+        run: >
+          python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench.json
+          --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json"
+          --gate "python tools/stage4_perf_gate.py --report stage4-bench.json"
 
-      - name: Run the Stage 4 frame loop with a cold translation cache
-        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json
+      - name: Run the Stage 4 frame loop with a cold translation cache and gate (up to 3 attempts)
+        if: ${{ !cancelled() }}
+        run: >
+          python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench-cold.json
+          --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json"
+          --gate "python tools/stage4_perf_gate.py --report stage4-bench-cold.json"
 
-      - name: Run the Stage 4 frame loop at the 30 fps budget tier
-        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json
-
-      - name: Run the Stage 4 performance regression gate
-        run: python tools/stage4_perf_gate.py --report stage4-bench.json
-
-      - name: Run the Stage 4 performance regression gate for the cold cache
-        run: python tools/stage4_perf_gate.py --report stage4-bench-cold.json
-
-      - name: Run the Stage 4 performance regression gate at the 30 fps tier
-        run: python tools/stage4_perf_gate.py --report stage4-bench-30fps.json --expect-budget-tier 30fps
+      - name: Run the Stage 4 frame loop at the 30 fps tier and gate (up to 3 attempts)
+        if: ${{ !cancelled() }}
+        run: >
+          python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench-30fps.json
+          --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json"
+          --gate "python tools/stage4_perf_gate.py --report stage4-bench-30fps.json --expect-budget-tier 30fps"
 
       # Issue #841: verify warm-cache coverage over the synthetic pipeline book
       # (the checked-in warm-cache fixture, materialised into stage4-warm-cache)
