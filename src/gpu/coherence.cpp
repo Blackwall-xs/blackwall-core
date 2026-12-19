@@ -3621,4 +3621,177 @@ MemoryBudgetMeasurement EvaluateMemoryBudget(const MemoryBudgetUsage& usage,
     return measurement;
 }
 
+// ---------------------------------------------------------------------------
+// The spare-heap trimmer (issue #752)
+// ---------------------------------------------------------------------------
+
+const char* SpareHeapPoolName(SpareHeapPool pool) noexcept {
+    switch (pool) {
+        case SpareHeapPool::kVramSlabs: return "vram-slabs";
+        case SpareHeapPool::kTextureBlocks: return "texture-blocks";
+        case SpareHeapPool::kShadowSlabs: return "shadow-slabs";
+        case SpareHeapPool::kConstantBuffers: return "constant-buffers";
+    }
+    return "vram-slabs";
+}
+
+bool SpareHeapTrimSwitchIsOn(const char* value) noexcept {
+    if (!value) return false;
+    return value[0] == '1' && value[1] == '\0';
+}
+
+uint64_t SpareHeapTrimCardTargetBytes(uint64_t dedicated_vram_bytes) noexcept {
+    const MemoryBudgetPolicy policy = MemoryBudgetPolicyForDevice(dedicated_vram_bytes);
+    const uint64_t limit = policy.limits.gpu_bytes;
+    const uint64_t permille = policy.warn_permille;
+    // The same integer form ClassifyMemoryBudget uses for its warn threshold,
+    // so the target and the warn status are the same figure.
+    return (limit / 1000ull) * permille + ((limit % 1000ull) * permille) / 1000ull;
+}
+
+const char* SpareHeapTrimGateName(SpareHeapTrimGate gate) noexcept {
+    switch (gate) {
+        case SpareHeapTrimGate::kRan: return "ran";
+        case SpareHeapTrimGate::kDisabled: return "disabled";
+        case SpareHeapTrimGate::kInterval: return "interval";
+        case SpareHeapTrimGate::kBelowTarget: return "below-target";
+    }
+    return "disabled";
+}
+
+std::string FormatSpareHeapTrimLine(const SpareHeapTrimResult& result,
+                                    const SpareHeapTrimStats& stats, uint64_t usage_bytes,
+                                    uint64_t card_target_bytes) {
+    const auto u = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    const auto per_pool = [&result](SpareHeapPool pool) {
+        return static_cast<unsigned long long>(
+            result.bytes_returned[static_cast<size_t>(pool)]);
+    };
+    char line[400];
+    std::snprintf(
+        line, sizeof(line),
+        "gate=%s usage=%llu target=%llu vram=%llu texture=%llu shadow=%llu cbv=%llu "
+        "total=%llu trimmed=%llu active=%llu passes=%llu skipped=%llu "
+        "skipped_target=%llu skipped_interval=%llu skipped_off=%llu",
+        SpareHeapTrimGateName(result.gate), u(usage_bytes), u(card_target_bytes),
+        per_pool(SpareHeapPool::kVramSlabs), per_pool(SpareHeapPool::kTextureBlocks),
+        per_pool(SpareHeapPool::kShadowSlabs), per_pool(SpareHeapPool::kConstantBuffers),
+        u(result.bytes_total), u(result.pools_trimmed), u(result.pools_skipped_active),
+        u(stats.passes), u(stats.passes_skipped), u(stats.skipped_below_target),
+        u(stats.skipped_interval), u(stats.skipped_disabled));
+    return std::string(line);
+}
+
+SpareHeapTrimmer::SpareHeapTrimmer(const SpareHeapTrimConfig& config) : config_(config) {}
+
+void SpareHeapTrimmer::Configure(const SpareHeapTrimConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_ = config;
+}
+
+SpareHeapTrimConfig SpareHeapTrimmer::GetConfig() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+void SpareHeapTrimmer::SetLogSink(LogSink sink) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sink_ = std::move(sink);
+}
+
+void SpareHeapTrimmer::NotePoolTouched(SpareHeapPool pool, uint64_t now_ms) {
+    const size_t index = static_cast<size_t>(pool);
+    if (index >= kSpareHeapPoolCount) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_touched_ms_[index] = now_ms;
+    pool_touched_[index] = true;
+}
+
+SpareHeapTrimResult SpareHeapTrimmer::Tick(uint64_t now_ms, uint64_t usage_bytes,
+                                           const std::vector<SpareHeapPoolProbe>& pools) {
+    SpareHeapTrimResult result;
+    std::string line;
+    LogSink sink;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.ticks += 1;
+        if (!config_.enabled) {
+            result.gate = SpareHeapTrimGate::kDisabled;
+        } else if (has_ticked_ && now_ms >= last_tick_ms_ &&
+                   now_ms - last_tick_ms_ < config_.tick_interval_ms) {
+            result.gate = SpareHeapTrimGate::kInterval;
+        } else {
+            // The interval gate opened, so this tick sets the cadence whether
+            // or not the card is at its target.
+            has_ticked_ = true;
+            last_tick_ms_ = now_ms;
+            if (config_.card_target_bytes == 0 || usage_bytes < config_.card_target_bytes) {
+                result.gate = SpareHeapTrimGate::kBelowTarget;
+            } else {
+                result.gate = SpareHeapTrimGate::kRan;
+                result.ran = true;
+                stats_.passes += 1;
+                for (const SpareHeapPoolProbe& probe : pools) {
+                    const size_t index = static_cast<size_t>(probe.pool);
+                    if (index >= kSpareHeapPoolCount) continue;
+                    const bool idle =
+                        !pool_touched_[index] ||
+                        (now_ms >= last_touched_ms_[index] &&
+                         now_ms - last_touched_ms_[index] >= config_.idle_age_ms);
+                    if (!idle) {
+                        result.pools_skipped_active += 1;
+                        stats_.pools_skipped_active += 1;
+                        continue;
+                    }
+                    if (probe.spare_bytes == 0 || !probe.trim) continue;
+                    const uint64_t returned = probe.trim();
+                    result.bytes_returned[index] += returned;
+                    result.bytes_total += returned;
+                    result.pools_trimmed += 1;
+                    stats_.bytes_returned[index] += returned;
+                    stats_.bytes_total += returned;
+                    stats_.pools_trimmed += 1;
+                }
+            }
+        }
+        switch (result.gate) {
+            case SpareHeapTrimGate::kDisabled:
+                stats_.skipped_disabled += 1;
+                stats_.passes_skipped += 1;
+                break;
+            case SpareHeapTrimGate::kInterval:
+                stats_.skipped_interval += 1;
+                stats_.passes_skipped += 1;
+                break;
+            case SpareHeapTrimGate::kBelowTarget:
+                stats_.skipped_below_target += 1;
+                stats_.passes_skipped += 1;
+                break;
+            case SpareHeapTrimGate::kRan:
+                break;
+        }
+        if (result.gate == SpareHeapTrimGate::kRan &&
+            (result.bytes_total != 0 || result.pools_skipped_active != 0)) {
+            line = FormatSpareHeapTrimLine(result, stats_, usage_bytes,
+                                           config_.card_target_bytes);
+        }
+        sink = sink_;
+    }
+    // The line is emitted outside the lock so a sink may call back into the
+    // trimmer or block on its own I/O without holding anything.
+    if (!line.empty()) {
+        if (sink) {
+            sink(line);
+        } else {
+            std::fprintf(stderr, "[Blackwall][spare-trim] %s\n", line.c_str());
+        }
+    }
+    return result;
+}
+
+SpareHeapTrimStats SpareHeapTrimmer::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
 }  // namespace blackwall::gpu
