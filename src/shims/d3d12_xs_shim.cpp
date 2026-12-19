@@ -48,6 +48,7 @@
 #include "blackwall/gpu/commit_headroom.h"
 #include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/mip_dedup.h"
+#include "blackwall/gpu/mip_residency_guard.h"
 #include "blackwall/gpu/texture_pressure_wiring.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_stall.h"
@@ -6571,6 +6572,135 @@ bool MergedDirtySubresources(const GuestTextureMemory& mem, const D3D12_RESOURCE
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #764: the streamed texture mip-residency guard
+//   (BLACKWALL_MIP_RESIDENCY_GUARD)
+// ---------------------------------------------------------------------------
+// The decision layer is MipResidencyGuard / StreamedMipResidency in
+// mip_residency_guard.h. This is the shim side: one guard per tracked streamed
+// texture, a host allocator hook that commits a host buffer for every mip a
+// promotion stages and releases it when the guard retires the mip, and the
+// residency decision inside the texture flush, which already owns what the
+// dirty state of a streamed texture uploads. With the switch off (the default)
+// no texture is tracked, no hook is called and the flush is the one it was.
+
+blackwall::gpu::StreamedMipResidency& SharedStreamedMipResidency() {
+    // Never destroyed, like the texture pressure wiring beside it: tracked
+    // guards hold host resources that belong to a device the title made.
+    static blackwall::gpu::StreamedMipResidency* residency =
+        new blackwall::gpu::StreamedMipResidency();
+    return *residency;
+}
+
+std::atomic<ID3D12Device*> g_mip_residency_device{nullptr};
+std::atomic<uint64_t> g_mip_residency_view_ids{0};
+
+// Binds the host allocator hook to `device` once. The hook commits one host
+// buffer per mip a promotion stages; a failed create is the allocation failure
+// the guard rolls back on, so the previous resident mips stay whole. The device
+// reference lives for the process, like the wiring itself.
+void BindMipResidencyHostAllocator(ID3D12Device* device) {
+    if (!device) return;
+    if (g_mip_residency_device.load(std::memory_order_acquire) == device) return;
+    device->AddRef();
+    ID3D12Device* previous = g_mip_residency_device.exchange(device, std::memory_order_acq_rel);
+    if (previous != nullptr) previous->Release();
+    SharedStreamedMipResidency().SetHostAllocator(
+        [](const blackwall::gpu::MipAllocationRequest& request) {
+            blackwall::gpu::MipAllocationResult result;
+            ID3D12Device* host = g_mip_residency_device.load(std::memory_order_acquire);
+            if (host == nullptr || request.bytes == 0) return result;
+            D3D12_HEAP_PROPERTIES heap = {};
+            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC buffer = {};
+            buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            buffer.Width = request.bytes;
+            buffer.Height = 1;
+            buffer.DepthOrArraySize = 1;
+            buffer.MipLevels = 1;
+            buffer.SampleDesc.Count = 1;
+            buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ID3D12Resource* resource = nullptr;
+            if (FAILED(host->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &buffer,
+                                                     D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                                     IID_PPV_ARGS(&resource))) ||
+                resource == nullptr) {
+                if (resource != nullptr) resource->Release();
+                return result;  // ok stays false: the promotion is refused and rolled back
+            }
+            result.ok = true;
+            result.resource_id = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(resource));
+            result.view_id =
+                g_mip_residency_view_ids.fetch_add(1, std::memory_order_relaxed) + 1;
+            return result;
+        },
+        [](uint64_t, const blackwall::gpu::MipLevelAllocation& allocation) {
+            if (allocation.resource_id == 0) return;
+            auto* resource =
+                reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(allocation.resource_id));
+            resource->Release();
+        });
+}
+
+// The residency decision for one streamed texture's flush. `peek` names the
+// dirty byte ranges the flush is about to consume. With the switch off or no
+// device the flush proceeds unchanged (true). With the switch on the mips the
+// write needs resident are promoted (or, under high or critical budget
+// pressure, the resident chain is demoted to them) through the texture's own
+// guard. Answers false only when the promotion was refused: the previous
+// resident mips stay and the flush skips the texture with its dirty state
+// whole for a later flush.
+bool AdmitStreamedTextureResidency(ID3D12Device* device, uint64_t texture_id,
+                                   const GuestTextureMemory& mem, const D3D12_RESOURCE_DESC& d,
+                                   const std::vector<blackwall::gpu::DirtyRange>& peek,
+                                   bool allow_demote,
+                                   blackwall::gpu::VramPressureLevel level) {
+    auto& residency = SharedStreamedMipResidency();
+    if (!residency.ObserveSwitch() || device == nullptr) return true;
+    BindMipResidencyHostAllocator(device);
+    std::vector<blackwall::gpu::xg::DirtySubresource> subresources;
+    if (!MergedDirtySubresources(mem, d, peek, subresources) || subresources.empty()) {
+        return true;
+    }
+    const UINT mip_levels = d.MipLevels;
+    const UINT subresource_count = mip_levels * d.DepthOrArraySize;
+    if (mip_levels == 0 || subresource_count == 0) return true;
+    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> fps(subresource_count);
+    UINT64 total = 0;
+    device->GetCopyableFootprints(&d, 0, subresource_count, 0, fps.data(), nullptr, nullptr,
+                                  &total);
+    std::vector<uint64_t> mip_bytes(mip_levels, 0);
+    for (UINT s = 0; s < subresource_count; ++s) {
+        const UINT64 start = fps[s].Offset;
+        const UINT64 end = s + 1 < subresource_count ? fps[s + 1].Offset : total;
+        if (end > start) mip_bytes[s % mip_levels] += end - start;
+    }
+    for (const uint64_t bytes : mip_bytes) {
+        if (bytes == 0) return true;  // no usable footprint: the flush is unchanged
+    }
+    std::vector<uint32_t> dirty_mips;
+    dirty_mips.reserve(subresources.size());
+    for (const auto& entry : subresources) dirty_mips.push_back(entry.mip);
+    const blackwall::gpu::MipResidencyDecision decision =
+        residency.RequestResidency(texture_id, mip_bytes, dirty_mips, allow_demote);
+    if (decision.outcome == blackwall::gpu::MipResidencyOutcome::kRefusedOutOfMemory) {
+        static std::atomic<uint32_t> emitted{0};
+        if (emitted.fetch_add(1, std::memory_order_relaxed) < 16u) {
+            const blackwall::gpu::MipResidencyCounters counters = residency.GetCounters();
+            blackwall::gpu::MipResidencyPressureReport report;
+            report.active = true;
+            report.level = level;
+            report.promotions = counters.promotions;
+            report.demotions = counters.demotions;
+            report.out_of_memory_refusals = counters.oom_refusals;
+            std::fprintf(stderr, "[Blackwall][mip-residency] %s\n",
+                         blackwall::gpu::FormatMipResidencyPressureReport(report).c_str());
+        }
+        return false;
+    }
+    return decision.outcome != blackwall::gpu::MipResidencyOutcome::kRefusedInvalid;
+}
+
 // Uploads every guest-memory texture the title has written to since the last call.
 void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     if (queue->GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
@@ -6640,6 +6770,25 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
             if (blackwall::gpu::d3d12x::PlanTextureUploadTiming(timing_request) !=
                 blackwall::gpu::d3d12x::TextureUploadTiming::UploadNow) {
                 continue;
+            }
+            // Issue #764: the streamed texture mip-residency decision. The
+            // switch is read fresh per texture. With it off the flush is
+            // unchanged; with it on, a promotion the host refused keeps the
+            // previous resident mips, is counted, and the texture keeps its
+            // dirty state whole for a later flush. Under high or critical
+            // budget pressure the resident chain is demoted to the mips this
+            // flush writes.
+            if (flush_device != nullptr) {
+                const blackwall::gpu::VramPressureLevel guard_level =
+                    pressure_on ? pressure_wiring.Level()
+                                : blackwall::gpu::VramPressureLevel::kNone;
+                const bool guard_allow_demote =
+                    static_cast<uint8_t>(guard_level) >=
+                    static_cast<uint8_t>(blackwall::gpu::VramPressureLevel::kHigh);
+                if (!AdmitStreamedTextureResidency(flush_device, tex->state_shadow_serial, mem,
+                                                   d, peek, guard_allow_demote, guard_level)) {
+                    continue;
+                }
             }
             if (pressure_on) {
                 // Critical pressure: nothing is staged this flush. The dirty
@@ -8424,6 +8573,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         // i451: the texture's update guard state and any live stream page go
         // with the resource, so a later texture never inherits them.
         SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
+        // Issue #764: a released texture's resident mip chain goes with it.
+        SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
         // F8: the address this resource carried is no longer one the runner can
         // resolve, so a bottom-of-pipe write to it is refused from here on.
         ForgetBottomOfPipeRange(obj);
@@ -10208,13 +10359,28 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(stall.stalled),
                           static_cast<unsigned long long>(stall.parked_threads));
         }
+        // Issue #764: the streamed mip-residency counters, printed only while
+        // BLACKWALL_MIP_RESIDENCY_GUARD arms the wiring, so the line with the
+        // switch off is the one it was.
+        char mip_residency_fields[128] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::MipResidencyGuardEnabled()) {
+            const blackwall::gpu::MipResidencyCounters mip_residency =
+                SharedStreamedMipResidency().GetCounters();
+            std::snprintf(mip_residency_fields, sizeof(mip_residency_fields),
+                          "mipres_promote=%llu mipres_demote=%llu mipres_oom=%llu ",
+                          static_cast<unsigned long long>(mip_residency.promotions),
+                          static_cast<unsigned long long>(mip_residency.demotions),
+                          static_cast<unsigned long long>(mip_residency.oom_refusals));
+        }
+#endif
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "structural=%llu structural_refused=%llu %s%s\n",
+                     "structural=%llu structural_refused=%llu %s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -10227,6 +10393,7 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(unsupported.refused),
                      static_cast<unsigned long long>(structural.diagnosed),
                      static_cast<unsigned long long>(structural.refused), stall_fields,
+                     mip_residency_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
