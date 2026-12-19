@@ -55,8 +55,10 @@
 #include "blackwall/gpu/adapter_vendor.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -2305,6 +2307,137 @@ std::vector<uint8_t> ConsoleComputeCode() {
     return code;
 }
 
+// Issue #746: a built compute state recorded in the pipeline book is planned by
+// the offline warm-up: a dry run counts it in entries and unique and translates
+// nothing, and a non-dry run translates its one recorded shader blob into a
+// module dxil.dll accepts.
+int TestComputePipelineBookEntry() {
+    const std::vector<uint8_t> container = ConsoleDxbcWithXdat(5u, 0x60u, ConsoleComputeCode());
+    blackwall::ShaderTranslationResult translated{};
+    const blackwall::Status status = blackwall::TranslateXboxShaderToPc(container, translated);
+    if (!status.ok()) {
+        std::cerr << "[test_d3d12_pipeline_library] the compute container did not translate: "
+                  << status.message << "\n";
+        return 1;
+    }
+    SX_CHECK(translated.pc_bytecode.size() >= 32u);
+    if (!ValidateWithDxil(translated.pc_bytecode, "compute-book")) return 1;
+
+    TempDirectory temp("bw-compute-book");
+    const uint64_t key = 0x7460c0deull;
+    const uint64_t container_digest =
+        blackwall::HashShaderBytes(container.data(), container.size());
+    SX_CHECK(blackwall::gpu::RecordComputePipelineBookEntry(
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
+    // The same state recorded again is not appended twice.
+    SX_CHECK(!blackwall::gpu::RecordComputePipelineBookEntry(
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
+    const std::vector<blackwall::gpu::PipelineBookEntry> book =
+        blackwall::gpu::ReadPipelineBook(
+            temp.child(std::string(blackwall::gpu::kPipelineBookFileName)));
+    SX_CHECK_EQ(book.size(), size_t{1});
+    SX_CHECK(book[0].kind == "compute");
+    SX_CHECK_EQ(book[0].key, key);
+    SX_CHECK(!book[0].cs_blob.empty());
+    SX_CHECK(std::filesystem::exists(std::filesystem::path(temp.path()) / book[0].cs_blob));
+
+    // A dry run plans the compute entry and translates nothing.
+    blackwall::gpu::WarmupOptions dry;
+    dry.book_directory = temp.path();
+    dry.workers = 1;
+    dry.dry_run = true;
+    const blackwall::gpu::WarmupSummary plan = blackwall::gpu::WarmPipelineBook(dry);
+    SX_CHECK_EQ(plan.report.entries, uint64_t{1});
+    SX_CHECK_EQ(plan.report.unique, uint64_t{1});
+    SX_CHECK_EQ(plan.skipped_no_blob, uint64_t{0});
+    SX_CHECK_EQ(plan.shaders_translated, uint64_t{0});
+    SX_CHECK_EQ(plan.report.failed, uint64_t{0});
+
+    // The non-dry run translates the compute blob the entry names.
+    blackwall::gpu::WarmupOptions warm = dry;
+    warm.dry_run = false;
+    const blackwall::gpu::WarmupSummary ran = blackwall::gpu::WarmPipelineBook(warm);
+    SX_CHECK_EQ(ran.report.entries, uint64_t{1});
+    SX_CHECK_EQ(ran.report.unique, uint64_t{1});
+    SX_CHECK_EQ(ran.skipped_no_blob, uint64_t{0});
+    SX_CHECK_EQ(ran.shaders_translated, uint64_t{1});
+    SX_CHECK_EQ(ran.report.failed, uint64_t{0});
+    SX_CHECK_EQ(ran.report.warmed, uint64_t{1});
+    std::cout << "[test_d3d12_pipeline_library] Issue #746: a compute book entry planned and "
+                 "translated by the warm-up, dxil.dll-validated\n";
+    return 0;
+}
+
+// Issue #746: a compute state built once is served from the device PSO cache when
+// its handle is created again. That recreated handle still carries the digest the
+// pipeline book names the state by, so a dispatch through it records the state in
+// the drawn hot set under that same digest.
+int TestComputePipelineRecreatedHandleHotset(const std::string& hotset_dir,
+                                             const std::string& book_dir) {
+    std::vector<uint8_t> compute;
+    SX_CHECK(blackwall::CompileHlslToDxbc(kComputeSource, "main", "cs_5_0", compute).ok());
+
+    uint64_t device = 0;
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
+    uint64_t graphics_root = 0;
+    uint64_t compute_root = 0;
+    SX_CHECK(CreateConsoleRootSignatures(device, &graphics_root, &compute_root));
+
+    D3D12XBOX_COMPUTE_PSO_DESC desc{};
+    desc.RootSignatureHandle = compute_root;
+    desc.CS = {compute.data(), compute.size()};
+    uint64_t first = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &desc, &first), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyPipelineState(device, first), 0);
+    uint64_t second = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &desc, &second), 0);
+
+    D3D12XBOX_PIPELINE_CACHE_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &stats), 0);
+    // The second handle is the cached state, not a second compile.
+    SX_CHECK_EQ(stats.CacheMisses, uint64_t{1});
+    SX_CHECK_EQ(stats.CacheHits, uint64_t{1});
+
+    uint32_t values[16] = {};
+    const uint32_t constants[2] = {7u, 100u};
+    SX_CHECK_EQ(D3D12XboxDispatchCompute(device, second, 1, 1, 1, constants, 2, values,
+                                         sizeof(values)),
+                0);
+    SX_CHECK_EQ(values[3], 3u * 7u + 100u);
+    // The device destroy flushes the drawn hot set the dispatch recorded.
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+
+    // The pipeline book holds the one compute entry the build recorded, under the
+    // library digest of the state. The earlier device-free cases append kind
+    // shader entries to the same directory, so only the compute entries count.
+    const std::vector<blackwall::gpu::PipelineBookEntry> book =
+        blackwall::gpu::ReadPipelineBook(book_dir + "/" +
+                                         std::string(blackwall::gpu::kPipelineBookFileName));
+    std::vector<const blackwall::gpu::PipelineBookEntry*> compute_entries;
+    for (const auto& entry : book) {
+        if (entry.kind == "compute") compute_entries.push_back(&entry);
+    }
+    SX_CHECK_EQ(compute_entries.size(), size_t{1});
+    const blackwall::gpu::PipelineBookEntry& compute_entry = *compute_entries[0];
+    SX_CHECK(compute_entry.key != 0);
+
+    // The recreated handle's dispatch recorded that digest in the drawn hot set,
+    // with the manifest pipeline key beside it.
+    std::vector<blackwall::gpu::HotsetEntry> hotset;
+    std::uint64_t unparsed = 0;
+    SX_REQUIRE(blackwall::gpu::LoadDrawnHotsetFile(
+        hotset_dir + "/" + std::string(blackwall::gpu::kDrawnPipelinesFileName), &hotset,
+        &unparsed));
+    SX_CHECK_EQ(unparsed, uint64_t{0});
+    SX_REQUIRE(hotset.size() == size_t{1});
+    SX_CHECK(hotset[0].hash != 0);
+    SX_CHECK_EQ(hotset[0].hash, compute_entry.key);
+    SX_CHECK_EQ(hotset[0].manifest_key, compute_entry.key);
+    std::cout << "[test_d3d12_pipeline_library] Issue #746: a compute handle recreated from the "
+                 "PSO cache dispatched and recorded its library digest in the drawn hot set\n";
+    return 0;
+}
+
 // F29: one device compiles a state and writes its own blob, and a second device
 // pointed at the same cache directory asks for the same state again. What proves
 // the blob cache is that the second device's stats report a blob read and the
@@ -3017,6 +3150,19 @@ int TestLivePipelineLibrary() {
 }  // namespace
 
 int main() {
+#if defined(_WIN32)
+    // Issue #746: the drawn hot set and pipeline book directories are read once
+    // per process by the shim, so the recreated-handle test names them before any
+    // live state is built. The scope removes both at the end of the run.
+    TempDirectory compute_hotset_scope("bw-compute-hotset");
+    const std::string hotset_dir = compute_hotset_scope.child("hotset");
+    const std::string book_dir = compute_hotset_scope.child("book");
+    std::error_code scope_ec;
+    std::filesystem::create_directories(hotset_dir, scope_ec);
+    std::filesystem::create_directories(book_dir, scope_ec);
+    _putenv_s("BLACKWALL_PSO_HOTSET_DIR", hotset_dir.c_str());
+    _putenv_s("BLACKWALL_PIPELINE_BOOK", book_dir.c_str());
+#endif
     bool skipped = false;
     const auto note = [&skipped](int rc) -> int {
         if (rc == blackwall::test::kSkipReturnCode) {
@@ -3031,6 +3177,10 @@ int main() {
     if (TestPsoResidency() != 0) return 1;
     if (TestPsoCompilerGuard() != 0) return 1;
     if (TestGuestCallExceptionBoundary() != 0) return 1;
+#if defined(_WIN32)
+    if (TestComputePipelineBookEntry() != 0) return 1;
+    if (note(TestComputePipelineRecreatedHandleHotset(hotset_dir, book_dir)) != 0) return 1;
+#endif
     if (note(TestComPipelineStateFromXdat()) != 0) return 1;
     if (note(TestGraphicsStateConsoleRuntimeCoverage()) != 0) return 1;
     if (note(TestLivePipelineLibrary()) != 0) return 1;
