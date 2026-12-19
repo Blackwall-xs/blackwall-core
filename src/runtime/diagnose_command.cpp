@@ -102,7 +102,9 @@ void PrintUsage() {
         << "  --frames N      frames the boot may run (default 1)\n"
         << "  --safe-mode     pass --safe-mode to the boot\n"
         << "  --profile PATH  pass --profile PATH to the boot (a title profile file)\n"
-        << "  --package-drive L  pass --package-drive with one letter A-Z to the boot\n";
+        << "  --package-drive L  pass --package-drive with one letter A-Z to the boot\n"
+        << "  The bounded boot also writes boot-report.json beside the other artifacts;\n"
+        << "  the report reads it as the crash classifier's preferred input.\n";
 }
 
 bool ParsePositive(unsigned* out, const char* text, unsigned maximum) {
@@ -216,6 +218,9 @@ int RunDiagnoseCommand(int argc, char** argv) {
     const std::string log_path = (out / "boot.log").generic_string();
     const std::string json_path = (out / "diagnose.json").generic_string();
     const std::string markdown_path = (out / "diagnose.md").generic_string();
+    // Issue #848: the bounded boot writes its own report beside the artifacts,
+    // the input the classifier prefers over the log scrape.
+    options.report_path = (out / "boot-report.json").generic_string();
     if (!EnsureDirectory(out.generic_string()) || !EnsureDirectory(dxil_dir) ||
         !EnsureDirectory(pso_dir) || !EnsureDirectory(dump_dir)) {
         std::cerr << "[diagnose] cannot create the artifact directory " << out.generic_string()
@@ -237,6 +242,7 @@ int RunDiagnoseCommand(int argc, char** argv) {
     artifacts.pso_states = CountFiles(pso_dir, nullptr);
     artifacts.minidumps = CountFiles(dump_dir, ".dmp");
     artifacts.crash_evidence = ReadNewestCrashEvidence(dump_dir);
+    artifacts.boot_report = ReadWholeFile(options.report_path);
 
     const std::string log = ReadWholeFile(log_path);
     const DiagnoseReport report = BuildDiagnoseReport(log, options, outcome, artifacts);

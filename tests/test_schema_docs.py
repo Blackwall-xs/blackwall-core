@@ -145,7 +145,7 @@ EMITTERS = (
             ("package", "verdict", "boot", "artifacts", "pso_cache_summary",
              "stalled_compiles", "fault", "crash_evidence", "refusals",
              "unreleased_sync", "wait_chains", "stubs", "ranked_findings"),
-            ("crash_classification",)),
+            ("boot_report", "crash_classification")),
     Emitter("matrix",
             ("literal", "src/runtime/matrix_report.cpp", "blackwall.matrix/1"),
             "src/runtime/matrix_report.cpp",

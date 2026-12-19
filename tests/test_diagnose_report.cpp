@@ -1228,6 +1228,207 @@ void TestBootLaunchFlags() {
                                      "package drive `H`, frames 3") != std::string::npos);
 }
 
+// Issue #848: the bounded boot's own report is the classifier's preferred
+// input, folded into the diagnose document and named as a finding when absent
+// or malformed; a fixture without it keeps the prior shape.
+void TestBootReportInput() {
+    DiagnoseOptions defaults;
+    defaults.package = "bundle";
+    const std::vector<std::string> plain_args = BuildDiagnoseBootArgs(defaults);
+    SX_REQUIRE(plain_args.size() == 11);
+    for (const std::string& arg : plain_args) SX_REQUIRE(arg != "--report");
+
+    DiagnoseOptions with_report = defaults;
+    with_report.report_path = "artifacts/boot-report.json";
+    const std::vector<std::string> report_args = BuildDiagnoseBootArgs(with_report);
+    SX_REQUIRE(report_args.size() == 13);
+    SX_REQUIRE(report_args[11] == "--report");
+    SX_REQUIRE(report_args[12] == "artifacts/boot-report.json");
+
+    // An older fixture with no report requested and no artifact keeps the
+    // pre-#848 JSON, Markdown and findings.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 700;
+        const DiagnoseReport older =
+            BuildDiagnoseReport("", defaults, outcome, ArtifactSummary{});
+        SX_REQUIRE(older.boot_report.state.empty());
+        const std::string json = FormatDiagnoseJson(older);
+        SX_REQUIRE(json.find("boot_report") == std::string::npos);
+        SX_REQUIRE(json.find("boot-report") == std::string::npos);
+        SX_REQUIRE(FormatDiagnoseMarkdown(older).find("Boot report:") == std::string::npos);
+    }
+
+    // A parsed report folds its classification fields into the JSON object and
+    // the Markdown line.
+    {
+        const char* const kBootReportGuestFault =
+            "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+            "\"exit_class\":\"guest-fault\",\"fault_class\":\"access-violation\","
+            "\"fault_code\":\"0xC0000005\",\"device_lost\":false,"
+            "\"device_lost_reason\":\"none\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = static_cast<int>(0xC0000005u);
+        outcome.wall_ms = 900;
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportGuestFault;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(report.boot_report.present);
+        SX_REQUIRE(report.boot_report.state == "parsed");
+        SX_REQUIRE(report.boot_report.exit_class == "guest-fault");
+        SX_REQUIRE(report.boot_report.fault_class == "access-violation");
+        SX_REQUIRE(report.boot_report.fault_code == "0xC0000005");
+        SX_REQUIRE(report.boot_report.fault_code_value == 0xC0000005u);
+        SX_REQUIRE(!report.boot_report.device_lost);
+        SX_REQUIRE(report.boot_report.device_lost_reason == "none");
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"parsed\","
+                             "\"exit_class\":\"guest-fault\","
+                             "\"fault_class\":\"access-violation\","
+                             "\"fault_code\":\"0xC0000005\","
+                             "\"device_lost\":false,\"device_lost_reason\":\"none\"}") !=
+                   std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        SX_REQUIRE(markdown.find("- Boot report: parsed, exit class `guest-fault`, fault class "
+                                 "`access-violation`, fault code `0xC0000005`, device lost no "
+                                 "(none)") != std::string::npos);
+    }
+
+    // With the report present the classification follows the report fields
+    // over the log scrape: the log shows an access violation while the report
+    // names a stall exit class, and the same log without the report keeps the
+    // log scrape.
+    {
+        const char* const kBootReportStall =
+            "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+            "\"exit_class\":\"stall\",\"fault_class\":\"none\",\"fault\":null,"
+            "\"fault_code\":null,\"device_lost\":false,\"device_lost_reason\":\"none\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 2600;
+        const std::string log =
+            "[Blackwall][av-trace] first-chance 0xC0000005 at 0x140020040 params=2 p0=0x1 "
+            "p1=0x0 rip=0x140020040\n";
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportStall;
+        const DiagnoseReport report =
+            BuildDiagnoseReport(log, with_report, outcome, artifacts);
+        SX_REQUIRE(report.fault.present);
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "boot class stall");
+
+        const DiagnoseReport scraped =
+            BuildDiagnoseReport(log, with_report, outcome, ArtifactSummary{});
+        SX_REQUIRE(!scraped.boot_report.present);
+        SX_REQUIRE(scraped.boot_report.state == "missing");
+        SX_REQUIRE(scraped.crash_classification.matched);
+        SX_REQUIRE(scraped.crash_classification.crash_class == CrashClass::AccessViolation);
+    }
+
+    // The device-lost fields come from the report too: a clean log and a zero
+    // exit code classify only from the report's flag and reason.
+    {
+        const char* const kBootReportDeviceLost =
+            "{\"schema\":\"blackwall.boot-report/1\",\"exit_class\":\"host-fault\","
+            "\"fault_class\":\"none\",\"fault_code\":null,\"device_lost\":true,"
+            "\"device_lost_reason\":\"removed\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 1100;
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportDeviceLost;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(report.boot_report.present);
+        SX_REQUIRE(report.boot_report.device_lost);
+        SX_REQUIRE(report.boot_report.device_lost_reason == "removed");
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence ==
+                   "device-lost flag (reason removed)");
+        SX_REQUIRE(FormatDiagnoseMarkdown(report).find(
+                       "fault code `none`, device lost yes (removed)") != std::string::npos);
+    }
+
+    // A requested report that was not written is named as a missing finding.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, ArtifactSummary{});
+        SX_REQUIRE(!report.boot_report.present);
+        SX_REQUIRE(report.boot_report.state == "missing");
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"missing\"}") !=
+                   std::string::npos);
+        SX_REQUIRE(json.find("\"kind\":\"boot-report\",\"score\":130,"
+                             "\"title\":\"boot report missing\"") != std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        SX_REQUIRE(markdown.find("- Boot report: missing (the bounded boot wrote no report)") !=
+                   std::string::npos);
+        SX_REQUIRE(markdown.find("boot report missing") != std::string::npos);
+    }
+
+    // A malformed report is named as a malformed finding with the refusal
+    // reason, and truncated JSON is malformed too.
+    {
+        ArtifactSummary artifacts;
+        artifacts.boot_report =
+            "{\"schema\":\"blackwall.boot-report/2\",\"exit_class\":\"clean\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(!report.boot_report.present);
+        SX_REQUIRE(report.boot_report.state == "malformed");
+        SX_REQUIRE(report.boot_report.error.find("unknown boot report schema tag") !=
+                   std::string::npos);
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"malformed\",\"error\":"
+                             "\"unknown boot report schema tag") != std::string::npos);
+        SX_REQUIRE(json.find("\"title\":\"boot report malformed\"") != std::string::npos);
+        SX_REQUIRE(FormatDiagnoseMarkdown(report).find(
+                       "- Boot report: malformed (unknown boot report schema tag") !=
+                   std::string::npos);
+
+        ArtifactSummary truncated;
+        truncated.boot_report = "{not json";
+        const DiagnoseReport bad =
+            BuildDiagnoseReport("", with_report, BootOutcome{}, truncated);
+        SX_REQUIRE(bad.boot_report.state == "malformed");
+        SX_REQUIRE(!bad.boot_report.error.empty());
+        SX_REQUIRE(FormatDiagnoseMarkdown(bad).find("- Boot report: malformed (") !=
+                   std::string::npos);
+    }
+
+    // A crafted newline in the refused schema tag stays on one Markdown line.
+    {
+        ArtifactSummary crafted;
+        crafted.boot_report =
+            "{\"schema\":\"evil`tick\\nline\",\"exit_class\":\"clean\"}";
+        const std::string crafted_markdown =
+            FormatDiagnoseMarkdown(BuildDiagnoseReport("", with_report, BootOutcome{}, crafted));
+        const size_t line_at = crafted_markdown.find("- Boot report: malformed (");
+        SX_REQUIRE(line_at != std::string::npos);
+        const size_t line_end = crafted_markdown.find('\n', line_at);
+        SX_REQUIRE(line_end != std::string::npos);
+        SX_REQUIRE(crafted_markdown.substr(line_at, line_end - line_at)
+                       .find("evil`tick line") != std::string::npos);
+    }
+}
+
 int CallDiagnoseCommand(const std::vector<std::string>& args) {
     std::vector<std::string> owned = args;
     std::vector<char*> argv;
@@ -1273,6 +1474,7 @@ int main() {
     TestSilentAudioFallbackFinding();
 
     TestBootLaunchFlags();
+    TestBootReportInput();
     TestMalformedLaunchFlagsAreUsageErrors();
     return 0;
 }

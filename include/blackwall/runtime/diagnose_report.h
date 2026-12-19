@@ -42,6 +42,10 @@ struct DiagnoseOptions {
     bool safe_mode = false;
     std::string profile_path;
     std::string package_drive;
+    // Issue #848: the path the bounded boot writes its `blackwall.boot-report/1`
+    // document to, passed as `--report <path>`. Empty means no report is
+    // requested, so the boot argument list is the one it always built.
+    std::string report_path;
 };
 
 // Issue #769: the launch flags the bounded boot ran with, resolved from the
@@ -67,6 +71,10 @@ struct ArtifactSummary {
     // The text of the newest `blackwall.crash-evidence/1` record beside the
     // dumps (issue #624), empty when the run left none.
     std::string crash_evidence;
+    // Issue #848: the text of the `blackwall.boot-report/1` document the
+    // bounded boot wrote at the path its `--report` argument named, empty when
+    // the run left none.
+    std::string boot_report;
 };
 
 // The newest crash evidence record the fault path wrote, folded into the
@@ -106,6 +114,26 @@ struct DredEvidence {
     bool auto_breadcrumbs = false;
     bool page_fault = false;
     bool breadcrumb_context = false;
+};
+
+// Issue #848: the bounded boot's own `blackwall.boot-report/1` document folded
+// into the diagnose report. `state` is "parsed" when the artifact parsed,
+// "missing" when the run requested a report and none was written, "malformed"
+// when the reader refused the document, and empty when no report was
+// requested, so an older fixture keeps the prior output shape. `present` is
+// true only in the parsed state. The fields below are the ones the crash
+// classifier reads from the report in preference to the log scrape.
+struct BootReportInfo {
+    bool present = false;
+    std::string state;              // "parsed", "missing" or "malformed"
+    std::string error;              // refusal reason, malformed only
+    std::string exit_class;         // BootExitClassName
+    std::string fault_class;        // BootFaultClassName
+    std::string fault_code;         // the report's own "0x%08X" text or empty
+    uint32_t fault_code_value = 0;  // the same code as a number, 0 when none
+    std::string fault;              // the first fault line, empty when none
+    bool device_lost = false;
+    std::string device_lost_reason;
 };
 
 // The number of `av_trace` entries a diagnose report keeps from one record.
@@ -184,7 +212,7 @@ struct FaultInfo {
 // hand: the fault first, then the refusals that fed it, then the objects and
 // threads it left behind, then the stubs that ran.
 struct Finding {
-    std::string kind;  // "fault", "refusal", "sync", "wait-chain", "stub", "stall", "audio"
+    std::string kind;  // "fault", "refusal", "sync", "wait-chain", "stub", "stall", "audio", "boot-report"
     int64_t score = 0;
     std::string title;
     std::string detail;
@@ -215,6 +243,9 @@ struct DiagnoseReport {
     uint64_t silent_audio_fallbacks = 0;
     FaultInfo fault;
     CrashEvidenceInfo crash_evidence;
+    // Issue #848: the bounded boot's own report, folded when the run wrote one
+    // and the caller named a report path; an empty state keeps the prior shape.
+    BootReportInfo boot_report;
     // Issue #758: the crash evidence classified by the first-match rule table
     // over the evidence record, the boot fields and the device-lost state.
     // `matched` is false on a run that ended clean with nothing to classify,
@@ -243,7 +274,8 @@ void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
                            std::vector<std::string>* args);
 
 // Issue #769: the bounded boot's argument list (after the executable) for one
-// diagnose run, including the launch flags the options set.
+// diagnose run, including the launch flags the options set. Issue #848: a
+// report path appends `--report <path>`; empty appends nothing.
 std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options);
 
 // The report as one JSON document (no trailing newline).

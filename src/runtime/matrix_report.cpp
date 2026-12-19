@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -227,6 +228,13 @@ bool SelectMatrixConfigs(const std::vector<std::string>& ids, std::vector<Matrix
     return true;
 }
 
+std::string MatrixBootReportPath(const MatrixOptions& options,
+                                 const MatrixConfig& config) {
+    if (options.output_dir.empty()) return std::string();
+    const std::filesystem::path directory(options.output_dir);
+    return (directory / config.id / "boot-report.json").generic_string();
+}
+
 std::vector<std::string> BuildMatrixBootArgs(const MatrixOptions& options,
                                              const MatrixConfig& config) {
     const char* backend = "--gpu";
@@ -250,6 +258,14 @@ std::vector<std::string> BuildMatrixBootArgs(const MatrixOptions& options,
     // boot. Absent flags append nothing, so the list is unchanged.
     diagnose::AppendBootLaunchFlags(options.safe_mode, options.profile_path,
                                     options.package_drive, &args);
+    // Issue #848: each configuration writes its own boot report beside its
+    // artifacts, the input the diagnose aggregation prefers over the log
+    // scrape. No artifact directory named, so the list stays unchanged.
+    const std::string report_path = MatrixBootReportPath(options, config);
+    if (!report_path.empty()) {
+        args.push_back("--report");
+        args.push_back(report_path);
+    }
     return args;
 }
 

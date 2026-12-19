@@ -119,7 +119,7 @@ documentation.
 | :--- | :--- | :--- |
 | Host capability report | `blackwall --doctor --json` prints one JSON object with `gpu`, `agility_sdk`, `os_memory`, `tdr` and `summary` sections, plus `"schema": "blackwall.doctor/1"` as its first member (implemented, follow-up 13.1). The launcher refuses an unknown schema tag and tolerates unknown members. | The launcher reads `gpu.vendor_id`, `gpu.dedicated_vram_bytes`, `gpu.is_uma`, `gpu.gpu_upload_heap_supported`, `gpu.recommended_profile`, `agility_sdk.feature_tier`, `os_memory.commit_headroom_bytes`, `os_memory.pagefile_warning`, `tdr.tdr_warning` and `summary.overall_pass` for its first-run page, VRAM band and warnings. |
 | Runtime version | `blackwall --version` prints the runner version banner | the launcher caches the answer keyed by the runner file's hash and rejects a runner whose version banner does not start with the expected product identity. A replaced runner file invalidates the cache. |
-| Boot report | implemented (issue #569): `blackwall boot --report <path>` writes the boot-wide report on every boot exit path (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`); the old import-routing run report is `--run-report` | `blackwall.boot-report/1` (follow-up 13.2, implemented): one JSON object per boot with `schema`, `runner_version`, `exit_class` (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error`), frame counts (`frames_presented`, `frames_refused`, `frames_missed`, `frames_late`), `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, the `warm_cache` counters, the `stages` timings and the `switches` in effect, plus the optional `audio_silent_fallback` object (`occurred`, `count`, issue #768) written only when the run fell back to the silent XAudio2 output. A reader (`ParseBootReportJson`) refuses another schema tag and tolerates new members. |
+| Boot report | implemented (issue #569): `blackwall boot --report <path>` writes the boot-wide report on every boot exit path (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`); the old import-routing run report is `--run-report` | `blackwall.boot-report/1` (follow-up 13.2, implemented): one JSON object per boot with `schema`, `runner_version`, `exit_class` (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error`), frame counts (`frames_presented`, `frames_refused`, `frames_missed`, `frames_late`), `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, the `warm_cache` counters, the `stages` timings and the `switches` in effect, plus the optional `audio_silent_fallback` object (`occurred`, `count`, issue #768) written only when the run fell back to the silent XAudio2 output. A reader (`ParseBootReportJson`) refuses another schema tag and tolerates new members. Since issue #848 `blackwall diagnose` and `blackwall matrix` pass `--report` to every bounded boot they run and the diagnose report carries the parsed fields in a `boot_report` object (see [docs/SCHEMAS.md](SCHEMAS.md) section 8). |
 | Option catalog | `docs/ENV_SWITCHES.md` is the single source table; `blackwall settings-catalog` prints `blackwall.settings-catalog/1` (implemented, follow-up 13.3, documented in [docs/SCHEMAS.md](SCHEMAS.md)): one row per switch with name, type, default, accepted spellings or range, clamp, stage applicability and reader site. | The launcher validates every setting edit against this catalog and refuses a catalog whose format tag is not `blackwall.settings-catalog/1`. |
 
 Rules the launcher applies to these facts:
@@ -166,6 +166,20 @@ carries the resolved flags in a `boot_flags` object (`safe_mode`, `profile`,
 `package_drive`, `frames`) and the Markdown header names them; the matrix JSON
 and text carry the same object and header line. `--frames` was already a
 diagnose and matrix option and now also appears in `boot_flags`.
+
+**Diagnostic boot report input (implemented, issue #848).** `blackwall diagnose`
+and `blackwall matrix` pass `--report` to every bounded boot they run, at
+`boot-report.json` beside the run's artifacts (one per matrix configuration),
+so the bounded boot writes the same `blackwall.boot-report/1` document a play
+run does. The diagnose report parses it with `ParseBootReportJson`, emits the
+additive `boot_report` object (`state`, and for a parsed document `exit_class`,
+`fault_class`, `fault_code`, `device_lost`, `device_lost_reason`) and a
+`- Boot report: ...` Markdown line, and feeds those fields to the crash
+classifier in preference to the bounded outcome and the log scrape. A missing
+document and a malformed document are each named as a ranked `boot-report`
+finding and fall back to the prior log scrape; a fixture that names no report
+path keeps the earlier report shape. `docs/SCHEMAS.md` section 8 documents the
+members.
 
 ---
 
