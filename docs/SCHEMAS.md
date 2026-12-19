@@ -199,8 +199,8 @@ is skipped, and at most 16 entries are kept.
 Section 3 above is the compatibility matrix; this related-schema table is
 section 4, the playability pacing member section is section 5, the
 save evidence document section 6, the boot-report silent-fallback
-member section 7, the boot-plan section 8 and the diagnose boot-report
-member section 9. Every
+member section 7, the boot-plan section 8, the diagnose boot-report
+member section 9 and the title profile document section 10. Every
 versioned schema tag emitted in the source tree has one row here: the tag,
 the producer, the reader or schema document location, and the first-member
 rule. A JSON row states the tag declared by the schema constant or literal in
@@ -240,6 +240,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `drawn_states`, `covered_drawn_states`, `uncovered_drawn_states`, `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states`, `coverage_pct`, `uncovered_hashes`. |
 | `blackwall.memory_hotspots/1` | `--diag-mcp` `memory_hotspots` tool, `MemoryHotspotsJson` | [`include/blackwall/core/memory_hotspots.h`](../include/blackwall/core/memory_hotspots.h) | `schema` first, then `elapsed_ms`, `dirty_pages_total`, `dirty_takes_total`, `dirty_regions_tracked`, `dirty_regions_dropped`, `top_dirty_regions`, `copy`, `stalls`. |
 | `blackwall.run-report.v1` | `blackwall boot --run-report <path>`, `WriteRunReportJson` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`include/blackwall/loader/import_router.h`](../include/blackwall/loader/import_router.h) | `schema` first, then `import_routing`, `stub_calls`, `stub_hits_total`. |
+| `blackwall.title-profile/1` | user-supplied `profiles/<title_id>.json`, read by `LoadTitleProfile` (no emitter; valid example `tests/fixtures/title-profile/valid-v1.json`) | [`SCHEMAS.md`](SCHEMAS.md) section 10, [`include/blackwall/runtime/title_profile.h`](../include/blackwall/runtime/title_profile.h) | `version` first, then `prefer_warp`, `gpu_backend`, `shader_override_dir`, `skip_bink`, `frame_rate`, `hdr10`, `present_vsync`, `in_process`, `import_routing`, `tls_slot0_redirect`, `headless`, `guest_cpu_topology`, `package_drive`, `require_drive`, `safe_mode`, `d3d12x_extended_slots`, `d3d12x_format_parity`, `d3d12x_translate`, `descriptor_mirror`, `gpu_state_shadow`, `pso_evict`, `shader_heap_ceiling`, `spill_arena`, `split_submissions`, `thread_placement`, `vram_slabs`, `xmem_open_heap`; every key is optional. |
 
 [`tests/test_schema_docs.py`](../tests/test_schema_docs.py) is the drift test for
 the table. It records the grep list it runs over `include/`, `src/` and
@@ -437,3 +438,87 @@ back to the prior log scrape and adds one ranked `boot-report` finding naming
 the absence or the refusal, and the Markdown prints one `- Boot report: ...`
 line beside the artifact line. The object carries no path, title name or guest
 address.
+
+---
+
+## 10. `blackwall.title-profile/1` title profile document (`profiles/<title_id>.json`)
+
+A title profile is a user-supplied JSON object read by `LoadTitleProfile`
+([`include/blackwall/runtime/title_profile.h`](../include/blackwall/runtime/title_profile.h),
+[`src/runtime/title_profile.cpp`](../src/runtime/title_profile.cpp)). The file
+carries the integer `version` key instead of the shared `schema` string member,
+because the profile was versioned before the tag rule of the top of this
+document: `version` 1 is the current shape and carries the tag
+`blackwall.title-profile/1` (`kTitleProfileSchema`), and `version` 0, explicit
+or absent, is the legacy unversioned shape, accepted under the same version 1
+key set. Any other version, a non-integer version or a non-number version is
+refused naming the value and the accepted range `0 to 1`.
+
+Every key is optional and absent means the compiled-in default. The parser
+refuses malformed JSON, a document that is not an object, a duplicate key
+(including a duplicate `version`), an unknown key and a value of the wrong type,
+each naming the key or the value. A boolean key accepts a JSON boolean
+`true`/`false`; the parser also accepts the JSON number or string spellings `1`,
+`0`, `true` and `false` (case-insensitive) and refuses any other value. Several
+keys are also CLI flags or environment switches; the boot precedence is
+explicit CLI flag > existing environment value > profile key > default.
+
+The version 1 key list, in parser declared order:
+
+| Key | Type | Default (unset) | Effect |
+| :--- | :--- | :--- | :--- |
+| `version` | number | `0` (legacy) | `1` is this schema, tag `blackwall.title-profile/1`; `0` or the key absent is the accepted legacy shape; anything else is refused. |
+| `prefer_warp` | boolean | off | Selects WARP instead of a hardware adapter; publishes `BLACKWALL_PREFER_WARP`. |
+| `gpu_backend` | string | `d3d12` | Names the GPU backend (`d3d12` or `vulkan`); publishes `BLACKWALL_GPU_BACKEND`. |
+| `shader_override_dir` | string | empty (off) | Directory of `<hash>.dxil` shader overrides; publishes `BLACKWALL_SHADER_OVERRIDE_DIR`. |
+| `skip_bink` | boolean | off | Skips Bink pixel decoding while keeping container metadata and timing; publishes `BLACKWALL_SKIP_BINK`. |
+| `frame_rate` | number | title's own rate | Frame-rate cap in frames per second, `0` uncapped; publishes `BLACKWALL_FCAP`. |
+| `hdr10` | boolean | off | Requests HDR10 presentation; publishes `BLACKWALL_HDR10`. |
+| `present_vsync` | boolean | on | Holds presents on the display vblank when on; publishes `BLACKWALL_PRESENT_VSYNC`. |
+| `in_process` | boolean | on in the interactive mode | Selects in-process mapping; publishes `BLACKWALL_IN_PROCESS`. |
+| `import_routing` | boolean | on in the interactive mode | Arms import routing; publishes `BLACKWALL_IMPORT_ROUTING`. |
+| `tls_slot0_redirect` | boolean | on in the interactive mode | Arms the guest TLS slot-0 redirect; publishes `BLACKWALL_TLS_SLOT0_REDIRECT`. |
+| `headless` | boolean | off in the interactive mode | Hides the present window; publishes `BLACKWALL_HEADLESS`. |
+| `guest_cpu_topology` | string | `console` | The console CPU topology the kernel32 hooks answer with; publishes `BLACKWALL_GUEST_CPU_TOPOLOGY`. |
+| `package_drive` | string | `G` | The preferred package drive letter: one letter A to Z, optionally followed by a colon, in either case; publishes `BLACKWALL_PACKAGE_DRIVE`. |
+| `require_drive` | boolean | off | Refuses to boot with a named failure when the preferred drive letter cannot be mapped (the `--require-drive` flag sets the same value). |
+| `safe_mode` | boolean | off | The safe-mode key; publishes `BLACKWALL_SAFE_MODE` and turns off the documented safe-mode set. |
+| `d3d12x_extended_slots` | boolean | off | Publishes `BLACKWALL_D3D12X_EXTENDED_SLOTS`. |
+| `d3d12x_format_parity` | boolean | off | Publishes `BLACKWALL_D3D12X_FORMAT_PARITY`. |
+| `d3d12x_translate` | boolean | off | Publishes `BLACKWALL_D3D12X_TRANSLATE`. |
+| `descriptor_mirror` | boolean | off | Publishes `BLACKWALL_DESCRIPTOR_MIRROR`. |
+| `gpu_state_shadow` | boolean | off | Publishes `BLACKWALL_GPU_STATE_SHADOW`. |
+| `pso_evict` | boolean | off | Publishes `BLACKWALL_PSO_EVICT`. |
+| `shader_heap_ceiling` | boolean | off | Publishes `BLACKWALL_SHADER_HEAP_CEILING`. |
+| `spill_arena` | boolean | off | Publishes `BLACKWALL_SPILL_ARENA`. |
+| `split_submissions` | boolean | off | Publishes `BLACKWALL_SPLIT_SUBMISSIONS`. |
+| `thread_placement` | boolean | off | Publishes `BLACKWALL_THREAD_PLACEMENT`. |
+| `vram_slabs` | boolean | off | Publishes `BLACKWALL_VRAM_SLABS`. |
+| `xmem_open_heap` | boolean | off | Publishes `BLACKWALL_XMEM_OPEN_HEAP`. |
+
+Each class B key publishes `1` or `0` to its switch only when the environment
+does not already set it, and safe mode overrides a class B key that arms a
+switch in its disabled set. `docs/ENV_SWITCHES.md` is the source of the switch
+effects and defaults.
+
+**Checked-in examples and drift test (issue #860).**
+[`tests/fixtures/title-profile/valid-v1.json`](../tests/fixtures/title-profile/valid-v1.json)
+is a valid version 1 example carrying every key above, and
+[`tests/fixtures/title-profile/legacy-v0.json`](../tests/fixtures/title-profile/legacy-v0.json)
+is a legacy `"version": 0` example carrying a subset of the keys.
+[`tests/test_schema_docs.py`](../tests/test_schema_docs.py) reads the key set
+and its order from the parser source and requires the related-schema row, the
+table above and the version 1 example to name the same keys in the same order;
+[`tests/test_title_profile.cpp`](../tests/test_title_profile.cpp) parses both
+examples through the parser and the verb.
+
+**Validation verb (issue #860).** `blackwall profile validate <path>` validates
+one profile file offline through the same parser a boot uses. It prints one
+result line, never boots, never reads a package and publishes no switch. Exit
+status `0` prints `[profile] valid: <path> schema=blackwall.title-profile/1
+version=<n>` on stdout; exit status `1` prints `[profile] refused: <parser
+reason>` on stderr for a file the parser refuses or cannot open; exit status
+`2` prints `[profile] usage: blackwall profile validate <profile.json>` on
+stderr for a usage error. The parser entry is `ValidateTitleProfileFile`; the
+handler is `RunProfileValidateCli` in the same header, wired to
+`blackwall profile` in [`src/main.cpp`](../src/main.cpp).

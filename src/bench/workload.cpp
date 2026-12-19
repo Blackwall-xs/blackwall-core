@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <string>
 #include <thread>
 #include <utility>
@@ -48,6 +49,7 @@
 #endif
 
 #include "blackwall/bench/benchmark.h"
+#include "blackwall/gpu/warm_manifest.h"
 
 #include "gpu_workload.h"
 
@@ -232,6 +234,64 @@ Status RunOneFrame(XMemRuntime& runtime, const XMemRangeServed& served,
     return status.ok() ? released : status;
 }
 
+// Issue #841: the harness's synthetic shader and PSO blob caches. They hold
+// the in-tree synthetic blob set (include/blackwall/gpu/warm_manifest.h) and
+// are exercised once per frame, the same way the translation cache is: the
+// warm-up frames fill them and a cold run clears them before the recorded
+// frames, so warm runs hit and a cold run misses on its first recorded frame.
+class SyntheticBlobCache {
+public:
+    void Warm(const std::vector<blackwall::gpu::SyntheticShaderBlob>& blobs, bool pso) {
+        for (const blackwall::gpu::SyntheticShaderBlob& blob : blobs) {
+            entries_.emplace(KeyFor(blob.key, pso), std::vector<uint8_t>());
+        }
+    }
+
+    void Clear() {
+        entries_.clear();
+        hits_ = 0;
+        misses_ = 0;
+    }
+
+    void ResetCounters() {
+        hits_ = 0;
+        misses_ = 0;
+    }
+
+    void Touch(const std::vector<blackwall::gpu::SyntheticShaderBlob>& blobs, bool pso) {
+        for (const blackwall::gpu::SyntheticShaderBlob& blob : blobs) {
+            const uint64_t key = KeyFor(blob.key, pso);
+            const auto found = entries_.find(key);
+            if (found != entries_.end()) {
+                ++hits_;
+                continue;
+            }
+            ++misses_;
+            entries_.emplace(key, std::vector<uint8_t>(blob.bytes.begin(), blob.bytes.end()));
+        }
+    }
+
+    CacheKindStats Stats() const {
+        CacheKindStats stats;
+        stats.hits = hits_;
+        stats.misses = misses_;
+        stats.entries = static_cast<uint64_t>(entries_.size());
+        return stats;
+    }
+
+private:
+    // A PSO state is keyed from the synthetic shader blob identity with one
+    // fixed tag, so the shader and PSO caches hold the same four states under
+    // distinct keys.
+    static uint64_t KeyFor(uint64_t key, bool pso) {
+        return pso ? (key ^ 0x50534f0000000000ull) : key;
+    }
+
+    std::map<uint64_t, std::vector<uint8_t>> entries_;
+    uint64_t hits_ = 0;
+    uint64_t misses_ = 0;
+};
+
 // What one frame loop produced, before it is mapped into a report struct.
 struct RunResult {
     std::string rung;
@@ -299,6 +359,10 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     std::vector<uint8_t> scratch(static_cast<size_t>(range_bytes), 0x5A);
     TranslationCache cache;
     CacheStats warmup_stats{};
+    SyntheticBlobCache shader_cache;
+    SyntheticBlobCache pso_cache;
+    const std::vector<blackwall::gpu::SyntheticShaderBlob>& synthetic_blobs =
+        blackwall::gpu::SyntheticShaderBlobSet();
 
     // The D3D12 machine under this run. A device that cannot be created leaves
     // the frame loop running with no GPU work, which the report says rather
@@ -334,13 +398,21 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
         if (!warmed.ok()) {
             return warmed;
         }
+        shader_cache.Warm(synthetic_blobs, false);
+        pso_cache.Warm(synthetic_blobs, true);
     }
 
     // A cold run drops the cache the warm-up produced, so the first recorded
     // frame translates and the rest hit. A warm run keeps it, so every recorded
-    // frame hits.
+    // frame hits. Issue #841: the synthetic shader and PSO caches follow the
+    // same mode, and their recorded counters start at zero either way.
     if (spec.cache_mode == CacheMode::Cold) {
         cache.Clear();
+        shader_cache.Clear();
+        pso_cache.Clear();
+    } else {
+        shader_cache.ResetCounters();
+        pso_cache.ResetCounters();
     }
 
     CacheStats stats{};
@@ -377,6 +449,8 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
         const uint64_t start_ns = NowNs();
         runtime.Metrics().BeginFrame();
         const XMemRangeServed served = ResolveRange(runtime.Policy(), cache, spec.range, stats);
+        shader_cache.Touch(synthetic_blobs, false);
+        pso_cache.Touch(synthetic_blobs, true);
         detail::GpuFrameResult gpu_frame{};
         const Status status = RunOneFrame(runtime, served, scratch, gpu_ready ? &gpu : nullptr,
                                           index, gpu_frame);
@@ -451,6 +525,8 @@ Status RunFrameLoop(XMemRuntime& runtime, const BenchOptions& options, const Run
     out.page_ops = ComputePageOpCost(snapshot);
     out.memory = memory.Report();
     stats.entries = cache.Size();
+    stats.shader_cache = shader_cache.Stats();
+    stats.pso_cache = pso_cache.Stats();
     out.cache = stats;
     out.copies = copies.Report();
     out.gpu = gpu_report;

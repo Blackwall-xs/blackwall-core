@@ -74,6 +74,25 @@ def is_versioned_tag(tag):
 TAG_ROW = re.compile(r"^##\s+[0-9]+\.\s+Related Versioned Schemas\s*$")
 FRAME_LOG_HEADER = Path("include/blackwall/runtime/frame_log.h")
 FRAME_LOG_SOURCE = Path("src/runtime/frame_log.cpp")
+# Issue #860: the title profile version 1 key list, in parser declared order,
+# after the leading `version` member. The profile parser source, the docs
+# section 10 key table, the related-schema row and the checked-in example must
+# agree on this list.
+TITLE_PROFILE_KEYS = (
+    "prefer_warp", "gpu_backend", "shader_override_dir", "skip_bink", "frame_rate",
+    "hdr10", "present_vsync", "in_process", "import_routing", "tls_slot0_redirect",
+    "headless", "guest_cpu_topology", "package_drive", "require_drive", "safe_mode",
+    "d3d12x_extended_slots", "d3d12x_format_parity", "d3d12x_translate",
+    "descriptor_mirror", "gpu_state_shadow", "pso_evict", "shader_heap_ceiling",
+    "spill_arena", "split_submissions", "thread_placement", "vram_slabs",
+    "xmem_open_heap",
+)
+TITLE_PROFILE_SOURCE = "src/runtime/title_profile.cpp"
+TITLE_PROFILE_FIXTURE = "tests/fixtures/title-profile/valid-v1.json"
+TITLE_PROFILE_LEGACY_FIXTURE = "tests/fixtures/title-profile/legacy-v0.json"
+TITLE_PROFILE_SECTION = re.compile(
+    r"^##\s+10\.\s+.*`blackwall\.title-profile/1`.*$"
+)
 
 
 class Emitter:
@@ -231,6 +250,12 @@ EMITTERS = (
     Emitter("run_report",
             ("literal", "src/loader/import_router.cpp", "blackwall.run-report.v1"),
             "src/loader/import_router.cpp", ("import_routing", "stub_calls", "stub_hits_total")),
+    Emitter("title_profile",
+            ("const", "include/blackwall/runtime/title_profile.h", "kTitleProfileSchema"),
+            TITLE_PROFILE_SOURCE,
+            TITLE_PROFILE_KEYS,
+            first_member="version",
+            fixture=("title-profile", TITLE_PROFILE_FIXTURE)),
 )
 
 
@@ -518,6 +543,51 @@ def validate_producer_source(emitter, tag):
     return errors
 
 
+def title_profile_parser_keys():
+    """Reads the version 1 key set and order from the one profile parser source."""
+    text = read_text(TITLE_PROFILE_SOURCE)
+    apply_start = text.index("Status ApplyField(")
+    apply_end = text.index("Status ParseProfileObject(", apply_start)
+    apply_keys = re.findall(r'key == "([a-z0-9_]+)"', text[apply_start:apply_end])
+    bindings = re.search(
+        r"kClassBProfileBindings\[\]\s*=\s*\{(.*?)\n\};", text, re.DOTALL
+    )
+    if bindings is None:
+        return []
+    class_b_keys = re.findall(r'\{"([a-z0-9_]+)",\s*"BLACKWALL_', bindings.group(1))
+    return ["version"] + apply_keys + class_b_keys
+
+
+def parse_title_profile_key_table(doc_text):
+    """Returns the key column of the docs section 10 title profile key table."""
+    lines = doc_text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if TITLE_PROFILE_SECTION.match(line.strip()):
+            start = index + 1
+            break
+    if start is None:
+        return []
+    keys = []
+    header_seen = False
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            columns = split_markdown_row(stripped)
+            if len(columns) < 2:
+                continue
+            if not header_seen:
+                header_seen = True
+                continue
+            tokens = backtick_tokens(columns[0])
+            if tokens:
+                keys.append(tokens[0])
+            continue
+        if header_seen:
+            break
+    return keys
+
+
 def validate_fixture(emitter, tag):
     """Checks the emitter against its checked-in fixture, when it has one."""
     if emitter.fixture is None:
@@ -525,6 +595,35 @@ def validate_fixture(emitter, tag):
     kind, path = emitter.fixture
     errors = []
     first = first_member_of(emitter, tag)
+    if kind == "title-profile":
+        doc = json.loads(read_text(path))
+        keys = list(doc.keys())
+        if not keys or keys[0] != first:
+            errors.append(
+                "%s: first member is %r, expected %r"
+                % (path, keys[0] if keys else None, first)
+            )
+        if doc.get("version") != 1:
+            errors.append("%s: version is %r, expected 1" % (path, doc.get("version")))
+        if keys[1:] != list(emitter.required):
+            errors.append(
+                "%s: key list %s does not match the declared version 1 key set %s"
+                % (path, keys[1:], list(emitter.required))
+            )
+        legacy = json.loads(read_text(TITLE_PROFILE_LEGACY_FIXTURE))
+        unknown = [
+            key for key in legacy if key != "version" and key not in emitter.required
+        ]
+        if unknown:
+            errors.append(
+                "%s: unknown key(s) %s" % (TITLE_PROFILE_LEGACY_FIXTURE, sorted(unknown))
+            )
+        if legacy.get("version", 0) != 0:
+            errors.append(
+                "%s: version is %r, expected 0"
+                % (TITLE_PROFILE_LEGACY_FIXTURE, legacy.get("version"))
+            )
+        return errors
     if kind == "json":
         doc = json.loads(read_text(path))
         keys = list(doc.keys())
@@ -628,6 +727,18 @@ class RelatedSchemaDocDriftTest(unittest.TestCase):
             "| `%s` | producer | reader | `schema` first. |" % tag,
         )
         self.assertIsNone(related_row_line(synthetic, "blackwall.doctor/1"))
+
+    def test_title_profile_key_list_matches_parser_and_examples(self):
+        expected = ["version"] + list(TITLE_PROFILE_KEYS)
+        self.assertEqual(title_profile_parser_keys(), expected)
+        self.assertEqual(parse_title_profile_key_table(self.doc_text), expected)
+        row = self.rows_by_tag.get("blackwall.title-profile/1")
+        self.assertIsNotNone(
+            row, "docs/SCHEMAS.md related-schema table has no row for the title profile"
+        )
+        self.assertEqual(backtick_tokens(row["rule"]), expected)
+        fixture_keys = list(json.loads(read_text(TITLE_PROFILE_FIXTURE)).keys())
+        self.assertEqual(fixture_keys, expected)
 
     def test_drift_fails_when_a_doc_row_is_removed(self):
         tag = "blackwall.crash-evidence/1"

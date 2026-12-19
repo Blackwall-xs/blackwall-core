@@ -366,6 +366,50 @@ void TestFaultedSyntheticGuest() {
     std::remove(path.c_str());
 }
 
+void TestDeviceRemovalBootReportFields() {
+    // Issue #837: no removal leaves the device-lost flag false, the reason none
+    // and the clean exit class untouched.
+    BootReport healthy = CleanReportFixture();
+    blackwall::runtime::ApplyBootDeviceRemoval(&healthy, 0);
+    SX_REQUIRE(!healthy.device_lost);
+    SX_REQUIRE(healthy.device_lost_reason == "none");
+    SX_REQUIRE(healthy.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(!blackwall::runtime::BootCodeNamesDeviceLost(0));
+
+    // Every host removal reason maps to its report name and a non-clean exit
+    // class, and the document carries both.
+    struct RemovalCase {
+        int32_t hresult;
+        const char* reason;
+    };
+    const RemovalCase cases[] = {
+        {static_cast<int32_t>(0x887A0005u), "removed"},
+        {static_cast<int32_t>(0x887A0006u), "hung"},
+        {static_cast<int32_t>(0x887A0007u), "reset"},
+        {static_cast<int32_t>(0x887A0020u), "driver-internal-error"},
+        {static_cast<int32_t>(0x1234u), "unknown"},
+    };
+    for (const RemovalCase& item : cases) {
+        BootReport report = CleanReportFixture();
+        blackwall::runtime::ApplyBootDeviceRemoval(&report, item.hresult);
+        SX_REQUIRE(report.device_lost);
+        SX_REQUIRE(report.device_lost_reason == item.reason);
+        SX_REQUIRE(report.exit_class == BootExitClass::HostFault);
+        const std::string json = blackwall::runtime::FormatBootReportJson(report);
+        SX_REQUIRE(Contains(json, "\"device_lost\": true"));
+        SX_REQUIRE(Contains(json, "\"device_lost_reason\": \"" + std::string(item.reason) + "\""));
+        SX_REQUIRE(Contains(json, "\"exit_class\": \"host-fault\""));
+    }
+
+    // A report that already carries a non-clean class keeps its class.
+    BootReport guest = CleanReportFixture();
+    guest.exit_class = BootExitClass::GuestFault;
+    blackwall::runtime::ApplyBootDeviceRemoval(&guest, static_cast<int32_t>(0x887A0005u));
+    SX_REQUIRE(guest.device_lost);
+    SX_REQUIRE(guest.device_lost_reason == "removed");
+    SX_REQUIRE(guest.exit_class == BootExitClass::GuestFault);
+}
+
 #if defined(_WIN32)
 struct ProcessResult {
     bool started = false;
@@ -2105,12 +2149,60 @@ void TestRunEvidenceDirectoryThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+void TestDeviceRemovalProbeThroughRunner() {
+    // Issue #837: a synthetic guest removes its own device and reports it
+    // through a present call, with the debug-print trap unset, then exits zero.
+    // The removal latch publishes the reason and the runner's boot report and
+    // live evidence record state the loss with a non-clean exit class.
+    const std::string report_path = TempPath("blackwall_boot_report_device_lost.json");
+    const std::string evidence_path = TempPath("blackwall_boot_report_device_lost_evidence.json");
+    const std::string log_path = TempPath("blackwall_boot_report_device_lost.log");
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+    ScopedEnvVar trap("BLACKWALL_D3D_LOST_TRAP");
+    const ProcessResult lost = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("device_lost_probe"), "--headless", "--warp", "--report", report_path,
+         "--evidence-out", evidence_path, "--evidence-tier", "30fps"},
+        log_path);
+    SX_REQUIRE(lost.started);
+    if (lost.exit_code != 1) {
+        std::fprintf(stderr, "[test_boot_report] device-lost boot output:\n%s\n",
+                     lost.output.c_str());
+    }
+    SX_REQUIRE(lost.exit_code == 1);
+    SX_REQUIRE(Contains(lost.output, "Device lost during the guest run"));
+    SX_REQUIRE(!Contains(lost.output, "[Blackwall][device-lost] trap installed"));
+    const std::string text = ReadText(report_path);
+    BootReport report;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+    SX_REQUIRE(report.device_lost);
+    SX_REQUIRE(report.device_lost_reason == "removed");
+    SX_REQUIRE(report.exit_class == BootExitClass::HostFault);
+    SX_REQUIRE(Contains(text, "\"exit_class\": \"host-fault\""));
+    SX_REQUIRE(Contains(text, "\"device_lost\": true"));
+    SX_REQUIRE(Contains(text, "\"device_lost_reason\": \"removed\""));
+    SX_REQUIRE(!Contains(text, "device_lost_probe"));
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"device_lost\":true"));
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"device_lost\""));
+        SX_REQUIRE(!Contains(record, "\"exit_class\":\"clean\""));
+    }
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+    std::remove(log_path.c_str());
+}
+
 }  // namespace
 
 int main() {
     TestCleanReportRoundTrip();
     TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
     TestFaultedSyntheticGuest();
+    TestDeviceRemovalBootReportFields();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();
     TestBootErrorReportCarriesRequestedSwitches();
@@ -2120,6 +2212,7 @@ int main() {
     TestFrameCapThroughRunner();
     TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
+    TestDeviceRemovalProbeThroughRunner();
     TestRunEvidenceDirectoryThroughRunner();
     TestBootPlanInProcess();
     TestBootPrintPlanThroughRunner();

@@ -122,6 +122,7 @@ documentation.
 | Boot plan | implemented (issue #777): `blackwall boot <package_dir> --print-plan` prints one `blackwall.boot-plan/1` document (planned stage, resolved profile source, mode flags, safe-mode set, requested and available package drive, effective switches and the command line) and exits 0 without mapping or starting anything | the launcher refuses an unknown schema tag and tolerates unknown members; it reads the plan to show the resolved launch before spawning the runner (ENV-7) |
 | Boot report | implemented (issue #569): `blackwall boot --report <path>` writes the boot-wide report on every boot exit path (`include/blackwall/runtime/boot_report.h`, `src/runtime/boot_report.cpp`); the old import-routing run report is `--run-report` | `blackwall.boot-report/1` (follow-up 13.2, implemented): one JSON object per boot with `schema`, `runner_version`, `exit_class` (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error`), frame counts (`frames_presented`, `frames_refused`, `frames_missed`, `frames_late`), `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, the `warm_cache` counters, the `stages` timings and the `switches` in effect, plus the optional `audio_silent_fallback` object (`occurred`, `count`, issue #768) written only when the run fell back to the silent XAudio2 output and the optional `max_frames_stops` counter (issue #834) written only when the maximum-frames cap stopped the run cleanly. A reader (`ParseBootReportJson`) refuses another schema tag and tolerates new members. Since issue #848 `blackwall diagnose` and `blackwall matrix` pass `--report` to every bounded boot they run and the diagnose report carries the parsed fields in a `boot_report` object (see [docs/SCHEMAS.md](SCHEMAS.md) section 9). |
 | Option catalog | `docs/ENV_SWITCHES.md` is the single source table; `blackwall settings-catalog` prints `blackwall.settings-catalog/1` (implemented, follow-up 13.3, documented in [docs/SCHEMAS.md](SCHEMAS.md)): one row per switch with name, type, default, accepted spellings or range, clamp, stage applicability and reader site. | The launcher validates every setting edit against this catalog and refuses a catalog whose format tag is not `blackwall.settings-catalog/1`. |
+| Title profile | implemented (issue #860): `blackwall profile validate <path>` validates one profile file offline through the parser a boot uses, prints one result line and exits 0 valid, 1 refused with the parser reason, 2 usage error, never booting and never reading a package; `docs/SCHEMAS.md` section 10 publishes the `blackwall.title-profile/1` tag, the full version 1 key list and the checked-in examples `tests/fixtures/title-profile/valid-v1.json` and `tests/fixtures/title-profile/legacy-v0.json` | the launcher validates a profile before saving it (LC-4) instead of discovering a refusal when a boot begins; an unknown version, unknown key, duplicate key or wrong value type is shown with the parser's own reason |
 
 Rules the launcher applies to these facts:
 
@@ -358,6 +359,11 @@ documented safe-mode set in `docs/ENV_SWITCHES.md`.
   available package drive is the first free host letter above the preference
   from the drive mask (not a mapping attempt), and `--dry-run` on the warm-up
   stages still prints only its summary line rather than a full command line.
+- `blackwall profile validate <path>` exists (issue #860) and validates one
+  title profile file offline through the parser, with the schema tag and the
+  full version 1 key list published in [docs/SCHEMAS.md](SCHEMAS.md) section
+  10; the launcher-side validation call and the save gate are not coded
+  anywhere because no launcher exists yet.
 - `blackwall settings-catalog` exists and emits `blackwall.settings-catalog/1`
   (13.3, verified against `docs/ENV_SWITCHES.md` by `test_settings_catalog`,
   13.5). The safe-mode switch (13.4) exists as `BLACKWALL_SAFE_MODE` and is

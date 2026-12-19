@@ -205,6 +205,12 @@ BootReport MakeBootReport(const EmulatorConfig& config,
 // address reaches the document.
 void ApplyBootFault(BootReport* report, uint32_t code, uint64_t fault_address);
 
+// Issue #837: applies a device removal the shim's removal latch published:
+// sets device_lost true, maps the HRESULT to the report's device_lost_reason,
+// and moves a clean report to HostFault so the evidence states a non-clean exit
+// class. A zero HRESULT (no removal) leaves every field unchanged.
+void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult);
+
 // Applies an exception code a child-process guest left behind as its exit
 // code: the exit class becomes GuestFault and the fault fields are filled from
 // the code, exactly as the crash observer fills them for an in-process fault.

@@ -75,6 +75,7 @@
 #include "blackwall/gpu/dxbc_linkage.h"
 #include "blackwall/gpu/dxil_metadata.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/structural_validators.h"
 #include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/submission_split.h"
 #include "blackwall/gpu/execute_hazards.h"
@@ -519,7 +520,13 @@ struct TdrTracker {
     // Stage F49: the DRED capture as a value. It is filled only once the device is
     // removed, because that is when the runtime fills its own structures in, and it
     // is what the formatted report and the learned-fallback table both read.
+    // Issue #837: the capture happens in the removal latch, exactly once, claimed
+    // under this tracker's mutex before any DRED query is issued.
     blackwall::gpu::DredForensics dred;
+    bool dred_capture_claimed = false;
+    uint32_t dred_captured = 0;
+    uint32_t dred_skipped_already_captured = 0;
+    uint32_t dred_failed = 0;
     // Stage F49: the pixel shader each graphics pipeline state was built from, by
     // the console container's own hash. A removal names a state, and the state
     // names the shader, which is the entry the next boot lifts differently. The
@@ -593,10 +600,44 @@ struct TdrTracker {
     }
 
     void MarkRemoved(int32_t reason) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (removed == 0) {
+                removed = 1;
+                removed_reason = reason;
+            }
+        }
+        // Issue #837: the first removal reason is published process-wide so the
+        // runner reads it at boot end without the debug-print trap; a later
+        // reason never overwrites the first.
+        if (reason != 0) {
+            blackwall::gpu::PublishDeviceRemoval(reason);
+            char fault_line[96];
+            std::snprintf(fault_line, sizeof(fault_line), "device lost: 0x%08X",
+                          static_cast<unsigned>(static_cast<uint32_t>(reason)));
+            blackwall::NoteRunEvidenceDeviceLost(fault_line);
+        }
+    }
+
+    // Issue #837: the once-flag that guards the DRED capture, under the tracker
+    // mutex. The first caller claims it; every later removal report counts a
+    // skip and issues no DRED query and writes nothing to `dred`.
+    bool ClaimDredCapture() {
         std::lock_guard<std::mutex> lock(mutex);
-        if (removed == 0) {
-            removed = 1;
-            removed_reason = reason;
+        if (dred_capture_claimed) {
+            ++dred_skipped_already_captured;
+            return false;
+        }
+        dred_capture_claimed = true;
+        return true;
+    }
+
+    void RecordDredCaptureResult(bool captured) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (captured) {
+            ++dred_captured;
+        } else {
+            ++dred_failed;
         }
     }
 
@@ -628,7 +669,15 @@ struct TdrTracker {
         dred_nodes = 0;
         dred_last_completed = -1;
         dred_page_fault_address = 0;
-        dred = blackwall::gpu::DredForensics{};
+        // Issue #837: once a removal latched the capture, a diagnostics reset
+        // keeps the stored copy and counters the on-demand read returns.
+        if (removed == 0) {
+            dred = blackwall::gpu::DredForensics{};
+            dred_capture_claimed = false;
+            dred_captured = 0;
+            dred_skipped_already_captured = 0;
+            dred_failed = 0;
+        }
         pixel_shader_of_pso.clear();
         learned_recorded = 0;
     }
@@ -846,7 +895,10 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
             dred->Release();
         }
     }
-    if (!captured) return;
+    if (!captured) {
+        tdr.RecordDredCaptureResult(false);
+        return;
+    }
     // The state the runtime saw the device in (hung, fault, page fault) is only on
     // the second interface.
     ID3D12DeviceRemovedExtendedData2* dred2 = nullptr;
@@ -868,9 +920,26 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
         tdr.dred_page_fault_address = page_fault_address;
         tdr.dred = forensics;
     }
+    tdr.RecordDredCaptureResult(true);
     // F49: the evidence is what a learned fallback is made of, so the capture ends
     // by turning it into one entry.
     LearnFromTdrRemoval(tdr);
+}
+
+// Issue #837: the removal latch. The first failure report records the reason,
+// publishes it process-wide and claims the one DRED capture; every later report
+// from any caller (another draw, a fence, a present or the diagnostics read)
+// counts a skipped capture and overwrites nothing.
+void MarkRemovedWithDevice(ID3D12Device* device, TdrTracker* tdr, int32_t reason) {
+    if (reason == 0) return;
+    if (tdr == nullptr) {
+        blackwall::gpu::PublishDeviceRemoval(reason);
+        return;
+    }
+    tdr->MarkRemoved(reason);
+    if (device == nullptr) return;
+    if (!tdr->ClaimDredCapture()) return;
+    CaptureDredOutput(device, *tdr);
 }
 #endif  // defined(_WIN32)
 
@@ -1183,7 +1252,9 @@ bool PreferWarpFromEnv(bool fallback) {
 // when it does not. The schedule and its telemetry are the `PresentPacer` of
 // src/gpu/present_pacing.cpp, which a test drives with an injected clock and no
 // device; what lives here is the host clock, the host timer, the output and the
-// counters the ABI hands out.
+// counters the ABI hands out. Issue #851: the pacer runs the blocking vblank
+// call on its own bounded waiter, so the output call stops being a wait with no
+// deadline, and it delivers the scheduled frame event from its own timer.
 // ---------------------------------------------------------------------------
 struct PresentPacingState {
     std::mutex mutex;
@@ -1210,8 +1281,9 @@ struct PresentPacingState {
 #if defined(_WIN32)
     // The output the swap chain presents to. Every output ever attached is kept
     // alive for the life of the process: a vblank wait can be in flight on the
-    // presenting thread while another thread re-attaches, and the count of
-    // outputs a run makes is the count of swap chains a title makes.
+    // pacer's waiter thread (issue #851) while another thread re-attaches, and
+    // the count of outputs a run makes is the count of swap chains a title
+    // makes.
     std::atomic<IDXGIOutput*> output{nullptr};
     uint32_t refresh_hz = 0;
 #endif
@@ -1405,7 +1477,9 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
         state.pacer.SetVblankWait(&PresentPacingVblankWait);
 #endif
         // Issue #762: the scheduled frame event's handle is the title's Win32
-        // event, signaled from the pacer when the origin slot opens.
+        // event, signaled from the pacer's timer thread at origin plus offset
+        // (issue #851). `SetEvent` is thread-safe, so the title thread is never
+        // held inside the frame-event wait for the offset.
         state.pacer.SetFrameEventSignal([](uintptr_t event_handle) {
 #if defined(_WIN32)
             if (event_handle != 0) {
@@ -10841,7 +10915,7 @@ inline bool DeviceRemovedFor(ID3D12Device* device, TdrTracker* tdr) {
     if (!device) return true;
     const HRESULT reason = device->GetDeviceRemovedReason();
     if (reason != S_OK) {
-        if (tdr) tdr->MarkRemoved(static_cast<int32_t>(reason));
+        MarkRemovedWithDevice(device, tdr, static_cast<int32_t>(reason));
         return true;
     }
     return false;
@@ -11655,6 +11729,16 @@ std::atomic<uint64_t> g_flushed_epoch{~0ull};
 std::atomic<uint64_t> g_address_srv_created{0};
 std::atomic<uint64_t> g_address_srv_unbacked{0};
 std::atomic<uint64_t> g_address_srv_bad_handle{0};
+// Issue #831: the pipeline-cache records whose fixed-function block decoded at
+// least one host-valid field, and the ones that kept the documented defaults
+// (no block, a refused block, or a block stating no field), plus the field
+// totals each side cost.  Shown on the [STATS] line as cachedesc_decoded= and
+// cachedesc_defaulted= and on the pipeline-cache records line as desc_decoded=
+// and desc_defaulted=.
+std::atomic<uint64_t> g_pso_cache_fx_decoded{0};
+std::atomic<uint64_t> g_pso_cache_fx_defaulted{0};
+std::atomic<uint64_t> g_pso_cache_fx_fields_decoded{0};
+std::atomic<uint64_t> g_pso_cache_fx_fields_defaulted{0};
 
 // Issue #830: host exceptions contained at the guest-call boundary of the
 // pipeline-state creation and pipeline-cache description callbacks, counted
@@ -11835,6 +11919,10 @@ void MaybePrintStats(uint64_t frame) {
         const uint64_t srv_addr_unbacked = g_address_srv_unbacked.load(std::memory_order_relaxed);
         const uint64_t srv_addr_bad_handle =
             g_address_srv_bad_handle.load(std::memory_order_relaxed);
+        const uint64_t cachedesc_decoded =
+            g_pso_cache_fx_decoded.load(std::memory_order_relaxed);
+        const uint64_t cachedesc_defaulted =
+            g_pso_cache_fx_defaulted.load(std::memory_order_relaxed);
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
@@ -11842,6 +11930,7 @@ void MaybePrintStats(uint64_t frame) {
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
+                     "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
                      "%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
@@ -11858,6 +11947,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_created),
                      static_cast<unsigned long long>(srv_addr_unbacked),
                      static_cast<unsigned long long>(srv_addr_bad_handle),
+                     static_cast<unsigned long long>(cachedesc_decoded),
+                     static_cast<unsigned long long>(cachedesc_defaulted),
                      host_exception_fields, stall_fields, mip_residency_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
                      hazard_gate_fields,
@@ -15947,6 +16038,16 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     bool pacing_timed_out = false;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    // Issue #837: a present after a removal latches it once and refuses the
+    // frame with the host's reason instead of calling into the removed device.
+    if (obj->pc_device != nullptr) {
+        const HRESULT removed = obj->pc_device->GetDeviceRemovedReason();
+        if (removed != S_OK) {
+            MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr, static_cast<int32_t>(removed));
+            PresentPacingEndFrame(false, true);
+            return static_cast<intptr_t>(removed);
+        }
+    }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
     // Reading it by role is what keeps this file free of raw offsets.
@@ -16230,6 +16331,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                                               "device lost: present returned 0x%08X",
                                               static_cast<unsigned>(present_hr));
                                 blackwall::NoteRunEvidenceDeviceLost(fault_line);
+                                MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr,
+                                                      static_cast<int32_t>(present_hr));
                             }
                             // The game keeps running when the output is lost, so say so.
                             static std::atomic<uint64_t> not_ok{0};
@@ -21909,12 +22012,13 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyGetResourceTiling(
 // The pipeline-cache record the console's slot 57 is handed. Measured on the
 // retail boot (issue #298): the root signature object first, two code blocks
 // with sizes, then {code, code size, metadata, metadata size} slots, and a
-// word pair at +0x118 whose low half is the record's own byte size. The
-// fixed-function state the desktop description carries (blend, rasterizer,
-// depth-stencil, render-target formats, input layout) lives in the record's
-// metadata entries, whose grammar this shim does not decode yet, so the host
-// state is built from the stages and the signature the record names and the
-// state fields stay at their defaults.
+// word pair at +0x118 whose low half is the record's own byte size. The host
+// description's stage programs come from the blocks and its input layout from
+// the input-signature blob (issue #301). The record's own fixed-function state
+// (blend, rasterizer, depth-stencil, render-target formats, sample description,
+// topology) is decoded from its fixed-function lead block (issue #831); a
+// field that the block does not carry or whose word the host's enum table
+// refuses keeps the documented default below.
 constexpr size_t kCacheDescRootSignature = 0x00;
 constexpr size_t kCacheDescCodeA = 0x08;      // {pointer, size}
 constexpr size_t kCacheDescCodeB = 0x18;      // {pointer, size}
@@ -22465,6 +22569,197 @@ blackwall::dxil::DxilPassthroughPolicy DxilPassthroughPolicyForRun() {
 // it.
 std::atomic<uint32_t> g_pso_cache_sig_underbound{0};
 std::atomic<uint32_t> g_pso_cache_sig_coverage{0};
+#if defined(_WIN32)
+// The last description the pipeline-cache path assembled, and the record
+// counters beside it, for the harness probe BlackwallGetLastCacheDescFixedFunction.
+D3D12XBOX_CACHE_DESC_FIXED_FUNCTION g_last_cache_desc_fx = {};
+
+// Issue #831: applies a decoded fixed-function state over the documented
+// defaults the description already carries.  A zero field is one the record did
+// not state (or whose word the host's enum table refused), so the default the
+// description already holds stays.  The ternary boolean encoding is 1 = on,
+// 2 = off; the decoder already turned every stated enable's dependent fields
+// into host-valid values, so no zero enum reaches the host from here.
+void ApplyCacheFixedFunctionState(const blackwall::CacheFixedFunctionState& fx,
+                                  D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    const auto boolean = [](uint32_t word) -> BOOL { return word == 1u ? TRUE : FALSE; };
+    if (fx.fill_mode != 0u) {
+        desc.RasterizerState.FillMode = static_cast<D3D12_FILL_MODE>(fx.fill_mode);
+    }
+    if (fx.cull_mode != 0u) {
+        desc.RasterizerState.CullMode = static_cast<D3D12_CULL_MODE>(fx.cull_mode);
+    }
+    if (fx.front_counter_clockwise != 0u) {
+        desc.RasterizerState.FrontCounterClockwise = boolean(fx.front_counter_clockwise);
+    }
+    if (fx.depth_clip_enable != 0u) {
+        desc.RasterizerState.DepthClipEnable = boolean(fx.depth_clip_enable);
+    }
+    if (fx.multisample_enable != 0u) {
+        desc.RasterizerState.MultisampleEnable = boolean(fx.multisample_enable);
+    }
+    if (fx.antialiased_line_enable != 0u) {
+        desc.RasterizerState.AntialiasedLineEnable = boolean(fx.antialiased_line_enable);
+    }
+    if (fx.forced_sample_count != 0u) {
+        desc.RasterizerState.ForcedSampleCount = fx.forced_sample_count;
+    }
+    if (fx.conservative_raster != 0u) {
+        desc.RasterizerState.ConservativeRaster =
+            fx.conservative_raster == 1u ? D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+                                         : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    }
+    if (fx.depth_enable != 0u) {
+        desc.DepthStencilState.DepthEnable = boolean(fx.depth_enable);
+    }
+    if (fx.depth_write_mask != 0u) {
+        desc.DepthStencilState.DepthWriteMask =
+            static_cast<D3D12_DEPTH_WRITE_MASK>(fx.depth_write_mask);
+    }
+    if (fx.depth_func != 0u) {
+        desc.DepthStencilState.DepthFunc = static_cast<D3D12_COMPARISON_FUNC>(fx.depth_func);
+    }
+    if (fx.stencil_enable != 0u) {
+        desc.DepthStencilState.StencilEnable = boolean(fx.stencil_enable);
+    }
+    if (fx.stencil_read_mask != 0u) {
+        desc.DepthStencilState.StencilReadMask = static_cast<UINT8>(fx.stencil_read_mask);
+    }
+    if (fx.stencil_write_mask != 0u) {
+        desc.DepthStencilState.StencilWriteMask = static_cast<UINT8>(fx.stencil_write_mask);
+    }
+    if (fx.front_stencil_fail_op != 0u) {
+        desc.DepthStencilState.FrontFace.StencilFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.front_stencil_fail_op);
+    }
+    if (fx.front_stencil_depth_fail_op != 0u) {
+        desc.DepthStencilState.FrontFace.StencilDepthFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.front_stencil_depth_fail_op);
+    }
+    if (fx.front_stencil_pass_op != 0u) {
+        desc.DepthStencilState.FrontFace.StencilPassOp =
+            static_cast<D3D12_STENCIL_OP>(fx.front_stencil_pass_op);
+    }
+    if (fx.front_stencil_func != 0u) {
+        desc.DepthStencilState.FrontFace.StencilFunc =
+            static_cast<D3D12_COMPARISON_FUNC>(fx.front_stencil_func);
+    }
+    if (fx.back_stencil_fail_op != 0u) {
+        desc.DepthStencilState.BackFace.StencilFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.back_stencil_fail_op);
+    }
+    if (fx.back_stencil_depth_fail_op != 0u) {
+        desc.DepthStencilState.BackFace.StencilDepthFailOp =
+            static_cast<D3D12_STENCIL_OP>(fx.back_stencil_depth_fail_op);
+    }
+    if (fx.back_stencil_pass_op != 0u) {
+        desc.DepthStencilState.BackFace.StencilPassOp =
+            static_cast<D3D12_STENCIL_OP>(fx.back_stencil_pass_op);
+    }
+    if (fx.back_stencil_func != 0u) {
+        desc.DepthStencilState.BackFace.StencilFunc =
+            static_cast<D3D12_COMPARISON_FUNC>(fx.back_stencil_func);
+    }
+    if (fx.independent_blend_enable != 0u) {
+        desc.BlendState.IndependentBlendEnable = boolean(fx.independent_blend_enable);
+    }
+    for (UINT i = 0; i < 8u; ++i) {
+        const blackwall::CacheFixedFunctionBlendTarget& src = fx.blend_targets[i];
+        D3D12_RENDER_TARGET_BLEND_DESC& dst = desc.BlendState.RenderTarget[i];
+        if (src.blend_enable != 0u) dst.BlendEnable = boolean(src.blend_enable);
+        if (src.src_blend != 0u) dst.SrcBlend = static_cast<D3D12_BLEND>(src.src_blend);
+        if (src.dest_blend != 0u) dst.DestBlend = static_cast<D3D12_BLEND>(src.dest_blend);
+        if (src.blend_op != 0u) dst.BlendOp = static_cast<D3D12_BLEND_OP>(src.blend_op);
+        if (src.src_blend_alpha != 0u) {
+            dst.SrcBlendAlpha = static_cast<D3D12_BLEND>(src.src_blend_alpha);
+        }
+        if (src.dest_blend_alpha != 0u) {
+            dst.DestBlendAlpha = static_cast<D3D12_BLEND>(src.dest_blend_alpha);
+        }
+        if (src.blend_op_alpha != 0u) {
+            dst.BlendOpAlpha = static_cast<D3D12_BLEND_OP>(src.blend_op_alpha);
+        }
+        if (src.write_mask != 0u) {
+            dst.RenderTargetWriteMask = static_cast<UINT8>(src.write_mask);
+        }
+    }
+    if (fx.num_render_targets != 0u) desc.NumRenderTargets = fx.num_render_targets;
+    for (UINT i = 0; i < 8u; ++i) {
+        if (fx.rtv_formats[i] != 0u) {
+            desc.RTVFormats[i] = static_cast<DXGI_FORMAT>(fx.rtv_formats[i]);
+        }
+    }
+    if (fx.dsv_format != 0u) desc.DSVFormat = static_cast<DXGI_FORMAT>(fx.dsv_format);
+    if (fx.sample_count != 0u) desc.SampleDesc.Count = fx.sample_count;
+    if (fx.sample_quality != 0u) desc.SampleDesc.Quality = fx.sample_quality;
+    if (fx.primitive_topology_type != 0u) {
+        desc.PrimitiveTopologyType =
+            static_cast<D3D12_PRIMITIVE_TOPOLOGY_TYPE>(fx.primitive_topology_type);
+    }
+}
+
+// Issue #831: snapshots the fixed-function fields of the description the
+// pipeline-cache callback is about to hand the host, with the decode counters.
+void CaptureLastCacheDescFixedFunction(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                       const blackwall::CacheFixedFunctionState& fx) {
+    D3D12XBOX_CACHE_DESC_FIXED_FUNCTION& snap = g_last_cache_desc_fx;
+    snap = {};
+    snap.FillMode = static_cast<uint32_t>(desc.RasterizerState.FillMode);
+    snap.CullMode = static_cast<uint32_t>(desc.RasterizerState.CullMode);
+    snap.FrontCounterClockwise = desc.RasterizerState.FrontCounterClockwise ? 1u : 0u;
+    snap.DepthClipEnable = desc.RasterizerState.DepthClipEnable ? 1u : 0u;
+    snap.MultisampleEnable = desc.RasterizerState.MultisampleEnable ? 1u : 0u;
+    snap.AntialiasedLineEnable = desc.RasterizerState.AntialiasedLineEnable ? 1u : 0u;
+    snap.ForcedSampleCount = desc.RasterizerState.ForcedSampleCount;
+    snap.ConservativeRaster = static_cast<uint32_t>(desc.RasterizerState.ConservativeRaster);
+    snap.DepthEnable = desc.DepthStencilState.DepthEnable ? 1u : 0u;
+    snap.DepthWriteMask = static_cast<uint32_t>(desc.DepthStencilState.DepthWriteMask);
+    snap.DepthFunc = static_cast<uint32_t>(desc.DepthStencilState.DepthFunc);
+    snap.StencilEnable = desc.DepthStencilState.StencilEnable ? 1u : 0u;
+    snap.StencilReadMask = desc.DepthStencilState.StencilReadMask;
+    snap.StencilWriteMask = desc.DepthStencilState.StencilWriteMask;
+    snap.FrontFaceStencilFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilFailOp);
+    snap.FrontFaceStencilDepthFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilDepthFailOp);
+    snap.FrontFaceStencilPassOp =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilPassOp);
+    snap.FrontFaceStencilFunc =
+        static_cast<uint32_t>(desc.DepthStencilState.FrontFace.StencilFunc);
+    snap.BackFaceStencilFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilFailOp);
+    snap.BackFaceStencilDepthFailOp =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilDepthFailOp);
+    snap.BackFaceStencilPassOp =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilPassOp);
+    snap.BackFaceStencilFunc =
+        static_cast<uint32_t>(desc.DepthStencilState.BackFace.StencilFunc);
+    snap.IndependentBlendEnable = desc.BlendState.IndependentBlendEnable ? 1u : 0u;
+    for (UINT i = 0; i < 8u; ++i) {
+        const D3D12_RENDER_TARGET_BLEND_DESC& rt = desc.BlendState.RenderTarget[i];
+        snap.BlendEnable[i] = rt.BlendEnable ? 1u : 0u;
+        snap.SrcBlend[i] = static_cast<uint32_t>(rt.SrcBlend);
+        snap.DestBlend[i] = static_cast<uint32_t>(rt.DestBlend);
+        snap.BlendOp[i] = static_cast<uint32_t>(rt.BlendOp);
+        snap.SrcBlendAlpha[i] = static_cast<uint32_t>(rt.SrcBlendAlpha);
+        snap.DestBlendAlpha[i] = static_cast<uint32_t>(rt.DestBlendAlpha);
+        snap.BlendOpAlpha[i] = static_cast<uint32_t>(rt.BlendOpAlpha);
+        snap.RenderTargetWriteMask[i] = rt.RenderTargetWriteMask;
+        snap.RTVFormats[i] = static_cast<uint32_t>(desc.RTVFormats[i]);
+    }
+    snap.NumRenderTargets = desc.NumRenderTargets;
+    snap.DSVFormat = static_cast<uint32_t>(desc.DSVFormat);
+    snap.SampleCount = desc.SampleDesc.Count;
+    snap.SampleQuality = desc.SampleDesc.Quality;
+    snap.PrimitiveTopologyType = static_cast<uint32_t>(desc.PrimitiveTopologyType);
+    snap.DecodedFields = fx.decoded_fields;
+    snap.DefaultedFields = fx.defaulted_fields;
+    snap.DecodedRecords =
+        static_cast<uint32_t>(g_pso_cache_fx_decoded.load(std::memory_order_relaxed));
+    snap.DefaultedRecords =
+        static_cast<uint32_t>(g_pso_cache_fx_defaulted.load(std::memory_order_relaxed));
+}
+#endif  // _WIN32
 
 intptr_t CreatePipelineStateCacheDescBody(
     void* self, uintptr_t pDesc, uintptr_t /*riid*/, uintptr_t ppPso) {
@@ -22484,7 +22779,8 @@ intptr_t CreatePipelineStateCacheDescBody(
             stderr,
             "[Blackwall][d3d12_xs] pipeline-cache records: seen=%u created=%u refused=%u "
             "struct_blocks=%u dxil_refused=%u dxil_call_failed=%u dxil_policy_refused=%u "
-            "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u\n",
+            "dxil_unvalidated=%u sig_underbound=%u sig_coverage=%u desc_decoded=%u "
+            "desc_defaulted=%u\n",
             seen, g_pso_cache_created.load(std::memory_order_relaxed),
             g_pso_cache_failed.load(std::memory_order_relaxed),
             g_pso_cache_struct_blocks.load(std::memory_order_relaxed),
@@ -22493,7 +22789,9 @@ intptr_t CreatePipelineStateCacheDescBody(
             g_pso_cache_dxil_policy_refused.load(std::memory_order_relaxed),
             g_pso_cache_dxil_unvalidated.load(std::memory_order_relaxed),
             g_pso_cache_sig_underbound.load(std::memory_order_relaxed),
-            g_pso_cache_sig_coverage.load(std::memory_order_relaxed));
+            g_pso_cache_sig_coverage.load(std::memory_order_relaxed),
+            g_pso_cache_fx_decoded.load(std::memory_order_relaxed),
+            g_pso_cache_fx_defaulted.load(std::memory_order_relaxed));
     }
     const auto read_q = [pDesc](size_t off) -> uintptr_t {
         uintptr_t v = 0;
@@ -22628,15 +22926,86 @@ intptr_t CreatePipelineStateCacheDescBody(
     std::vector<std::string> cache_input_names;
     std::vector<D3D12_INPUT_ELEMENT_DESC> cache_input_elements;
     uint64_t cache_input_hash = 0;
+    // Issue #831: the record's own fixed-function block rides one of the two
+    // lead blocks (the other may hold the input-signature blob).  It is tried
+    // before the input-signature decode so a block carrying the fixed-function
+    // tag is never read as an attribute list.  A block that decodes states the
+    // blend, rasterizer, depth-stencil, render-target, sample and topology
+    // fields of the host state; a block that claims the layout but does not
+    // decode is logged with its named reason and dumped, and the record keeps
+    // the documented defaults.
+    blackwall::CacheFixedFunctionState cache_fx{};
+    int fixed_function_lead = -1;
+    int fixed_function_block_index = -1;
+    for (uint32_t lead = 0; lead < block_count && lead < 2u; ++lead) {
+        if (blocks[lead].metadata != nullptr || blocks[lead].size < 4u ||
+            blocks[lead].size > blackwall::gpu::kCacheFixedFunctionMaxBytes) {
+            continue;
+        }
+        uint32_t first_word = 0;
+        std::memcpy(&first_word, reinterpret_cast<const void*>(blocks[lead].code),
+                    sizeof(first_word));
+        if (first_word != blackwall::gpu::kCacheFixedFunctionTag) continue;
+        fixed_function_lead = static_cast<int>(lead);
+        blackwall::CacheFixedFunctionState decoded_fx{};
+        const blackwall::Status fx_st = blackwall::DecodePipelineCacheFixedFunction(
+            reinterpret_cast<const uint8_t*>(blocks[lead].code), blocks[lead].size,
+            decoded_fx);
+        if (fx_st.ok()) {
+            cache_fx = decoded_fx;
+            fixed_function_block_index = static_cast<int>(lead);
+            break;
+        }
+        static std::atomic<uint32_t> s_fx_refused_logged{0};
+        if (TraceEnabled() && s_fx_refused_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            char identity[64] = {};
+            CacheRecordIdentity(seen, pDesc, record_size, identity, sizeof(identity));
+            blackwall::gdk::LogDeviceCallTraceNoThrow(
+                stderr,
+                "[Blackwall][d3d12_xs] pipeline-cache record %s fixed-function block "
+                "refused: %s\n",
+                identity,
+                fx_st.message.empty() ? "unknown reason" : fx_st.message.c_str());
+            std::fflush(stderr);
+        }
+        if (TraceEnabled()) {
+            CacheRefusedBlockDump(seen, pDesc, lead, blocks[lead].size,
+                                  reinterpret_cast<const void*>(blocks[lead].code),
+                                  "refused-fixedfn", nullptr, 0u);
+        }
+        break;
+    }
+    if (fixed_function_block_index >= 0 && cache_fx.decoded_fields != 0u) {
+        g_pso_cache_fx_decoded.fetch_add(1, std::memory_order_relaxed);
+        g_pso_cache_fx_fields_decoded.fetch_add(cache_fx.decoded_fields,
+                                                std::memory_order_relaxed);
+        g_pso_cache_fx_fields_defaulted.fetch_add(cache_fx.defaulted_fields,
+                                                  std::memory_order_relaxed);
+        static std::atomic<uint32_t> s_fx_decoded_logged{0};
+        if (TraceEnabled() && s_fx_decoded_logged.fetch_add(1, std::memory_order_relaxed) < 16) {
+            char identity[64] = {};
+            CacheRecordIdentity(seen, pDesc, record_size, identity, sizeof(identity));
+            blackwall::gdk::LogDeviceCallTraceNoThrow(
+                stderr,
+                "[Blackwall][d3d12_xs] pipeline-cache record %s fixed-function decoded: "
+                "fields=%u defaulted=%u\n",
+                identity, cache_fx.decoded_fields, cache_fx.defaulted_fields);
+            std::fflush(stderr);
+        }
+    } else {
+        g_pso_cache_fx_defaulted.fetch_add(1, std::memory_order_relaxed);
+    }
     // i316: which lead block the input-signature decode consumed, if any. That
     // block is the record's vertex-attribute list, not a stage program, so the
     // translation pass below skips it instead of handing a record structure to
     // the shader translator and logging the refusal the decoder then names.
     int isg_block_index = -1;
     for (uint32_t lead = 0; lead < block_count && lead < 2u && cache_inputs.empty(); ++lead) {
-        // The blob rides one of the two leading blocks; a record without a
-        // fixed-function block may carry it first, so both are tried and the
-        // first that decodes is the one.
+        // The blob rides one of the two leading blocks; a block order the
+        // record does not fix, so both are tried and the first that decodes is
+        // the one.  A fixed-function block already claimed is not an attribute
+        // list.
+        if (static_cast<int>(lead) == fixed_function_lead) continue;
         if (blocks[lead].code == 0 || blocks[lead].metadata != nullptr ||
             blocks[lead].size < 76u || blocks[lead].size > kCacheDescMaxCodeBytes ||
             !CacheDescRangeReadable(reinterpret_cast<const void*>(blocks[lead].code),
@@ -22710,10 +23079,12 @@ intptr_t CreatePipelineStateCacheDescBody(
         desc.InputLayout.NumElements = static_cast<UINT>(cache_input_elements.size());
     }
     for (uint32_t i = 0; i < block_count; ++i) {
-        // The block the input-signature decode consumed is the record's vertex
-        // attribute list, not a stage program: skip it here so the decoder is
-        // never asked to read a record structure as shader code.
-        if (static_cast<int>(i) == isg_block_index) {
+        // The blocks the record's structure decoders consumed are not stage
+        // programs: the input-signature blob is the vertex-attribute list and
+        // the fixed-function block is the state above, so skip both here and
+        // never ask the translator to read a record structure as shader code.
+        if (static_cast<int>(i) == isg_block_index ||
+            static_cast<int>(i) == fixed_function_block_index) {
             continue;
         }
         uint64_t lift_contract = root_sig_contract ^ cache_input_hash;
@@ -22748,11 +23119,12 @@ intptr_t CreatePipelineStateCacheDescBody(
         if (!st.ok()) {
             // Capped: a boot hands the slot thousands of records, and a line
             // per refused block would flood the trace without saying more
-            // than the first ones do. i316: a lead block the decode does not
+            // than the first ones do. i316: a lead block the decoders do not
             // consume and the translator refuses is one of the record's own
-            // structure blobs (the fixed-function block the record carries;
-            // issue #301 tracks its mapping), not a lost stage - it is skipped
-            // and counted as that, not as a decoder refusal.
+            // structure blobs - one that carries neither the fixed-function
+            // layout of issue #831 nor the input-signature layout of issue
+            // #301 - not a lost stage; it is skipped and counted as that, not
+            // as a decoder refusal.
             const bool record_structure = blocks[i].metadata == nullptr && i < 2u;
             if (record_structure) {
                 g_pso_cache_struct_blocks.fetch_add(1, std::memory_order_relaxed);
@@ -23035,8 +23407,7 @@ intptr_t CreatePipelineStateCacheDescBody(
     if (desc.VS.pShaderBytecode == nullptr || desc.PS.pShaderBytecode == nullptr) {
         g_pso_cache_failed.fetch_add(1, std::memory_order_relaxed);
         // i339: the record itself goes to the dump dir, so the shape whose
-        // second stage never decodes (the fixed-function block's own; issue
-        // #301 tracks its mapping) is measurable without another boot.
+        // second stage never decodes is measurable without another boot.
         CacheRefusedRecordDump(seen, pDesc, record_size);
         // i342: beside it, the signature the state would have been built
         // under, so a signature-coverage refusal carries both of its sides.
@@ -23052,15 +23423,16 @@ intptr_t CreatePipelineStateCacheDescBody(
         }
         return static_cast<intptr_t>(E_INVALIDARG);
     }
-    // The record's own fixed-function state - the format words, the blend and
-    // raster words and the signature blob its blocks carry - is not decoded yet
-    // (issue #301 tracks the mapping). Until it is, the description carries the
-    // same safe defaults the handle-based creation path applies when a console
-    // description names none: one render target in the common eight-bit unorm
-    // form, a solid no-cull rasterizer with depth clipping, colour writes
-    // enabled on the first target, and depth and stencil off. Zeroed enums the
-    // host refuses outright - a rasterizer mode of zero is no mode - so the
-    // defaults are what let the state build at all.
+    // Issue #831: the documented defaults, kept for any field the record's
+    // fixed-function block does not carry or whose word the host's enum table
+    // refuses, are the same safe defaults the handle-based creation path
+    // applies when a console description names none: one render target in the
+    // common eight-bit unorm form, a solid no-cull rasterizer with depth
+    // clipping, colour writes enabled on the first target, and depth and
+    // stencil off.  Zeroed enums the host refuses outright - a rasterizer mode
+    // of zero is no mode - so the defaults are what let the state build when a
+    // record states no fixed-function field.  The decoded fields are applied
+    // over these defaults; a zero field in `cache_fx` leaves its default here.
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -23071,6 +23443,8 @@ intptr_t CreatePipelineStateCacheDescBody(
         desc.NumRenderTargets = 1u;
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
     }
+    ApplyCacheFixedFunctionState(cache_fx, desc);
+    CaptureLastCacheDescFixedFunction(desc, cache_fx);
     const intptr_t hr =
         ProxyCreateGraphicsPipelineState(self, reinterpret_cast<uintptr_t>(&desc), 0, ppPso);
     if (hr == 0) {
@@ -24678,6 +25052,23 @@ extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
 #endif
 }
 
+// Issue #831: the fixed-function fields of the host description the
+// pipeline-cache description callback last built, plus its decoded and
+// defaulted record counters. A synthetic harness probe (NOT retail Xbox ABI):
+// a test asserts that a record's own fixed-function state reached the
+// description or that a refused block left the documented defaults.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetLastCacheDescFixedFunction(
+    D3D12XBOX_CACHE_DESC_FIXED_FUNCTION* out_state) {
+    if (out_state == nullptr) return -1;
+#if defined(_WIN32)
+    *out_state = g_last_cache_desc_fx;
+    return 0;
+#else
+    std::memset(out_state, 0, sizeof(*out_state));
+    return -1;
+#endif
+}
+
 // Issue #751: the counters of the ray tracing unbuilt-structure policy, read
 // from the process-wide build generation record the three ray entry points and
 // the acceleration structure builds share.
@@ -25265,6 +25656,20 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
         PresentPacingEndFrame(false);
         return -4;
     }
+#if defined(_WIN32)
+    // Issue #837: a present on a removed device latches the removal once and
+    // returns the host's reason instead of counting a frame the GPU never took.
+    if (dev.backend) {
+        if (auto* present_device = static_cast<ID3D12Device*>(dev.backend->NativeDevice())) {
+            const HRESULT removed = present_device->GetDeviceRemovedReason();
+            if (removed != S_OK) {
+                MarkRemovedWithDevice(present_device, &dev.tdr, static_cast<int32_t>(removed));
+                PresentPacingEndFrame(false);
+                return static_cast<int32_t>(removed);
+            }
+        }
+    }
+#endif
 
 #if defined(_WIN32)
     if (params->CommandQueue) {
@@ -29173,7 +29578,7 @@ int32_t D3D12XboxDispatchCompute(
                    pso_it->second->root_sig_handle, group_x);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
     }
 
@@ -29312,7 +29717,7 @@ int32_t D3D12XboxDispatchCompute(
     // Stage CORE-E3: the submission is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -29379,7 +29784,7 @@ int32_t D3D12XboxRenderWithPipelineState(
                    pso_it->second->root_sig_handle, vertex_count);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
     }
 
@@ -29524,7 +29929,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     // Stage CORE-E3: the frame is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -30628,6 +31033,9 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
     out->DredPageFaultFreedAllocations =
         static_cast<uint32_t>(tdr.dred.recently_freed_allocations.size());
     out->LearnedPixelShadersRecorded = tdr.learned_recorded;
+    out->DredCaptured = tdr.dred_captured;
+    out->DredSkippedAlreadyCaptured = tdr.dred_skipped_already_captured;
+    out->DredFailed = tdr.dred_failed;
     out->BreadcrumbsRecorded = tdr.recorded;
     out->BreadcrumbRingCount = tdr.recorded < tdr.ring.size() ? tdr.recorded : tdr.ring.size();
     out->Submissions = tdr.submissions;
@@ -30663,10 +31071,11 @@ int32_t D3D12XboxGetTdrDiagnostics(uint64_t device_handle,
         out_diagnostics->DeviceRemovedReason = reason;
         out_diagnostics->DeviceRemoved = reason == 0 ? 0u : 1u;
         if (reason != 0) {
-            // The host's own state is the authority, so the tracker is brought in
-            // line with it before DRED's output is read.
-            tdr.MarkRemoved(reason);
-            CaptureDredOutput(native_device, tdr);
+            // The host's own state is the authority, so the removal latch is
+            // brought in line with it. A removal already latched by a present,
+            // fence or submit call captured once; this read returns that stored
+            // copy and asks DRED nothing again.
+            MarkRemovedWithDevice(native_device, &tdr, reason);
         }
     }
 #else

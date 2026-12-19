@@ -230,6 +230,7 @@ add_library(blackwall_core STATIC
     src/runtime/safe_mode.cpp
     src/runtime/unclean_end_marker.cpp
     src/runtime/save_roots.cpp
+    src/runtime/save_journal.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
@@ -867,6 +868,24 @@ if(WIN32)
             "$<TARGET_FILE:xgameruntime>"
             "$<TARGET_FILE_DIR:unbounded_probe>"
     )
+    # Issue #837: the device-removal synthetic guest. It removes its own host
+    # device and reports the removal through a present call, then exits zero,
+    # so a boot with --report exercises the removal latch's boot report fields.
+    add_executable(device_lost_probe tests/synthetic_games/device_lost_probe/main.cpp)
+    target_link_libraries(device_lost_probe PRIVATE d3d12_xs xgameruntime)
+    target_include_directories(device_lost_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(device_lost_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/device_lost_probe"
+    )
+    add_custom_command(TARGET device_lost_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/device_lost_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:device_lost_probe>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:d3d12_xs>"
+            "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE_DIR:device_lost_probe>"
+    )
 endif()
 
 # ---------------------------------------------------------------------------
@@ -921,6 +940,10 @@ blackwall_add_test(test_skip_contract tests/test_skip_contract.cpp)
 blackwall_enable_warnings(test_skip_contract)
 set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
+if(WIN32)
+    # Issue #860: the test runs the built runner's `profile validate` verb.
+    add_dependencies(test_title_profile blackwall)
+endif()
 # Issue #588: the runner safe-mode switch, the documented safe-mode set drift
 # check, the versioned title profile validation and precedence with explicit
 # CLI flags, and a synthetic boot with safe mode on that still reaches present.
@@ -954,7 +977,7 @@ if(WIN32)
     # from the loaded xaudio2_9 shim, so the test links the shim and drives the
     # device-free fallback hook.
     target_link_libraries(test_boot_report PRIVATE xaudio2_9)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe unbounded_probe blackwall d3d12_xs xgameruntime xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe unbounded_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -1260,6 +1283,7 @@ blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/settings_catalog.cpp)
 blackwall_enable_warnings_for_source(src/runtime/save_roots.cpp)
+blackwall_enable_warnings_for_source(src/runtime/save_journal.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and

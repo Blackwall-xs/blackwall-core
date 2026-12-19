@@ -237,6 +237,28 @@ std::string RenderMemory(const std::vector<AdapterMeasurement>& adapters) {
     return table.Render();
 }
 
+// Issue #841: the adapter-row cache counters, including the additive shader
+// and PSO warm-cache sub-objects.
+std::string RenderCache(const std::vector<AdapterMeasurement>& adapters) {
+    Table table({false, false, true, true, true, true, true, true, true, true, true});
+    table.AddRow({"adapter", "cache_mode", "hits", "misses", "entries",
+                  "shader_hits", "shader_misses", "shader_entries",
+                  "pso_hits", "pso_misses", "pso_entries"});
+    for (const AdapterMeasurement& adapter : adapters) {
+        table.AddRow({adapter.description, adapter.cache_mode,
+                      std::to_string(adapter.cache.hits),
+                      std::to_string(adapter.cache.misses),
+                      std::to_string(adapter.cache.entries),
+                      std::to_string(adapter.cache.shader_cache.hits),
+                      std::to_string(adapter.cache.shader_cache.misses),
+                      std::to_string(adapter.cache.shader_cache.entries),
+                      std::to_string(adapter.cache.pso_cache.hits),
+                      std::to_string(adapter.cache.pso_cache.misses),
+                      std::to_string(adapter.cache.pso_cache.entries)});
+    }
+    return table.Render();
+}
+
 std::string RenderLadder(const std::vector<AdapterMeasurement>& adapters) {
     Table table({false, false, false, true, true, true, true, true, true, true, false, true, true});
     table.AddRow({"adapter", "internal", "output", "pages", "rendered_fps", "presented_fps",
@@ -472,6 +494,7 @@ Status WriteTitleText(const TitleMeasurement& measurement, std::string& out) {
     report += Section("page ops (us)", RenderPageOps(measurement.adapters));
     report += Section("page ops by kind (us)", RenderPageOpsByKind(measurement.adapters));
     report += Section("bytes copied per frame", RenderCopies(measurement.adapters));
+    report += Section("warm cache counters", RenderCache(measurement.adapters));
     report += Section("resolution ladder (internal -> output)", RenderLadder(measurement.adapters));
     report += Section("resolution ladder D3D12 work", RenderLadderGpu(measurement.adapters));
     report += Section("ADR 0004 arms", RenderArms(measurement.arm_results));
