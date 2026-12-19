@@ -2990,8 +2990,8 @@ int main() {
         const Asm::Branch to_d = a.sopp(kSoppCbranchScc1);  // taken D, fallthrough J
         // Block J: the join, reached from B's fallthrough and from C.
         const size_t join_offset = a.pc();
-        a.vop1(kVop1MovB32, 0u, 0x80u | 4u);  // v0 = s4 (phi)
-        a.vop1(kVop1MovB32, 1u, 0x80u | 5u);  // v1 = s5 (phi)
+        a.vop1(kVop1MovB32, 0u, 4u);  // v0 = s4 (phi)
+        a.vop1(kVop1MovB32, 1u, 5u);  // v1 = s5 (phi)
         a.export_mrt0(0u, 1u);
         a.stop();
         // Block C: the other predecessor of J.
