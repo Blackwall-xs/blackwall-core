@@ -149,6 +149,33 @@ bool SameAsPlain(const void* plain, const void* ext, const void* data, uint32_t 
            SameOutput(plain_r.out, ext_r.out);
 }
 
+// Packs interleaved frames as PCM samples: 8-bit unsigned with a 128 midpoint,
+// 16, 24 and 32-bit signed little-endian two's complement.
+std::vector<uint8_t> PackPcm(int bits, const std::vector<int32_t>& values) {
+    std::vector<uint8_t> out;
+    out.reserve(values.size() * static_cast<size_t>(bits / 8));
+    for (int32_t v : values) {
+        if (bits == 8) {
+            out.push_back(static_cast<uint8_t>(v));
+        } else if (bits == 16) {
+            const int16_t s = static_cast<int16_t>(v);
+            uint8_t b[2];
+            std::memcpy(b, &s, sizeof(s));
+            out.insert(out.end(), b, b + sizeof(s));
+        } else if (bits == 24) {
+            const uint32_t u = static_cast<uint32_t>(v) & 0xFFFFFFu;
+            out.push_back(static_cast<uint8_t>(u & 0xFFu));
+            out.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
+        } else {
+            uint8_t b[4];
+            std::memcpy(b, &v, sizeof(v));
+            out.insert(out.end(), b, b + sizeof(v));
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 int main() {
@@ -338,6 +365,69 @@ int main() {
         voice = 0;
         SX_CHECK_EQ(
             XAudio2CreateSourceVoice(engine, &unknown_plain, 0, 2.0f, &voice), kE_NOTIMPL);
+        SX_CHECK_EQ(voice, 0u);
+    }
+
+    // 6. Extensible PCM containers of 8, 24 and 32 bits create a voice, submit
+    // and render byte-identical to their plain forms, and a 24-bit value
+    // left-aligned in a 32-bit container renders like the packed 24-bit form.
+    // An unsupported PCM container width and a block align below one packed
+    // frame are refused at creation with no voice created.
+    {
+        const XAUDIO2_WAVE_FORMAT plain_pcm8 = MakePlain(BLACKWALL_WAVE_FORMAT_PCM, 2, 8);
+        const XAUDIO2_WAVE_FORMAT plain_pcm24 = MakePlain(BLACKWALL_WAVE_FORMAT_PCM, 2, 24);
+        const XAUDIO2_WAVE_FORMAT plain_pcm32 = MakePlain(BLACKWALL_WAVE_FORMAT_PCM, 2, 32);
+        const XAUDIO2_WAVE_FORMAT_EXTENSIBLE ext_pcm8 =
+            MakeExtensible(2, 8, 8, 0x3u, BLACKWALL_SUBFORMAT_PCM);
+        const XAUDIO2_WAVE_FORMAT_EXTENSIBLE ext_pcm24 =
+            MakeExtensible(2, 24, 24, 0x3u, BLACKWALL_SUBFORMAT_PCM);
+        const XAUDIO2_WAVE_FORMAT_EXTENSIBLE ext_pcm32 =
+            MakeExtensible(2, 32, 32, 0x3u, BLACKWALL_SUBFORMAT_PCM);
+        const XAUDIO2_WAVE_FORMAT_EXTENSIBLE ext_pcm24_in_32 =
+            MakeExtensible(2, 32, 24, 0x3u, BLACKWALL_SUBFORMAT_PCM);
+
+        const std::vector<uint8_t> pcm8 =
+            PackPcm(8, {0, 64, 128, 192, 255, 1, 127, 200});
+        const std::vector<uint8_t> pcm24 =
+            PackPcm(24, {-4000000, 0, 4000000, -2000000, 2000000, 100000, -100000, 1234567});
+        const std::vector<uint8_t> pcm32 =
+            PackPcm(32, {-1000000000, 0, 1000000000, -500000000, 500000000, 100000, -100000,
+                         1234567890});
+        SX_CHECK(SameAsPlain(&plain_pcm8, &ext_pcm8, pcm8.data(),
+                             static_cast<uint32_t>(pcm8.size()), kContext));
+        SX_CHECK(SameAsPlain(&plain_pcm24, &ext_pcm24, pcm24.data(),
+                             static_cast<uint32_t>(pcm24.size()), kContext));
+        SX_CHECK(SameAsPlain(&plain_pcm32, &ext_pcm32, pcm32.data(),
+                             static_cast<uint32_t>(pcm32.size()), kContext));
+
+        // Valid bits are left-aligned in the container, so the 24-bit values
+        // shifted into the high three bytes of a 32-bit container decode to the
+        // same floats as the packed 24-bit buffer.
+        const std::vector<int32_t> values24 = {-4000000, 0, 4000000, -2000000, 2000000,
+                                               100000, -100000, 1234567};
+        std::vector<int32_t> values24_in_32;
+        values24_in_32.reserve(values24.size());
+        for (int32_t v : values24) values24_in_32.push_back(v * 256);
+        const std::vector<uint8_t> wide = PackPcm(32, values24_in_32);
+        const RenderResult packed = RenderOne(&plain_pcm24, pcm24.data(),
+                                              static_cast<uint32_t>(pcm24.size()), kContext);
+        const RenderResult shifted = RenderOne(&ext_pcm24_in_32, wide.data(),
+                                               static_cast<uint32_t>(wide.size()), kContext);
+        SX_CHECK(RenderOk(packed, kContext) && RenderOk(shifted, kContext));
+        SX_CHECK(NonSilent(shifted.out));
+        SX_CHECK(SameOutput(packed.out, shifted.out));
+
+        uint64_t voice = 0;
+        const XAUDIO2_WAVE_FORMAT_EXTENSIBLE ext40 =
+            MakeExtensible(2, 40, 40, 0x3u, BLACKWALL_SUBFORMAT_PCM);
+        SX_CHECK_EQ(CreateExt(engine, ext40, &voice), kE_NOTIMPL);
+        SX_CHECK_EQ(voice, 0u);
+
+        XAUDIO2_WAVE_FORMAT_EXTENSIBLE ext_short =
+            MakeExtensible(2, 16, 16, 0x3u, BLACKWALL_SUBFORMAT_PCM);
+        ext_short.BlockAlign = 3;
+        voice = 0;
+        SX_CHECK_EQ(CreateExt(engine, ext_short, &voice), kE_INVALIDARG);
         SX_CHECK_EQ(voice, 0u);
     }
 
