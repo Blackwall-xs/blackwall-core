@@ -1,0 +1,10 @@
+# Doc notes for issue 779
+
+[[entry]]
+title = Retire the unreferenced region cache and storage queue kernel helpers
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-e
+order = 74
+text <<BLACKWALL_TEXT
+- [x] **Retire the unreferenced region cache and storage queue kernel helpers ([Issue #779](https://github.com/Blackwall-xs/blackwall-core/issues/779), `n/retire-unused-kernel-helpers`):** two kernel helpers had no production caller and invited a second cache and a second storage queue. **The region cache:** `include/blackwall/kernel/xmem_region_cache.h` (`XMemCommittedRegionCache`, the older 16-slot committed-region cache) was referenced only by `tests/test_i404_xmem_sharding.cpp`; the header and that test block are deleted, and the one region cache is the caller-locked `VirtualQueryRegionCache` (`include/blackwall/kernel/virtual_query_cache.h`) behind `LockedVirtualQueryCache` (`include/blackwall/kernel/guest_virtual_query.h`) wired in issue #697. **The storage queue:** `include/blackwall/kernel/xstorage.h` and `src/kernel/xstorage.cpp` (`XStorageQueueHle`) were referenced only by `tests/test_kernel_hle.cpp` and their own source; `PackageVfs` has no production caller and the guest DirectStorage surface is served by the `dstorage` shim's own queue, so the header, the source and the `blackwall_core` source entry are deleted, and `test_kernel_hle` keeps the `PackageVfs` mount and nested-mount checks. **The inventory:** a scan of `include/blackwall/` for header include paths in `src/`, `tests/`, `include/` and `tools/` reports 178 headers and 0 without a reference after the deletion. **222/222** Windows CTest targets and **230** managed targets (222 `win32`, 8 `linux-safe`, 59 `cpu`, 171 `gpu`, 9 `vulkan`) unchanged; no CTest target is added or removed and the generated baseline is unchanged. *Honest gaps:* the change deletes code, so no new test asserts behaviour; `PackageVfs` still has no production caller and stays for its tests, outside this issue; no retail title was run. *(no new CTest target; Phase D stays at 100%)*
+BLACKWALL_TEXT
