@@ -15,8 +15,11 @@
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/seh_call.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <thread>
 
 #include "sx_check.h"
 
@@ -134,6 +137,55 @@ std::string CaptureFaultNote(EXCEPTION_POINTERS* info, const char* phase) {
     DeleteFileA(path);
     return captured;
 }
+
+// Issue #823: a fault block armed while the page lock is held, as a fault
+// inside AvTraceRecord leaves it on the faulting thread, must print the busy
+// line and return instead of spinning on the lock. A releaser thread clears
+// the lock only after a bounded delay as a safety valve, so the unfixed
+// spinning implementation fails the elapsed check instead of hanging the
+// test run.
+void TestArmedFaultNoteBounded() {
+    blackwall::AvTraceSetArmedForTest(true);
+    blackwall::AvTraceRecord("XMemAlloc", "bounded-lock-held", 0x5151u);
+
+    const std::wstring name =
+        L"Local\\BlackwallAvTrace-" + std::to_wstring(GetCurrentProcessId());
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+    SX_REQUIRE(mapping != nullptr);
+    if (mapping == nullptr) return;
+    void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(LONG));
+    SX_REQUIRE(view != nullptr);
+    if (view != nullptr) {
+        volatile LONG* lock = static_cast<volatile LONG*>(view);
+        InterlockedExchange(lock, 1);
+        std::atomic<bool> note_done{false};
+        std::thread releaser([lock, &note_done]() {
+            for (int i = 0; i < 300 && !note_done.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            InterlockedExchange(lock, 0);
+        });
+        EXCEPTION_RECORD record = {};
+        record.ExceptionCode = 0xC0000005u;
+        EXCEPTION_POINTERS info = {&record, nullptr};
+        const auto start = std::chrono::steady_clock::now();
+        const std::string captured = CaptureFaultNote(&info, "lock-held");
+        const auto elapsed =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+        note_done.store(true, std::memory_order_release);
+        releaser.join();
+        InterlockedExchange(lock, 0);
+        SX_REQUIRE(captured.find("[av-trace] lock-held: last shim results") !=
+                   std::string::npos);
+        SX_REQUIRE(captured.find("ring busy: lock held") != std::string::npos);
+        SX_REQUIRE(captured.find("bounded-lock-held") == std::string::npos);
+        SX_REQUIRE(elapsed < 1000);
+        UnmapViewOfFile(view);
+    }
+    CloseHandle(mapping);
+}
 #endif
 
 uint64_t ReturnSeven(void* /*ctx*/) { return 7; }
@@ -238,11 +290,19 @@ int main() {
         EXCEPTION_POINTERS info_b = {&record_b, nullptr};
         const std::string first = CaptureFaultNote(&info_a, "note-a");
         SX_REQUIRE(first.find("[av-trace] note-a: last shim results") != std::string::npos);
+        // Issue #823: the fault block formats the ring from the fixed
+        // try-lock snapshot, with the same entries the live ring holds.
+        SX_REQUIRE(first.find("api=XMemAlloc") != std::string::npos);
+        SX_REQUIRE(first.find("detail=size=0x40") != std::string::npos);
+        SX_REQUIRE(first.find("result=0x2013") != std::string::npos);
         const std::string again = CaptureFaultNote(&info_a, "note-a");
         SX_REQUIRE(CountOf(again, "note-a: last shim results") == 0);  // deduped: nothing written
         const std::string second = CaptureFaultNote(&info_b, "note-b");
         SX_REQUIRE(second.find("[av-trace] note-b: last shim results") != std::string::npos);
     }
+
+    // Issue #823: the armed fault block is bounded under a held page lock.
+    TestArmedFaultNoteBounded();
 #endif
 
     std::puts("test_av_trace: all checks passed");

@@ -65,7 +65,9 @@ void AvTraceRecord(const char* api, const char* detail, uint64_t result);
 uint64_t AvTraceRecordedCount();
 
 // The ring as text, oldest first. Only a test or a live caller formats this:
-// the fault path prints through the raw-handle writer instead.
+// the fault path reads a fixed try-lock snapshot instead (issue #823), so a
+// held page lock cannot spin the fault block. This function still waits on the
+// ring lock and allocates a std::string, so it is not for use inside a fault.
 std::string AvTraceSnapshot();
 
 // Issue #766: the ring as a fixed value for the crash evidence record, the
