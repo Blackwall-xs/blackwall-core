@@ -4,15 +4,18 @@
 #pragma once
 
 // Issue #635: the written slot map of the d3d12_xs device and graphics
-// command-list proxy vtables.
+// command-list proxy vtables. Issue #844 adds the DMA command-list table, the
+// IDXGI device proxy and the pipeline-library proxy to the same map.
 //
-// Every slot of both tables is listed here, either in the wired list with the
+// Every slot of every table is listed here, either in the wired list with the
 // method name it routes to, or in the explicit probe ranges. A probe range is
 // an intentional hole: the host has no method at that position, so the proxy
 // answers E_NOTIMPL and counts the call in the vtable slot telemetry. The
 // second table (SDK 0x20004) is the base command-list table shifted two slots
 // from 59 onward; its shared prefix, the private-data trio at 3 to 5 included,
-// stays at the base positions.
+// stays at the base positions. The DMA command-list table keeps the shared
+// prefix as well, in ID3D12Object order, and the pipeline-library table wires
+// all 13 of its ID3D12PipelineLibrary slots.
 //
 // The builder below fills a map entry for each slot from the two lists. A slot
 // that is in neither the wired list nor a probe range keeps an empty name and
@@ -30,6 +33,10 @@ namespace blackwall::gpu::d3d12x {
 
 inline constexpr uint32_t kDeviceVtableSlotCount = 136;
 inline constexpr uint32_t kCmdListVtableSlotCount = 150;
+// Issue #844: the other three proxy tables the written slot map now covers.
+inline constexpr uint32_t kDmaCmdListVtableSlotCount = 96;
+inline constexpr uint32_t kDxgiDeviceVtableSlotCount = 24;
+inline constexpr uint32_t kPipelineLibraryVtableSlotCount = 13;
 
 // The name of a wired slot and the slot it occupies.
 struct VtableSlotName {
@@ -235,6 +242,67 @@ inline constexpr VtableProbeRange kCmdListProbeSlots[] = {
     {131, 149},
 };
 
+// Issue #844: the DMA command-list table. Its shared object prefix (slots 3 to 6)
+// carries the private-data trio and SetName, and the copy-list methods follow; a
+// console DMA list exposes nothing past ResourceBarrier.
+inline constexpr VtableSlotName kWiredDmaCmdListSlots[] = {
+    {0, "QueryInterface"},
+    {1, "AddRef"},
+    {2, "Release"},
+    {3, "GetPrivateData"},
+    {4, "SetPrivateData"},
+    {5, "SetPrivateDataInterface"},
+    {6, "SetName"},
+    {8, "GetType"},
+    {9, "Close"},
+    {10, "Reset"},
+    {11, "CopyBufferRegion"},
+    {12, "CopyTextureRegion"},
+    {15, "ResourceBarrier"},
+};
+
+inline constexpr VtableProbeRange kDmaCmdListProbeSlots[] = {
+    {7, 7},
+    {13, 14},
+    {16, 95},
+};
+
+// Issue #844: the IDXGIDevice proxy keeps IDXGIObject's slot order, so slots 3
+// to 5 are SetPrivateData, SetPrivateDataInterface and GetPrivateData, and slot
+// 6 is GetParent. Every slot past GetAdapter is an intentional probe.
+inline constexpr VtableSlotName kWiredDxgiDeviceSlots[] = {
+    {0, "QueryInterface"},
+    {1, "AddRef"},
+    {2, "Release"},
+    {3, "SetPrivateData"},
+    {4, "SetPrivateDataInterface"},
+    {5, "GetPrivateData"},
+    {6, "GetParent"},
+    {7, "GetAdapter"},
+};
+
+inline constexpr VtableProbeRange kDxgiDeviceProbeSlots[] = {
+    {8, 23},
+};
+
+// Issue #844: the pipeline-library table follows ID3D12PipelineLibrary's own
+// slot order and wires every slot of its 13.
+inline constexpr VtableSlotName kWiredPipelineLibrarySlots[] = {
+    {0, "QueryInterface"},
+    {1, "AddRef"},
+    {2, "Release"},
+    {3, "GetPrivateData"},
+    {4, "SetPrivateData"},
+    {5, "SetPrivateDataInterface"},
+    {6, "SetName"},
+    {7, "GetDevice"},
+    {8, "StorePipeline"},
+    {9, "LoadGraphicsPipeline"},
+    {10, "LoadComputePipeline"},
+    {11, "GetSerializedSize"},
+    {12, "Serialize"},
+};
+
 template <uint32_t SlotCount, size_t WiredCount, size_t ProbeCount>
 constexpr std::array<VtableSlotInfo, SlotCount> BuildVtableSlotMap(
     const VtableSlotName (&wired)[WiredCount], const VtableProbeRange (&probes)[ProbeCount]) {
@@ -258,9 +326,32 @@ constexpr std::array<VtableSlotInfo, SlotCount> BuildVtableSlotMap(
     return map;
 }
 
+// The map of a table that has no probe slots: every slot is in the wired list.
+template <uint32_t SlotCount, size_t WiredCount>
+constexpr std::array<VtableSlotInfo, SlotCount> BuildWiredOnlyVtableSlotMap(
+    const VtableSlotName (&wired)[WiredCount]) {
+    std::array<VtableSlotInfo, SlotCount> map{};
+    for (uint32_t slot = 0; slot < SlotCount; ++slot) {
+        map[slot] = VtableSlotInfo{static_cast<uint16_t>(slot), false, nullptr};
+    }
+    for (size_t i = 0; i < WiredCount; ++i) {
+        const VtableSlotName& entry = wired[i];
+        if (entry.slot >= SlotCount || entry.name == nullptr || entry.name[0] == '\0') continue;
+        map[entry.slot] = VtableSlotInfo{entry.slot, false, entry.name};
+    }
+    return map;
+}
+
 inline constexpr std::array<VtableSlotInfo, kDeviceVtableSlotCount> kDeviceVtableSlotMap =
     BuildVtableSlotMap<kDeviceVtableSlotCount>(kWiredDeviceSlots, kDeviceProbeSlots);
 inline constexpr std::array<VtableSlotInfo, kCmdListVtableSlotCount> kCmdListVtableSlotMap =
     BuildVtableSlotMap<kCmdListVtableSlotCount>(kWiredCmdListSlots, kCmdListProbeSlots);
+inline constexpr std::array<VtableSlotInfo, kDmaCmdListVtableSlotCount> kDmaCmdListVtableSlotMap =
+    BuildVtableSlotMap<kDmaCmdListVtableSlotCount>(kWiredDmaCmdListSlots, kDmaCmdListProbeSlots);
+inline constexpr std::array<VtableSlotInfo, kDxgiDeviceVtableSlotCount> kDxgiDeviceVtableSlotMap =
+    BuildVtableSlotMap<kDxgiDeviceVtableSlotCount>(kWiredDxgiDeviceSlots, kDxgiDeviceProbeSlots);
+inline constexpr std::array<VtableSlotInfo, kPipelineLibraryVtableSlotCount>
+    kPipelineLibraryVtableSlotMap =
+        BuildWiredOnlyVtableSlotMap<kPipelineLibraryVtableSlotCount>(kWiredPipelineLibrarySlots);
 
 }  // namespace blackwall::gpu::d3d12x
