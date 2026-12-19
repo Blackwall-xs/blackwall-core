@@ -681,6 +681,64 @@ std::string BuildVerdict(const DiagnoseReport& report) {
 }
 
 // ---------------------------------------------------------------------------
+// Crash evidence classification (issue #758)
+// ---------------------------------------------------------------------------
+
+// Folds the report's own evidence into the classifier input. The exit class
+// comes from the bounded outcome the same way #617 derives it, so the
+// classifier and the report agree about a stall. The device-lost state is the
+// trap's own log line or a DXGI removal code in the fault or exit code.
+// A run that ended clean with nothing to classify emits nothing new, so its
+// JSON and Markdown stay byte-identical to the pre-#758 report.
+runtime::CrashClassification ClassifyDiagnoseEvidence(const DiagnoseReport& report,
+                                                     const BootOutcome& outcome,
+                                                     const std::string& memory_class,
+                                                     bool device_lost_observed) {
+    runtime::CrashClassificationInput input;
+    input.record_present = report.crash_evidence.present;
+    input.record_phase = report.crash_evidence.phase;
+    input.record_address_class = report.crash_evidence.address_class;
+    input.record_exception_code = report.crash_evidence.exception_code;
+    if (!report.boot_exit_class.empty()) {
+        input.boot_exit_class = report.boot_exit_class;
+    } else if (!outcome.ran) {
+        input.boot_exit_class = "boot-error";
+    } else if (outcome.timed_out) {
+        input.boot_exit_class = "timeout";
+    } else {
+        input.boot_exit_class = runtime::BootExitClassName(
+            runtime::BootExitClassForProcessExit(outcome.timed_out, outcome.exit_code,
+                                                 runtime::FrameStallWantedByEnvironment()));
+    }
+    if (report.fault.present) {
+        input.fault_code = report.fault.code;
+        input.fault_class = runtime::BootFaultClassName(report.fault.code);
+    } else {
+        input.fault_class = "none";
+    }
+    if (outcome.ran && !outcome.timed_out) {
+        input.exit_code = static_cast<uint32_t>(outcome.exit_code);
+    }
+    input.memory_class = memory_class;
+    input.device_lost = device_lost_observed ||
+                        runtime::BootCodeNamesDeviceLost(input.fault_code) ||
+                        runtime::BootCodeNamesDeviceLost(input.exit_code);
+    if (input.device_lost) {
+        const uint32_t code = runtime::BootCodeNamesDeviceLost(input.fault_code)
+                                  ? input.fault_code
+                                  : input.exit_code;
+        input.device_lost_reason = runtime::BootCodeNamesDeviceLost(code)
+                                       ? runtime::BootDeviceLostReasonName(code)
+                                       : "unknown";
+    }
+    runtime::CrashClassification result = runtime::ClassifyCrashEvidence(input);
+    if (result.matched && result.crash_class == runtime::CrashClass::CleanExit) {
+        return runtime::CrashClassification{};
+    }
+    return result;
+}
+
+// ---------------------------------------------------------------------------
 // Formatting helpers
 // ---------------------------------------------------------------------------
 
@@ -812,6 +870,10 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
     std::map<uint32_t, ThreadState> threads;
     FaultAccumulator fault_seen;
     FaultInfo fault;
+    // Issue #758: the memory class and the device-lost observation the run's
+    // own log lines name, fed to the crash classifier.
+    std::string memory_class;
+    bool device_lost_observed = false;
 
     for (size_t i = 0; i < lines.size(); ++i) {
         const std::string& line = lines[i];
@@ -834,6 +896,19 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
         if (Contains(line, "[Blackwall][pipeline] compile_stalled ")) {
             ++report.stalled_compiles;
         }
+        // Issue #758: the commit classes the runner's own lines name. The
+        // commit valve at or over its ceiling is the commit limit; the F57
+        // shed names the commit-headroom floor.
+        if (Contains(line, "[Blackwall][commit-valve]") &&
+            (Contains(line, "state=at-limit") || Contains(line, "state=over-limit"))) {
+            memory_class = "commit-limit";
+        } else if (Contains(line, "commit-headroom shed") && memory_class.empty()) {
+            memory_class = "commit-headroom";
+        }
+        // Only the trap's removal observation counts, never its startup arming
+        // notice (`[Blackwall][device-lost] trap installed`), so a clean run
+        // with BLACKWALL_D3D_LOST_TRAP armed keeps its pre-#758 report.
+        if (Contains(line, "[Blackwall][device-lost] thread ")) device_lost_observed = true;
         if (fault_seen.seen && i > fault_seen.line_index) {
             if (Contains(line, "[Blackwall][av-trace] stack[")) {
                 ParseStackLine(line, &fault);
@@ -926,6 +1001,8 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
     RankWaitGroups(threads, &report.wait_groups);
     BuildFindings(&report);
     report.verdict = BuildVerdict(report);
+    report.crash_classification =
+        ClassifyDiagnoseEvidence(report, outcome, memory_class, device_lost_observed);
     return report;
 }
 
@@ -1007,6 +1084,20 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
     evidence.Set("switches", std::move(evidence_switches));
     root.Set("crash_evidence", std::move(evidence));
 
+    // Issue #758: the first-match crash classification, emitted only when a
+    // rule matched, so a clean run's JSON is unchanged.
+    if (report.crash_classification.matched) {
+        Json classification = Json::MakeObject();
+        classification.Set(
+            "class",
+            Json::MakeString(runtime::CrashClassName(report.crash_classification.crash_class)));
+        classification.Set(
+            "confidence",
+            Json::MakeString(runtime::CrashConfidenceName(report.crash_classification.confidence)));
+        classification.Set("evidence", Json::MakeString(report.crash_classification.evidence));
+        root.Set("crash_classification", std::move(classification));
+    }
+
     Json refusals = Json::MakeArray();
     for (const RefusalClass& refusal : report.refusals) {
         Json row = Json::MakeObject();
@@ -1086,6 +1177,15 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
         << report.artifacts.pso_states << " refused PSO state(s), "
         << report.artifacts.minidumps << " minidump(s)\n";
     out << "\n**Verdict.** " << report.verdict << "\n";
+    // Issue #758: the crash class beside the verdict, printed only when a rule
+    // matched, so a clean run's Markdown is unchanged.
+    if (report.crash_classification.matched) {
+        out << "**Crash class.** `"
+            << runtime::CrashClassName(report.crash_classification.crash_class)
+            << "` (confidence "
+            << runtime::CrashConfidenceName(report.crash_classification.confidence) << "): "
+            << LineText(report.crash_classification.evidence) << "\n";
+    }
 
     out << "\n## Ranked findings\n\n";
     if (report.findings.empty()) {
