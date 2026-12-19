@@ -746,6 +746,7 @@ int main(int argc, char** argv) {
                       << hotset_coverage.covered_drawn_states << "/"
                       << hotset_coverage.drawn_states << " drawn states, "
                       << hotset_coverage.uncovered_drawn_states << " uncovered, "
+                      << hotset_coverage.key_mismatch_drawn_states << " key mismatches, "
                       << hotset_unparsed << " unparsed lines)\n";
         }
         return report("ok", 0, verify, warmed, failed);
