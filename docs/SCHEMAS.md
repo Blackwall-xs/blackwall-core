@@ -197,7 +197,8 @@ is skipped, and at most 16 entries are kept.
 ## 4. Related Versioned Schemas
 
 Section 3 above is the compatibility matrix; this related-schema table is
-section 4 and the playability pacing member section is section 5. Every
+section 4, the playability pacing member section is section 5 and the
+save evidence document section 6. Every
 versioned schema tag emitted in the source tree has one row here: the tag,
 the producer, the reader or schema document location, and the first-member
 rule. A JSON row states the tag declared by the schema constant or literal in
@@ -216,7 +217,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.settings-catalog/1` | `blackwall settings-catalog`, `FormatSettingsCatalogJson` | [`SCHEMAS.md`](SCHEMAS.md) section 2, `SettingsCatalog::IsKnownSchemaTag` | `schema` first, then `rows`. |
 | `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py`, `build_matrix` | [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), `validate_matrix` | `schema` first, then `criteria`, `matrix`, `conflicts`. |
 | `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`. |
-| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, `memory`. |
+| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`. |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
@@ -225,6 +226,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
 | `blackwall.matrix/1` | `blackwall matrix <package>`, `FormatMatrixJson` | [`include/blackwall/runtime/matrix_report.h`](../include/blackwall/runtime/matrix_report.h) | `schema` first, then `package`, `timeout_seconds`, `sample_interval_ms`, `frames`, `baseline`, `configs`, `diff`, `failure_mode_changing_toggles`, `progress_changing_toggles`. |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>`, `FormatInputEvidenceJson` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) | `schema` first, then `present`, `counts`, `totals`, `high_water`, `latency_sample_count`, `latency_samples`, `change_events`. |
+| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>`, `FormatSaveEvidenceJson` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h), [`SCHEMAS.md`](SCHEMAS.md) section 6, `VerifyPlayabilityEvidence` | `schema` first, then `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`. |
 | `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness`, `AvSyncEvidenceJson` | [`AV_SYNC.md`](AV_SYNC.md) | `schema` first, then `present`, `within_budget`, `video_hz`, `sample_rate`, `frames_per_audio_block`, `audio_clock_skew_ppm`, `frames_presented`, `audio_callbacks`, `samples_produced`, `samples_played`, `samples_dropped`, `samples_missing`, `underrun_events`, `overrun_events`, `max_queue_depth_samples`, `max_abs_drift_samples`, `worst_drift_samples`, `worst_drift_frame`, `worst_drift_sample`, `budgets`, `failure_count`, `failures`. |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness, `WriteTitleJson` | [`BENCHMARKS.md`](BENCHMARKS.md) section 4.1 | `schema` first, then `title_id`, `build`, `host`, `arms`, `adapters`, `arm_results`, `comparison`, optional `stage4`, optional `gpu_time`, `notes`. |
 | `blackwall-frame-log v3` | `BLACKWALL_FRAME_LOG=1`, `FrameLogWriter` | [`FRAME_LOG.md`](FRAME_LOG.md) | `blackwall-frame-log v3` on the first line, then `frame` records, optional `verdict` record, `session` summary last. |
@@ -272,3 +274,37 @@ An older record without `pacing` still parses and fails `frame_pacing`, naming
 `pacing.seconds` as missing fields. The offline directory builder fills `pacing`
 from `frame-log.txt` when the log has frame records; a log with none leaves the
 member out rather than writing zeros.
+
+---
+
+## 6. `blackwall.save-evidence/1` save evidence document and the `save` member
+
+Written at run end when `BLACKWALL_SAVE_EVIDENCE_OUT` names a path
+([`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h),
+[`src/runtime/save_roots.cpp`](../src/runtime/save_roots.cpp),
+[`src/shims/xgameruntime_shim.cpp`](../src/shims/xgameruntime_shim.cpp)), and
+folded whole into the `save` member of a `blackwall.playability.evidence/1`
+record by the live session and, from `save.json`, by the offline directory
+builder.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `schema` | string | Always `blackwall.save-evidence/1`. |
+| `key` | string | Generated redacted key: `save-` followed by 16 lowercase hex digits of a 64-bit FNV-1a digest of the first save configuration id opened in the run. Never the configuration id, a title name or a user path. |
+| `present` | boolean | True when the save shim served any provider open, committed blob write or blob read-back during the run. |
+| `write_count` | number | Blobs committed by successful save updates. |
+| `readback_count` | number | Blobs returned successfully by a save read-back. |
+| `bytes_written` | number | Total bytes of the committed blobs. |
+| `sequence` | number | Monotone event counter: each provider open, committed blob write and blob read-back increments it by one. |
+| `readback_ok` | boolean | True when a blob read back matched the bytes this run wrote for the same root, container and blob. |
+| `restart_ok` | boolean | The restart round-trip verdict: true when a fresh provider opened on the same root read back a blob written through an earlier provider session with the same bytes. |
+
+**The `save_present` criterion.** `blackwall_playability_verify` passes
+`save_present` only when `save.present` is true and both `save.readback_ok` and
+`save.restart_ok` are true. A record without the `save` member still parses and
+fails `save_present`, naming `save.present`, `save.readback_ok` and
+`save.restart_ok` as missing fields; a member of the wrong type fails the same
+way and never refuses the record. The offline directory builder requires
+`save.json` and passes the document through whole as the record's `save`
+member; a missing, truncated or malformed `save.json` is refused naming the
+file and the criterion.

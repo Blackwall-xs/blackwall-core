@@ -69,6 +69,7 @@ below, judged at one of the two generic performance budget tiers (`30fps` or
 | `no_fatal_fault` | Clean exit class, no device loss, no fault recorded |
 | `input_present` | Input evidence is present |
 | `audio_present` | Audio evidence is present |
+| `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed |
 | `memory_headroom` | Measured peak commit stayed inside the run's memory budget |
 | `evidence_completeness` | Every required evidence field is present and valid |
 
