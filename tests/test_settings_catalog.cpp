@@ -383,6 +383,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_MAX_FRAMES", "uint"},
     {"BLACKWALL_MINIDUMP_DIR", "path"},
     {"BLACKWALL_MINIDUMP_KEEP", "uint"},
+    {"BLACKWALL_MIP_RESIDENCY_GUARD", "bool"},
     {"BLACKWALL_NET_HOST_SOCKETS", "bool"},
     {"BLACKWALL_PACKAGE_DRIVE", "string"},
     {"BLACKWALL_PACKAGE_ROOT", "path"},

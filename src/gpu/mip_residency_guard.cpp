@@ -7,6 +7,8 @@
 
 #include "blackwall/gpu/mip_residency_guard.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <utility>
 
@@ -242,6 +244,211 @@ Status MipResidencyGuard::Snapshot(uint64_t texture_id, MipResidencySnapshot* ou
     out->generation = texture.generation;
     out->resident = texture.resident;
     return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #764 - the streamed texture mip-residency wiring
+// ---------------------------------------------------------------------------
+
+bool MipResidencyGuardSwitchIsOn(const char* value) noexcept {
+    // Opt-in: the one exact value "1" arms the wiring.
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool MipResidencyGuardEnabled() noexcept {
+    // Read on every call rather than cached: a test that flips the variable in
+    // its own process must see the flip.
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kMipResidencyGuardEnvVar) != 0) {
+        value = nullptr;
+    }
+    const bool enabled = MipResidencyGuardSwitchIsOn(value);
+    std::free(value);
+    return enabled;
+#else
+    return MipResidencyGuardSwitchIsOn(std::getenv(kMipResidencyGuardEnvVar));
+#endif
+}
+
+void StreamedMipResidency::SetHostAllocator(MipAllocatorFn allocate, MipReleaseFn release) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!allocate || !release) {
+        allocate_ = nullptr;
+        release_ = nullptr;
+    } else {
+        allocate_ = std::move(allocate);
+        release_ = std::move(release);
+    }
+    // Every tracked guard follows the binding, so unbinding fails closed for
+    // the textures already tracked too.
+    for (auto& entry : textures_) {
+        entry.second.guard.SetAllocator(allocate_, release_);
+    }
+}
+
+bool StreamedMipResidency::ObserveSwitchLocked() noexcept {
+    const bool enabled = MipResidencyGuardEnabled();
+    if (enabled != enabled_.load(std::memory_order_acquire)) {
+        // A switch edge forgets everything the other side tracked, releasing
+        // every resident mip through the bound hook. The counters stay.
+        ResetLocked();
+        enabled_.store(enabled, std::memory_order_release);
+    }
+    return enabled;
+}
+
+bool StreamedMipResidency::ObserveSwitch() noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ObserveSwitchLocked();
+}
+
+void StreamedMipResidency::ResetLocked() {
+    for (auto& entry : textures_) {
+        (void)entry.second.guard.UntrackTexture(entry.first);
+    }
+    textures_.clear();
+}
+
+MipResidencyDecision StreamedMipResidency::RequestResidency(
+    uint64_t texture_id, const std::vector<uint64_t>& mip_bytes,
+    const std::vector<uint32_t>& dirty_mips, bool allow_demote) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    MipResidencyDecision decision;
+    if (!ObserveSwitchLocked()) {
+        decision.outcome = MipResidencyOutcome::kDisabled;
+        return decision;
+    }
+    const auto refuse_invalid = [this, &decision]() {
+        counters_.invalid_refusals += 1;
+        decision.outcome = MipResidencyOutcome::kRefusedInvalid;
+        return decision;
+    };
+    if (texture_id == 0 || mip_bytes.empty() || mip_bytes.size() > kMaxMipLevels ||
+        dirty_mips.empty()) {
+        return refuse_invalid();
+    }
+    for (const uint64_t bytes : mip_bytes) {
+        if (bytes == 0) {
+            return refuse_invalid();
+        }
+    }
+    // The hull of the mips the write needs resident.
+    uint32_t low = dirty_mips[0];
+    uint32_t high = dirty_mips[0];
+    for (const uint32_t mip : dirty_mips) {
+        if (mip >= mip_bytes.size()) {
+            return refuse_invalid();
+        }
+        low = std::min(low, mip);
+        high = std::max(high, mip);
+    }
+    auto it = textures_.find(texture_id);
+    if (it == textures_.end()) {
+        TrackedTexture tracked;
+        tracked.guard.SetAllocator(allocate_, release_);
+        const Status tracked_status = tracked.guard.TrackTexture(texture_id, mip_bytes);
+        if (!tracked_status.ok()) {
+            return refuse_invalid();
+        }
+        tracked.mip_bytes = mip_bytes;
+        it = textures_.emplace(texture_id, std::move(tracked)).first;
+    } else if (it->second.mip_bytes != mip_bytes) {
+        // The footprint of a tracked texture never changes.
+        return refuse_invalid();
+    }
+    TrackedTexture& tracked = it->second;
+    MipRange target{low, high - low + 1u};
+    if (!allow_demote && tracked.resident.mip_count != 0) {
+        const uint32_t resident_end = tracked.resident.min_mip + tracked.resident.mip_count;
+        const uint32_t target_end = target.min_mip + target.mip_count;
+        target.min_mip = std::min(target.min_mip, tracked.resident.min_mip);
+        target.mip_count = std::max(target_end, resident_end) - target.min_mip;
+    }
+    decision.resident = tracked.resident;
+    if (tracked.resident.mip_count != 0 && tracked.resident.min_mip == target.min_mip &&
+        tracked.resident.mip_count == target.mip_count) {
+        decision.outcome = MipResidencyOutcome::kAdmitted;
+        return decision;
+    }
+    const uint32_t resident_end = tracked.resident.min_mip + tracked.resident.mip_count;
+    const uint32_t target_end = target.min_mip + target.mip_count;
+    const bool is_subset = tracked.resident.mip_count != 0 &&
+                           target.min_mip >= tracked.resident.min_mip &&
+                           target_end <= resident_end;
+    if (is_subset) {
+        const Status status = tracked.guard.Demote(texture_id, target);
+        if (!status.ok()) {
+            return refuse_invalid();
+        }
+        tracked.resident = target;
+        decision.resident = target;
+        decision.demoted = true;
+        decision.outcome = MipResidencyOutcome::kAdmitted;
+        counters_.demotions += 1;
+        return decision;
+    }
+    const Status status = tracked.guard.Promote(texture_id, target);
+    if (status.ok()) {
+        tracked.resident = target;
+        decision.resident = target;
+        decision.promoted = true;
+        decision.outcome = MipResidencyOutcome::kAdmitted;
+        counters_.promotions += 1;
+        return decision;
+    }
+    // The guard left the previous chain whole: every staged allocation was
+    // released and the resident range, handles and bytes did not move.
+    if (status.code == StatusCode::OutOfMemory) {
+        counters_.oom_refusals += 1;
+        decision.outcome = MipResidencyOutcome::kRefusedOutOfMemory;
+    } else {
+        counters_.invalid_refusals += 1;
+        decision.outcome = MipResidencyOutcome::kRefusedInvalid;
+    }
+    decision.resident = tracked.resident;
+    return decision;
+}
+
+bool StreamedMipResidency::ForgetTexture(uint64_t texture_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!ObserveSwitchLocked()) {
+        return false;
+    }
+    const auto it = textures_.find(texture_id);
+    if (it == textures_.end()) {
+        return false;
+    }
+    const Status status = it->second.guard.UntrackTexture(texture_id);
+    textures_.erase(it);
+    return status.ok();
+}
+
+bool StreamedMipResidency::ResidentRange(uint64_t texture_id, MipRange* out) const {
+    if (out == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const auto it = textures_.find(texture_id);
+    if (it == textures_.end()) {
+        return false;
+    }
+    *out = it->second.resident;
+    return true;
+}
+
+size_t StreamedMipResidency::TrackedTextureCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return textures_.size();
+}
+
+MipResidencyCounters StreamedMipResidency::GetCounters() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return counters_;
 }
 
 }  // namespace blackwall::gpu
