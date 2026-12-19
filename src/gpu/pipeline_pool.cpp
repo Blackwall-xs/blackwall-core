@@ -987,6 +987,13 @@ struct PipelineWorkerPool::Impl {
     std::atomic<uint64_t> device_lost_failures{0};
     std::atomic<uint64_t> device_lost_excluded{0};
     std::atomic<uint64_t> device_lost_skips{0};
+    // Issue #839: bumped under `mutex` each time a wait's device-removed poll
+    // answers true, so every waiter parked at that moment wakes with the
+    // device-removed status. An await that starts later captures the epoch it
+    // starts under and is not answered by an earlier removal.
+    uint64_t removal_epoch = 0;
+    std::atomic<uint64_t> removal_wakes{0};
+    std::atomic<uint64_t> poll_iterations{0};
     FaultedPipelineStore faulted;
 };
 
@@ -1037,7 +1044,9 @@ bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
     return true;
 }
 
-PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key) {
+PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key,
+                                              PipelineDeviceRemovedPredicate device_removed,
+                                              uint32_t poll_ms) {
     PipelineAwaitResult result;
     std::unique_lock<std::mutex> lock(impl_->mutex);
     impl_->awaits.fetch_add(1, std::memory_order_relaxed);
@@ -1070,7 +1079,16 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key) {
     impl_->waits.fetch_add(1, std::memory_order_relaxed);
     const Clock::time_point start = Clock::now();
     const auto deadline = start + std::chrono::milliseconds(impl_->wait_ms);
-    bool finished = false;
+    // Issue #839: the removal epoch this wait starts under. A poll that answers
+    // true bumps it and wakes every waiter parked at that moment; an await that
+    // starts later captures the bumped epoch and waits on its own predicate.
+    const uint64_t entry_epoch = impl_->removal_epoch;
+    const auto settled = [&job]() {
+        return job.state == Impl::State::kDone || job.state == Impl::State::kFailed;
+    };
+    const auto interrupted = [this, &settled, entry_epoch]() {
+        return settled() || impl_->removal_epoch != entry_epoch;
+    };
     {
         // Issue #617: name the pooled compile wait while the watchdog is armed.
 #if defined(_WIN32)
@@ -1078,20 +1096,59 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key) {
             runtime::StallWaitKind::CompilePoolWait, key, "pooled compile");
         (void)frame_stall_wait;
 #endif
-        finished = impl_->done_cv.wait_until(lock, deadline, [&job]() {
-            return job.state == Impl::State::kDone || job.state == Impl::State::kFailed;
-        });
+        if (device_removed == nullptr) {
+            // No device-removed predicate: the one bounded wait the pool has
+            // always done. It still wakes early when another waiter's poll
+            // answers the device gone, because every parked waiter is woken.
+            impl_->done_cv.wait_until(lock, deadline, interrupted);
+        } else {
+            const uint32_t interval =
+                poll_ms == 0 ? kDefaultPipelineDevicePollMs : poll_ms;
+            for (;;) {
+                if (interrupted()) break;
+                const Clock::time_point now = Clock::now();
+                if (now >= deadline) break;
+                // Wake for the compile's completion, for a removal another waiter
+                // latched, or at the next poll, whichever comes first. The poll
+                // is bounded by the same deadline as the wait itself.
+                const Clock::time_point next =
+                    std::min(deadline, now + std::chrono::milliseconds(interval));
+                impl_->done_cv.wait_until(lock, next, interrupted);
+                if (interrupted()) break;
+                if (Clock::now() >= deadline) break;
+                // The predicate asks the device, not the pool: it runs with the
+                // lock released so a device query that blocks holds no waiter.
+                lock.unlock();
+                bool gone = false;
+                try {
+                    gone = device_removed();
+                } catch (...) {
+                    gone = false;
+                }
+                lock.lock();
+                impl_->poll_iterations.fetch_add(1, std::memory_order_relaxed);
+                if (gone) {
+                    ++impl_->removal_epoch;
+                    impl_->done_cv.notify_all();
+                    break;
+                }
+            }
+        }
     }
     result.waited_us = MicrosSince(start);
     if (job.state == Impl::State::kDone) {
         result.outcome = PipelineWait::kReady;
     } else if (job.state == Impl::State::kFailed) {
         result.outcome = PipelineWait::kBad;
+    } else if (impl_->removal_epoch != entry_epoch) {
+        // The device was removed while this call waited: answer at once and
+        // count the wake, and leave the timeout counter alone.
+        result.outcome = PipelineWait::kDeviceLost;
+        impl_->removal_wakes.fetch_add(1, std::memory_order_relaxed);
     } else {
         result.outcome = PipelineWait::kTimedOut;
         impl_->timeouts.fetch_add(1, std::memory_order_relaxed);
     }
-    (void)finished;
     return result;
 }
 
@@ -1177,6 +1234,8 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.device_lost_failures = impl_->device_lost_failures.load(std::memory_order_relaxed);
     stats.device_lost_excluded = impl_->device_lost_excluded.load(std::memory_order_relaxed);
     stats.device_lost_skips = impl_->device_lost_skips.load(std::memory_order_relaxed);
+    stats.removal_wakes = impl_->removal_wakes.load(std::memory_order_relaxed);
+    stats.poll_iterations = impl_->poll_iterations.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         const PipelineFaultedListStats faulted = impl_->faulted.Stats();
