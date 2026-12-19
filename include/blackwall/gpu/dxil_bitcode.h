@@ -192,6 +192,13 @@ public:
     /// it here, moves it into a continuation block and terminates the block it
     /// came from (stage i354's loop counters).
     std::optional<Term> Terminator(size_t block) const;
+    /// Moves every body instruction and the terminator of `from` to `to`,
+    /// leaving `from`'s phis in place and its body and terminator empty.  A
+    /// loop guard that has to sit ahead of the loop body splits the header this
+    /// way: the guard keeps the header block (and its phis, and the edges that
+    /// enter it), and the moved body becomes the continuation the guard's exit
+    /// test branches to (issue #840).
+    void MoveBody(size_t from, size_t to);
 
     Md MdStr(const std::string& s);
     Md MdValue(V v);
