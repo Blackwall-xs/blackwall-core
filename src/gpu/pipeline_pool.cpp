@@ -29,7 +29,6 @@
 
 #include "blackwall/core/thread_placement.h"
 #include "blackwall/core/thread_priority.h"
-#include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 
@@ -1377,8 +1376,11 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path) {
 
 bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
                                     const std::vector<uint8_t>& console_shader,
-                                    uint64_t shader_bytes, uint64_t root_signature_digest) {
-    if (book_directory.empty() || digest == 0 || console_shader.empty()) return false;
+                                    uint64_t shader_digest, uint64_t shader_bytes,
+                                    uint64_t root_signature_digest) {
+    if (book_directory.empty() || digest == 0 || console_shader.empty() || shader_digest == 0) {
+        return false;
+    }
     // One entry per distinct compute state and book directory in this process.
     // The device lock the shim records under and this lock keep two creations
     // of the same state from appending it twice.
@@ -1393,7 +1395,7 @@ bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t 
     PipelineBookEntry entry;
     entry.key = digest;
     entry.kind = "compute";
-    entry.cs_digest = blackwall::HashShaderBytes(console_shader.data(), console_shader.size());
+    entry.cs_digest = shader_digest;
     entry.root_signature_digest = root_signature_digest;
     entry.shader_bytes = shader_bytes;
     entry.sample_count = 1;

@@ -515,12 +515,15 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path);
 // writes the blob as shader-<digest>.bin, and appends one `kind: compute`
 // entry whose shader sits in the compute slot. One entry is written per
 // distinct state digest per directory in this process, so a state built again
-// is not appended twice. Returns true when an entry was appended, false when
-// the directory is empty or unusable, the digest or shader is empty, the state
-// was already recorded, or a write failed.
+// is not appended twice. `shader_digest` is the digest `HashShaderBytes`
+// answers for `console_shader`, the identity the book-to-blob check verifies
+// it against. Returns true when an entry was appended, false when the
+// directory is empty or unusable, the digest or shader is empty, the state was
+// already recorded, or a write failed.
 bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
                                     const std::vector<uint8_t>& console_shader,
-                                    uint64_t shader_bytes, uint64_t root_signature_digest);
+                                    uint64_t shader_digest, uint64_t shader_bytes,
+                                    uint64_t root_signature_digest);
 
 // Keeps the entries whose key belongs to shard `index` of `process_count`, so
 // several processes cover the book once and never the same state twice.

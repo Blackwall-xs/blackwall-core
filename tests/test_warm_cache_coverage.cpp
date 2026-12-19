@@ -50,6 +50,7 @@
 
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
 
 using namespace blackwall::gpu;
@@ -494,11 +495,15 @@ void ComputeStateIsCoveredByTheManifestAndTheHotSet() {
     const std::string root = temp.path();
     const std::vector<uint8_t> shader_a = {'c', 's', '-', 'b', 'y', 't', 'e', 's'};
     const std::vector<uint8_t> shader_b = {'c', 's', '-', 'b', 'y', 't', 'e', 's', '2'};
-    SX_REQUIRE(RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, 512u, 0xfeedull));
+    const uint64_t digest_a = blackwall::HashShaderBytes(shader_a.data(), shader_a.size());
+    const uint64_t digest_b = blackwall::HashShaderBytes(shader_b.data(), shader_b.size());
+    SX_REQUIRE(RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, digest_a, 512u, 0xfeedull));
     // The same state recorded again is not appended twice.
-    SX_REQUIRE(!RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, 512u, 0xfeedull));
-    SX_REQUIRE(RecordComputePipelineBookEntry(root, 0xc002ull, shader_b, 768u, 0xfeedull));
-    SX_REQUIRE(!RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, 512u, 0xfeedull));
+    SX_REQUIRE(
+        !RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, digest_a, 512u, 0xfeedull));
+    SX_REQUIRE(RecordComputePipelineBookEntry(root, 0xc002ull, shader_b, digest_b, 768u, 0xfeedull));
+    SX_REQUIRE(
+        !RecordComputePipelineBookEntry(root, 0xc001ull, shader_a, digest_a, 512u, 0xfeedull));
 
     const std::string book_path =
         (std::filesystem::path(root) / std::string(kPipelineBookFileName)).string();

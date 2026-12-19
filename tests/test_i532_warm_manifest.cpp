@@ -47,6 +47,7 @@
 
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
 
 using namespace blackwall::gpu;
@@ -177,7 +178,8 @@ void TheManifestCoversComputeBookEntries() {
     TempDirectory temp("bw-warm-manifest-compute");
     const std::string root = temp.path();
     const std::vector<uint8_t> shader = {'c', 'o', 'm', 'p', 'u', 't', 'e'};
-    SX_REQUIRE(RecordComputePipelineBookEntry(root, 0x8100ull, shader, 256u, 0x77ull));
+    SX_REQUIRE(RecordComputePipelineBookEntry(
+        root, 0x8100ull, shader, blackwall::HashShaderBytes(shader.data(), shader.size()), 256u, 0x77ull));
     SX_REQUIRE(BuildWarmManifest(root).ok);
     const std::string manifest = ReadText(
         (std::filesystem::path(root) / std::string(kWarmManifestFileName)).string());

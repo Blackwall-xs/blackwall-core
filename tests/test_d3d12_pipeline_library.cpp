@@ -2324,11 +2324,13 @@ int TestComputePipelineBookEntry() {
 
     TempDirectory temp("bw-compute-book");
     const uint64_t key = 0x7460c0deull;
+    const uint64_t container_digest =
+        blackwall::HashShaderBytes(container.data(), container.size());
     SX_CHECK(blackwall::gpu::RecordComputePipelineBookEntry(
-        temp.path(), key, container, translated.pc_bytecode.size(), 0x5151ull));
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
     // The same state recorded again is not appended twice.
     SX_CHECK(!blackwall::gpu::RecordComputePipelineBookEntry(
-        temp.path(), key, container, translated.pc_bytecode.size(), 0x5151ull));
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
     const std::vector<blackwall::gpu::PipelineBookEntry> book =
         blackwall::gpu::ReadPipelineBook(
             temp.child(std::string(blackwall::gpu::kPipelineBookFileName)));

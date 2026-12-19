@@ -5206,8 +5206,9 @@ void RecordComputePipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& cs_raw,
     const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest) {
     blackwall::gpu::RecordComputePipelineBookEntry(
-        book_directory, digest, cs_raw, static_cast<uint64_t>(cs_tr.pc_bytecode.size()),
-        root_signature_digest);
+        book_directory, digest, cs_raw,
+        blackwall::HashShaderBytes(cs_raw.data(), cs_raw.size()),
+        static_cast<uint64_t>(cs_tr.pc_bytecode.size()), root_signature_digest);
 }
 
 // The low 64 bits of the adapter's LUID, which is what a cache file records.
