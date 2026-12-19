@@ -1,0 +1,57 @@
+# Doc notes for issue 617
+
+[[entry]]
+title = Runtime: frame-stall watchdog on the play path with named wait kinds, report and exit (Issue #617, n/frame-stall-watchdog-on-the-play-path-with-nam...
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-e
+order = 55
+text <<BLACKWALL_TEXT
+- [x] **Runtime: frame-stall watchdog on the play path with named wait kinds, report and exit ([Issue #617](https://github.com/Blackwall-xs/blackwall-core/issues/617), `n/frame-stall-watchdog-on-the-play-path-with-named-wait-kinds`):** a play run today either returns or hangs, and a hang left no report, no thread dump and no exit class, so every hardware session that froze cost another debugger run. **The watchdog** (`include/blackwall/runtime/frame_stall_watchdog.h`, `src/runtime/frame_stall_watchdog.cpp`): `FrameStallWatchdog` with an injectable present counter, clock, wait-slot snapshot, compile count, shim-result ring, thread dump, report sink and exit callback, started by `blackwall boot` on the in-process play path only when the new class B switch `BLACKWALL_FRAME_STALL_MS` is set (default 0 off; a plain decimal in `[1, 3600000]` enables, a larger value is clamped). With the switch off no watchdog thread starts, no shared page is mapped and every hook is one cached false check. **The shared state** lives in one page every module of the process maps (`Local\BlackwallFrameStall-<pid>`): the present counter fed by the shim's `PresentPacingEndFrame` and Vulkan present path (`src/shims/d3d12_xs_shim.cpp`), the in-flight pipeline compile count following `PipelineCompileJobGate` acquire/release (`src/gpu/pipeline_pool.cpp`), and a fixed table of 32 wait slots holding the thread id, named wait kind (`fence-wait`, `pipeline-pool-wait`, `compile-gate-wait`, `present-wait`, `command-queue-wait`, `guest-call`), key, start timestamp and a short note, hooked at `src/gpu/fence_wait.cpp`, `src/gpu/pipeline_pool.cpp`, `src/gpu/present_pacing.cpp` and `src/shims/d3d12_xs_shim.cpp`. **On trigger** the watchdog writes one named `[Blackwall][frame-stall]` report block to stderr and, when `BLACKWALL_FRAME_STALL_REPORT` names a file, to that file, carrying the elapsed time since the last present and its timestamp, frames presented, the parked wait slots with their kinds and waited milliseconds, the last shim-result ring entries, the all-thread dump and whether pipeline compiles are in flight; it carries no personal path and no guest RVA. The process exits with the distinct code **86**, and the exit class is `stall`: `BootExitClass::Stall` in `blackwall.boot-report/1` (written by the watchdog's exit hook before the exit), the child-process classification of code 86 in `src/runtime/emulator.cpp` (Stall only while `BLACKWALL_FRAME_STALL_MS` is armed; with the switch off a guest's own exit 86 stays `guest-exit-nonzero`), and `boot_exit_class` plus a ranked `stall` finding and verdict line in the `diagnose` report (`src/runtime/diagnose_report.cpp`), emitted only for a stall exit so every non-stall diagnose JSON and Markdown is byte-identical to the pre-#617 report. The watchdog exit hook records the presented count from the lock-free shared page (`FrameStallExitFrameCounts`), never from the shim's present-pacing query whose mutex a stalled presenter thread holds across its vblank wait, and the watchdog thread is stopped and joined the moment the guest call returns, before the guest stage stops and the boot report is written. The trigger rate is one report per run; `BLACKWALL_FRAME_STALL_GRACE_MS` (default 0) opens a configurable grace window after the first report in which a presented frame recovers the title once (the exit is cancelled), and a second stall window exits with no second report. **The three new switches** (`BLACKWALL_FRAME_STALL_MS`, `BLACKWALL_FRAME_STALL_GRACE_MS`, `BLACKWALL_FRAME_STALL_REPORT`) are rows in `docs/ENV_SWITCHES.md`, `src/runtime/settings_catalog.cpp` and `WarmEnvSwitchClassifications`, documented in `docs/FRAME_LOG.md`, and the switch-drift tests keep them in sync. Verified in the new device-free `test_frame_stall_watchdog` (`win32;cpu` label): the switch off by default and never triggering, no trigger while the counter advances, one trigger after a stalled window with the report contents checked (elapsed, frames, wait kinds, ring, dump, compiles, end marker), single report per run, recovery inside the grace window cancelling the exit, a second trigger exiting with no second report, grace expiry and grace 0 exiting at the first trigger, the report file written with no personal path, an unwritable report path still reporting and exiting 86, the torn-snapshot seqlock on the wait-slot registry, the lock-free exit-hook frame count, the wait-slot registry with two kinds and a second thread distinguished and released, the formatter on full and empty inputs, and the narrow stall classification in `BootExitClass`, `BootExitClassForProcessExit` (code 86 stays `guest-exit-nonzero` while unarmed), the JSON and Markdown `diagnose` report (exit class emitted only for a stall exit). `test_boot_report` gains an end-to-end `stall_probe` boot through the built runner (exit 86, named report block on stderr and in the report file, boot report `exit_class` `stall`, no package name or binary path in the report) and asserts the clean boot with the switch unset prints no frame-stall line. **215/215** CTest targets on the merged tree over `main` at `19eb0098` (`main` carries 214 Windows targets: 210 `blackwall_add_test` names plus 4 literal `add_test(NAME ...)` blocks, and 222 managed targets: 214 `win32`, 8 `linux-safe`, 51 `cpu`, 171 `gpu`, 9 `vulkan`; this branch adds `test_frame_stall_watchdog` as target 215 for 223 managed targets: 215 `win32`, 8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`). Phase E stays 100% (10.0% weighted); weighted total recalculated: 35.0 + 25.0 + 15.0 + 15.0 + 10.0 = 100.0% Total AAA Title Readiness. *Honest gaps:* no retail title was run, so the evidence is the synthetic `stall_probe` with WARP and the injected-clock watchdog tests; the watchdog watches the in-process play path only, so a child-process boot is not watched; the shim-result ring section is empty unless the AV trace ring was armed; the all-thread dump prints raw host RIPs (no module paths and no guest RVA beyond the crash report's existing class); and the grace and recovery paths are driven with the injected clock rather than a real title recovering.
+BLACKWALL_TEXT
+
+[[entry]]
+title = Frame-stall watchdog (issue #617)
+doc = docs/FRAME_LOG.md
+section = frame-log/frame-stall-watchdog
+order = 1
+text <<BLACKWALL_TEXT
+## Frame-stall watchdog (issue #617)
+
+`BLACKWALL_FRAME_STALL_MS` (default 0 off, positive enables) arms the
+frame-stall watchdog on the in-process play path: when no frame has been
+presented for that window, `blackwall::runtime::FrameStallWatchdog`
+(`src/runtime/frame_stall_watchdog.cpp`) writes one named
+`[Blackwall][frame-stall]` report block to stderr and, when
+`BLACKWALL_FRAME_STALL_REPORT` names a file, to that file, then exits the process
+with code 86 so `diagnose` and `blackwall.boot-report/1` classify the run as exit
+class `stall`. The report carries the elapsed time since the last present (and
+the last present timestamp), the frames presented, the named wait slots parked
+threads recorded (fence wait, compile pool wait, compile gate wait, present
+wait, command queue wait, guest call), the last shim-result ring entries, the
+all-thread dump and whether pipeline compiles are in flight; it carries no
+personal path and no guest RVA. The trigger rate is one report per run, and
+`BLACKWALL_FRAME_STALL_GRACE_MS` (default 0) opens a grace window after the first
+report in which a presented frame recovers the title once; a second stall window
+exits with no second report. With `BLACKWALL_FRAME_STALL_MS` unset the watchdog
+thread never starts, no shared page is mapped and the present path changes
+nothing.
+BLACKWALL_TEXT
+
+[[entry]]
+title = Frame-stall watchdog on the play path (issue #617, n/frame-stall-watchdog-on-the-play-path-with-named-wait-kinds
+doc = docs/HANDOFF.md
+section = handoff/milestones
+order = 17
+text <<BLACKWALL_TEXT
+* **Frame-stall watchdog on the play path (issue `#617`, `n/frame-stall-watchdog-on-the-play-path-with-named-wait-kinds`):** `FrameStallWatchdog` behind the class B switch `BLACKWALL_FRAME_STALL_MS` (default 0 off) writes one named `[Blackwall][frame-stall]` report block with the elapsed time since the last present, frames presented, named wait slots, shim-result ring, all-thread dump and in-flight pipeline compiles, to stderr and to `BLACKWALL_FRAME_STALL_REPORT` when set, then exits with code 86 classified `stall` in the boot report and `diagnose`; `BLACKWALL_FRAME_STALL_GRACE_MS` gives a recovery window. Covered by `test_frame_stall_watchdog` (`win32;cpu`) and the `stall_probe` boot in `test_boot_report`; the merged tree carries 215/215 CTest targets.
+
+BLACKWALL_TEXT
+
+[[entry]]
+title = Frame-stall watchdog on the play path with named wait kinds, report and exit (issue #617, n/frame-stall-watchdog-on-the-play-path-with-named-wait-k...
+doc = docs/TIER3_PROGRESS.md
+section = tier3-progress/track-9
+order = 4
+text <<BLACKWALL_TEXT
+- [x] **Frame-stall watchdog on the play path with named wait kinds, report and exit (issue `#617`, `n/frame-stall-watchdog-on-the-play-path-with-named-wait-kinds`):** `FrameStallWatchdog` (`include/blackwall/runtime/frame_stall_watchdog.h`, `src/runtime/frame_stall_watchdog.cpp`) with an injectable present counter, clock, wait-slot snapshot, compile count, shim-result ring, thread dump, report sink and exit callback, started by `blackwall boot` on the in-process play path only when the class B switch `BLACKWALL_FRAME_STALL_MS` is set (default 0 off); shared page keyed by process id for the present counter fed by `PresentPacingEndFrame` and the Vulkan present path, the in-flight pipeline compile count, and a 32-slot wait table with named kinds hooked at `fence_wait.cpp`, `pipeline_pool.cpp`, `present_pacing.cpp` and `d3d12_xs_shim.cpp`; one named `[Blackwall][frame-stall]` report block to stderr and to `BLACKWALL_FRAME_STALL_REPORT` with elapsed since last present, frames presented, wait slots (kind, key, waited ms, note), shim-result ring, all-thread dump and in-flight compiles; distinct exit code 86 classified as exit class `stall` in `blackwall.boot-report/1` and the `diagnose` report; one report per run and a configurable `BLACKWALL_FRAME_STALL_GRACE_MS` grace window that allows one recovery (a second trigger exits). Verified in the new device-free `test_frame_stall_watchdog` (`win32;cpu`) and in `test_boot_report` with the new sleeping `stall_probe` guest; **215/215** CTest targets on the merged tree over `main` at `19eb0098` (`main` carries 214 Windows targets: 210 `blackwall_add_test` names plus 4 literal `add_test(NAME ...)` blocks, and 222 managed targets: 214 `win32`, 8 `linux-safe`, 51 `cpu`, 171 `gpu`, 9 `vulkan`; this branch adds `test_frame_stall_watchdog` as target 215 for 223 managed targets: 215 `win32`, 8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`). Phase E stays 100% (10.0% weighted); weighted total recalculated to 100.0%. *Honest gaps:* no retail title was run; the watchdog covers the in-process play path only; the shim-result ring is empty unless the AV trace ring was armed; and the grace/recovery paths are driven with the injected clock.
+BLACKWALL_TEXT

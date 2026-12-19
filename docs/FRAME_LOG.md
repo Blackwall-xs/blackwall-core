@@ -28,6 +28,7 @@ the cached writer (`FrameLogWriter::FromEnvironment()`).
 The switch is a class B change: with it off, `PresentPacer::EndFrame` writes
 nothing and the pacer reads no extra clock.
 
+<!-- BLACKWALL_NOTES_START frame-log/frame-stall-watchdog -->
 ## Frame-stall watchdog (issue #617)
 
 `BLACKWALL_FRAME_STALL_MS` (default 0 off, positive enables) arms the
@@ -48,6 +49,7 @@ report in which a presented frame recovers the title once; a second stall window
 exits with no second report. With `BLACKWALL_FRAME_STALL_MS` unset the watchdog
 thread never starts, no shared page is mapped and the present path changes
 nothing.
+<!-- BLACKWALL_NOTES_END frame-log/frame-stall-watchdog -->
 
 ## Where a record comes from
 
@@ -184,6 +186,7 @@ The reader refuses a session summary record when:
 - a frame record follows the session line (the summary is the log's last line);
 - the summary's `frames` does not equal the number of frame records.
 
+<!-- BLACKWALL_NOTES_START frame-log/bottleneck-verdict -->
 ## Bottleneck verdict record (issue #645)
 
 The frame log states which limiter owned the run through one optional `verdict`
@@ -249,6 +252,7 @@ entry disagrees with `rule`. An old log without the line parses as before with
 `BottleneckVerdict::present == false`. The line is a v2 record, so a pre-#645
 reader that predates it refuses a new log carrying it as a malformed record;
 backward compatibility (an old log in the current reader) holds.
+<!-- BLACKWALL_NOTES_END frame-log/bottleneck-verdict -->
 
 ### Reading an older log
 
@@ -398,6 +402,7 @@ title CPU as the larger half at or under 16667 us printed as `period-bound` and
 never `within budget`, an older log judged from its records, and a malformed
 verdict record making the tool exit 2.
 
+<!-- BLACKWALL_NOTES_START frame-log/stage4-report -->
 ## Judging a log as a Stage 4 report
 
 `blackwall_bench --from-frame-log PATH` reads the same records and judges them
@@ -405,3 +410,6 @@ as a Stage 4 report (issue #650): the frame periods give the frame times, the
 period sum gives the rendered and presented rates, and the rows a log cannot
 carry are reported unmeasured. The report, the tier selection and the exit
 codes are documented in [BENCHMARKS.md](BENCHMARKS.md) section 6.8.
+<!-- BLACKWALL_NOTES_END frame-log/stage4-report -->
+<!-- BLACKWALL_NOTES_START frame-log/entries -->
+<!-- BLACKWALL_NOTES_END frame-log/entries -->
