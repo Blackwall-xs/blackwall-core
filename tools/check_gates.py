@@ -34,9 +34,15 @@ Gates (the same IDs the plan repository uses, tools/check-gates.ps1 there):
                   and the local label-set commands are in docs/TESTING.md.
   G7 (wording)  : no user-facing string or document labels Blackwall as an
                   emulator (ADR 0003, CONTRIBUTING.md), with a documented
-                  allowlist for the files that state the rule themselves, and
+                  allowlist for the files that state the rule themselves,
                   every runner switch in docs/ENV_SWITCHES.md names a reader
-                  site path that exists in the tree (issue #629).
+                  site path that exists in the tree (issue #629), and every
+                  BLACKWALL_* switch name read by a string literal in src/ or
+                  include/ carries a runner switch row, a settings catalog
+                  row and a warm cache classification (issue #859), with a
+                  documented allowlist for test-only names and the test
+                  switch table of docs/ENV_SWITCHES.md as the exclusion for
+                  switches listed there.
 
 G2 here drops the plan repository's task-front-matter check: this repository
 holds runner code, not task files.
@@ -492,6 +498,36 @@ ENV_SWITCHES_DOC = "docs/ENV_SWITCHES.md"
 RUNNER_SWITCH_HEADING = "## Runner switches"
 TEST_SWITCH_HEADING = "## Test and synthetic-title switches"
 
+# G7 reverse switch drift check (issue #859). Every BLACKWALL_* name a string
+# literal in src/ or include/ names is a switch the code reads; it must carry a
+# row in the runner switch table of docs/ENV_SWITCHES.md, a row in the settings
+# catalog and a warm cache classification. The tables are read from the source
+# files that define them, so the gate needs no build.
+SETTINGS_CATALOG_SOURCE = "src/runtime/settings_catalog.cpp"
+WARM_MANIFEST_SOURCE = "src/gpu/warm_manifest.cpp"
+SWITCH_SOURCE_ROOTS = ("src/", "include/")
+SWITCH_NAME_LITERAL = re.compile(r"^BLACKWALL_[A-Z0-9_]+$")
+CATALOG_ROW_NAME = re.compile(r'^\s*\{\s*"(BLACKWALL_[A-Z0-9_]+)"\s*,')
+WARM_ROW_NAME = re.compile(
+    r'^\s*\{\s*"(BLACKWALL_[A-Z0-9_]+)"\s*,\s*WarmEnvCacheClass::'
+)
+# Switches read in src/ or include/ that are test hooks only: each is listed in
+# the test switch table of docs/ENV_SWITCHES.md and carries no runner switch
+# row, no settings catalog row and no warm classification. Each entry carries
+# its one-line reason; docs/ENV_SWITCHES.md documents the allowlist and states
+# that a name is added here only for a test-only hook read from src/ or include/.
+REVERSE_SWITCH_ALLOWLIST = {
+    "BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK": (
+        "test hook read in src/shims/xaudio2_guest.cpp and listed in the test switch table"
+    ),
+    "BLACKWALL_XMA_TEST_COMPLETION_HOLD_MS": (
+        "test hook read in src/shims/xaudio2_guest.cpp and listed in the test switch table"
+    ),
+    "BLACKWALL_XMA_TEST_STALL_MS": (
+        "test hook read in src/shims/xaudio2_guest.cpp and listed in the test switch table"
+    ),
+}
+
 
 def path_allowlisted(rel, allowlist):
     """True when the file's exact path is an explicit allowlist entry."""
@@ -682,6 +718,187 @@ def gate_g7_reader_sites(doc_path=ENV_SWITCHES_DOC):
     return failures, len(pairs)
 
 
+def switch_table_names(doc_text):
+    """(runner names, test names) from the two tables of docs/ENV_SWITCHES.md.
+
+    Returns None when the document no longer carries both table headings in
+    order, the same failure shape the reader-site check reports.
+    """
+    start = doc_text.find(RUNNER_SWITCH_HEADING)
+    middle = doc_text.find(TEST_SWITCH_HEADING)
+    if start < 0 or middle < 0 or middle <= start:
+        return None
+    tables = ([], [])
+    for index, segment in enumerate((doc_text[start:middle], doc_text[middle:])):
+        for line in segment.splitlines():
+            if not line.startswith("| `BLACKWALL_"):
+                continue
+            cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+            if len(cells) < 4:
+                continue
+            tables[index].append(cells[0].strip("`"))
+    return tables[0], tables[1]
+
+
+def settings_catalog_names(text):
+    """Switch names of the kCatalogRows rows in settings_catalog.cpp.
+
+    Returns None when the kCatalogRows block is absent, and an empty list when
+    the block is present with no rows.
+    """
+    names = None
+    for line in text.splitlines():
+        if names is None:
+            if "kCatalogRows[]" in line:
+                names = []
+            continue
+        if line.strip().startswith("};"):
+            break
+        match = CATALOG_ROW_NAME.match(line)
+        if match is not None:
+            names.append(match.group(1))
+    return names
+
+
+def warm_classified_names(text):
+    """Switch names of the WarmEnvSwitchClassifications entries.
+
+    Returns None when the classification list is absent, and an empty list when
+    the list is present with no entries.
+    """
+    names = None
+    for line in text.splitlines():
+        if names is None:
+            if "WarmEnvSwitchClassifications()" in line:
+                names = []
+            continue
+        if line.strip().startswith("};"):
+            break
+        match = WARM_ROW_NAME.match(line)
+        if match is not None:
+            names.append(match.group(1))
+    return names
+
+
+def is_switch_source_path(rel):
+    """True when a path lives under src/ or include/, relative or absolute."""
+    normalised = rel.replace("\\", "/")
+    if normalised.startswith("./"):
+        normalised = normalised[2:]
+    for root in SWITCH_SOURCE_ROOTS:
+        if normalised.startswith(root) or ("/" + root) in normalised:
+            return True
+    return False
+
+
+def switch_names_read_in_source(files):
+    """{name: [(path, line)]} for BLACKWALL_* literals in src/ and include/.
+
+    Uses the same code_string_literals scanner as the wording check, so
+    comments, character literals and quoted include paths are not read. Only a
+    literal that is a whole BLACKWALL_* switch name counts as a switch; a
+    prefix, a sentence or a path that merely carries the letters is not one.
+    """
+    found = {}
+    for rel in files:
+        if not is_switch_source_path(rel):
+            continue
+        if os.path.splitext(rel)[1].lower() not in CODE_STRING_EXTENSIONS:
+            continue
+        if not os.path.isfile(rel):
+            continue
+        text = read_text(rel)
+        if text is None:
+            continue
+        normalised = rel.replace("\\", "/")
+        for number, literal in code_string_literals(text):
+            if SWITCH_NAME_LITERAL.match(literal):
+                found.setdefault(literal, []).append((normalised, number))
+    return found
+
+
+def gate_g7_reverse_switch_drift(
+    files,
+    doc_path=ENV_SWITCHES_DOC,
+    catalog_path=SETTINGS_CATALOG_SOURCE,
+    warm_path=WARM_MANIFEST_SOURCE,
+    allowlist=None,
+):
+    """Every BLACKWALL_* switch read in src/ or include/ has all three records.
+
+    Returns (failures, checked_names). A name that appears only in the test
+    switch table of docs/ENV_SWITCHES.md, or that is in the allowlist, is a
+    test-only hook and is skipped. Each miss names the switch, the first file
+    and line that reads it, and the record that is missing.
+    """
+    if allowlist is None:
+        allowlist = REVERSE_SWITCH_ALLOWLIST
+    names_read = switch_names_read_in_source(files)
+    if not names_read:
+        return [], 0
+    if not os.path.isfile(doc_path):
+        return ["G7: '%s' is missing" % doc_path], 0
+    doc_text = read_text(doc_path)
+    if doc_text is None:
+        return ["G7: cannot read '%s'" % doc_path], 0
+    tables = switch_table_names(doc_text)
+    if tables is None:
+        return (
+            ["G7: '%s' no longer carries the runner switch table headings" % doc_path],
+            0,
+        )
+    runner_names, test_names = tables
+    runner_set = set(runner_names)
+    test_only = set(test_names) - runner_set
+
+    def table_from_source(path, parse, kind):
+        if not os.path.isfile(path):
+            return None, "G7: '%s' is missing" % path
+        text = read_text(path)
+        if text is None:
+            return None, "G7: cannot read '%s'" % path
+        names = parse(text)
+        if names is None:
+            return None, "G7: '%s' carries no %s rows" % (path, kind)
+        return set(names), None
+
+    catalog_set, catalog_error = table_from_source(
+        catalog_path, settings_catalog_names, "settings catalog"
+    )
+    if catalog_error is not None:
+        return [catalog_error], 0
+    warm_set, warm_error = table_from_source(
+        warm_path, warm_classified_names, "warm classification"
+    )
+    if warm_error is not None:
+        return [warm_error], 0
+
+    failures = []
+    checked = 0
+    for name in sorted(names_read):
+        if name in test_only or path_allowlisted(name, allowlist):
+            continue
+        checked += 1
+        sites = sorted(names_read[name])
+        where = "%s:%d" % sites[0]
+        if name not in runner_set:
+            failures.append(
+                "G7: switch %s read at %s has no row in '%s'"
+                % (name, where, doc_path)
+            )
+        if name not in catalog_set:
+            failures.append(
+                "G7: switch %s read at %s has no settings catalog row in '%s'"
+                % (name, where, catalog_path)
+            )
+        if name not in warm_set:
+            failures.append(
+                "G7: switch %s read at %s has no warm cache classification in '%s'"
+                % (name, where, warm_path)
+            )
+    return failures, checked
+
+
 def gate_g5_hits(files, allowlist=None, size_cap=None):
     """Asset-policy findings: size cap, binary magic and encoded text runs."""
     if allowlist is None:
@@ -792,12 +1009,15 @@ def main(argv=None):
     if "G7" in selected:
         g7 = gate_g7_hits(files)
         reader_failures, reader_sites = gate_g7_reader_sites()
+        drift_failures, switch_names = gate_g7_reverse_switch_drift(files)
         g7.extend(reader_failures)
+        g7.extend(drift_failures)
         ok = report(
             "G7 (wording)",
             g7,
-            "%d tracked file(s), %d runner switch reader site(s)"
-            % (len(files), reader_sites),
+            "%d tracked file(s), %d runner switch reader site(s), "
+            "%d switch name(s) read in source"
+            % (len(files), reader_sites, switch_names),
         ) and ok
     return 0 if ok else 1
 
