@@ -716,6 +716,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_XMA_NO_AVX2", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMA_SYNC_DECODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_FILEBACKED", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_XMEM_MAPPING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_OPEN_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_XMEM_SECTION_DIR", WarmEnvCacheClass::kRuntimeOnly},
