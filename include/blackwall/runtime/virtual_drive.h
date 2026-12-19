@@ -106,8 +106,9 @@ struct PackageDriveSelection {
 };
 
 // Maps `preferred` to `target`; when the preferred letter cannot be mapped and
-// `require_preferred` is false, picks the first free letter above it (never a
-// letter already present on the host or already mapped) and maps that. When
+// `require_preferred` is false, picks the first usable letter above it (never a
+// letter already present on the host or already mapped, except that a stale
+// Blackwall mapping is reclaimed and reused) and maps that. When
 // `require_preferred` is true, a preferred letter that cannot be mapped is
 // reported unmapped so the caller can refuse to boot.
 PackageDriveSelection MapPackageDriveWithFallback(char preferred, const std::string& target,
