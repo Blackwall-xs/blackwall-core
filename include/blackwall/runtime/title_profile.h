@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "blackwall/core/config.h"
@@ -21,6 +22,14 @@ namespace blackwall {
 // version is refused with the version and the accepted range named.
 inline constexpr int kTitleProfileMinVersion = 0;
 inline constexpr int kTitleProfileVersion = 1;
+
+// Issue #860: the title profile document tag. A profile file carries the
+// integer `version` key instead of the shared `schema` string member, so the
+// tag names the version 1 document shape in docs/SCHEMAS.md section 10 and the
+// schema drift test: `version` 1 is this tag, `version` 0 (explicit or absent)
+// is the legacy unversioned shape accepted under the same key set. The tag is
+// never written to a profile file and is not a profile key.
+inline constexpr char kTitleProfileSchema[] = "blackwall.title-profile/1";
 
 // Safe per-title runtime knobs loaded from an external, user-supplied
 // `profiles/<title_id>.json` file. blackwall-core carries no bundled profiles
@@ -99,6 +108,27 @@ bool ResolveClassBSwitch(const std::optional<bool>& explicit_value,
 // absent) through kTitleProfileVersion, an unknown version is refused naming
 // it, an unknown key is refused naming the key, and a duplicate key is refused.
 Status LoadTitleProfile(const std::string& path, TitleProfile& out);
+
+// Issue #860: parses one profile JSON document through the one profile parser
+// (the parser LoadTitleProfile uses), so an offline validation and a boot read
+// the same key set and refusals. `schema_version` (optional) receives the
+// accepted schema version on success.
+Status ParseTitleProfileJson(std::string_view json, TitleProfile& out,
+                             int* schema_version);
+
+// Issue #860: validates one profile file for the offline `blackwall profile
+// validate` verb. The file is read and parsed through the one parser. Unlike
+// LoadTitleProfile, a file that cannot be opened is refused by name, because
+// the verb states whether a profile is valid before a launcher saves it.
+// `schema_version` (optional) receives the accepted schema version on success.
+Status ValidateTitleProfileFile(const std::string& path, int* schema_version);
+
+// Issue #860: the `blackwall profile validate <path>` CLI handler. `argv[0]`
+// is the `profile` command word. Prints one result line (stdout when valid,
+// stderr with the parser reason when refused, stderr with the usage on a
+// usage error) and returns 0 valid, 1 refused, 2 usage error. It calls the one
+// parser, never boots and never reads a package.
+int RunProfileValidateCli(int argc, char** argv, std::string* out, std::string* err);
 
 // Issue #777: the same load, and `loaded` is set to true only when a profile
 // file was opened and parsed; a missing file leaves the profile untouched and
