@@ -1,0 +1,10 @@
+# Doc notes for issue 16
+
+[[entry]]
+title = B6 - Full DXIL Optimizer & Mesh PSV0 Parity (Issue #16, n/rdna2-dxil-opt-full
+doc = docs/AAA_READINESS.md
+section = aaa-readiness/phase-b
+order = 11
+text <<BLACKWALL_TEXT
+- [x] **B6 \u2014 Full DXIL Optimizer & Mesh PSV0 Parity ([Issue #16](https://github.com/Blackwall-xs/blackwall-core/issues/16), `n/rdna2-dxil-opt-full`):** `dxil::BitcodeModule::Optimize()` is a fixpoint over four families of rewrite: CFG cleanup (blocks no path from the entry reaches are dropped and the phi incoming edges that named them go with them), folding (constant folding, the integer identities, the compares whose operands are equal, the selects whose arms or condition decide them and the conditional branches on a constant condition), phi cleanup (a phi with one predecessor or one distinct incoming value becomes that value) and dead-code elimination (pure instructions with no use are erased while stores, atomics, compare-exchanges, loads, every call - barriers, wave operations, resource reads, stage outputs - and terminators stay). `LiftOptions::optimize` runs it before a module is written and `InstructionCount()`/`BlockCount()` report what it removed. A mesh program's per-primitive outputs are now a signature of their own: `dx.op.storePrimitiveOutput.f32` for the parameter exports in targets 48..63, the container's `PSG1` part, the third slot of the entry's signature metadata, the third count of `dx.viewIdState`, and the PSV0 runtime info the validator compares (the declared maxima at bytes 12..16, the per-primitive vector count at byte 26, the output topology at byte 27 and the per-primitive element count at byte 30) - so a mesh container with per-vertex and per-primitive outputs validates with `dxil.dll` whole, which it did not before. The `buffer_store_dwordx2`/`x3`/`x4` store mask is one component per dword, which removes an out-of-range byte count and the dword overlap the old per-count mask wrote (`test_rdna2_dxil_opt_mesh`, `dxil.dll`-validated). *(~5% of Phase B)*
+BLACKWALL_TEXT
