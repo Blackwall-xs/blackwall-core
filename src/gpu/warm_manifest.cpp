@@ -643,6 +643,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_ROOT_BINDING_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RT_DUMP", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #751: the unbuilt-structure policy drops unbuilt ray work and
+        // changes no shader or pipeline bytes, so it is runtime only.
+        {"BLACKWALL_RT_UNBUILT_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #588: the safe-mode switch itself is resolved once at boot; the
         // cache identity is carried by the mechanism switches it publishes as
         // 0 (for example BLACKWALL_D3D12X_TRANSLATE), each classified above.
