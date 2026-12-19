@@ -5,11 +5,92 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <sstream>
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace blackwall::gpu {
 
 namespace {
+
+// Issue #766: the shared capture-state page. A shim is a DLL with its own copy
+// of this module, so the state it applies at device creation lives in one page
+// every module of the process maps, keyed by the process id. The fields are
+// plain flags under one spin lock; the reader on the crash path uses a
+// try-lock and never waits.
+struct SharedDredState {
+    volatile long lock;
+    volatile long capture_requested;
+    volatile long settings;
+    volatile long settings1;
+    volatile long auto_breadcrumbs;
+    volatile long page_fault;
+    volatile long breadcrumb_context;
+};
+
+#if defined(_WIN32)
+
+SharedDredState* SharedDredStatePage() {
+    static SharedDredState* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        // Fixed-buffer name, no heap use: the crash path can be the first
+        // caller of this page.
+        wchar_t name[64] = L"Local\\BlackwallDredState-";
+        size_t at = 0;
+        while (name[at] != L'\0') ++at;
+        unsigned long value = static_cast<unsigned long>(GetCurrentProcessId());
+        wchar_t digits[16] = {};
+        size_t digit_count = 0;
+        do {
+            digits[digit_count++] = static_cast<wchar_t>(L'0' + value % 10ul);
+            value /= 10ul;
+        } while (value != 0ul);
+        while (digit_count > 0 && at + 1 < sizeof(name) / sizeof(name[0])) {
+            name[at++] = digits[--digit_count];
+        }
+        name[at] = L'\0';
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedDredState), name);
+        if (mapping != nullptr) {
+            void* view =
+                MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedDredState));
+            if (view != nullptr) {
+                page = static_cast<SharedDredState*>(view);
+            }
+        }
+    });
+    static SharedDredState local{};
+    return page != nullptr ? page : &local;
+}
+
+void LockShared(SharedDredState& page) {
+    while (InterlockedCompareExchange(&page.lock, 1, 0) != 0) {
+        YieldProcessor();
+    }
+}
+
+bool TryLockShared(SharedDredState& page) {
+    return InterlockedCompareExchange(&page.lock, 1, 0) == 0;
+}
+
+void UnlockShared(SharedDredState& page) { InterlockedExchange(&page.lock, 0); }
+
+#else
+
+SharedDredState* SharedDredStatePage() {
+    static SharedDredState local{};
+    return &local;
+}
+
+void LockShared(SharedDredState&) {}
+bool TryLockShared(SharedDredState&) { return true; }
+void UnlockShared(SharedDredState&) {}
+
+#endif
 
 std::string Hex64(uint64_t value) {
     char text[32] = {};
@@ -139,6 +220,38 @@ bool DredEnabledFromEnvironment(const char* value) {
 bool DredEnabled() {
     static const bool enabled = DredEnabledFromEnvironment(std::getenv("BLACKWALL_DRED"));
     return enabled;
+}
+
+void PublishDredCaptureState(const DredCaptureState& state) {
+    SharedDredState& page = *SharedDredStatePage();
+    LockShared(page);
+    page.capture_requested = state.capture_requested ? 1 : 0;
+    page.settings = state.settings ? 1 : 0;
+    page.settings1 = state.settings1 ? 1 : 0;
+    page.auto_breadcrumbs = state.auto_breadcrumbs ? 1 : 0;
+    page.page_fault = state.page_fault ? 1 : 0;
+    page.breadcrumb_context = state.breadcrumb_context ? 1 : 0;
+    UnlockShared(page);
+}
+
+void ReadDredCaptureStateFixed(DredCaptureStateFixed* out) {
+    if (out == nullptr) return;
+    *out = DredCaptureStateFixed{};
+    out->armed = DredEnabled();
+    SharedDredState& page = *SharedDredStatePage();
+    if (!TryLockShared(page)) {
+        // A fault inside PublishDredCaptureState holds the lock on the faulting
+        // thread itself: report the section unreadable instead of waiting.
+        out->readable = false;
+        return;
+    }
+    out->capture_requested = page.capture_requested != 0;
+    out->settings = page.settings != 0;
+    out->settings1 = page.settings1 != 0;
+    out->auto_breadcrumbs = page.auto_breadcrumbs != 0;
+    out->page_fault = page.page_fault != 0;
+    out->breadcrumb_context = page.breadcrumb_context != 0;
+    UnlockShared(page);
 }
 
 bool DredForensics::Empty() const {
