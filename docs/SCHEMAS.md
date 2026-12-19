@@ -199,7 +199,8 @@ is skipped, and at most 16 entries are kept.
 Section 3 above is the compatibility matrix; this related-schema table is
 section 4, the playability pacing member section is section 5, the
 save evidence document section 6, the boot-report silent-fallback
-member section 7 and the diagnose boot-report member section 8. Every
+member section 7, the boot-plan section 8 and the diagnose boot-report
+member section 9. Every
 versioned schema tag emitted in the source tree has one row here: the tag,
 the producer, the reader or schema document location, and the first-member
 rule. A JSON row states the tag declared by the schema constant or literal in
@@ -218,6 +219,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.settings-catalog/1` | `blackwall settings-catalog`, `FormatSettingsCatalogJson` | [`SCHEMAS.md`](SCHEMAS.md) section 2, `SettingsCatalog::IsKnownSchemaTag` | `schema` first, then `rows`. |
 | `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py`, `build_matrix` | [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), `validate_matrix` | `schema` first, then `criteria`, `matrix`, `conflicts`. |
 | `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`. |
+| `blackwall.boot-plan/1` | `blackwall boot <package_dir> --print-plan`, `FormatBootPlanJson` | [`SCHEMAS.md`](SCHEMAS.md) section 8, [`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h) | `schema` first, then `runner_version`, `stage`, `package_root`, `title_id`, `profile`, `mode`, `safe_mode`, `safe_mode_set`, `package_drive`, `switches`, `command_line`. |
 | `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`. |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
@@ -340,7 +342,45 @@ sample is discarded` is what `blackwall diagnose` counts into its ranked
 
 ---
 
-## 8. `blackwall.diagnose/1` `boot_report` member and the bounded boot input (issue #848)
+## 8. `blackwall.boot-plan/1` (`blackwall boot --print-plan`)
+
+Emitted by `FormatBootPlanJson`
+([`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h),
+[`src/runtime/boot_plan.cpp`](../src/runtime/boot_plan.cpp)), wired to
+`blackwall boot <package_dir> --print-plan` in [`src/main.cpp`](../src/main.cpp).
+It is the headless boot plan of [`docs/LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md)
+ENV-7 (follow-up 13.7, issue #777): the runner prints one document and exits 0
+without mapping the guest image, mapping a package drive letter, reserving the
+console address space, publishing a switch or creating a window.
+
+`"schema": "blackwall.boot-plan/1"` is always the first top-level member. Every
+top-level member follows, in emitted order:
+
+| Top-level member | Type | Contents |
+| :--- | :--- | :--- |
+| `schema` | string | Always `"blackwall.boot-plan/1"`. A consumer refuses any other tag and tolerates unknown additive members. |
+| `runner_version` | string | The runner version string (`blackwall::kVersionString`). |
+| `stage` | string | The planned stage; `"play"` for `boot`. |
+| `package_root` | string | Absolute package directory given on the command line. |
+| `title_id` | string | The title id read from the package config; never a title name. |
+| `profile` | object | Resolved title profile: `source` (`"explicit"` for `--profile`, `"title-id"` for the default per-title lookup), `loaded` (bool), `path` (string, present only when `--profile` was given explicitly) and `schema_version` (number, present only when a profile file was loaded). The default lookup path is never printed. |
+| `mode` | object | The four resolved boot-mode switches: `headless`, `in_process`, `import_routing`, `tls_slot0_redirect` (booleans). |
+| `safe_mode` | bool | The resolved safe mode, with precedence explicit flag > `BLACKWALL_SAFE_MODE` > profile key `safe_mode` > off. |
+| `safe_mode_set` | array of strings | The enumerated class B switches a safe-mode run turns off, in `docs/ENV_SWITCHES.md` safe-mode set order. |
+| `package_drive` | object | `requested` (letter or empty), `available` (first free host letter above the preference from the host drive mask, or empty), `collision` (bool, `available` differs from `requested`), `require_drive` (bool) and `would_refuse` (bool, `require_drive` with a collision). Nothing is mapped. |
+| `switches` | object | The effective switches of `EffectiveBootSwitches` (`include/blackwall/runtime/boot_report.h`), same member names as the `switches` object of `blackwall.boot-report/1` section 4; `gpu_backend` is resolved without publishing `BLACKWALL_GPU_BACKEND`. |
+| `command_line` | string | The invocation reconstructed as `blackwall` plus the arguments after the program name, with arguments that carry a space or a quote quoted and inner quotes escaped with a backslash. |
+
+Any refusal keeps the runner's normal exit code 1 and error line: an unknown or
+malformed switch value, a package that cannot be inspected and a title profile
+the schema refuses (`[boot] Error: title profile rejected: ...`).
+`tests/test_boot_report.cpp` resolves a plan in process and runs the built
+runner with and without `--profile`, with an unknown switch value and with a
+malformed profile.
+
+---
+
+## 9. `blackwall.diagnose/1` `boot_report` member and the bounded boot input (issue #848)
 
 `blackwall diagnose <package_dir>` and `blackwall matrix <package_dir>` pass
 `--report` to every bounded boot they run, at `boot-report.json` beside the
