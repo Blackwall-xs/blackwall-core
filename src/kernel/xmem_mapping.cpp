@@ -155,6 +155,43 @@ void ReleasePlaceholder(uintptr_t address) {
 bool ReservePlaceholder(uintptr_t, size_t) { return false; }
 void ReleasePlaceholder(uintptr_t) {}
 
+// Issue #806: a hintless reservation has no address to honour, and the fixed
+// arena candidate can be blocked over its whole range by the host (a sanitizer
+// keeps its shadow and shadow gap mapped across much of the low address
+// space). Let the host choose a free range and align it to the requested page
+// size by trimming the over-reservation at both ends.
+bool ReserveHostChosenAligned(size_t aligned_size, uint64_t alignment, uintptr_t* out_base) {
+    if (!out_base || alignment == 0) {
+        return false;
+    }
+    if (aligned_size > std::numeric_limits<size_t>::max() - static_cast<size_t>(alignment)) {
+        return false;
+    }
+    const size_t over = aligned_size + static_cast<size_t>(alignment);
+    void* raw = mmap(nullptr, over, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        return false;
+    }
+    const uintptr_t raw_begin = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t raw_end = raw_begin + over;
+    const uintptr_t begin = AlignUpPtr(raw_begin, alignment);
+    const uintptr_t end = begin + aligned_size;
+    if (begin > raw_begin) {
+        if (munmap(reinterpret_cast<void*>(raw_begin), begin - raw_begin) != 0) {
+            (void)munmap(raw, over);
+            return false;
+        }
+    }
+    if (raw_end > end) {
+        if (munmap(reinterpret_cast<void*>(end), raw_end - end) != 0) {
+            (void)munmap(reinterpret_cast<void*>(begin), end - begin);
+            return false;
+        }
+    }
+    *out_base = begin;
+    return true;
+}
+
 #endif
 
 }  // namespace
@@ -1040,6 +1077,21 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
     TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Reserve);
 
+    auto place = [&](uintptr_t base) {
+        Region region{};
+        region.base = base;
+        region.size = aligned_size;
+        region.page_size = page_size;
+        region.exact = exact;
+        regions_[base] = region;
+        if (!hint) {
+            next_va_ = base + aligned_size;
+        }
+        *out_va = reinterpret_cast<void*>(base);
+        InvalidateHostPermissionCache();
+        return Status::Ok();
+    };
+
     for (int attempt = 0; attempt < 8; ++attempt) {
         uintptr_t base = 0;
         if (hint) {
@@ -1097,19 +1149,19 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
             continue;
         }
 
-        Region region{};
-        region.base = base;
-        region.size = aligned_size;
-        region.page_size = page_size;
-        region.exact = exact;
-        regions_[base] = region;
-        if (!hint) {
-            next_va_ = base + aligned_size;
-        }
-        *out_va = reinterpret_cast<void*>(base);
-        InvalidateHostPermissionCache();
-        return Status::Ok();
+        return place(base);
     }
+#if !defined(_WIN32)
+    // Issue #806: the fixed arena base is only a candidate. When it is blocked
+    // for the whole retry window (a sanitizer shadow, for example), a hintless
+    // reservation still has to succeed at an address the host accepts.
+    if (!hint) {
+        uintptr_t base = 0;
+        if (ReserveHostChosenAligned(aligned_size, alignment, &base)) {
+            return place(base);
+        }
+    }
+#endif
     return Status::Error(StatusCode::OutOfMemory, "Could not reserve an identity range");
 }
 
