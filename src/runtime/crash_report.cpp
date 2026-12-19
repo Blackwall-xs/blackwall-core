@@ -1152,9 +1152,7 @@ size_t FormatCrashReportFixed(const char* context, const void* exception_pointer
     std::string text = "[Blackwall][crash] ";
     text += (context != nullptr && context[0] != '\0') ? context : "unhandled exception";
     (void)exception_pointers;
-    text += "
-  (no exception structures on this host)
-";
+    text += "\n  (no exception structures on this host)\n";
     text += FormatBootTrace();
     text += FormatGlobalImpactSummaryNonBlocking(8);
     const size_t length = text.size() < capacity - 1 ? text.size() : capacity - 1;
