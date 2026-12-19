@@ -443,6 +443,124 @@ void ResetStructuralValidationCounters() {
     g_structural_refused.store(0, std::memory_order_relaxed);
 }
 
+// Issue #644: what the process's RDNA 2 driver hazard gates have done.
+std::atomic<uint64_t> g_hazard_compare_lists{0};
+std::atomic<uint64_t> g_hazard_discard_exits{0};
+std::atomic<uint64_t> g_hazard_count_tests{0};
+std::atomic<uint64_t> g_hazard_wave_reads{0};
+
+const char* HazardGateName(HazardGate gate) noexcept {
+    switch (gate) {
+        case HazardGate::kCompareListSeparate: return "compare-list";
+        case HazardGate::kDiscardExitBlock: return "discards";
+        case HazardGate::kCountTestFold: return "count-fold";
+        case HazardGate::kWaveReadMask: return "read-mask";
+        case HazardGate::kNone: return "none";
+    }
+    return "none";
+}
+
+namespace {
+
+bool HazardGateTokenEquals(const std::string& token, const char* word) {
+    size_t i = 0;
+    for (; i < token.size() && word[i] != '\0'; ++i) {
+        char a = token[i];
+        char b = word[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return i == token.size() && word[i] == '\0';
+}
+
+}  // namespace
+
+uint32_t ResolveHazardGates(const char* env_value, bool* out_unparseable) noexcept {
+    if (out_unparseable != nullptr) *out_unparseable = false;
+    if (env_value == nullptr) return 0u;
+    const std::string value(env_value);
+    if (value.empty()) return 0u;
+    if (HazardGateTokenEquals(value, "off") || value == "0" ||
+        HazardGateTokenEquals(value, "false") || HazardGateTokenEquals(value, "no")) {
+        return 0u;
+    }
+    if (HazardGateTokenEquals(value, "all")) return kAllHazardGates;
+    uint32_t gates = 0u;
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t end = value.find_first_of(",+", start);
+        if (end == std::string::npos) end = value.size();
+        std::string token = value.substr(start, end - start);
+        while (!token.empty() && (token.front() == ' ' || token.front() == '\t')) {
+            token.erase(token.begin());
+        }
+        while (!token.empty() && (token.back() == ' ' || token.back() == '\t')) {
+            token.pop_back();
+        }
+        if (token.empty()) {
+            if (out_unparseable != nullptr) *out_unparseable = true;
+        } else if (HazardGateTokenEquals(token, "compare") ||
+                   HazardGateTokenEquals(token, "compare-list")) {
+            gates |= static_cast<uint32_t>(HazardGate::kCompareListSeparate);
+        } else if (HazardGateTokenEquals(token, "discard") ||
+                   HazardGateTokenEquals(token, "discards")) {
+            gates |= static_cast<uint32_t>(HazardGate::kDiscardExitBlock);
+        } else if (HazardGateTokenEquals(token, "count") ||
+                   HazardGateTokenEquals(token, "count-fold")) {
+            gates |= static_cast<uint32_t>(HazardGate::kCountTestFold);
+        } else if (HazardGateTokenEquals(token, "mask") ||
+                   HazardGateTokenEquals(token, "read-mask")) {
+            gates |= static_cast<uint32_t>(HazardGate::kWaveReadMask);
+        } else {
+            if (out_unparseable != nullptr) *out_unparseable = true;
+        }
+        if (end == value.size()) break;
+        start = end + 1;
+    }
+    return gates;
+}
+
+uint32_t ActiveHazardGates() noexcept {
+    return ResolveHazardGates(std::getenv(kHazardGatesEnv));
+}
+
+HazardGateCounters GetHazardGateCounters() {
+    HazardGateCounters counters;
+    counters.compare_lists_separated = g_hazard_compare_lists.load(std::memory_order_relaxed);
+    counters.discard_exits_unified = g_hazard_discard_exits.load(std::memory_order_relaxed);
+    counters.count_tests_folded = g_hazard_count_tests.load(std::memory_order_relaxed);
+    counters.wave_reads_masked = g_hazard_wave_reads.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void ResetHazardGateCounters() {
+    g_hazard_compare_lists.store(0, std::memory_order_relaxed);
+    g_hazard_discard_exits.store(0, std::memory_order_relaxed);
+    g_hazard_count_tests.store(0, std::memory_order_relaxed);
+    g_hazard_wave_reads.store(0, std::memory_order_relaxed);
+}
+
+void AddHazardGateCount(HazardGate gate, uint64_t count) noexcept {
+    if (count == 0) return;
+    switch (gate) {
+        case HazardGate::kCompareListSeparate:
+            g_hazard_compare_lists.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kDiscardExitBlock:
+            g_hazard_discard_exits.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kCountTestFold:
+            g_hazard_count_tests.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kWaveReadMask:
+            g_hazard_wave_reads.fetch_add(count, std::memory_order_relaxed);
+            break;
+        case HazardGate::kNone:
+            break;
+    }
+}
+
 Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModuleInfo& out_info) {
     out_info = ShaderModuleInfo{};
     out_info.byte_size = static_cast<uint32_t>(bytecode.size());
@@ -1218,6 +1336,11 @@ Status TranslateXboxShaderToPc(
                 static_cast<rdna2::LiftOptions::PixelHeapIndex>(host_defaults.pixel_lane);
             options.host_device_class_tag = host_defaults.device_class_tag;
         }
+        // Issue #644: the RDNA 2 driver hazard gates, read fresh on every
+        // translation. Each gate is off by default until a run measures it, and
+        // the mask is folded into the lift key, so a cached module lifted under
+        // one gate set is never answered for another.
+        options.hazard_gates = ActiveHazardGates();
         // Stage F65: an Intel Xe-HPG or Xe2 driver reads a group-shared store
         // another wave wrote only after the module orders the group-shared
         // memory itself, so the lifted modules of a run on an Arc board fence
@@ -1293,6 +1416,12 @@ Status TranslateXboxShaderToPc(
                                         out_result.unsupported_opcodes, opcode_policy);
         }
         out_result.uses_spill_arena = report.uses_spill_arena;
+        // Issue #644: what the RDNA 2 driver hazard gates did to this module,
+        // counted once per cold translation beside the other shader counters.
+        // The compare-list gate counts at the shim's execute call site instead.
+        AddHazardGateCount(HazardGate::kDiscardExitBlock, report.pixel_discard_exits);
+        AddHazardGateCount(HazardGate::kCountTestFold, report.count_test_edges_folded);
+        AddHazardGateCount(HazardGate::kWaveReadMask, report.wave_lane_reads_masked);
         out_result.translated_hash =
             HashShaderBytes(out_result.pc_bytecode.data(), out_result.pc_bytecode.size());
         return validate_translated_module();

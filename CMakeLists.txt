@@ -187,6 +187,7 @@ add_library(blackwall_core STATIC
     src/gpu/present_recovery.cpp
     src/gpu/frame_gen_hooks.cpp
     src/gpu/submission_split.cpp
+    src/gpu/execute_hazards.cpp
     src/gpu/fence_wait.cpp
     src/gpu/xg_layout.cpp
     src/io/bcpack.cpp
@@ -1669,6 +1670,13 @@ blackwall_enable_warnings(test_i532_warm_manifest)
 # validation half skips when the validator is absent, as the cpu rule allows.
 blackwall_add_test(test_i564_unsupported_opcode_policy tests/test_i564_unsupported_opcode_policy.cpp)
 blackwall_enable_warnings(test_i564_unsupported_opcode_policy)
+# i644: the RDNA 2 driver hazard gates - the switch and its lift key fold, the
+# compare-list separation plan at the shim's execute call, the pixel discard
+# unification, the AMD-only repeated-count test fold and the wave-lane read
+# mask rule. Device-free; the dxil.dll validation half skips when the validator
+# is absent, as the cpu rule allows.
+blackwall_add_test(test_i644_hazard_gates tests/test_i644_hazard_gates.cpp)
+blackwall_enable_warnings(test_i644_hazard_gates)
 # i584: the warm cache coverage report (schema blackwall.warm-cache-coverage/1),
 # computed from a verified warm manifest: recorded/hit/miss/corrupt states, blob
 # bytes and coverage pct, tolerating missing or corrupt blobs without aborting.
@@ -2145,6 +2153,7 @@ set_tests_properties(
     test_i585_translator_cache_retirement
     test_playability_verifier
     test_i564_unsupported_opcode_policy
+    test_i644_hazard_gates
     test_mesh_shader_emulate
     test_i356_offline_validation
     test_i347_structural_validators

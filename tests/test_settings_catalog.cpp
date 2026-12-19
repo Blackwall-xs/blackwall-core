@@ -415,6 +415,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_PSO_RESIDENT_MAX", "uint"},
     {"BLACKWALL_RASTER_DUMP", "path"},
     {"BLACKWALL_RDNA2_CLASS", "enum"},
+    {"BLACKWALL_RDNA2_HAZARD_GATES", "enum"},
     {"BLACKWALL_REAL_TITLE", "bool"},
     {"BLACKWALL_RESERVED_CORES", "uint"},
     {"BLACKWALL_RESIDENCY_HEARTBEAT", "bool"},

@@ -635,6 +635,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PSO_RESIDENT_MAX", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RASTER_DUMP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RDNA2_CLASS", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #644: the RDNA 2 driver hazard gates are folded into the lift
+        // key, so changing the gate set invalidates cached translations.
+        {"BLACKWALL_RDNA2_HAZARD_GATES", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_REAL_TITLE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESERVED_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT", WarmEnvCacheClass::kRuntimeOnly},
