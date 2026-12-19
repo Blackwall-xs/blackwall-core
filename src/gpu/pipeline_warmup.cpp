@@ -41,9 +41,10 @@ bool ReadBlob(const std::filesystem::path& path, std::vector<uint8_t>& out) {
 
 std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
     const std::string& book_directory,
-    PipelineWorkerPool& pool,
+    const PipelineWorkerPool& known_bad,
     const std::function<Status(const PipelineBookEntry&)>& compile,
-    const PreloadMemoryFacts& memory_facts) {
+    const PreloadMemoryFacts& memory_facts,
+    uint32_t workers) {
     // Issue #576: the in-run preload reads the same ceiling switches the
     // offline warm-up does, so a boot and an offline warm-up stop at the same
     // place on the same machine.
@@ -56,7 +57,7 @@ std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
     const std::filesystem::path directory(book_directory);
     const std::vector<PipelineBookEntry> book =
         ReadPipelineBook((directory / std::string(kPipelineBookFileName)).string());
-    return PipelinePreloadRun::Start(book, pool, compile, &ceiling);
+    return PipelinePreloadRun::Start(book, known_bad, compile, &ceiling, {}, workers);
 }
 
 WarmupSummary WarmPipelineBook(const WarmupOptions& options) {

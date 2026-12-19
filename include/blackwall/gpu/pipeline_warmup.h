@@ -95,15 +95,17 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options);
 // Issue #576: starts the in-run preload of the recorded pipeline book. Reads
 // the book in `book_directory` (`pipeline-book.jsonl`), builds the warm-start
 // preload ceiling from the published card-tenths and RAM-floor switches and
-// `memory_facts`, and submits the states the ceiling admits to `pool` through
-// `PlanPipelinePreload` and `PipelinePreloadRun::Start`. It never waits for a
-// worker and never compiles anything itself: `compile` is the caller's sink
-// and runs on the pool's workers. A directory with no book is an empty run and
-// not an error. The returned run is never null.
+// `memory_facts`, reads the bad set of `known_bad` without writing to it, and
+// submits the states the ceiling admits to the run's own preload pool (of
+// `workers` threads) through `PlanPipelinePreload` and `PipelinePreloadRun::Start`.
+// It never waits for a worker and never compiles anything itself: `compile` is
+// the caller's sink and runs on the preload pool's workers. A directory with no
+// book is an empty run and not an error. The returned run is never null.
 std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
     const std::string& book_directory,
-    PipelineWorkerPool& pool,
+    const PipelineWorkerPool& known_bad,
     const std::function<Status(const PipelineBookEntry&)>& compile,
-    const PreloadMemoryFacts& memory_facts);
+    const PreloadMemoryFacts& memory_facts,
+    uint32_t workers = kDefaultPipelineWorkers);
 
 }  // namespace blackwall::gpu

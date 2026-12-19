@@ -342,12 +342,17 @@ public:
     // WarmCacheIdentity() unless faulted_identity is non-zero. Every loaded key
     // joins the bad set before the first compile; every key that becomes bad
     // afterwards is appended and the file replaced atomically.
+    // Issue #576: `faulted_store_enabled = false` keeps the pool away from the
+    // persistent faulted store entirely (no load, no append). The preload runs
+    // its own pool this way so a failed preload lift is never written into the
+    // list the frame's pools share.
     explicit PipelineWorkerPool(uint32_t workers = kDefaultPipelineWorkers,
                                 uint32_t wait_ms = kDefaultPipelineWaitMs,
                                 uint64_t slow_micros = kDefaultSlowPipelineMicros,
                                 uint32_t bad_strikes = kDefaultBadPipelineStrikes,
                                 const std::string& faulted_directory = std::string(),
-                                uint64_t faulted_identity = 0);
+                                uint64_t faulted_identity = 0,
+                                bool faulted_store_enabled = true);
     ~PipelineWorkerPool();
 
     PipelineWorkerPool(const PipelineWorkerPool&) = delete;
@@ -542,10 +547,18 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
 // pipeline states otherwise pays for their lifting on the frame critical path.
 // The preload plans the recorded states, admits them through the same
 // warm-start preload ceiling the offline warm-up uses, and submits each
-// admitted state to the pipeline worker pool so the lifting runs on the pool's
+// admitted state to a preload worker pool of its own so the lifting runs on
 // workers instead of the title's thread. The device's lifted-DXIL cache is
 // where the preload leaves the module, so the frame's creation of the same
 // state is answered from the cache and the lift is not paid a second time.
+//
+// The preload has its own key space: its pool is separate from every pool the
+// frame compiles on, and the pool the caller passes is read for its bad set
+// only. A preload that succeeds or fails can therefore neither answer a
+// frame's pooled compile, push it onto the title thread, nor mark a frame key
+// bad or append it to the faulted store. Each run lifts into the cache its
+// caller names, so a second device (or guest device) fills its own cache
+// instead of counting another device's work as its own.
 //
 // Nothing here reads a title. The switch and its book directory are the
 // caller's: with the switch off the caller never calls in, so device creation
@@ -582,16 +595,17 @@ struct PipelinePreloadPlan {
     std::vector<PipelineBookEntry> admitted;
 };
 
-// Plans `book` against `pool` and `ceiling` and runs no compile. A duplicate
-// key is planned once; a key the pool already remembers as bad is refused; an
-// entry that names no recorded blob is refused; a key the pool already built
-// in this process counts as preloaded and is not submitted again; `cancelled`
-// is polled before every state and stops the plan when it answers true, with
-// each remaining state counted cancelled; and every remaining state is
-// admitted through `ceiling`, where the first refusal defers that state and
-// every later one to on-demand loading.
+// Plans `book` against `known_bad` (read only) and `ceiling` and runs no
+// compile. A duplicate key is planned once; a key `known_bad` already
+// remembers as bad is refused; an entry that names no recorded blob is
+// refused; `cancelled` is polled before every state and stops the plan when
+// it answers true, with each remaining state counted cancelled; and every
+// remaining state is admitted through `ceiling`, where the first refusal
+// defers that state and every later one to on-demand loading. No state is
+// skipped because another pool or another device already built it: every
+// device lifts into its own cache.
 PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
-                                        PipelineWorkerPool& pool,
+                                        const PipelineWorkerPool& known_bad,
                                         WarmStartPreloadCeiling* ceiling,
                                         const std::function<bool()>& cancelled = {});
 
@@ -604,23 +618,34 @@ class PipelinePreloadRun {
 public:
     PipelinePreloadRun() = default;
 
-    // Plans `book` and submits each admitted state to `pool`. `compile` runs on
-    // a worker thread, once per submitted key; a failed compile is refused and
-    // remembered by the pool. `compile` must outlive the submitted work.
+    // Plans `book` against `known_bad` (read only) and submits each admitted
+    // state to a preload pool this run owns, separate from every frame pool and
+    // with the faulted store disabled. `compile` runs on a worker thread, once
+    // per submitted key; a failed compile is refused and remembered by the
+    // preload pool only, never by `known_bad` and never in the faulted store.
+    // `compile` must outlive the submitted work. The run owns the pool, so
+    // destroying the run waits for every submitted lift.
     static std::shared_ptr<PipelinePreloadRun> Start(
         const std::vector<PipelineBookEntry>& book,
-        PipelineWorkerPool& pool,
+        const PipelineWorkerPool& known_bad,
         const std::function<Status(const PipelineBookEntry&)>& compile,
         WarmStartPreloadCeiling* ceiling = nullptr,
-        const std::function<bool()>& cancelled = {});
+        const std::function<bool()>& cancelled = {},
+        uint32_t workers = kDefaultPipelineWorkers);
 
-    // Stops the plan at the next state it has not admitted yet. States already
-    // submitted stay with the pool; nothing is taken back.
+    // Stops the plan at the next state it has not admitted yet; the plan is
+    // built synchronously inside Start, so after Start returns this latches the
+    // request without stopping any submitted lift. States already submitted
+    // stay with the pool; nothing is taken back.
     void Cancel();
     bool cancelled() const;
 
     // The plan and submission counts plus the live completion counts.
     PipelinePreloadStats Stats() const;
+
+    // Waits for every lift this run submitted. Every device that owns a run
+    // waits on it before tearing down the lift cache the sink writes into.
+    void Wait();
 
 private:
     struct Impl;

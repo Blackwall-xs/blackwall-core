@@ -20,6 +20,13 @@
 //      cache (one cache hit, the miss count still one), so no state compiles
 //      twice.
 //   5. The synthetic frame dispatches the state and reads the result back clean.
+//   6. A second synthetic device fills its own lift cache (issue #576 fix round 1
+//      B3): its own preload counters and its own lift cache miss are reported,
+//      and the first device's counters do not move.
+//   7. The real-title COM proxy device preloads the same book entry and the COM
+//      compute PSO path answers from the proxy's own lift cache with no second
+//      lift (issue #576 fix round 1 B2), because both surfaces key the lift by
+//      the same contract digest.
 
 #include "sx_check.h"
 
@@ -124,19 +131,12 @@ std::vector<uint8_t> BuildFspxContainer(const NativeProgram& program) {
     return out;
 }
 
-// The digest the shim records as a root signature's blob digest in the book:
-// FNV-1a with the 19-digit offset basis the shim's cache digests use. The
-// book records this value as the entry's root_signature_digest, and the frame
-// path hands the same value to the lift as its contract digest.
-uint64_t ShimCacheDigest(const void* data, size_t size) {
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    uint64_t h = 1469598103934665603ull;
-    if (bytes == nullptr) return h;
-    for (size_t i = 0; i < size; ++i) {
-        h ^= bytes[i];
-        h *= 1099511628211ull;
-    }
-    return h;
+// Calls one slot of a COM device proxy's vtable (the guest/real-title path).
+template <typename... Args>
+intptr_t CallProxy(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
 }
 
 bool WriteBlob(const std::string& path, const std::vector<uint8_t>& bytes) {
@@ -154,11 +154,32 @@ bool WaitForPreload(uint64_t device, D3D12XBOX_PIPELINE_CACHE_STATS* out) {
     while (std::chrono::steady_clock::now() < deadline) {
         D3D12XBOX_PIPELINE_CACHE_STATS stats{};
         if (D3D12XboxGetPipelineCacheStats(device, &stats) != 0) return false;
-        const bool submitted_done = stats.PsoPreloadSubmitted > 0u &&
-                                    stats.PsoPreloaded + stats.PsoPreloadRefused >=
-                                        stats.PsoPreloadSubmitted;
+        // Plan refusals (a book record with no blob, a shader lift record) count
+        // in PsoPreloadRefused too, so the wait watches the submitted lifts
+        // themselves: every admitted and submitted state is preloaded once the
+        // workers finish. A deferred or cancelled plan ends the wait as well.
+        const bool submitted_done =
+            stats.PsoPreloadSubmitted > 0u && stats.PsoPreloaded >= stats.PsoPreloadSubmitted;
         if (submitted_done || stats.PsoPreloadDeferred > 0u || stats.PsoPreloadCancelled > 0u) {
             *out = stats;
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    return false;
+}
+
+// Waits, bounded, for the COM device proxy's device-creation preload to lift
+// the recorded module into the proxy's own lift cache.
+bool WaitForProxyPreload(void* device, uint64_t* out_hits, uint64_t* out_misses) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (std::chrono::steady_clock::now() < deadline) {
+        uint64_t hits = 0;
+        uint64_t misses = 0;
+        if (BlackwallGetProxyLiftCacheStats(device, &hits, &misses) != 0) return false;
+        if (misses >= 1u) {
+            *out_hits = hits;
+            *out_misses = misses;
             return true;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -211,8 +232,13 @@ int main() {
     SX_REQUIRE(SUCCEEDED(D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1,
                                                      &rs_blob, &rs_errors)) &&
                rs_blob != nullptr);
+    // The one contract digest both root signature surfaces (handle and COM
+    // proxy) and the book record use: HashShaderBytes over the serialized bytes.
+    std::vector<uint8_t> rs_blob_bytes(
+        static_cast<const uint8_t*>(rs_blob->GetBufferPointer()),
+        static_cast<const uint8_t*>(rs_blob->GetBufferPointer()) + rs_blob->GetBufferSize());
     const uint64_t root_signature_digest =
-        ShimCacheDigest(rs_blob->GetBufferPointer(), rs_blob->GetBufferSize());
+        blackwall::HashShaderBytes(rs_blob_bytes.data(), rs_blob_bytes.size());
     rs_blob->Release();
     if (rs_errors) rs_errors->Release();
 
@@ -339,8 +365,76 @@ int main() {
                                            skipped_parts);
     }
 
+    // Issue #576 fix round 1 (B3): a second synthetic device fills its own lift
+    // cache. Its own counters report the preload, its own lift cache shows the
+    // one lift miss, and the first device's counters do not move.
+    {
+        D3D12XBOX_PIPELINE_CACHE_STATS stats2{};
+        uint64_t device2 = 0;
+        SX_REQUIRE(D3D12XboxCreateSyntheticDevice(&params, &device2) == 0 && device2 != 0);
+        SX_REQUIRE(WaitForPreload(device2, &stats2));
+        // The book also carries the shader lifts the first device recorded into
+        // it (kind "shader", no blob, refused by the plan); the recorded state
+        // is still admitted, submitted and lifted into this device's own cache.
+        SX_REQUIRE(stats2.PsoPreloadEntries >= 1u);
+        SX_REQUIRE(stats2.PsoPreloadAdmitted == 1u);
+        SX_REQUIRE(stats2.PsoPreloadSubmitted == 1u);
+        SX_REQUIRE(stats2.PsoPreloaded == 1u);
+        SX_REQUIRE(stats2.PsoPreloadDeferred == 0u);
+        SX_REQUIRE(stats2.LiftCacheMisses == 1u);
+        SX_REQUIRE(stats2.LiftCacheHits == 0u);
+        SX_REQUIRE(stats2.CacheMisses == 0u);
+        D3D12XBOX_PIPELINE_CACHE_STATS first_again{};
+        SX_REQUIRE(D3D12XboxGetPipelineCacheStats(device, &first_again) == 0);
+        SX_REQUIRE(first_again.PsoPreloaded == 1u);
+        SX_REQUIRE(first_again.LiftCacheMisses == 1u);
+        SX_REQUIRE(D3D12XboxDestroyDevice(device2) == 0);
+    }
+
     if (pso != 0) SX_REQUIRE(D3D12XboxDestroyPipelineState(device, pso) == 0);
     SX_REQUIRE(D3D12XboxDestroyRootSignature(device, root_signature) == 0);
     SX_REQUIRE(D3D12XboxDestroyDevice(device) == 0);
+
+    // Issue #576 fix round 1 (B2): the real-title COM proxy device preloads the
+    // recorded book entry into the proxy's own lift cache under the same
+    // contract digest the COM PSO paths use, so the COM compute PSO creation
+    // answers from that cache and lifts nothing a second time.
+    {
+        SX_REQUIRE(_putenv_s("BLACKWALL_REAL_TITLE", "1") == 0);
+        D3D12XBOX_CREATE_DEVICE_PARAMETERS com_params{};
+        com_params.Version = 0x20001u;
+        com_params.PreferWarp = 1;
+        const IID device_iid = __uuidof(ID3D12Device);
+        void* proxy = nullptr;
+        SX_REQUIRE(D3D12XboxCreateDevice(nullptr, &com_params, &device_iid, &proxy) >= 0 &&
+                   proxy != nullptr);
+        uint64_t proxy_hits = 0;
+        uint64_t proxy_misses = 0;
+        SX_REQUIRE(WaitForProxyPreload(proxy, &proxy_hits, &proxy_misses));
+        SX_REQUIRE(proxy_misses == 1u);
+        SX_REQUIRE(proxy_hits == 0u);
+        // The COM CreateRootSignature over the very blob the book recorded the
+        // digest of: ProxyCreateRootSignature keys it with HashShaderBytes.
+        void* rs_proxy = nullptr;
+        SX_REQUIRE(CallProxy(proxy, 16, uintptr_t{0}, rs_blob_bytes.data(),
+                             rs_blob_bytes.size(), static_cast<void*>(nullptr),
+                             &rs_proxy) == 0 &&
+                   rs_proxy != nullptr);
+        D3D12_COMPUTE_PIPELINE_STATE_DESC com_compute{};
+        com_compute.pRootSignature = static_cast<ID3D12RootSignature*>(rs_proxy);
+        com_compute.CS = {container.data(), container.size()};
+        void* pso_proxy = nullptr;
+        // The build may be refused by a narrow-wave host like the handle path
+        // above; the lift is answered from the cache before any driver compile,
+        // which is what this phase asserts.
+        (void)CallProxy(proxy, 11, &com_compute, static_cast<void*>(nullptr), &pso_proxy);
+        SX_REQUIRE(BlackwallGetProxyLiftCacheStats(proxy, &proxy_hits, &proxy_misses) == 0);
+        SX_REQUIRE(proxy_hits >= 1u);
+        SX_REQUIRE(proxy_misses == 1u);
+        if (pso_proxy != nullptr) CallProxy(pso_proxy, 2);
+        CallProxy(rs_proxy, 2);
+        CallProxy(proxy, 2);
+        SX_REQUIRE(_putenv_s("BLACKWALL_REAL_TITLE", "0") == 0);
+    }
     return 0;
 }

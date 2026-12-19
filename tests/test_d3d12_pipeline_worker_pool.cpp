@@ -915,7 +915,7 @@ void ThePreloadPlansAdmissionAndRefusal() {
         },
         &ceiling);
     SX_REQUIRE(run != nullptr);
-    pool.Drain();
+    run->Wait();
     const PipelinePreloadStats stats = run->Stats();
     SX_REQUIRE(stats.entries == 9u);
     SX_REQUIRE(stats.unique == 8u);
@@ -934,35 +934,37 @@ void ThePreloadPlansAdmissionAndRefusal() {
     SX_REQUIRE(stats.stop == PreloadStopReason::kCardBudget);
     // The duplicate record never reached the sink, so four calls for eight keys.
     SX_REQUIRE(compiled.load() == 4);
-    SX_REQUIRE(pool.IsBad(0x7104ull));
+    // Issue #576 fix round 1 (B1): the preload runs in its own key space. The
+    // frame pool the plan read for its bad set neither built the keys nor
+    // remembers the failed lift as bad.
+    SX_REQUIRE(!pool.IsDone(0x7101ull));
+    SX_REQUIRE(!pool.IsBad(0x7104ull));
 
-    // A second run over the same book with a ceiling that admits nothing
-    // compiles nothing: the three built keys are already done, the failed and
-    // bad keys are refused before the sink, and the remaining states are left
-    // deferred by the ceiling.
+    // Issue #576 fix round 1 (B3): a second run fills the cache it was started
+    // for, so it submits the same states again instead of counting the first
+    // run's work as its own.
     compiled.store(0);
-    PreloadMemoryFacts tight;
-    tight.card_budget_bytes = 1000u;
-    tight.card_used_bytes = 999u;  // the card budget refuses every new state
-    tight.free_physical_ram_bytes = 8 * gib;
-    tight.commit_headroom_bytes = 8 * gib;
-    WarmStartPreloadCeiling second_ceiling(limits, tight);
+    WarmStartPreloadCeiling second_ceiling(limits, facts);
     auto second = PipelinePreloadRun::Start(
         book, pool,
-        [&compiled](const PipelineBookEntry&) -> Status {
+        [&compiled](const PipelineBookEntry& entry) -> Status {
             compiled.fetch_add(1);
+            if (entry.key == 0x7104ull) {
+                return Status::Error(StatusCode::ShaderError, "synthetic lift failure");
+            }
             return Status::Ok();
         },
         &second_ceiling);
-    pool.Drain();
+    second->Wait();
     const PipelinePreloadStats again = second->Stats();
     SX_REQUIRE(again.unique == 8u);
+    SX_REQUIRE(again.admitted == 4u);
+    SX_REQUIRE(again.submitted == 4u);
     SX_REQUIRE(again.preloaded == 3u);
     SX_REQUIRE(again.refused == 3u);
     SX_REQUIRE(again.deferred == 2u);
-    SX_REQUIRE(again.submitted == 0u);
     SX_REQUIRE(again.stop == PreloadStopReason::kCardBudget);
-    SX_REQUIRE(compiled.load() == 0);
+    SX_REQUIRE(compiled.load() == 4);
 }
 
 // Issue #576: a cancellation request stops admission at the next state; the
@@ -989,7 +991,7 @@ void ThePreloadCancelsBeforeAdmission() {
             return Status::Ok();
         },
         nullptr, [&polls]() { return polls.fetch_add(1) > 0; });
-    pool.Drain();
+    run->Wait();
     const PipelinePreloadStats stats = run->Stats();
     SX_REQUIRE(stats.unique == 5u);
     SX_REQUIRE(stats.admitted == 1u);
@@ -1027,12 +1029,84 @@ void TheBookPreloadHandlesAMissingBook() {
         },
         PreloadMemoryFacts{});
     SX_REQUIRE(run != nullptr);
-    pool.Drain();
+    run->Wait();
     const PipelinePreloadStats stats = run->Stats();
     SX_REQUIRE(stats.entries == 0u);
     SX_REQUIRE(stats.unique == 0u);
     SX_REQUIRE(stats.preloaded == 0u);
     SX_REQUIRE(compiled.load() == 0);
+}
+
+// Issue #576 fix round 1 (B1): the preload rides a pool of its own, so a
+// successful preload never answers the frame pool's compile for the same key
+// (which would push the frame compile onto the title thread) and a failed
+// preload never marks the key bad in the frame pool (which would make the
+// frame's own creation fail without compiling). The frame's pooled flow for
+// the key still builds the state on a worker, after both a successful and a
+// failed preload of the same key.
+void ThePreloadKeepsFramePoolKeysSeparate() {
+    PipelineWorkerPool frame(2, 1000);
+    auto make_entry = [](uint64_t key) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = 64u;
+        entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x1111ull);
+        return entry;
+    };
+
+    // 1. A preload of key A succeeds in the preload pool.
+    std::vector<PipelineBookEntry> book_a{make_entry(0x8101ull)};
+    std::atomic<int> preload_compiles{0};
+    auto ok_run = PipelinePreloadRun::Start(
+        book_a, frame,
+        [&preload_compiles](const PipelineBookEntry&) -> Status {
+            preload_compiles.fetch_add(1);
+            return Status::Ok();
+        });
+    ok_run->Wait();
+    SX_REQUIRE(preload_compiles.load() == 1);
+    SX_REQUIRE(ok_run->Stats().preloaded == 1u);
+    // The frame pool sees nothing of it: not done, not bad.
+    SX_REQUIRE(!frame.IsDone(0x8101ull));
+    SX_REQUIRE(!frame.IsBad(0x8101ull));
+    // The frame's own pooled compile for key A is accepted, runs on the frame
+    // pool and answers ready with its own result, so it is not pushed onto the
+    // calling thread by the preload.
+    std::atomic<int> frame_compiles{0};
+    SX_REQUIRE(frame.Submit(0x8101ull, [&frame_compiles]() -> Status {
+        frame_compiles.fetch_add(1);
+        return Status::Ok();
+    }));
+    const PipelineAwaitResult ready_a = frame.Await(0x8101ull);
+    SX_REQUIRE(ready_a.outcome == PipelineWait::kReady);
+    SX_REQUIRE(frame_compiles.load() == 1);
+    SX_REQUIRE(frame.IsDone(0x8101ull));
+    SX_REQUIRE(!frame.IsBad(0x8101ull));
+
+    // 2. A preload of key B fails in the preload pool.
+    std::vector<PipelineBookEntry> book_b{make_entry(0x8102ull)};
+    auto failed_run = PipelinePreloadRun::Start(
+        book_b, frame,
+        [](const PipelineBookEntry&) -> Status {
+            return Status::Error(StatusCode::ShaderError, "synthetic lift failure");
+        });
+    failed_run->Wait();
+    SX_REQUIRE(failed_run->Stats().refused == 1u);
+    SX_REQUIRE(failed_run->Stats().preloaded == 0u);
+    // The failed preload leaves the frame pool clean, so the frame's own
+    // pooled compile for key B still runs and succeeds.
+    SX_REQUIRE(!frame.IsBad(0x8102ull));
+    SX_REQUIRE(!frame.IsDone(0x8102ull));
+    SX_REQUIRE(frame.Submit(0x8102ull, [&frame_compiles]() -> Status {
+        frame_compiles.fetch_add(1);
+        return Status::Ok();
+    }));
+    const PipelineAwaitResult ready_b = frame.Await(0x8102ull);
+    SX_REQUIRE(ready_b.outcome == PipelineWait::kReady);
+    SX_REQUIRE(frame_compiles.load() == 2);
+    SX_REQUIRE(frame.IsDone(0x8102ull));
+    SX_REQUIRE(!frame.IsBad(0x8102ull));
 }
 
 }  // namespace
@@ -1064,6 +1138,7 @@ int main() {
     ThePreloadPlansAdmissionAndRefusal();
     ThePreloadCancelsBeforeAdmission();
     TheBookPreloadHandlesAMissingBook();
+    ThePreloadKeepsFramePoolKeysSeparate();
     std::cout << "[test_d3d12_pipeline_worker_pool] all checks passed\n";
     return 0;
 }

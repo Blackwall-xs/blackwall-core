@@ -276,6 +276,13 @@ BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device);
 // one behind unreleased. The reset lets a test start from a known count.
 BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount();
 BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount();
+// Issue #576: the lift cache hit and miss counts of a COM device proxy (the
+// real-title device or a guest device). Returns 0 and writes the counts, or -1
+// for a pointer that is not a device proxy this shim made.
+BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
+    void* xbox_device,
+    uint64_t* out_hits,
+    uint64_t* out_misses);
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateSyntheticDevice(
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params,
     uint64_t* out_device_handle);

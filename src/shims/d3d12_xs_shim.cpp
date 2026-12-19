@@ -304,6 +304,12 @@ struct RootSignatureEntry {
     // build the same signature reach the same library entry while nothing about
     // the handle the signature is known by in this session does.
     uint64_t blob_digest = 0;
+    // Issue #576: the lift contract digest of the same serialized signature,
+    // hashed with HashShaderBytes. It is the one contract digest the handle lift
+    // paths, the pipeline book record and the preload use, and the same function
+    // the COM proxy root signature surface keys its lifts with (F46), so a
+    // module preloaded from the book is answered on both surfaces.
+    uint64_t lift_contract_digest = 0;
     // Set when the signature came from D3D12XboxCreateBindlessRootSignature: the
     // console's own slot order is kept, so `remap[i]` is the host slot of the
     // console's parameter `i`, and `bindings[i]` is what it is bound to.
@@ -875,6 +881,11 @@ uint32_t ShimPsoResidentCeiling();
 struct D3D12XsDeviceState {
     std::unique_ptr<blackwall::D3D12Backend> backend;
     std::unique_ptr<blackwall::VulkanBackend> vk_backend;
+    // Issue #576: this device's in-run preload of the recorded pipeline book.
+    // Declared after the backends so it is destroyed first, waiting for its
+    // workers before the lift cache they write into goes away. Null with the
+    // switch off or with no book named.
+    std::shared_ptr<blackwall::gpu::PipelinePreloadRun> preload_run;
     // Stage F53: the live present path on the Vulkan backend. The presenter
     // holds objects of `vk_backend`, so it is declared after it and is
     // destroyed before it.
@@ -3717,6 +3728,11 @@ struct XboxD3D12PipelineLibraryProxy {
 void SavePipelineJournalFor(const std::string& directory);
 bool PipelinePoolArmed();
 blackwall::gpu::PipelineWorkerPool& ShimPipelinePool();
+// Issue #576: the preload helpers defined beside the preload itself, declared
+// here because the device and proxy teardowns wait on their own run.
+blackwall::gpu::PipelinePreloadStats ShimPreloadStatsFor(
+    const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run);
+void WaitShimPipelinePreload(const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run);
 blackwall::gpu::PipelineCompileJobGate& DriverCompileGate();
 uint32_t ShimPipelineStallMs();
 blackwall::gpu::PipelineCompileDispatcher& ShimPipelineStallDispatcher();
@@ -3729,6 +3745,11 @@ D3D12XsDeviceState::~D3D12XsDeviceState() {
     // i378: armed workers drain before the device goes away. A compile still
     // running or still queued holds the host device pointer this teardown is
     // about to release, and a queued one would run against a dead device.
+    // Issue #576: wait for this device's preload workers before the lift cache
+    // they write into is torn down with the backend. With no preload this is
+    // the no-op it was.
+    WaitShimPipelinePreload(preload_run);
+    preload_run.reset();
     if (PipelinePoolArmed()) {
         ShimPipelinePool().Drain();
         // The pool's own record of the run, one line at teardown: what was
@@ -4008,16 +4029,17 @@ void SavePipelineJournalFor(const std::string& directory) {
 // A previous run that named `BLACKWALL_PIPELINE_BOOK` left a pipeline book and
 // the console shader blobs its states were built from. With
 // `BLACKWALL_PIPELINE_WARMUP=1` device creation reads that book, plans the
-// recorded states against the pool's bad set and the warm-start preload
-// ceiling, and submits the admitted states to the pipeline worker pool, where
-// the workers lift them through one compile-job gate slot each into the
-// device's lifted-DXIL cache. The frame's own creation of a state then finds
-// the module pre-lifted and does not pay for the lift again. The switch is
-// class B: unset, empty or any other value leaves device creation as it was.
+// recorded states against the frame pool's bad set (read only) and the
+// warm-start preload ceiling, and submits the admitted states to a preload pool
+// of its own, where the workers lift them through one compile-job gate slot
+// each into the device's lifted-DXIL cache. The preload never touches the
+// frame pool's key space or the faulted store: a preload that succeeds or
+// fails cannot change how the frame's own pooled compile answers. Each device
+// keeps its own run and its own lift cache, so a second or guest device fills
+// its own cache. The switch is class B: unset, empty or any other value leaves
+// device creation as it was.
 
 std::atomic<bool> g_pipeline_warmup_armed{false};
-std::mutex g_pipeline_preload_mutex;
-std::shared_ptr<blackwall::gpu::PipelinePreloadRun> g_pipeline_preload_run;
 
 bool ShimPipelineWarmupArmed() {
     return g_pipeline_warmup_armed.load(std::memory_order_relaxed);
@@ -4119,7 +4141,8 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
 }
 
 // Starts the in-run preload into `lift_cache`. Does nothing and returns null
-// with the switch off or with no book directory named.
+// with the switch off or with no book directory named. The frame pool is
+// passed as a read-only bad-set source; the run compiles in its own pool.
 std::shared_ptr<blackwall::gpu::PipelinePreloadRun> StartShimPipelinePreload(
     blackwall::rdna2::LiftCache& lift_cache) {
     if (!ShimPipelineWarmupArmed()) return nullptr;
@@ -4135,30 +4158,21 @@ std::shared_ptr<blackwall::gpu::PipelinePreloadRun> StartShimPipelinePreload(
             [book_dir, &lift_cache](const blackwall::gpu::PipelineBookEntry& entry) {
                 return TranslateRecordedPreloadEntry(book_dir, entry, lift_cache);
             },
-            facts);
+            facts, ShimPipelineWorkers());
     const blackwall::gpu::PipelinePreloadStats stats = run->Stats();
     std::fprintf(stderr, "[Blackwall][d3d12_xs] pipeline preload: %s\n",
                  ShimPipelinePreloadLine(stats).c_str());
     std::fflush(stderr);
-    {
-        std::lock_guard<std::mutex> lock(g_pipeline_preload_mutex);
-        g_pipeline_preload_run = run;
-    }
     return run;
 }
 
-blackwall::gpu::PipelinePreloadStats ShimPipelinePreloadStats() {
-    std::shared_ptr<blackwall::gpu::PipelinePreloadRun> run;
-    {
-        std::lock_guard<std::mutex> lock(g_pipeline_preload_mutex);
-        run = g_pipeline_preload_run;
-    }
+blackwall::gpu::PipelinePreloadStats ShimPreloadStatsFor(
+    const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run) {
     return run ? run->Stats() : blackwall::gpu::PipelinePreloadStats{};
 }
 
-bool ShimPipelinePreloadStarted() {
-    std::lock_guard<std::mutex> lock(g_pipeline_preload_mutex);
-    return g_pipeline_preload_run != nullptr;
+void WaitShimPipelinePreload(const std::shared_ptr<blackwall::gpu::PipelinePreloadRun>& run) {
+    if (run) run->Wait();
 }
 
 #if defined(_WIN32)
@@ -16081,11 +16095,26 @@ struct XboxD3D12DeviceProxy {
     // it on disk answers through the pipeline library instead.
     std::mutex lift_cache_mutex;
     std::unique_ptr<blackwall::rdna2::LiftCache> lift_cache;
+    // Issue #576: this proxy's in-run preload of the recorded pipeline book.
+    // Declared after the lift cache so its workers are waited on before the
+    // cache they write into is destroyed.
+    std::shared_ptr<blackwall::gpu::PipelinePreloadRun> preload_run;
 
     blackwall::rdna2::LiftCache& LiftCacheRef() {
         std::lock_guard<std::mutex> lock(lift_cache_mutex);
         if (!lift_cache) lift_cache = std::make_unique<blackwall::rdna2::LiftCache>();
         return *lift_cache;
+    }
+
+    // The proxy lift cache's own hit and miss counts, or false when no lift has
+    // touched the cache yet. Read by the synthetic harness API only.
+    bool LiftCacheStats(uint64_t* out_hits, uint64_t* out_misses) {
+        std::lock_guard<std::mutex> lock(lift_cache_mutex);
+        if (!lift_cache) return false;
+        const blackwall::rdna2::LiftCacheStats stats = lift_cache->Stats();
+        if (out_hits) *out_hits = stats.hits;
+        if (out_misses) *out_misses = stats.misses;
+        return true;
     }
 
     // F71: the retained descriptions and deduplicated shader blobs the
@@ -16862,10 +16891,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
             obj->null_view_buffer = nullptr;
         }
         // Issue #576: a preload worker may still hold this proxy's lift cache,
-        // so the pool drains before the proxy (and its cache) is freed.
-        if (ShimPipelinePreloadStarted() && PipelinePoolArmed()) {
-            ShimPipelinePool().Drain();
-        }
+        // so the run is waited on before the proxy (and its cache) is freed.
+        WaitShimPipelinePreload(obj->preload_run);
+        obj->preload_run.reset();
         if (obj->pc_device) {
             if (obj->owner_device_handle == 0) {
                 blackwall::XMemClearProcessDevice(obj->pc_device);
@@ -23399,7 +23427,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         // states; with the switch off nothing here runs.
         ResolveShimPipelineWarmup();
         if (ShimPipelineWarmupArmed()) {
-            (void)StartShimPipelinePreload(proxy->LiftCacheRef());
+            proxy->preload_run = StartShimPipelinePreload(proxy->LiftCacheRef());
         }
         *ppvDevice = proxy;
         return S_OK;
@@ -23570,6 +23598,42 @@ extern "C" BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount() {
     g_guarded_graphics_compiles.exchange(0, std::memory_order_relaxed);
 }
 
+// Issue #576: the lift cache hit and miss counts of a COM device proxy (the
+// real-title device or a guest device), so a harness can assert that a module
+// the device-creation preload lifted is answered from the proxy's own cache
+// instead of being lifted a second time. Returns -1 for a pointer that is not
+// a device proxy this shim made and 0 otherwise; the counts read zero when no
+// lift has created the cache yet.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
+    void* xbox_device, uint64_t* out_hits, uint64_t* out_misses) {
+    if (out_hits) *out_hits = 0;
+    if (out_misses) *out_misses = 0;
+#if defined(_WIN32)
+    if (!xbox_device || reinterpret_cast<uintptr_t>(xbox_device) < 0x10000) return -1;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(xbox_device, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+        return -1;
+    }
+    const auto offset = reinterpret_cast<uintptr_t>(xbox_device) -
+                        reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (offset > mbi.RegionSize ||
+        mbi.RegionSize - offset < sizeof(XboxD3D12DeviceProxy)) {
+        return -1;
+    }
+    auto* proxy = static_cast<XboxD3D12DeviceProxy*>(xbox_device);
+    if (proxy->lpVtbl != kXboxDeviceProxyVtbl.data()) return -1;
+    (void)proxy->LiftCacheStats(out_hits, out_misses);
+    return 0;
+#else
+    (void)xbox_device;
+    return -1;
+#endif
+}
+
 // The host's `ID3D12Device5` behind the title's device, so that a helper of
 // the title's (the console's `XboxBvhBuilder`) builds its acceleration
 // structures on the same device the title's own commands run on.  The
@@ -23708,7 +23772,7 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     // same cache, so the recorded states are reused without a second lift.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed() && state->backend != nullptr) {
-        (void)StartShimPipelinePreload(state->backend->LiftCache());
+        state->preload_run = StartShimPipelinePreload(state->backend->LiftCache());
     }
 
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -23725,11 +23789,10 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
         return -2;
     }
     // Issue #576: a preload worker may still hold the device's lift cache, so
-    // the pool drains before the device state (and its cache) goes away. With
-    // no preload started this is the teardown it was.
-    if (ShimPipelinePreloadStarted()) {
-        ShimPipelinePool().Drain();
-    }
+    // this device's preload run is waited on before the device state (and its
+    // cache) goes away. With no preload started this is the teardown it was.
+    WaitShimPipelinePreload(it->second->preload_run);
+    it->second->preload_run.reset();
     // F57: the run is leaving, so the hot set is flushed once more: the file
     // carries everything the last frames drew with, and the states released on
     // the way out carry their `dropped` marks.
@@ -25476,6 +25539,8 @@ int32_t D3D12XboxCreateRootSignature(
     // bytes, so it is the same in every run that builds the same signature and
     // says nothing about the handle this session knows the signature by.
     entry->blob_digest = CacheDigest(sig_blob->GetBufferPointer(), sig_blob->GetBufferSize());
+    entry->lift_contract_digest = blackwall::HashShaderBytes(
+        static_cast<const uint8_t*>(sig_blob->GetBufferPointer()), sig_blob->GetBufferSize());
     // i311: the twin itself is not built here. A signature the console pairs
     // with modules that bind whole is refused nowhere, and a twin under it would
     // only widen what the debug layer watches. The bytes are kept, and the twin
@@ -25871,6 +25936,8 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     // The digest of the signature the host was given, which names the pipeline
     // library entries built against it (stage C3).
     entry->blob_digest = CacheDigest(sig_blob->GetBufferPointer(), sig_blob->GetBufferSize());
+    entry->lift_contract_digest = blackwall::HashShaderBytes(
+        static_cast<const uint8_t*>(sig_blob->GetBufferPointer()), sig_blob->GetBufferSize());
     sig_blob->Release();
     if (FAILED(hr) || !entry->native) {
         return static_cast<int32_t>(hr);
@@ -26375,7 +26442,7 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
     // recorded book is preloaded into it as well when the switch arms it.
     ResolveShimPipelineWarmup();
     if (ShimPipelineWarmupArmed()) {
-        (void)StartShimPipelinePreload(proxy->LiftCacheRef());
+        proxy->preload_run = StartShimPipelinePreload(proxy->LiftCacheRef());
     }
     *out_guest_device = proxy;
     return 0;
@@ -27276,7 +27343,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     blackwall::rdna2::LiftCache* lift_cache =
         (ShimPipelineWarmupArmed() && dev.backend != nullptr) ? &dev.backend->LiftCache()
                                                               : nullptr;
-    const uint64_t lift_contract = lift_cache ? rs_it->second->blob_digest : 0ull;
+    const uint64_t lift_contract = lift_cache ? rs_it->second->lift_contract_digest : 0ull;
     if (auto st = blackwall::TranslateXboxShaderToPc(vs_in, vs_tr, lift_cache, lift_contract);
         !st.ok()) {
         return static_cast<int32_t>(st.code);
@@ -27502,7 +27569,7 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // them without this title.
         RecordGraphicsPipelineInBook(ShimPipelineBookDirectory(), library_digest, vs_in, ps_in,
                                      vs_tr, ps_tr, rtv_fmt, pso_desc.SampleDesc.Count,
-                                     rs_it->second->blob_digest);
+                                     rs_it->second->lift_contract_digest);
         // F29: a state this run compiled has its blob written for the next run, and
         // is tracked as resident so a later sweep can tell a state the frame draws
         // with from one it never touches. A state the twin built stays out of it:
@@ -27574,7 +27641,8 @@ int32_t D3D12XboxCreateComputePipelineState(
         (ShimPipelineWarmupArmed() && dev.backend != nullptr) ? &dev.backend->LiftCache()
                                                               : nullptr;
     if (auto st = blackwall::TranslateXboxShaderToPc(
-            cs_in, cs_tr, lift_cache, lift_cache ? rs_it->second->blob_digest : 0ull);
+            cs_in, cs_tr, lift_cache,
+            lift_cache ? rs_it->second->lift_contract_digest : 0ull);
         !st.ok()) {
         return static_cast<int32_t>(st.code);
     }
@@ -28563,7 +28631,7 @@ int32_t D3D12XboxGetPipelineCacheStats(
     // Issue #576: the in-run preload counters and the device lift cache's own
     // hit and miss counts, so a boot reports what was preloaded, deferred and
     // refused and whether a later state reused the preloaded module.
-    const blackwall::gpu::PipelinePreloadStats preload = ShimPipelinePreloadStats();
+    const blackwall::gpu::PipelinePreloadStats preload = ShimPreloadStatsFor(dev.preload_run);
     out_stats->PsoPreloadEntries = preload.entries;
     out_stats->PsoPreloadUnique = preload.unique;
     out_stats->PsoPreloadAdmitted = preload.admitted;
