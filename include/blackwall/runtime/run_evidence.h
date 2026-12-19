@@ -78,6 +78,13 @@ inline constexpr char kRunEvidenceBudgetSwitchName[] = "BLACKWALL_EVIDENCE_MEMOR
 inline constexpr char kRunEvidenceDedicatedVramSwitchName[] =
     "BLACKWALL_EVIDENCE_DEDICATED_VIDEO_MEMORY_BYTES";
 inline constexpr char kRunEvidenceTitleIdSwitchName[] = "BLACKWALL_TITLE_ID";
+// Issue #744: the path of one `blackwall.av-sync.evidence/1` document the live
+// session folds into the record's `audio` member at run end.
+inline constexpr char kRunEvidenceAudioEvidenceSwitchName[] = "BLACKWALL_AUDIO_EVIDENCE";
+
+// Issue #744: the largest fault line the process-wide device-lost state stores,
+// including the terminating NUL. Longer lines are truncated.
+inline constexpr size_t kRunEvidenceFaultLineCapacity = 160;
 
 // The artifact names inside one run evidence directory (section 10.3 of
 // docs/TITLE_BRINGUP.md).
@@ -151,6 +158,23 @@ inline constexpr char kRunEvidenceExitClassSwitchName[] = "BLACKWALL_EVIDENCE_EX
 // exit and child-process timeout statuses, and `boot_error` for any other
 // failure.
 const char* RunEvidenceExitClassForBootStatus(const Status& status);
+
+// Issue #744: the process-wide device-lost state. The device-lost trap and the
+// present path record it, and any module's RunEvidenceSession::Finish folds it
+// into `boot_report.device_lost` and `boot_report.fault`. The flag and a bounded
+// fault line live in one page every module of the process maps (keyed by the
+// process id), written without allocation so the trap callback can record it
+// inside the exception dispatch. The first recorded fault line is kept; later
+// ones are dropped. With `BLACKWALL_EVIDENCE_OUT` unset, Note is inert and the
+// page is never mapped.
+void NoteRunEvidenceDeviceLost(const char* fault_line);
+// True when the process-wide flag was set since the last reset.
+bool RunEvidenceDeviceLostObserved();
+// The first fault line recorded since the last reset, empty when none was.
+std::string RunEvidenceDeviceLostFaultLine();
+// Clears the flag and the fault line for a new run. Called once at boot start
+// when the evidence writer is armed, and by tests.
+void ResetRunEvidenceDeviceLost();
 
 // The sustained window the accumulator holds. Memory is bounded at any rate:
 // the retained timestamp buffer holds at most kRunEvidenceMaxWindowSamples
@@ -418,9 +442,10 @@ public:
 
     // Ends the run with the exit class the runner observed (one of the
     // kRunEvidenceExit* classes, and device-lost and fault state where the
-    // runner knows it), takes a final memory sample, writes the record and
-    // logs one summary line. An empty class is recorded as `unknown`.
-    // Idempotent; answers whether the record reached the file.
+    // runner knows it), folds the armed input and audio evidence documents and
+    // the process-wide device-lost flag, takes a final memory sample, writes
+    // the record and logs one summary line. An empty class is recorded as
+    // `unknown`. Idempotent; answers whether the record reached the file.
     bool Finish(const std::string& exit_class, bool device_lost = false,
                 const std::string& fault = {});
 

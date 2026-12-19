@@ -105,6 +105,47 @@ def tier_report(adapters, tier="30fps", measured_per_title=True, metrics=None):
     }
     return content
 
+def band_table():
+    """The shipped memory_bands fixture of tools/stage4_baseline.json."""
+    return read_json(stage4_perf_gate.baseline_path())["memory_bands"]
+
+
+def band_baseline():
+    content = baseline()
+    content["memory_bands"] = band_table()
+    return content
+
+
+def band_rows(band):
+    ceilings = band_table()[band]
+    overrides = {}
+    for name, key in stage4_perf_gate.MEMORY_BAND_ROWS:
+        overrides[name] = {"has_target": True, "target": float(ceilings[key])}
+    return stage4_rows(overrides)
+
+
+def band_report(band="6to10gib", memory_band="6to10gib", status="pass", targets_met=True,
+                rows=None):
+    content = report([adapter("WARP", 10.0, 10.0)])
+    memory_budget = {"band": band, "rss_bytes": 1, "commit_bytes": 1, "tracked_gpu_bytes": 1}
+    if band in band_table():
+        memory_budget.update(band_table()[band])
+    memory_budget.update({
+        "rss_status": "pass",
+        "commit_status": "pass",
+        "gpu_status": "fail" if status == "fail" else "pass",
+        "status": status,
+    })
+    content["stage4"] = {
+        "budget_tier": "60fps",
+        "memory_band": memory_band,
+        "measured_per_title": True,
+        "targets_met": targets_met,
+        "metrics": band_rows(band) if rows is None else rows,
+        "memory_budget": memory_budget,
+    }
+    return content
+
 
 class TestStage4PerfGate(unittest.TestCase):
     def setUp(self):
@@ -919,6 +960,128 @@ class TestStage4PerfGate(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("FAIL", result.stdout)
         self.assertIn("MISMATCH", result.stdout)
+
+    # --- Memory band ceilings and band-status gate input (issue #755) ---
+
+    def test_memory_band_ceilings_matching_the_table_pass(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        rep = write_json(self.tmp, "report.json", band_report())
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("stage4 memory band: band=6to10gib memory_band=6to10gib" in line
+                            and "status=ok" in line for line in lines))
+
+    def test_memory_band_row_target_mismatch_fails(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        rows = band_rows("6to10gib")
+        rows[6]["target"] = 4294967296.0 + 1.0  # peak_rss_bytes above the band ceiling
+        rep = write_json(self.tmp, "report.json", band_report(rows=rows))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any("status=FAILED" in line and "peak_rss_bytes target" in line
+                            for line in lines))
+
+    def test_memory_band_row_without_a_ceiling_fails(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        rows = stage4_rows()  # measured rows with no target on any memory row
+        rep = write_json(self.tmp, "report.json", band_report(rows=rows))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any("bytes_copied_per_frame carries no ceiling" in line for line in lines))
+
+    def test_memory_band_status_fail_with_targets_met_true_fails(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        rep = write_json(self.tmp, "report.json", band_report(status="fail", targets_met=True))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any("memory_budget.status is fail and targets_met is not false" in line
+                            for line in lines))
+
+    def test_memory_band_status_fail_with_targets_met_false_passes(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        rep = write_json(self.tmp, "report.json", band_report(status="fail", targets_met=False))
+        passed, _ = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+
+    def test_memory_budget_limits_off_the_band_table_fail(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        content = band_report()
+        content["stage4"]["memory_budget"]["rss_limit_bytes"] = 123456
+        rep = write_json(self.tmp, "report.json", content)
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any("memory_budget.rss_limit_bytes 123456 is not the 6to10gib ceiling" in line
+                            for line in lines))
+
+    def test_tier_with_no_band_is_tolerated(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        rep = write_json(self.tmp, "report.json", band_report(memory_band="", rows=stage4_rows()))
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("memory_band=none status=ok" in line for line in lines))
+
+    def test_missing_memory_budget_block_is_tolerated(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        content = band_report()
+        del content["stage4"]["memory_budget"]
+        del content["stage4"]["memory_band"]
+        rep = write_json(self.tmp, "report.json", content)
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertTrue(passed)
+        self.assertTrue(any("no memory_budget block (skipped)" in line for line in lines))
+
+    def test_unknown_memory_band_name_fails(self):
+        base = write_json(self.tmp, "baseline.json", band_baseline())
+        content = band_report()
+        content["stage4"]["memory_band"] = "32gib-plus"
+        rep = write_json(self.tmp, "report.json", content)
+        passed, lines = stage4_perf_gate.evaluate(
+            read_json(rep), stage4_perf_gate.load_baseline(base))
+        self.assertFalse(passed)
+        self.assertTrue(any("is not one of" in line for line in lines))
+
+    def test_shipped_baseline_carries_the_memory_bands(self):
+        path = stage4_perf_gate.baseline_path()
+        targets = stage4_perf_gate.load_baseline(path)
+        bands = targets["memory_bands"]
+        self.assertEqual(sorted(bands), sorted(stage4_perf_gate.MEMORY_BAND_NAMES))
+        self.assertEqual(bands["under-4gib"], {
+            "rss_limit_bytes": 2 * 1024 ** 3,
+            "commit_limit_bytes": 3 * 1024 ** 3,
+            "gpu_limit_bytes": 1 * 1024 ** 3,
+        })
+        self.assertEqual(bands["16gib-plus"], {
+            "rss_limit_bytes": 8 * 1024 ** 3,
+            "commit_limit_bytes": 12 * 1024 ** 3,
+            "gpu_limit_bytes": 12 * 1024 ** 3,
+        })
+
+    def test_malformed_memory_bands_are_refused(self):
+        good = band_baseline()["memory_bands"]
+        cases = {
+            "not_an_object": "none",
+            "missing_band": {name: good[name] for name in good if name != "6to10gib"},
+            "unknown_band": dict(good, extra=good["under-4gib"]),
+            "band_not_object": dict(good, **{"4to6gib": 12}),
+            "missing_ceiling": {**good, "10to16gib": {"rss_limit_bytes": 1, "commit_limit_bytes": 1}},
+            "zero_ceiling": {**good, "under-4gib": dict(good["under-4gib"], rss_limit_bytes=0)},
+            "bool_ceiling": {**good, "under-4gib": dict(good["under-4gib"], gpu_limit_bytes=True)},
+        }
+        for name, bands in cases.items():
+            with self.subTest(case=name):
+                content = baseline()
+                content["memory_bands"] = bands
+                base = write_json(self.tmp, "baseline-%s.json" % name, content)
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.load_baseline(base)
 
 
 if __name__ == "__main__":

@@ -1182,6 +1182,286 @@ void TestSessionFirstFrameTimingUsesFirstSlot() {
     SX_REQUIRE(session.Finish(blackwall::kRunEvidenceExitClean));
 }
 
+// Issue #744: one short synthetic session finished cleanly, with optional
+// device-lost and fault arguments. Each call writes `out_path`.
+bool RunLiveSession(const std::string& out_path, bool device_lost = false,
+                    const std::string& fault = {}) {
+    RunEvidenceSession session(PassConfig(), out_path);
+    session.MarkRunStart(0);
+    for (int i = 0; i <= 30; ++i) {
+        session.OnPresent(static_cast<int64_t>(i) * 1000000 / 60, true);
+    }
+    return session.Finish(blackwall::kRunEvidenceExitClean, device_lost, fault);
+}
+
+// Issue #744: at session finish the armed input evidence document is read and
+// folded into `input.present` and the input object; an unset switch leaves the
+// record as it was, and a missing or malformed document never breaks the
+// record.
+void TestSessionFoldsArmedInputEvidence() {
+    TempDirectory temp("bw-run-evidence-live-input");
+    const std::string input_path = temp.file("input-live.json").string();
+    const std::string out_path = temp.file("record.json").string();
+    WriteFile(input_path,
+              std::string("{\"schema\":\"") + kRunEvidenceInputSchema +
+                  "\",\"present\":true,\"counts\":{\"gamepad\":{\"polls\":24}},"
+                  "\"latency_sample_count\":1}");
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", input_path.c_str());
+    SX_REQUIRE(RunLiveSession(out_path));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+    const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"input\":{\"schema\":\"blackwall.input-evidence/1\""));
+    SX_REQUIRE(Contains(written, "\"present\":true"));
+    SX_REQUIRE(Contains(written, "\"polls\":24"));
+    SX_REQUIRE(Contains(written, "\"latency_sample_count\":1"));
+    SX_REQUIRE(!Contains(written, input_path));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+    SX_REQUIRE(verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::InputPresent));
+
+    // The input switch unset writes today's minimal member.
+    const std::string unset_path = temp.file("unset.json").string();
+    SX_REQUIRE(RunLiveSession(unset_path));
+    const std::string unset_written = ReadFile(unset_path);
+    SX_REQUIRE(Contains(unset_written, "\"input\":{\"present\":false}"));
+    SX_REQUIRE(!Contains(unset_written, "blackwall.input-evidence/1"));
+    const PlayabilityVerdict unset_verdict = VerifyPlayabilityEvidence(unset_written);
+    SX_REQUIRE(unset_verdict.error.empty());
+    SX_REQUIRE(!CriterionPassed(unset_verdict, PlayabilityCriterion::InputPresent));
+
+    // A valid document whose present is false is folded whole and still fails
+    // input_present.
+    const std::string false_path = temp.file("input-false.json").string();
+    WriteFile(false_path, InputText(false));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", false_path.c_str());
+    const std::string false_out = temp.file("false.json").string();
+    SX_REQUIRE(RunLiveSession(false_out));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+    const std::string false_written = ReadFile(false_out);
+    SX_REQUIRE(Contains(false_written, "\"input\":{\"schema\":\"blackwall.input-evidence/1\""));
+    const PlayabilityVerdict false_verdict = VerifyPlayabilityEvidence(false_written);
+    SX_REQUIRE(false_verdict.error.empty());
+    SX_REQUIRE(!CriterionPassed(false_verdict, PlayabilityCriterion::InputPresent));
+
+    // A missing file and every malformed shape leave input.present false and a
+    // record the verifier still parses.
+    const std::string missing = (std::filesystem::path(temp.path()) / "no-such.json").string();
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", missing.c_str());
+    const std::string missing_out = temp.file("missing.json").string();
+    SX_REQUIRE(RunLiveSession(missing_out));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+    {
+        const std::string missing_written = ReadFile(missing_out);
+        SX_REQUIRE(Contains(missing_written, "\"input\":{\"present\":false}"));
+        const PlayabilityVerdict missing_verdict = VerifyPlayabilityEvidence(missing_written);
+        SX_REQUIRE(missing_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(missing_verdict, PlayabilityCriterion::InputPresent));
+    }
+    const char* const bad_documents[] = {
+        "{\"schema\":\"blackwall.input-evidence/1\",\"present\":true",
+        "not json",
+        "[]",
+        "{\"schema\":\"blackwall.input-evidence/9\",\"present\":true}",
+        "{\"schema\":\"blackwall.input-evidence/1\",\"present\":\"yes\"}",
+        "{\"schema\":\"blackwall.input-evidence/1\"}",
+    };
+    int bad_index = 0;
+    for (const char* bad : bad_documents) {
+        const std::string bad_path =
+            temp.file(("input-bad-" + std::to_string(bad_index++) + ".json").c_str()).string();
+        WriteFile(bad_path, bad);
+        SetEnvText("BLACKWALL_INPUT_EVIDENCE", bad_path.c_str());
+        const std::string bad_out =
+            temp.file(("bad-" + std::to_string(bad_index) + ".json").c_str()).string();
+        SX_REQUIRE(RunLiveSession(bad_out));
+        SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+        const std::string bad_written = ReadFile(bad_out);
+        SX_REQUIRE(Contains(bad_written, "\"input\":{\"present\":false}"));
+        const PlayabilityVerdict bad_verdict = VerifyPlayabilityEvidence(bad_written);
+        SX_REQUIRE(bad_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(bad_verdict, PlayabilityCriterion::InputPresent));
+    }
+}
+
+// Issue #744: the audio evidence document named by BLACKWALL_AUDIO_EVIDENCE is
+// folded the same way, and a bad document leaves audio.present false.
+void TestSessionFoldsArmedAudioEvidence() {
+    TempDirectory temp("bw-run-evidence-live-audio");
+    const std::string audio_path = temp.file("audio-live.json").string();
+    WriteFile(audio_path, AvSyncText(true));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", audio_path.c_str());
+    const std::string out_path = temp.file("record.json").string();
+    SX_REQUIRE(RunLiveSession(out_path));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\""));
+    SX_REQUIRE(Contains(written, "\"within_budget\":true"));
+    SX_REQUIRE(Contains(written, "\"worst_drift_samples\":1"));
+    SX_REQUIRE(!Contains(written, audio_path));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+    SX_REQUIRE(verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::AudioPresent));
+
+    // Unset: the minimal audio member of today.
+    const std::string unset_path = temp.file("unset.json").string();
+    SX_REQUIRE(RunLiveSession(unset_path));
+    const std::string unset_written = ReadFile(unset_path);
+    SX_REQUIRE(Contains(unset_written, "\"audio\":{\"present\":false}"));
+    SX_REQUIRE(!Contains(unset_written, "blackwall.av-sync.evidence/1"));
+    const PlayabilityVerdict unset_verdict = VerifyPlayabilityEvidence(unset_written);
+    SX_REQUIRE(unset_verdict.error.empty());
+    SX_REQUIRE(!CriterionPassed(unset_verdict, PlayabilityCriterion::AudioPresent));
+
+    // A valid document whose present is false is folded whole and still fails.
+    const std::string false_path = temp.file("audio-false.json").string();
+    WriteFile(false_path, AvSyncText(false));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", false_path.c_str());
+    const std::string false_out = temp.file("false.json").string();
+    SX_REQUIRE(RunLiveSession(false_out));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    {
+        const std::string false_written = ReadFile(false_out);
+        SX_REQUIRE(Contains(false_written, "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\""));
+        const PlayabilityVerdict false_verdict = VerifyPlayabilityEvidence(false_written);
+        SX_REQUIRE(false_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(false_verdict, PlayabilityCriterion::AudioPresent));
+    }
+
+    // Missing and malformed documents never crash and never write invalid JSON.
+    const std::string missing = (std::filesystem::path(temp.path()) / "no-such.json").string();
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", missing.c_str());
+    const std::string missing_out = temp.file("missing.json").string();
+    SX_REQUIRE(RunLiveSession(missing_out));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    {
+        const std::string missing_written = ReadFile(missing_out);
+        SX_REQUIRE(Contains(missing_written, "\"audio\":{\"present\":false}"));
+        const PlayabilityVerdict missing_verdict = VerifyPlayabilityEvidence(missing_written);
+        SX_REQUIRE(missing_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(missing_verdict, PlayabilityCriterion::AudioPresent));
+    }
+    const char* const bad_documents[] = {
+        "{\"schema\":\"blackwall.av-sync.evidence/1\",\"present\":true",
+        "{oops",
+        "42",
+        "{\"schema\":\"blackwall.input-evidence/1\",\"present\":true}",
+        "{\"schema\":\"blackwall.av-sync.evidence/1\",\"present\":1}",
+        "{\"schema\":\"blackwall.av-sync.evidence/1\"}",
+    };
+    int bad_index = 0;
+    for (const char* bad : bad_documents) {
+        const std::string bad_path =
+            temp.file(("audio-bad-" + std::to_string(bad_index++) + ".json").c_str()).string();
+        WriteFile(bad_path, bad);
+        SetEnvText("BLACKWALL_AUDIO_EVIDENCE", bad_path.c_str());
+        const std::string bad_out =
+            temp.file(("bad-" + std::to_string(bad_index) + ".json").c_str()).string();
+        SX_REQUIRE(RunLiveSession(bad_out));
+        SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+        const std::string bad_written = ReadFile(bad_out);
+        SX_REQUIRE(Contains(bad_written, "\"audio\":{\"present\":false}"));
+        const PlayabilityVerdict bad_verdict = VerifyPlayabilityEvidence(bad_written);
+        SX_REQUIRE(bad_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(bad_verdict, PlayabilityCriterion::AudioPresent));
+    }
+}
+
+// Issue #744: a session finished with a device-lost state writes
+// device_lost true and fails no_fatal_fault, with the fault line carried in
+// the record; the process-wide flag the trap and the present path set reaches
+// Finish the same way, and a reset clears it.
+void TestSessionDeviceLostFlagAndFault() {
+    TempDirectory temp("bw-run-evidence-live-lost");
+
+    // Device-lost state passed straight into Finish.
+    const std::string explicit_path = temp.file("explicit.json").string();
+    const std::string explicit_fault = "device lost: present returned 0x887A0005";
+    SX_REQUIRE(RunLiveSession(explicit_path, true, explicit_fault));
+    {
+        const std::string written = ReadFile(explicit_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":true"));
+        SX_REQUIRE(Contains(written, "\"fault\":\"" + explicit_fault + "\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+        const auto* row = verdict.Find(PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr);
+        SX_REQUIRE(Contains(row->detail, "device was lost"));
+    }
+
+    // A fault line alone also fails no_fatal_fault.
+    const std::string fault_path = temp.file("fault.json").string();
+    SX_REQUIRE(RunLiveSession(fault_path, false, "host fault line"));
+    {
+        const std::string written = ReadFile(fault_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":false"));
+        SX_REQUIRE(Contains(written, "\"fault\":\"host fault line\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+        const auto* row = verdict.Find(PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr);
+        SX_REQUIRE(Contains(row->detail, "a fault was recorded"));
+    }
+
+    // The process-wide flag and fault line the device-lost trap and the present
+    // path set reach a clean Finish in this process.
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", temp.file("armed.json").string().c_str());
+    blackwall::ResetRunEvidenceDeviceLost();
+    SX_REQUIRE(!blackwall::RunEvidenceDeviceLostObserved());
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine().empty());
+    blackwall::NoteRunEvidenceDeviceLost("device lost trap: removing device");
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostObserved());
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine() == "device lost trap: removing device");
+    const std::string process_path = temp.file("process.json").string();
+    SX_REQUIRE(RunLiveSession(process_path));
+    {
+        const std::string written = ReadFile(process_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":true"));
+        SX_REQUIRE(Contains(written, "\"fault\":\"device lost trap: removing device\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+
+    // The first recorded line is kept and a long line is bounded; the record it
+    // reaches is still valid JSON.
+    blackwall::ResetRunEvidenceDeviceLost();
+    blackwall::NoteRunEvidenceDeviceLost("first line");
+    blackwall::NoteRunEvidenceDeviceLost("second line");
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine() == "first line");
+    blackwall::ResetRunEvidenceDeviceLost();
+    const std::string long_line(400, 'x');
+    blackwall::NoteRunEvidenceDeviceLost(long_line.c_str());
+    const std::string bounded = blackwall::RunEvidenceDeviceLostFaultLine();
+    SX_REQUIRE(bounded.size() == blackwall::kRunEvidenceFaultLineCapacity - 1);
+    const std::string bounded_path = temp.file("bounded.json").string();
+    SX_REQUIRE(RunLiveSession(bounded_path));
+    {
+        const std::string written = ReadFile(bounded_path);
+        SX_REQUIRE(Contains(written, "\"fault\":\"" + bounded + "\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+
+    // Reset clears the flag: a fresh session is clean again.
+    blackwall::ResetRunEvidenceDeviceLost();
+    SX_REQUIRE(!blackwall::RunEvidenceDeviceLostObserved());
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine().empty());
+    const std::string clean_path = temp.file("clean.json").string();
+    SX_REQUIRE(RunLiveSession(clean_path));
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", "");
+    {
+        const std::string written = ReadFile(clean_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":false"));
+        SX_REQUIRE(Contains(written, "\"fault\":null"));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+}
+
 void TestExitClassForBootStatus() {
     using blackwall::Status;
     using blackwall::StatusCode;
@@ -1386,6 +1666,9 @@ int main() {
     TestSessionNonZeroExitDoesNotClaimClean();
     TestSessionDestructorFallbackNeverClaimsClean();
     TestSessionFirstFrameTimingUsesFirstSlot();
+    TestSessionFoldsArmedInputEvidence();
+    TestSessionFoldsArmedAudioEvidence();
+    TestSessionDeviceLostFlagAndFault();
     TestExitClassForBootStatus();
     TestCliExitCodes();
     TestBuiltVerifierAcceptsWriterOutput();

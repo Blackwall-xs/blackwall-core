@@ -37,6 +37,16 @@ each.
 
 With `--expect-budget-tier ID` the gate also asserts that the report's
 `stage4` verdict names that tier and that every Stage 4 metric has a reading.
+
+Memory band ceilings (issue #755): when the stage4 verdict names a memory band
+in `stage4.memory_band`, the three memory and copy metric rows
+(`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`) must carry
+that band's memory policy ceilings, read from the baseline's `memory_bands`
+table. The `stage4.memory_budget` block's own band and limits are checked
+against the same table, and a memory band status of `fail` must leave
+`stage4.targets_met` false, because the band status is a gate input. A report
+with no `memory_band` (a tier with no band) or no `memory_budget` block is
+tolerated so older reports keep passing.
 """
 
 import argparse
@@ -68,6 +78,19 @@ METRICS = ("frame_time_mean_ms", "frame_time_p99_ms")
 CACHE_MODES = ("warm", "cold")
 DEFAULT_CACHE_FLOORS = {"warm_hits_floor": 1, "cold_misses_floor": 1}
 CACHE_FLOOR_KEYS = ("warm_hits_floor", "cold_misses_floor")
+
+# The five generic VRAM memory bands (issue #755), lowest first, and the three
+# ceiling keys the memory policy of one band carries in bytes.
+MEMORY_BAND_NAMES = ("under-4gib", "4to6gib", "6to10gib", "10to16gib", "16gib-plus")
+MEMORY_BAND_CEILING_KEYS = ("rss_limit_bytes", "commit_limit_bytes", "gpu_limit_bytes")
+# The Stage 4 memory and copy rows and the band ceiling each one is
+# thresholded from: the copy row takes the tracked GPU ceiling, the two
+# process-memory rows their own ceilings.
+MEMORY_BAND_ROWS = (
+    ("bytes_copied_per_frame", "gpu_limit_bytes"),
+    ("peak_rss_bytes", "rss_limit_bytes"),
+    ("peak_commit_bytes", "commit_limit_bytes"),
+)
 
 # The Stage 4 metrics a budget-tier verdict must report, in the order
 # src/bench/targets.cpp lists them (docs/BENCHMARKS.md 6.1).
@@ -238,6 +261,7 @@ def load_baseline(path):
             raise GateError("baseline.metrics.%s.tolerance_pct must be finite and non-negative" % metric)
         targets[metric] = {"target": target, "tolerance_pct": float(tolerance)}
     targets["cache"] = load_cache_floors(baseline)
+    targets["memory_bands"] = load_memory_bands(baseline)
     return targets
 
 
@@ -270,6 +294,41 @@ def load_cache_floors(baseline):
             row.get(key), "baseline.cache[%r].%s" % (host_class, key)
         )
     return floors
+
+
+def load_memory_bands(baseline):
+    """Resolve the documented VRAM memory band ceilings (issue #755).
+
+    The `memory_bands` block is optional so a baseline without one keeps
+    working. When present it must be an object holding all five band ids, each
+    an object with the three positive whole byte ceilings the band's memory
+    policy sets.
+    """
+    bands = baseline.get("memory_bands")
+    if bands is None:
+        return {}
+    require_mapping(bands, "baseline.memory_bands")
+    missing = [name for name in MEMORY_BAND_NAMES if name not in bands]
+    if missing:
+        raise GateError("baseline.memory_bands is missing band(s): %s" % ", ".join(missing))
+    unknown = [name for name in bands if name not in MEMORY_BAND_NAMES]
+    if unknown:
+        raise GateError("baseline.memory_bands names unknown band(s): %s" % ", ".join(unknown))
+    resolved = {}
+    for name in MEMORY_BAND_NAMES:
+        row = require_mapping(bands.get(name), "baseline.memory_bands.%s" % name)
+        ceilings = {}
+        for key in MEMORY_BAND_CEILING_KEYS:
+            if key not in row:
+                raise GateError("baseline.memory_bands.%s is missing field: %s" % (name, key))
+            value = require_count(row.get(key), "baseline.memory_bands.%s.%s" % (name, key))
+            if value <= 0:
+                raise GateError(
+                    "baseline.memory_bands.%s.%s must be positive: %s" % (name, key, value)
+                )
+            ceilings[key] = value
+        resolved[name] = ceilings
+    return resolved
 
 
 def is_regression(metric, value, target, tolerance_pct):
@@ -409,6 +468,99 @@ def evaluate_budget_tier(report, expected_tier):
     return passed, lines
 
 
+def evaluate_memory_band(report, band_table):
+    """Return (passed, lines) checking the stage4 memory band input (issue #755).
+
+    The three memory and copy rows carry the ceilings of the memory policy
+    selected for the adapter band (or the documented band option when the host
+    publishes no VRAM), the memory_budget block's band and limits agree with the
+    baseline's memory_bands table, and a band status of fail leaves targets_met
+    false. A report without a stage4 block or a memory_budget block is tolerated
+    so an older report keeps passing.
+    """
+    stage4 = report.get("stage4")
+    if not isinstance(stage4, dict):
+        return True, ["stage4 memory band: not reported (skipped)"]
+    budget = stage4.get("memory_budget")
+    if budget is None:
+        return True, ["stage4 memory band: no memory_budget block (skipped)"]
+    require_mapping(budget, "report.stage4.memory_budget")
+    reasons = []
+    band = budget.get("band")
+    if not isinstance(band, str) or not band:
+        raise GateError("report.stage4.memory_budget.band is missing or not a non-empty string")
+    if band not in MEMORY_BAND_NAMES:
+        reasons.append("memory_budget.band %r is not one of %s" % (band, ", ".join(MEMORY_BAND_NAMES)))
+    ceilings = band_table.get(band)
+    if band_table and ceilings is None:
+        reasons.append("memory_budget.band %r is not in the baseline memory_bands table" % band)
+    if ceilings is not None:
+        for key in MEMORY_BAND_CEILING_KEYS:
+            value = require_count(budget.get(key), "report.stage4.memory_budget.%s" % key)
+            if value != ceilings[key]:
+                reasons.append(
+                    "memory_budget.%s %d is not the %s ceiling %d" % (key, value, band, ceilings[key])
+                )
+    memory_band = stage4.get("memory_band")
+    if memory_band is not None and not isinstance(memory_band, str):
+        raise GateError("report.stage4.memory_band is not a string: %r" % (memory_band,))
+    rows = {}
+    metrics = stage4.get("metrics") if memory_band else None
+    if metrics is not None:
+        if not isinstance(metrics, list):
+            raise GateError("report.stage4.metrics is missing or not an array")
+        for index, row in enumerate(metrics):
+            what = "report.stage4.metrics[%d]" % index
+            require_mapping(row, what)
+            name = row.get("metric")
+            if not isinstance(name, str) or not name:
+                raise GateError("%s.metric is missing or not a non-empty string" % what)
+            measured = row.get("measured")
+            if not isinstance(measured, bool):
+                raise GateError("%s.measured is not a boolean: %r" % (what, measured))
+            has_target = row.get("has_target", False)
+            if not isinstance(has_target, bool):
+                raise GateError("%s.has_target is not a boolean: %r" % (what, has_target))
+            target = None
+            if has_target:
+                target = require_number(row.get("target"), what + ".target")
+            rows[name] = {"measured": measured, "has_target": has_target, "target": target}
+    if memory_band:
+        if memory_band not in MEMORY_BAND_NAMES:
+            reasons.append("memory_band %r is not one of %s" % (memory_band, ", ".join(MEMORY_BAND_NAMES)))
+        band_ceilings = band_table.get(memory_band)
+        if band_table and band_ceilings is None:
+            reasons.append("memory_band %r is not in the baseline memory_bands table" % memory_band)
+        for name, key in MEMORY_BAND_ROWS:
+            row = rows.get(name)
+            if row is None:
+                reasons.append("memory_band %s: metric row %s is missing" % (memory_band, name))
+                continue
+            if not row["measured"]:
+                reasons.append("memory_band %s: %s is unmeasured" % (memory_band, name))
+                continue
+            if not row["has_target"]:
+                reasons.append("memory_band %s: %s carries no ceiling" % (memory_band, name))
+                continue
+            if band_ceilings is not None and row["target"] != band_ceilings[key]:
+                reasons.append(
+                    "memory_band %s: %s target %g is not the %s ceiling %d"
+                    % (memory_band, name, row["target"], key, band_ceilings[key])
+                )
+    status = budget.get("status")
+    if status == "fail" and stage4.get("targets_met") is not False:
+        reasons.append("memory_budget.status is fail and targets_met is not false")
+    passed = not reasons
+    line = "stage4 memory band: band=%s memory_band=%s status=%s" % (
+        band,
+        memory_band if memory_band else "none",
+        "ok" if passed else "FAILED",
+    )
+    if reasons:
+        line += " reason=%s" % "; ".join(reasons)
+    return passed, [line]
+
+
 def evaluate(report, targets, expected_budget_tier=None):
     """Return (passed, lines) comparing every adapter against the baseline."""
     adapters = validate_report(report)
@@ -444,6 +596,12 @@ def evaluate(report, targets, expected_budget_tier=None):
         if not cache_passed:
             passed = False
         lines.append(cache_line)
+    memory_passed, memory_lines = evaluate_memory_band(
+        report, targets.get("memory_bands", {})
+    )
+    if not memory_passed:
+        passed = False
+    lines.extend(memory_lines)
     if expected_budget_tier is not None:
         tier_passed, tier_lines = evaluate_budget_tier(report, expected_budget_tier)
         if not tier_passed:

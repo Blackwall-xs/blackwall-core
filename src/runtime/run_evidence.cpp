@@ -12,19 +12,33 @@
 #include "blackwall/runtime/run_evidence.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/input/input_evidence.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_log.h"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace blackwall {
 
@@ -182,6 +196,97 @@ bool IsPathLike(const std::string& text) {
         }
     }
     return false;
+}
+
+// Issue #744: one page every module of the process maps, keyed by the process
+// id, holding the device-lost flag and the first fault line. The writers run
+// inside an exception-dispatch callback, so nothing here allocates after the
+// page is mapped once at boot start.
+struct SharedDeviceLost {
+    std::atomic<uint32_t> claimed;
+    std::atomic<uint32_t> length;
+    std::atomic<uint32_t> lost;
+    char fault[kRunEvidenceFaultLineCapacity];
+};
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "the shared device-lost page needs lock-free 32-bit atomics");
+
+SharedDeviceLost* SharedDeviceLostPage() {
+#if defined(_WIN32)
+    static SharedDeviceLost* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        wchar_t name[64];
+        std::swprintf(name, 64, L"Local\\BlackwallDeviceLost-%lu",
+                      static_cast<unsigned long>(GetCurrentProcessId()));
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedDeviceLost), name);
+        void* view = nullptr;
+        if (mapping != nullptr && mapping != INVALID_HANDLE_VALUE) {
+            view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedDeviceLost));
+        }
+        // The mapping handle stays open for the life of the process so every
+        // module that maps the same named section reaches the same memory.
+        if (view != nullptr) {
+            page = static_cast<SharedDeviceLost*>(view);
+        }
+    });
+    static SharedDeviceLost local{};
+    return page != nullptr ? page : &local;
+#else
+    static SharedDeviceLost local{};
+    return &local;
+#endif
+}
+
+// Issue #744: reads one armed evidence document and validates it before it is
+// folded into the record. A missing, malformed, wrong-schema or present-less
+// document leaves the member at its default and logs one line naming the
+// switch; the record is never written with invalid JSON. The document is
+// re-serialized through the parser, so only a whole JSON object reaches the
+// record.
+bool FoldArmedEvidenceDocument(const char* switch_name, const char* schema, bool* present,
+                               std::string* json) {
+    const char* path = std::getenv(switch_name);
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    std::string text;
+    if (!ReadTextFile(std::filesystem::path(path), &text)) {
+        std::fprintf(stderr,
+                     "[Blackwall][run-evidence] %s not folded: document is missing or unreadable\n",
+                     switch_name);
+        std::fflush(stderr);
+        return false;
+    }
+    Json doc;
+    std::string parse_error;
+    if (!Json::Parse(text, &doc, &parse_error) || doc.type != Json::Type::kObject) {
+        std::fprintf(stderr, "[Blackwall][run-evidence] %s not folded: document is not a JSON object\n",
+                     switch_name);
+        std::fflush(stderr);
+        return false;
+    }
+    std::string tag;
+    if (!StringMember(&doc, "schema", &tag) || tag != schema) {
+        std::fprintf(stderr,
+                     "[Blackwall][run-evidence] %s not folded: schema is not \"%s\"\n",
+                     switch_name, schema);
+        std::fflush(stderr);
+        return false;
+    }
+    bool value = false;
+    if (!BoolMember(&doc, "present", &value)) {
+        std::fprintf(stderr,
+                     "[Blackwall][run-evidence] %s not folded: present is missing or not a boolean\n",
+                     switch_name);
+        std::fflush(stderr);
+        return false;
+    }
+    *present = value;
+    *json = doc.Dump();
+    return true;
 }
 
 bool ParseDecimalUint64(const char* text, uint64_t* out) {
@@ -791,6 +896,55 @@ const char* RunEvidenceExitClassForBootStatus(const Status& status) {
     return kRunEvidenceExitBootError;
 }
 
+// Issue #744: the process-wide device-lost flag and fault line.
+void NoteRunEvidenceDeviceLost(const char* fault_line) {
+    const char* out_path = std::getenv(kRunEvidenceOutSwitchName);
+    if (out_path == nullptr || out_path[0] == '\0') {
+        return;
+    }
+    SharedDeviceLost* page = SharedDeviceLostPage();
+    const bool first = page->claimed.exchange(1u, std::memory_order_acq_rel) == 0u;
+    if (first) {
+        size_t length = 0;
+        if (fault_line != nullptr) {
+            while (length + 1 < kRunEvidenceFaultLineCapacity && fault_line[length] != '\0') {
+                if (fault_line[length] == '\r' || fault_line[length] == '\n') {
+                    break;
+                }
+                page->fault[length] = fault_line[length];
+                ++length;
+            }
+        }
+        page->fault[length] = '\0';
+        page->length.store(static_cast<uint32_t>(length), std::memory_order_release);
+    }
+    page->lost.store(1u, std::memory_order_release);
+}
+
+bool RunEvidenceDeviceLostObserved() {
+    return SharedDeviceLostPage()->lost.load(std::memory_order_acquire) != 0u;
+}
+
+std::string RunEvidenceDeviceLostFaultLine() {
+    SharedDeviceLost* page = SharedDeviceLostPage();
+    if (page->lost.load(std::memory_order_acquire) == 0u) {
+        return {};
+    }
+    uint32_t length = page->length.load(std::memory_order_acquire);
+    if (length >= kRunEvidenceFaultLineCapacity) {
+        length = static_cast<uint32_t>(kRunEvidenceFaultLineCapacity - 1);
+    }
+    return std::string(page->fault, page->fault + length);
+}
+
+void ResetRunEvidenceDeviceLost() {
+    SharedDeviceLost* page = SharedDeviceLostPage();
+    page->claimed.store(0u, std::memory_order_relaxed);
+    page->length.store(0u, std::memory_order_relaxed);
+    page->fault[0] = '\0';
+    page->lost.store(0u, std::memory_order_release);
+}
+
 RunEvidenceSession::RunEvidenceSession(RunEvidenceConfig config, std::string output_path)
     : accumulator_(std::move(config)), output_path_(std::move(output_path)) {}
 
@@ -923,9 +1077,35 @@ bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
     // clean exit the runner did not state.
     accumulator_.SetExitClass(exit_class.empty() ? std::string(kRunEvidenceExitUnknown)
                                                  : exit_class);
-    accumulator_.SetDeviceLost(device_lost);
-    if (!fault.empty()) {
-        accumulator_.SetFault(fault);
+    // Issue #744: a device loss the trap or the present path recorded in the
+    // process-wide state reaches the record from whichever module finishes the
+    // session, and the first recorded fault line fills `fault` when the caller
+    // passed none.
+    const bool lost = device_lost || RunEvidenceDeviceLostObserved();
+    std::string fault_line = fault;
+    if (fault_line.empty()) {
+        fault_line = RunEvidenceDeviceLostFaultLine();
+    }
+    accumulator_.SetDeviceLost(lost);
+    if (!fault_line.empty()) {
+        accumulator_.SetFault(std::move(fault_line));
+    }
+    // Issue #744: fold the armed input and audio evidence documents. A missing
+    // or malformed document leaves the member at its default and never blocks
+    // the record from being written.
+    bool input_present = false;
+    std::string input_json;
+    if (FoldArmedEvidenceDocument(input::kInputEvidenceSwitchName, kRunEvidenceInputSchema,
+                                  &input_present, &input_json)) {
+        accumulator_.SetInputPresent(input_present);
+        accumulator_.SetInputEvidenceJson(std::move(input_json));
+    }
+    bool audio_present = false;
+    std::string audio_json;
+    if (FoldArmedEvidenceDocument(kRunEvidenceAudioEvidenceSwitchName, kRunEvidenceAvSyncSchema,
+                                  &audio_present, &audio_json)) {
+        accumulator_.SetAudioPresent(audio_present);
+        accumulator_.SetAudioEvidenceJson(std::move(audio_json));
     }
     accumulator_.SampleMemory(SampleMemoryTelemetry());
     const std::string json = accumulator_.RecordJson();

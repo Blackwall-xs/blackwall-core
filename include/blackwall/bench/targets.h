@@ -145,6 +145,10 @@ struct Stage4Verdict {
     // The generic budget tier the thresholds came from (`30fps` or `60fps`),
     // empty when the profile was selected by title id alone.
     std::string budget_tier;
+    // Issue #755: the stable id of the VRAM memory band the three cost
+    // ceilings came from (`under-4gib` to `16gib-plus`), empty when no band
+    // was selected.
+    std::string memory_band;
     // Where the profile's thresholds come from, in one sentence, so a stored
     // report says what it was judged against without the profile file.
     std::string source;
@@ -152,7 +156,9 @@ struct Stage4Verdict {
     // The measured-per-title gate: every required metric has a reading on every
     // adapter.
     bool measured_per_title = false;
-    // The targets gate as computed, and whether it counted.
+    // The targets gate as computed, and whether it counted. False when a
+    // measured metric is outside its target, when no threshold was set, or
+    // when the memory band status (issue #755) is fail.
     bool targets_met = false;
     bool targets_enforced = false;
     // What the two gates concluded, in one sentence, for the report itself.
@@ -200,6 +206,37 @@ const char* Stage4BudgetTierName(Stage4BudgetTier tier) noexcept;
 // refused id and the known tier ids. Both use StatusCode::InvalidArgument.
 Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out);
 
+// Issue #755: the generic VRAM memory band a budget tier's three cost ceilings
+// come from.
+//
+// The band is the adapter's own band, classified from the dedicated VRAM the
+// host publishes (`Stage4MemoryBandForDevice`). When the host publishes none
+// (zero) the caller may name a band with the documented band option
+// (`ParseStage4MemoryBand`); with neither, `has_band` is false and the tier's
+// three cost rows stay measured and carry no ceiling, so no band is invented.
+struct Stage4MemoryBand {
+    bool has_band = false;
+    gpu::VramBand band = gpu::VramBand::kUnder4GiB;
+};
+
+// The band `dedicated_video_memory` selects, or no band when the host
+// publishes none (zero).
+Stage4MemoryBand Stage4MemoryBandForDevice(uint64_t dedicated_video_memory) noexcept;
+
+// Reads a band id into `out`. The ids are the five stable band names
+// `under-4gib`, `4to6gib`, `6to10gib`, `10to16gib` and `16gib-plus`. A refused
+// id leaves `out` untouched and returns StatusCode::InvalidArgument naming the
+// refused text and the five known band ids.
+Status ParseStage4MemoryBand(const std::string& text, Stage4MemoryBand& out);
+
+// The band a tier's cost ceilings are selected for: the narrowest band among
+// the report's adapters that publish dedicated VRAM, else `option` when no
+// adapter publishes VRAM, else no band. Narrowest is the smallest published
+// dedicated VRAM, because a gate the smallest card passes and a larger one
+// misses has not been passed.
+Stage4MemoryBand Stage4MemoryBandForMeasurement(const TitleMeasurement& measurement,
+                                                const Stage4MemoryBand& option) noexcept;
+
 // The thresholds of one generic tier, each in its metric's own unit: frame
 // times in milliseconds, rates in frames per second, rung counts as counts.
 //
@@ -207,9 +244,9 @@ Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out);
 // (1000 / tier fps), the p95 ceiling is 1.5x the budget and the p99 ceiling is
 // 2x the budget; both fps rows have the tier fps as a floor; the ladder needs
 // at least one rung and at least zero scaled rungs, so no scaled rung and no
-// three-rung synthetic ladder is required. The memory and copy rows are not
-// part of a tier: those ceilings belong to the harness's own path, not to a
-// package's frame budget.
+// three-rung synthetic ladder is required. The memory and copy rows carry a
+// ceiling only when a memory band was selected (issue #755): the three values
+// then come from that band's memory policy, and with no band they stay zero.
 struct Stage4TierBudget {
     Stage4BudgetTier tier = Stage4BudgetTier::Fps30;
     // Stable id, `30fps` or `60fps`.
@@ -226,10 +263,26 @@ struct Stage4TierBudget {
     double ladder_rungs = 0.0;
     // Floor, in count of rungs, for the scaled rungs of the ladder.
     double ladder_scaled_rungs = 0.0;
+    // Issue #755: the memory band the three cost ceilings below came from.
+    bool has_memory_band = false;
+    gpu::VramBand memory_band = gpu::VramBand::kUnder4GiB;
+    // Ceiling, in bytes per frame, for the bytes the memory path copied: the
+    // band's tracked GPU ceiling.
+    double bytes_copied_per_frame = 0.0;
+    // Ceiling, in bytes, for the process peak working set: the band's RSS
+    // ceiling.
+    double peak_rss_bytes = 0.0;
+    // Ceiling, in bytes, for the process peak commit: the band's commit
+    // ceiling.
+    double peak_commit_bytes = 0.0;
 };
 
-// The thresholds of `tier` in every unit above.
+// The thresholds of `tier` in every unit above. The two-argument form selects
+// no memory band, so the three cost rows stay zero and unthresholded; the
+// three-argument form takes the three cost ceilings from the memory policy of
+// `band`'s VRAM band.
 Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept;
+Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier, const Stage4MemoryBand& band) noexcept;
 
 // The targets one title is measured against.
 struct Stage4Targets {
@@ -238,6 +291,11 @@ struct Stage4Targets {
     // The generic budget tier that set the thresholds, `30fps` or `60fps`, or
     // empty when the profile came from the title id alone.
     std::string budget_tier;
+    // Issue #755: the memory band the three cost ceilings were taken from, and
+    // the band an adapter that publishes no dedicated VRAM is judged at. False
+    // for a profile that selected no band.
+    bool has_memory_band = false;
+    gpu::VramBand memory_band = gpu::VramBand::kUnder4GiB;
     // Where the numbers come from: a run of this harness, an ADR, a reference
     // measurement. One sentence, and it reaches the report.
     std::string source;
@@ -266,7 +324,14 @@ Stage4Targets DefaultStage4Targets(const std::string& title_id);
 // tier wins over any title-id profile, so a title or package can select its
 // acceptance bar without the synthetic ladder. `budget_tier` carries the tier
 // id into the verdict and the report.
+//
+// Issue #755: the two-argument form selects no memory band, so the three memory
+// and copy rows are measured and carry no ceiling. The three-argument form adds
+// them with the ceilings of `band`'s memory policy, and the same band is the
+// one a host that publishes no dedicated VRAM is judged at.
 Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier);
+Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier,
+                                      const Stage4MemoryBand& band);
 
 // Judges `measurement` against `targets`, and fills the verdict.
 //

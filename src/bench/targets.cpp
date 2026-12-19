@@ -235,6 +235,26 @@ std::string MetricList(const std::vector<const Stage4MetricResult*>& rows) {
     return list;
 }
 
+// Issue #755: the band metrics whose status is fail, in one comma list, so a
+// failed memory band says which of its three readings it failed on.
+std::string MemoryBandFailureDetail(const gpu::MemoryBudgetMeasurement& measured) {
+    const struct {
+        gpu::MemoryBudgetStatus status;
+        const char* name;
+    } parts[] = {{measured.rss, "rss"}, {measured.commit, "commit"}, {measured.gpu, "gpu"}};
+    std::string detail;
+    for (const auto& part : parts) {
+        if (part.status != gpu::MemoryBudgetStatus::kFail) {
+            continue;
+        }
+        if (!detail.empty()) {
+            detail += ", ";
+        }
+        detail += part.name;
+    }
+    return detail;
+}
+
 Stage4Targets SyntheticProfile() {
     Stage4Targets targets;
     targets.title_id = kSyntheticTitleId;
@@ -352,7 +372,54 @@ Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out) {
                          "unknown budget tier id '" + text + "': known tiers are " + known);
 }
 
+Stage4MemoryBand Stage4MemoryBandForDevice(uint64_t dedicated_video_memory) noexcept {
+    Stage4MemoryBand selection;
+    if (dedicated_video_memory > 0) {
+        selection.has_band = true;
+        selection.band = gpu::ClassifyVramBand(dedicated_video_memory);
+    }
+    return selection;
+}
+
+Status ParseStage4MemoryBand(const std::string& text, Stage4MemoryBand& out) {
+    const gpu::VramBand bands[] = {gpu::VramBand::kUnder4GiB, gpu::VramBand::k4To6GiB,
+                                   gpu::VramBand::k6To10GiB, gpu::VramBand::k10To16GiB,
+                                   gpu::VramBand::k16GiBPlus};
+    for (const gpu::VramBand band : bands) {
+        if (text == gpu::VramBandName(band)) {
+            out.has_band = true;
+            out.band = band;
+            return Status::Ok();
+        }
+    }
+    return Status::Error(
+        StatusCode::InvalidArgument,
+        "unknown memory band '" + text +
+            "': known bands are under-4gib, 4to6gib, 6to10gib, 10to16gib and 16gib-plus");
+}
+
+Stage4MemoryBand Stage4MemoryBandForMeasurement(const TitleMeasurement& measurement,
+                                                const Stage4MemoryBand& option) noexcept {
+    uint64_t narrowest = 0;
+    for (const AdapterMeasurement& adapter : measurement.adapters) {
+        if (adapter.dedicated_video_memory == 0) {
+            continue;
+        }
+        if (narrowest == 0 || adapter.dedicated_video_memory < narrowest) {
+            narrowest = adapter.dedicated_video_memory;
+        }
+    }
+    if (narrowest > 0) {
+        return Stage4MemoryBandForDevice(narrowest);
+    }
+    return option;
+}
+
 Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept {
+    return Stage4TierBudgetFor(tier, Stage4MemoryBand{});
+}
+
+Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier, const Stage4MemoryBand& band) noexcept {
     Stage4TierBudget budget;
     budget.tier = tier;
     budget.id = Stage4BudgetTierName(tier);
@@ -365,14 +432,32 @@ Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept {
     budget.frame_time_p99_ms = kP99BudgetFactor * frame_budget_ms;
     budget.ladder_rungs = kGenericTierLadderRungs;
     budget.ladder_scaled_rungs = kGenericTierLadderScaledRungs;
+    if (band.has_band) {
+        // Issue #755: the three cost ceilings of the band's memory policy: the
+        // copy row takes the tracked GPU ceiling, the two process-memory rows
+        // their own ceilings.
+        const gpu::MemoryBudgetPolicy policy = gpu::MemoryBudgetPolicyForBand(band.band);
+        budget.has_memory_band = true;
+        budget.memory_band = band.band;
+        budget.bytes_copied_per_frame = static_cast<double>(policy.limits.gpu_bytes);
+        budget.peak_rss_bytes = static_cast<double>(policy.limits.rss_bytes);
+        budget.peak_commit_bytes = static_cast<double>(policy.limits.commit_bytes);
+    }
     return budget;
 }
 
 Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier) {
-    const Stage4TierBudget budget = Stage4TierBudgetFor(tier);
+    return Stage4BudgetTierTargets(title_id, tier, Stage4MemoryBand{});
+}
+
+Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier,
+                                      const Stage4MemoryBand& band) {
+    const Stage4TierBudget budget = Stage4TierBudgetFor(tier, band);
     Stage4Targets targets;
     targets.title_id = title_id;
     targets.budget_tier = budget.id;
+    targets.has_memory_band = budget.has_memory_band;
+    targets.memory_band = budget.memory_band;
     targets.source =
         std::string("The generic ") + budget.id + " performance budget tier: a " +
         detail::FormatFixed(budget.frame_time_mean_ms) + " ms mean frame-time ceiling (the " +
@@ -383,7 +468,20 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
         ", at least " + std::to_string(static_cast<uint32_t>(budget.ladder_rungs)) +
         " ladder rung with " +
         std::to_string(static_cast<uint32_t>(budget.ladder_scaled_rungs)) +
-        " scaled rungs required. The memory and copy rows are measured and carry no tier threshold.";
+        " scaled rungs required. ";
+    if (budget.has_memory_band) {
+        targets.source += std::string("The memory and copy rows take the ") +
+                          gpu::VramBandName(budget.memory_band) +
+                          " VRAM band's memory policy ceilings: " +
+                          std::to_string(static_cast<uint64_t>(budget.bytes_copied_per_frame)) +
+                          " bytes copied per frame (the tracked GPU ceiling), " +
+                          std::to_string(static_cast<uint64_t>(budget.peak_rss_bytes)) +
+                          " bytes peak RSS and " +
+                          std::to_string(static_cast<uint64_t>(budget.peak_commit_bytes)) +
+                          " bytes peak commit.";
+    } else {
+        targets.source += "The memory and copy rows are measured and carry no tier threshold.";
+    }
     targets.targets = {
         {Stage4Metric::FrameTimeMeanMs, budget.frame_time_mean_ms},
         {Stage4Metric::FrameTimeP95Ms, budget.frame_time_p95_ms},
@@ -393,6 +491,12 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
         {Stage4Metric::LadderRungs, budget.ladder_rungs},
         {Stage4Metric::LadderScaledRungs, budget.ladder_scaled_rungs},
     };
+    if (budget.has_memory_band) {
+        targets.targets.push_back(
+            {Stage4Metric::BytesCopiedPerFrame, budget.bytes_copied_per_frame});
+        targets.targets.push_back({Stage4Metric::PeakRssBytes, budget.peak_rss_bytes});
+        targets.targets.push_back({Stage4Metric::PeakCommitBytes, budget.peak_commit_bytes});
+    }
     return targets;
 }
 
@@ -415,6 +519,8 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
     verdict.targets_enforced = enforce_targets;
     verdict.profile = targets.title_id;
     verdict.budget_tier = targets.budget_tier;
+    verdict.memory_band =
+        targets.has_memory_band ? gpu::VramBandName(targets.memory_band) : std::string();
     verdict.source = targets.source;
 
     for (const Stage4Metric metric : kAllMetrics) {
@@ -473,10 +579,12 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
     }
 
     verdict.measured_per_title = unmeasured.empty() && !measurement.adapters.empty();
-    verdict.targets_met = !targets.targets.empty() && outside.empty() && verdict.measured_per_title;
 
     // Issue #582: evaluate every measured adapter against the generic
     // VRAM-band policy of its own dedicated VRAM and keep the worst reading.
+    // Issue #755: an adapter that publishes no dedicated VRAM is judged at the
+    // band a tier selected, when one was selected, rather than at the lowest
+    // band.
     for (const AdapterMeasurement& adapter : measurement.adapters) {
         if (!adapter.memory.measured) {
             continue;
@@ -489,7 +597,9 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
         usage.tracked_gpu_bytes = adapter.memory.tracked_gpu_bytes;
         usage.peak_tracked_gpu_bytes = adapter.memory.peak_tracked_gpu_bytes;
         const gpu::MemoryBudgetPolicy policy =
-            gpu::MemoryBudgetPolicyForDevice(adapter.dedicated_video_memory);
+            adapter.dedicated_video_memory == 0 && targets.has_memory_band
+                ? gpu::MemoryBudgetPolicyForBand(targets.memory_band)
+                : gpu::MemoryBudgetPolicyForDevice(adapter.dedicated_video_memory);
         const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
         if (!verdict.has_memory_budget ||
             static_cast<uint32_t>(measured.overall) >
@@ -518,6 +628,15 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
         }
     }
 
+    // Issue #755: the memory band status is a gate input. A band marked fail is
+    // a run outside its memory budget whatever the metric rows say, so the
+    // targets gate cannot be met.
+    const bool memory_band_failed =
+        verdict.has_memory_budget &&
+        verdict.memory_budget.overall == gpu::MemoryBudgetStatus::kFail;
+    verdict.targets_met = !targets.targets.empty() && outside.empty() &&
+                          verdict.measured_per_title && !memory_band_failed;
+
     std::string summary;
     if (!verdict.measured_per_title) {
         summary = "measured per title: FAIL - ";
@@ -545,9 +664,19 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
                   " Stage 4 metrics were measured; targets: PASS - every metric is inside its "
                   "target";
     } else {
-        summary = "measured per title: PASS; targets: FAIL - " +
-                  std::to_string(outside.size()) + " metric(s) outside target (" +
-                  MetricList(outside) + ")";
+        summary = "measured per title: PASS; targets: FAIL - ";
+        if (memory_band_failed) {
+            summary += "memory band " +
+                       std::string(gpu::VramBandName(verdict.memory_budget.band)) +
+                       " status is fail (" + MemoryBandFailureDetail(verdict.memory_budget) + ")";
+            if (!outside.empty()) {
+                summary += "; " + std::to_string(outside.size()) +
+                           " metric(s) outside target (" + MetricList(outside) + ")";
+            }
+        } else {
+            summary += std::to_string(outside.size()) + " metric(s) outside target (" +
+                       MetricList(outside) + ")";
+        }
         if (!verdict.targets_enforced) {
             summary += ", not enforced on this run";
         }
@@ -556,6 +685,9 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
         summary += " (profile: " + verdict.profile;
         if (!verdict.budget_tier.empty()) {
             summary += ", budget tier: " + verdict.budget_tier;
+        }
+        if (!verdict.memory_band.empty()) {
+            summary += ", memory band: " + verdict.memory_band;
         }
         summary += ")";
     }
@@ -681,6 +813,12 @@ std::string Stage4FailureText(const Stage4Verdict& verdict) {
     std::string text = "stage4: ";
     text += Stage4Passed(verdict) ? "PASS" : "FAIL";
     text += " - " + verdict.summary + "\n";
+    if (verdict.has_memory_budget &&
+        verdict.memory_budget.overall == gpu::MemoryBudgetStatus::kFail) {
+        text += "  memory_budget: band " +
+                std::string(gpu::VramBandName(verdict.memory_budget.band)) + " status fail (" +
+                MemoryBandFailureDetail(verdict.memory_budget) + ")\n";
+    }
     for (const Stage4MetricResult& row : verdict.metrics) {
         if (row.measured && (!row.has_target || row.target_met)) {
             continue;

@@ -27,6 +27,7 @@ using blackwall::matrix::BuildMatrixRunResult;
 using blackwall::matrix::DiffMatrixResults;
 using blackwall::matrix::FormatMatrixJson;
 using blackwall::matrix::FormatMatrixText;
+using blackwall::matrix::MatrixBootReportPath;
 using blackwall::matrix::MatrixConfig;
 using blackwall::matrix::MatrixDiff;
 using blackwall::matrix::MatrixOptions;
@@ -586,6 +587,56 @@ void TestFormatJsonAndText() {
                                  "package drive H, frames 2") != std::string::npos);
 }
 
+// Issue #848: once the run names an artifact directory, every configuration's
+// bounded boot is given its own --report path beside its artifacts; without
+// one the argument list is the one it always built.
+void TestBootReportArgument() {
+    const std::vector<MatrixConfig> plan = PlanMatrixConfigs();
+    MatrixOptions options;
+    options.package = "bundle";
+    options.frames = 7;
+
+    SX_REQUIRE(MatrixBootReportPath(options, ConfigById(plan, "baseline")).empty());
+    const std::vector<std::string> plain =
+        BuildMatrixBootArgs(options, ConfigById(plan, "baseline"));
+    SX_REQUIRE(plain.size() == 11);
+    for (const std::string& arg : plain) SX_REQUIRE(arg != "--report");
+
+    options.output_dir = "artifacts";
+    SX_REQUIRE(MatrixBootReportPath(options, ConfigById(plan, "baseline")) ==
+               "artifacts/baseline/boot-report.json");
+    SX_REQUIRE(MatrixBootReportPath(options, ConfigById(plan, "warp")) ==
+               "artifacts/warp/boot-report.json");
+
+    const std::vector<std::string> baseline =
+        BuildMatrixBootArgs(options, ConfigById(plan, "baseline"));
+    SX_REQUIRE(baseline.size() == 13);
+    SX_REQUIRE(baseline[11] == "--report");
+    SX_REQUIRE(baseline[12] == "artifacts/baseline/boot-report.json");
+
+    const std::vector<std::string> warp = BuildMatrixBootArgs(options, ConfigById(plan, "warp"));
+    SX_REQUIRE(warp.size() == 13);
+    SX_REQUIRE(warp[4] == "--warp");
+    SX_REQUIRE(warp[11] == "--report");
+    SX_REQUIRE(warp[12] == "artifacts/warp/boot-report.json");
+
+    const std::vector<std::string> skip_bink =
+        BuildMatrixBootArgs(options, ConfigById(plan, "skip-bink"));
+    SX_REQUIRE(skip_bink.size() == 13);
+    SX_REQUIRE(skip_bink[11] == "--report");
+    SX_REQUIRE(skip_bink[12] == "artifacts/skip-bink/boot-report.json");
+
+    // The launch flags stay ahead of the report pair.
+    MatrixOptions flagged = options;
+    flagged.safe_mode = true;
+    const std::vector<std::string> flagged_base =
+        BuildMatrixBootArgs(flagged, ConfigById(plan, "baseline"));
+    SX_REQUIRE(flagged_base.size() == 14);
+    SX_REQUIRE(flagged_base[11] == "--safe-mode");
+    SX_REQUIRE(flagged_base[12] == "--report");
+    SX_REQUIRE(flagged_base[13] == "artifacts/baseline/boot-report.json");
+}
+
 int CallMatrixCommand(const std::vector<std::string>& args) {
     std::vector<std::string> owned = args;
     std::vector<char*> argv;
@@ -616,6 +667,7 @@ int main() {
     TestPlan();
     TestSelectConfigs();
     TestBootArgs();
+    TestBootReportArgument();
     TestResultFromRecordedLogs();
     TestDiff();
     TestFormatJsonAndText();

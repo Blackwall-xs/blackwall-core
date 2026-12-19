@@ -396,6 +396,9 @@ void WriteStage4(JsonWriter& writer, const Stage4Verdict& verdict) {
     // was selected by title id alone. Written either way so the schema is the
     // same for every report.
     writer.Field("budget_tier", verdict.budget_tier);
+    // Issue #755: the VRAM memory band a tier's three cost ceilings came from,
+    // empty when no band was selected. Written either way, like budget_tier.
+    writer.Field("memory_band", verdict.memory_band);
     writer.Field("source", verdict.source);
     writer.Field("measured_per_title", verdict.measured_per_title);
     writer.Field("targets_met", verdict.targets_met);

@@ -62,6 +62,7 @@
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
@@ -4978,6 +4979,13 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
                 if (root) root->Release();
             });
     }
+    // Issue #838: the device-removal query the pool asks only when this compile
+    // fails. `GetDeviceRemovedReason()` is safe at any point and answers S_OK
+    // until the device is gone, so a failure while it names a removal is
+    // attributed to device loss rather than to the pipeline being compiled.
+    const blackwall::gpu::PipelineDeviceLostQuery device_gone = [native_dev]() -> bool {
+        return native_dev == nullptr || native_dev->GetDeviceRemovedReason() != S_OK;
+    };
     ShimPipelinePool().Submit(key, [native_dev, deferred, root_ref, key]() -> blackwall::Status {
         ID3D12PipelineState* built = nullptr;
         // F29: the worker's compile is guarded like the caller's, because a driver
@@ -4993,7 +5001,7 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
                                             "background CreateGraphicsPipelineState failed");
         }
         return blackwall::Status::Ok();
-    });
+    }, device_gone);
     const blackwall::gpu::PipelineAwaitResult awaited = ShimPipelinePool().Await(key);
     {
         std::lock_guard<std::mutex> lock(deferred->mutex);
@@ -15968,6 +15976,18 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                             }
                         }
                         if (!presented) {
+                            // Issue #744: a present the host refused with a
+                            // device-removal HRESULT records the process-wide
+                            // device-lost flag and its fault line for the live
+                            // run evidence record. Inert with the writer unset.
+                            if (blackwall::runtime::BootCodeNamesDeviceLost(
+                                    static_cast<uint32_t>(present_hr))) {
+                                char fault_line[96];
+                                std::snprintf(fault_line, sizeof(fault_line),
+                                              "device lost: present returned 0x%08X",
+                                              static_cast<unsigned>(present_hr));
+                                blackwall::NoteRunEvidenceDeviceLost(fault_line);
+                            }
                             // The game keeps running when the output is lost, so say so.
                             static std::atomic<uint64_t> not_ok{0};
                             const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
