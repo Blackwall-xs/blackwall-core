@@ -390,6 +390,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_PACKAGE_ROOT", "path"},
     {"BLACKWALL_PIPELINE_BOOK", "path"},
     {"BLACKWALL_PIPELINE_COMPILE_JOBS", "uint"},
+    {"BLACKWALL_PIPELINE_FAULTED_LIST", "bool"},
     {"BLACKWALL_PIPELINE_STALL_MS", "uint"},
     {"BLACKWALL_PIPELINE_WAIT_MS", "uint"},
     {"BLACKWALL_PIPELINE_WARMUP", "string"},
