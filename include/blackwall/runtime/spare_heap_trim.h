@@ -16,7 +16,9 @@
 // arms it, read fresh on every consultation. A pool owner registers its pool's
 // probe (its spare-bytes reading and its Trim) with RegisterSpareHeapTrimProbe
 // and notes each touch with NoteSpareHeapTrimPoolTouched; with no probe
-// registered the worker ticks the gate and trims nothing.
+// registered the worker ticks the gate and trims nothing. Register once: the
+// worker keeps the probe and calls its `spare_reading` on every tick, so a
+// probe without a live reading keeps whatever `spare_bytes` it was given.
 
 #include <cstdint>
 #include <functional>
@@ -57,8 +59,11 @@ private:
     gpu::SpareHeapTrimmer trimmer_;
 };
 
-// The pool probes the worker ticks against. Registering replaces an earlier
-// probe of the same pool kind; ClearSpareHeapTrimProbes drops every probe.
+// The pool probes the worker ticks against. Registering stores the probe for
+// the worker, which reads `spare_reading` on every tick (register once with a
+// live reading, not a snapshot); registering replaces an earlier probe of the
+// same pool kind. ClearSpareHeapTrimProbes drops every probe, so call it before
+// destroying a pool a probe points at.
 void RegisterSpareHeapTrimProbe(const gpu::SpareHeapPoolProbe& probe);
 void ClearSpareHeapTrimProbes();
 

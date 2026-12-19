@@ -3743,7 +3743,9 @@ SpareHeapTrimResult SpareHeapTrimmer::Tick(uint64_t now_ms, uint64_t usage_bytes
                         stats_.pools_skipped_active += 1;
                         continue;
                     }
-                    if (probe.spare_bytes == 0 || !probe.trim) continue;
+                    const uint64_t spare =
+                        probe.spare_reading ? probe.spare_reading() : probe.spare_bytes;
+                    if (spare == 0 || !probe.trim) continue;
                     const uint64_t returned = probe.trim();
                     result.bytes_returned[index] += returned;
                     result.bytes_total += returned;

@@ -3,9 +3,12 @@
 // and the runtime pump is driven with the switch set in this process.
 #include "sx_check.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackwall/gpu/coherence.h"
@@ -377,6 +380,50 @@ void TestWorkerStartStop() {
     _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
 }
 
+void TestWorkerReadsSpareLive() {
+    // The worker registry keeps the probe, so the gate must evaluate
+    // `spare_reading` on every tick instead of a `spare_bytes` snapshot taken at
+    // registration: a pool registered empty still trims once it holds slabs.
+    blackwall::runtime::StopSpareHeapTrimmer();
+    blackwall::runtime::ClearSpareHeapTrimProbes();
+    _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "1");
+
+    std::atomic<uint64_t> spare{0};
+    std::atomic<uint64_t> trims{0};
+    SpareHeapPoolProbe probe;
+    probe.pool = SpareHeapPool::kVramSlabs;
+    probe.spare_bytes = 0;
+    probe.spare_reading = [&spare]() { return spare.load(); };
+    probe.trim = [&trims]() {
+        trims.fetch_add(1, std::memory_order_relaxed);
+        return uint64_t{4096};
+    };
+    // Registered while the pool holds nothing.
+    blackwall::runtime::RegisterSpareHeapTrimProbe(probe);
+    SX_REQUIRE(blackwall::runtime::StartSpareHeapTrimmer(
+        1000, []() { return uint64_t{5000}; }));
+    SX_REQUIRE(blackwall::runtime::SpareHeapTrimmerRunning());
+
+    // The pool gains spare slabs after registration: the worker's tick reads
+    // the live figure and trims.
+    spare.store(8192);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1600));
+    SX_REQUIRE(trims.load() >= 1);
+    SX_REQUIRE(blackwall::runtime::SpareHeapTrimmerRunning());
+
+    // The pool drains: the gate sees zero spare bytes and stops calling Trim.
+    spare.store(0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    const uint64_t settled = trims.load();
+    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    SX_REQUIRE(trims.load() == settled);
+
+    blackwall::runtime::StopSpareHeapTrimmer();
+    SX_REQUIRE(!blackwall::runtime::SpareHeapTrimmerRunning());
+    blackwall::runtime::ClearSpareHeapTrimProbes();
+    _putenv_s("BLACKWALL_TRIM_SPARE_HEAP", "");
+}
+
 }  // namespace
 
 int main() {
@@ -389,5 +436,6 @@ int main() {
     TestPumpReadsSwitchFresh();
     TestFormatLine();
     TestWorkerStartStop();
+    TestWorkerReadsSpareLive();
     return 0;
 }

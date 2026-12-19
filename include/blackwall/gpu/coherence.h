@@ -2358,6 +2358,10 @@ struct SpareHeapTrimConfig {
 // would give back), and the Trim itself, which answers the bytes it returned.
 struct SpareHeapPoolProbe {
     SpareHeapPool pool = SpareHeapPool::kVramSlabs;
+    // Read on every tick so a probe registered once with the runtime worker
+    // sees the pool's live spare bytes. Empty falls back to `spare_bytes`.
+    std::function<uint64_t()> spare_reading;
+    // A fixed reading for a direct Tick caller that has no live reading.
     uint64_t spare_bytes = 0;
     std::function<uint64_t()> trim;
 };
