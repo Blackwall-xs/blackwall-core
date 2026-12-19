@@ -2253,6 +2253,8 @@ struct XboxD3D12DescriptorHeapProxy;
 struct XboxD3D12FenceProxy;
 struct XboxD3D12CommandAllocatorProxy;
 struct XboxD3D12SimpleObjectProxy;
+// Issue #844: the remaining proxies whose tables now carry the private-data trio.
+struct XboxDXGIDeviceProxy;
 
 void* PrivateDataHost(XboxD3D12DeviceProxy* proxy);
 void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy);
@@ -2264,6 +2266,8 @@ void* PrivateDataHost(XboxD3D12DescriptorHeapProxy* proxy);
 void* PrivateDataHost(XboxD3D12FenceProxy* proxy);
 void* PrivateDataHost(XboxD3D12CommandAllocatorProxy* proxy);
 void* PrivateDataHost(XboxD3D12SimpleObjectProxy* proxy);
+void* PrivateDataHost(XboxDXGIDeviceProxy* proxy);
+void* PrivateDataHost(XboxD3D12PipelineLibraryProxy* proxy);
 
 enum class PrivateDataOp : uint8_t { Get = 0, Set = 1, SetInterface = 2 };
 
@@ -4044,6 +4048,17 @@ struct XboxD3D12PipelineLibraryProxy {
 #endif
 };
 
+// Issue #844: the host library the proxy wraps is the object its private-data
+// trio forwards to.
+void* PrivateDataHost(XboxD3D12PipelineLibraryProxy* proxy) {
+#if defined(_WIN32)
+    return proxy ? proxy->native : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+
 // F9: the pipeline journal is written back when the device goes away. The
 // definitions are below, beside the pool they belong to; the device's own
 // teardown runs above the pool it waits for.
@@ -5780,12 +5795,35 @@ intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryRelease(void* self, uintptr_t, ui
     return static_cast<intptr_t>(remaining);
 }
 
-// The private-data slots and SetName are the object's, not the library's: they
-// are answered here rather than forwarded, because only SetName has a meaning the
-// host can serve.
+// The default handler of any slot BuildPipelineLibraryVtable leaves unassigned.
+// The table wires all 13 of its slots, so this answers only the probe template
+// the slot map compares against.
 intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryPrivateData(void*, uintptr_t, uintptr_t, uintptr_t,
                                                          uintptr_t) {
     return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
+}
+
+// Issue #844: the private-data trio the pipeline-library table wires at slots 3
+// to 5 (ID3D12Object order). The table's slot type takes four payload words, so
+// the three callbacks carry that arity and still hand the call to the shared
+// PrivateDataCall forwarder and its host hook.
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryGetPrivateData(void* self, uintptr_t a1,
+                                                             uintptr_t a2, uintptr_t a3,
+                                                             uintptr_t) {
+    return PrivateDataCall(static_cast<XboxD3D12PipelineLibraryProxy*>(self), PrivateDataOp::Get,
+                           a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySetPrivateData(void* self, uintptr_t a1,
+                                                             uintptr_t a2, uintptr_t a3,
+                                                             uintptr_t) {
+    return PrivateDataCall(static_cast<XboxD3D12PipelineLibraryProxy*>(self), PrivateDataOp::Set,
+                           a1, a2, a3);
+}
+intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySetPrivateDataInterface(void* self, uintptr_t a1,
+                                                                      uintptr_t a2, uintptr_t a3,
+                                                                      uintptr_t) {
+    return PrivateDataCall(static_cast<XboxD3D12PipelineLibraryProxy*>(self),
+                           PrivateDataOp::SetInterface, a1, a2, a3);
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK PipelineLibrarySetName(void* self, uintptr_t name, uintptr_t,
@@ -5952,6 +5990,9 @@ std::array<PipelineLibraryFn, 13> BuildPipelineLibraryVtable() {
     vtbl[0] = &PipelineLibraryQueryInterface;
     vtbl[1] = &PipelineLibraryAddRef;
     vtbl[2] = &PipelineLibraryRelease;
+    vtbl[3] = &PipelineLibraryGetPrivateData;
+    vtbl[4] = &PipelineLibrarySetPrivateData;
+    vtbl[5] = &PipelineLibrarySetPrivateDataInterface;
     vtbl[6] = &PipelineLibrarySetName;
     vtbl[7] = &PipelineLibraryGetDevice;
     vtbl[8] = &PipelineLibraryStorePipeline;
@@ -14334,8 +14375,41 @@ std::array<ComVtableFn, 150> BuildCmdListVtableV4() {
     return vtbl;
 }
 const auto kXboxCmdListProxyVtblV4 = BuildCmdListVtableV4();
+// Issue #844: the DMA command-list table has a counted probe of its own, so a
+// slot it leaves unassigned is counted under the DMA interface kind in the
+// slot telemetry instead of under the graphics command list's.
+template <int Slot>
+intptr_t BLACKWALL_GDK_CALLBACK DmaCmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST, static_cast<uint32_t>(Slot));
+    RecordSlotImpact("XboxID3D12DmaCommandList", static_cast<uint32_t>(Slot),
+                     kImpactNotImplemented,
+                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+    if (TraceEnabled()) {
+        // Formatted into a local buffer and written with one call, so the shared
+        // hex/dec manipulators of std::cerr cannot leak into another thread's line.
+        char line[160];
+        std::snprintf(line, sizeof(line),
+                      "[Blackwall][d3d12_xs] XboxID3D12DmaCommandList::vtable[%d](a1=0x%llx, "
+                      "a2=0x%llx, a3=0x%llx) -> E_NOTIMPL\n",
+                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                      static_cast<unsigned long long>(a3));
+        std::cerr << line;
+    }
+    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+}
+template <size_t... Is>
+constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDmaCmdListVtable(
+    std::index_sequence<Is...>) {
+    return {&CmdListQueryInterface, &CmdListAddRef, &CmdListRelease,
+            &DmaCmdListTracedSlot<static_cast<int>(Is + 3)>...};
+}
 std::array<ComVtableFn, 96> BuildDmaCmdListVtable() {
-    auto vtbl = MakeCmdListVtable(std::make_index_sequence<93>{});
+    auto vtbl = MakeDmaCmdListVtable(std::make_index_sequence<93>{});
+    // Issue #844: the shared private-data trio and SetName the list object
+    // carries, before the copy-list methods.
+    vtbl[3] = &CmdListGetPrivateData;
+    vtbl[4] = &CmdListSetPrivateData;
+    vtbl[5] = &CmdListSetPrivateDataInterface;
     vtbl[6] = &CmdListSetName;
     vtbl[8] = &CmdListGetType;
     vtbl[9] = &CmdListClose;
@@ -17748,6 +17822,21 @@ struct XboxDXGIDeviceProxy {
     XboxD3D12DeviceProxy* parent_device = nullptr;
 };
 
+// Issue #844: the DXGI device proxy is an interface of the console device its
+// parent proxy wraps, so its private data forwards to that device's host
+// object. The host device answers the trio at the ID3D12Object positions, which
+// is what PrivateDataCall forwards to; the proxy table below installs the same
+// trio in IDXGIObject order.
+void* PrivateDataHost(XboxDXGIDeviceProxy* proxy) {
+#if defined(_WIN32)
+    return (proxy && proxy->parent_device) ? proxy->parent_device->pc_device : nullptr;
+#else
+    (void)proxy;
+    return nullptr;
+#endif
+}
+BLACKWALL_DEFINE_PRIVATE_DATA_SLOTS(DxgiDevProxy, XboxDXGIDeviceProxy)
+
 intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto* obj = static_cast<XboxDXGIDeviceProxy*>(self);
     auto** out = reinterpret_cast<void**>(ppv);
@@ -17815,6 +17904,7 @@ intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppA
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
+    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE, static_cast<uint32_t>(Slot));
     RecordSlotImpact("XboxIDXGIDevice", static_cast<uint32_t>(Slot), kImpactNotImplemented,
                      reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
     if (TraceEnabled()) {
@@ -17837,6 +17927,12 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDxgiDevProxyVtable(std:
 
 std::array<ComVtableFn, 24> BuildDxgiDevProxyVtable() {
     auto vtbl = MakeDxgiDevProxyVtable(std::make_index_sequence<21>{});
+    // Issue #844: IDXGIObject order at slots 3 to 5: SetPrivateData,
+    // SetPrivateDataInterface, GetPrivateData. IDXGIObject declares no SetName
+    // (slot 6 is GetParent), so no name-setting slot exists on this table.
+    vtbl[3] = &DxgiDevProxySetPrivateData;
+    vtbl[4] = &DxgiDevProxySetPrivateDataInterface;
+    vtbl[5] = &DxgiDevProxyGetPrivateData;
     vtbl[6] = &DxgiDevProxyGetParent;  // IDXGIObject::GetParent (+0x30)
     vtbl[7] = &DxgiDevProxyGetAdapter;
     return vtbl;
@@ -31131,38 +31227,83 @@ int32_t D3D12XboxLoadPipelineCache(
 namespace {
 
 struct VtableMapSelection {
-    const ComVtableFn* table = nullptr;
+    const void* const* table = nullptr;
     size_t table_count = 0;
-    const ComVtableFn* probe_template = nullptr;
+    const void* const* probe_template = nullptr;
     size_t probe_count = 0;
     const blackwall::gpu::d3d12x::VtableSlotInfo* map = nullptr;
     size_t map_count = 0;
 };
 
+// The slot addresses of a table of function pointers. The map validation only
+// compares and hands back those addresses; it never calls through this view.
+template <typename Fn, size_t N>
+const void* const* TableSlotAddresses(const std::array<Fn, N>& table) {
+    return reinterpret_cast<const void* const*>(
+        reinterpret_cast<const void*>(table.data()));
+}
+
 // The tables BuildXboxDeviceProxyVtable and BuildCmdListVtable start from, with
 // every slot on its counted probe handler. A slot the built table points at
-// this entry for is a probe; any other entry is a wired method.
+// this entry for is a probe; any other entry is a wired method. Issue #844 adds
+// the templates of the DMA command-list table, the IDXGI device proxy and the
+// pipeline-library proxy.
 const auto kDeviceProbeSlotTemplate = MakeProxyVtable(std::make_index_sequence<133>{});
 const auto kCmdListProbeSlotTemplate = MakeCmdListVtable(std::make_index_sequence<147>{});
+const auto kDmaCmdListProbeSlotTemplate = MakeDmaCmdListVtable(std::make_index_sequence<93>{});
+const auto kDxgiDeviceProbeSlotTemplate = MakeDxgiDevProxyVtable(std::make_index_sequence<21>{});
+std::array<PipelineLibraryFn, 13> BuildPipelineLibraryProbeTemplate() {
+    std::array<PipelineLibraryFn, 13> vtbl{};
+    for (auto& slot : vtbl) slot = &PipelineLibraryPrivateData;
+    return vtbl;
+}
+const auto kPipelineLibraryProbeSlotTemplate = BuildPipelineLibraryProbeTemplate();
 
 bool SelectVtableMap(uint32_t interface_kind, VtableMapSelection* out) {
     if (!out) return false;
     if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DEVICE) {
-        out->table = kXboxDeviceProxyVtbl.data();
+        out->table = TableSlotAddresses(kXboxDeviceProxyVtbl);
         out->table_count = kXboxDeviceProxyVtbl.size();
-        out->probe_template = kDeviceProbeSlotTemplate.data();
+        out->probe_template = TableSlotAddresses(kDeviceProbeSlotTemplate);
         out->probe_count = kDeviceProbeSlotTemplate.size();
         out->map = d3d12x::kDeviceVtableSlotMap.data();
         out->map_count = d3d12x::kDeviceVtableSlotMap.size();
         return true;
     }
     if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) {
-        out->table = kXboxCmdListProxyVtbl.data();
+        out->table = TableSlotAddresses(kXboxCmdListProxyVtbl);
         out->table_count = kXboxCmdListProxyVtbl.size();
-        out->probe_template = kCmdListProbeSlotTemplate.data();
+        out->probe_template = TableSlotAddresses(kCmdListProbeSlotTemplate);
         out->probe_count = kCmdListProbeSlotTemplate.size();
         out->map = d3d12x::kCmdListVtableSlotMap.data();
         out->map_count = d3d12x::kCmdListVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST) {
+        out->table = TableSlotAddresses(kXboxDmaCmdListProxyVtbl);
+        out->table_count = kXboxDmaCmdListProxyVtbl.size();
+        out->probe_template = TableSlotAddresses(kDmaCmdListProbeSlotTemplate);
+        out->probe_count = kDmaCmdListProbeSlotTemplate.size();
+        out->map = d3d12x::kDmaCmdListVtableSlotMap.data();
+        out->map_count = d3d12x::kDmaCmdListVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE) {
+        out->table = TableSlotAddresses(kXboxDXGIDeviceProxyVtbl);
+        out->table_count = kXboxDXGIDeviceProxyVtbl.size();
+        out->probe_template = TableSlotAddresses(kDxgiDeviceProbeSlotTemplate);
+        out->probe_count = kDxgiDeviceProbeSlotTemplate.size();
+        out->map = d3d12x::kDxgiDeviceVtableSlotMap.data();
+        out->map_count = d3d12x::kDxgiDeviceVtableSlotMap.size();
+        return true;
+    }
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY) {
+        out->table = TableSlotAddresses(kXboxPipelineLibraryVtbl);
+        out->table_count = kXboxPipelineLibraryVtbl.size();
+        out->probe_template = TableSlotAddresses(kPipelineLibraryProbeSlotTemplate);
+        out->probe_count = kPipelineLibraryProbeSlotTemplate.size();
+        out->map = d3d12x::kPipelineLibraryVtableSlotMap.data();
+        out->map_count = d3d12x::kPipelineLibraryVtableSlotMap.size();
         return true;
     }
     return false;
@@ -31177,7 +31318,7 @@ bool VtableMapMatchesSelection(const VtableMapSelection& selection) {
     for (size_t i = 0; i < selection.table_count; ++i) {
         const auto& entry = selection.map[i];
         if (entry.slot != i || entry.name == nullptr || entry.name[0] == '\0') return false;
-        // Slots 0 to 2 are the shared IUnknown prefix, which both tables carry
+        // Slots 0 to 2 are the shared IUnknown prefix, which every table carries
         // from the start, so they are never probes. Every slot past the prefix
         // is a probe when it still points at the template's traced stub.
         const bool table_is_probe = i >= 3 && selection.table[i] == selection.probe_template[i];
@@ -31220,7 +31361,7 @@ int32_t D3D12XboxGetVtableSlotHandler(uint32_t interface_kind, uint32_t slot,
     if (!SelectVtableMap(interface_kind, &selection)) return -1;
     if (!VtableMapMatchesSelection(selection)) return -1;
     if (slot >= selection.table_count) return -1;
-    *out_handler = reinterpret_cast<void*>(selection.table[slot]);
+    *out_handler = const_cast<void*>(selection.table[slot]);
     return 0;
 }
 
