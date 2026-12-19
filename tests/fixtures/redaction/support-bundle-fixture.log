@@ -1,0 +1,18 @@
+# Synthetic support-bundle fixture for tools/redaction_check.py (issue #780).
+# Every value below is invented for this test. None of it is a real credential,
+# a real account, a real mailbox or a real user folder.
+blackwall-frame-log v3
+# blackwall-frame-log session schema=1 build_id=cl-synthetic adapter=Synthetic resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 session_start_utc=2026-12-19T00:00:00Z
+frame=0 cpu_us=500 gpu_wait_us=0 gpu_us=1200 present_mode=software pacing_target_us=16667 flags=none
+frame=1 cpu_us=400 gpu_wait_us=16700 present_mode=software pacing_target_us=16667 flags=none
+home_path=\Users\exampleuser\AppData\Local\Blackwall\minidumps
+profile_env=%USERPROFILE%\AppData\Local
+api_key=synthetic-fixture-key-value
+password_hint=not-a-real-password
+remote credential blob ghp_syntheticFixtureValue012345 seen
+Authorization: Bearer synthetic-bearer-value-12345
+Authorization: Basic c3ludGhldGljLWJhc2ljLXZhbHVl
+jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ tail
+contact=player.one@example.invalid
+account_id=2535410000000001
+session frames=2 period_mean_us=8600 period_p95_us=16700 period_p99_us=16700 period_low1_us=500 period_max_us=16700 hitches=0 hitch_threshold_us=50000

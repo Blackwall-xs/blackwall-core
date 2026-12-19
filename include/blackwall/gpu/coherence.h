@@ -30,6 +30,8 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/placed_shadow_slab_allocator.h"
+#include "blackwall/gpu/streamed_buffer_range_pool.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 namespace blackwall {
@@ -1732,131 +1734,108 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// The placed shadow-buffer slabs (stage F80, the `ownedslab` shape)
+// Issue #765: the small shadow and streamed range wiring behind one switch
 // ---------------------------------------------------------------------------
 //
-// A small GPU-owned shadow buffer used to be a committed resource of its own,
-// and a committed resource is a kernel call the title's thread waits on. The
-// console keeps its shadow memory in a few large slabs; the host answers the
-// same with a placed resource inside a placed heap, and the pool below is the
-// decision layer that carves small shadow buffers out of 16 MiB heaps without
-// making one host call.
+// Two allocators landed unwired in this tree: PlacedShadowSlabAllocator (issue
+// #682, small GPU-owned shadow buffers) and StreamedBufferRangePool (issue
+// #685, transient sub-ranges over host resource slabs). The duplicate F80
+// ShadowSlabPool was removed when this became the first runtime call site, as
+// ADR 0005 binds. Issue #765 wires both behind the single class B switch
+// BLACKWALL_SHADOW_SLAB_ALLOCATOR (exact `1`, off by default, read fresh on
+// every decision). With the switch off the shim takes the per-buffer committed
+// paths it always took and none of these counters move.
 //
-// The pool is bounded by a slack cap: the bytes the slabs keep are at most
-// `2 * live + 64 MiB`, where `live` is what the sub-allocations hold. A pool
-// whose slabs are mostly holes - fragmentation past the cap - stops opening
-// slabs and answers the request standalone, which is the committed resource
-// the title would have had anyway, and the pool's accounting does not move.
-// A `Trim` gives the whole-empty slabs back and the pool starts placing
-// again.
+// ShadowSlabWiring serializes one PlacedShadowSlabAllocator lane (the shim
+// keeps one lane per device) and counts the requests served from a slab and the
+// per-buffer fallbacks when a slab was refused or exhausted. A request over the
+// small-shadow threshold or one the retention cap turns into a standalone
+// answer is counted as a fallback and the caller keeps its per-buffer path.
+//
+// StreamedRangeWiring wraps a StreamedBufferRangePool with the same counting
+// contract for transient streamed ranges (the packed readback staging range): a
+// carved range is a slab carve, and a pool refusal (zero size, alignment
+// overflow, request larger than a slab, slab exhaustion or a slab factory that
+// refuses) is a per-buffer fallback. Slab creation and destruction go through
+// the callbacks the caller supplies; the wrapper counts the slabs and slab
+// bytes the callbacks created and released.
 
-inline constexpr uint64_t kShadowSlabBytes = 16ull * 1024ull * 1024ull;
-inline constexpr uint64_t kShadowSlabMaxBlockBytes = 1ull * 1024ull * 1024ull;
-inline constexpr uint64_t kShadowSlabPlacementAlignment = 64ull * 1024ull;
-inline constexpr uint64_t kShadowSlabSlackFloorBytes = 64ull * 1024ull * 1024ull;
+inline constexpr std::size_t kShadowSlabStagingAlignmentBytes = 64ull * 1024ull;
+inline constexpr std::size_t kShadowSlabStagingMaxBytes = kSmallShadowThresholdBytes;
+inline constexpr uint64_t kStreamedRangeSlabBytes = 4ull * 1024ull * 1024ull;
+inline constexpr uint64_t kStreamedRangeDefaultAlignment = 256;
 
-enum class ShadowSlabOutcome : uint32_t {
-    // Sub-allocated inside a slab heap: `slab` and `offset` name where.
-    Placed = 0,
-    // No slab had a hole, and opening one would pass the slack cap: the
-    // caller creates the buffer standalone and the pool counts it.
-    Standalone = 1,
-    // No bytes, or more than one block holds.
-    Refused = 2,
+bool ShadowSlabAllocatorEnabled() noexcept;
+
+struct ShadowSlabWiringStats {
+    uint64_t slabs = 0;          // slabs the allocator keeps
+    uint64_t slab_bytes = 0;     // bytes the kept slabs hold
+    uint64_t live_bytes = 0;     // bytes the live slab carves hold
+    uint64_t carves = 0;         // requests served from a slab
+    uint64_t fallbacks = 0;      // requests counted for the per-buffer path
 };
 
-const char* ShadowSlabOutcomeName(ShadowSlabOutcome outcome) noexcept;
-
-// Where one shadow buffer sits. A `Standalone` answer carries no slab and no
-// offset: the caller owns the whole resource.
-struct ShadowSlabPlacement {
-    ShadowSlabOutcome outcome = ShadowSlabOutcome::Refused;
-    uint32_t slab = 0;      // the slab slot, stable for the pool's life
-    uint64_t offset = 0;    // bytes from the slab's start
-    uint64_t bytes = 0;     // the bytes reserved (the request rounded to alignment)
-};
-
-struct ShadowSlabStats {
-    uint64_t slabs = 0;              // slab heaps the pool keeps
-    uint64_t kept_bytes = 0;         // bytes the slabs hold
-    uint64_t live_bytes = 0;         // bytes the live placements hold
-    uint64_t peak_live_bytes = 0;
-    uint64_t allocations = 0;        // requests the slabs served
-    uint64_t reuses = 0;             // ones served from a hole a release made
-    uint64_t standalone = 0;         // requests the slack cap turned away
-    uint64_t refusals = 0;
-    uint64_t trimmed_slabs = 0;
-    uint64_t trimmed_bytes = 0;
-};
-
-class ShadowSlabPool {
+class ShadowSlabWiring {
 public:
-    explicit ShadowSlabPool(uint64_t slab_bytes = kShadowSlabBytes,
-                            uint64_t max_block_bytes = kShadowSlabMaxBlockBytes,
-                            uint64_t alignment = kShadowSlabPlacementAlignment,
-                            uint64_t slack_floor_bytes = kShadowSlabSlackFloorBytes);
-    ShadowSlabPool(const ShadowSlabPool&) = delete;
-    ShadowSlabPool& operator=(const ShadowSlabPool&) = delete;
+    explicit ShadowSlabWiring(std::size_t slab_bytes = kDefaultShadowSlabBytes,
+                              std::size_t alignment = kDefaultShadowAlignment);
+    ShadowSlabWiring(const ShadowSlabWiring&) = delete;
+    ShadowSlabWiring& operator=(const ShadowSlabWiring&) = delete;
 
-    // Places a shadow buffer of `bytes` bytes. The answer is `Placed` with the
-    // slot and offset filled, `Standalone` when the slack cap says the next
-    // slab is not worth it, or `Refused` for a request no slab can hold.
-    ShadowSlabOutcome Allocate(uint64_t bytes, ShadowSlabPlacement& out);
+    // Carves `bytes` from a slab. Returns true and fills `out` for a slab
+    // allocation; returns false (and counts a fallback) for an oversized
+    // request, an allocator refusal, or a standalone answer from the cap.
+    bool Allocate(std::size_t bytes, std::size_t alignment, SlabAllocation& out);
 
-    // Gives a placement back. False (and no accounting moved) when the
-    // placement is not the pool's, or one already given back.
-    bool Release(const ShadowSlabPlacement& placement);
+    // Returns a slab allocation to its slab. False when the allocator refused it.
+    bool Free(const SlabAllocation& alloc);
 
-    // Releases every slab whose blocks are all free, and answers the bytes
-    // that gave back. The slot a released slab held is never reused.
-    uint64_t Trim();
+    // Retires empty slabs and answers how many were retired.
+    std::size_t RetireUnusedSlabs();
 
-    // Drops every record. The caller releases the host heaps first.
-    void Reset();
+    // True while the slab id names a slab the allocator still keeps.
+    bool HasSlab(std::int64_t slab_id) const;
 
-    ShadowSlabStats GetStats() const;
-    // The slab slots the pool has made, trimmed ones included.
-    size_t SlabSlots() const;
-    uint64_t slab_bytes() const noexcept { return slab_bytes_; }
+    ShadowSlabWiringStats Stats() const noexcept;
 
 private:
-    struct Extent {
-        uint64_t offset = 0;
-        uint64_t bytes = 0;
-    };
-    struct Slab {
-        uint64_t bytes = 0;
-        std::vector<Extent> free;  // ascending, coalesced
-        bool trimmed = false;
-        // Whether a release ever gave this slab bytes back: a placement into
-        // such a slab is a reuse, not the slab being filled for the first
-        // time.
-        bool ever_released = false;
-        bool idle() const {
-            return free.size() == 1 && free[0].offset == 0 && free[0].bytes == bytes;
-        }
-    };
-    // One live sub-allocation, kept so a release is the pool's own and a
-    // double release is visible rather than a free list corrupted in place.
-    struct Live {
-        uint32_t slab = 0;
-        uint64_t offset = 0;
-        uint64_t bytes = 0;
-    };
+    PlacedShadowSlabAllocator allocator_;
+    uint64_t carves_ = 0;
+    uint64_t fallbacks_ = 0;
+};
 
-    const Slab* FindSlab(uint32_t slot) const;
-    bool PlaceInSlab(Slab& slab, uint64_t reserved, uint64_t& out_offset);
-    void ReturnExtent(Slab& slab, uint64_t offset, uint64_t bytes);
+struct StreamedRangeWiringStats {
+    uint64_t slabs = 0;          // slabs the pool currently keeps
+    uint64_t slab_bytes = 0;     // bytes those slabs hold
+    uint64_t carves = 0;         // ranges the pool carved
+    uint64_t fallbacks = 0;      // range requests that fell back per buffer
+    uint64_t slab_creates = 0;   // slabs the factory created
+    uint64_t slab_releases = 0;  // slabs destroyed
+};
 
-    uint64_t slab_bytes_ = kShadowSlabBytes;
-    uint64_t max_block_bytes_ = kShadowSlabMaxBlockBytes;
-    uint64_t alignment_ = kShadowSlabPlacementAlignment;
-    uint64_t slack_floor_bytes_ = kShadowSlabSlackFloorBytes;
-    std::vector<Slab> slabs_;
-    std::vector<Live> live_placements_;
-    uint64_t live_bytes_ = 0;
-    ShadowSlabStats stats_;
-    mutable std::mutex mutex_;
+class StreamedRangeWiring {
+public:
+    explicit StreamedRangeWiring(StreamedBufferPoolConfig config);
+    ~StreamedRangeWiring();
+    StreamedRangeWiring(const StreamedRangeWiring&) = delete;
+    StreamedRangeWiring& operator=(const StreamedRangeWiring&) = delete;
+
+    Status Allocate(uint64_t bytes, uint64_t alignment, StreamedBufferRange& out);
+    Status Free(const StreamedBufferRange& range, uint64_t fence_value = 0);
+    void RetireCompleted(uint64_t completed_fence);
+    StreamedRangeWiringStats Stats() const;
+
+private:
+    // The counters come before the pool: the pool's destructor invokes the
+    // destroy_slab callback this wrapper installed, and that callback updates
+    // these atomics, so the pool must be destroyed while they are still alive.
+    std::atomic<uint64_t> slabs_{0};
+    std::atomic<uint64_t> slab_bytes_{0};
+    std::atomic<uint64_t> carves_{0};
+    std::atomic<uint64_t> fallbacks_{0};
+    std::atomic<uint64_t> slab_creates_{0};
+    std::atomic<uint64_t> slab_releases_{0};
+    std::unique_ptr<StreamedBufferRangePool> pool_;
 };
 
 // ---------------------------------------------------------------------------

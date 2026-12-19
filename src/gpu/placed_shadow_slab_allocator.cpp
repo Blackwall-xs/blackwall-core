@@ -365,6 +365,10 @@ PlacedShadowSlabAllocator::FindSlabIndex(std::int64_t slab_id) const {
     return std::nullopt;
 }
 
+bool PlacedShadowSlabAllocator::HasSlab(std::int64_t slab_id) const {
+    return FindSlabIndex(slab_id).has_value();
+}
+
 SlabAllocatorStats PlacedShadowSlabAllocator::Stats() const noexcept {
     SlabAllocatorStats stats;
     stats.slab_count = slabs_.size();

@@ -2983,219 +2983,143 @@ ShardedWriteWatchJournal::Stats ShardedWriteWatchJournal::GetStats() const {
 }
 
 // ---------------------------------------------------------------------------
-// The placed shadow-buffer slabs (stage F80, the `ownedslab` shape)
+// Issue #765: the small shadow and streamed range wiring behind one switch
 // ---------------------------------------------------------------------------
 
-const char* ShadowSlabOutcomeName(ShadowSlabOutcome outcome) noexcept {
-    switch (outcome) {
-        case ShadowSlabOutcome::Placed:
-            return "placed";
-        case ShadowSlabOutcome::Standalone:
-            return "standalone";
-        case ShadowSlabOutcome::Refused:
-            return "refused";
-    }
-    return "unknown";
+namespace {
+
+constexpr const char* kShadowSlabAllocatorEnvVar = "BLACKWALL_SHADOW_SLAB_ALLOCATOR";
+
+bool ShadowSlabSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
-ShadowSlabPool::ShadowSlabPool(uint64_t slab_bytes, uint64_t max_block_bytes, uint64_t alignment,
-                               uint64_t slack_floor_bytes)
-    : slab_bytes_(slab_bytes ? slab_bytes : kShadowSlabBytes),
-      max_block_bytes_(max_block_bytes),
-      alignment_(alignment),
-      slack_floor_bytes_(slack_floor_bytes) {
-    // An alignment of zero means the host's own default; the mask arithmetic
-    // below needs a power of two, and a caller that named neither gets the
-    // console's 64 KiB placement.
-    if (alignment_ == 0 || (alignment_ & (alignment_ - 1)) != 0) {
-        alignment_ = kShadowSlabPlacementAlignment;
+}  // namespace
+
+bool ShadowSlabAllocatorEnabled() noexcept {
+    // Read fresh on every decision rather than cached, so a test that flips
+    // the variable in its own process sees the flip.
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kShadowSlabAllocatorEnvVar) != 0) {
+        value = nullptr;
     }
+    const bool enabled = ShadowSlabSwitchIsOn(value);
+    std::free(value);
+    return enabled;
+#else
+    return ShadowSlabSwitchIsOn(std::getenv(kShadowSlabAllocatorEnvVar));
+#endif
 }
 
-const ShadowSlabPool::Slab* ShadowSlabPool::FindSlab(uint32_t slot) const {
-    if (slot >= slabs_.size()) {
-        return nullptr;
-    }
-    const Slab& slab = slabs_[slot];
-    return slab.trimmed ? nullptr : &slab;
-}
+ShadowSlabWiring::ShadowSlabWiring(std::size_t slab_bytes, std::size_t alignment)
+    : allocator_(slab_bytes, alignment) {}
 
-bool ShadowSlabPool::PlaceInSlab(Slab& slab, uint64_t reserved, uint64_t& out_offset) {
-    for (auto it = slab.free.begin(); it != slab.free.end(); ++it) {
-        const uint64_t aligned =
-            (it->offset + alignment_ - 1) & ~(alignment_ - 1);
-        const uint64_t end = aligned + reserved;
-        if (aligned < it->offset || end > it->offset + it->bytes) {
-            continue;
-        }
-        out_offset = aligned;
-        // Split the hole around the placement: the bytes before the aligned
-        // offset stay free, and so do the bytes past its end.
-        Extent head{it->offset, aligned - it->offset};
-        Extent tail{end, it->offset + it->bytes - end};
-        it = slab.free.erase(it);
-        if (tail.bytes != 0) {
-            it = slab.free.insert(it, tail);
-            ++it;
-        }
-        if (head.bytes != 0) {
-            it = slab.free.insert(it, head);
-        }
-        return true;
-    }
-    return false;
-}
-
-void ShadowSlabPool::ReturnExtent(Slab& slab, uint64_t offset, uint64_t bytes) {
-    slab.ever_released = true;
-    auto it = slab.free.begin();
-    while (it != slab.free.end() && it->offset < offset) {
-        ++it;
-    }
-    it = slab.free.insert(it, Extent{offset, bytes});
-    // Coalesce with the neighbours the release joined.
-    auto next = std::next(it);
-    if (next != slab.free.end() && next->offset == it->offset + it->bytes) {
-        it->bytes += next->bytes;
-        next = slab.free.erase(next);
-    }
-    if (it != slab.free.begin()) {
-        auto previous = std::prev(it);
-        if (previous->offset + previous->bytes == it->offset) {
-            previous->bytes += it->bytes;
-            slab.free.erase(it);
-        }
-    }
-}
-
-ShadowSlabOutcome ShadowSlabPool::Allocate(uint64_t bytes, ShadowSlabPlacement& out) {
-    out = ShadowSlabPlacement{};
-    if (bytes == 0 || bytes > max_block_bytes_) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.refusals += 1;
-        return ShadowSlabOutcome::Refused;
-    }
-    const uint64_t reserved = (bytes + alignment_ - 1) & ~(alignment_ - 1);
-    std::lock_guard<std::mutex> lock(mutex_);
-    // First fit over the slabs the pool already keeps, in the order they were
-    // opened: a run of small shadow buffers packs into the slab it opened
-    // first instead of spreading.
-    for (size_t index = 0; index < slabs_.size(); ++index) {
-        Slab& slab = slabs_[index];
-        if (slab.trimmed) {
-            continue;
-        }
-        uint64_t offset = 0;
-        if (PlaceInSlab(slab, reserved, offset)) {
-            live_placements_.push_back(Live{static_cast<uint32_t>(index), offset, reserved});
-            live_bytes_ += reserved;
-            stats_.live_bytes = live_bytes_;
-            stats_.peak_live_bytes = std::max<uint64_t>(stats_.peak_live_bytes, live_bytes_);
-            stats_.allocations += 1;
-            if (slab.ever_released) {
-                // The hole this placement took was opened by a release.
-                stats_.reuses += 1;
-            }
-            out = ShadowSlabPlacement{ShadowSlabOutcome::Placed,
-                                      static_cast<uint32_t>(index), offset, reserved};
-            return ShadowSlabOutcome::Placed;
-        }
-    }
-    // No hole anywhere. Opening a slab is the pool's own slack: the cap is
-    // what bounds it. `kept` is what the slabs hold, `live` what the
-    // placements hold, and the cap is `2 * live + slack_floor` - the issue's
-    // `2 * live + 64 MiB` on the defaults. Past it, the fragmentation the
-    // pool is holding is worth more than the kernel call the next standalone
-    // resource costs, so the request falls back and the pool's accounting
-    // does not move.
-    const uint64_t cap = 2 * live_bytes_ + slack_floor_bytes_;
-    if (stats_.kept_bytes + slab_bytes_ <= cap) {
-        Slab slab;
-        slab.bytes = slab_bytes_;
-        slab.free.push_back(Extent{0, slab_bytes_});
-        slabs_.push_back(std::move(slab));
-        const uint32_t slot = static_cast<uint32_t>(slabs_.size() - 1);
-        stats_.slabs += 1;
-        stats_.kept_bytes += slab_bytes_;
-        uint64_t offset = 0;
-        if (PlaceInSlab(slabs_.back(), reserved, offset)) {
-            live_placements_.push_back(Live{slot, offset, reserved});
-            live_bytes_ += reserved;
-            stats_.live_bytes = live_bytes_;
-            stats_.peak_live_bytes = std::max<uint64_t>(stats_.peak_live_bytes, live_bytes_);
-            stats_.allocations += 1;
-            out = ShadowSlabPlacement{ShadowSlabOutcome::Placed, slot, offset, reserved};
-            return ShadowSlabOutcome::Placed;
-        }
-    }
-    stats_.standalone += 1;
-    // The standalone answer names no slab and no offset: the caller owns the
-    // whole resource it now has to create itself.
-    out = ShadowSlabPlacement{ShadowSlabOutcome::Standalone, 0, 0, 0};
-    return ShadowSlabOutcome::Standalone;
-}
-
-bool ShadowSlabPool::Release(const ShadowSlabPlacement& placement) {
-    if (placement.outcome != ShadowSlabOutcome::Placed) {
+bool ShadowSlabWiring::Allocate(std::size_t bytes, std::size_t alignment,
+                                SlabAllocation& out) {
+    out = SlabAllocation{};
+    if (bytes == 0 || bytes > kShadowSlabStagingMaxBytes) {
+        ++fallbacks_;
         return false;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = std::find_if(live_placements_.begin(), live_placements_.end(),
-                           [&](const Live& live) {
-                               return live.slab == placement.slab && live.offset == placement.offset &&
-                                      live.bytes == placement.bytes;
-                           });
-    if (it == live_placements_.end()) {
+    SlabAllocation allocation;
+    const Status status = allocator_.Allocate(bytes, alignment, &allocation);
+    if (!status.ok()) {
+        ++fallbacks_;
         return false;
     }
-    Slab* slab = const_cast<Slab*>(FindSlab(placement.slab));
-    if (!slab) {
-        // A trimmed slab cannot hold a live placement; the record is stale.
-        live_placements_.erase(it);
+    if (allocation.kind != AllocationKind::SlabAllocation) {
+        // The retention cap turned the request into a standalone commit: the
+        // caller keeps its per-buffer path, so give the standalone record back
+        // and count the fallback.
+        (void)allocator_.Free(allocation);
+        ++fallbacks_;
         return false;
     }
-    live_placements_.erase(it);
-    ReturnExtent(*slab, placement.offset, placement.bytes);
-    live_bytes_ -= placement.bytes;
-    stats_.live_bytes = live_bytes_;
+    ++carves_;
+    out = allocation;
     return true;
 }
 
-uint64_t ShadowSlabPool::Trim() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    uint64_t bytes = 0;
-    for (Slab& slab : slabs_) {
-        if (slab.trimmed || !slab.idle()) {
-            continue;
+bool ShadowSlabWiring::Free(const SlabAllocation& alloc) {
+    return allocator_.Free(alloc).ok();
+}
+
+std::size_t ShadowSlabWiring::RetireUnusedSlabs() {
+    return allocator_.RetireUnusedSlabs();
+}
+
+bool ShadowSlabWiring::HasSlab(std::int64_t slab_id) const {
+    return allocator_.HasSlab(slab_id);
+}
+
+ShadowSlabWiringStats ShadowSlabWiring::Stats() const noexcept {
+    const SlabAllocatorStats allocator = allocator_.Stats();
+    ShadowSlabWiringStats stats;
+    stats.slabs = allocator.slab_count;
+    stats.slab_bytes = allocator.kept_slab_bytes;
+    stats.live_bytes = allocator.live_slab_bytes;
+    stats.carves = carves_;
+    stats.fallbacks = fallbacks_;
+    return stats;
+}
+
+StreamedRangeWiring::StreamedRangeWiring(StreamedBufferPoolConfig config) {
+    auto create = std::move(config.create_slab);
+    auto destroy = std::move(config.destroy_slab);
+    config.create_slab = [this, create = std::move(create)](
+                             uint64_t slab_id, StreamedBufferSlabHandle& out) {
+        const bool ok = create && create(slab_id, out);
+        if (ok) {
+            slabs_.fetch_add(1, std::memory_order_relaxed);
+            slab_bytes_.fetch_add(out.size_bytes, std::memory_order_relaxed);
+            slab_creates_.fetch_add(1, std::memory_order_relaxed);
         }
-        slab.trimmed = true;
-        bytes += slab.bytes;
-        stats_.slabs -= 1;
-        stats_.kept_bytes -= slab.bytes;
-        stats_.trimmed_slabs += 1;
-        stats_.trimmed_bytes += slab.bytes;
+        return ok;
+    };
+    config.destroy_slab = [this, destroy = std::move(destroy)](
+                              const StreamedBufferSlabHandle& handle) {
+        if (destroy) {
+            destroy(handle);
+        }
+        slab_releases_.fetch_add(1, std::memory_order_relaxed);
+        slab_bytes_.fetch_sub(handle.size_bytes, std::memory_order_relaxed);
+        slabs_.fetch_sub(1, std::memory_order_relaxed);
+    };
+    pool_ = std::make_unique<StreamedBufferRangePool>(std::move(config));
+}
+
+StreamedRangeWiring::~StreamedRangeWiring() = default;
+
+Status StreamedRangeWiring::Allocate(uint64_t bytes, uint64_t alignment,
+                                     StreamedBufferRange& out) {
+    const Status status = pool_->Allocate(bytes, alignment, out);
+    if (status.ok()) {
+        carves_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        fallbacks_.fetch_add(1, std::memory_order_relaxed);
     }
-    return bytes;
+    return status;
 }
 
-void ShadowSlabPool::Reset() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    slabs_.clear();
-    live_placements_.clear();
-    live_bytes_ = 0;
-    stats_.slabs = 0;
-    stats_.kept_bytes = 0;
-    stats_.live_bytes = 0;
+Status StreamedRangeWiring::Free(const StreamedBufferRange& range, uint64_t fence_value) {
+    return pool_->Free(range, fence_value);
 }
 
-ShadowSlabStats ShadowSlabPool::GetStats() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+void StreamedRangeWiring::RetireCompleted(uint64_t completed_fence) {
+    pool_->RetireCompleted(completed_fence);
 }
 
-size_t ShadowSlabPool::SlabSlots() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return slabs_.size();
+StreamedRangeWiringStats StreamedRangeWiring::Stats() const {
+    StreamedRangeWiringStats stats;
+    stats.slabs = slabs_.load(std::memory_order_relaxed);
+    stats.slab_bytes = slab_bytes_.load(std::memory_order_relaxed);
+    stats.carves = carves_.load(std::memory_order_relaxed);
+    stats.fallbacks = fallbacks_.load(std::memory_order_relaxed);
+    stats.slab_creates = slab_creates_.load(std::memory_order_relaxed);
+    stats.slab_releases = slab_releases_.load(std::memory_order_relaxed);
+    return stats;
 }
 
 // ---------------------------------------------------------------------------

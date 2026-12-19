@@ -7530,6 +7530,22 @@ std::atomic<uint64_t> g_gpu_upload_fallbacks{0};
 std::atomic<uint64_t> g_gpu_upload_flushes{0};
 std::atomic<uint64_t> g_gpu_upload_flush_bytes{0};
 std::atomic<uint64_t> g_gpu_upload_flush_ranges{0};
+// Issue #765: the placed shadow slab allocator and the streamed range pool
+// counters, behind BLACKWALL_SHADOW_SLAB_ALLOCATOR. Carves are requests served
+// from a slab, fallbacks are requests that kept the per-buffer committed path,
+// and the byte counters are the bytes the live slabs hold.
+std::atomic<uint64_t> g_shadow_slab_carves{0};
+std::atomic<uint64_t> g_shadow_slab_fallbacks{0};
+std::atomic<uint64_t> g_shadow_slab_bytes{0};
+std::atomic<uint64_t> g_shadow_slabs{0};
+std::atomic<uint64_t> g_shadow_slab_creates{0};
+std::atomic<uint64_t> g_shadow_slab_releases{0};
+std::atomic<uint64_t> g_streamed_range_carves{0};
+std::atomic<uint64_t> g_streamed_range_fallbacks{0};
+std::atomic<uint64_t> g_streamed_range_slab_bytes{0};
+std::atomic<uint64_t> g_streamed_range_slabs{0};
+std::atomic<uint64_t> g_streamed_range_slab_creates{0};
+std::atomic<uint64_t> g_streamed_range_slab_releases{0};
 std::mutex g_buffer_shadows_mutex;
 std::unordered_map<uint64_t, XboxD3D12ResourceProxy*> g_buffer_shadows;
 
@@ -7669,6 +7685,199 @@ bool EnsureVramSlabLocked(ID3D12Device* device, size_t slot) {
     return true;
 }
 
+// Issue #765: the small shadow staging buffers are carved from placed shadow
+// slabs (PlacedShadowSlabAllocator) and the packed readback staging ranges
+// from the streamed buffer range pool (StreamedBufferRangePool), both behind
+// BLACKWALL_SHADOW_SLAB_ALLOCATOR. A slab belongs to the device that created
+// its host resource, so each device gets its own lane and slab table; the
+// arenas are deliberately never freed at static destruction (like
+// SharedVramSlabs) and have their slab resources released once when the device
+// is destroyed.
+struct ShadowSlabResource {
+    ID3D12Resource* resource = nullptr;
+    uint64_t bytes = 0;
+    ID3D12Device* device = nullptr;
+};
+
+struct ShadowSlabDeviceArena {
+    std::mutex mutex;
+    blackwall::gpu::ShadowSlabWiring wiring;
+    std::unordered_map<std::int64_t, ShadowSlabResource> slabs;
+};
+
+std::mutex g_shadow_slab_arenas_mutex;
+std::unordered_map<ID3D12Device*, ShadowSlabDeviceArena*> g_shadow_slab_arenas;
+
+ShadowSlabDeviceArena* GetShadowSlabArena(ID3D12Device* device) {
+    if (!device) return nullptr;
+    std::lock_guard<std::mutex> lock(g_shadow_slab_arenas_mutex);
+    auto it = g_shadow_slab_arenas.find(device);
+    if (it != g_shadow_slab_arenas.end()) return it->second;
+    auto* arena = new ShadowSlabDeviceArena();
+    g_shadow_slab_arenas.emplace(device, arena);
+    return arena;
+}
+
+// Makes the committed upload resource one stable slab id stands for, once per
+// id and device. The slab is the allocator's own 16 MiB slab size; a carve is
+// an offset into this resource.
+ID3D12Resource* EnsureShadowSlabResourceLocked(ShadowSlabDeviceArena* arena,
+                                               ID3D12Device* device,
+                                               std::int64_t slab_id,
+                                               uint64_t* out_bytes) {
+    if (out_bytes) *out_bytes = 0;
+    if (!arena || !device) return nullptr;
+    auto it = arena->slabs.find(slab_id);
+    if (it != arena->slabs.end()) {
+        if (it->second.device != device) return nullptr;
+        if (out_bytes) *out_bytes = it->second.bytes;
+        return it->second.resource;
+    }
+    const uint64_t slab_bytes = blackwall::gpu::kDefaultShadowSlabBytes;
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = slab_bytes;
+    bd.Height = 1;
+    bd.DepthOrArraySize = 1;
+    bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* resource = nullptr;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                               D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                               IID_PPV_ARGS(&resource))) ||
+        resource == nullptr) {
+        return nullptr;
+    }
+    arena->slabs.emplace(slab_id, ShadowSlabResource{resource, slab_bytes, device});
+    g_shadow_slabs.fetch_add(1, std::memory_order_relaxed);
+    g_shadow_slab_creates.fetch_add(1, std::memory_order_relaxed);
+    g_shadow_slab_bytes.fetch_add(slab_bytes, std::memory_order_relaxed);
+    if (out_bytes) *out_bytes = slab_bytes;
+    return resource;
+}
+
+// Releases the host resource of every slab the allocator retired, once each.
+// The caller holds `arena->mutex`.
+void ReleaseRetiredShadowSlabsLocked(ShadowSlabDeviceArena* arena) {
+    if (!arena) return;
+    for (auto it = arena->slabs.begin(); it != arena->slabs.end();) {
+        if (!arena->wiring.HasSlab(it->first)) {
+            if (it->second.resource) {
+                it->second.resource->Release();
+                g_shadow_slab_releases.fetch_add(1, std::memory_order_relaxed);
+                g_shadow_slabs.fetch_sub(1, std::memory_order_relaxed);
+                g_shadow_slab_bytes.fetch_sub(it->second.bytes, std::memory_order_relaxed);
+            }
+            it = arena->slabs.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+// Range pool arena for the packed readback staging ranges. One pool per device;
+// its slab factory makes one 4 MiB upload resource per slab and its destroy
+// callback releases it once.
+struct StreamedRangeDeviceArena {
+    std::unique_ptr<blackwall::gpu::StreamedRangeWiring> wiring;
+};
+
+std::mutex g_streamed_range_arenas_mutex;
+std::unordered_map<ID3D12Device*, StreamedRangeDeviceArena*> g_streamed_range_arenas;
+
+StreamedRangeDeviceArena* GetStreamedRangeArena(ID3D12Device* device) {
+    if (!device) return nullptr;
+    std::lock_guard<std::mutex> lock(g_streamed_range_arenas_mutex);
+    auto it = g_streamed_range_arenas.find(device);
+    if (it != g_streamed_range_arenas.end()) return it->second;
+    auto* arena = new StreamedRangeDeviceArena();
+    blackwall::gpu::StreamedBufferPoolConfig config;
+    config.slab_size_bytes = blackwall::gpu::kStreamedRangeSlabBytes;
+    config.default_alignment = blackwall::gpu::kStreamedRangeDefaultAlignment;
+    config.max_slabs = 0;
+    config.create_slab = [device](uint64_t, blackwall::gpu::StreamedBufferSlabHandle& out) {
+        const uint64_t slab_bytes = blackwall::gpu::kStreamedRangeSlabBytes;
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = slab_bytes;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ID3D12Resource* resource = nullptr;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                   IID_PPV_ARGS(&resource))) ||
+            resource == nullptr) {
+            return false;
+        }
+        out.resource = resource;
+        out.gpu_va = static_cast<uint64_t>(resource->GetGPUVirtualAddress());
+        out.size_bytes = slab_bytes;
+        g_streamed_range_slabs.fetch_add(1, std::memory_order_relaxed);
+        g_streamed_range_slab_creates.fetch_add(1, std::memory_order_relaxed);
+        g_streamed_range_slab_bytes.fetch_add(slab_bytes, std::memory_order_relaxed);
+        return true;
+    };
+    config.destroy_slab = [](const blackwall::gpu::StreamedBufferSlabHandle& handle) {
+        if (handle.resource) {
+            static_cast<ID3D12Resource*>(handle.resource)->Release();
+        }
+        g_streamed_range_slab_releases.fetch_add(1, std::memory_order_relaxed);
+        g_streamed_range_slabs.fetch_sub(1, std::memory_order_relaxed);
+        g_streamed_range_slab_bytes.fetch_sub(handle.size_bytes, std::memory_order_relaxed);
+    };
+    arena->wiring = std::make_unique<blackwall::gpu::StreamedRangeWiring>(std::move(config));
+    g_streamed_range_arenas.emplace(device, arena);
+    return arena;
+}
+
+// Releases every slab a destroyed device's shadow lane still holds, once each.
+// The arena object itself is kept alive: a shadow record that outlived the
+// device still points at it.
+void ReleaseShadowSlabDevice(ID3D12Device* device) {
+    if (!device) return;
+    ShadowSlabDeviceArena* arena = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_shadow_slab_arenas_mutex);
+        auto it = g_shadow_slab_arenas.find(device);
+        if (it == g_shadow_slab_arenas.end()) return;
+        arena = it->second;
+        g_shadow_slab_arenas.erase(it);
+    }
+    std::lock_guard<std::mutex> lock(arena->mutex);
+    for (auto& entry : arena->slabs) {
+        if (entry.second.resource) {
+            entry.second.resource->Release();
+            g_shadow_slab_releases.fetch_add(1, std::memory_order_relaxed);
+            g_shadow_slabs.fetch_sub(1, std::memory_order_relaxed);
+            g_shadow_slab_bytes.fetch_sub(entry.second.bytes, std::memory_order_relaxed);
+        }
+    }
+    arena->slabs.clear();
+}
+
+// Destroys the destroyed device's streamed range pool, which releases every
+// slab the pool kept through its destroy callback once.
+void ReleaseStreamedRangeDevice(ID3D12Device* device) {
+    if (!device) return;
+    StreamedRangeDeviceArena* arena = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_streamed_range_arenas_mutex);
+        auto it = g_streamed_range_arenas.find(device);
+        if (it == g_streamed_range_arenas.end()) return;
+        arena = it->second;
+        g_streamed_range_arenas.erase(it);
+    }
+    delete arena;
+}
+
 // The staging bytes a shadow copies through, and the pool block they are. A
 // buffer that fits the pool takes a block and copies through the slab; the
 // staging a shadow needs past the largest class is the committed resource it
@@ -7699,6 +7908,12 @@ struct GuestBufferShadow {
     bool upload_pooled = false;
     uint64_t upload_offset = 0;
     blackwall::gpu::VramSlabBlock upload_block;
+    // Issue #765: the placed shadow slab carve this shadow's staging came from
+    // when BLACKWALL_SHADOW_SLAB_ALLOCATOR served it.
+    bool upload_slab_carved = false;
+    uint64_t upload_slab_bytes = 0;
+    blackwall::gpu::SlabAllocation upload_slab_alloc;
+    ShadowSlabDeviceArena* upload_slab_arena = nullptr;
     ID3D12Fence* upload_fence = nullptr;
     UINT64 upload_value = 0;
     // F30: when the title last touched the buffer, which is what orders the
@@ -8297,6 +8512,25 @@ void ReleaseBufferShadowLocked(XboxD3D12ResourceProxy* obj) {
     }
     shadow->gpu_upload = false;
     shadow->gpu_map = nullptr;
+    // Issue #765: a carved slab block goes back to its lane; when nothing is
+    // live in the lane, its empty slabs retire and their host resources are
+    // released once each.
+    if (shadow->upload_slab_carved) {
+        if (shadow->upload_slab_arena) {
+            std::lock_guard<std::mutex> lock(shadow->upload_slab_arena->mutex);
+            (void)shadow->upload_slab_arena->wiring.Free(shadow->upload_slab_alloc);
+            if (shadow->upload_slab_arena->wiring.Stats().live_bytes == 0) {
+                (void)shadow->upload_slab_arena->wiring.RetireUnusedSlabs();
+                ReleaseRetiredShadowSlabsLocked(shadow->upload_slab_arena);
+            }
+        }
+        shadow->upload = nullptr;
+        shadow->upload_slab_carved = false;
+        shadow->upload_slab_arena = nullptr;
+        shadow->upload_slab_alloc = blackwall::gpu::SlabAllocation{};
+        shadow->upload_slab_bytes = 0;
+        shadow->upload_offset = 0;
+    }
     // F38: a pooled block goes back to the pool rather than the slab resource
     // being released - the slab is shared with other shadows and outlives them.
     if (shadow->upload_pooled) {
@@ -8381,6 +8615,38 @@ bool EnsureShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
         std::min<uint64_t>(shadow->size, blackwall::gpu::kShadowStagingChunkBytes);
     if (staging == 0) {
         return false;
+    }
+    // Issue #765: with BLACKWALL_SHADOW_SLAB_ALLOCATOR on, a small staging
+    // need is carved from a per-device 16 MiB slab by the placed shadow slab
+    // allocator. A refusal, an oversized request or an exhausted slab is
+    // counted and the per-buffer path below is taken unchanged.
+    if (blackwall::gpu::ShadowSlabAllocatorEnabled()) {
+        if (ShadowSlabDeviceArena* arena = GetShadowSlabArena(device)) {
+            std::lock_guard<std::mutex> lock(arena->mutex);
+            blackwall::gpu::SlabAllocation allocation;
+            if (arena->wiring.Allocate(staging,
+                                       blackwall::gpu::kShadowSlabStagingAlignmentBytes,
+                                       allocation)) {
+                uint64_t slab_bytes = 0;
+                ID3D12Resource* slab_resource =
+                    EnsureShadowSlabResourceLocked(arena, device, allocation.slab_id, &slab_bytes);
+                if (slab_resource != nullptr) {
+                    shadow->upload = slab_resource;
+                    shadow->upload_slab_carved = true;
+                    shadow->upload_slab_arena = arena;
+                    shadow->upload_slab_alloc = allocation;
+                    shadow->upload_slab_bytes = slab_bytes;
+                    shadow->upload_offset = allocation.offset;
+                    shadow->upload_bytes = staging;
+                    g_shadow_slab_carves.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                (void)arena->wiring.Free(allocation);
+            }
+            g_shadow_slab_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_shadow_slab_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     // F38: a staging need that fits a pooled class is a block of a shared slab
     // rather than a committed resource of its own. A title with many small
@@ -8467,10 +8733,13 @@ ID3D12Resource* StageShadowCopies(GuestBufferShadow* shadow, ID3D12Device* devic
         // inside one four-mebibyte slab, and a committed staging buffer is
         // exactly its own size.
         const bool out_of_staging =
-            shadow->upload_pooled
+            shadow->upload_slab_carved
                 ? shadow->upload_offset + copy.staging_offset + copy.range.size >
-                      blackwall::gpu::kVramSlabBytes
-                : copy.staging_offset + copy.range.size > shadow->upload_bytes;
+                      shadow->upload_slab_bytes
+                : shadow->upload_pooled
+                      ? shadow->upload_offset + copy.staging_offset + copy.range.size >
+                            blackwall::gpu::kVramSlabBytes
+                      : copy.staging_offset + copy.range.size > shadow->upload_bytes;
         if (out_of_staging || copy.range.offset + copy.range.size > shadow->size) {
             shadow->upload->Unmap(0, nullptr);
             return nullptr;
@@ -8490,17 +8759,48 @@ ID3D12Resource* StageShadowCopies(GuestBufferShadow* shadow, ID3D12Device* devic
     return shadow->upload;
 }
 
-// Stages `ranges` into a temporary upload buffer packed to exactly the bytes they
+// Issue #765: what StageShadowPacked answered. Either a range carved from the
+// streamed buffer range pool (behind BLACKWALL_SHADOW_SLAB_ALLOCATOR) or a
+// committed upload resource of its own on the per-buffer fallback path.
+struct StagedShadowPacked {
+    ID3D12Resource* resource = nullptr;
+    uint64_t base_offset = 0;
+    bool range_carved = false;
+    bool owns_resource = false;
+    blackwall::gpu::StreamedBufferRange range;
+    StreamedRangeDeviceArena* arena = nullptr;
+};
+
+// Releases a staged upload once the copies reading it have completed: a carved
+// range goes back to its pool, a committed resource is released.
+void ReleaseStagedShadowPacked(StagedShadowPacked& staged, uint64_t fence_value) {
+    if (!staged.resource) {
+        return;
+    }
+    if (staged.range_carved && staged.arena && staged.arena->wiring) {
+        (void)staged.arena->wiring->Free(staged.range, fence_value);
+    } else if (staged.owns_resource) {
+        staged.resource->Release();
+    }
+    staged = StagedShadowPacked{};
+}
+
+// Stages `ranges` into a temporary upload range packed to exactly the bytes they
 // carry, and answers with it and the copies that read it. A readback is an
-// explicit, waited call rather than a per-frame one, so it takes a buffer of its
+// explicit, waited call rather than a per-frame one, so it takes a range of its
 // own instead of the shadow's bounded per-submission staging; the caller releases
-// it once the list that reads it has run.
-ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* device,
-                                  const std::vector<blackwall::gpu::ShadowUploadRange>& ranges,
-                                  std::vector<blackwall::gpu::ShadowStageCopy>& copies) {
+// it once the list that reads it has run. With the switch on the range is
+// carved from the per-device streamed buffer range pool; a refusal or an
+// exhausted slab falls back per request to a committed upload buffer and counts
+// the fallback.
+StagedShadowPacked StageShadowPacked(
+    GuestBufferShadow* shadow, ID3D12Device* device,
+    const std::vector<blackwall::gpu::ShadowUploadRange>& ranges,
+    std::vector<blackwall::gpu::ShadowStageCopy>& copies) {
+    StagedShadowPacked staged;
     copies.clear();
     if (!shadow || !device || ranges.empty()) {
-        return nullptr;
+        return staged;
     }
     uint64_t total = 0;
     for (const auto& range : ranges) {
@@ -8516,7 +8816,44 @@ ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* devic
         copies.push_back(copy);
     }
     if (copies.empty() || total == 0) {
-        return nullptr;
+        return staged;
+    }
+    if (blackwall::gpu::ShadowSlabAllocatorEnabled()) {
+        if (StreamedRangeDeviceArena* arena = GetStreamedRangeArena(device)) {
+            if (arena->wiring) {
+                blackwall::gpu::StreamedBufferRange range;
+                if (arena->wiring
+                        ->Allocate(total, blackwall::gpu::kStreamedRangeDefaultAlignment, range)
+                        .ok() &&
+                    range.valid()) {
+                    auto* resource = static_cast<ID3D12Resource*>(range.resource);
+                    void* mapped = nullptr;
+                    if (SUCCEEDED(resource->Map(0, nullptr, &mapped)) && mapped) {
+                        for (const auto& copy : copies) {
+                            std::memcpy(static_cast<uint8_t*>(mapped) + range.offset +
+                                            copy.staging_offset,
+                                        static_cast<const uint8_t*>(shadow->watch.base()) +
+                                            copy.range.offset,
+                                        static_cast<size_t>(copy.range.size));
+                        }
+                        const D3D12_RANGE written{static_cast<SIZE_T>(range.offset),
+                                                  static_cast<SIZE_T>(range.offset + total)};
+                        resource->Unmap(0, &written);
+                        staged.resource = resource;
+                        staged.base_offset = range.offset;
+                        staged.range_carved = true;
+                        staged.range = range;
+                        staged.arena = arena;
+                        g_streamed_range_carves.fetch_add(1, std::memory_order_relaxed);
+                        return staged;
+                    }
+                    (void)arena->wiring->Free(range, 0);
+                }
+            }
+            g_streamed_range_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_streamed_range_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -8534,13 +8871,13 @@ ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* devic
                                                IID_PPV_ARGS(&staging))) ||
         !staging) {
         copies.clear();
-        return nullptr;
+        return staged;
     }
     void* mapped = nullptr;
     if (FAILED(staging->Map(0, nullptr, &mapped)) || !mapped) {
         staging->Release();
         copies.clear();
-        return nullptr;
+        return staged;
     }
     for (const auto& copy : copies) {
         std::memcpy(static_cast<uint8_t*>(mapped) + copy.staging_offset,
@@ -8549,7 +8886,10 @@ ID3D12Resource* StageShadowPacked(GuestBufferShadow* shadow, ID3D12Device* devic
     }
     const D3D12_RANGE written{0, static_cast<SIZE_T>(total)};
     staging->Unmap(0, &written);
-    return staging;
+    staged.resource = staging;
+    staged.base_offset = 0;
+    staged.owns_resource = true;
+    return staged;
 }
 
 // One queue's allocator, list and fence for the buffer-shadow copies. They are
@@ -10954,6 +11294,29 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(mip_residency.oom_refusals));
         }
 #endif
+        // Issue #765: the placed shadow slab allocator and streamed range pool
+        // counters, printed only while BLACKWALL_SHADOW_SLAB_ALLOCATOR arms the
+        // wiring, so the line with the switch off is the one it was.
+        char shadow_slab_fields[256] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::ShadowSlabAllocatorEnabled()) {
+            std::snprintf(shadow_slab_fields, sizeof(shadow_slab_fields),
+                          "shslab_carve=%llu shslab_fallback=%llu shslab_bytes=%llu "
+                          "rng_carve=%llu rng_fallback=%llu rng_bytes=%llu ",
+                          static_cast<unsigned long long>(
+                              g_shadow_slab_carves.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_shadow_slab_fallbacks.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_shadow_slab_bytes.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_streamed_range_carves.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_streamed_range_fallbacks.load(std::memory_order_relaxed)),
+                          static_cast<unsigned long long>(
+                              g_streamed_range_slab_bytes.load(std::memory_order_relaxed)));
+        }
+#endif
         // Issue #763: the deferred command-list pool counters, printed only
         // while BLACKWALL_DEFERRED_CMD_LISTS arms the recording path, so the
         // line with the switch off is the one it was.
@@ -10987,7 +11350,7 @@ void MaybePrintStats(uint64_t frame) {
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
-                     "%s%s%s%s\n",
+                     "%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11003,7 +11366,7 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_created),
                      static_cast<unsigned long long>(srv_addr_unbacked),
                      static_cast<unsigned long long>(srv_addr_bad_handle), stall_fields,
-                     mip_residency_fields, deferred_cmd_fields,
+                     mip_residency_fields, shadow_slab_fields, deferred_cmd_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -23678,6 +24041,16 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     // carries everything the last frames drew with, and the states released on
     // the way out carry their `dropped` marks.
     FlushDrawnPsoHotset(*it->second);
+#if defined(_WIN32)
+    // Issue #765: the device's shadow slab lane and streamed range pool release
+    // every slab they still hold once, before the host device goes.
+    if (it->second && it->second->backend) {
+        if (void* native = it->second->backend->NativeDevice()) {
+            ReleaseShadowSlabDevice(static_cast<ID3D12Device*>(native));
+            ReleaseStreamedRangeDevice(static_cast<ID3D12Device*>(native));
+        }
+    }
+#endif
     if (it->second->backend) {
         blackwall::XMemClearProcessDevice(it->second->backend->NativeDevice());
     }
@@ -24577,7 +24950,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     // buffer packed to exactly what it carries instead of the shadow's bounded
     // per-submission staging.
     std::vector<blackwall::gpu::ShadowStageCopy> staging_copies;
-    ID3D12Resource* staging_upload = nullptr;
+    StagedShadowPacked staging_upload;
     shadow->watch.TakeDirtyRanges(dirty);
     if (!dirty.empty() &&
         blackwall::gpu::PlanShadowUpload(shadow->size, dirty, kShadowCoalesceBytes,
@@ -24604,7 +24977,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
             staging_upload = StageShadowPacked(shadow, device, pending, staging_copies);
         }
     }
-    const bool staged = staging_upload != nullptr;
+    const bool staged = staging_upload.resource != nullptr;
 
     // F10: what comes back is what a shader may have written, and not the whole
     // resource. A buffer nothing was bound to where a shader may write holds no
@@ -24627,6 +25000,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
             // bytes the GPU was given, and nothing the GPU wrote is waiting.
             std::vector<blackwall::gpu::DirtyRange> swept;
             shadow->watch.TakeDirtyRanges(swept);
+            ReleaseStagedShadowPacked(staging_upload, 0);
             return 0;
         }
         if (plan.decision == blackwall::gpu::WritebackDecision::kFullResource &&
@@ -24716,6 +25090,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
         writebacks = std::move(merged);
     }
     if (writebacks.empty()) {
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -1;
     }
 
@@ -24725,6 +25100,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     if (shadow->readback_recorded &&
         (FAILED(shadow->readback_alloc->Reset()) ||
          FAILED(list->Reset(shadow->readback_alloc, nullptr)))) {
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -3;
     }
     D3D12_RESOURCE_BARRIER b = {};
@@ -24741,8 +25117,10 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     uint64_t staged_bytes = 0;
     if (staged) {
         for (const auto& copy : staging_copies) {
-            list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset, staging_upload,
-                                   copy.staging_offset, copy.range.size);
+            list->CopyBufferRegion(shadow->owner->pc_res, copy.range.offset,
+                                   staging_upload.resource,
+                                   staging_upload.base_offset + copy.staging_offset,
+                                   copy.range.size);
             staged_bytes += copy.range.size;
         }
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -24773,7 +25151,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     ID3D12Fence* fence = shadow->readback_fence;
     ID3D12CommandQueue* queue = shadow->readback_queue;
     if (FAILED(list->Close())) {
-        if (staging_upload) staging_upload->Release();
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -3;
     }
     shadow->readback_recorded = true;
@@ -24782,7 +25160,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
     shadow->readback_value += 1;
     const UINT64 value = shadow->readback_value;
     if (FAILED(queue->Signal(fence, value))) {
-        if (staging_upload) staging_upload->Release();
+        ReleaseStagedShadowPacked(staging_upload, 0);
         return -3;
     }
     // The staging bytes went out on this queue too, but its fence is not
@@ -24794,10 +25172,7 @@ int32_t SyncBufferShadowFromGpu(uint64_t guest_va, uint64_t offset, uint64_t siz
 
     // The copies above are the only readers of the packed staging buffer, and the
     // wait just covered them.
-    if (staging_upload) {
-        staging_upload->Release();
-        staging_upload = nullptr;
-    }
+    ReleaseStagedShadowPacked(staging_upload, 0);
 
     void* mapped = nullptr;
     const D3D12_RANGE read_range{0, static_cast<SIZE_T>(readback_end)};
@@ -24908,6 +25283,22 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
     out_stats->GpuUploadFlushes = g_gpu_upload_flushes.load(std::memory_order_relaxed);
     out_stats->GpuUploadFlushRanges = g_gpu_upload_flush_ranges.load(std::memory_order_relaxed);
     out_stats->GpuUploadFlushBytes = g_gpu_upload_flush_bytes.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabCarves = g_shadow_slab_carves.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabFallbacks = g_shadow_slab_fallbacks.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabBytes = g_shadow_slab_bytes.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabs = g_shadow_slabs.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabCreates = g_shadow_slab_creates.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabReleases = g_shadow_slab_releases.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeCarves = g_streamed_range_carves.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeFallbacks =
+        g_streamed_range_fallbacks.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabBytes =
+        g_streamed_range_slab_bytes.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabs = g_streamed_range_slabs.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabCreates =
+        g_streamed_range_slab_creates.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabReleases =
+        g_streamed_range_slab_releases.load(std::memory_order_relaxed);
     return 0;
 }
 
@@ -24971,6 +25362,14 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->GpuVaBackfills = g_gpuva_backfill_mapped.load(std::memory_order_relaxed);
     out_stats->GpuVaFaultsUnresolved = g_gpuva_backfill_unresolved.load(std::memory_order_relaxed);
 #endif
+    out_stats->ShadowSlabCarves = g_shadow_slab_carves.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabFallbacks = g_shadow_slab_fallbacks.load(std::memory_order_relaxed);
+    out_stats->ShadowSlabBytes = g_shadow_slab_bytes.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeCarves = g_streamed_range_carves.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeFallbacks =
+        g_streamed_range_fallbacks.load(std::memory_order_relaxed);
+    out_stats->StreamedRangeSlabBytes =
+        g_streamed_range_slab_bytes.load(std::memory_order_relaxed);
     return 0;
 }
 
