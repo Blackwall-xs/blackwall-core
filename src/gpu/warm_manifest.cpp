@@ -586,6 +586,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_INPUT_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #850: the poll cadence starts a background input sampler and
+        // changes no cached bytes or cache identity.
+        {"BLACKWALL_INPUT_POLL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IN_PROCESS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_INT3_SKIP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_KEPT_MIPS", WarmEnvCacheClass::kRuntimeOnly},

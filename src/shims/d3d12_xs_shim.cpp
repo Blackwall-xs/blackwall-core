@@ -1183,7 +1183,9 @@ bool PreferWarpFromEnv(bool fallback) {
 // when it does not. The schedule and its telemetry are the `PresentPacer` of
 // src/gpu/present_pacing.cpp, which a test drives with an injected clock and no
 // device; what lives here is the host clock, the host timer, the output and the
-// counters the ABI hands out.
+// counters the ABI hands out. Issue #851: the pacer runs the blocking vblank
+// call on its own bounded waiter, so the output call stops being a wait with no
+// deadline, and it delivers the scheduled frame event from its own timer.
 // ---------------------------------------------------------------------------
 struct PresentPacingState {
     std::mutex mutex;
@@ -1210,8 +1212,9 @@ struct PresentPacingState {
 #if defined(_WIN32)
     // The output the swap chain presents to. Every output ever attached is kept
     // alive for the life of the process: a vblank wait can be in flight on the
-    // presenting thread while another thread re-attaches, and the count of
-    // outputs a run makes is the count of swap chains a title makes.
+    // pacer's waiter thread (issue #851) while another thread re-attaches, and
+    // the count of outputs a run makes is the count of swap chains a title
+    // makes.
     std::atomic<IDXGIOutput*> output{nullptr};
     uint32_t refresh_hz = 0;
 #endif
@@ -1405,7 +1408,9 @@ void PresentPacingApplyLocked(PresentPacingState& state) {
         state.pacer.SetVblankWait(&PresentPacingVblankWait);
 #endif
         // Issue #762: the scheduled frame event's handle is the title's Win32
-        // event, signaled from the pacer when the origin slot opens.
+        // event, signaled from the pacer's timer thread at origin plus offset
+        // (issue #851). `SetEvent` is thread-safe, so the title thread is never
+        // held inside the frame-event wait for the offset.
         state.pacer.SetFrameEventSignal([](uintptr_t event_handle) {
 #if defined(_WIN32)
             if (event_handle != 0) {

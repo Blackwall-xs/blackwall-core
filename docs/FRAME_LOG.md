@@ -546,4 +546,40 @@ one local file and names every rule it used, with a fixture under
 `tests/fixtures/redaction/`. The session metadata comment line above is written
 to need no redaction, and redaction still runs over a bundle before it leaves
 the machine. Nothing uploads a log automatically.
+
+## Pacer waits and the scheduled frame-event timer (issue #851)
+
+The present pacer gives the hardware vblank wait a deadline and delivers a
+scheduled frame event from one pacer-owned timer. `PacingConfig::vblank_timeout_us`
+is the deadline in microseconds (zero, the default, derives two frame intervals;
+a positive value is capped at one second). The pacer runs the injected vblank
+hook on its own waiter thread and joins it with a bounded wait, so a display that
+stops answering no longer holds the title thread with no bound. A wait that hits
+the deadline is counted in `PacingTelemetry::vblank_timeouts` (and in
+`vblank_failures`, which the shim's `D3D12XBOX_PRESENT_PACING_STATS::VblankFailures`
+reports without an ABI layout change), the output is marked unavailable for the
+schedule, and the frame opens on the runner's timer. A frame that timed out this
+way is logged with `present_mode=software`; its record's `timeout` flag still
+comes only from the `timed_out` argument `EndFrame` receives (a present or fence
+wait the caller bounded), so the vblank timeout is a pacer telemetry counter and
+a path change, not a rewrite of the record's period fields. `cpu_us`,
+`gpu_wait_us` and `gpu_us` keep their meanings.
+
+A scheduled frame event (`ScheduleFrameEventX`) is armed at the frame origin and
+signalled by one pacer-owned timer thread at origin plus offset. The pending
+queue holds one slot: a later origin replaces the previous deadline and handle
+rather than queueing or creating a timer per call. The frame-event wait call
+returns at the origin without sleeping to the offset or signalling the event
+inside itself, so a worker or audio thread waiting on the handle is released
+while the title thread is elsewhere. The timer sleeps on the pacer's own clock
+(the injected clock in a device-free test) and wakes on a re-arm or stop.
+`PresentPacer` stops its timer thread and bounded waiter on destruction.
+
+The section documents the pacer's own behaviour; the frame log schema is
+unchanged, so a log written with or without these paths parses and compares as
+before. *Honest notes:* no retail title was measured; the timer thread's waits
+are real-time condition-variable waits against the injected clock, so offset
+delivery is bounded by host timer resolution; a vblank hook that never returns
+leaves its waiter thread parked and detached until the pacer dies; and no shader
+stage is touched, so `dxil.dll` validation is unchanged.
 <!-- BLACKWALL_NOTES_END frame-log/entries -->
