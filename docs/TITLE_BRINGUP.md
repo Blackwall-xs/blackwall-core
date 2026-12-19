@@ -328,7 +328,7 @@ the HTTP exports are the pre-fix state, and a re-run should find 16.
 Added 2026-12-17 (issue [#562](https://github.com/Blackwall-xs/blackwall-core/issues/562)).
 This is the shared pass bar for "a playable AAA title run". Booting to a frame
 is one criterion, not the whole bar. A run is **playable** when its run evidence
-record satisfies all nine criteria at one of the generic performance budget
+record satisfies all ten criteria at one of the generic performance budget
 tiers:
 
 | Criterion | What must hold | Evidence fields |
@@ -340,6 +340,7 @@ tiers:
 | `no_fatal_fault` | Clean exit class, no device loss, no fault recorded. | `boot_report.exit_class`, `boot_report.device_lost`, `boot_report.fault` |
 | `input_present` | Input evidence is present. | `input.present` |
 | `audio_present` | Audio evidence is present. | `audio.present` |
+| `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed. | `save.present`, `save.readback_ok`, `save.restart_ok` |
 | `memory_headroom` | Measured peak commit stayed inside the run's memory budget. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes` |
 | `evidence_completeness` | Every required field is present and has the right type. | the whole record |
 
@@ -370,6 +371,19 @@ ignores the document's extra members, so the document works as the record's
 `input` member. The record is produced on the in-process boot path; in the
 child-process boot the guest runs in its own process, so the document reports
 no input there.
+
+**The save evidence rule.** The optional `save` object is the
+`blackwall.save-evidence/1` document of the save evidence producer (issue
+[#742](https://github.com/Blackwall-xs/blackwall-core/issues/742)): the
+generated redacted `key`, `present`, the write and read-back counts,
+`bytes_written`, the monotone `sequence`, `readback_ok` and `restart_ok` (the
+restart round-trip verdict). `save_present` passes only when `save.present` is
+true and both `save.readback_ok` and `save.restart_ok` are true: a blob written
+by the run was read back identically, and a fresh save provider opened on the
+same root read a previously written blob back byte for byte. A record without
+the member still parses and fails `save_present`, naming `save.present`,
+`save.readback_ok` and `save.restart_ok` as missing fields; a member of the
+wrong type fails the same way and never refuses the record.
 
 **The performance budget tiers.** `tier` names one of the two generic
 performance budget tiers: `30fps` or `60fps`. Their frame-time, percentile and
@@ -449,6 +463,7 @@ One JSON object per title run, on one host:
 | `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window). Older records without it still parse and fail `frame_pacing` with the missing fields named |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded |
+| `save` | object | The `blackwall.save-evidence/1` document of the save evidence producer: generated redacted `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok` and `restart_ok` (the restart round-trip verdict). Older records without the member still parse and fail `save_present` naming those fields |
 | `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the per-metric statuses (`rss_status`, `commit_status`, `gpu_status`, each emitted only when its metric has a reading) and the overall `budget_status` (the worst emitted status); and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; `memory_headroom` keeps reading `peak_commit_bytes` against `budget_bytes` |
 
 The passing fixture is an example record; it holds generic values only. Unknown
@@ -560,7 +575,24 @@ zero-filled or invented:
 | `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) and `frame_pacing` (period statistics when the log has frame records; `pacing` stays absent for a log with none) |
 | `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
+| `save.json` | `blackwall.save-evidence/1` (`key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`) | `save_present` (passed through whole as `save`) |
 | `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
+
+**The save evidence producer.** With `BLACKWALL_SAVE_EVIDENCE_OUT` set to a
+path, the save shim (`src/shims/xgameruntime_shim.cpp`) counts every committed
+blob write, its bytes and every successful blob read-back in a process-shared
+page (`include/blackwall/runtime/save_evidence.h`, implemented in
+`src/runtime/save_roots.cpp`), and the runner writes one
+`blackwall.save-evidence/1` document there at run end plus one
+`[Blackwall][save-evidence]` stats line. The document carries a generated,
+redacted key (16 lowercase hex digits of a 64-bit FNV-1a digest of the first
+configuration id opened, never the id, a title name or a user path), `present`,
+the counts, the monotone `sequence`, `readback_ok` when a blob read back matched
+the bytes this run wrote, and `restart_ok` when a fresh provider opened on the
+same root read back a blob written in an earlier provider session. With the
+switch unset nothing is counted and no document is written; the live run
+evidence session folds the shared page in as the record's `save` member only
+while the switch is armed.
 
 A `memory.json` with `measured: false` carries neither a peak nor a budget, and
 the verifier then names both missing fields. A measured `memory.json` that
@@ -617,4 +649,8 @@ retained timestamps (the last 60 s or `kRunEvidenceMaxWindowSamples` frames,
 whichever is fewer), so its `pacing.frames` can be smaller than the sustained
 window's frame count on a run above 273 presented frames per second. No retail
 title has written a record, so the pacing criterion is exercised by the
-synthetic records and the built fixtures only.
+synthetic records and the built fixtures only. The save evidence restart verdict
+is judged inside one process by reopening a fresh provider on the same root; a
+verdict across separate processes would need a persisted digest and is not
+claimed, and in a child-process boot the runner's page does not carry the guest
+process's save counters.

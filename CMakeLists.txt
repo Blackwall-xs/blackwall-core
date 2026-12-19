@@ -929,7 +929,11 @@ endif()
 blackwall_add_test(test_boot_report tests/test_boot_report.cpp)
 blackwall_enable_warnings(test_boot_report)
 if(WIN32)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe blackwall d3d12_xs xgameruntime)
+    # Issue #768: the boot report reads the silent XAudio2 output fallback fact
+    # from the loaded xaudio2_9 shim, so the test links the shim and drives the
+    # device-free fallback hook.
+    target_link_libraries(test_boot_report PRIVATE xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -1458,7 +1462,7 @@ endif()
 # #566: XGameSave crash-safe blob updates, quota enforcement and restart
 # persistence over the shim's local-disk containers. Device-free.
 blackwall_add_test(test_xgamesave_persistence tests/test_xgamesave_persistence.cpp)
-target_link_libraries(test_xgamesave_persistence PRIVATE xgameruntime)
+target_link_libraries(test_xgamesave_persistence PRIVATE xgameruntime blackwall_core)
 blackwall_enable_warnings(test_xgamesave_persistence)
 # Issue #623: durable per-user save and PLS roots, one-time legacy migration
 # and filesystem-backed space figures. Device-free.

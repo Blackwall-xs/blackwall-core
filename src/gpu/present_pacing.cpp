@@ -102,6 +102,19 @@ void PresentPacer::SetVblankWait(VblankFn wait) {
 
 void PresentPacer::SetGpuTicks(GpuTickFn ticks) { gpu_ticks_ = std::move(ticks); }
 
+void PresentPacer::SetFrameEventSignal(FrameEventSignalFn signal) {
+    frame_event_signal_ = std::move(signal);
+}
+
+void PresentPacer::ScheduleFrameEvent(uint32_t event_kind, uint64_t offset_us,
+                                      uintptr_t event_handle, uint32_t flags) {
+    frame_event_.event_kind = event_kind;
+    frame_event_.offset_us = offset_us;
+    frame_event_.event_handle = event_handle;
+    frame_event_.flags = flags;
+    frame_event_.armed = true;
+}
+
 void PresentPacer::SampleGpuBegin() {
     if (!FrameGpuUsCaptureArmed() || !gpu_ticks_) return;
     passes::FrameGpuTicks tick{};
@@ -148,6 +161,18 @@ void PresentPacer::SleepTo(int64_t deadline_us) {
         return;
     }
     while (NowUs() < deadline_us) std::this_thread::yield();
+}
+
+void PresentPacer::SignalScheduledFrameEvent(int64_t origin_us) {
+    if (!frame_event_.armed) return;
+    // The offset is part of the frame schedule; a value past one second is
+    // clamped the way a frame interval past one second is refused.
+    const int64_t offset = frame_event_.offset_us > 1000000ull
+                               ? 1000000
+                               : static_cast<int64_t>(frame_event_.offset_us);
+    const int64_t due = origin_us + offset;
+    if (due > NowUs()) SleepTo(due);
+    if (frame_event_signal_) frame_event_signal_(frame_event_.event_handle);
 }
 
 void PresentPacer::PushSample(uint32_t sample_us) {
@@ -229,6 +254,16 @@ int64_t PresentPacer::ChooseIntervalUs(int64_t asked_us) {
 }
 
 PacingPath PresentPacer::BeginFrame() {
+    PacingPath path = PacingPath::Unpaced;
+    (void)BeginFrameWithTimeout(0xFFFFFFFFu, &path);
+    return path;
+}
+
+FrameWaitResult PresentPacer::BeginFrameWithTimeout(uint32_t timeout_ms, PacingPath* out_path) {
+    auto opened = [out_path](PacingPath path) {
+        if (out_path) *out_path = path;
+        return FrameWaitResult::SlotOpened;
+    };
     // Issue #617: while the frame-stall watchdog is armed, the present slot
     // wait is named in the shared wait table. With the switch off this is one
     // cached false check and a destructor that does nothing.
@@ -256,7 +291,21 @@ PacingPath PresentPacer::BeginFrame() {
         telemetry_.pacing_budget_us = 0;
         telemetry_.last_path = PacingPath::Unpaced;
         SampleGpuBegin();
-        return PacingPath::Unpaced;
+        if (frame_event_.armed) {
+            SignalScheduledFrameEvent(before);
+            last_start_us_ = NowUs();
+        }
+        return opened(PacingPath::Unpaced);
+    }
+    // Issue #762: a wait whose timeout is shorter than the next slot expires
+    // before the schedule moves. Nothing is recorded, no frame event fires and
+    // the next call still reaches the same slot.
+    if (timeout_ms != 0xFFFFFFFFu && started_ && next_target_us_ > before) {
+        const int64_t deadline = before + static_cast<int64_t>(timeout_ms) * 1000;
+        if (deadline < next_target_us_) {
+            SleepTo(deadline);
+            return FrameWaitResult::TimedOut;
+        }
     }
     telemetry_.pacing_budget_us = static_cast<uint32_t>(asked);
     int64_t interval = asked;
@@ -326,11 +375,12 @@ PacingPath PresentPacer::BeginFrame() {
             origin_us_ = now;
             slot_us_ = now;
             next_target_us_ = now + interval;
-            last_start_us_ = now;
+            SignalScheduledFrameEvent(now);
+            last_start_us_ = NowUs();
             last_interval_us_ = interval;
             telemetry_.last_path = PacingPath::HardwareVblank;
             SampleGpuBegin();
-            return PacingPath::HardwareVblank;
+            return opened(PacingPath::HardwareVblank);
         }
         // The output is gone or refused the wait: the frame is paced by the timer
         // instead, and the refusal is what the telemetry reports.
@@ -343,10 +393,11 @@ PacingPath PresentPacer::BeginFrame() {
         SleepTo(slot_us_);
         ++telemetry_.software_waits;
     }
+    SignalScheduledFrameEvent(slot_us_);
     last_start_us_ = NowUs();
     telemetry_.last_path = PacingPath::SoftwareTimer;
     SampleGpuBegin();
-    return PacingPath::SoftwareTimer;
+    return opened(PacingPath::SoftwareTimer);
 }
 
 void PresentPacer::EndFrame(bool presented, bool timed_out) {
