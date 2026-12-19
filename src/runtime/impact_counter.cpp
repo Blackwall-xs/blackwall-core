@@ -6,6 +6,7 @@
 #include "blackwall/runtime/impact_counter.h"
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -193,6 +194,144 @@ std::string ImpactCounter::FormatSummaryNonBlocking(size_t max_rows) const {
         return std::string(kSummaryUnavailable);
     }
     return FormatSummaryLocked(max_rows);
+}
+
+// Issue #774: the fixed-buffer summary the crash report writes. The entries
+// are copied into plain storage, ordered by index arrays and formatted with
+// snprintf, so nothing on this path touches the heap.
+struct FixedImpactEntry {
+    ImpactKind kind;
+    char name[96];
+    uint64_t calls;
+    uint64_t last_caller_rva;
+    bool last_caller_in_guest;
+    uint64_t last_args[4];
+    uint64_t first_sequence;
+    uint64_t last_sequence;
+};
+
+bool FixedFrequencyBefore(const FixedImpactEntry& a, const FixedImpactEntry& b) {
+    if (a.calls != b.calls) return a.calls > b.calls;
+    if (a.last_sequence != b.last_sequence) return a.last_sequence > b.last_sequence;
+    const int by_name = std::strcmp(a.name, b.name);
+    if (by_name != 0) return by_name < 0;
+    return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+}
+
+bool FixedRecencyBefore(const FixedImpactEntry& a, const FixedImpactEntry& b) {
+    if (a.last_sequence != b.last_sequence) return a.last_sequence > b.last_sequence;
+    if (a.calls != b.calls) return a.calls > b.calls;
+    const int by_name = std::strcmp(a.name, b.name);
+    if (by_name != 0) return by_name < 0;
+    return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+}
+
+struct FixedSummaryWriter {
+    char* out;
+    size_t capacity;
+    size_t used = 0;
+
+    void Format(const char* format, ...) {
+        if (out == nullptr || used >= capacity) return;
+        va_list args;
+        va_start(args, format);
+        const int written = std::vsnprintf(out + used, capacity - used, format, args);
+        va_end(args);
+        if (written < 0) return;
+        const size_t count = static_cast<size_t>(written);
+        used = used + count < capacity ? used + count : capacity - 1;
+    }
+};
+
+size_t ImpactCounter::FormatSummaryNonBlockingFixed(size_t max_rows, char* out,
+                                                   size_t capacity) const {
+    if (out == nullptr || capacity == 0) return 0;
+    out[0] = '\0';
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        const size_t length = sizeof(kSummaryUnavailable) - 1 < capacity - 1
+                                  ? sizeof(kSummaryUnavailable) - 1
+                                  : capacity - 1;
+        std::memcpy(out, kSummaryUnavailable, length);
+        out[length] = '\0';
+        return length;
+    }
+    const size_t count = entries_.size();
+    if (count == 0) return 0;
+    static FixedImpactEntry entries[ImpactCounter::kMaxEntries];
+    static size_t frequency_order[ImpactCounter::kMaxEntries];
+    static size_t recency_order[ImpactCounter::kMaxEntries];
+    uint64_t site_calls = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const Slot& slot = *entries_[i];
+        FixedImpactEntry& entry = entries[i];
+        entry.kind = slot.kind;
+        const size_t room = sizeof(entry.name) - 1;
+        const size_t length = slot.name.size() < room ? slot.name.size() : room;
+        std::memcpy(entry.name, slot.name.data(), length);
+        entry.name[length] = '\0';
+        entry.calls = slot.calls.load(std::memory_order_relaxed);
+        entry.last_caller_rva = slot.last_caller_rva.load(std::memory_order_relaxed);
+        entry.last_caller_in_guest =
+            slot.last_caller_in_guest.load(std::memory_order_relaxed) != 0;
+        for (size_t a = 0; a < 4; ++a) {
+            entry.last_args[a] = slot.last_args[a].load(std::memory_order_relaxed);
+        }
+        entry.first_sequence = slot.first_sequence.load(std::memory_order_relaxed);
+        entry.last_sequence = slot.last_sequence.load(std::memory_order_relaxed);
+        site_calls += entry.calls;
+        frequency_order[i] = i;
+        recency_order[i] = i;
+    }
+    std::sort(frequency_order, frequency_order + count, [](size_t a, size_t b) {
+        return FixedFrequencyBefore(entries[a], entries[b]);
+    });
+    std::sort(recency_order, recency_order + count, [](size_t a, size_t b) {
+        return FixedRecencyBefore(entries[a], entries[b]);
+    });
+    FixedSummaryWriter writer{out, capacity};
+    writer.Format(
+        "[Blackwall][impact] %llu call(s) across %zu site(s), %llu dropped (total %llu)\n",
+        static_cast<unsigned long long>(site_calls), count,
+        static_cast<unsigned long long>(dropped_calls_),
+        static_cast<unsigned long long>(total_calls_));
+    writer.Format("[Blackwall][impact] ranked by frequency:\n");
+    const size_t frequency_rows = max_rows < count ? max_rows : count;
+    for (size_t i = 0; i < frequency_rows; ++i) {
+        const FixedImpactEntry& entry = entries[frequency_order[i]];
+        writer.Format(
+            "[Blackwall][impact]   #%zu count=%llu kind=%s last_caller_rva=0x%llx %s "
+            "last_args=0x%llx 0x%llx 0x%llx 0x%llx last_seq=%llu name=%s\n",
+            i + 1, static_cast<unsigned long long>(entry.calls), ImpactKindLabel(entry.kind),
+            static_cast<unsigned long long>(entry.last_caller_rva),
+            entry.last_caller_in_guest ? "(guest)" : "(host)",
+            static_cast<unsigned long long>(entry.last_args[0]),
+            static_cast<unsigned long long>(entry.last_args[1]),
+            static_cast<unsigned long long>(entry.last_args[2]),
+            static_cast<unsigned long long>(entry.last_args[3]),
+            static_cast<unsigned long long>(entry.last_sequence), entry.name);
+    }
+    writer.Format("[Blackwall][impact] ranked by recency:\n");
+    const size_t recency_rows = max_rows < count ? max_rows : count;
+    for (size_t i = 0; i < recency_rows; ++i) {
+        const FixedImpactEntry& entry = entries[recency_order[i]];
+        writer.Format(
+            "[Blackwall][impact]   #%zu seq=%llu count=%llu kind=%s last_caller_rva=0x%llx %s "
+            "last_args=0x%llx 0x%llx 0x%llx 0x%llx name=%s\n",
+            i + 1, static_cast<unsigned long long>(entry.last_sequence),
+            static_cast<unsigned long long>(entry.calls), ImpactKindLabel(entry.kind),
+            static_cast<unsigned long long>(entry.last_caller_rva),
+            entry.last_caller_in_guest ? "(guest)" : "(host)",
+            static_cast<unsigned long long>(entry.last_args[0]),
+            static_cast<unsigned long long>(entry.last_args[1]),
+            static_cast<unsigned long long>(entry.last_args[2]),
+            static_cast<unsigned long long>(entry.last_args[3]), entry.name);
+    }
+    return writer.used;
+}
+
+size_t FormatGlobalImpactSummaryNonBlockingFixed(char* out, size_t capacity, size_t max_rows) {
+    return GlobalImpactCounter().FormatSummaryNonBlockingFixed(max_rows, out, capacity);
 }
 
 std::string ImpactCounter::FormatSummaryLocked(size_t max_rows) const {
