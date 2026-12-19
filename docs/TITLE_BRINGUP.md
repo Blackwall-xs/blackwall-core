@@ -549,6 +549,10 @@ zero-filled or invented:
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
 | `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
 
+Every schema tag above is indexed in [SCHEMAS.md](SCHEMAS.md) section 4 with
+its producer, reader and first-member rule, beside every other versioned
+schema tag the runner emits.
+
 A `memory.json` with `measured: false` carries neither a peak nor a budget, and
 the verifier then names both missing fields. A measured `memory.json` that
 predates issue #582 carries only `peak_commit_bytes` and `budget_bytes`: the

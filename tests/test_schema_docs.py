@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+# Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Drift test for docs/SCHEMAS.md and every versioned schema emitter (Issue #776).
+
+The related-schema table of docs/SCHEMAS.md must carry one row per versioned
+schema tag emitted in the source tree, with the tag, the producer, the reader
+or schema document location and the first-member rule that names every
+required top-level member. This test checks that table against the declared
+schema tag constants and literals in the headers and writers, against the
+checked-in fixtures, and against a grep of the source tree.
+
+The grep list is recorded here as SCHEMA_GREPS. It scans include/, src/ and
+tools/ only (tests and docs are not emitters) for:
+
+  declared array constant  kXxxSchema[] = "blackwall..."
+  declared constant        kXxxSchema = "blackwall..."
+  member schema constant   kSchema = "blackwall..." (a struct's own tag)
+  literal                  "blackwall.../N" or "blackwall....vN"
+  escaped literal          \\"schema\\": \\"blackwall...\\" inside a C++ string
+  python constant          NAME_SCHEMA = "blackwall..." in tools/*.py
+
+and, for the frame-log text records, the header prefix and version constants
+kFrameLogHeaderPrefix, kFrameLogVersion and kFrameLogSessionMetadataVersion.
+A tag without a major version (blackwall-frame-log-compare) is not a
+versioned schema tag and is not matched.
+
+Standard library only: unittest, json, re and pathlib. No tracked file is
+mutated. The compatibility-matrix row is checked against the tool's own
+build_matrix over the checked-in fixture folder.
+"""
+
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCHEMAS_DOC = REPO_ROOT / "docs" / "SCHEMAS.md"
+SOURCE_ROOTS = ("include", "src", "tools")
+SOURCE_SUFFIXES = (".h", ".hpp", ".cpp", ".py")
+
+# The recorded grep list. Each entry is (name, pattern). The first capture
+# group is the schema tag candidate; candidates must match VERSIONED_TAG.
+SCHEMA_GREPS = (
+    ("declared array constant", r'k[A-Za-z0-9_]*Schema[A-Za-z0-9_]*\s*\[\s*\]\s*=\s*"(blackwall[^"]+)"'),
+    ("declared constant", r'k[A-Za-z0-9_]*Schema[A-Za-z0-9_]*\s*=\s*"(blackwall[^"]+)"'),
+    ("member schema constant", r'\bkSchema\s*=\s*"(blackwall[^"]+)"'),
+    ("literal", r'"(blackwall[.-][A-Za-z0-9._-]+(?:/[0-9]+|\.v[0-9]+))"'),
+    ("escaped literal", r'\\"schema\\":\s*\\"(blackwall[^"\\]+)\\"'),
+    ("python constant", r'^[A-Z0-9_]*SCHEMA[A-Z0-9_]*\s*=\s*"(blackwall[^"]+)"'),
+)
+PYTHON_CONSTANT_FLAGS = re.MULTILINE
+
+VERSIONED_TAG = re.compile(r"blackwall[.-][a-z0-9._-]+(?:/[0-9]+|\.v[0-9]+)\Z")
+# The frame-log text records state their version in the header line and in the
+# session metadata schema= token rather than in a JSON schema member.
+FRAME_LOG_TAG = re.compile(r"blackwall-frame-log(?: v[0-9]+| session schema=[0-9]+)\Z")
+
+
+def is_versioned_tag(tag):
+    return bool(VERSIONED_TAG.match(tag) or FRAME_LOG_TAG.match(tag))
+TAG_ROW = re.compile(r"^##\s+[0-9]+\.\s+Related Versioned Schemas\s*$")
+FRAME_LOG_HEADER = Path("include/blackwall/runtime/frame_log.h")
+FRAME_LOG_SOURCE = Path("src/runtime/frame_log.cpp")
+
+
+class Emitter:
+    """One versioned schema emitter and its declared top-level contract."""
+
+    def __init__(self, key, tag_source, producer_source, required, optional=(),
+                 first_member="schema", fixture=None):
+        self.key = key
+        # ("const", path, name), ("literal", path, tag),
+        # ("frame-log-header", path) or ("frame-log-session", path)
+        self.tag_source = tag_source
+        self.producer_source = producer_source
+        self.required = tuple(required)
+        self.optional = tuple(optional)
+        self.first_member = first_member
+        # ("json", path), ("compatibility-matrix", folder) or ("frame-log", path)
+        self.fixture = fixture
+
+
+EMITTERS = (
+    Emitter("doctor",
+            ("const", "include/blackwall/runtime/preflight_doctor.h", "kPreflightDoctorSchema"),
+            "src/runtime/preflight_doctor.cpp",
+            ("gpu", "agility_sdk", "os_memory", "tdr", "summary"), ("error",)),
+    Emitter("settings_catalog",
+            ("const", "include/blackwall/runtime/settings_catalog.h", "kSchema"),
+            "src/runtime/settings_catalog.cpp", ("rows",)),
+    Emitter("compatibility_matrix",
+            ("const", "tools/compatibility_matrix.py", "SCHEMA"),
+            "tools/compatibility_matrix.py", ("criteria", "matrix", "conflicts"),
+            fixture=("compatibility-matrix", "tests/fixtures/compatibility-matrix")),
+    Emitter("boot_report",
+            ("const", "include/blackwall/runtime/boot_report.h", "kBootReportSchema"),
+            "src/runtime/boot_report.cpp",
+            ("runner_version", "exit_class", "frames_presented", "frames_refused",
+             "frames_missed", "frames_late", "fault_class", "fault", "fault_code",
+             "device_lost", "device_lost_reason", "warm_cache", "stages", "switches")),
+    Emitter("playability_evidence",
+            ("const", "include/blackwall/runtime/run_evidence.h", "kRunEvidenceSchema"),
+            "src/runtime/run_evidence.cpp",
+            ("title_id", "tier", "boot_report", "sustained", "input", "audio", "memory"),
+            ("pacing",), fixture=("json", "tests/fixtures/playability-evidence-pass.json")),
+    Emitter("playability_verdict",
+            ("const", "include/blackwall/bench/playability.h", "kPlayabilityVerdictSchema"),
+            "src/bench/playability.cpp",
+            ("passed", "status", "title_id", "tier", "tier_floor_fps", "criteria",
+             "missing_fields", "summary"), ("error",),
+            fixture=("json", "tests/fixtures/compatibility-matrix/"
+                             "synthetic-60fps-2026-12-18.verdict.json")),
+    Emitter("run_evidence_dir",
+            ("const", "include/blackwall/runtime/run_evidence.h",
+             "kRunEvidenceDirectorySchema"),
+            "src/runtime/run_evidence.cpp", ("title_id",)),
+    Emitter("run_memory",
+            ("const", "include/blackwall/runtime/run_evidence.h", "kRunEvidenceMemorySchema"),
+            "src/runtime/run_evidence.cpp",
+            ("measured", "peak_commit_bytes", "budget_bytes"),
+            ("rss_bytes", "peak_rss_bytes", "commit_bytes", "tracked_gpu_bytes",
+             "peak_tracked_gpu_bytes", "dedicated_video_memory_bytes")),
+    Emitter("crash_evidence",
+            ("const", "include/blackwall/runtime/crash_report.h", "kCrashEvidenceSchema"),
+            "src/runtime/crash_report.cpp",
+            ("phase", "timestamp_utc", "process_id", "exception", "fault",
+             "dump_written", "frames", "boot_trace", "switches")),
+    Emitter("diagnose",
+            ("literal", "src/runtime/diagnose_report.cpp", "blackwall.diagnose/1"),
+            "src/runtime/diagnose_report.cpp",
+            ("package", "verdict", "boot", "artifacts", "pso_cache_summary",
+             "stalled_compiles", "fault", "crash_evidence", "refusals",
+             "unreleased_sync", "wait_chains", "stubs", "ranked_findings"),
+            ("crash_classification",)),
+    Emitter("matrix",
+            ("literal", "src/runtime/matrix_report.cpp", "blackwall.matrix/1"),
+            "src/runtime/matrix_report.cpp",
+            ("package", "timeout_seconds", "sample_interval_ms", "frames", "baseline",
+             "configs", "diff", "failure_mode_changing_toggles",
+             "progress_changing_toggles")),
+    Emitter("input_evidence",
+            ("const", "include/blackwall/input/input_evidence.h", "kInputEvidenceSchema"),
+            "src/runtime/input_evidence.cpp",
+            ("present", "counts", "totals", "high_water", "latency_sample_count",
+             "latency_samples", "change_events")),
+    Emitter("av_sync_evidence",
+            ("const", "include/blackwall/audio/av_sync_harness.h", "kAvSyncEvidenceSchema"),
+            "src/runtime/av_sync_harness.cpp",
+            ("present", "within_budget", "video_hz", "sample_rate",
+             "frames_per_audio_block", "audio_clock_skew_ppm", "frames_presented",
+             "audio_callbacks", "samples_produced", "samples_played", "samples_dropped",
+             "samples_missing", "underrun_events", "overrun_events",
+             "max_queue_depth_samples", "max_abs_drift_samples", "worst_drift_samples",
+             "worst_drift_frame", "worst_drift_sample", "budgets", "failure_count",
+             "failures")),
+    Emitter("bench_title",
+            ("literal", "src/bench/title_json.cpp", "blackwall.bench.title/1"),
+            "src/bench/title_json.cpp",
+            ("title_id", "build", "host", "arms", "adapters", "arm_results",
+             "comparison", "notes"), ("stage4", "gpu_time")),
+    Emitter("frame_log",
+            ("frame-log-header", "include/blackwall/runtime/frame_log.h"),
+            "src/runtime/frame_log.cpp", ("frame", "session"), ("verdict",),
+            first_member=None, fixture=("frame-log", "tests/fixtures/frame-log-baseline.log")),
+    Emitter("frame_log_session_metadata",
+            ("frame-log-session", "include/blackwall/runtime/frame_log.h"),
+            "src/runtime/frame_log.cpp",
+            ("build_id", "adapter", "resolution", "target_fps", "switches",
+             "session_start_utc"), first_member="schema=1"),
+    Emitter("warm_cache_coverage",
+            ("literal", "include/blackwall/gpu/warm_manifest.h",
+             "blackwall.warm-cache-coverage/1"),
+            "src/gpu/warm_manifest.cpp",
+            ("recorded_states", "hit_count", "miss_count", "corrupt_count",
+             "blob_bytes", "coverage_pct", "missing_or_corrupt"), ("hotset_coverage",)),
+    Emitter("warm_cache_hotset_coverage",
+            ("literal", "include/blackwall/gpu/warm_manifest.h",
+             "blackwall.warm-cache-hotset-coverage/1"),
+            "src/gpu/warm_manifest.cpp",
+            ("drawn_states", "covered_drawn_states", "uncovered_drawn_states",
+             "absent_drawn_states", "corrupt_drawn_states", "missing_drawn_states",
+             "coverage_pct", "uncovered_hashes")),
+    Emitter("memory_hotspots",
+            ("literal", "src/core/memory_hotspots.cpp", "blackwall.memory_hotspots/1"),
+            "src/core/memory_hotspots.cpp",
+            ("elapsed_ms", "dirty_pages_total", "dirty_takes_total",
+             "dirty_regions_tracked", "dirty_regions_dropped", "top_dirty_regions",
+             "copy", "stalls")),
+    Emitter("run_report",
+            ("literal", "src/loader/import_router.cpp", "blackwall.run-report.v1"),
+            "src/loader/import_router.cpp", ("import_routing", "stub_calls", "stub_hits_total")),
+)
+
+
+def read_text(relative_path):
+    return (REPO_ROOT / relative_path).read_text(encoding="utf-8")
+
+
+def parse_constant(text, name):
+    pattern = re.compile(
+        r"\b" + re.escape(name) + r"(?:\s*\[\s*\])?\s*=\s*\"(blackwall[^\"]+)\""
+    )
+    match = pattern.search(text)
+    if match is None:
+        return None
+    return match.group(1)
+
+
+def resolve_tag(emitter):
+    """Reads the declared schema tag from the emitter's source constant or literal."""
+    kind = emitter.tag_source[0]
+    if kind == "const":
+        _, path, name = emitter.tag_source
+        return parse_constant(read_text(path), name)
+    if kind == "literal":
+        _, path, tag = emitter.tag_source
+        return tag if tag in read_text(path) else None
+    if kind == "frame-log-header":
+        _, path = emitter.tag_source
+        text = read_text(path)
+        prefix = re.search(r'kFrameLogHeaderPrefix\[\]\s*=\s*"([^"]+)"', text)
+        version = re.search(r"\bkFrameLogVersion\s*=\s*([0-9]+)", text)
+        if prefix is None or version is None:
+            return None
+        return "%s v%s" % (prefix.group(1), version.group(1))
+    if kind == "frame-log-session":
+        _, path = emitter.tag_source
+        text = read_text(path)
+        prefix = re.search(r'kFrameLogHeaderPrefix\[\]\s*=\s*"([^"]+)"', text)
+        version = re.search(r"\bkFrameLogSessionMetadataVersion\s*=\s*([0-9]+)", text)
+        if prefix is None or version is None:
+            return None
+        if ("# %s session" % prefix.group(1)) not in read_text(FRAME_LOG_SOURCE):
+            return None
+        return "%s session schema=%s" % (prefix.group(1), version.group(1))
+    raise AssertionError("unknown tag source %r" % (emitter.tag_source,))
+
+
+def first_member_of(emitter, tag):
+    return tag if emitter.first_member is None else emitter.first_member
+
+
+def harvest_source_tags():
+    """Runs the recorded grep list over include/, src/ and tools/."""
+    patterns = [
+        (name, re.compile(pattern, PYTHON_CONSTANT_FLAGS if name == "python constant" else 0))
+        for name, pattern in SCHEMA_GREPS
+    ]
+    found = {}
+    for root in SOURCE_ROOTS:
+        for path in sorted((REPO_ROOT / root).rglob("*")):
+            if not path.is_file() or path.suffix not in SOURCE_SUFFIXES:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            for _, pattern in patterns:
+                for match in pattern.finditer(text):
+                    tag = match.group(1)
+                    if VERSIONED_TAG.match(tag):
+                        found.setdefault(tag, set()).add(path.relative_to(REPO_ROOT).as_posix())
+    for emitter in EMITTERS:
+        if emitter.tag_source[0] in ("frame-log-header", "frame-log-session"):
+            tag = resolve_tag(emitter)
+            if tag is not None:
+                found.setdefault(tag, set()).add(FRAME_LOG_HEADER.as_posix())
+    return found
+
+
+def split_markdown_row(line):
+    """Splits a Markdown table row on '|' outside backticks, as the C++ drift test does."""
+    trimmed = line.strip()
+    if len(trimmed) < 2 or trimmed[0] != "|" or trimmed[-1] != "|":
+        return []
+    columns = []
+    current = []
+    in_backticks = False
+    for char in trimmed[1:-1]:
+        if char == "`":
+            in_backticks = not in_backticks
+            current.append(char)
+        elif char == "|" and not in_backticks:
+            columns.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    columns.append("".join(current).strip())
+    return columns
+
+
+def backtick_tokens(cell):
+    return re.findall(r"`([^`]+)`", cell)
+
+
+def parse_related_table(doc_text):
+    """Returns the rows of the Related Versioned Schemas table as dicts."""
+    lines = doc_text.splitlines()
+    start = None
+    for index, line in enumerate(lines):
+        if TAG_ROW.match(line.strip()):
+            start = index + 1
+            break
+    if start is None:
+        return []
+    rows = []
+    seen_table = False
+    header_seen = False
+    for line in lines[start:]:
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            seen_table = True
+            columns = split_markdown_row(stripped)
+            if len(columns) != 4:
+                continue
+            if not header_seen:
+                header_seen = True
+                continue
+            if all(char in ":- " for char in strip_backticks(columns[0])):
+                continue
+            rows.append({
+                "tag_cell": columns[0],
+                "tag": strip_backticks(columns[0]),
+                "producer": columns[1],
+                "reader": columns[2],
+                "rule": columns[3],
+                "line": line,
+            })
+            continue
+        if seen_table:
+            break
+    return rows
+
+
+def strip_backticks(text):
+    return text.replace("`", "").strip()
+
+
+def validate_emitter_row(emitter, tag, row):
+    """Checks one doc row's first-member rule against the emitter declaration."""
+    errors = []
+    tokens = backtick_tokens(row["rule"])
+    if not tokens:
+        return ["docs/SCHEMAS.md: row %s has no backticked member tokens" % tag]
+    first = first_member_of(emitter, tag)
+    if tokens[0] != first:
+        errors.append(
+            "docs/SCHEMAS.md: row %s first member is %r, expected %r"
+            % (tag, tokens[0], first)
+        )
+    for member in emitter.required + emitter.optional:
+        if member not in tokens:
+            errors.append("docs/SCHEMAS.md: row %s is missing member %s" % (tag, member))
+    present = [token for token in tokens[1:] if token in emitter.required]
+    if present != list(emitter.required):
+        errors.append(
+            "docs/SCHEMAS.md: row %s required member order is %s, expected %s"
+            % (tag, present, list(emitter.required))
+        )
+    return errors
+
+
+def validate_table(doc_text, emitters):
+    """Checks the related-schema table against every declared emitter."""
+    errors = []
+    rows = parse_related_table(doc_text)
+    if not rows:
+        return ["docs/SCHEMAS.md: Related Versioned Schemas table not found"]
+    by_tag = {}
+    for row in rows:
+        tag_tokens = backtick_tokens(row["tag_cell"])
+        if len(tag_tokens) != 1:
+            errors.append(
+                "docs/SCHEMAS.md: tag cell %r must hold one backticked tag" % row["tag_cell"]
+            )
+            continue
+        if row["tag"] in by_tag:
+            errors.append("docs/SCHEMAS.md: duplicate row for %s" % row["tag"])
+        by_tag[row["tag"]] = row
+    declared = set()
+    for emitter in emitters:
+        tag = resolve_tag(emitter)
+        if tag is None:
+            errors.append(
+                "%s: declared schema tag not found in %s"
+                % (emitter.key, emitter.tag_source[1])
+            )
+            continue
+        declared.add(tag)
+        row = by_tag.get(tag)
+        if row is None:
+            errors.append("docs/SCHEMAS.md: no row for %s (%s)" % (tag, emitter.key))
+            continue
+        errors.extend(validate_emitter_row(emitter, tag, row))
+    for tag in by_tag:
+        if tag not in declared:
+            errors.append("docs/SCHEMAS.md: row %s names no declared emitter" % tag)
+    return errors
+
+
+def validate_source_grep(found, emitters):
+    """Checks that the recorded grep list and the emitter declarations agree."""
+    errors = []
+    declared = set()
+    for emitter in emitters:
+        tag = resolve_tag(emitter)
+        if tag is None:
+            errors.append("%s: declared schema tag not found" % emitter.key)
+        else:
+            declared.add(tag)
+    for tag in sorted(found):
+        if tag not in declared:
+            errors.append("source emits %s with no emitter declaration" % tag)
+    for tag in sorted(declared):
+        if tag not in found:
+            errors.append("declared %s was not found by the recorded grep list" % tag)
+    return errors
+
+
+def validate_producer_source(emitter, tag):
+    """Checks that the declared member list matches the names the producer source uses."""
+    errors = []
+    try:
+        text = read_text(emitter.producer_source)
+    except OSError as exc:
+        return ["%s: producer source unreadable: %s" % (emitter.key, exc)]
+    first = first_member_of(emitter, tag)
+    names = [first] if first.isidentifier() else []
+    names += list(emitter.required) + list(emitter.optional)
+    for name in names:
+        pattern = r"(?<![A-Za-z0-9_])" + re.escape(name) + r"(?![A-Za-z0-9_])"
+        if not re.search(pattern, text):
+            errors.append(
+                "%s: %s does not name member %s" % (emitter.key, emitter.producer_source, name)
+            )
+    return errors
+
+
+def validate_fixture(emitter, tag):
+    """Checks the emitter against its checked-in fixture, when it has one."""
+    if emitter.fixture is None:
+        return []
+    kind, path = emitter.fixture
+    errors = []
+    first = first_member_of(emitter, tag)
+    if kind == "json":
+        doc = json.loads(read_text(path))
+        keys = list(doc.keys())
+        if not keys or keys[0] != first:
+            errors.append(
+                "%s: first member is %r, expected %r"
+                % (path, keys[0] if keys else None, first)
+            )
+        if doc.get("schema") != tag:
+            errors.append("%s: schema %r is not %r" % (path, doc.get("schema"), tag))
+        for member in emitter.required:
+            if member not in keys:
+                errors.append("%s: fixture is missing required member %s" % (path, member))
+        present = [key for key in keys[1:] if key in emitter.required]
+        if present != list(emitter.required):
+            errors.append(
+                "%s: fixture required member order is %s, expected %s"
+                % (path, present, list(emitter.required))
+            )
+        return errors
+    if kind == "compatibility-matrix":
+        tools_dir = str(REPO_ROOT / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import compatibility_matrix
+        doc = compatibility_matrix.build_matrix(str(REPO_ROOT / path))
+        keys = list(doc.keys())
+        if not keys or keys[0] != first:
+            errors.append(
+                "%s: built matrix first member is %r, expected %r"
+                % (path, keys[0] if keys else None, first)
+            )
+        if doc.get("schema") != tag:
+            errors.append("%s: built matrix schema %r is not %r" % (path, doc.get("schema"), tag))
+        for member in emitter.required:
+            if member not in keys:
+                errors.append("%s: built matrix is missing required member %s" % (path, member))
+        return errors
+    if kind == "frame-log":
+        lines = read_text(path).splitlines()
+        prefix = tag.split(" v")[0] + " v"
+        if not lines or not lines[0].startswith(prefix):
+            errors.append(
+                "%s: first line %r does not start with %r"
+                % (path, lines[0] if lines else None, prefix)
+            )
+        return errors
+    raise AssertionError("unknown fixture kind %r" % (kind,))
+
+
+class RelatedSchemaDocDriftTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.doc_text = SCHEMAS_DOC.read_text(encoding="utf-8")
+        cls.rows = parse_related_table(cls.doc_text)
+        cls.rows_by_tag = {row["tag"]: row for row in cls.rows}
+
+    def test_related_table_is_complete_and_consistent(self):
+        self.assertEqual(validate_table(self.doc_text, EMITTERS), [])
+
+    def test_every_versioned_tag_in_source_has_a_row(self):
+        found = harvest_source_tags()
+        self.assertEqual(validate_source_grep(found, EMITTERS), [])
+        self.assertEqual(sorted(self.rows_by_tag), sorted(found))
+
+    def test_grep_list_matches_the_versioned_tag_shape(self):
+        found = harvest_source_tags()
+        self.assertIn("blackwall.doctor/1", found)
+        self.assertIn("blackwall.crash-evidence/1", found)
+        # An unversioned tag is not a versioned schema tag and stays out.
+        self.assertNotIn("blackwall-frame-log-compare", found)
+        for tag in found:
+            self.assertTrue(is_versioned_tag(tag), tag)
+
+    def test_drift_fails_when_a_doc_row_is_removed(self):
+        removed = None
+        for line in self.doc_text.splitlines(keepends=True):
+            if "`blackwall.crash-evidence/1`" in line:
+                removed = line
+                break
+        self.assertIsNotNone(removed)
+        mutated = self.doc_text.replace(removed, "", 1)
+        errors = validate_table(mutated, EMITTERS)
+        self.assertTrue(errors)
+        self.assertTrue(
+            any("no row for blackwall.crash-evidence/1" in error for error in errors), errors
+        )
+
+    def test_drift_fails_when_a_tag_is_misspelled(self):
+        mutated = self.doc_text.replace(
+            "`blackwall.crash-evidence/1`", "`blackwall.crash-evidence/2`", 1
+        )
+        self.assertNotEqual(mutated, self.doc_text)
+        errors = validate_table(mutated, EMITTERS)
+        self.assertTrue(errors)
+        self.assertTrue(
+            any("no row for blackwall.crash-evidence/1" in error for error in errors), errors
+        )
+        self.assertTrue(
+            any("row blackwall.crash-evidence/2 names no declared emitter" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_drift_fails_when_a_required_member_is_dropped(self):
+        mutated = self.doc_text.replace("`boot_trace`, ", "", 1)
+        self.assertNotEqual(mutated, self.doc_text)
+        errors = validate_table(mutated, EMITTERS)
+        self.assertTrue(errors)
+        self.assertTrue(
+            any("is missing member boot_trace" in error for error in errors), errors
+        )
+
+
+def _make_emitter_test(emitter):
+    def test(self):
+        tag = resolve_tag(emitter)
+        self.assertIsNotNone(tag, "%s: declared schema tag not found" % emitter.key)
+        self.assertTrue(is_versioned_tag(tag), tag)
+        self.assertEqual(validate_producer_source(emitter, tag), [])
+        self.assertEqual(validate_fixture(emitter, tag), [])
+        row = self.rows_by_tag.get(tag)
+        self.assertIsNotNone(row, "docs/SCHEMAS.md has no row for %s" % tag)
+        self.assertEqual(validate_emitter_row(emitter, tag, row), [])
+
+    return test
+
+
+for _emitter in EMITTERS:
+    setattr(
+        RelatedSchemaDocDriftTest,
+        "test_emitter_%s" % _emitter.key,
+        _make_emitter_test(_emitter),
+    )
+del _emitter
+
+
+if __name__ == "__main__":
+    unittest.main()
