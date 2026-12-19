@@ -98,9 +98,12 @@ struct ModuleBuilder {
     // The mask selects only the first value channel; the other three are
     // undefined, which is what dxil.dll checks against the write mask.
     void StoreWord(size_t block, V lane, uint32_t word, V value) {
+        // rawBufferStore's address is a byte offset: dword index
+        // lane * 4 + word is byte offset (lane * 4 + word) * 4.
         const V index = mod.EmitBin(
-            block, Bin::Add, mod.EmitBin(block, Bin::Shl, lane, mod.I32(kShapeDwordsPerLane)),
-            mod.I32(word));
+            block, Bin::Add,
+            mod.EmitBin(block, Bin::Shl, lane, mod.I32(4u)),
+            mod.I32(word * 4u));
         const V unused = mod.Undef(i32_t);
         mod.EmitCall(block, raw_store_fn,
                      {mod.I32(140), handle, index, unused, value, unused, unused, unused,

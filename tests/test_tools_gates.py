@@ -1742,6 +1742,8 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
             [
                 "cfg_divergence",
+                "driver_nan_compare",
+                "driver_signed_zero",
                 "global_atomic",
                 "lds_atomics",
                 "trig_preop_f64",
@@ -1749,6 +1751,11 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             ],
         )
         self.assertEqual(outcomes["descriptor_table"], "skip")
+        self.assertEqual(outcomes["driver_fma_contraction"], "pass")
+        self.assertEqual(outcomes["driver_i32_signed_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_unsigned_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_loop_carry"], "pass")
+        self.assertEqual(len(adapter["cases"]), 17)
         self.assertNotIn("fail", outcomes.values())
         warp = doc["adapters"][1]
         self.assertEqual(
