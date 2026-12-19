@@ -161,6 +161,28 @@ that state, as the Gen9 bring-up harness records. The book-to-device identity
 check is the recorded blob digest and the root signature contract digest; the
 book carries no adapter or driver identity.
 
+## Shader-family pre-request on first submission
+
+Issue #642. `BLACKWALL_PIPELINE_FAMILY_PREFETCH` (exact `1`, off by default,
+class B) arms a family index on the frame pipeline worker pool. A pipeline key
+seen in the recorded pipeline book (from `BLACKWALL_PIPELINE_BOOK`) or in the
+live pipeline record is filed under its shader identity, the vertex shader's
+console digest for a graphics state (the book's `vs_digest`), capped at 64 keys
+per family. The first accepted submission of a family queues the recorded
+siblings through the same pool with the compile the caller's family factory
+answers; the shim's factory lifts a sibling's recorded shader blobs from the
+book directory into that device's lift cache, so the state's own creation later
+answers its stage lifts from the cache instead of lifting on the title thread.
+A 65th family key is counted (`family_cap_spilled`) and dropped from the lookup;
+a sibling already queued, finished, remembered bad or excluded by device loss
+is refused and counted (`family_queue_refused`), never queued; `family_hits`
+and `family_queued` count first submissions that found siblings and siblings
+queued. A failed sibling lift is logged and answered Ok, so the frame pool's
+bad set and the faulted store are never touched by a pre-request. No wait is
+added or changed, and a run with no book has no recorded siblings to pre-request.
+The switch is runtime-only: it leaves the warm cache identity and cached bytes
+unchanged.
+
 ## Cache classification of the runner switches
 
 Every runner switch in `docs/ENV_SWITCHES.md` is classified once in
