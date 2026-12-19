@@ -33,6 +33,11 @@
 // The existing asynchronous submission queue (`async_submit.h`) is untouched:
 // this pool translates the calls inside one list, and the submission path keeps
 // its own queue.
+//
+// The recording path that feeds it (issue #763) is `DeferredCmdListRecorder`,
+// declared at the bottom of this header: a command list records one call at a
+// time, the recorder buffers a list's deferrable calls and runs a batch through
+// the pool at a barrier, a copy or the end of the list.
 
 #include <cstddef>
 #include <cstdint>
@@ -62,16 +67,19 @@ inline constexpr uint32_t kDefaultDeferredListDepth = 16;
 
 // What kind of call the list recorded. Draw and dispatch only read guest state
 // and build no immediate driver object, so they are the deferrable kinds; the
-// rest are barriers to the pool.
+// rest are barriers to the pool. An indexed draw is a draw of its own kind so
+// the applier knows which host call the command stands for.
 enum class DeferredCallKind : uint8_t {
     kDraw = 0,
     kDispatch = 1,
     kBarrier = 2,
     kCopy = 3,
     kOther = 4,
+    kDrawIndexed = 5,
 };
 
-// True when a call of this kind may be translated on a worker.
+// True when a call of this kind may be translated on a worker: the two draw
+// forms (kDraw and kDrawIndexed) and the dispatch.
 bool IsDeferrableCallKind(DeferredCallKind kind);
 
 // One recorded command-list call, before translation. `object_id` is the object
@@ -82,6 +90,7 @@ struct DeferredCall {
     uint64_t object_id = 0;
     uint64_t arg0 = 0;
     uint64_t arg1 = 0;
+    uint64_t arg2 = 0;
 };
 
 // One translated command as the recording stream receives it. `list_id` and
@@ -92,6 +101,7 @@ struct RecordedCommand {
     uint64_t object_id = 0;
     uint64_t arg0 = 0;
     uint64_t arg1 = 0;
+    uint64_t arg2 = 0;
     uint32_t list_id = 0;
     uint32_t index = 0;
 };
@@ -159,14 +169,106 @@ public:
     // feeding the list; a non-deferrable call drains the pending calls first
     // and is translated inline, so it acts as a barrier. With the pool unarmed
     // or not started every call is translated inline on the calling thread and
-    // nothing is deferred. Answers false when a call could not be translated;
-    // the commands applied before that call stay applied.
+    // nothing is deferred. `first_index` is the position the first call of
+    // `calls` holds in the whole list (zero for a list translated in one
+    // batch), so a batch that is one slice of a longer recording still stamps
+    // every command with its position inside the list. Answers false when a
+    // call could not be translated; the commands applied before that call stay
+    // applied.
     bool TranslateList(uint32_t list_id,
                        const DeferredCall* calls,
                        size_t count,
                        const Translator& translator,
-                       const Applier& applier);
+                       const Applier& applier,
+                       uint32_t first_index = 0);
 
+    DeferredCmdListStats GetStats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// The most recorded calls one list buffers before the recorder drains it on its
+// own, so a list that records draws without a barrier between them cannot grow
+// its buffer without bound.
+inline constexpr uint32_t kDefaultDeferredPendingBatch = 64;
+
+// The recording path that feeds the pool (issue #763).
+//
+// A command list records its calls one at a time (a draw proxy, a dispatch
+// proxy); the pool translates a batch. The recorder is the seam between the
+// two: it keeps the waiting calls of every list open at the shim, runs a
+// list's batch through the pool when a barrier, a copy or the end of the list
+// arrives, and drops a list's waiting calls when the list is reset or released
+// before its batch went through.
+//
+// The rules it keeps:
+//   - Switch off: nothing is buffered and the pool is never called. Every call
+//     is translated and applied inline on the calling thread, the same commands
+//     in the same order the list recorded, and every pool counter stays zero.
+//   - Switch on: the pool is started on the first call and its workers are
+//     stopped when the recorder is destroyed. A deferrable call (draw,
+//     indexed draw or dispatch) waits in its list's buffer; every other kind
+//     drains the buffer first and is then translated inline in its own place.
+//   - Per-list order: `index` is the position inside the list and runs across
+//     drains, so a list drained at a barrier keeps numbering its calls.
+//   - Bounded: a list buffer holds at most `kDefaultDeferredPendingBatch`
+//     calls; the next deferrable call drains it first. Queue-depth refusals and
+//     worker failures are the pool's own inline fallbacks and are counted in
+//     its stats.
+//   - Thread safety and lifetime: the table of lists is guarded by the
+//     recorder's mutex, a list's batch is swapped out under the mutex and
+//     translated outside it, so several lists on several threads translate at
+//     once and each keeps its own order. A list's buffer is only touched by the
+//     thread that records that list.
+class DeferredCmdListRecorder {
+public:
+    using Translator = DeferredCmdListPool::Translator;
+    using Applier = DeferredCmdListPool::Applier;
+
+    // `armed` defaults to the environment switch, read once. A recorder that
+    // is not armed never starts a worker and never touches the pool.
+    explicit DeferredCmdListRecorder(uint32_t workers = kDefaultDeferredWorkers,
+                                     uint32_t queue_depth = kDefaultDeferredListDepth,
+                                     bool armed = DeferredCmdListEnabled());
+    ~DeferredCmdListRecorder();
+    DeferredCmdListRecorder(const DeferredCmdListRecorder&) = delete;
+    DeferredCmdListRecorder& operator=(const DeferredCmdListRecorder&) = delete;
+
+    bool armed() const;
+    // True when the switch is on and the workers are running.
+    bool working() const;
+    // Stops the workers. A list must not be in flight while this runs. A
+    // recorder that was stopped translates inline from then on.
+    void Stop();
+
+    // Records one call of `list_id`. A deferrable call (draw, indexed draw or
+    // dispatch) waits for the list's next drain. Any other kind drains the
+    // waiting calls first and is translated inline in its own place, so it
+    // acts as a barrier. With the switch off the call is translated and
+    // applied inline on the calling thread and no counter moves. Answers false
+    // when a translator or an applier is missing or a call could not be
+    // translated.
+    bool Record(uint32_t list_id,
+                const DeferredCall& call,
+                const Translator& translator,
+                const Applier& applier);
+
+    // Runs the waiting calls of `list_id` through the pool and applies them in
+    // list order. Answers true when nothing was waiting.
+    bool Drain(uint32_t list_id, const Translator& translator, const Applier& applier);
+
+    // Drops the waiting calls of `list_id` without applying them (a list reset
+    // or released before its batch went through) and restarts its index.
+    void Discard(uint32_t list_id);
+    // Drops every waiting list.
+    void DiscardAll();
+
+    // Calls waiting in one list's buffer, and lists with a non-empty buffer.
+    size_t pending_calls(uint32_t list_id) const;
+    size_t pending_lists() const;
+    // The pool's counters. All zero while the switch is off.
     DeferredCmdListStats GetStats() const;
 
 private:
