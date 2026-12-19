@@ -206,6 +206,12 @@ These switches are read only by the test harness or the synthetic test titles un
 | `BLACKWALL_XMA_TEST_COMPLETION_HOLD_MS` | 0 (off) | Holds a decoded XMA2 job for the stated milliseconds between block registration and the host submit, so `test_xaudio2_guest` can race a flush or a voice destroy against an in-flight completion. | `src/shims/xaudio2_guest.cpp`, `tests/test_xaudio2_guest.cpp` |
 | `BLACKWALL_XMA_TEST_STALL_MS` | 0 (off) | Holds each XMA2 decode worker job for the stated milliseconds before decoding, so `test_xaudio2_guest` can prove submit returns and the block ceiling refuses while the worker is stalled. | `src/shims/xaudio2_guest.cpp`, `tests/test_xaudio2_guest.cpp` |
 
+## Reverse switch drift check
+
+Gate G7 in `tools/check_gates.py` checks both directions of this document. Forward, every runner switch row above names reader sites that exist in the tree. Reverse (issue #859), the gate scans the string literals of the C++ sources and headers under `src/` and `include/` with its own literal scanner (comments, character literals and quoted include paths are skipped) and, for every literal that is a whole `BLACKWALL_*` switch name, requires a row in the runner switch table above, a row in the settings catalog (`src/runtime/settings_catalog.cpp`) and a classification in `WarmEnvSwitchClassifications` (`src/gpu/warm_manifest.cpp`). A miss fails G7 and names the switch, the file and line that reads it, and the missing record. A literal that is not a whole switch name (a prefix, a sentence, a lowercase name or a path) is not a switch and is not checked.
+
+A name that appears only in the test and synthetic-title switch table above is excluded from the reverse check. The test hooks read from `src/` that are listed there are also named in `REVERSE_SWITCH_ALLOWLIST` in `tools/check_gates.py`, each with a one-line reason; add a name to that allowlist only for a test-only hook read from `src/` or `include/` that must stay out of the runner switch table, the settings catalog and the warm classification. `CONTRIBUTING.md` section 10 states the rule, and the unit tests are in `tests/test_tools_gates.py`.
+
 ## Cache classification of the runner switches
 
 Every runner switch in the table above is classified once as runtime-only or
