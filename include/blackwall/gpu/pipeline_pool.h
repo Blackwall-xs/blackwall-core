@@ -30,11 +30,13 @@
 
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -846,6 +848,24 @@ private:
 // Arms the per-PSO blob cache: with it off, no file is read or written and every
 // creation path is what it was.
 inline constexpr std::string_view kPsoBlobCacheEnvVar = "BLACKWALL_PSO_BLOB_CACHE";
+// Issue #577: the asynchronous blob writer switch. Exact "1" queues every store
+// to a bounded writer thread with a pending-bytes cap, so a blob store returns
+// without writing the file on the caller's thread; unset, empty or any other
+// value keeps the store the inline write it was.
+inline constexpr std::string_view kPsoBlobAsyncEnvVar = "BLACKWALL_PSO_BLOB_ASYNC";
+// Issue #577: the read-ahead prefetch switch. Exact "1" arms the bounded
+// read-ahead of the recorded per-state blobs from the warm manifest; unset,
+// empty or any other value reads nothing ahead and Load is what it was.
+inline constexpr std::string_view kPsoBlobPrefetchEnvVar = "BLACKWALL_PSO_BLOB_PREFETCH";
+// Issue #577: the default pending-bytes cap of the asynchronous writer queue
+// (64 MiB, header and payload of every queued store).
+inline constexpr uint64_t kDefaultPsoBlobPendingBytes = 64ull * 1024ull * 1024ull;
+// Issue #577: the default byte budget of the read-ahead prefetch (16 MiB of
+// recorded blob file bytes).
+inline constexpr uint64_t kDefaultPsoBlobPrefetchBytes = 16ull * 1024ull * 1024ull;
+// Issue #577: how long an end-of-run or device-teardown flush waits for the
+// writer queue to drain before it reports what is still pending.
+inline constexpr int kPsoBlobFlushBoundMs = 2000;
 // Arms the eviction of cold graphics states from host memory. It is off unless a
 // run asks for it, because dropping a state the driver still holds changes what a
 // later creation costs.
@@ -874,6 +894,10 @@ struct PsoBlobScope {
     bool Known() const { return adapter_luid != 0 || driver_version != 0; }
 };
 
+// Issue #577: the switch reader of both blob options: true only for the exact
+// spelling "1".
+bool PsoBlobSwitchFromValue(const char* value);
+
 // The key one state's blob is filed under: its own digest folded with the scope.
 uint64_t PsoBlobKey(uint64_t state_digest, const PsoBlobScope& scope);
 // The file name of that key, inside the cache directory.
@@ -897,6 +921,32 @@ struct PsoBlobCacheStats {
     uint64_t pruned = 0;         // files deleted because they belong to another scope
     uint64_t bytes_written = 0;
     uint64_t bytes_read = 0;
+    // Issue #577: the asynchronous writer and the read-ahead prefetch. `pending`
+    // and `pending_bytes` are the stores queued for the writer or being written
+    // at this moment, `dropped` the stores the pending-bytes cap refused, and
+    // `prefetch_hits`, `prefetch_misses` and `prefetched_bytes` the loads the
+    // read-ahead buffer answered, the loads it did not hold while it was armed,
+    // and the blob payload bytes it read ahead and validated. `prefetch_refused`
+    // counts recorded entries the read-ahead refused (size, digest or header
+    // version check).
+    uint64_t pending = 0;
+    uint64_t pending_bytes = 0;
+    uint64_t dropped = 0;
+    uint64_t prefetch_hits = 0;
+    uint64_t prefetch_misses = 0;
+    uint64_t prefetched_bytes = 0;
+    uint64_t prefetch_refused = 0;
+};
+
+// Issue #577: what a bounded flush of the writer queue left behind. `complete` is
+// true when the queue was empty at return; `pending` and `pending_bytes` are what
+// was still queued or being written when the bound expired, and `dropped` is the
+// cumulative count of stores the pending-bytes cap refused.
+struct PsoBlobFlushResult {
+    uint64_t pending = 0;
+    uint64_t pending_bytes = 0;
+    uint64_t dropped = 0;
+    bool complete = false;
 };
 
 // One directory of per-state driver blobs.
@@ -905,13 +955,27 @@ struct PsoBlobCacheStats {
 // under one lock, writes a temporary file and replaces the target in one call, so
 // a reader sees the previous file or the new one and never a torn one. Every
 // method is a no-op that answers false while no directory is set.
+//
+// Issue #577: two optional paths sit behind switches, both off by default. With
+// `EnableAsyncWriter` a store is queued to one writer thread under a pending-bytes
+// cap and `FlushPending` drains the queue within a bound at end of run or device
+// teardown; a store the cap cannot hold is dropped and counted, never waited on.
+// With `EnablePrefetch`, `PrefetchFromWarmManifest` reads the recorded per-state
+// blobs of the directory's warm manifest ahead of the loads, bounded by bytes and
+// checked against the manifest and the file's own header version, and `Load`
+// answers from that buffer before it touches the disk. With both off the cache is
+// the inline one it was.
 class PsoBlobCache {
 public:
     PsoBlobCache() = default;
-    explicit PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
+    explicit PsoBlobCache(std::string directory);
+    ~PsoBlobCache();
+    PsoBlobCache(const PsoBlobCache&) = delete;
+    PsoBlobCache& operator=(const PsoBlobCache&) = delete;
 
     // The directory the blobs live in. Setting it starts a new cache: the scope and
-    // the counters of the previous directory do not carry over.
+    // the counters of the previous directory do not carry over, anything still
+    // queued for the writer is dropped, and the read-ahead buffer is emptied.
     void SetDirectory(std::string directory);
     const std::string& directory() const { return directory_; }
 
@@ -922,24 +986,77 @@ public:
 
     // Writes one state's blob, replacing any file the key already has. False when
     // there is no directory, the bytes are empty or past `kPsoBlobMaxBytes`, or the
-    // file could not be written.
+    // file could not be written. With the asynchronous writer armed the blob is
+    // queued instead and true means the queue accepted it; a store past the
+    // pending-bytes cap is dropped, counted and answers false without waiting.
     bool Store(uint64_t state_digest, const void* blob, size_t size);
     // Reads and validates one state's blob for this scope. A file that does not
     // validate is deleted and counted as rejected, so the next run starts clean.
+    // With the read-ahead prefetch armed a buffered blob answers first.
     bool Load(uint64_t state_digest, std::vector<uint8_t>& out);
     // Deletes every file in the directory that belongs to another scope, or that
     // does not validate at all. Answers how many files went.
     uint64_t PruneToScope();
 
+    // Issue #577: arms the asynchronous writer with a pending-bytes cap. Zero
+    // keeps the default cap (`kDefaultPsoBlobPendingBytes`). Calling it again
+    // replaces the cap; the writer thread starts on the first queued store.
+    void EnableAsyncWriter(uint64_t pending_cap_bytes = kDefaultPsoBlobPendingBytes);
+    bool async_writer_enabled() const;
+    // Waits at most `bound_ms` for the writer queue to drain and answers what is
+    // left: the pending count and bytes, the cumulative dropped count and whether
+    // the queue was empty at return. A cache with no writer never waits.
+    PsoBlobFlushResult FlushPending(int bound_ms = kPsoBlobFlushBoundMs);
+
+    // Issue #577: arms the bounded read-ahead prefetch. Zero keeps the default
+    // byte budget (`kDefaultPsoBlobPrefetchBytes`).
+    void EnablePrefetch(uint64_t max_bytes = kDefaultPsoBlobPrefetchBytes);
+    bool prefetch_enabled() const;
+    // Issue #577: reads the per-state blob entries the directory's warm manifest
+    // records into the read-ahead buffer, in manifest order, bounded by the armed
+    // byte budget. Each entry is checked against the manifest's recorded size and
+    // digest and against its own blob header version, header checksum, key and
+    // current scope; a corrupt or mismatched entry is refused, counted and held
+    // out of the buffer. Answers how many entries were read ahead. No-op when the
+    // prefetch is not armed or no directory is set.
+    uint64_t PrefetchFromWarmManifest();
+
     PsoBlobCacheStats Stats() const;
 
 private:
+    struct QueuedStore {
+        uint64_t generation = 0;
+        std::string directory;
+        PsoBlobScope scope{};
+        uint64_t state_digest = 0;
+        uint64_t bytes = 0;
+        std::vector<uint8_t> blob;
+    };
+
     std::string PathOf(uint64_t key) const;
+    void WriterLoop();
 
     mutable std::mutex mutex_;
     std::string directory_;
     PsoBlobScope scope_{};
     PsoBlobCacheStats stats_{};
+
+    // Issue #577: the asynchronous writer.
+    std::thread writer_;
+    std::condition_variable writer_cv_;
+    std::condition_variable drained_cv_;
+    std::deque<QueuedStore> queue_;
+    bool writer_stop_ = false;
+    bool async_enabled_ = false;
+    uint64_t pending_cap_bytes_ = kDefaultPsoBlobPendingBytes;
+    // Bumped by SetDirectory, so a write that finishes for the directory the
+    // cache just left does not touch the fresh counters.
+    uint64_t generation_ = 0;
+
+    // Issue #577: the read-ahead prefetch buffer, keyed by the blob key.
+    bool prefetch_enabled_ = false;
+    uint64_t prefetch_max_bytes_ = kDefaultPsoBlobPrefetchBytes;
+    std::unordered_map<uint64_t, std::vector<uint8_t>> prefetched_;
 };
 
 // ---------------------------------------------------------------------------

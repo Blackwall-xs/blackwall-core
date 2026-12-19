@@ -1887,7 +1887,105 @@ bool HasBlobName(const std::string& name, uint64_t* out_key) {
     return true;
 }
 
+// Issue #577: writes one blob file - header and payload to a temporary beside
+// the target, then the atomic replace - from the calling thread. Both the inline
+// store and the asynchronous writer end here, so the two paths write the same
+// bytes. The directory and scope are passed in, because the writer holds no lock
+// while it writes and a queued store carries the directory it was made for.
+bool WritePsoBlobBytes(const std::string& directory, const PsoBlobScope& scope,
+                       uint64_t state_digest, const void* blob, size_t size) {
+    if (blob == nullptr || size == 0 || size > kPsoBlobMaxBytes) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (!std::filesystem::is_directory(directory, ec)) return false;
+    const uint64_t key = PsoBlobKey(state_digest, scope);
+    PsoBlobFileHeader header{};
+    std::memcpy(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic));
+    header.format_version = kPsoBlobFormatVersion;
+    header.header_bytes = static_cast<uint32_t>(sizeof(PsoBlobFileHeader));
+    header.key = key;
+    header.state_digest = state_digest;
+    header.adapter_luid = scope.adapter_luid;
+    header.driver_version = scope.driver_version;
+    header.blob_bytes = size;
+    header.blob_checksum = DigestOfBytes(blob, size);
+    header.header_checksum = HeaderChecksum(header);
+    const std::string final_path =
+        (std::filesystem::path(directory) / PsoBlobFileName(key)).string();
+    const std::string temp_path =
+        final_path + ".tmp" + std::to_string(g_pso_blob_temp_counter.fetch_add(1));
+    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+    if (!out) return false;
+    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
+    out.write(static_cast<const char*>(blob), static_cast<std::streamsize>(size));
+    out.flush();
+    const bool ok = static_cast<bool>(out);
+    out.close();
+    if (!ok || !ReplaceFileAtomically(temp_path, final_path)) {
+        std::error_code remove_ec;
+        std::filesystem::remove(temp_path, remove_ec);
+        return false;
+    }
+    return true;
+}
+
+// Reads one whole file, bounded by `limit` bytes so a corrupt recorded size
+// cannot make the read-ahead buffer grow past its budget.
+bool ReadWholeFileBounded(const std::filesystem::path& path, uint64_t limit,
+                          std::vector<uint8_t>& out) {
+    out.clear();
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec || size > limit) return false;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    out.resize(static_cast<size_t>(size));
+    if (size > 0) {
+        in.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
+        if (!in) {
+            out.clear();
+            return false;
+        }
+    }
+    return true;
+}
+
+// Issue #577: checks one read-ahead blob file on every fact the prefetch can
+// check without a driver: the manifest's recorded size and content digest, and
+// the blob's own header version, header checksum, key, state digest and scope.
+// Only a file that passes every check yields its payload.
+bool ValidatePrefetchedBlob(const std::filesystem::path& path, const PsoBlobScope& scope,
+                            const WarmPsoBlobRecord& record, uint64_t max_bytes,
+                            std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> content;
+    if (!ReadWholeFileBounded(path, max_bytes, content)) return false;
+    if (static_cast<uint64_t>(content.size()) != record.size) return false;
+    if (DigestOfBytes(content.data(), content.size()) != record.digest) return false;
+    if (content.size() <= sizeof(PsoBlobFileHeader)) return false;
+    PsoBlobFileHeader header{};
+    std::memcpy(&header, content.data(), sizeof(header));
+    const uint64_t payload_bytes = static_cast<uint64_t>(content.size()) - sizeof(PsoBlobFileHeader);
+    const bool ok =
+        std::memcmp(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic)) == 0 &&
+        header.format_version == kPsoBlobFormatVersion &&
+        header.header_bytes == sizeof(PsoBlobFileHeader) &&
+        header.header_checksum == HeaderChecksum(header) && header.key == record.key &&
+        header.adapter_luid == scope.adapter_luid &&
+        header.driver_version == scope.driver_version && header.blob_bytes == payload_bytes &&
+        header.blob_bytes != 0 && header.blob_bytes <= kPsoBlobMaxBytes &&
+        DigestOfBytes(content.data() + sizeof(PsoBlobFileHeader), static_cast<size_t>(payload_bytes)) ==
+            header.blob_checksum;
+    if (!ok) return false;
+    payload.assign(content.begin() + static_cast<std::ptrdiff_t>(sizeof(PsoBlobFileHeader)),
+                   content.end());
+    return true;
+}
+
 }  // namespace
+
+bool PsoBlobSwitchFromValue(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
 
 uint64_t PsoBlobKey(uint64_t state_digest, const PsoBlobScope& scope) {
     uint64_t hash = 0xCBF29CE484222325ull;
@@ -1929,8 +2027,45 @@ uint32_t PsoResidentCeilingFromValue(const char* value) {
     return static_cast<uint32_t>(parsed);
 }
 
+PsoBlobCache::PsoBlobCache(std::string directory) : directory_(std::move(directory)) {}
+
+PsoBlobCache::~PsoBlobCache() {
+    // Issue #577: wait out the bounded flush, drop and count whatever is still
+    // queued, then stop the writer thread. A cache whose writer never started is
+    // destroyed without waiting.
+    std::thread worker;
+    {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (writer_.joinable()) {
+            drained_cv_.wait_for(lock, std::chrono::milliseconds(kPsoBlobFlushBoundMs),
+                                 [this] { return stats_.pending == 0; });
+            if (!queue_.empty()) {
+                uint64_t discarded_bytes = 0;
+                for (const QueuedStore& job : queue_) discarded_bytes += job.bytes;
+                stats_.dropped += static_cast<uint64_t>(queue_.size());
+                stats_.pending =
+                    stats_.pending >= queue_.size() ? stats_.pending - queue_.size() : 0;
+                stats_.pending_bytes = stats_.pending_bytes >= discarded_bytes
+                                           ? stats_.pending_bytes - discarded_bytes
+                                           : 0;
+                queue_.clear();
+            }
+            writer_stop_ = true;
+            writer_cv_.notify_all();
+            worker = std::move(writer_);
+        }
+    }
+    if (worker.joinable()) worker.join();
+}
+
 void PsoBlobCache::SetDirectory(std::string directory) {
     std::lock_guard<std::mutex> lock(mutex_);
+    // Queued stores belong to the directory being left. They are dropped here and
+    // a write already running under the old generation is ignored when it
+    // finishes, so the fresh counters start clean.
+    ++generation_;
+    queue_.clear();
+    prefetched_.clear();
     directory_ = std::move(directory);
     scope_ = PsoBlobScope{};
     stats_ = PsoBlobCacheStats{};
@@ -1946,55 +2081,117 @@ std::string PsoBlobCache::PathOf(uint64_t key) const {
     return (std::filesystem::path(directory_) / PsoBlobFileName(key)).string();
 }
 
+void PsoBlobCache::EnableAsyncWriter(uint64_t pending_cap_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    async_enabled_ = true;
+    pending_cap_bytes_ =
+        pending_cap_bytes == 0 ? kDefaultPsoBlobPendingBytes : pending_cap_bytes;
+}
+
+bool PsoBlobCache::async_writer_enabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return async_enabled_;
+}
+
+PsoBlobFlushResult PsoBlobCache::FlushPending(int bound_ms) {
+    if (bound_ms < 0) bound_ms = 0;
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (writer_.joinable()) {
+        drained_cv_.wait_for(lock, std::chrono::milliseconds(bound_ms),
+                             [this] { return stats_.pending == 0; });
+    }
+    PsoBlobFlushResult result;
+    result.pending = stats_.pending;
+    result.pending_bytes = stats_.pending_bytes;
+    result.dropped = stats_.dropped;
+    result.complete = stats_.pending == 0;
+    return result;
+}
+
+void PsoBlobCache::EnablePrefetch(uint64_t max_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    prefetch_enabled_ = true;
+    prefetch_max_bytes_ = max_bytes == 0 ? kDefaultPsoBlobPrefetchBytes : max_bytes;
+}
+
+bool PsoBlobCache::prefetch_enabled() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return prefetch_enabled_;
+}
+
+void PsoBlobCache::WriterLoop() {
+    for (;;) {
+        QueuedStore job;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            writer_cv_.wait(lock, [this] { return !queue_.empty() || writer_stop_; });
+            if (queue_.empty()) {
+                if (writer_stop_) break;
+                continue;
+            }
+            job = std::move(queue_.front());
+            queue_.pop_front();
+        }
+        const bool ok = WritePsoBlobBytes(job.directory, job.scope, job.state_digest,
+                                          job.blob.data(), job.blob.size());
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (job.generation == generation_) {
+                if (stats_.pending > 0) --stats_.pending;
+                stats_.pending_bytes =
+                    stats_.pending_bytes >= job.bytes ? stats_.pending_bytes - job.bytes : 0;
+                if (ok) {
+                    ++stats_.stores;
+                    stats_.bytes_written += job.bytes;
+                } else {
+                    ++stats_.store_failures;
+                }
+            }
+            drained_cv_.notify_all();
+        }
+    }
+}
+
 bool PsoBlobCache::Store(uint64_t state_digest, const void* blob, size_t size) {
     if (blob == nullptr || size == 0 || size > kPsoBlobMaxBytes) return false;
     std::lock_guard<std::mutex> lock(mutex_);
     if (directory_.empty()) return false;
-    std::error_code ec;
-    std::filesystem::create_directories(directory_, ec);
-    if (!std::filesystem::is_directory(directory_, ec)) {
-        ++stats_.store_failures;
+    const uint64_t cost = sizeof(PsoBlobFileHeader) + static_cast<uint64_t>(size);
+    if (!async_enabled_) {
+        // The inline path, unchanged: the write happens here under the lock.
+        if (!WritePsoBlobBytes(directory_, scope_, state_digest, blob, size)) {
+            ++stats_.store_failures;
+            return false;
+        }
+        ++stats_.stores;
+        stats_.bytes_written += cost;
+        return true;
+    }
+    // Issue #577: the bounded queue. A store the pending-bytes cap cannot hold is
+    // dropped and counted, and the caller gets false, so no run ever waits on the
+    // writer's disk I/O to make room.
+    if (cost > pending_cap_bytes_ || stats_.pending_bytes + cost > pending_cap_bytes_) {
+        ++stats_.dropped;
         return false;
     }
+    QueuedStore job;
+    job.generation = generation_;
+    job.directory = directory_;
+    job.scope = scope_;
+    job.state_digest = state_digest;
+    job.bytes = cost;
+    job.blob.assign(static_cast<const uint8_t*>(blob),
+                    static_cast<const uint8_t*>(blob) + size);
     const uint64_t key = PsoBlobKey(state_digest, scope_);
-    PsoBlobFileHeader header{};
-    std::memcpy(header.magic, kPsoBlobMagic, sizeof(kPsoBlobMagic));
-    header.format_version = kPsoBlobFormatVersion;
-    header.header_bytes = static_cast<uint32_t>(sizeof(PsoBlobFileHeader));
-    header.key = key;
-    header.state_digest = state_digest;
-    header.adapter_luid = scope_.adapter_luid;
-    header.driver_version = scope_.driver_version;
-    header.blob_bytes = size;
-    header.blob_checksum = DigestOfBytes(blob, size);
-    header.header_checksum = HeaderChecksum(header);
-    const std::string final_path = PathOf(key);
-    const std::string temp_path =
-        final_path + ".tmp" + std::to_string(g_pso_blob_temp_counter.fetch_add(1));
-    std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
-    if (!out) {
-        ++stats_.store_failures;
-        return false;
+    // A buffered read-ahead copy of this key is stale once a new store is queued.
+    prefetched_.erase(key);
+    ++stats_.pending;
+    stats_.pending_bytes += cost;
+    queue_.push_back(std::move(job));
+    if (!writer_.joinable()) {
+        writer_ = std::thread(&PsoBlobCache::WriterLoop, this);
     }
-    out.write(reinterpret_cast<const char*>(&header), sizeof(header));
-    out.write(static_cast<const char*>(blob), static_cast<std::streamsize>(size));
-    out.flush();
-    bool ok = static_cast<bool>(out);
-    out.close();
-    if (!ok) ++stats_.store_failures;
-    if (!ok) {
-        std::error_code remove_ec;
-        std::filesystem::remove(temp_path, remove_ec);
-        return false;
-    }
-    if (!ok || !ReplaceFileAtomically(temp_path, final_path)) {
-        std::error_code remove_ec;
-        std::filesystem::remove(temp_path, remove_ec);
-        ++stats_.store_failures;
-        return false;
-    }
-    ++stats_.stores;
-    stats_.bytes_written += sizeof(header) + size;
+    writer_cv_.notify_one();
     return true;
 }
 
@@ -2003,6 +2200,17 @@ bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (directory_.empty()) return false;
     const uint64_t key = PsoBlobKey(state_digest, scope_);
+    if (prefetch_enabled_) {
+        const auto buffered = prefetched_.find(key);
+        if (buffered != prefetched_.end()) {
+            ++stats_.prefetch_hits;
+            ++stats_.loads;
+            stats_.bytes_read += sizeof(PsoBlobFileHeader) + buffered->second.size();
+            out = buffered->second;
+            return true;
+        }
+        ++stats_.prefetch_misses;
+    }
     const std::string path = PathOf(key);
     std::error_code exists_ec;
     if (!std::filesystem::exists(path, exists_ec)) {
@@ -2050,6 +2258,31 @@ bool PsoBlobCache::Load(uint64_t state_digest, std::vector<uint8_t>& out) {
     stats_.bytes_read += sizeof(header) + bytes.size();
     out = std::move(bytes);
     return true;
+}
+
+uint64_t PsoBlobCache::PrefetchFromWarmManifest() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!prefetch_enabled_ || directory_.empty()) return 0;
+    prefetched_.clear();
+    const WarmPsoBlobPrefetchPlan plan =
+        PlanWarmPsoBlobPrefetch(directory_, prefetch_max_bytes_, 0);
+    uint64_t read_ahead = 0;
+    const std::filesystem::path dir(directory_);
+    for (const WarmPsoBlobRecord& record : plan.entries) {
+        std::vector<uint8_t> payload;
+        if (!ValidatePrefetchedBlob(dir / record.name, scope_, record, prefetch_max_bytes_,
+                                    payload)) {
+            // A corrupt, truncated or other-version entry is refused, counted and
+            // left out of the buffer. The file itself is left for Load's own
+            // refusal path, so the read-ahead never deletes a cache file.
+            ++stats_.prefetch_refused;
+            continue;
+        }
+        stats_.prefetched_bytes += static_cast<uint64_t>(payload.size());
+        prefetched_.emplace(record.key, std::move(payload));
+        ++read_ahead;
+    }
+    return read_ahead;
 }
 
 uint64_t PsoBlobCache::PruneToScope() {
