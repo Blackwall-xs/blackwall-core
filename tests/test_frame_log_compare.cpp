@@ -17,6 +17,11 @@
 // Issue #757: the tool prints the GPU duration beside the frame period, the
 // frame period and its delta do not move when gpu_us changes, and a malformed
 // gpu_us makes the tool exit 2.
+// Issue #855: the GPU p95 delta budget passes within budget, fails naming the
+// metric and delta when exceeded, reports the GPU rows as not compared with a
+// named reason when either log is a v2 log without gpu_us (keeping the exit
+// the other thresholds give), and the optional GPU hitch threshold counts
+// records strictly above it; the JSON report carries the GPU members.
 
 #include <cstdint>
 #include <cstdio>
@@ -72,6 +77,13 @@ FrameLogSample MakeSample(uint64_t frame, uint64_t cpu_us, uint64_t wait_us) {
 
 std::string LogText(const std::vector<FrameLogSample>& samples) {
     std::string text = FrameLogHeaderLine() + "\n";
+    for (const FrameLogSample& sample : samples) text += FormatFrameLogSample(sample) + "\n";
+    text += FormatFrameLogSessionSummary(SummarizeFramePeriods(samples)) + "\n";
+    return text;
+}
+
+std::string V2LogText(const std::vector<FrameLogSample>& samples) {
+    std::string text = "blackwall-frame-log v2\n";
     for (const FrameLogSample& sample : samples) text += FormatFrameLogSample(sample) + "\n";
     text += FormatFrameLogSessionSummary(SummarizeFramePeriods(samples)) + "\n";
     return text;
@@ -305,11 +317,189 @@ void TestGpuDurationInComparison() {
     std::remove(candidate_path.c_str());
 }
 
+void TestGpuBudgetInComparison() {
+    const std::string baseline_path = TempPath("test_frame_log_compare_gpu_budget_baseline.txt");
+    const std::string candidate_path = TempPath("test_frame_log_compare_gpu_budget_candidate.txt");
+    // Both logs carry gpu_us: baseline 3000 us, candidate 5000 us, the frame
+    // period and the CPU work unchanged, so the GPU delta is the whole change.
+    std::vector<FrameLogSample> baseline;
+    std::vector<FrameLogSample> candidate;
+    std::vector<FrameLogSample> plain;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample base = MakeSample(i, 10000, 6667);
+        base.gpu_us = 3000;
+        FrameLogSample cand = MakeSample(i, 10000, 6667);
+        cand.gpu_us = 5000;
+        baseline.push_back(base);
+        candidate.push_back(cand);
+        plain.push_back(MakeSample(i, 10000, 6667));
+    }
+    WriteFile(baseline_path, LogText(baseline));
+    WriteFile(candidate_path, LogText(candidate));
+
+    // Within budget: the GPU p95 delta is 2000 us and the budget is 2500 us.
+    std::string output;
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--max-gpu-p95-delta-us", "2500"}, &output) == 0);
+    CHECK(output.find("gpu delta: mean 2000 us, p95 2000 us") != std::string::npos);
+    CHECK(output.find("gpu p95: delta 2000 us, budget 2500 us") != std::string::npos);
+    CHECK(output.find("thresholds: ok") != std::string::npos);
+    CHECK(output.find("threshold exceeded:") == std::string::npos);
+
+    // Over budget: exit 1 and the violation names the metric and the delta.
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--max-gpu-p95-delta-us", "1000"}, &output) == 1);
+    CHECK(output.find("gpu p95: delta 2000 us, budget 1000 us") != std::string::npos);
+    CHECK(output.find("threshold exceeded: gpu p95 delta 2000 us exceeds 1000 us") !=
+          std::string::npos);
+
+    // JSON: the GPU members on both sides of the budget.
+    std::string json;
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--max-gpu-p95-delta-us", "2500", "--json", "-"},
+                         &json) == 0);
+    CHECK(json.find("\"gpu_compared\": true") != std::string::npos);
+    CHECK(json.find("\"gpu_delta_us\": {\"mean\": 2000, \"p95\": 2000}") != std::string::npos);
+    CHECK(json.find("\"gpu_p95_budget_us\": 2500") != std::string::npos);
+    CHECK(json.find("\"thresholds_exceeded\": false") != std::string::npos);
+    CHECK(json.find("gpu_not_compared_reason") == std::string::npos);
+    json.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--max-gpu-p95-delta-us", "1000", "--json", "-"},
+                         &json) == 1);
+    CHECK(json.find("\"thresholds_exceeded\": true") != std::string::npos);
+    CHECK(json.find("gpu p95 delta 2000 us exceeds 1000 us") != std::string::npos);
+
+    // A faster GPU in the candidate is not a regression: a zero budget passes.
+    std::vector<FrameLogSample> faster = candidate;
+    for (FrameLogSample& sample : faster) sample.gpu_us = 2000;
+    WriteFile(candidate_path, LogText(faster));
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--max-gpu-p95-delta-us", "0"}, &output) == 0);
+    CHECK(output.find("gpu p95: delta -1000 us, budget 0 us") != std::string::npos);
+
+    // With no GPU option the text and JSON keep the shape they had before the
+    // GPU members existed.
+    WriteFile(candidate_path, LogText(candidate));
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path},
+                         &output) == 0);
+    CHECK(output.find("gpu p95:") == std::string::npos);
+    CHECK(output.find("gpu hitches:") == std::string::npos);
+    json.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--json", "-"}, &json) == 0);
+    CHECK(json.find("gpu_compared") == std::string::npos);
+    CHECK(json.find("gpu_delta_us") == std::string::npos);
+
+    // The optional GPU hitch threshold: records strictly above it count, on
+    // both logs, in the text line and in the JSON report.
+    std::vector<FrameLogSample> hitch_base;
+    std::vector<FrameLogSample> hitch_cand;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample base = MakeSample(i, 10000, 6667);
+        base.gpu_us = i < 2 ? 8000 : 1000;
+        FrameLogSample cand = MakeSample(i, 10000, 6667);
+        cand.gpu_us = i < 5 ? 8000 : 1000;
+        hitch_base.push_back(base);
+        hitch_cand.push_back(cand);
+    }
+    WriteFile(baseline_path, LogText(hitch_base));
+    WriteFile(candidate_path, LogText(hitch_cand));
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--gpu-hitch-threshold-us", "6000"}, &output) == 0);
+    CHECK(output.find("baseline gpu: 100 frames, mean 1140 us, p95 1000 us, max 8000 us, "
+                      "hitches 2 (threshold 6000 us)") != std::string::npos);
+    CHECK(output.find("candidate gpu: 100 frames, mean 1350 us, p95 1000 us, max 8000 us, "
+                      "hitches 5 (threshold 6000 us)") != std::string::npos);
+    json.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--gpu-hitch-threshold-us", "6000", "--json", "-"},
+                         &json) == 0);
+    CHECK(json.find("\"gpu_hitches\": {\"baseline\": 2, \"candidate\": 5, \"threshold_us\": "
+                    "6000}") != std::string::npos);
+    // A threshold equal to the value is not a hitch (strictly above).
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--gpu-hitch-threshold-us", "8000"}, &output) == 0);
+    CHECK(output.find("hitches 0 (threshold 8000 us)") != std::string::npos);
+    // A negative GPU hitch threshold is a usage error, like --hitch-threshold-us.
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--gpu-hitch-threshold-us", "-1"}, &output) == 2);
+
+    // A v2 log on either side carries no gpu_us: the GPU row is reported not
+    // compared with a named reason and the exit stays what the other thresholds
+    // give (0 here, the previous exit), never a silent pass and never a new
+    // failure.
+    const std::string v2_path = TempPath("test_frame_log_compare_gpu_budget_v2.txt");
+    WriteFile(v2_path, V2LogText(plain));
+    WriteFile(baseline_path, LogText(baseline));
+    WriteFile(candidate_path, LogText(candidate));
+
+    // Baseline is v2, candidate is v3 with GPU time.
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", v2_path, "--candidate", candidate_path,
+                                      "--max-gpu-p95-delta-us", "0"}, &output) == 0);
+    CHECK(output.find("gpu p95: not compared (baseline log carries no gpu_us records)") !=
+          std::string::npos);
+    CHECK(output.find("gpu delta:") == std::string::npos);
+    CHECK(output.find("thresholds: ok") != std::string::npos);
+    json.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", v2_path, "--candidate", candidate_path,
+                                      "--max-gpu-p95-delta-us", "0", "--json", "-"}, &json) == 0);
+    CHECK(json.find("\"gpu_compared\": false") != std::string::npos);
+    CHECK(json.find("\"gpu_not_compared_reason\": \"baseline log carries no gpu_us records\"") !=
+          std::string::npos);
+    CHECK(json.find("\"gpu_p95_budget_us\": 0") != std::string::npos);
+    CHECK(json.find("gpu_delta_us") == std::string::npos);
+    CHECK(json.find("\"thresholds_exceeded\": false") != std::string::npos);
+
+    // Candidate is v2, baseline is v3 with GPU time; an existing threshold
+    // fails here, so the exit is the previous exit and not a GPU row failure.
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", v2_path,
+                                      "--max-gpu-p95-delta-us", "0",
+                                      "--max-p95-delta-us", "-1"}, &output) == 1);
+    CHECK(output.find("gpu p95: not compared (candidate log carries no gpu_us records)") !=
+          std::string::npos);
+    CHECK(output.find("threshold exceeded: p95 delta 0 us exceeds -1 us") != std::string::npos);
+    CHECK(output.find("threshold exceeded: gpu p95") == std::string::npos);
+
+    // Both sides without GPU time: the reason names both logs, and the GPU
+    // hitch row is not compared too.
+    WriteFile(baseline_path, V2LogText(plain));
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", v2_path,
+                                      "--max-gpu-p95-delta-us", "0",
+                                      "--gpu-hitch-threshold-us", "4000"}, &output) == 0);
+    CHECK(output.find("gpu p95: not compared (baseline and candidate logs carry no gpu_us "
+                      "records)") != std::string::npos);
+    CHECK(output.find("gpu hitches: not compared (baseline and candidate logs carry no gpu_us "
+                      "records)") != std::string::npos);
+    json.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", v2_path,
+                                      "--max-gpu-p95-delta-us", "0",
+                                      "--gpu-hitch-threshold-us", "4000", "--json", "-"},
+                         &json) == 0);
+    CHECK(json.find("\"gpu_compared\": false") != std::string::npos);
+    CHECK(json.find("gpu_hitches") == std::string::npos);
+    CHECK(json.find("\"thresholds_exceeded\": false") != std::string::npos);
+
+    std::remove(baseline_path.c_str());
+    std::remove(candidate_path.c_str());
+    std::remove(v2_path.c_str());
+}
+
 }  // namespace
 
 int main() {
     TestVerdictInComparison();
     TestGpuDurationInComparison();
+    TestGpuBudgetInComparison();
     if (g_failures == 0) {
         std::printf("[frame-log-compare] all checks passed\n");
         return 0;
