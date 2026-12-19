@@ -644,6 +644,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_STRUCTURAL_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SYNC_TRACE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #772: the metadata buffer is written and bound at a table bind
+        // and changes no cached shader bytes and no cache identity.
+        {"BLACKWALL_TABLE_INDIRECTION_METADATA", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_DETILE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_STREAM_PRESSURE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", WarmEnvCacheClass::kRuntimeOnly},

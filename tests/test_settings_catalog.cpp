@@ -433,6 +433,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_STATS", "bool"},
     {"BLACKWALL_STRUCTURAL_POLICY", "enum"},
     {"BLACKWALL_SYNC_TRACE", "bool"},
+    {"BLACKWALL_TABLE_INDIRECTION_METADATA", "bool"},
     {"BLACKWALL_TEXTURE_DETILE", "bool"},
     {"BLACKWALL_TEXTURE_STREAM_PRESSURE", "bool"},
     {"BLACKWALL_TEXTURE_UPLOAD_DEBOUNCE_MS", "uint"},

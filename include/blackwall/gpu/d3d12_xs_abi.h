@@ -1452,6 +1452,11 @@ typedef struct D3D12XBOX_ROOT_BINDING_STATS {
     // process wide while the counters above are per device.
     uint64_t GuestTablesRepublished;
     uint64_t GuestTablesDropped;
+    // Issue #772: table-indirection metadata buffers written and recorded at a
+    // table bind, and table binds whose metadata the plan or the host refused.
+    // Both stay zero while BLACKWALL_TABLE_INDIRECTION_METADATA is off.
+    uint64_t TableMetadataBound;
+    uint64_t TableMetadataRefused;
 } D3D12XBOX_ROOT_BINDING_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetRootBindingStats(
