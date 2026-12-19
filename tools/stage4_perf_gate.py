@@ -59,6 +59,15 @@ with exit status 3 and a NO-HOST-CLASS message listing the known classes,
 never compared against a foreign ceiling. A legacy single-object baseline
 (no `host_classes` list) is still accepted and keeps its existing behaviour.
 `--json-summary PATH` writes the selected class and verdict as a JSON summary.
+
+Report-only mode (issue #743): the manual hardware GPU lane runs this gate
+against a hardware report before a hardware host-class baseline is recorded.
+With `--report-only` the gate prints the same delta lines and a REPORT-ONLY
+banner, and exits 0 even when a threshold verdict fails or the report's
+adapter rows match no baseline host class; the summary records
+`report_only: true`. A malformed report or baseline still exits 1, because a
+report the gate cannot read is a broken artifact and not a threshold verdict.
+Without the flag the exit statuses are unchanged.
 """
 
 import argparse
@@ -78,6 +87,15 @@ SUMMARY_SCHEMA = "blackwall.stage4-gate-summary/1"
 EXIT_OK = 0
 EXIT_FAIL = 1
 EXIT_NO_HOST_CLASS = 3
+
+# Printed by --report-only on every run (issue #743): the hardware GPU lane's
+# threshold step is report-only until a hardware host-class baseline row is
+# recorded, and the log has to say so.
+REPORT_ONLY_BANNER = (
+    "stage4-perf-gate: REPORT-ONLY - thresholds are reported and not enforced "
+    "until a hardware host-class baseline is recorded (docs/BENCHMARKS.md "
+    "section 6.6)"
+)
 
 # Largest finite value the gate accepts as a measurement or a baseline target.
 # A frame time in the trillions of milliseconds cannot be a real reading, so
@@ -851,7 +869,8 @@ def evaluate(report, targets, expected_budget_tier=None):
     return passed, lines
 
 
-def build_summary(report, context, passed, exit_code, lines, error=None, known_classes=None):
+def build_summary(report, context, passed, exit_code, lines, error=None,
+                  known_classes=None, report_only=False):
     """Build the blackwall.stage4-gate-summary/1 JSON summary for --json-summary."""
     title_id = ""
     if isinstance(report, dict) and isinstance(report.get("title_id"), str):
@@ -873,6 +892,8 @@ def build_summary(report, context, passed, exit_code, lines, error=None, known_c
         summary["known_classes"] = list(known_classes)
     if error is not None:
         summary["error"] = error
+    if report_only:
+        summary["report_only"] = True
     return summary
 
 
@@ -909,7 +930,15 @@ def main(argv=None):
         default=None,
         help="Write the selected host class and the gate verdict as a JSON summary document.",
     )
+    parser.add_argument(
+        "--report-only",
+        action="store_true",
+        help="Print the threshold verdict and a REPORT-ONLY banner and exit 0 even "
+             "when it fails or the report matches no baseline host class; a malformed "
+             "report or baseline still exits 1 (issue #743).",
+    )
     args = parser.parse_args(argv)
+    report_only = bool(args.report_only)
 
     report = None
     try:
@@ -921,27 +950,33 @@ def main(argv=None):
     except HostClassError as error:
         message = "stage4-perf-gate: NO-HOST-CLASS: %s" % error
         print(message)
+        exit_code = EXIT_OK if report_only else EXIT_NO_HOST_CLASS
         if args.json_summary:
             summary = build_summary(
-                report, None, False, EXIT_NO_HOST_CLASS, [message],
+                report, None, False, exit_code, [message],
                 error=str(error), known_classes=error.known_classes,
+                report_only=report_only,
             )
             try:
                 write_summary(args.json_summary, summary)
             except GateError as write_error:
                 print("stage4-perf-gate: ERROR: %s" % write_error)
                 return EXIT_FAIL
-        return EXIT_NO_HOST_CLASS
+        if report_only:
+            print(REPORT_ONLY_BANNER)
+        return exit_code
     except GateError as error:
         print("stage4-perf-gate: ERROR: %s" % error)
         return EXIT_FAIL
 
     exit_code = EXIT_OK if passed else EXIT_FAIL
+    reported_exit_code = EXIT_OK if report_only else exit_code
     if args.json_summary:
         try:
             write_summary(
                 args.json_summary,
-                build_summary(report, context, passed, exit_code, lines),
+                build_summary(report, context, passed, reported_exit_code, lines,
+                              report_only=report_only),
             )
         except GateError as error:
             print("stage4-perf-gate: ERROR: %s" % error)
@@ -949,6 +984,13 @@ def main(argv=None):
 
     for line in lines:
         print(line)
+    if report_only:
+        print(REPORT_ONLY_BANNER)
+        print(
+            "stage4-perf-gate: REPORT-ONLY - the %s verdict was logged and not enforced"
+            % ("passing" if passed else "failing")
+        )
+        return EXIT_OK
     if passed:
         print("stage4-perf-gate: PASS - no regression beyond documented tolerances and every reported cache count agreed")
         return EXIT_OK

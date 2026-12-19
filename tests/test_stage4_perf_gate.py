@@ -1297,6 +1297,64 @@ class TestStage4PerfGate(unittest.TestCase):
         with self.assertRaises(stage4_perf_gate.GateError):
             stage4_perf_gate.load_baseline(base)
 
+    def test_report_only_logs_a_failing_verdict_and_exits_zero(self):
+        """Issue #743: --report-only reports a regression and does not enforce it."""
+        base = write_json(self.tmp, "baseline.json", baseline(16.667, 33.333, 25.0))
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("Microsoft Basic Render Driver", 60.0, 90.0),
+        ]))
+        enforced = self.run_cli(rep, base)
+        self.assertEqual(enforced.returncode, stage4_perf_gate.EXIT_FAIL)
+        summary_path = os.path.join(self.tmp, "summary.json")
+        result = self.run_cli(rep, base, ["--report-only", "--json-summary", summary_path])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("REPORT-ONLY", result.stdout)
+        self.assertIn("not enforced", result.stdout)
+        self.assertIn("REGRESSED", result.stdout)
+        summary = read_json(summary_path)
+        self.assertTrue(summary["report_only"])
+        self.assertFalse(summary["passed"])
+        self.assertEqual(summary["exit_code"], 0)
+
+    def test_report_only_passing_verdict_still_exits_zero(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("Microsoft Basic Render Driver", 8.0, 12.0),
+        ]))
+        result = self.run_cli(rep, base, ["--report-only"])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("REPORT-ONLY", result.stdout)
+        self.assertIn("passing verdict", result.stdout)
+        self.assertNotIn("report_only", stage4_perf_gate.build_summary(
+            read_json(rep), None, True, 0, []))
+
+    def test_report_only_no_host_class_logs_and_exits_zero(self):
+        """A hardware adapter matching no baseline class is expected until recorded."""
+        base = write_json(self.tmp, "baseline.json", host_classes_baseline([
+            host_class_row("warp-class", "Microsoft Basic Render Driver*"),
+        ]))
+        rep = write_json(self.tmp, "report.json", report([
+            adapter("Radeon RX 6750 XT", 10.0, 10.0),
+        ]))
+        enforced = self.run_cli(rep, base)
+        self.assertEqual(enforced.returncode, stage4_perf_gate.EXIT_NO_HOST_CLASS)
+        summary_path = os.path.join(self.tmp, "summary-nc.json")
+        result = self.run_cli(rep, base, ["--report-only", "--json-summary", summary_path])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("NO-HOST-CLASS", result.stdout)
+        self.assertIn("REPORT-ONLY", result.stdout)
+        summary = read_json(summary_path)
+        self.assertTrue(summary["report_only"])
+        self.assertEqual(summary["exit_code"], 0)
+        self.assertEqual(summary["known_classes"], ["warp-class"])
+
+    def test_report_only_still_fails_a_malformed_report(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        rep = write_json(self.tmp, "broken.json", {"schema": "blackwall.bench.title/1"})
+        result = self.run_cli(rep, base, ["--report-only"])
+        self.assertEqual(result.returncode, stage4_perf_gate.EXIT_FAIL)
+        self.assertIn("ERROR", result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()
