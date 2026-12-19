@@ -1,0 +1,491 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Issue #628: the live frame capture of the D3D12.X shim.
+//
+// The first half needs no device: the capture byte cap drops the rest of a
+// frame with the named cap line instead of growing without limit, the per
+// resource cap bounds one snapshot, a capped capture still reads back and
+// replays the records that fit, the second frame lands beside the first, and a
+// capture that is switched off opens no frame and writes no file.
+//
+// The second half drives a synthetic title through the guest COM path on WARP:
+// an empty root signature, a vertex and a pixel shader compiled to DXBC, an
+// upload heap vertex buffer and index buffer, and two indexed triangle draws.
+// With the switch unset the submission writes no capture; armed, the same
+// submission writes one, `ReadCapture` accepts it, and `Replay` gives the same
+// framebuffer and storage hash as a reference capture built from the same
+// vertices, indices, pipeline digests and calls.
+
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#include <d3d12.h>
+
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/frame_capture.h"
+#include "blackwall/gpu/frame_replay.h"
+#include "blackwall/gpu/live_frame_capture.h"
+#include "blackwall/gpu/shader_ir.h"
+#include "sx_check.h"
+
+namespace capture = blackwall::gpu::capture;
+namespace replay = blackwall::gpu::replay;
+using capture::Frame;
+using replay::FrameResult;
+using capture::LiveFrameCapture;
+using capture::PipelineSnapshot;
+using capture::Recorder;
+using capture::ResourceKind;
+
+#define SX_CHECK(cond)                                                    \
+    do {                                                                  \
+        if (!(cond)) {                                                    \
+            std::cerr << "[test_live_frame_capture] FAILED: " #cond       \
+                      << " at line " << __LINE__ << "\n";                 \
+            return 1;                                                     \
+        }                                                                 \
+    } while (0)
+
+namespace {
+
+// The two triangles every case here draws, in the reference vertex layout the
+// replay model reads: clip space x, y, z, w and the colour rgb. Six vertices,
+// six indices, two indexed draws of three.
+constexpr float kVertices[6][7] = {
+    {-1.0f, -1.0f, 0.25f, 1.0f, 1.0f, 0.0f, 0.0f},
+    {0.0f, -1.0f, 0.25f, 1.0f, 0.0f, 1.0f, 0.0f},
+    {-1.0f, 1.0f, 0.25f, 1.0f, 0.0f, 0.0f, 1.0f},
+    {0.0f, -1.0f, 0.25f, 1.0f, 1.0f, 1.0f, 0.0f},
+    {1.0f, -1.0f, 0.25f, 1.0f, 0.0f, 1.0f, 1.0f},
+    {0.0f, 1.0f, 0.25f, 1.0f, 1.0f, 0.0f, 1.0f},
+};
+constexpr std::uint32_t kIndices[6] = {0, 1, 2, 3, 4, 5};
+
+std::string ReadText(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::filesystem::path ScratchDirectory(const char* tag) {
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("blackwall_live_capture_" + std::string(tag));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir, ec);
+    return dir;
+}
+
+// ---------------------------------------------------------------------------
+// The byte cap, the per-resource cap and the switch, with no device
+// ---------------------------------------------------------------------------
+int TestCaptureCaps() {
+    const std::filesystem::path dir = ScratchDirectory("caps");
+    const std::filesystem::path path = dir / "frame.capture";
+
+    // Switch off: no frame opens, no resource is copied and no file is written.
+    {
+        LiveFrameCapture::Config off;
+        off.frames = 0;
+        off.path = path.string();
+        LiveFrameCapture none(off);
+        none.SetFrameSize(8, 8);
+        SX_CHECK(!none.Wants());
+        SX_CHECK(none.AddResource(1, ResourceKind::kVertexBuffer, "vb", kVertices, sizeof(kVertices)) == 0);
+        none.SetPipelineState(7);
+        none.DrawIndexedInstanced(3, 1, 0, 0, 0);
+        SX_CHECK(none.frame().calls.empty());
+        none.FinishFrame();
+        SX_CHECK(none.summary().frames == 0);
+        SX_CHECK(!std::filesystem::exists(path));
+    }
+
+    LiveFrameCapture::Config config;
+    config.frames = 2;
+    config.path = path.string();
+    config.byte_cap = 1600;
+    config.resource_cap = 32;
+    LiveFrameCapture capture(config);
+    capture.SetFrameSize(8, 8);
+    capture.SetClearColor(0.25f, 0.5f, 0.75f, 1.0f);
+    capture.NoteVertexStride(28);
+    const std::uint32_t vb =
+        capture.AddResource(11, ResourceKind::kVertexBuffer, "vb", kVertices, sizeof(kVertices));
+    const std::uint32_t ib =
+        capture.AddResource(12, ResourceKind::kIndexBuffer, "ib", kIndices, sizeof(kIndices));
+    SX_CHECK(vb != 0 && ib != 0);
+    capture.SetPipelineState(1);
+    constexpr int kDraws = 40;
+    for (int i = 0; i < kDraws; ++i) capture.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    SX_CHECK(capture.summary().frames == 0);
+    capture.FinishFrame();
+
+    SX_CHECK(capture.summary().frames == 1);
+    SX_CHECK(capture.summary().capped);
+    const std::string text = ReadText(path);
+    SX_CHECK(!text.empty());
+    SX_CHECK(text.size() <= config.byte_cap);
+    SX_CHECK(text.find("# capture-capped reason=byte-cap cap=1600 dropped=") != std::string::npos);
+    SX_CHECK(capture.summary().bytes == text.size());
+    Frame frame;
+    std::string error;
+    SX_CHECK(capture::ReadCapture(text, &frame, &error));
+    SX_CHECK(error.empty());
+    SX_CHECK(frame.resources.size() == 2);
+    SX_CHECK(frame.resources[0].bytes.size() == config.resource_cap);
+    SX_CHECK(frame.calls.size() < static_cast<std::size_t>(kDraws) + 1);
+    const FrameResult result = replay::Replay(frame);
+    SX_CHECK(result.complete);
+    SX_CHECK(result.draws >= 1 && result.draws < static_cast<std::uint32_t>(kDraws));
+
+    // The second frame lands at path.2; a third is refused by the frame limit.
+    capture.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    capture.FinishFrame();
+    SX_CHECK(capture.summary().frames == 2);
+    SX_CHECK(std::filesystem::exists(path.string() + ".2"));
+    SX_CHECK(!capture.Wants());
+    capture.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    capture.FinishFrame();
+    SX_CHECK(capture.summary().frames == 2);
+    SX_CHECK(!std::filesystem::exists(path.string() + ".3"));
+
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// The synthetic title through the D3D12.X shim
+// ---------------------------------------------------------------------------
+#if defined(_WIN32)
+template <typename... Args>
+intptr_t CallGuest(void* object, int slot, Args... args) {
+    void** vtable = *reinterpret_cast<void***>(object);
+    using Fn = intptr_t(BLACKWALL_GDK_CALLBACK*)(void*, Args...);
+    return reinterpret_cast<Fn>(vtable[slot])(object, args...);
+}
+
+constexpr int kGuestRelease = 2;
+constexpr int kGuestResMap = 8;
+constexpr int kGuestResUnmap = 9;
+constexpr int kGuestResGetGpuVa = 11;
+constexpr int kGuestDevCreateCommandQueue = 8;
+constexpr int kGuestDevCreateCommandAllocator = 9;
+constexpr int kGuestDevCreateGraphicsPipelineState = 10;
+constexpr int kGuestDevCreateCommandList = 12;
+constexpr int kGuestDevCreateRootSignature = 16;
+constexpr int kGuestDevCreateCommittedResource = 27;
+constexpr int kGuestDevCreateFence = 36;
+constexpr int kAllocReset = 8;
+constexpr int kListClose = 9;
+constexpr int kListReset = 10;
+constexpr int kListDrawIndexedInstanced = 13;
+constexpr int kListIASetPrimitiveTopology = 20;
+constexpr int kListRSSetViewports = 21;
+constexpr int kListRSSetScissorRects = 22;
+constexpr int kListSetPipelineState = 25;
+constexpr int kListSetGraphicsRootSignature = 34;
+constexpr int kListIASetIndexBuffer = 47;
+constexpr int kListIASetVertexBuffers = 48;
+constexpr int kQueueExecuteCommandLists = 10;
+constexpr int kQueueSignal = 16;
+constexpr int kFenceSetEventOnCompletion = 9;
+
+struct Live {
+    uint64_t handle = 0;
+    void* guest_device = nullptr;
+    void* queue = nullptr;
+    void* allocator = nullptr;
+    void* list = nullptr;
+    void* root_sig = nullptr;
+    void* pso = nullptr;
+    void* vertex_buffer = nullptr;
+    void* index_buffer = nullptr;
+    void* fence = nullptr;
+    uint64_t fence_value = 0;
+    std::vector<uint8_t> vs_dxbc;
+    std::vector<uint8_t> ps_dxbc;
+};
+
+void* CreateUploadBuffer(Live& live, const void* data, uint32_t bytes) {
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes < 64 ? 64 : bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* resource = nullptr;
+    if (CallGuest(live.guest_device, kGuestDevCreateCommittedResource, &heap,
+                  uintptr_t{D3D12_HEAP_FLAG_NONE}, &desc,
+                  uintptr_t{D3D12_RESOURCE_STATE_GENERIC_READ}, static_cast<void*>(nullptr),
+                  static_cast<void*>(nullptr), &resource) != 0) {
+        return nullptr;
+    }
+    void* mapped = nullptr;
+    if (CallGuest(resource, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr), &mapped) != 0 ||
+        mapped == nullptr) {
+        CallGuest(resource, kGuestRelease);
+        return nullptr;
+    }
+    std::memcpy(mapped, data, bytes);
+    CallGuest(resource, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr), uintptr_t{0});
+    return resource;
+}
+
+bool CreateRootSignature(Live& live) {
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    void* blob = nullptr;
+    void* err = nullptr;
+    if (D3D12XsSerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &err) < 0 ||
+        !blob) {
+        return false;
+    }
+    auto* as_blob = static_cast<ID3DBlob*>(blob);
+    const intptr_t hr = CallGuest(live.guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                                  as_blob->GetBufferPointer(), as_blob->GetBufferSize(),
+                                  static_cast<void*>(nullptr), &live.root_sig);
+    as_blob->Release();
+    if (err) static_cast<ID3DBlob*>(err)->Release();
+    return hr == 0 && live.root_sig != nullptr;
+}
+
+bool CreatePipeline(Live& live) {
+    const std::string vs_source = R"(
+        struct VSOut { float4 pos : SV_POSITION; float4 col : COLOR0; };
+        VSOut main(uint vid : SV_VertexID) {
+            float2 p[3] = { float2(-0.7, -0.7), float2(0.7, -0.7), float2(0.0, 0.7) };
+            VSOut o;
+            o.pos = float4(p[vid % 3u], 0.5, 1.0);
+            o.col = float4(1.0, 0.5, 0.25, 1.0);
+            return o;
+        }
+    )";
+    const std::string ps_source = R"(
+        struct PSIn { float4 pos : SV_POSITION; float4 col : COLOR0; };
+        float4 main(PSIn input) : SV_TARGET { return input.col; }
+    )";
+    if (!blackwall::CompileHlslToDxbc(vs_source, "main", "vs_5_1", live.vs_dxbc).ok()) return false;
+    if (!blackwall::CompileHlslToDxbc(ps_source, "main", "ps_5_1", live.ps_dxbc).ok()) return false;
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = static_cast<ID3D12RootSignature*>(live.root_sig);
+    desc.VS = {live.vs_dxbc.data(), live.vs_dxbc.size()};
+    desc.PS = {live.ps_dxbc.data(), live.ps_dxbc.size()};
+    desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    desc.SampleMask = 0xFFFFFFFFu;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.DepthStencilState.DepthEnable = FALSE;
+    desc.DepthStencilState.StencilEnable = FALSE;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 0;
+    desc.SampleDesc.Count = 1;
+    return CallGuest(live.guest_device, kGuestDevCreateGraphicsPipelineState, &desc,
+                     static_cast<void*>(nullptr), &live.pso) == 0 &&
+           live.pso != nullptr;
+}
+
+bool RecordAndSubmit(Live& live) {
+    void* lists[1] = {live.list};
+    if (CallGuest(live.queue, kQueueExecuteCommandLists, uintptr_t{1}, lists, uintptr_t{0}) != 0) {
+        std::cerr << "[test_live_frame_capture] execute command lists failed\n";
+        return false;
+    }
+    live.fence_value += 1;
+    const intptr_t signaled =
+        CallGuest(live.queue, kQueueSignal, live.fence, live.fence_value, uintptr_t{0});
+    if (signaled != 0) {
+        std::cerr << "[test_live_frame_capture] queue signal failed: " << signaled << "\n";
+        return false;
+    }
+    const intptr_t waited = CallGuest(live.fence, kFenceSetEventOnCompletion, live.fence_value,
+                                      uintptr_t{0}, uintptr_t{0});
+    if (waited != 0) {
+        std::cerr << "[test_live_frame_capture] fence wait failed: " << waited << "\n";
+        return false;
+    }
+    return true;
+}
+
+// One submission of the two indexed triangles through the guest command list.
+// A freshly created list is already open, so only a later recording resets.
+bool RecordTwoTriangles(Live& live, bool reset) {
+    const auto step = [](intptr_t hr, const char* what) {
+        if (hr == 0) return true;
+        std::cerr << "[test_live_frame_capture] " << what << " returned " << hr << "\n";
+        return false;
+    };
+    if (reset &&
+        (!step(CallGuest(live.allocator, kAllocReset, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}),
+               "allocator reset") ||
+         !step(CallGuest(live.list, kListReset, reinterpret_cast<uintptr_t>(live.allocator),
+                         uintptr_t{0}, uintptr_t{0}),
+               "list reset"))) {
+        return false;
+    }
+    const uint64_t vb_va = static_cast<uint64_t>(
+        CallGuest(live.vertex_buffer, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    const uint64_t ib_va = static_cast<uint64_t>(
+        CallGuest(live.index_buffer, kGuestResGetGpuVa, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}));
+    if (vb_va == 0 || ib_va == 0) return false;
+    D3D12_VERTEX_BUFFER_VIEW vb_view{};
+    vb_view.BufferLocation = vb_va;
+    vb_view.SizeInBytes = sizeof(kVertices);
+    vb_view.StrideInBytes = 28;
+    D3D12_INDEX_BUFFER_VIEW ib_view{};
+    ib_view.BufferLocation = ib_va;
+    ib_view.SizeInBytes = sizeof(kIndices);
+    ib_view.Format = DXGI_FORMAT_R32_UINT;
+    D3D12_VIEWPORT viewport{0.0f, 0.0f, 16.0f, 16.0f, 0.0f, 1.0f};
+    D3D12_RECT scissor{0, 0, 16, 16};
+    if (!step(CallGuest(live.list, kListSetGraphicsRootSignature, live.root_sig, uintptr_t{0},
+                        uintptr_t{0}),
+              "set graphics root signature") ||
+        !step(CallGuest(live.list, kListIASetPrimitiveTopology,
+                        uintptr_t{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST}, uintptr_t{0},
+                        uintptr_t{0}),
+              "set topology") ||
+        !step(CallGuest(live.list, kListRSSetViewports, uintptr_t{1}, &viewport, uintptr_t{0}),
+              "set viewport") ||
+        !step(CallGuest(live.list, kListRSSetScissorRects, uintptr_t{1}, &scissor, uintptr_t{0}),
+              "set scissor") ||
+        !step(CallGuest(live.list, kListIASetVertexBuffers, uintptr_t{0}, uintptr_t{1}, &vb_view,
+                        uintptr_t{0}),
+              "set vertex buffer") ||
+        !step(CallGuest(live.list, kListIASetIndexBuffer, &ib_view, uintptr_t{0}, uintptr_t{0}),
+              "set index buffer") ||
+        !step(CallGuest(live.list, kListSetPipelineState, live.pso), "set pipeline state") ||
+        !step(CallGuest(live.list, kListDrawIndexedInstanced, uintptr_t{3}, uintptr_t{1},
+                        uintptr_t{0}, uintptr_t{0}, uintptr_t{0}),
+              "draw 1") ||
+        !step(CallGuest(live.list, kListDrawIndexedInstanced, uintptr_t{3}, uintptr_t{1},
+                        uintptr_t{3}, uintptr_t{0}, uintptr_t{0}),
+              "draw 2") ||
+        !step(CallGuest(live.list, kListClose), "close") ||
+        !step(RecordAndSubmit(live) ? 0 : -1, "submit")) {
+        return false;
+    }
+    return true;
+}
+
+int TestLiveShimCapture() {
+    const std::filesystem::path dir = ScratchDirectory("shim");
+    const std::filesystem::path path = dir / "shim.capture";
+    // Off: the frames switch is unset while the path is named, and nothing is written.
+    _putenv_s("BLACKWALL_CAPTURE_FRAMES", "");
+    _putenv_s("BLACKWALL_CAPTURE_PATH", path.string().c_str());
+
+    Live live;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK(D3D12XboxCreateSyntheticDevice(&params, &live.handle) == 0);
+    SX_CHECK(D3D12XboxCreateGuestDevice(live.handle, &live.guest_device) == 0);
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    SX_CHECK(CallGuest(live.guest_device, kGuestDevCreateCommandQueue, &queue_desc,
+                       static_cast<void*>(nullptr), &live.queue) == 0);
+    SX_CHECK(CallGuest(live.guest_device, kGuestDevCreateCommandAllocator,
+                       uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                       &live.allocator) == 0);
+    SX_CHECK(CallGuest(live.guest_device, kGuestDevCreateCommandList, uintptr_t{0},
+                       uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, live.allocator,
+                       static_cast<void*>(nullptr), static_cast<void*>(nullptr),
+                       &live.list) == 0);
+    SX_CHECK(CallGuest(live.guest_device, kGuestDevCreateFence, uintptr_t{0},
+                       uintptr_t{D3D12_FENCE_FLAG_NONE}, static_cast<void*>(nullptr),
+                       &live.fence) == 0);
+    SX_CHECK(CreateRootSignature(live));
+    SX_CHECK(CreatePipeline(live));
+    live.vertex_buffer = CreateUploadBuffer(live, kVertices, sizeof(kVertices));
+    live.index_buffer = CreateUploadBuffer(live, kIndices, sizeof(kIndices));
+    SX_CHECK(live.vertex_buffer != nullptr && live.index_buffer != nullptr);
+
+    // Off: the same submission runs and leaves no capture behind.
+    SX_CHECK(RecordTwoTriangles(live, /*reset=*/false));
+    SX_CHECK(!std::filesystem::exists(path));
+
+    // Armed: the same submission writes one capture. The state is rebuilt now
+    // that the switch is on, because a pipeline snapshot is pinned when the
+    // state is created, as a run started with the switch armed creates it.
+    _putenv_s("BLACKWALL_CAPTURE_FRAMES", "1");
+    CallGuest(live.pso, kGuestRelease);
+    live.pso = nullptr;
+    SX_CHECK(CreatePipeline(live));
+    SX_CHECK(RecordTwoTriangles(live, /*reset=*/true));
+    const std::string text = ReadText(path);
+    SX_CHECK(!text.empty());
+
+    Frame captured;
+    std::string error;
+    SX_CHECK(capture::ReadCapture(text, &captured, &error));
+    SX_CHECK(error.empty());
+    SX_CHECK(captured.width == 16 && captured.height == 16);
+    const FrameResult live_result = replay::Replay(captured);
+    SX_CHECK(live_result.complete);
+    SX_CHECK(live_result.draws == 2u);
+
+    // The reference capture of the same calls, built through the recorder.
+    Recorder recorder;
+    recorder.BeginFrame("live-frame", 16, 16);
+    recorder.AddResource(ResourceKind::kVertexBuffer, "vb", kVertices, sizeof(kVertices));
+    recorder.AddResource(ResourceKind::kIndexBuffer, "ib", kIndices, sizeof(kIndices));
+    PipelineSnapshot pipeline;
+    pipeline.shaders.vertex_digest = capture::ShaderDigest(live.vs_dxbc.data(), live.vs_dxbc.size());
+    pipeline.shaders.pixel_digest = capture::ShaderDigest(live.ps_dxbc.data(), live.ps_dxbc.size());
+    pipeline.topology = 4;
+    pipeline.vertex_stride = 28;
+    const std::uint32_t pipeline_id = recorder.AddPipeline(pipeline);
+    recorder.SetPipelineState(pipeline_id);
+    recorder.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    recorder.DrawIndexedInstanced(3, 1, 3, 0, 0);
+    recorder.Finish();
+    const FrameResult reference = replay::Replay(recorder.frame());
+    SX_CHECK(reference.draws == 2u);
+    SX_CHECK(live_result.framebuffer_hash == reference.framebuffer_hash);
+    SX_CHECK(live_result.storage_hash == reference.storage_hash);
+    FrameResult cleared;
+    replay::FillWithClear(&cleared, captured);
+    SX_CHECK(live_result.framebuffer_hash != cleared.framebuffer_hash);
+
+    _putenv_s("BLACKWALL_CAPTURE_FRAMES", "");
+    if (live.fence) CallGuest(live.fence, kGuestRelease);
+    if (live.pso) CallGuest(live.pso, kGuestRelease);
+    if (live.root_sig) CallGuest(live.root_sig, kGuestRelease);
+    if (live.list) CallGuest(live.list, kGuestRelease);
+    if (live.allocator) CallGuest(live.allocator, kGuestRelease);
+    if (live.queue) CallGuest(live.queue, kGuestRelease);
+    if (live.vertex_buffer) CallGuest(live.vertex_buffer, kGuestRelease);
+    if (live.index_buffer) CallGuest(live.index_buffer, kGuestRelease);
+    if (live.guest_device) CallGuest(live.guest_device, kGuestRelease);
+    if (live.handle) D3D12XboxDestroyDevice(live.handle);
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    return 0;
+}
+#endif
+
+}  // namespace
+
+int main() {
+#if defined(_WIN32)
+    if (TestCaptureCaps() != 0) return 1;
+    if (TestLiveShimCapture() != 0) return 1;
+    std::cout << "[test_live_frame_capture] caps and the live shim capture passed\n";
+#else
+    std::cout << "[test_live_frame_capture] skipped: the shim capture needs Windows\n";
+#endif
+    return 0;
+}

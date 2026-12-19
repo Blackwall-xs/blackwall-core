@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Issue #635: the written slot map of the d3d12_xs device and graphics
-// command-list proxy vtables. Device-free: no host device is created here.
+// command-list proxy vtables. Issue #844 extends the same map to the DMA
+// command-list table, the IDXGI device proxy and the pipeline-library proxy.
+// Device-free: no host device is created here.
 //
 // The map header lists every slot of both tables, either wired to a named
 // method or in an explicit probe range. This test proves three things:
@@ -196,26 +198,61 @@ int CheckProbesStayedCounted() {
                                         "command list") != 0) {
         return 1;
     }
+    if (CheckFilledSlotsThroughDispatch(D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST,
+                                        "DMA command list") != 0) {
+        return 1;
+    }
+    if (CheckFilledSlotsThroughDispatch(D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE, "DXGI device") !=
+        0) {
+        return 1;
+    }
+    if (CheckFilledSlotsThroughDispatch(D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY,
+                                        "pipeline library") != 0) {
+        return 1;
+    }
     uint32_t probes = 0;
     SX_CHECK_EQ(D3D12XboxGetVtableSlotTelemetry(nullptr, 0, &probes), 0);
     SX_CHECK_EQ(probes, uint32_t{0});
 
     // An intentional probe slot still answers E_NOTIMPL and is counted with its
-    // slot and interface. Device slot 46 is one the map marks as a probe.
+    // slot and interface. Device slot 46 is one the map marks as a probe; the
+    // DMA table's slot 7 and the DXGI device's slot 8 are the same, each under
+    // its own interface kind.
     void* probe_handler = nullptr;
     SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 46,
                                               &probe_handler),
                 0);
     SX_CHECK(probe_handler != nullptr);
     SX_CHECK_EQ(reinterpret_cast<SlotFn>(probe_handler)(nullptr, 0, 0, 0), kNotImplemented);
+    void* dma_probe_handler = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST, 7,
+                                              &dma_probe_handler),
+                0);
+    SX_CHECK(dma_probe_handler != nullptr);
+    SX_CHECK_EQ(reinterpret_cast<SlotFn>(dma_probe_handler)(nullptr, 0, 0, 0), kNotImplemented);
+    void* dxgi_probe_handler = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE, 8,
+                                              &dxgi_probe_handler),
+                0);
+    SX_CHECK(dxgi_probe_handler != nullptr);
+    SX_CHECK_EQ(reinterpret_cast<SlotFn>(dxgi_probe_handler)(nullptr, 0, 0, 0), kNotImplemented);
 
     D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY entries[8] = {};
     uint32_t count = 0;
     SX_CHECK_EQ(D3D12XboxGetVtableSlotTelemetry(entries, 8, &count), 0);
-    SX_CHECK_EQ(count, uint32_t{1});
+    SX_CHECK_EQ(count, uint32_t{3});
+    // The telemetry lists the probes in interface kind order: device, DMA
+    // command list, DXGI device.
     SX_CHECK_EQ(entries[0].InterfaceKind, uint32_t{D3D12XBOX_VTABLE_INTERFACE_DEVICE});
     SX_CHECK_EQ(entries[0].Slot, uint32_t{46});
     SX_CHECK_EQ(entries[0].CallCount, uint64_t{1});
+    SX_CHECK_EQ(entries[1].InterfaceKind,
+                uint32_t{D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST});
+    SX_CHECK_EQ(entries[1].Slot, uint32_t{7});
+    SX_CHECK_EQ(entries[1].CallCount, uint64_t{1});
+    SX_CHECK_EQ(entries[2].InterfaceKind, uint32_t{D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE});
+    SX_CHECK_EQ(entries[2].Slot, uint32_t{8});
+    SX_CHECK_EQ(entries[2].CallCount, uint64_t{1});
     SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
     return 0;
 }
@@ -226,6 +263,9 @@ int main() {
     // The header's own map is complete before the DLL is asked anything.
     static_assert(kDeviceVtableSlotMap.size() == kDeviceVtableSlotCount);
     static_assert(kCmdListVtableSlotMap.size() == kCmdListVtableSlotCount);
+    static_assert(kDmaCmdListVtableSlotMap.size() == kDmaCmdListVtableSlotCount);
+    static_assert(kDxgiDeviceVtableSlotMap.size() == kDxgiDeviceVtableSlotCount);
+    static_assert(kPipelineLibraryVtableSlotMap.size() == kPipelineLibraryVtableSlotCount);
     for (size_t i = 0; i < kDeviceVtableSlotMap.size(); ++i) {
         SX_CHECK_EQ(kDeviceVtableSlotMap[i].slot, static_cast<uint16_t>(i));
         SX_CHECK(kDeviceVtableSlotMap[i].name != nullptr);
@@ -236,9 +276,28 @@ int main() {
         SX_CHECK(kCmdListVtableSlotMap[i].name != nullptr);
         SX_CHECK(kCmdListVtableSlotMap[i].name[0] != '\0');
     }
+    for (size_t i = 0; i < kDmaCmdListVtableSlotMap.size(); ++i) {
+        SX_CHECK_EQ(kDmaCmdListVtableSlotMap[i].slot, static_cast<uint16_t>(i));
+        SX_CHECK(kDmaCmdListVtableSlotMap[i].name != nullptr);
+        SX_CHECK(kDmaCmdListVtableSlotMap[i].name[0] != '\0');
+    }
+    for (size_t i = 0; i < kDxgiDeviceVtableSlotMap.size(); ++i) {
+        SX_CHECK_EQ(kDxgiDeviceVtableSlotMap[i].slot, static_cast<uint16_t>(i));
+        SX_CHECK(kDxgiDeviceVtableSlotMap[i].name != nullptr);
+        SX_CHECK(kDxgiDeviceVtableSlotMap[i].name[0] != '\0');
+    }
+    for (size_t i = 0; i < kPipelineLibraryVtableSlotMap.size(); ++i) {
+        SX_CHECK_EQ(kPipelineLibraryVtableSlotMap[i].slot, static_cast<uint16_t>(i));
+        SX_CHECK(kPipelineLibraryVtableSlotMap[i].name != nullptr);
+        SX_CHECK(kPipelineLibraryVtableSlotMap[i].name[0] != '\0');
+        SX_CHECK(!kPipelineLibraryVtableSlotMap[i].probe);
+    }
 
     MapCounts device_counts;
     MapCounts list_counts;
+    MapCounts dma_counts;
+    MapCounts dxgi_counts;
+    MapCounts library_counts;
     if (CheckTableMap(D3D12XBOX_VTABLE_INTERFACE_DEVICE, kDeviceVtableSlotMap.data(),
                       kDeviceVtableSlotMap.size(), "device", &device_counts) != 0) {
         return 1;
@@ -248,13 +307,35 @@ int main() {
                       &list_counts) != 0) {
         return 1;
     }
+    if (CheckTableMap(D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST,
+                      kDmaCmdListVtableSlotMap.data(), kDmaCmdListVtableSlotMap.size(),
+                      "DMA command list", &dma_counts) != 0) {
+        return 1;
+    }
+    if (CheckTableMap(D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE, kDxgiDeviceVtableSlotMap.data(),
+                      kDxgiDeviceVtableSlotMap.size(), "DXGI device", &dxgi_counts) != 0) {
+        return 1;
+    }
+    if (CheckTableMap(D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY,
+                      kPipelineLibraryVtableSlotMap.data(), kPipelineLibraryVtableSlotMap.size(),
+                      "pipeline library", &library_counts) != 0) {
+        return 1;
+    }
     // The issue's counts after the private-data and shared-handle holes were
     // filled: 136 device slots with 75 wired and 61 probes, 150 command-list
-    // slots with 79 wired and 71 probes.
+    // slots with 79 wired and 71 probes. Issue #844 adds the DMA command list
+    // (96 slots: 13 wired, 83 probes), the DXGI device (24: 8 wired, 16 probes)
+    // and the pipeline library (13: 13 wired, 0 probes).
     SX_CHECK_EQ(device_counts.wired, uint32_t{75});
     SX_CHECK_EQ(device_counts.probe, uint32_t{61});
     SX_CHECK_EQ(list_counts.wired, uint32_t{79});
     SX_CHECK_EQ(list_counts.probe, uint32_t{71});
+    SX_CHECK_EQ(dma_counts.wired, uint32_t{13});
+    SX_CHECK_EQ(dma_counts.probe, uint32_t{83});
+    SX_CHECK_EQ(dxgi_counts.wired, uint32_t{8});
+    SX_CHECK_EQ(dxgi_counts.probe, uint32_t{16});
+    SX_CHECK_EQ(library_counts.wired, uint32_t{13});
+    SX_CHECK_EQ(library_counts.probe, uint32_t{0});
 
     // The newly filled slots are named in both maps.
     SX_CHECK(std::strcmp(kDeviceVtableSlotMap[3].name, "GetPrivateData") == 0);
@@ -266,6 +347,22 @@ int main() {
     SX_CHECK(std::strcmp(kCmdListVtableSlotMap[3].name, "GetPrivateData") == 0);
     SX_CHECK(std::strcmp(kCmdListVtableSlotMap[4].name, "SetPrivateData") == 0);
     SX_CHECK(std::strcmp(kCmdListVtableSlotMap[5].name, "SetPrivateDataInterface") == 0);
+
+    // Issue #844: the three newly mapped tables name the private-data trio and
+    // the name-setting slot where each interface declares it.
+    SX_CHECK(std::strcmp(kDmaCmdListVtableSlotMap[3].name, "GetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kDmaCmdListVtableSlotMap[4].name, "SetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kDmaCmdListVtableSlotMap[5].name, "SetPrivateDataInterface") == 0);
+    SX_CHECK(std::strcmp(kDmaCmdListVtableSlotMap[6].name, "SetName") == 0);
+    SX_CHECK(std::strcmp(kDxgiDeviceVtableSlotMap[3].name, "SetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kDxgiDeviceVtableSlotMap[4].name, "SetPrivateDataInterface") == 0);
+    SX_CHECK(std::strcmp(kDxgiDeviceVtableSlotMap[5].name, "GetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kDxgiDeviceVtableSlotMap[6].name, "GetParent") == 0);
+    SX_CHECK(std::strcmp(kPipelineLibraryVtableSlotMap[3].name, "GetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kPipelineLibraryVtableSlotMap[4].name, "SetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kPipelineLibraryVtableSlotMap[5].name, "SetPrivateDataInterface") ==
+             0);
+    SX_CHECK(std::strcmp(kPipelineLibraryVtableSlotMap[6].name, "SetName") == 0);
 
     // An interface kind without a map and a null out pointer are dispatched as
     // errors.
