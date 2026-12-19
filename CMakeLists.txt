@@ -851,6 +851,24 @@ if(WIN32)
             "$<TARGET_FILE:xgameruntime>"
             "$<TARGET_FILE_DIR:silent_probe>"
     )
+    # Issue #834: the synthetic title that ignores BLACKWALL_MAX_FRAMES and
+    # presents a fixed budget of frames, so the runner's frame cap enforcement
+    # is what ends the run cleanly at the Nth presented frame.
+    add_executable(unbounded_probe tests/synthetic_games/unbounded_probe/main.cpp)
+    target_link_libraries(unbounded_probe PRIVATE d3d12_xs xgameruntime)
+    target_include_directories(unbounded_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(unbounded_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/unbounded_probe"
+    )
+    add_custom_command(TARGET unbounded_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/unbounded_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:unbounded_probe>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:d3d12_xs>"
+            "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE_DIR:unbounded_probe>"
+    )
     # Issue #837: the device-removal synthetic guest. It removes its own host
     # device and reports the removal through a present call, then exits zero,
     # so a boot with --report exercises the removal latch's boot report fields.
@@ -960,7 +978,7 @@ if(WIN32)
     # from the loaded xaudio2_9 shim, so the test links the shim and drives the
     # device-free fallback hook.
     target_link_libraries(test_boot_report PRIVATE xaudio2_9)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe unbounded_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -1966,6 +1984,14 @@ blackwall_enable_warnings(test_frame_capture)
 # guest COM path on WARP and replays the capture against a reference frame.
 blackwall_add_test(test_live_frame_capture tests/test_live_frame_capture.cpp)
 target_link_libraries(test_live_frame_capture PRIVATE d3d12_xs)
+# Issue #854: the synthetic golden frame corpus. Renders one clear and textured
+# raster scene and one compute readback scene on the default software-raster
+# (WARP) adapter, compares each against the committed manifest and PPM
+# fixtures under tests/fixtures/golden, and reports the CTest skip line with
+# exit code 77 on a host with no D3D12 adapter.
+blackwall_add_test(test_golden_frame_corpus tests/test_golden_frame_corpus.cpp)
+target_link_libraries(test_golden_frame_corpus PRIVATE d3d12_xs)
+blackwall_enable_warnings(test_golden_frame_corpus)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 # F37: the XVD container's own integrity surface, off the DirectStorage shim: a
@@ -2148,6 +2174,11 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+# Issue #857: device-free unit test for the conformance findings baseline,
+# triage and the checked-in finding fixtures. Needs no adapter and no dxil.dll.
+blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
+blackwall_enable_warnings(test_conformance_triage)
+set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
 
 # #346: the software RDNA2 compute reference oracle. The clean-room step
 # executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers
@@ -2221,6 +2252,7 @@ set_tests_properties(
     test_rdna2_gpu_conformance
     test_d3d12_pipeline_library
     test_d3d12_xs_linkage
+    test_golden_frame_corpus
     PROPERTIES SKIP_RETURN_CODE 77
 )
 # F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the
