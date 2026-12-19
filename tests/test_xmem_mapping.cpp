@@ -11,10 +11,22 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+// Linux gained MAP_FIXED_NOREPLACE in 4.17; older headers do not define it.
+#if !defined(MAP_FIXED_NOREPLACE)
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#endif
+
 #include "blackwall/core/config.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include "blackwall/gpu/d3d12_backend.h"
 // The runner itself is Windows-only (src/runtime/emulator.cpp is not part of the
 // standalone host build), so the opt-in assertions below compile only there.
@@ -25,10 +37,61 @@ namespace {
 
 using namespace blackwall;
 
+#if !defined(__linux__)
 // Reserved-but-unused identity addresses, all well outside the host arena.
 constexpr uintptr_t kHint64K = 0x0000013000000000ull;
 constexpr uintptr_t kHint64KSecond = 0x0000013100000000ull;
 constexpr uintptr_t kHint2MB = 0x0000014000000000ull;
+#else
+// Issue #806: a fixed synthetic hint is only free where the host has not
+// already reserved it. AddressSanitizer keeps its shadow and its shadow gap
+// mapped across much of the low address space, so a constant that is free on a
+// plain host is taken there and a fixed-address reservation at it fails. Each
+// hint is probed once with the same fixed-address mapping a reservation makes,
+// and the probe gives the range back so the test still reserves it. The
+// candidates start above the sanitizer shadow region, step one tebibyte at a
+// time and stay below the top-down mappings of the upper address space.
+uintptr_t ProbeIdentityHint(uintptr_t start, uint64_t alignment, size_t size) {
+    constexpr uintptr_t kStep = 0x0000010000000000ull;
+    constexpr uintptr_t kLimit = 0x0000600000000000ull;
+    for (uintptr_t candidate = start; candidate < kLimit; candidate += kStep) {
+        if (candidate % alignment != 0) {
+            continue;
+        }
+        void* got = mmap(reinterpret_cast<void*>(candidate), size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == MAP_FAILED) {
+            continue;
+        }
+        munmap(got, size);
+        if (reinterpret_cast<uintptr_t>(got) != candidate) {
+            continue;
+        }
+        return candidate;
+    }
+    return 0;
+}
+
+const uintptr_t kHint64K =
+    ProbeIdentityHint(0x0000100000000000ull, kXMemPageBytes, static_cast<size_t>(kXMemClusterBytes));
+const uintptr_t kHint64KSecond =
+    ProbeIdentityHint(0x0000140000000000ull, kXMemPageBytes, static_cast<size_t>(kXMemClusterBytes));
+const uintptr_t kHint2MB =
+    ProbeIdentityHint(0x0000180000000000ull, kXMemClusterBytes, static_cast<size_t>(kXMemClusterBytes));
+#endif
+
+// The synthetic identity hints every hinted reservation below uses have to be
+// distinct and aligned before any test runs. A function takes them as values
+// so a constant hint on the fixed-constant hosts is not a constant condition.
+void RequireValidIdentityHints(uintptr_t hint64k, uintptr_t hint64k_second, uintptr_t hint2mb) {
+    SX_REQUIRE(hint64k != 0);
+    SX_REQUIRE(hint64k_second != 0);
+    SX_REQUIRE(hint2mb != 0);
+    SX_REQUIRE(hint64k != hint64k_second);
+    SX_REQUIRE(hint64k % kXMemPageBytes == 0);
+    SX_REQUIRE(hint64k_second % kXMemPageBytes == 0);
+    SX_REQUIRE(hint2mb % kXMemClusterBytes == 0);
+}
 
 XMemPageSize Page64K() { return XMemPageSize::Page64KB; }
 
@@ -276,6 +339,45 @@ void TestConcurrentCopyAndClusterRelease() {
 // ---------------------------------------------------------------------------
 // Virtual allocator
 // ---------------------------------------------------------------------------
+
+#if defined(__linux__)
+// Issue #806: a hintless reservation must not depend on the fixed arena base
+// being free. With the allocator's retry window occupied, it has to place the
+// reservation at an address the host hands it and keep it aligned.
+void TestHintlessReservationEscapesBlockedArena() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    // The first hintless 64 KiB candidate is the fixed arena base and the
+    // eight failed attempts advance it by one page each. Occupy that window
+    // so every fixed candidate fails; if the host has already mapped it (a
+    // sanitizer shadow does), that is the same situation and there is nothing
+    // of ours to unmap afterwards.
+    constexpr uintptr_t kArenaBase = 0x0000010000000000ull;
+    constexpr size_t kArenaWindow = static_cast<size_t>(8 * kXMemPageBytes);
+    void* blocked = mmap(reinterpret_cast<void*>(kArenaBase), kArenaWindow, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (blocked != MAP_FAILED && reinterpret_cast<uintptr_t>(blocked) != kArenaBase) {
+        munmap(blocked, kArenaWindow);
+        blocked = MAP_FAILED;
+    }
+    const bool owned_block = blocked != MAP_FAILED;
+
+    void* base = nullptr;
+    const Status st = allocator.Reserve(nullptr, kXMemPageBytes, Page64K(), &base);
+    if (owned_block) {
+        munmap(blocked, kArenaWindow);
+    }
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(base != nullptr);
+    const uintptr_t placed = reinterpret_cast<uintptr_t>(base);
+    SX_REQUIRE(placed % kXMemPageBytes == 0);
+    SX_REQUIRE(placed < kArenaBase || placed >= kArenaBase + kArenaWindow);
+    SX_REQUIRE(allocator.Release(base, kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+#endif
 
 // Defect: a misaligned reservation hint used to be rounded up to the next
 // aligned address and reported as a success at the wrong address.
@@ -2170,6 +2272,31 @@ void TestGuestRouteProbeOutcomes() {
     }
 }
 
+void TestGuestRouteLiveOpenerWithoutDevice() {
+    // Issue #767: the live opener with no registered process device answers
+    // Skipped at the rung 3 decision and leaves the current shim path alone.
+    XMemSetProcessDevice(nullptr);
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    router.SetEnabled(true);
+    router.SetHeapOpener(MakeXMemLiveHeapOpener());
+    SX_REQUIRE(router.HasHeapOpener());
+    const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+    SX_REQUIRE(route.observed);
+    SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+    SX_REQUIRE(route.probe_outcome == XMemProbeOutcome::Skipped);
+    SX_REQUIRE(route.placement.heap == nullptr);
+    const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+    SX_REQUIRE(stats.probe_skipped == 1);
+    SX_REQUIRE(stats.fell_through == 1);
+    SX_REQUIRE(stats.opened_heap == 0);
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
 void TestGuestRouteRuntimeOwned() {
     XMemRuntime runtime(32ull * 1024ull * 1024ull);
     SX_REQUIRE(runtime.Initialize(DiscreteAdapterInfo()).ok());
@@ -2245,6 +2372,74 @@ void TestD3D12HeapPlanOnAdapter() {
     const XMemAdapterMemoryInfo dxgi_only = QueryXMemAdapterMemoryInfo();
     SX_REQUIRE(!dxgi_only.uma);
 
+    // Issue #767: the live existing-heaps probe caches its support answer per
+    // device and opens over a committed range when the adapter reports the
+    // feature. A refused range leaves the router on the shim path.
+    void* device = backend.NativeDevice();
+    XMemClearProcessDevice(device);
+    XMemSetProcessDevice(device);
+    SX_REQUIRE(XMemProcessDevice() == device);
+    const XMemLiveProbeStats probe_before = XMemLiveProbeStatsSnapshot();
+    XMemExistingHeapSupport support{};
+    const XMemProbeOutcome support_outcome = XMemProbeExistingHeapSupport(device, &support);
+    const XMemLiveProbeStats probe_after = XMemLiveProbeStatsSnapshot();
+    SX_REQUIRE(probe_after.device_probes == probe_before.device_probes + 1);
+    SX_REQUIRE(support_outcome == support.outcome);
+    SX_REQUIRE(support_outcome == XMemProbeOutcome::Ok ||
+               support_outcome == XMemProbeOutcome::Unsupported);
+    XMemExistingHeapSupport cached{};
+    SX_REQUIRE(XMemProbeExistingHeapSupport(device, &cached) == support_outcome);
+    const XMemLiveProbeStats probe_cached = XMemLiveProbeStatsSnapshot();
+    SX_REQUIRE(probe_cached.device_probes == probe_after.device_probes);
+    SX_REQUIRE(probe_cached.device_cache_hits == probe_after.device_cache_hits + 1);
+
+    void* region = VirtualAlloc(nullptr, static_cast<size_t>(kXMemClusterBytes),
+                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    SX_REQUIRE(region != nullptr);
+    {
+        XMemMetrics live_metrics;
+        XMemRangePolicy live_policy(live_metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter live_router(live_policy);
+        live_router.SetEnabled(true);
+        live_router.SetHeapOpener(MakeXMemLiveHeapOpener());
+        XMemRangeDescriptor live_range = MakeXMemGuestAllocationDescriptor(
+            reinterpret_cast<uint64_t>(region), kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+        live_range.gpu_writes = true;
+        const XMemGuestAllocationRoute live_route = live_router.Route(live_range);
+        SX_REQUIRE(live_route.served.rung == XMemRung::OpenedHeap);
+        const XMemLiveProbeStats after_route = XMemLiveProbeStatsSnapshot();
+        SX_REQUIRE(after_route.device_probes == probe_cached.device_probes);
+        if (support_outcome == XMemProbeOutcome::Ok) {
+            SX_REQUIRE(live_route.action == XMemGuestRouteAction::OpenedHeap);
+            SX_REQUIRE(live_route.probe_outcome == XMemProbeOutcome::Ok);
+            SX_REQUIRE(live_route.placement.heap != nullptr);
+            SX_REQUIRE(after_route.opens_ok == probe_cached.opens_ok + 1);
+        } else {
+            SX_REQUIRE(live_route.action == XMemGuestRouteAction::FellThrough);
+            SX_REQUIRE(live_route.probe_outcome == XMemProbeOutcome::Unsupported);
+            SX_REQUIRE(live_route.placement.heap == nullptr);
+        }
+        const XMemGuestAllocationRouter::Stats live_stats = live_router.GetStats();
+        SX_REQUIRE(live_stats.opened_heap + live_stats.fell_through == 1);
+        SX_REQUIRE(live_stats.fell_through == 1 || live_stats.probe_ok == 1);
+
+        if (support_outcome == XMemProbeOutcome::Ok) {
+            const XMemGuestAllocationRoute refused = live_router.Route(MakeXMemGuestAllocationDescriptor(
+                0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+            SX_REQUIRE(refused.served.rung == XMemRung::OpenedHeap);
+            SX_REQUIRE(refused.action == XMemGuestRouteAction::FellThrough);
+            SX_REQUIRE(refused.probe_outcome == XMemProbeOutcome::Refused);
+            SX_REQUIRE(refused.placement.heap == nullptr);
+            SX_REQUIRE(live_router.GetStats().probe_refused == 1);
+            const XMemLiveProbeStats after_refusal = XMemLiveProbeStatsSnapshot();
+            SX_REQUIRE(after_refusal.opens_refused == after_route.opens_refused + 1);
+            SX_REQUIRE(after_refusal.device_probes == probe_cached.device_probes);
+        }
+    }
+    XMemClearProcessDevice(device);
+    SX_REQUIRE(XMemProcessDevice() == nullptr);
+    VirtualFree(region, 0, MEM_RELEASE);
+
     const XMemHeapPlan plan = SelectXMemHeapPlan(info);
     std::string detail;
     const Status st = backend.ValidateXMemHeapPlan(plan, kXMemClusterBytes, detail);
@@ -2273,6 +2468,7 @@ void TestD3D12HeapPlanOnAdapter() {
 
 int main(int argc, char** argv) {
     std::printf("xmem mapping mode: %s\n", XMemVirtualAllocator::MappingModeName());
+    RequireValidIdentityHints(kHint64K, kHint64KSecond, kHint2MB);
     const struct {
         const char* name;
         void (*run)();
@@ -2293,6 +2489,9 @@ int main(int argc, char** argv) {
         {"failed-map-rollback", TestFailedMapRollsBackBindings},
         {"frames-to-free", TestFramesToFree},
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
+#if defined(__linux__)
+        {"hintless-arena-blocked", TestHintlessReservationEscapesBlockedArena},
+#endif
         {"reservation-modes", TestReservationModesAndCopyFallback},
         {"destructor-teardown", TestDestructorReturnsOwnedFrames},
         {"destructor-copies-fallback", TestDestructorCopiesFallbackPagesToStore},
@@ -2311,6 +2510,7 @@ int main(int argc, char** argv) {
         {"guest-route-opened-heap", TestGuestRouteOpenedHeap},
         {"guest-route-staging-copy", TestGuestRouteStagingCopy},
         {"guest-route-probe-outcomes", TestGuestRouteProbeOutcomes},
+        {"guest-route-live-opener-no-device", TestGuestRouteLiveOpenerWithoutDevice},
         {"guest-route-runtime-owned", TestGuestRouteRuntimeOwned},
         {"runtime-selftest", TestRuntimeSelfTest},
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
