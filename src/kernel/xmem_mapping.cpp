@@ -2241,11 +2241,15 @@ XMemRangeServed XMemRangePolicy::Apply(const XMemRangeDescriptor& range) {
 // Issue #638 - routing guest XMem allocations through the range policy
 // ---------------------------------------------------------------------------
 
-bool XMemOpenHeapSwitchIsOn(const char* value) noexcept {
+bool XMemSwitchIsOn(const char* value) noexcept {
     if (value == nullptr || value[0] == '\0') {
         return false;
     }
     return !(value[0] == '0' && value[1] == '\0');
+}
+
+bool XMemOpenHeapSwitchIsOn(const char* value) noexcept {
+    return XMemSwitchIsOn(value);
 }
 
 XMemGuestHeapOpenFn MakeXMemLiveHeapOpener() {
@@ -2324,11 +2328,31 @@ XMemGuestAllocationRoute XMemGuestAllocationRouter::Route(XMemRangeDescriptor ra
     }
 
     route.observed = true;
+    // Issue #847: every observed call records a placement. Until an accepted
+    // rung 3 names a heap, the placement the page table honours is the range's
+    // own base and size.
+    route.placement.base = range.base;
+    route.placement.size = range.size;
+    route.placement.heap = nullptr;
     route.served = policy_.Apply(range);
     route.reason = route.served.reason;
 
     Stats delta;
     delta.observed = 1;
+    if (range.dirty_page_watch) {
+        ++delta.armed_dirty_page_watch;
+    }
+    if (range.file_backed_sections) {
+        ++delta.armed_file_backed;
+    }
+    bool registered_watch_range = false;
+    if (range.dirty_page_watch && range.base != 0 && range.size != 0) {
+        // An armed guest allocation registers its range with the process
+        // dirty-page watch even before a host view of the range exists.
+        registered_watch_range =
+            XMemDirtyPageWatch::Instance().RegisterRange(range.base, range.size).ok();
+    }
+
     switch (route.served.rung) {
         case XMemRung::OpenedHeap: {
             route.placement.base = range.base;
@@ -2338,6 +2362,13 @@ XMemGuestAllocationRoute XMemGuestAllocationRouter::Route(XMemRangeDescriptor ra
                 route.probe_outcome = opener(range, route.placement);
             } else {
                 route.probe_outcome = XMemProbeOutcome::Skipped;
+            }
+            if (route.probe_outcome != XMemProbeOutcome::Ok) {
+                // The opened heap was not honoured: the page table serves the
+                // range unchanged, so the recorded placement is the range's.
+                route.placement.base = range.base;
+                route.placement.size = range.size;
+                route.placement.heap = nullptr;
             }
             switch (route.probe_outcome) {
                 case XMemProbeOutcome::Ok:
@@ -2386,6 +2417,10 @@ XMemGuestAllocationRoute XMemGuestAllocationRouter::Route(XMemRangeDescriptor ra
             ++delta.refused;
             break;
     }
+    if (registered_watch_range) {
+        ++delta.watched_ranges;
+        delta.watched_range_bytes = range.size;
+    }
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -2401,8 +2436,30 @@ XMemGuestAllocationRoute XMemGuestAllocationRouter::Route(XMemRangeDescriptor ra
         stats_.probe_unsupported += delta.probe_unsupported;
         stats_.probe_skipped += delta.probe_skipped;
         stats_.probe_failed += delta.probe_failed;
+        stats_.armed_dirty_page_watch += delta.armed_dirty_page_watch;
+        stats_.armed_file_backed += delta.armed_file_backed;
+        stats_.watched_ranges += delta.watched_ranges;
+        stats_.watched_range_bytes += delta.watched_range_bytes;
+        if (registered_watch_range) {
+            watched_ranges_.emplace_back(range.base, range.size);
+        }
     }
     return route;
+}
+
+size_t XMemGuestAllocationRouter::WatchedRangeCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return watched_ranges_.size();
+}
+
+bool XMemGuestAllocationRouter::IsRangeWatched(uint64_t base, uint64_t size) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& entry : watched_ranges_) {
+        if (entry.first == base && entry.second == size) {
+            return true;
+        }
+    }
+    return false;
 }
 
 XMemGuestAllocationRouter::Stats XMemGuestAllocationRouter::GetStats() const {
