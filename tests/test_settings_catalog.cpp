@@ -309,6 +309,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_ASYNC_SUBMIT", "bool"},
     {"BLACKWALL_AUDIO_EVIDENCE", "path"},
     {"BLACKWALL_AUDIO_RATE_STRETCH", "bool"},
+    {"BLACKWALL_AV_SYNC_EVIDENCE", "path"},
     {"BLACKWALL_AV_TRACE", "bool"},
     {"BLACKWALL_BCPACK_CACHE_DIR", "path"},
     {"BLACKWALL_BOOT_TRACE", "bool"},
