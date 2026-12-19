@@ -42,7 +42,12 @@
 // non-deferrable call drains the list before it (a barrier), a bounded per-list
 // queue refuses a call and translates it inline, a worker failure falls back
 // inline in its own slot, and with the switch off every call stays inline and
-// nothing is deferred.
+// nothing is deferred. The sixth part is the recording path that feeds the pool
+// (issue #763), also device-free: calls recorded one at a time, a barrier or a
+// copy drains the calls before it, numbering runs across drains, a stalled list
+// is discarded and a long one is bounded, a saturated queue and a worker
+// failure fall back inline and count, missing callbacks are refused, and with
+// the switch off nothing is buffered and every counter stays zero.
 
 #include <algorithm>
 #include <atomic>
@@ -347,6 +352,7 @@ bool TranslateCall(const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
     out.object_id = call.object_id;
     out.arg0 = call.arg0 * 3 + 1;
     out.arg1 = call.arg1 ^ 0x9E3779B97F4A7C15ull;
+    out.arg2 = call.arg2 + 5;
     return true;
 }
 
@@ -356,6 +362,7 @@ gpu::DeferredCall MakeCall(gpu::DeferredCallKind kind, uint64_t object_id, uint6
     call.object_id = object_id;
     call.arg0 = arg;
     call.arg1 = arg + 7;
+    call.arg2 = arg + 11;
     return call;
 }
 
@@ -370,7 +377,8 @@ gpu::RecordedCommand ExpectedCommand(const gpu::DeferredCall& call, uint32_t lis
 
 bool SameCommand(const gpu::RecordedCommand& a, const gpu::RecordedCommand& b) {
     return a.kind == b.kind && a.object_id == b.object_id && a.arg0 == b.arg0 &&
-           a.arg1 == b.arg1 && a.list_id == b.list_id && a.index == b.index;
+           a.arg1 == b.arg1 && a.arg2 == b.arg2 && a.list_id == b.list_id &&
+           a.index == b.index;
 }
 
 int TestDeferredCmdListSwitchAndLimits() {
@@ -737,6 +745,426 @@ int TestDeferredCmdListRefusal() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #763: the recording path that feeds the pool
+// ---------------------------------------------------------------------------
+int TestDeferredRecorderSwitchOff() {
+    // The recorder is unarmed: every call, draw or barrier, is translated and
+    // applied inline on the calling thread, nothing is buffered and the pool
+    // counters stay zero.
+    gpu::DeferredCmdListRecorder recorder(2, 32, false);
+    CHECK(!recorder.armed());
+    CHECK(!recorder.working());
+    const gpu::DeferredCall calls[] = {
+        MakeCall(gpu::DeferredCallKind::kDraw, 1, 10),
+        MakeCall(gpu::DeferredCallKind::kDrawIndexed, 2, 20),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 3, 30),
+        MakeCall(gpu::DeferredCallKind::kBarrier, 4, 40),
+        MakeCall(gpu::DeferredCallKind::kCopy, 5, 50),
+        MakeCall(gpu::DeferredCallKind::kDraw, 6, 60),
+    };
+    constexpr size_t kCount = sizeof(calls) / sizeof(calls[0]);
+    const uint32_t list_id = 21;
+    std::thread::id caller = std::this_thread::get_id();
+    std::vector<gpu::RecordedCommand> applied;
+    std::vector<std::thread::id> threads;
+    std::mutex mutex;
+    auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            threads.push_back(std::this_thread::get_id());
+        }
+        return TranslateCall(call, out);
+    };
+    auto applier = [&](const gpu::RecordedCommand& command) { applied.push_back(command); };
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK(recorder.Record(list_id, calls[i], translator, applier));
+    }
+    CHECK_EQ(recorder.pending_calls(list_id), size_t{0});
+    CHECK_EQ(recorder.pending_lists(), size_t{0});
+    CHECK_EQ(applied.size(), kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK(SameCommand(applied[i],
+                          ExpectedCommand(calls[i], list_id, static_cast<uint32_t>(i))));
+    }
+    CHECK_EQ(threads.size(), kCount);
+    for (const std::thread::id& id : threads) {
+        CHECK(id == caller);
+    }
+    const gpu::DeferredCmdListStats stats = recorder.GetStats();
+    CHECK_EQ(stats.calls_seen, uint64_t{0});
+    CHECK_EQ(stats.calls_deferred, uint64_t{0});
+    CHECK_EQ(stats.calls_applied, uint64_t{0});
+    CHECK_EQ(stats.barriers, uint64_t{0});
+    CHECK_EQ(stats.refused, uint64_t{0});
+    CHECK_EQ(stats.worker_failures, uint64_t{0});
+    CHECK_EQ(stats.inline_fallbacks, uint64_t{0});
+    CHECK_EQ(stats.max_queue_depth, uint64_t{0});
+    // A drain with nothing waiting answers true and applies nothing.
+    CHECK(recorder.Drain(list_id, translator, applier));
+    CHECK_EQ(applied.size(), kCount);
+    std::cout << "[test_d3d12_async_submit] deferred recorder: switch off stays inline with "
+                 "zero counters\n";
+    return 0;
+}
+
+int TestDeferredRecorderDrawsAndBarrier() {
+    // A synthetic list of draws and dispatches recorded one call at a time with
+    // the switch on: the draws wait in the list's batch, a barrier in the
+    // middle drains the calls before it and is applied in its own place, and
+    // the whole list records the same translated commands in the same order as
+    // inline translation, with indexing running across the drains.
+    std::thread::id caller = std::this_thread::get_id();
+    const uint32_t list_id = 7;
+    const gpu::DeferredCall calls[] = {
+        MakeCall(gpu::DeferredCallKind::kDraw, 100, 1),
+        MakeCall(gpu::DeferredCallKind::kDrawIndexed, 101, 2),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 102, 3),
+        MakeCall(gpu::DeferredCallKind::kDraw, 103, 4),
+        MakeCall(gpu::DeferredCallKind::kBarrier, 104, 5),
+        MakeCall(gpu::DeferredCallKind::kDrawIndexed, 105, 6),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 106, 7),
+        MakeCall(gpu::DeferredCallKind::kCopy, 107, 8),
+        MakeCall(gpu::DeferredCallKind::kDraw, 108, 9),
+    };
+    constexpr size_t kCount = sizeof(calls) / sizeof(calls[0]);
+    std::vector<gpu::RecordedCommand> expected;
+    for (size_t i = 0; i < kCount; ++i) {
+        expected.push_back(ExpectedCommand(calls[i], list_id, static_cast<uint32_t>(i)));
+    }
+
+    gpu::DeferredCmdListRecorder recorder(2, 32, true);
+    CHECK(recorder.armed());
+    std::mutex mutex;
+    std::vector<gpu::RecordedCommand> applied;
+    std::vector<std::thread::id> draw_threads;
+    auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        if (gpu::IsDeferrableCallKind(call.kind)) {
+            std::lock_guard<std::mutex> lock(mutex);
+            draw_threads.push_back(std::this_thread::get_id());
+        }
+        return TranslateCall(call, out);
+    };
+    auto applier = [&](const gpu::RecordedCommand& command) {
+        std::lock_guard<std::mutex> lock(mutex);
+        applied.push_back(command);
+    };
+    // Four draws wait in the list's batch; nothing reaches the applier yet.
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(recorder.Record(list_id, calls[i], translator, applier));
+    }
+    CHECK(recorder.working());
+    CHECK_EQ(recorder.pending_calls(list_id), size_t{4});
+    CHECK_EQ(recorder.pending_lists(), size_t{1});
+    CHECK_EQ(applied.size(), size_t{0});
+    // The barrier drains the four calls before it and is applied in its own
+    // place: five commands are on the stream when Record returns.
+    CHECK(recorder.Record(list_id, calls[4], translator, applier));
+    CHECK_EQ(recorder.pending_calls(list_id), size_t{0});
+    CHECK_EQ(applied.size(), size_t{5});
+    // Two more draws, then a copy: the copy drains the two before it.
+    CHECK(recorder.Record(list_id, calls[5], translator, applier));
+    CHECK(recorder.Record(list_id, calls[6], translator, applier));
+    CHECK_EQ(recorder.pending_calls(list_id), size_t{2});
+    CHECK(recorder.Record(list_id, calls[7], translator, applier));
+    CHECK_EQ(recorder.pending_calls(list_id), size_t{0});
+    CHECK_EQ(applied.size(), size_t{8});
+    // The last draw waits until the end of the list drains it.
+    CHECK(recorder.Record(list_id, calls[8], translator, applier));
+    CHECK_EQ(recorder.pending_calls(list_id), size_t{1});
+    CHECK(recorder.Drain(list_id, translator, applier));
+    CHECK_EQ(applied.size(), kCount);
+    recorder.Stop();
+    CHECK(!recorder.working());
+
+    for (size_t i = 0; i < kCount; ++i) {
+        CHECK(SameCommand(applied[i], expected[i]));
+    }
+    // Every deferrable call (seven of the nine) was translated on a worker;
+    // the barrier and the copy were translated inline on the caller.
+    CHECK_EQ(draw_threads.size(), size_t{7});
+    for (const std::thread::id& id : draw_threads) {
+        CHECK(id != caller);
+    }
+    const gpu::DeferredCmdListStats stats = recorder.GetStats();
+    CHECK_EQ(stats.calls_seen, uint64_t{kCount});
+    CHECK_EQ(stats.calls_deferred, uint64_t{7});
+    CHECK_EQ(stats.calls_applied, uint64_t{kCount});
+    CHECK_EQ(stats.barriers, uint64_t{2});
+    CHECK_EQ(stats.refused, uint64_t{0});
+    CHECK_EQ(stats.worker_failures, uint64_t{0});
+    CHECK_EQ(stats.inline_fallbacks, uint64_t{0});
+    CHECK(stats.max_queue_depth >= 1);
+    CHECK(stats.max_queue_depth <= uint64_t{32});
+    std::cout << "[test_d3d12_async_submit] deferred recorder: draws record as inline, a barrier "
+                 "drains the calls before it\n";
+    return 0;
+}
+
+int TestDeferredRecorderQueueFallbackAndWorkerFailure() {
+    std::thread::id caller = std::this_thread::get_id();
+    {
+        // A saturated per-list queue: depth 2 and four draws in one batch. The
+        // worker waits on the first two calls until the refused third call's
+        // inline translation runs on the caller, so the refusal is forced
+        // without relying on thread timing.
+        const uint32_t list_id = 12;
+        const gpu::DeferredCall calls[] = {
+            MakeCall(gpu::DeferredCallKind::kDraw, 0, 1),
+            MakeCall(gpu::DeferredCallKind::kDraw, 1, 2),
+            MakeCall(gpu::DeferredCallKind::kDispatch, 2, 3),
+            MakeCall(gpu::DeferredCallKind::kDraw, 3, 4),
+        };
+        constexpr size_t kCount = sizeof(calls) / sizeof(calls[0]);
+        gpu::DeferredCmdListRecorder recorder(1, 2, true);
+        std::mutex mutex;
+        std::condition_variable gate;
+        bool inline_seen = false;
+        bool gate_timed_out = false;
+        auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+            const bool on_caller = std::this_thread::get_id() == caller;
+            if (call.object_id <= 1 && !on_caller) {
+                std::unique_lock<std::mutex> lock(mutex);
+                if (!gate.wait_for(lock, std::chrono::seconds(10), [&] { return inline_seen; })) {
+                    gate_timed_out = true;
+                }
+            }
+            if (call.object_id == 2 && on_caller) {
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    inline_seen = true;
+                }
+                gate.notify_all();
+            }
+            return TranslateCall(call, out);
+        };
+        std::vector<uint64_t> applied_objects;
+        auto applier = [&](const gpu::RecordedCommand& command) {
+            applied_objects.push_back(command.object_id);
+        };
+        for (size_t i = 0; i < kCount; ++i) {
+            CHECK(recorder.Record(list_id, calls[i], translator, applier));
+        }
+        CHECK_EQ(recorder.pending_calls(list_id), kCount);
+        CHECK(recorder.Drain(list_id, translator, applier));
+        recorder.Stop();
+        CHECK(!gate_timed_out);
+        const uint64_t expected_order[] = {0, 1, 2, 3};
+        CHECK_EQ(applied_objects.size(), kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            CHECK_EQ(applied_objects[i], expected_order[i]);
+        }
+        const gpu::DeferredCmdListStats stats = recorder.GetStats();
+        CHECK_EQ(stats.calls_seen, uint64_t{kCount});
+        CHECK_EQ(stats.calls_deferred, uint64_t{3});
+        CHECK_EQ(stats.refused, uint64_t{1});
+        CHECK_EQ(stats.inline_fallbacks, uint64_t{1});
+        CHECK_EQ(stats.calls_applied, uint64_t{kCount});
+        CHECK_EQ(stats.worker_failures, uint64_t{0});
+        CHECK_EQ(stats.max_queue_depth, uint64_t{2});
+    }
+    {
+        // A worker translation that answers false falls back inline on the
+        // caller in its own ordered slot and is counted.
+        const uint32_t list_id = 13;
+        const gpu::DeferredCall calls[] = {
+            MakeCall(gpu::DeferredCallKind::kDraw, 1, 1),
+            MakeCall(gpu::DeferredCallKind::kDispatch, 2, 2),
+            MakeCall(gpu::DeferredCallKind::kDraw, 3, 3),
+            MakeCall(gpu::DeferredCallKind::kDrawIndexed, 4, 4),
+        };
+        constexpr size_t kCount = sizeof(calls) / sizeof(calls[0]);
+        gpu::DeferredCmdListRecorder recorder(2, 32, true);
+        std::mutex mutex;
+        std::vector<std::thread::id> fallback_threads;
+        auto translator = [&](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+            if (call.object_id == 2 && std::this_thread::get_id() != caller) {
+                return false;  // the worker cannot translate this one
+            }
+            if (call.object_id == 2) {
+                std::lock_guard<std::mutex> lock(mutex);
+                fallback_threads.push_back(std::this_thread::get_id());
+            }
+            return TranslateCall(call, out);
+        };
+        std::vector<gpu::RecordedCommand> applied;
+        auto applier = [&](const gpu::RecordedCommand& command) { applied.push_back(command); };
+        for (size_t i = 0; i < kCount; ++i) {
+            CHECK(recorder.Record(list_id, calls[i], translator, applier));
+        }
+        CHECK(recorder.Drain(list_id, translator, applier));
+        recorder.Stop();
+        CHECK_EQ(applied.size(), kCount);
+        for (size_t i = 0; i < kCount; ++i) {
+            CHECK(SameCommand(applied[i],
+                              ExpectedCommand(calls[i], list_id, static_cast<uint32_t>(i))));
+        }
+        CHECK_EQ(fallback_threads.size(), size_t{1});
+        CHECK(fallback_threads[0] == caller);
+        const gpu::DeferredCmdListStats stats = recorder.GetStats();
+        CHECK_EQ(stats.calls_seen, uint64_t{kCount});
+        CHECK_EQ(stats.calls_deferred, uint64_t{kCount});
+        CHECK_EQ(stats.calls_applied, uint64_t{kCount});
+        CHECK_EQ(stats.worker_failures, uint64_t{1});
+        CHECK_EQ(stats.inline_fallbacks, uint64_t{1});
+        CHECK_EQ(stats.refused, uint64_t{0});
+    }
+    std::cout << "[test_d3d12_async_submit] deferred recorder: a saturated queue and a worker "
+                 "failure fall back inline and count\n";
+    return 0;
+}
+
+int TestDeferredRecorderDiscardBoundAndThreads() {
+    auto translator = [](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        return TranslateCall(call, out);
+    };
+    {
+        const uint32_t list_id = 30;
+        gpu::DeferredCmdListRecorder recorder(2, 32, true);
+        std::vector<gpu::RecordedCommand> applied;
+        auto applier = [&](const gpu::RecordedCommand& command) { applied.push_back(command); };
+        // A discarded list drops its waiting calls without applying them, and
+        // its numbering restarts when it records again.
+        CHECK(recorder.Record(list_id, MakeCall(gpu::DeferredCallKind::kDraw, 1, 1), translator,
+                              applier));
+        CHECK(recorder.Record(list_id, MakeCall(gpu::DeferredCallKind::kDraw, 2, 2), translator,
+                              applier));
+        CHECK_EQ(recorder.pending_calls(list_id), size_t{2});
+        recorder.Discard(list_id);
+        CHECK_EQ(recorder.pending_calls(list_id), size_t{0});
+        CHECK_EQ(recorder.pending_lists(), size_t{0});
+        CHECK(recorder.Drain(list_id, translator, applier));
+        CHECK_EQ(applied.size(), size_t{0});
+        const gpu::DeferredCall fresh = MakeCall(gpu::DeferredCallKind::kDraw, 9, 9);
+        CHECK(recorder.Record(list_id, fresh, translator, applier));
+        CHECK(recorder.Drain(list_id, translator, applier));
+        CHECK_EQ(applied.size(), size_t{1});
+        CHECK(SameCommand(applied[0], ExpectedCommand(fresh, list_id, 0)));
+        recorder.Stop();
+    }
+    {
+        // The buffer is bounded: one list that records past the bound drains
+        // itself on the call that fills the buffer, and no draw is lost or
+        // reordered.
+        const uint32_t list_id = 31;
+        gpu::DeferredCmdListRecorder recorder(2, 32, true);
+        const size_t total = static_cast<size_t>(gpu::kDefaultDeferredPendingBatch) + 3;
+        std::vector<gpu::RecordedCommand> many;
+        auto applier = [&](const gpu::RecordedCommand& command) { many.push_back(command); };
+        for (size_t i = 0; i < total; ++i) {
+            CHECK(recorder.Record(list_id,
+                                  MakeCall(gpu::DeferredCallKind::kDraw, 200 + i, i), translator,
+                                  applier));
+            if (i + 1 < gpu::kDefaultDeferredPendingBatch) {
+                CHECK_EQ(recorder.pending_calls(list_id), i + 1);
+            }
+        }
+        CHECK_EQ(recorder.pending_calls(list_id),
+                 total - static_cast<size_t>(gpu::kDefaultDeferredPendingBatch));
+        CHECK(recorder.Drain(list_id, translator, applier));
+        recorder.Stop();
+        CHECK_EQ(many.size(), total);
+        for (size_t i = 0; i < total; ++i) {
+            CHECK(SameCommand(
+                many[i],
+                ExpectedCommand(MakeCall(gpu::DeferredCallKind::kDraw, 200 + i, i), list_id,
+                                static_cast<uint32_t>(i))));
+        }
+    }
+    {
+        // Two lists on two threads drain concurrently, and each keeps its own
+        // order and its own numbering.
+        gpu::DeferredCmdListRecorder shared(2, 32, true);
+        std::mutex mutex;
+        std::vector<gpu::RecordedCommand> first_list;
+        std::vector<gpu::RecordedCommand> second_list;
+        std::atomic<bool> threads_ok{true};
+        auto worker = [&](uint32_t id, std::vector<gpu::RecordedCommand>* out) {
+            auto t = [](const gpu::DeferredCall& call, gpu::RecordedCommand& o) {
+                return TranslateCall(call, o);
+            };
+            auto a = [&](const gpu::RecordedCommand& command) {
+                std::lock_guard<std::mutex> lock(mutex);
+                out->push_back(command);
+            };
+            for (size_t i = 0; i < 8; ++i) {
+                if (!shared.Record(id,
+                                   MakeCall(gpu::DeferredCallKind::kDraw, 1000 + id * 100 + i, i),
+                                   t, a)) {
+                    threads_ok.store(false);
+                }
+            }
+            if (!shared.Drain(id, t, a)) {
+                threads_ok.store(false);
+            }
+        };
+        std::thread first(worker, 41, &first_list);
+        std::thread second(worker, 42, &second_list);
+        first.join();
+        second.join();
+        shared.Stop();
+        CHECK(threads_ok.load());
+        CHECK_EQ(first_list.size(), size_t{8});
+        CHECK_EQ(second_list.size(), size_t{8});
+        for (size_t i = 0; i < 8; ++i) {
+            CHECK(SameCommand(
+                first_list[i],
+                ExpectedCommand(MakeCall(gpu::DeferredCallKind::kDraw, 1000 + 41 * 100 + i, i), 41,
+                                static_cast<uint32_t>(i))));
+            CHECK(SameCommand(
+                second_list[i],
+                ExpectedCommand(MakeCall(gpu::DeferredCallKind::kDraw, 1000 + 42 * 100 + i, i), 42,
+                                static_cast<uint32_t>(i))));
+        }
+    }
+    std::cout << "[test_d3d12_async_submit] deferred recorder: discard, bounded batch and two "
+                 "concurrent lists hold\n";
+    return 0;
+}
+
+int TestDeferredRecorderErrorsAndLifetime() {
+    auto translator = [](const gpu::DeferredCall& call, gpu::RecordedCommand& out) {
+        return TranslateCall(call, out);
+    };
+    const uint32_t list_id = 50;
+    gpu::DeferredCmdListRecorder recorder(2, 8, true);
+    std::vector<gpu::RecordedCommand> applied;
+    auto applier = [&](const gpu::RecordedCommand& command) { applied.push_back(command); };
+    const gpu::DeferredCall one = MakeCall(gpu::DeferredCallKind::kDraw, 5, 5);
+    // A missing translator or applier is refused before the pool is touched.
+    CHECK(!recorder.Record(list_id, one, gpu::DeferredCmdListRecorder::Translator{}, applier));
+    CHECK(!recorder.Record(list_id, one, translator, gpu::DeferredCmdListRecorder::Applier{}));
+    CHECK(!recorder.Drain(list_id, gpu::DeferredCmdListRecorder::Translator{}, applier));
+    CHECK(!recorder.Drain(list_id, translator, gpu::DeferredCmdListRecorder::Applier{}));
+    CHECK_EQ(recorder.pending_calls(list_id), size_t{0});
+    CHECK_EQ(applied.size(), size_t{0});
+    CHECK_EQ(recorder.GetStats().calls_seen, uint64_t{0});
+    recorder.Stop();
+
+    // A stopped recorder translates and applies inline again, in list order,
+    // and counts the fallbacks.
+    const gpu::DeferredCall calls[] = {
+        MakeCall(gpu::DeferredCallKind::kDraw, 1, 1),
+        MakeCall(gpu::DeferredCallKind::kDispatch, 2, 2),
+    };
+    CHECK(recorder.Record(list_id, calls[0], translator, applier));
+    CHECK(recorder.Record(list_id, calls[1], translator, applier));
+    recorder.Stop();
+    CHECK(!recorder.working());
+    CHECK(recorder.Drain(list_id, translator, applier));
+    CHECK_EQ(applied.size(), size_t{2});
+    for (size_t i = 0; i < 2; ++i) {
+        CHECK(SameCommand(applied[i], ExpectedCommand(calls[i], list_id, static_cast<uint32_t>(i))));
+    }
+    const gpu::DeferredCmdListStats stats = recorder.GetStats();
+    CHECK_EQ(stats.calls_deferred, uint64_t{0});
+    CHECK_EQ(stats.inline_fallbacks, uint64_t{2});
+    CHECK_EQ(stats.calls_applied, uint64_t{2});
+    std::cout << "[test_d3d12_async_submit] deferred recorder: missing callbacks refused, a stopped "
+                 "recorder stays inline\n";
+    return 0;
+}
+
 #if defined(_WIN32)
 // ---------------------------------------------------------------------------
 // The diff pass, live
@@ -1018,6 +1446,11 @@ int main() {
     if (TestDeferredCmdListBarrier() != 0) return 1;
     if (TestDeferredCmdListWorkerFailure() != 0) return 1;
     if (TestDeferredCmdListRefusal() != 0) return 1;
+    if (TestDeferredRecorderSwitchOff() != 0) return 1;
+    if (TestDeferredRecorderDrawsAndBarrier() != 0) return 1;
+    if (TestDeferredRecorderQueueFallbackAndWorkerFailure() != 0) return 1;
+    if (TestDeferredRecorderDiscardBoundAndThreads() != 0) return 1;
+    if (TestDeferredRecorderErrorsAndLifetime() != 0) return 1;
 #if defined(_WIN32)
     const char* prefer = std::getenv("BLACKWALL_PREFER_WARP");
     const bool prefer_warp = !(prefer != nullptr && std::strcmp(prefer, "0") == 0);
