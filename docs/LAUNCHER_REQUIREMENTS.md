@@ -219,6 +219,17 @@ Crash and freeze evidence:
 | CRASH-5 | Crash evidence is classified by a first-match rule table over the collected evidence classes (device removed, out of memory or commit limit, access violation, hang or watchdog, no boot, clean exit). Each match carries a confidence label (high, medium, low). Rules name evidence classes and codes, never a title, a store, or a per-title pattern. |
 | CRASH-6 | The launcher reports a lost card or a repeated failure class as a warning the user can act on, such as lowering a preset band or rerunning diagnostics. It never silently changes the title's own files. |
 
+**Local support bundle assembler (implemented, issue #853).**
+[`tools/support_bundle.py`](../tools/support_bundle.py) is the local reference
+assembler over the log redaction contract and the bundle layout of
+`docs/CRASH_EVIDENCE.md`: `python tools/support_bundle.py RUNS_DIR --out
+BUNDLE_DIR [--include-dump]` keeps the newest three runs, redacts every
+collected text file, enforces the per-file and bundle caps, writes the
+`blackwall.support-bundle-manifest/1` manifest and refuses the bundle on a
+residual match. The minidump is opt-in only and the tool never uploads
+anything, so the LOG-5 local, hand-attached support archive has a runner-side
+tool with no network path.
+
 ---
 
 ## 8. Cache ownership and translator-identity retirement `[runner]` cache, `[launcher]` policy

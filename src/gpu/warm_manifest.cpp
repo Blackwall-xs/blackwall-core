@@ -522,6 +522,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #628: the live frame capture observes the boundary calls only;
+        // it changes no cached bytes and no cache identity.
+        {"BLACKWALL_CAPTURE_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CAPTURE_PATH", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #747: the child run-state page carries run counters only and
         // changes no cached bytes and no cache identity.
         {"BLACKWALL_CHILD_RUN_STATE", WarmEnvCacheClass::kRuntimeOnly},
@@ -529,6 +533,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_COMMIT_VALVE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_COMMIT_VALVE_CEILING_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CONSOLE_RESERVATION", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #833: the console sampler description is decoded into a host
+        // sampler at a device call and changes no cached shader bytes and no
+        // cache identity.
+        {"BLACKWALL_CONSOLE_SAMPLER_DECODE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_DEBUG_ECHO", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_D3D_LOST_TRAP", WarmEnvCacheClass::kRuntimeOnly},
