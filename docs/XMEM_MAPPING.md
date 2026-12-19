@@ -464,18 +464,32 @@ fails with `OutOfMemory`.
 - The existing `xgameruntime` / `xmem.dll` shim page table remains in place and
   still answers every guest XMem call. Issue #638 wires a guest allocation's
   range descriptor into the per-range policy behind `BLACKWALL_XMEM_OPEN_HEAP`
-  (off by default): `XMemGuestAllocationRouter` records the rung and asks an
-  injected existing-heaps probe about rung 3, and only a probe that answers `Ok`
-  records the range on an opened heap. Every other rung, and every refused probe,
-  falls through to the shim path unchanged. No live D3D12 probe is installed on
-  the guest path yet, so a real rung 3 decision with the switch on still falls
-  through, and a resource description for P5 and P6 and placed resources over the
-  opened heap remain the next steps.
+  (off by default), and issue #767 installs the live existing-heaps probe on
+  that path: the d3d12_xs shim registers the process D3D12 device, the first
+  rung 3 decision probes `D3D12_FEATURE_EXISTING_HEAPS` and `ID3D12Device3`
+  once per device, and the support answer is cached per device. A range must be
+  a committed, 64 KiB aligned host range; a null device, unsupported feature,
+  missing interface or refused open leaves the range on the current shim path
+  and is counted. The guest allocation's synthetic frame address is not a host
+  address, so the live probe refuses it and the shim path serves the allocation,
+  as before.
 - Per-frame copied bytes are rolled by the caller. There is no frame boundary
   hook in the current guest loop.
 - The per-range policy decides and counts, and the guest router is the one path
-  that feeds it a guest allocation. A rung 3 decision still means "this range may
-  be served by an opened heap" until the host installs a probe that opens one.
+  that feeds it a guest allocation. The live probe's support answer is cached per
+  device, so a device that does not report existing heaps answers `Unsupported`
+  on every later range without another platform call.
+- Part B adds one placed-resource path over an opened XMem heap in the d3d12_xs
+  shim behind the same `BLACKWALL_XMEM_OPEN_HEAP` switch. It opens the heap only
+  when the cached probe reports existing heaps, creates the placed resource with
+  `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER` for P6 and only for a buffer or a
+  `ROW_MAJOR` texture for P5, and falls back to the existing copy path (ordinary
+  host heap or committed resource) on any refusal. The placement stats expose
+  `OpenedHeapPlacedResources`, `OpenedHeapPlacementRefusals` and
+  `OpenedHeapPlacementFallbacks`; the positive path needs an adapter that reports
+  existing heaps (verified on WARP and on the RX 6750 XT hardware adapter on this
+  host), while a host that does not report the feature exercises the counted
+  fallback.
 - R2 takes rung 2 where `CanOpenExistingHeap` fails, per the amended P7 above;
   that copy breaks C2, so a title that reads a range the GPU wrote in the same
   frame reads the previous frame's bytes until something fences it. R3 stays
@@ -502,7 +516,12 @@ no platform call: the existing-heaps probe is injected as an
   `XMemGuestHeapPlacement` (base, size and the probe's opaque heap handle) and
   the route action is `OpenedHeap`; `Refused`, `Unsupported`, `Skipped`, `Failed`
   or a missing probe leave the range on the current shim path (`FellThrough`)
-  and count the outcome in the router stats.
+  and count the outcome in the router stats. `XMemAllocatePhysicalPages` installs
+  `MakeXMemLiveHeapOpener()` when the switch is on and no opener is set; the live
+  opener reads the registered process device, opens a heap over a committed host
+  range when the cached support answer is `Ok`, and otherwise returns the cached
+  non-Ok outcome. `XMemLiveProbeStatsSnapshot()` exposes fresh device probes,
+  cache hits, open attempts and open outcomes.
 - **Other rungs.** Rung 1, 2 and 4 are recorded (`CustomUmaHeap`, `StagingCopy`,
   `Refused`) and fall through to the current shim path unchanged. A range that
   cannot open a heap stays on rung 2 and is counted in both the policy metrics
@@ -518,12 +537,17 @@ reporting `Ok` and the placement recorded, the integrated rung 1 path leaving
 the probe uncalled, rung 2 for the ceiling (4 GiB inclusive, one 64 KiB page over
 it rung 2), alignment, empty, uncommitted, GPU-write-target and R4 ranges with
 the copy bytes counted, every non-accepting probe outcome and the missing-probe
-fall-through, the R6 refusal and log, and `XMemRuntime` owning the router. The
-Linux `test_xmem_mapping_host` build compiles `src/kernel/xmem_existing_heaps.cpp`
-too because the router reads the probe outcome names. Not verified: a live
-D3D12 probe on the guest path, placed resources over an opened heap, or a
-frame-time or residency effect of the wiring; those are the measurement-gated
-half of the issue.
+fall-through, the R6 refusal and log, the live opener with no process device,
+the live support probe cached per device on a WARP device, opening over a real
+committed 2 MiB range when the feature is reported, and a refused range leaving
+the route on `FellThrough`, plus `XMemRuntime` owning the router. The Linux
+`test_xmem_mapping_host` build compiles `src/kernel/xmem_existing_heaps.cpp`
+too because the router reads the probe outcome names. `tests/test_xmem_existing_heaps.cpp`
+covers the placed-resource path over the opened heap and the counted fallback
+on a host that does not report the feature. Not verified: a placed resource over
+an opened heap on a hardware adapter that reports existing heaps, or a
+frame-time or residency effect of the wiring. Those need a hardware adapter and
+are left to the hardware measurement gate.
 
 ## F71: dynamic section promotion (a fourth rung over a backing the runner named)
 
