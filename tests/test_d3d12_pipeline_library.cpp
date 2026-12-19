@@ -2408,13 +2408,18 @@ int TestComputePipelineRecreatedHandleHotset(const std::string& hotset_dir,
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
 
     // The pipeline book holds the one compute entry the build recorded, under the
-    // library digest of the state.
+    // library digest of the state. The earlier device-free cases append kind
+    // shader entries to the same directory, so only the compute entries count.
     const std::vector<blackwall::gpu::PipelineBookEntry> book =
         blackwall::gpu::ReadPipelineBook(book_dir + "/" +
                                          std::string(blackwall::gpu::kPipelineBookFileName));
-    SX_REQUIRE(book.size() == size_t{1});
-    SX_CHECK(book[0].kind == "compute");
-    SX_CHECK(book[0].key != 0);
+    std::vector<const blackwall::gpu::PipelineBookEntry*> compute_entries;
+    for (const auto& entry : book) {
+        if (entry.kind == "compute") compute_entries.push_back(&entry);
+    }
+    SX_CHECK_EQ(compute_entries.size(), size_t{1});
+    const blackwall::gpu::PipelineBookEntry& compute_entry = *compute_entries[0];
+    SX_CHECK(compute_entry.key != 0);
 
     // The recreated handle's dispatch recorded that digest in the drawn hot set,
     // with the manifest pipeline key beside it.
@@ -2426,8 +2431,8 @@ int TestComputePipelineRecreatedHandleHotset(const std::string& hotset_dir,
     SX_CHECK_EQ(unparsed, uint64_t{0});
     SX_REQUIRE(hotset.size() == size_t{1});
     SX_CHECK(hotset[0].hash != 0);
-    SX_CHECK_EQ(hotset[0].hash, book[0].key);
-    SX_CHECK_EQ(hotset[0].manifest_key, book[0].key);
+    SX_CHECK_EQ(hotset[0].hash, compute_entry.key);
+    SX_CHECK_EQ(hotset[0].manifest_key, compute_entry.key);
     std::cout << "[test_d3d12_pipeline_library] Issue #746: a compute handle recreated from the "
                  "PSO cache dispatched and recorded its library digest in the drawn hot set\n";
     return 0;
