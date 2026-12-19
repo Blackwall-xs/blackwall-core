@@ -780,6 +780,19 @@ bool IsCallError(int32_t hr) {
            hr == static_cast<int32_t>(0x88960001u);                         // XAUDIO2_E_INVALID_CALL
 }
 
+// Test-only hook for the silent fallback (issue #768): a harness switch, not a
+// runner switch. A value starting with 1 makes the host mastering-voice create
+// report a device failure, so a test drives the real fallback branch with no
+// audio device present.
+bool XAudio2TestForceFallback() {
+    const char* v = std::getenv("BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK");
+    return v != nullptr && v[0] == '1';
+}
+
+// A host audio device failure (HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) that is
+// not a call error, so it takes the silent fallback branch.
+constexpr int32_t kHostAudioUnavailable = static_cast<int32_t>(0x80070490u);
+
 extern void* const kSourceVoiceVtbl[29];
 extern void* const kSubmixVoiceVtbl[19];
 extern void* const kMasteringVoiceVtbl[20];
@@ -1852,8 +1865,16 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
     const uint32_t wanted_channels = channels == 0 ? 2u : channels;
     const uint32_t host_flags = blackwall::audio::SanitizeXAudio2VoiceFlags(flags);
     void* host_voice = nullptr;
-    int32_t hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
-        e->host, 7, &host_voice, wanted_channels, rate, host_flags, nullptr, nullptr, category);
+    // Issue #768: the device-free test hook reports a device failure for the
+    // host call while the engine still runs on the host output, so the silent
+    // fallback below is the branch that runs. An engine already on silent
+    // output keeps its calls untouched.
+    const bool force_fallback = XAudio2TestForceFallback() && !e->silent;
+    int32_t hr = kHostAudioUnavailable;
+    if (!force_fallback) {
+        hr = VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+            e->host, 7, &host_voice, wanted_channels, rate, host_flags, nullptr, nullptr, category);
+    }
     if (hr >= 0) return FinishMasteringVoice(e, out, hr, host_voice, wanted_channels, chain);
 
     // A spatial (multichannel) endpoint the host audio stack refuses is the case
@@ -1864,9 +1885,10 @@ int32_t WINAPI EngineCreateMasteringVoice(EngineProxy* e, void** out, uint32_t c
     // downmix is the stereo one and the title's sends still resolve.
     if (wanted_channels > 2 && !e->silent) {
         void* stereo_voice = nullptr;
-        const int32_t stereo_hr =
-            VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
-                e->host, 7, &stereo_voice, 2u, rate, host_flags, nullptr, nullptr, category);
+        const int32_t stereo_hr = force_fallback
+            ? kHostAudioUnavailable
+            : VCall<int32_t, void**, uint32_t, uint32_t, uint32_t, const wchar_t*, const void*, uint32_t>(
+                  e->host, 7, &stereo_voice, 2u, rate, host_flags, nullptr, nullptr, category);
         if (stereo_hr >= 0) {
             std::fprintf(stderr,
                          "[Blackwall][xaudio2_9] CreateMasteringVoice with %u channels failed (0x%08x): "

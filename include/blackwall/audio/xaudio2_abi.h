@@ -172,6 +172,18 @@ struct XAUDIO2_EFFECT_STATS {
     uint64_t EffectsCrashed;
 };
 
+// Silent XAudio2 output fallback record (issue #768): a run whose host audio
+// output is unavailable falls back to the silent null output engine, which
+// discards every sample. SilentFallback is the shared flag (1 once any silent
+// engine was created in this process); SilentFallbacks counts the silent
+// engines created. Both start at zero, so a run that never fell back reads a
+// zeroed record.
+struct XAUDIO2_SILENT_OUTPUT_STATS {
+    uint64_t SilentFallbacks;
+    uint32_t SilentFallback;
+    uint32_t Reserved;
+};
+
 // Process-wide XMA2 decode counters (issue #627): blocks decoded and handed to
 // a host voice (a block the host later refuses is still counted as decoded),
 // blocks rejected (bad input, overlap, the block or byte ceiling, a worker
@@ -324,6 +336,13 @@ BLACKWALL_XAUDIO2_API int32_t XAudio2WriteWavFile(
 // did. Fills the counters from a process-wide tally.
 BLACKWALL_XAUDIO2_API int32_t BlackwallXAudio2EffectStats(
     XAUDIO2_EFFECT_STATS* out_stats);
+
+// Silent output fallback record (issue #768): whether the silent null output
+// engine was created and how many times, so a boot report or a diagnose run
+// can name a run that discarded every sample. Fills the record from a
+// process-wide flag and counter.
+BLACKWALL_XAUDIO2_API int32_t BlackwallXAudio2SilentOutputStats(
+    XAUDIO2_SILENT_OUTPUT_STATS* out_stats);
 
 // XMA2 decode worker counters (issue #627): the FIFO queue depth and its peak,
 // the decoded and rejected block totals, the dense frame count and the PCM
