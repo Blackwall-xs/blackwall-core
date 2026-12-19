@@ -9965,6 +9965,10 @@ struct XboxD3D12GraphicsCommandListProxy {
     // surfaces were written.
     blackwall::gpu::barriers::BarrierKey bound_write_targets[8];
     uint8_t bound_write_target_count = 0;
+    // i751: the structure address of the last acceleration structure build or
+    // copy this list recorded, which is the structure a ray dispatch recorded
+    // on the same list names. Zero when the list recorded none.
+    uint64_t rt_structure_address = 0;
 #endif
 };
 void* PrivateDataHost(XboxD3D12GraphicsCommandListProxy* proxy) {
@@ -11478,6 +11482,13 @@ std::atomic<uint64_t> g_flush_count{0};
 std::atomic<uint64_t> g_flush_us{0};
 std::atomic<uint64_t> g_frame_epoch{0};
 std::atomic<uint64_t> g_flushed_epoch{~0ull};
+// Issue #748: the outcomes of the console's address-view creation (device slot
+// 70), cumulative since process start: a host SRV built over a backed console
+// address, the null view written for an address no range backs, and a
+// destination record that names no descriptor slot of any live heap.
+std::atomic<uint64_t> g_address_srv_created{0};
+std::atomic<uint64_t> g_address_srv_unbacked{0};
+std::atomic<uint64_t> g_address_srv_bad_handle{0};
 
 bool StatsEnabled() {
     static const bool enabled = []() {
@@ -11604,12 +11615,20 @@ void MaybePrintStats(uint64_t frame) {
         }
 #endif
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+        // Issue #748: the console address-view outcomes, cumulative since
+        // process start, named on the line instead of a bare null-view note.
+        const uint64_t srv_addr_created = g_address_srv_created.load(std::memory_order_relaxed);
+        const uint64_t srv_addr_unbacked = g_address_srv_unbacked.load(std::memory_order_relaxed);
+        const uint64_t srv_addr_bad_handle =
+            g_address_srv_bad_handle.load(std::memory_order_relaxed);
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "structural=%llu structural_refused=%llu %s%s%s%s%s\n",
+                     "structural=%llu structural_refused=%llu "
+                     "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
+                     "%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11621,7 +11640,10 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(unsupported.diagnosed),
                      static_cast<unsigned long long>(unsupported.refused),
                      static_cast<unsigned long long>(structural.diagnosed),
-                     static_cast<unsigned long long>(structural.refused), stall_fields,
+                     static_cast<unsigned long long>(structural.refused),
+                     static_cast<unsigned long long>(srv_addr_created),
+                     static_cast<unsigned long long>(srv_addr_unbacked),
+                     static_cast<unsigned long long>(srv_addr_bad_handle), stall_fields,
                      mip_residency_fields, shadow_slab_fields, deferred_cmd_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
@@ -13340,6 +13362,58 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
 // host GPU virtual address, because the resources it names are host resources,
 // so the description is forwarded unchanged once the list is known to expose
 // ID3D12GraphicsCommandList4.
+#if defined(_WIN32)
+namespace {
+
+// Whether `bytes` at `address` can be read here (committed, not guarded), so a
+// build description's instances can be inspected before the host is handed the
+// build.
+bool HostRangeReadable(const void* address, size_t bytes) {
+    if (address == nullptr || bytes == 0) return false;
+    uintptr_t cursor = reinterpret_cast<uintptr_t>(address);
+    uintptr_t remaining = bytes;
+    while (remaining > 0) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) {
+            return false;
+        }
+        const uintptr_t region_start = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t region_end = region_start + mbi.RegionSize;
+        if (region_end <= cursor) return false;
+        const uintptr_t step = (region_end - cursor) < remaining ? (region_end - cursor) : remaining;
+        cursor += step;
+        remaining -= step;
+    }
+    return true;
+}
+
+// i751: the first structure address a top-level build names that has no recorded
+// build generation, or 0 when the build names none (a bottom-level build over
+// geometry), when the instances are not readable here or when the count is past
+// the bound the check reads.
+uint64_t FirstUnbuiltRtBuildInput(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC* desc) {
+    if (desc == nullptr) return 0;
+    if (desc->Inputs.Type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) return 0;
+    if (desc->Inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY) return 0;
+    const UINT count = desc->Inputs.NumDescs;
+    if (count == 0 || count > 4096) return 0;
+    const size_t bytes = static_cast<size_t>(count) * sizeof(D3D12_RAYTRACING_INSTANCE_DESC);
+    const void* instances = reinterpret_cast<const void*>(static_cast<uintptr_t>(desc->Inputs.InstanceDescs));
+    if (!HostRangeReadable(instances, bytes)) return 0;
+    const auto* descs = static_cast<const D3D12_RAYTRACING_INSTANCE_DESC*>(instances);
+    for (UINT i = 0; i < count; ++i) {
+        const uint64_t blas = descs[i].AccelerationStructure;
+        if (blas != 0 && blackwall::RtBuildGeneration(blas) == 0) return blas;
+    }
+    return 0;
+}
+
+}  // namespace
+#endif
+
 intptr_t BLACKWALL_GDK_CALLBACK CmdListBuildRaytracingAccelerationStructure(
     void* self, uintptr_t pDesc, uintptr_t numPostbuild, uintptr_t pPostbuild) {
 #if defined(_WIN32)
@@ -13351,11 +13425,30 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBuildRaytracingAccelerationStructure(
         if (list) list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    const auto* desc =
+        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*>(pDesc);
+    // i751: with the policy armed, a build that names a structure nothing has
+    // built is dropped: the host build is never recorded and the destination
+    // keeps its unbuilt generation, so a dispatch naming it is dropped too.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop) {
+        const uint64_t unbuilt = FirstUnbuiltRtBuildInput(desc);
+        if (unbuilt != 0 &&
+            blackwall::ConsultRtUnbuiltPolicy(unbuilt, true, rt_policy,
+                                              "CmdListBuildRaytracingAccelerationStructure")
+                .drop) {
+            list->Release();
+            return 0;
+        }
+    }
     list->BuildRaytracingAccelerationStructure(
-        reinterpret_cast<const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC*>(pDesc),
-        static_cast<UINT>(numPostbuild),
+        desc, static_cast<UINT>(numPostbuild),
         reinterpret_cast<const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC*>(
             pPostbuild));
+    // The build is recorded whether or not the policy is armed: the record is
+    // the bookkeeping a later armed dispatch consults.
+    blackwall::RecordRtBuildGeneration(desc->DestAccelerationStructureData);
+    obj->rt_structure_address = desc->DestAccelerationStructureData;
     list->Release();
     return 0;
 #else
@@ -13399,10 +13492,22 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyRaytracingAccelerationStructure(
         list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
     }
+    // i751: with the policy armed, a copy whose source nothing has built is
+    // dropped rather than handed the host driver as an empty source structure.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(static_cast<uint64_t>(src), true, rt_policy,
+                                          "CmdListCopyRaytracingAccelerationStructure")
+            .drop) {
+        list->Release();
+        return 0;
+    }
     list->CopyRaytracingAccelerationStructure(
         static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(dst),
         static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(src),
         static_cast<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE>(mode));
+    blackwall::RecordRtBuildGeneration(static_cast<uint64_t>(dst));
+    obj->rt_structure_address = static_cast<uint64_t>(dst);
     list->Release();
     return 0;
 #else
@@ -13452,6 +13557,16 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchRays(
     if (!list || !pDesc) {
         if (list) list->Release();
         return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    // i751: with the policy armed, a dispatch naming a structure the list has
+    // no build generation for is dropped: no host DispatchRays is recorded.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(obj->rt_structure_address, false, rt_policy,
+                                          "CmdListDispatchRays")
+            .drop) {
+        list->Release();
+        return 0;
     }
     list->DispatchRays(reinterpret_cast<const D3D12_DISPATCH_RAYS_DESC*>(pDesc));
     list->Release();
@@ -23490,32 +23605,141 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateResourceAtAddressX(
 // Slot 70 (+0x230): create a view over memory the resource does not name -
 // the console's address views. Call shape (six call sites funnel through one
 // helper): (device, resource desc, 64-byte view desc, dst record) with the
-// console address at view desc +0x28. The shim answers with a null view in
-// the record the title names, which is the answer the console itself gives
-// for a view of nothing; a real view over the pool's bytes is a later stage.
+// console address at view desc +0x28. The record names the view's format,
+// dimension, stride and byte size; the console address is resolved against
+// the ranges the runner can back: the resource ranges registered with
+// D3D12XboxRegisterResourceRange, the GPU address pools the address-resource
+// slot created, and the page-pool registry (a page pool names no host
+// resource, so it cannot become a host view). A backed address yields a real
+// host SRV at the translated slot; an address no range backs, or a record the
+// planner refuses, writes the null view. Each outcome is counted for the
+// [STATS] line: created, unbacked and bad handle (a destination record that
+// names no slot of a live heap, or a heap whose pool has no room).
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     void* self, uintptr_t /*pResDesc*/, uintptr_t pViewDesc, uintptr_t dstRecord) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
     if (!obj || !obj->pc_device) return static_cast<intptr_t>(E_INVALIDARG);
-    const uint64_t address =
+    const uint8_t* view_record =
         (pViewDesc != 0 && pViewDesc >= 0x10000ull)
-            ? *reinterpret_cast<const uint64_t*>(pViewDesc + 0x28)
-            : 0;
+            ? reinterpret_cast<const uint8_t*>(pViewDesc)
+            : nullptr;
+    uint64_t address = 0;
+    if (view_record != nullptr) {
+        std::memcpy(&address, view_record + 0x28, sizeof(address));
+    }
     static std::atomic<uint64_t> g_address_srv_count{0};
     const uint64_t n = g_address_srv_count.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (TraceEnabled() && n <= 16) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSrvAtAddressX(#" << n
-                  << ", addr=0x" << std::hex << address << std::dec << ", dst=0x" << std::hex
-                  << dstRecord << std::dec << ") -> null view\n";
+    const auto trace_outcome = [&](const char* outcome) {
+        if (TraceEnabled() && n <= 16) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSrvAtAddressX(#" << n
+                      << ", addr=0x" << std::hex << address << std::dec << ", dst=0x"
+                      << std::hex << dstRecord << std::dec << ") -> " << outcome << "\n";
+        }
+    };
+    if (dstRecord == 0) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
     }
-    if (dstRecord == 0) return 0;
     D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dstRecord)};
     // A destination outside every registered heap is not a host descriptor
     // slot at all, so nothing is written and the desktop driver is never asked
     // to write a descriptor over memory it does not own.
-    if (!IsKnownDescriptorHandle(h)) return 0;
-    if (!TranslateMirroredDescriptorHandle(h)) return 0;
+    if (!IsKnownDescriptorHandle(h)) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
+    }
+    XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
+    uint32_t mirrored_slot = 0;
+    if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) {
+        g_address_srv_bad_handle.fetch_add(1, std::memory_order_relaxed);
+        trace_outcome("bad handle");
+        return 0;
+    }
+
+    // Gather the console address ranges this device can resolve against. The
+    // host resources are referenced for the duration of the view creation, so
+    // a concurrent release cannot free one underneath the host call.
+    std::vector<blackwall::gpu::ConsoleAddressRange> ranges;
+    std::vector<ID3D12Resource*> range_resources;
+    if (obj->owner_device_handle != 0) {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(obj->owner_device_handle);
+        if (it != g_devices.end()) {
+            for (const auto& range : it->second->resource_ranges) {
+                if (!range.resource || range.gpu_address == 0 || range.size == 0) continue;
+                auto* res = static_cast<ID3D12Resource*>(range.resource);
+                res->AddRef();
+                ranges.push_back(blackwall::gpu::ConsoleAddressRange{range.gpu_address, range.size,
+                                                                    true});
+                range_resources.push_back(res);
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_address_pool_mutex);
+        for (const AddressResourcePool& pool : g_address_pools) {
+            if (pool.base == 0 || pool.size == 0) continue;
+            ID3D12Resource* res =
+                (pool.owner != nullptr && pool.owner->pc_res != nullptr) ? pool.owner->pc_res
+                                                                         : nullptr;
+            if (res != nullptr) res->AddRef();
+            ranges.push_back(
+                blackwall::gpu::ConsoleAddressRange{pool.base, pool.size, res != nullptr});
+            range_resources.push_back(res);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_page_pool_mutex);
+        for (const PagePoolEntry& pool : g_page_pools) {
+            if (!pool.alive || pool.base == 0 || pool.pages == 0) continue;
+            ranges.push_back(blackwall::gpu::ConsoleAddressRange{
+                pool.base, static_cast<uint64_t>(pool.pages) * 65536ull, false});
+            range_resources.push_back(nullptr);
+        }
+    }
+
+    blackwall::gpu::HostAddressSrvPlan plan{};
+    bool plan_ok = false;
+    if (view_record != nullptr) {
+        plan_ok = blackwall::gpu::PlanConsoleAddressSrv(
+                      view_record, blackwall::gpu::kConsoleAddressViewBytes, ranges.data(),
+                      ranges.size(), plan)
+                      .ok();
+    }
+    bool created = false;
+    ID3D12Resource* view_resource = nullptr;
+    if (plan_ok && plan.outcome == blackwall::gpu::ConsoleAddressSrvOutcome::kCreated &&
+        plan.range_index < range_resources.size()) {
+        view_resource = range_resources[plan.range_index];
+    }
+    const uint64_t resource_token = reinterpret_cast<uint64_t>(view_resource);
+    if (view_resource != nullptr) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = static_cast<DXGI_FORMAT>(plan.format);
+        desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Buffer.FirstElement = plan.first_element;
+        desc.Buffer.NumElements = plan.num_elements;
+        desc.Buffer.StructureByteStride = plan.structure_stride;
+        obj->pc_device->CreateShaderResourceView(view_resource, &desc, h);
+        created = true;
+    }
+    for (ID3D12Resource* res : range_resources) {
+        if (res != nullptr) res->Release();
+    }
+
+    if (created) {
+        g_address_srv_created.fetch_add(1, std::memory_order_relaxed);
+        NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                              blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                              resource_token);
+        trace_outcome("created");
+        return 0;
+    }
+
     // The (null, null) pair is refused with a device removal; a live 2D
     // description over a null resource is the null view the runtime accepts.
     D3D12_SHADER_RESOURCE_VIEW_DESC null_desc{};
@@ -23526,6 +23750,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSrvAtAddressX(
     if (ID3D12Resource* null_res = obj->EnsureNullViewResource(D3D12_RESOURCE_DIMENSION_TEXTURE2D)) {
         obj->pc_device->CreateShaderResourceView(null_res, &null_desc, h);
     }
+    NoteMirroredSlotWrite(mirrored_heap, mirrored_slot,
+                          blackwall::gpu::DescriptorSlotKind::ShaderResource,
+                          blackwall::gpu::kNoKeptDescriptorResource);
+    g_address_srv_unbacked.fetch_add(1, std::memory_order_relaxed);
+    trace_outcome(plan_ok || view_record == nullptr ? "unbacked (null view)"
+                                                    : "unbacked (bad descriptor, null view)");
     return 0;
 #else
     (void)self; (void)pViewDesc; (void)dstRecord;
@@ -24127,6 +24357,25 @@ extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
 #endif
 }
 
+// Issue #751: the counters of the ray tracing unbuilt-structure policy, read
+// from the process-wide build generation record the three ray entry points and
+// the acceleration structure builds share.
+extern "C" BLACKWALL_D3D12_API int32_t D3D12XboxGetRtUnbuiltPolicyCounters(
+    D3D12XBOX_RT_UNBUILT_COUNTERS* out_counters) {
+    if (!out_counters) {
+        return -1;
+    }
+    const blackwall::RtUnbuiltCounters counters = blackwall::RtUnbuiltPolicyCounters();
+    out_counters->Drops = counters.drops;
+    out_counters->Clears = counters.clears;
+    out_counters->BuildsSeen = counters.builds_seen;
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API void D3D12XboxResetRtUnbuiltPolicyState() {
+    blackwall::ResetRtUnbuiltPolicyState();
+}
+
 // The host's `ID3D12Device5` behind the title's device, so that a helper of
 // the title's (the console's `XboxBvhBuilder`) builds its acceleration
 // structures on the same device the title's own commands run on.  The
@@ -24302,6 +24551,12 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
 #endif
     if (it->second->backend) {
         blackwall::XMemClearProcessDevice(it->second->backend->NativeDevice());
+    }
+    // i751: the device's acceleration structures leave with it, so their build
+    // generations are forgotten and a later device reusing a handle value does
+    // not inherit them.
+    for (const auto& entry : it->second->accel_structs) {
+        blackwall::ForgetRtBuildGeneration(entry.first);
     }
     g_devices.erase(it);
     return 0;
@@ -24903,6 +25158,24 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
         return -2;
     }
     auto& dev = *it->second;
+    // i751: with the policy armed, a top-level build that names a bottom level
+    // nothing has built is dropped: no structure is created, the host build is
+    // never issued and the output handle is cleared to the empty root.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        desc->Inputs.Type == D3D12XBOX_AS_TYPE_TOP_LEVEL && desc->BlasHandles) {
+        for (uint32_t i = 0; i < desc->Inputs.NumDescs; ++i) {
+            const uint64_t blas = desc->BlasHandles[i];
+            const bool unbuilt = blas == 0 || blackwall::RtBuildGeneration(blas) == 0;
+            if (unbuilt &&
+                blackwall::ConsultRtUnbuiltPolicy(blas, true, rt_policy,
+                                                  "D3D12XboxBuildRaytracingAccelerationStructure")
+                    .drop) {
+                *out_as_handle = 0;
+                return 0;
+            }
+        }
+    }
     auto entry = std::make_unique<AccelerationStructureEntry>();
     entry->type = desc->Inputs.Type;
     entry->flags = desc->Inputs.Flags;
@@ -25106,6 +25379,10 @@ int32_t D3D12XboxBuildRaytracingAccelerationStructure(
 
     const uint64_t handle = dev.next_as_handle++;
     dev.accel_structs[handle] = std::move(entry);
+    // i751: the build generation of the new structure is recorded whether or
+    // not the policy is armed: the record is the bookkeeping a later armed
+    // dispatch consults.
+    blackwall::RecordRtBuildGeneration(handle);
     *out_as_handle = handle;
     return 0;
 }
@@ -25116,7 +25393,11 @@ int32_t D3D12XboxDestroyRaytracingAccelerationStructure(uint64_t device_handle, 
     if (it == g_devices.end()) {
         return -2;
     }
-    return it->second->accel_structs.erase(as_handle) > 0 ? 0 : -2;
+    const bool erased = it->second->accel_structs.erase(as_handle) > 0;
+    if (erased) {
+        blackwall::ForgetRtBuildGeneration(as_handle);
+    }
+    return erased ? 0 : -2;
 }
 
 // ---------------------------------------------------------------------------
@@ -25649,6 +25930,9 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
 int32_t D3D12XboxAdvanceFrameBoundary(void) {
 #if defined(_WIN32)
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // i751: the shared build generation record ages every structure by one
+    // frame, so the policy's hold window is measured in frames.
+    blackwall::AdvanceRtBuildFrame();
     // F76: a headless run's frame boundary is a present the swap chain never
     // saw, so the fault readback runs here too.
     DrainGpuVaFaultsForFrame();
@@ -29114,6 +29398,20 @@ int32_t D3D12XboxDispatchRays(
     if (pso_it == dev.psos.end() || !pso_it->second->is_raytracing) {
         return -2;
     }
+    // i751: the unbuilt-structure policy. With the switch armed, a dispatch
+    // that names a structure with no build generation (or one still held) is
+    // dropped: the host dispatch is never issued, the outputs are cleared and
+    // the call answers the empty valid root.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(desc->TlasHandle, false, rt_policy,
+                                          "D3D12XboxDispatchRays")
+            .drop) {
+        if (out_result) {
+            std::memset(out_result, 0, sizeof(*out_result));
+        }
+        return 0;
+    }
     auto as_it = dev.accel_structs.find(desc->TlasHandle);
     if (as_it == dev.accel_structs.end()) {
         return -2;
@@ -29255,6 +29553,17 @@ int32_t D3D12XboxTraceRayInline(
     auto dev_it = g_devices.find(device_handle);
     if (dev_it == g_devices.end()) {
         return -2;
+    }
+    // i751: with the policy armed, an inline trace naming a structure with no
+    // build generation is dropped: the hit stays cleared (a miss on the empty
+    // valid root) and no host work runs.
+    const blackwall::RtUnbuiltPolicy rt_policy = blackwall::ResolveRtUnbuiltPolicyFromEnvironment();
+    if (rt_policy.mode == blackwall::RtUnbuiltPolicyMode::kDrop &&
+        blackwall::ConsultRtUnbuiltPolicy(tlas_handle, false, rt_policy,
+                                          "D3D12XboxTraceRayInline")
+            .drop) {
+        std::memset(out_hit, 0, sizeof(*out_hit));
+        return 0;
     }
     auto as_it = dev_it->second->accel_structs.find(tlas_handle);
     if (as_it == dev_it->second->accel_structs.end()) {
