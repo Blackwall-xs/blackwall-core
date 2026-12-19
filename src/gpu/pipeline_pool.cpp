@@ -275,6 +275,76 @@ bool PipelineFaultedListArmedFromValue(const char* value) {
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #575: compute compile fault containment
+// ---------------------------------------------------------------------------
+
+bool ComputeFaultContainmentFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+PsoRefusalRecord MakePsoRefusalRecord(uint64_t key, const BwPsoCompileFault& fault) {
+    PsoRefusalRecord record;
+    record.key = key;
+    record.state_digest = fault.state_digest;
+    record.shader_hash = fault.shader_hash;
+    record.fault_address = fault.fault_address;
+    record.module_base = fault.module_base;
+    record.module_rva = fault.module_rva;
+    record.fault_code = fault.code;
+    record.compute_shape = fault.compute_shape;
+    std::memcpy(record.what, fault.what, sizeof(record.what));
+    record.what[sizeof(record.what) - 1] = '\0';
+    std::memcpy(record.module, fault.module, sizeof(record.module));
+    record.module[sizeof(record.module) - 1] = '\0';
+    return record;
+}
+
+PsoRefusalTable::PsoRefusalTable(uint32_t cap) : cap_(cap == 0 ? kDefaultPsoRefusalCap : cap) {}
+
+bool PsoRefusalTable::Record(uint64_t key, const PsoRefusalRecord& record) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const PsoRefusalRecord& existing : entries_) {
+        if (existing.key == key) return false;
+    }
+    if (entries_.size() >= cap_) {
+        entries_.erase(entries_.begin());
+        ++stats_.evicted;
+    }
+    PsoRefusalRecord stored = record;
+    stored.key = key;
+    entries_.push_back(stored);
+    ++stats_.recorded;
+    return true;
+}
+
+bool PsoRefusalTable::Find(uint64_t key, PsoRefusalRecord* out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const PsoRefusalRecord& existing : entries_) {
+        if (existing.key != key) continue;
+        ++stats_.hits;
+        if (out != nullptr) *out = existing;
+        return true;
+    }
+    return false;
+}
+
+uint32_t PsoRefusalTable::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<uint32_t>(entries_.size());
+}
+
+PsoRefusalTableStats PsoRefusalTable::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void PsoRefusalTable::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+    stats_ = PsoRefusalTableStats{};
+}
+
 // Issue #838: a failed compile is a pipeline fault unless the compile's own
 // device-lost query says the device is gone. A successful compile never asks
 // the query, so the clean path does no device work and keeps its old answer.
