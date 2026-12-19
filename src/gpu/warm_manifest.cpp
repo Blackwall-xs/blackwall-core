@@ -513,6 +513,7 @@ std::string DescribeWarmStartManifestLine(const WarmManifestVerify& summary) {
 const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
     static const std::vector<WarmEnvSwitchClass> kClasses = {
         {"BLACKWALL_ASYNC_SUBMIT", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_AUDIO_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AUDIO_RATE_STRETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AV_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},

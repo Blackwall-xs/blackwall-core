@@ -62,6 +62,7 @@
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/memory_telemetry.h"
+#include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/pso_guard_policy.h"
@@ -16025,6 +16026,18 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                             }
                         }
                         if (!presented) {
+                            // Issue #744: a present the host refused with a
+                            // device-removal HRESULT records the process-wide
+                            // device-lost flag and its fault line for the live
+                            // run evidence record. Inert with the writer unset.
+                            if (blackwall::runtime::BootCodeNamesDeviceLost(
+                                    static_cast<uint32_t>(present_hr))) {
+                                char fault_line[96];
+                                std::snprintf(fault_line, sizeof(fault_line),
+                                              "device lost: present returned 0x%08X",
+                                              static_cast<unsigned>(present_hr));
+                                blackwall::NoteRunEvidenceDeviceLost(fault_line);
+                            }
                             // The game keeps running when the output is lost, so say so.
                             static std::atomic<uint64_t> not_ok{0};
                             const uint64_t k = not_ok.fetch_add(1, std::memory_order_relaxed) + 1;
