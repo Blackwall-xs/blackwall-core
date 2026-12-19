@@ -24,6 +24,7 @@
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/save_evidence.h"
+#include "blackwall/runtime/save_journal.h"
 
 // The GDK ABI header declares the console's anonymous struct/union forms,
 // which MSVC warns about under its own extensions switch; this target is held
@@ -904,6 +905,174 @@ bool SaveEvidenceLedger(XUserHandle user, const fs::path& save_base,
     return true;
 }
 
+// Issue #849: a multi-blob update writes a journal in the container directory
+// before its first replace and removes it after the last. An interruption
+// between two replaces leaves the journal and the remaining staged blob for the
+// next open to roll forward, an incomplete journal is rolled back, a malformed
+// journal is refused and counted, and a clean update leaves no journal.
+bool MultiBlobJournal(XUserHandle user, const fs::path& save_base) {
+    const char* config = "00000000-0000-0000-0000-00005ca00572";
+    const fs::path container_dir = save_base / config / "slot_0";
+    const fs::path journal_path = container_dir / blackwall::kSaveJournalFileName;
+    const std::string old_profile = "old-profile-A";
+    const std::string old_world = "old-world-BB";
+    const std::string new_profile = "new-profile-CCC";
+    const std::string new_world = "new-world-DDDD";
+
+    blackwall::ResetSaveJournal();
+    const blackwall::SaveJournalStats initial = blackwall::SnapshotSaveJournal();
+    CHECK(initial.replayed == 0u && initial.rolled_back == 0u && initial.refused == 0u);
+
+    XGameSaveProviderHandle provider = nullptr;
+    XGameSaveContainerHandle container = nullptr;
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(SubmitBlobs(container, {{"profile.dat", old_profile},
+                                  {"world.dat", old_world}}) == XGR_S_OK);
+    CHECK(!fs::exists(journal_path));  // a clean update leaves no journal
+
+    // Stop the update between the first and the second replace.
+    SetEnvVar("BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS", "1");
+    const XGameResult interrupted =
+        SubmitBlobs(container, {{"profile.dat", new_profile},
+                                {"world.dat", new_world}});
+    SetEnvVar("BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS", nullptr);
+    CHECK(interrupted == XGR_E_ABORT);
+
+    // The journal exists with the ordered list, one staged blob is waiting,
+    // and the journal is metadata: neither a blob, a blob count nor quota.
+    CHECK(fs::exists(journal_path));
+    CHECK(CountStagingFiles(container_dir) == 1u);
+    std::string journal_text;
+    {
+        std::ifstream in(journal_path, std::ios::binary);
+        CHECK(in.good());
+        journal_text.assign((std::istreambuf_iterator<char>(in)),
+                            std::istreambuf_iterator<char>());
+    }
+    CHECK(journal_text.rfind(blackwall::kSaveJournalHeader, 0) == 0);
+    CHECK(journal_text.find("count 2\n") != std::string::npos);
+    CHECK(journal_text.find(save_base.string()) == std::string::npos);
+    CHECK(journal_text.find(config) == std::string::npos);
+    std::vector<BlobEntry> blobs;
+    CHECK(EnumerateBlobs(container, &blobs));
+    CHECK(blobs.size() == 2u);
+    ContainerMeta info;
+    CHECK(GetContainerMeta(provider, "slot_0", &info));
+    CHECK(info.blob_count == 2u);
+    CHECK(info.total_size == new_profile.size() + old_world.size());
+
+    // The next open rolls the complete journal forward to the new state,
+    // counted and logged once.
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+    blackwall::ResetSaveJournal();
+    CHECK(OpenProvider(user, config, &provider));
+    blackwall::SaveJournalStats stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.replayed == 1u && stats.rolled_back == 0u && stats.refused == 0u);
+    CHECK(!fs::exists(journal_path));
+    CHECK(CountStagingFiles(container_dir) == 0u);
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    std::string read;
+    CHECK(ReadBlob(container, "profile.dat", &read) && read == new_profile);
+    CHECK(ReadBlob(container, "world.dat", &read) && read == new_world);
+    // A further reopen finds no journal and counts nothing more.
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+    CHECK(OpenProvider(user, config, &provider));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.replayed == 1u && stats.rolled_back == 0u && stats.refused == 0u);
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+
+    // A second container holds one committed blob for the roll-back and
+    // refusal cases.
+    const fs::path slot1_dir = save_base / config / "slot_1";
+    const fs::path slot1_journal = slot1_dir / blackwall::kSaveJournalFileName;
+    XGameSaveContainerHandle slot1 = nullptr;
+    CHECK(XGameSaveCreateContainer(provider, "slot_1", &slot1) == XGR_S_OK);
+    CHECK(SubmitBlobs(slot1, {{"journal-a.dat", "base-A"}}) == XGR_S_OK);
+    CHECK(!fs::exists(slot1_journal));
+    XGameSaveCloseContainer(slot1);
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+
+    // An incomplete journal (a torn write: a clean prefix of a real journal)
+    // is rolled back on the next open: the committed blob stays and the
+    // journal and staged debris are dropped.
+    const std::string incomplete = journal_text.substr(0, journal_text.size() / 2);
+    CHECK(incomplete.rfind(blackwall::kSaveJournalHeader, 0) == 0);
+    CHECK(incomplete.find("\nend\n") == std::string::npos);
+    PlantFile(slot1_journal, incomplete);
+    PlantFile(slot1_dir / "journal-a.dat.bwsave-tmp41", "staged-not-published");
+    blackwall::ResetSaveJournal();
+    CHECK(OpenProvider(user, config, &provider));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.rolled_back == 1u && stats.replayed == 0u && stats.refused == 0u);
+    CHECK(!fs::exists(slot1_journal));
+    CHECK(CountStagingFiles(slot1_dir) == 0u);
+    CHECK(XGameSaveCreateContainer(provider, "slot_1", &slot1) == XGR_S_OK);
+    CHECK(ReadBlob(slot1, "journal-a.dat", &read) && read == "base-A");
+    XGameSaveCloseContainer(slot1);
+    slot1 = nullptr;
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+
+    // A malformed journal is refused and counted, and the committed blob is
+    // left as it is.
+    PlantFile(slot1_journal, "blackwall-save-journal v1\nupdate-id not-hex\n");
+    PlantFile(slot1_dir / "journal-a.dat.bwsave-tmp42", "orphan-staged");
+    blackwall::ResetSaveJournal();
+    CHECK(OpenProvider(user, config, &provider));
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.refused == 1u && stats.replayed == 0u && stats.rolled_back == 0u);
+    CHECK(!fs::exists(slot1_journal));
+    CHECK(CountStagingFiles(slot1_dir) == 0u);
+    CHECK(XGameSaveCreateContainer(provider, "slot_1", &slot1) == XGR_S_OK);
+    CHECK(ReadBlob(slot1, "journal-a.dat", &read) && read == "base-A");
+
+    // A complete journal planted while the provider is already open is
+    // resolved by the container open, rolling a blob replace and a delete
+    // forward.
+    CHECK(SubmitBlobs(slot1, {{"journal-b.dat", "gone-B"}}) == XGR_S_OK);
+    XGameSaveCloseContainer(slot1);
+    slot1 = nullptr;
+    blackwall::SaveJournal planted;
+    planted.update_id = 0x849u;
+    blackwall::SaveJournalBlob write_blob;
+    write_blob.name = "journal-a.dat";
+    write_blob.old_present = true;
+    write_blob.old_hash = blackwall::SaveJournalHash("base-A", 6);
+    write_blob.new_present = true;
+    write_blob.new_hash = blackwall::SaveJournalHash("next-A", 6);
+    planted.blobs.push_back(write_blob);
+    blackwall::SaveJournalBlob delete_blob;
+    delete_blob.name = "journal-b.dat";
+    delete_blob.old_present = true;
+    delete_blob.old_hash = blackwall::SaveJournalHash("gone-B", 6);
+    delete_blob.new_present = false;
+    planted.blobs.push_back(delete_blob);
+    CHECK(blackwall::WriteSaveJournalFile(slot1_journal, planted));
+    PlantFile(slot1_dir / "journal-a.dat.bwsave-tmp43", "next-A");
+    blackwall::ResetSaveJournal();
+    CHECK(XGameSaveCreateContainer(provider, "slot_1", &slot1) == XGR_S_OK);
+    stats = blackwall::SnapshotSaveJournal();
+    CHECK(stats.replayed == 1u && stats.rolled_back == 0u && stats.refused == 0u);
+    CHECK(!fs::exists(slot1_journal));
+    CHECK(CountStagingFiles(slot1_dir) == 0u);
+    CHECK(ReadBlob(slot1, "journal-a.dat", &read) && read == "next-A");
+    CHECK(BlobMissing(slot1, "journal-b.dat"));
+
+    XGameSaveCloseContainer(slot1);
+    XGameSaveCloseProvider(provider);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -916,6 +1085,7 @@ int main() {
     SetEnvVar("BLACKWALL_SAVE_ROOT", save_base.string().c_str());
     SetEnvVar("BLACKWALL_SAVE_QUOTA_BYTES", nullptr);
     SetEnvVar("BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", nullptr);
+    SetEnvVar("BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS", nullptr);
 
     if (XGameRuntimeInitialize() != XGR_S_OK) {
         std::cerr << "[test_xgamesave_persistence] FAILED: runtime init\n";
@@ -965,6 +1135,24 @@ int main() {
 
     SaveEvidenceRoundTrip(user, save_base, sandbox);
     SaveEvidenceLedger(user, save_base, sandbox);
+    MultiBlobJournal(user, save_base);
+
+    // Issue #849: no run left a journal file behind in any container.
+    {
+        size_t journal_files = 0;
+        std::error_code walk_ec;
+        for (const auto& entry : fs::recursive_directory_iterator(save_base, walk_ec)) {
+            if (entry.is_regular_file(walk_ec) &&
+                entry.path().filename().string() == blackwall::kSaveJournalFileName) {
+                ++journal_files;
+            }
+        }
+        if (journal_files != 0u) {
+            std::cerr << "[test_xgamesave_persistence] FAILED: a save journal file was "
+                         "left behind\n";
+            return 1;
+        }
+    }
 
     XUserCloseHandle(user);
     XTaskQueueCloseHandle(queue);

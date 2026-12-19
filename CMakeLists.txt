@@ -230,6 +230,7 @@ add_library(blackwall_core STATIC
     src/runtime/safe_mode.cpp
     src/runtime/unclean_end_marker.cpp
     src/runtime/save_roots.cpp
+    src/runtime/save_journal.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
     src/runtime/preflight_doctor.cpp
@@ -1246,6 +1247,7 @@ blackwall_enable_warnings_for_source(src/runtime/bounded_boot.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/settings_catalog.cpp)
 blackwall_enable_warnings_for_source(src/runtime/save_roots.cpp)
+blackwall_enable_warnings_for_source(src/runtime/save_journal.cpp)
 blackwall_enable_warnings_for_source(src/runtime/matrix_command.cpp)
 blackwall_enable_warnings_for_source(src/runtime/impact_counter.cpp)
 # The N4 mapping engine and its test are warning-clean at the policy levels, and

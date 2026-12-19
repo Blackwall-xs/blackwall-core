@@ -617,6 +617,26 @@ switch unset nothing is counted and no document is written; the live run
 evidence session folds the shared page in as the record's `save` member only
 while the switch is armed.
 
+**The update journal (issue #849).** `XGameSaveSubmitUpdate` writes one small
+text journal into the container directory before the first blob replace and
+removes it after the last replace and the deletes
+(`include/blackwall/runtime/save_journal.h`, `src/runtime/save_journal.cpp`).
+The journal is `blackwall-save-journal v1`: an `update-id` line, a `count` line
+and one `blob <name hex> <old hash> <new hash>` line per destination in replace
+order (then the deletes), with the sanitized destination name hex-encoded and
+each hash the 16 lowercase hex digits of the 64-bit FNV-1a digest of the blob
+bytes (`absent` for a blob that does not exist). No path, configuration id or
+title appears in it. The next provider or container open resolves a journal it
+finds: a complete journal is rolled forward (the remaining staged blobs
+replace their destinations, then the deletes run), an incomplete journal (a
+torn write) is rolled back (the journal and staged files are dropped, every
+committed blob stays as it was) and a malformed or unusable journal is
+refused; each is counted once in `SnapshotSaveJournal()` (`replayed`,
+`rolled_back`, `refused`) and logged once as one `[Blackwall][save-journal]`
+line. A clean update leaves no journal file.
+`BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS` is the test hook that stops
+an update between two replaces.
+
 **The live input, audio and device-lost fold (issue #744).** At session finish
 the live writer reads the input evidence document named by
 `BLACKWALL_INPUT_EVIDENCE` and the audio evidence document named by
