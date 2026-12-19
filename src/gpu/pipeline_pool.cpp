@@ -1085,7 +1085,7 @@ bool PipelineWorkerPool::FamilyPrefetchArmed() const {
 
 bool PipelineWorkerPool::SubmitWithFamily(uint64_t key, Compile compile,
                                           const FamilyCompileFactory& sibling_compile,
-                                          PipelineDeviceLostQuery device_lost) {
+                                          PipelineDeviceLostQuery device_lost, uint64_t family_key) {
     // Off is Submit exactly: no family lookup, no counter, no sibling.
     if (!FamilyPrefetchArmed()) {
         return Submit(key, std::move(compile), std::move(device_lost));
@@ -1112,9 +1112,13 @@ bool PipelineWorkerPool::SubmitWithFamily(uint64_t key, Compile compile,
         // The first accepted submission of a shader family pre-requests the
         // siblings recorded for it. The family is marked looked at either way,
         // so a later submission does not queue the same siblings again.
-        const uint64_t shader = impl_->families.ShaderOf(key);
+        // The family record is named by `family_key` when the caller keeps a
+        // pool key separate from the manifest pipeline key (the COM proxy
+        // path does); zero falls back to the pool key.
+        const uint64_t lookup_key = family_key == 0 ? key : family_key;
+        const uint64_t shader = impl_->families.ShaderOf(lookup_key);
         if (shader != 0 && impl_->family_prefetched.insert(shader).second) {
-            const std::vector<uint64_t> recorded = impl_->families.Siblings(shader, key);
+            const std::vector<uint64_t> recorded = impl_->families.Siblings(shader, lookup_key);
             for (uint64_t sibling : recorded) {
                 if (impl_->bad.count(sibling) != 0 ||
                     impl_->device_lost_excluded_keys.count(sibling) != 0 ||

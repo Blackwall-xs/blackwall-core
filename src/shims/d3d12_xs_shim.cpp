@@ -5199,6 +5199,47 @@ void RefusedPsoStateDump(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, HRESULT
     s_states_dumped.fetch_add(1, std::memory_order_relaxed);
 }
 
+// The description of one graphics state, as a key the pool can track. The same
+// state gives the same key within a session, and two states that share a root
+// signature and both modules are the same state.
+uint64_t GraphicsPipelineKey(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+    uint64_t h = 1469598103934665603ull;
+    const auto fold_stage = [&h](const D3D12_SHADER_BYTECODE& stage) {
+        h = CacheFold(h, stage.BytecodeLength);
+        if (stage.pShaderBytecode && stage.BytecodeLength != 0) {
+            h = CacheFold(h, CacheDigest(stage.pShaderBytecode, stage.BytecodeLength));
+        }
+    };
+    fold_stage(desc.VS);
+    fold_stage(desc.PS);
+    fold_stage(desc.DS);
+    fold_stage(desc.HS);
+    fold_stage(desc.GS);
+    h = CacheFold(h, desc.NumRenderTargets);
+    for (UINT i = 0; i < desc.NumRenderTargets && i < 8; ++i) {
+        h = CacheFold(h, static_cast<uint64_t>(desc.RTVFormats[i]));
+    }
+    h = CacheFold(h, static_cast<uint64_t>(desc.DSVFormat));
+    h = CacheFold(h, desc.SampleDesc.Count);
+    h = CacheFold(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(desc.pRootSignature)));
+    // The input layout is part of what the state is: two states that name
+    // different vertex inputs are not the same state even when their modules
+    // and signature match.  The element array is hashed as bytes, and only
+    // when the memory behind it is committed: a description the console built
+    // may leave the field pointing anywhere, and the key must never read it.
+    h = CacheFold(h, desc.InputLayout.NumElements);
+    const auto* input_elements = desc.InputLayout.pInputElementDescs;
+    if (input_elements != nullptr && desc.InputLayout.NumElements != 0 &&
+        CacheDescRangeReadable(input_elements,
+                               static_cast<size_t>(desc.InputLayout.NumElements) *
+                                   sizeof(D3D12_INPUT_ELEMENT_DESC))) {
+        h = CacheFold(h, CacheDigest(input_elements,
+                                     static_cast<size_t>(desc.InputLayout.NumElements) *
+                                         sizeof(D3D12_INPUT_ELEMENT_DESC)));
+    }
+    return h;
+}
+
 // What a background compile reads: its own copy of the description, of both
 // modules and of the root signature, so the caller may return before the worker
 // is done with them. The result is handed over under the state's own lock, and a
@@ -5228,7 +5269,8 @@ struct DeferredGraphicsPipeline {
 HRESULT CompileGraphicsPipelineWithPool(
     ID3D12Device* native_dev, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, uint64_t key,
     ID3D12PipelineState** out,
-    const blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory& family_compile = {}) {
+    const blackwall::gpu::PipelineWorkerPool::FamilyCompileFactory& family_compile = {},
+    uint64_t family_key = 0) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
     const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
@@ -5284,7 +5326,8 @@ HRESULT CompileGraphicsPipelineWithPool(
     // which queues the recorded shader siblings on this pool with the same
     // bounded wait. An empty factory leaves the call the one it was.
     if (family_compile) {
-        ShimPipelinePool().SubmitWithFamily(key, background_compile, family_compile, device_gone);
+        ShimPipelinePool().SubmitWithFamily(key, background_compile, family_compile, device_gone,
+                                            family_key);
     } else {
         ShimPipelinePool().Submit(key, background_compile, device_gone);
     }
@@ -19164,8 +19207,8 @@ intptr_t CreateGraphicsPipelineStateBody(
                 blackwall::gpu::PipelineFamilyKey{manifest_key, family_shader_identity});
         }
         hr = CompileGraphicsPipelineWithPool(
-            obj->pc_device, desc, manifest_key, &pc_pso,
-            ShimFamilyCompileFactory(&obj->LiftCacheRef()));
+            obj->pc_device, desc, GraphicsPipelineKey(desc), &pc_pso,
+            ShimFamilyCompileFactory(&obj->LiftCacheRef()), manifest_key);
         if (FAILED(hr) || !pc_pso) {
             retry_under_twin();
         }

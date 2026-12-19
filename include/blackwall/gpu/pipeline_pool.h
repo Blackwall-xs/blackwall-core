@@ -503,15 +503,16 @@ public:
     // shader family, looks up the recorded siblings (at most 64) and queues
     // each one the pool still needs, with the compile `sibling_compile(sibling_key)`
     // answers. No wait is added or changed: every sibling is an ordinary job on
-    // the same workers. With the pre-request off, SubmitWithFamily is Submit and
-    // moves no family counter.
+    // the same workers. `family_key`, when non-zero, names the family record
+    // for a caller whose pool key differs from its manifest pipeline key. With
+    // the pre-request off, SubmitWithFamily is Submit and moves no family counter.
     bool RecordFamily(const PipelineFamilyKey& key);
     uint64_t RecordFamilyBook(const std::vector<PipelineBookEntry>& book);
     void SetFamilyPrefetchArmed(bool armed);
     bool FamilyPrefetchArmed() const;
     bool SubmitWithFamily(uint64_t key, Compile compile,
                           const FamilyCompileFactory& sibling_compile,
-                          PipelineDeviceLostQuery device_lost = {});
+                          PipelineDeviceLostQuery device_lost = {}, uint64_t family_key = 0);
 
     // Waits for `key`, at most once and at most `wait_ms`. The first call for a
     // key waits; a later call returns the state it sees without waiting.
