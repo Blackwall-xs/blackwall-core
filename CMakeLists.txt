@@ -1315,6 +1315,9 @@ if(NOT WIN32)
         src/gpu/descriptor_mirror.cpp
         src/gpu/dxil_lifted_dump.cpp
         src/gpu/pipeline_pool.cpp
+        # Issue #753: the faulted-pipeline store beside the warm manifest uses
+        # WarmCacheIdentity and WarmManifestDigest64 from warm_manifest.cpp.
+        src/gpu/warm_manifest.cpp
         src/core/atomic_write.cpp
         src/core/thread_placement.cpp
         src/core/thread_priority.cpp
