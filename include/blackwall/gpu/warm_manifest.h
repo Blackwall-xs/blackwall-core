@@ -166,8 +166,11 @@ inline constexpr size_t kMaxHotsetUncoveredHashes = 64;
 
 // The report answers the warm-start question the manifest coverage alone cannot:
 // are the states the last run actually drew with backed by valid blobs? Every
-// drawn hash is looked up against the per-state validity `report` already
-// computed. A hash absent from the manifest is uncovered. The schema is
+// drawn state is looked up against the per-state validity `report` already
+// computed, on either identity the hot set line carries: the draw-time state
+// digest and the manifest pipeline key (issue #852). A state matched on
+// neither identity is absent from the manifest, and one whose two keys differ
+// raises the key-mismatch count. The schema is
 // `blackwall.warm-cache-hotset-coverage/1`.
 struct HotsetCoverageReport {
     static constexpr std::string_view kSchema =
@@ -187,6 +190,11 @@ struct HotsetCoverageReport {
     uint64_t absent_drawn_states = 0;
     uint64_t corrupt_drawn_states = 0;
     uint64_t missing_drawn_states = 0;
+    // Issue #852: drawn states whose line carried both a draw-time digest and
+    // a manifest pipeline key and the two differ. The state is still judged on
+    // both identities, so a state the draw-time digest alone would have
+    // reported absent is covered when its manifest pipeline key is a hit.
+    uint64_t key_mismatch_drawn_states = 0;
     // covered_drawn_states / drawn_states as a percentage, zero when no state
     // was drawn.
     double coverage_pct = 0.0;
@@ -195,14 +203,55 @@ struct HotsetCoverageReport {
 };
 
 // Pure: walks `hotset` against the per-state validity in `report` and answers
-// the drawn coverage. The hot set is a record, not a contract: duplicate
-// hashes collapse and a zero hash is ignored.
+// the drawn coverage, matching each drawn state on its draw-time digest or on
+// its manifest pipeline key. The hot set is a record, not a contract:
+// duplicate hashes collapse and a zero hash is ignored.
 HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report,
                                            const std::vector<HotsetEntry>& hotset);
 
 // Renders the hot set coverage as one pretty-printed JSON document under its
 // own schema. uncovered_hashes entries are sixteen lower-case hex digits.
 std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report);
+
+// ---------------------------------------------------------------------------
+// Issue #577 - bounded read-ahead plan for the recorded per-state blobs
+// ---------------------------------------------------------------------------
+//
+// The read-ahead prefetch of the per-state blob cache takes its work list from
+// the warm manifest: the `b psoblob` lines, in manifest order, bounded by a byte
+// budget (the recorded file sizes) and an optional entry count. Nothing is read
+// here; the plan only names what the cache may read ahead. A missing or damaged
+// manifest selects nothing and says so, never failing.
+
+// One recorded per-state blob entry of a warm manifest.
+struct WarmPsoBlobRecord {
+    std::string name;    // psoblob-<16 hex>.bin
+    uint64_t key = 0;    // the identity parsed from the name
+    uint64_t size = 0;   // the recorded file size in bytes
+    uint64_t digest = 0; // the recorded content digest
+};
+
+struct WarmPsoBlobPrefetchPlan {
+    bool manifest_present = false;
+    // The header, trailer or body digest did not hold: nothing is selected.
+    bool manifest_damaged = false;
+    // `b psoblob` entries the manifest lists.
+    uint64_t listed = 0;
+    // Entries selected for read-ahead, and their recorded total bytes.
+    uint64_t selected = 0;
+    uint64_t selected_bytes = 0;
+    // Listed entries left out because the byte budget or the entry bound filled.
+    uint64_t left_out = 0;
+    std::vector<WarmPsoBlobRecord> entries;
+};
+
+// Reads `directory`'s warm manifest and selects its per-state blob entries in
+// manifest order: each entry is taken while the running recorded size stays
+// within `max_bytes` and, when `max_entries` is non-zero, fewer than
+// `max_entries` entries are already selected. `max_bytes` zero selects nothing.
+WarmPsoBlobPrefetchPlan PlanWarmPsoBlobPrefetch(const std::string& directory,
+                                                uint64_t max_bytes,
+                                                uint64_t max_entries = 0);
 
 // ---------------------------------------------------------------------------
 // Cache relevance of every runner switch

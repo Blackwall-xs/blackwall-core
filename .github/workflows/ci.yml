@@ -45,10 +45,12 @@ jobs:
           python3 -m unittest tests/test_doc_notes.py
           python3 -m unittest tests/test_gates_asset_policy.py
           python3 -m unittest tests/test_stage4_perf_gate.py
+          python3 -m unittest tests/test_stage4_bench_retry.py
           python3 -m unittest tests/test_test_labels.py
           python3 -m unittest tests/test_compatibility_matrix.py
           python3 -m unittest tests/test_schema_docs.py
           python3 -m unittest tests/test_redaction_check.py
+          python3 -m unittest tests/test_frame_diff.py
 
   build-and-test:
     runs-on: windows-latest
@@ -143,15 +145,26 @@ jobs:
       # candidate log against the checked-in baseline. The baseline carries no
       # session metadata line, so it stays comparable when the session metadata
       # line lands (issue #649) without --allow-mismatch.
+      # Issue #855: BLACKWALL_FRAME_LOG_GPU_US=1 (class B, off by default) arms
+      # the GPU timestamp pair on the same boot, so the probe log is a schema v3
+      # log with the GPU path on. The baseline records no gpu_us, so the GPU
+      # p95 budget row reports not compared with the named reason in the JSON
+      # report until a tick source records GPU time; it never passes silently.
       - name: Boot the probe with the frame log armed
         shell: bash
         env:
           BLACKWALL_FRAME_LOG: "1"
           BLACKWALL_FRAME_LOG_PATH: frame-log-probe.log
+          BLACKWALL_FRAME_LOG_GPU_US: "1"
         run: |
           ./build/blackwall.exe boot ./build/packages/default_boot_probe --warp --frames 120
           test -s frame-log-probe.log
 
+      # Issue #855: the GPU p95 budget takes the same 20000 us CI VM jitter
+      # allowance as the frame-period p95 budget over the recorded baseline
+      # spread (period p95 16669 us, max 16670 us, spread 1 us). The baseline
+      # fixture records no gpu_us, so this budget is a ceiling armed for the
+      # day the probe records GPU time, and the report says not compared today.
       - name: Gate the frame log against the baseline
         shell: bash
         run: |
@@ -160,6 +173,7 @@ jobs:
             --candidate frame-log-probe.log \
             --max-period-p95-delta-us 20000 \
             --max-hitch-delta 3 \
+            --max-gpu-p95-delta-us 20000 \
             --json frame-log-report.json \
             --quiet
 
@@ -212,23 +226,39 @@ jobs:
       - name: Build the benchmark harness and the runner
         run: cmake --build build --target blackwall_bench blackwall
 
-      - name: Run the Stage 4 frame loop
-        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
+      # Issue #887: the shared windows-latest runner can produce one anomalous
+      # frame-time sample (PR #881 measured frame_time_p99_ms 103.448 ms against
+      # the 45 ms ceiling while the mean, cache, tier and measured-per-title
+      # checks all passed; a rerun on the same head measured 14.9-15.6 ms and
+      # passed). Each gate below runs the bench and tools/stage4_perf_gate.py
+      # together through tools/stage4_bench_retry.py: up to 3 attempts total,
+      # a fresh bench run per attempt, the first passing attempt accepted, the
+      # job fails only when a regression fails every attempt. Thresholds and
+      # baseline are unchanged, so a deterministic regression still fails all
+      # attempts. Every attempt's bench and gate output is in the job log with
+      # the report path, the verdict and the failing gate lines. Each attempt
+      # writes the same report file, so the uploaded artifact is the accepted
+      # attempt, or the last attempt when all fail. The cold and 30 fps steps
+      # run even when an earlier gate failed so every report still uploads.
+      - name: Run the Stage 4 frame loop and performance regression gate (up to 3 attempts)
+        run: >
+          python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench.json
+          --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json"
+          --gate "python tools/stage4_perf_gate.py --report stage4-bench.json"
 
-      - name: Run the Stage 4 frame loop with a cold translation cache
-        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json
+      - name: Run the Stage 4 frame loop with a cold translation cache and gate (up to 3 attempts)
+        if: ${{ !cancelled() }}
+        run: >
+          python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench-cold.json
+          --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json"
+          --gate "python tools/stage4_perf_gate.py --report stage4-bench-cold.json"
 
-      - name: Run the Stage 4 frame loop at the 30 fps budget tier
-        run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json
-
-      - name: Run the Stage 4 performance regression gate
-        run: python tools/stage4_perf_gate.py --report stage4-bench.json
-
-      - name: Run the Stage 4 performance regression gate for the cold cache
-        run: python tools/stage4_perf_gate.py --report stage4-bench-cold.json
-
-      - name: Run the Stage 4 performance regression gate at the 30 fps tier
-        run: python tools/stage4_perf_gate.py --report stage4-bench-30fps.json --expect-budget-tier 30fps
+      - name: Run the Stage 4 frame loop at the 30 fps tier and gate (up to 3 attempts)
+        if: ${{ !cancelled() }}
+        run: >
+          python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench-30fps.json
+          --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json"
+          --gate "python tools/stage4_perf_gate.py --report stage4-bench-30fps.json --expect-budget-tier 30fps"
 
       # Issue #841: verify warm-cache coverage over the synthetic pipeline book
       # (the checked-in warm-cache fixture, materialised into stage4-warm-cache)

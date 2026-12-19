@@ -2,17 +2,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/coherence.h"
 #include "blackwall/gpu/d3d12x_out_of_line.h"
+#include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pipeline_warmup.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -38,9 +47,17 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi.h>
+#include <d3dcompiler.h>
 #endif
 
 namespace {
+
+uint32_t ConsoleFloatBits(float value) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
 
 SCARLETT_BVH_TRIANGLE MakeTri(float z, float r, float g, float b) {
     SCARLETT_BVH_TRIANGLE t{};
@@ -69,6 +86,16 @@ intptr_t CallSlot(void* object, int slot, Args... args) {
 }
 
 constexpr int kRelease = 2;
+// Issue #844: the shared object prefix (slots 3 to 5 private data, 6 SetName),
+// the IDXGI device's interface query and the two creation slots the live
+// checks below drive.
+constexpr int kQueryInterface = 0;
+constexpr int kSlotGetPrivateData = 3;
+constexpr int kSlotSetPrivateData = 4;
+constexpr int kSlotSetPrivateDataInterface = 5;
+constexpr int kSlotSetName = 6;
+constexpr int kDevCreateCommandListX = 73;
+constexpr int kDevCreatePipelineLibrary = 44;
 
 constexpr int kDevCreateCommandQueue = 8;
 constexpr int kDevCreateCommandAllocator = 9;
@@ -160,6 +187,60 @@ void ReleaseGuest(void* object) {
     if (object) CallSlot(object, kRelease);
 }
 
+// Issue #844: the GUIDs the private-data trio checks store and look up.
+constexpr GUID kAbiPrivateGuid = {
+    0x84a1c0deu, 0x5b6cu, 0x4e7du, {0x81, 0x02, 0x13, 0x24, 0x35, 0x46, 0x57, 0x68}};
+constexpr GUID kAbiPrivateMissingGuid = {
+    0x84a1c0dfu, 0x5b6cu, 0x4e7du, {0x81, 0x03, 0x13, 0x24, 0x35, 0x46, 0x57, 0x68}};
+
+// Drives the private-data trio of one proxy table: a stored payload comes back
+// byte for byte, an unknown GUID is refused without the probe's E_NOTIMPL, and
+// the interface setter stores the pointer it was handed. `dxgi_object` selects
+// IDXGIObject order (SetPrivateData, SetPrivateDataInterface, GetPrivateData at
+// 3 to 5); every other table keeps ID3D12Object order (GetPrivateData,
+// SetPrivateData, SetPrivateDataInterface). `interface_object` is an object
+// whose slots 1 and 2 are AddRef and Release, so the host can hold it.
+int CheckPrivateDataTrio(void* object, void* interface_object, const char* who,
+                         bool dxgi_object) {
+    SX_CHECK(object != nullptr);
+    const int kGet = dxgi_object ? 5 : kSlotGetPrivateData;
+    const int kSet = dxgi_object ? 3 : kSlotSetPrivateData;
+    const int kSetInterface = dxgi_object ? 4 : kSlotSetPrivateDataInterface;
+    uint8_t payload[16];
+    for (uint32_t i = 0; i < 16; ++i) payload[i] = static_cast<uint8_t>(0xC0u + i);
+    SX_CHECK_EQ((CallSlot(object, kSet, &kAbiPrivateGuid, uintptr_t{sizeof(payload)}, payload)),
+                intptr_t{0});
+    uint8_t readback[16] = {};
+    uint32_t size = sizeof(readback);
+    SX_CHECK_EQ((CallSlot(object, kGet, &kAbiPrivateGuid, &size, readback)), intptr_t{0});
+    SX_CHECK_EQ(size, static_cast<uint32_t>(sizeof(payload)));
+    SX_CHECK(std::memcmp(payload, readback, sizeof(payload)) == 0);
+
+    uint32_t missing_size = sizeof(readback);
+    const intptr_t missing_hr =
+        CallSlot(object, kGet, &kAbiPrivateMissingGuid, &missing_size, readback);
+    SX_CHECK(missing_hr != 0);
+    SX_CHECK(missing_hr != kNotImplemented);
+
+    SX_CHECK_EQ((CallSlot(object, kSetInterface, &kAbiPrivateGuid, interface_object,
+                          uintptr_t{0})),
+                intptr_t{0});
+    void* got = nullptr;
+    uint32_t got_size = sizeof(got);
+    SX_CHECK_EQ((CallSlot(object, kGet, &kAbiPrivateGuid, &got_size, &got)), intptr_t{0});
+    SX_CHECK_EQ(got_size, static_cast<uint32_t>(sizeof(void*)));
+    SX_CHECK(got == interface_object);
+    if (got) CallSlot(got, kRelease);
+
+    // Zero bytes removes the entry, releasing the interface pointer the host
+    // held, so the store is clean for the next check.
+    SX_CHECK_EQ((CallSlot(object, kSet, &kAbiPrivateGuid, uintptr_t{0},
+                          static_cast<void*>(nullptr))),
+                intptr_t{0});
+    (void)who;
+    return 0;
+}
+
 D3D12_RESOURCE_DESC BufferDesc(uint64_t bytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -191,6 +272,216 @@ void* CreateCommittedBuffer(void* device, D3D12_HEAP_TYPE heap, uint64_t bytes,
     return resource;
 }
 
+// Issue #833: device vtable slot 61 driven through the live COM device proxy
+// behind BLACKWALL_CONSOLE_SAMPLER_DECODE: a valid block decodes, an
+// out-of-domain and a short block fall back and count, a foreign record is
+// refused and with the switch off nothing moves.
+int RunComSamplerSlotDecodeLive(void* device) {
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    heap_desc.NumDescriptors = 4;
+    void* sampler_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &heap_desc,
+                        static_cast<void*>(nullptr), &sampler_heap)));
+    SX_CHECK(sampler_heap != nullptr);
+    const uintptr_t record = static_cast<uintptr_t>(CallSlot(sampler_heap, 9));
+    SX_CHECK(record != 0);
+    uint32_t words[27] = {};
+    words[1] = 2u;  // anisotropic magnification
+    words[2] = 2u;  // anisotropic minification
+    words[3] = 2u;  // linear mips
+    words[6] = 1u;  // wrap
+    words[7] = 3u;  // clamp
+    words[8] = 4u;  // border
+    words[13] = 8u;
+    const auto slot = [device, record](const void* desc, uintptr_t dst) {
+        return CallSlot(device, kDevCreateSamplerX, reinterpret_cast<uintptr_t>(desc), dst,
+                        uintptr_t{0});
+    };
+    // The counters are read through the shim export; the DLL holds its own
+    // copy of the coherence counters.
+    const auto expect_counters = [](uint64_t decoded, uint64_t fallback) {
+        D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS counters{};
+        SX_CHECK_EQ(D3D12XboxGetConsoleSamplerSlotStats(&counters), 0);
+        SX_CHECK_EQ(counters.Decoded, decoded);
+        SX_CHECK_EQ(counters.Fallback, fallback);
+    };
+    expect_counters(0, 0);
+    const char* previous = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
+    const std::string saved = previous ? previous : "";
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "1"), 0);
+
+    SX_CHECK_EQ(slot(words, record), intptr_t{0});  // valid block decodes
+    expect_counters(1, 0);
+    uint32_t bad[27] = {};
+    std::memcpy(bad, words, sizeof(bad));
+    bad[6] = 9u;  // address mode outside the console's domain
+    SX_CHECK_EQ(slot(bad, record), intptr_t{0});
+    expect_counters(1, 1);
+
+    // Only 64 readable bytes before a no-access page: the readable-length check
+    // refuses the short block without faulting.
+    SYSTEM_INFO system_info{};
+    GetSystemInfo(&system_info);
+    const size_t page = system_info.dwPageSize != 0 ? system_info.dwPageSize : 4096u;
+    void* reserve = VirtualAlloc(nullptr, page * 2u, MEM_RESERVE, PAGE_READWRITE);
+    SX_CHECK(reserve != nullptr);
+    void* first_page = VirtualAlloc(reserve, page * 2u, MEM_COMMIT, PAGE_READWRITE);
+    SX_CHECK(first_page != nullptr);
+    DWORD old_protect = 0;
+    SX_CHECK(VirtualProtect(static_cast<uint8_t*>(reserve) + page, page, PAGE_NOACCESS,
+                            &old_protect) != 0);
+    uint32_t* short_block =
+        reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(first_page) + page - 64u);
+    std::memcpy(short_block, words, 64u);
+    SX_CHECK_EQ(slot(short_block, record), intptr_t{0});
+    expect_counters(1, 2);
+    VirtualFree(reserve, 0, MEM_RELEASE);
+
+    // A record no registered heap owns is still refused, with no counter moved.
+    SX_CHECK_EQ(slot(words, uintptr_t{0x12345678u}), intptr_t{0});
+    expect_counters(1, 2);
+    // With the switch off the slot stages the stand-in and moves no counter.
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "0"), 0);
+    SX_CHECK_EQ(slot(words, record), intptr_t{0});
+    expect_counters(1, 2);
+    _putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", saved.c_str());
+    ReleaseGuest(sampler_heap);
+    return 0;
+}
+
+// Issue #833: an empty guest root signature (no parameters, no static
+// samplers), so the runtime-coverage twin appends its coverage samplers from
+// register 0 space 0. Returns null when the host serializer refuses it.
+ID3DBlob* SerializeEmptyGuestRootSignature() {
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    const int32_t hr = D3D12XsSerializeRootSignature(
+        &desc, D3D_ROOT_SIGNATURE_VERSION_1_0, reinterpret_cast<void**>(&blob),
+        reinterpret_cast<void**>(&errors));
+    if (errors != nullptr) errors->Release();
+    if (hr < 0 || blob == nullptr) {
+        if (blob != nullptr) blob->Release();
+        return nullptr;
+    }
+    return blob;
+}
+
+// The static sampler the runtime coverage carries when the switch is off or no
+// console sampler description has been decoded: the linear-wrap stand-in.
+int ExpectCoverageStandIn(const D3D12XBOX_RUNTIME_COVERAGE_SAMPLER& s) {
+    SX_CHECK_EQ(s.Filter, uint32_t{0x15});  // MIN_MAG_MIP_LINEAR
+    SX_CHECK_EQ(s.AddressU, uint32_t{1});   // WRAP
+    SX_CHECK_EQ(s.AddressV, uint32_t{1});
+    SX_CHECK_EQ(s.AddressW, uint32_t{1});
+    SX_CHECK_EQ(s.MaxAnisotropy, uint32_t{1});
+    SX_CHECK_EQ(s.ComparisonFunc, uint32_t{1});  // NEVER
+    SX_CHECK_EQ(s.BorderColor, uint32_t{1});     // OPAQUE_BLACK
+    SX_CHECK_EQ(s.MinLod, 0.0f);
+    SX_CHECK(s.MaxLod > 3.0e+38f);
+    SX_CHECK_EQ(s.ShaderRegister, uint32_t{0});
+    SX_CHECK_EQ(s.RegisterSpace, uint32_t{0});
+    SX_CHECK_EQ(s.ShaderVisibility, uint32_t{0});  // ALL
+    return 0;
+}
+
+// Issue #833: before anything decodes, the runtime-coverage static samplers are
+// the linear-wrap stand-in with the switch off and with it armed but no
+// remembered description.
+int RunConsoleSamplerCoverageStandIn() {
+    ID3DBlob* blob = SerializeEmptyGuestRootSignature();
+    SX_CHECK(blob != nullptr);
+    const char* previous = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
+    const std::string saved = previous ? previous : "";
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER samplers[4] = {};
+    // The switch off: the stand-in.
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "0"), 0);
+    int32_t count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(count > 0);
+    if (ExpectCoverageStandIn(samplers[0]) != 0) return 1;
+    // The switch armed with nothing decoded yet: still the stand-in.
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "1"), 0);
+    count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(count > 0);
+    if (ExpectCoverageStandIn(samplers[0]) != 0) return 1;
+    _putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", saved.c_str());
+    blob->Release();
+    return 0;
+}
+
+// Issue #833: the runtime-coverage static samplers carry the remembered
+// console sampler description while the switch is armed and the stand-in when
+// it is off. A distinctive block is decoded through the live sampler-create
+// slot so the remembered description comes through the decoder.
+int RunConsoleSamplerCoverageLive(void* device) {
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    heap_desc.NumDescriptors = 2;
+    void* sampler_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &heap_desc,
+                        static_cast<void*>(nullptr), &sampler_heap)));
+    SX_CHECK(sampler_heap != nullptr);
+    const uintptr_t record = static_cast<uintptr_t>(CallSlot(sampler_heap, 9));
+    SX_CHECK(record != 0);
+    uint32_t words[27] = {};
+    words[1] = 2u;  // anisotropic magnification
+    words[2] = 2u;  // anisotropic minification
+    words[3] = 2u;  // linear mips
+    words[5] = 0u;  // plain reduction word, comparing via words[16]
+    words[6] = 1u;  // wrap
+    words[7] = 3u;  // clamp
+    words[8] = 4u;  // border
+    words[9] = ConsoleFloatBits(0.25f);   // min LOD
+    words[10] = ConsoleFloatBits(8.0f);   // max LOD
+    words[11] = ConsoleFloatBits(-2.0f);  // mip LOD bias
+    words[13] = 32u;                      // clamped to 16
+    words[16] = 4u;                       // less-or-equal comparison
+    words[17] = ConsoleFloatBits(0.75f);
+    words[18] = ConsoleFloatBits(0.625f);
+    words[19] = ConsoleFloatBits(0.875f);
+    words[20] = ConsoleFloatBits(1.0f);
+    ID3DBlob* blob = SerializeEmptyGuestRootSignature();
+    SX_CHECK(blob != nullptr);
+    const char* previous = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
+    const std::string saved = previous ? previous : "";
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "1"), 0);
+    SX_CHECK_EQ(CallSlot(device, kDevCreateSamplerX, reinterpret_cast<uintptr_t>(words), record,
+                         uintptr_t{0}),
+                intptr_t{0});
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER samplers[4] = {};
+    const int32_t count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(count > 0);
+    const D3D12XBOX_RUNTIME_COVERAGE_SAMPLER& decoded = samplers[0];
+    SX_CHECK_EQ(decoded.Filter, uint32_t{0xD5});  // anisotropic, comparison reduction
+    SX_CHECK_EQ(decoded.AddressU, uint32_t{1});
+    SX_CHECK_EQ(decoded.AddressV, uint32_t{3});
+    SX_CHECK_EQ(decoded.AddressW, uint32_t{4});
+    SX_CHECK(std::fabs(decoded.MipLodBias - (-2.0f)) < 1e-6f);
+    SX_CHECK_EQ(decoded.MaxAnisotropy, uint32_t{16});
+    SX_CHECK_EQ(decoded.ComparisonFunc, uint32_t{4});
+    SX_CHECK_EQ(decoded.BorderColor, uint32_t{2});  // OPAQUE_WHITE
+    SX_CHECK(std::fabs(decoded.MinLod - 0.25f) < 1e-6f);
+    SX_CHECK(std::fabs(decoded.MaxLod - 8.0f) < 1e-6f);
+    SX_CHECK_EQ(decoded.ShaderRegister, uint32_t{0});
+    SX_CHECK_EQ(decoded.RegisterSpace, uint32_t{0});
+    // With the switch off the stand-in returns even though a description was
+    // remembered.
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "0"), 0);
+    const int32_t off_count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(off_count > 0);
+    if (ExpectCoverageStandIn(samplers[0]) != 0) return 1;
+    _putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", saved.c_str());
+    blob->Release();
+    ReleaseGuest(sampler_heap);
+    return 0;
+}
+
 int RunComVtableParity() {
     // The console's own COM proxies are only handed to a run that says it is a
     // title; this section is the run that says so.
@@ -211,6 +502,8 @@ int RunComVtableParity() {
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
     SX_CHECK(CallSlot(device, kDevCreateSamplerX, static_cast<void*>(nullptr),
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
+    if (RunComSamplerSlotDecodeLive(device) != 0) return 1;
+    if (RunConsoleSamplerCoverageLive(device) != 0) return 1;
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS as_inputs{};
     as_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
     as_inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
@@ -270,6 +563,45 @@ int RunComVtableParity() {
     void* query_heap = nullptr;
     ASSERT_OK((CallSlot(device, kDevCreateQueryHeap, &query_heap_desc,
                                           static_cast<void*>(nullptr), &query_heap)));
+
+    // Issue #844: the IDXGI device, the DMA command list and the pipeline
+    // library answer the private-data trio instead of the not-implemented stub,
+    // and the two tables that declare SetName forward it.
+    void* dxgi_device = nullptr;
+    const IID dxgi_device_iid = __uuidof(IDXGIDevice);
+    ASSERT_OK((CallSlot(device, kQueryInterface, reinterpret_cast<uintptr_t>(&dxgi_device_iid),
+                        reinterpret_cast<uintptr_t>(&dxgi_device))));
+    SX_CHECK(dxgi_device != nullptr);
+    if (CheckPrivateDataTrio(dxgi_device, device, "IDXGIDevice", true) != 0) return 1;
+    ReleaseGuest(dxgi_device);
+
+    void* dma_allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                        &dma_allocator)));
+    uint32_t dma_desc[8] = {16u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    void* dma_list = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandListX, dma_desc, dma_allocator,
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &dma_list)));
+    SX_CHECK(dma_list != nullptr);
+    if (CheckPrivateDataTrio(dma_list, device, "DMA command list", false) != 0) return 1;
+    static const wchar_t kDmaListName[] = L"blackwall-issue-844-dma";
+    SX_CHECK_EQ((CallSlot(dma_list, kSlotSetName, kDmaListName, uintptr_t{0}, uintptr_t{0})),
+                intptr_t{0});
+    ReleaseGuest(dma_list);
+    ReleaseGuest(dma_allocator);
+
+    void* library = nullptr;
+    const intptr_t library_hr = CallSlot(device, kDevCreatePipelineLibrary, uintptr_t{0},
+                                         uintptr_t{0}, &library);
+    SX_CHECK(library_hr != kNotImplemented);
+    if (library_hr == 0 && library != nullptr) {
+        if (CheckPrivateDataTrio(library, device, "pipeline library", false) != 0) return 1;
+        static const wchar_t kLibraryName[] = L"blackwall-issue-844-library";
+        SX_CHECK_EQ((CallSlot(library, kSlotSetName, kLibraryName, uintptr_t{0}, uintptr_t{0})),
+                    intptr_t{0});
+        ReleaseGuest(library);
+    }
 
     void* buffer = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT, 4096,
                                          D3D12_RESOURCE_STATE_COMMON);
@@ -868,6 +1200,135 @@ intptr_t CleanBoundaryStep(void* context) {
 
 }  // namespace
 
+// Issue #833: the console sampler description decoded at the sampler-create
+// slot, pinned device free: a point sampler with clamp, an anisotropic sampler
+// with LOD clamps and a comparison sampler decode; a short, null or
+// out-of-domain block stages the linear-wrap stand-in.
+int RunConsoleSamplerSlotDecodeDeviceFree() {
+    using blackwall::gpu::ConsoleSamplerSlotPlan;
+    using blackwall::gpu::HostSamplerDesc;
+    const auto plan_of = [](const uint32_t* words, uint64_t bytes) {
+        return blackwall::gpu::PlanConsoleSamplerSlot(words, bytes, false);
+    };
+    const HostSamplerDesc linear_wrap = blackwall::gpu::ConsoleLinearWrapSampler();
+    SX_CHECK_EQ(linear_wrap.filter, uint32_t{0x15});  // MIN_MAG_MIP_LINEAR
+    SX_CHECK_EQ(linear_wrap.address_u, uint32_t{1});  // WRAP
+    SX_CHECK_EQ(linear_wrap.max_anisotropy, uint32_t{1});
+    SX_CHECK_EQ(linear_wrap.comparison_func, uint32_t{8});  // NEVER
+    SX_CHECK(linear_wrap.max_lod > 3.0e+38f);
+
+    // Point filter with clamp on the three axes.
+    uint32_t words[27] = {};
+    words[6] = words[7] = words[8] = 3u;
+    ConsoleSamplerSlotPlan plan = plan_of(words, sizeof(words));
+    SX_CHECK(plan.decoded);
+    SX_CHECK_EQ(plan.desc.filter, uint32_t{0});
+    SX_CHECK_EQ(plan.desc.address_u, uint32_t{3});
+    SX_CHECK_EQ(plan.desc.address_v, uint32_t{3});
+    SX_CHECK_EQ(plan.desc.address_w, uint32_t{3});
+    SX_CHECK_EQ(plan.desc.max_anisotropy, uint32_t{1});
+
+    // Anisotropy above one with LOD clamps, bias and three address modes.
+    uint32_t aniso[27] = {};
+    aniso[1] = aniso[2] = aniso[3] = 2u;  // anisotropic, linear mips
+    aniso[6] = 1u;                        // wrap
+    aniso[7] = 3u;                        // clamp
+    aniso[8] = 4u;                        // border
+    aniso[9] = ConsoleFloatBits(0.5f);
+    aniso[10] = ConsoleFloatBits(12.0f);
+    aniso[11] = ConsoleFloatBits(-1.25f);
+    aniso[13] = 8u;
+    plan = plan_of(aniso, sizeof(aniso));
+    SX_CHECK(plan.decoded);
+    SX_CHECK_EQ(plan.desc.filter, uint32_t{0x55});  // anisotropic, linear mips
+    SX_CHECK_EQ(plan.desc.address_u, uint32_t{1});
+    SX_CHECK_EQ(plan.desc.address_v, uint32_t{3});
+    SX_CHECK_EQ(plan.desc.address_w, uint32_t{4});
+    SX_CHECK_EQ(plan.desc.max_anisotropy, uint32_t{8});
+    SX_CHECK(std::fabs(plan.desc.min_lod - 0.5f) < 1e-6f);
+    SX_CHECK(std::fabs(plan.desc.max_lod - 12.0f) < 1e-6f);
+    SX_CHECK(std::fabs(plan.desc.mip_lod_bias - (-1.25f)) < 1e-6f);
+
+    // Max anisotropy clamps to the host's 1..16 range.
+    uint32_t aniso_clamp[27] = {};
+    std::memcpy(aniso_clamp, aniso, sizeof(aniso_clamp));
+    aniso_clamp[13] = 64u;
+    plan = plan_of(aniso_clamp, sizeof(aniso_clamp));
+    SX_CHECK(plan.decoded);
+    SX_CHECK_EQ(plan.desc.max_anisotropy, uint32_t{16});
+
+    // Comparison sampler: the reduction bits carry the comparison function.
+    uint32_t compare[27] = {};
+    compare[1] = compare[2] = 1u;  // linear
+    compare[3] = 2u;               // linear mip
+    compare[16] = 4u;              // less-or-equal
+    compare[17] = ConsoleFloatBits(0.25f);
+    compare[18] = ConsoleFloatBits(0.5f);
+    compare[19] = ConsoleFloatBits(0.75f);
+    compare[20] = ConsoleFloatBits(1.0f);
+    plan = plan_of(compare, sizeof(compare));
+    SX_CHECK(plan.decoded);
+    SX_CHECK_EQ(plan.desc.filter & 0x80u, 0x80u);
+    SX_CHECK_EQ(plan.desc.filter & 0x7Fu, 0x15u);
+    SX_CHECK_EQ(plan.desc.comparison_func, uint32_t{4});
+    SX_CHECK(std::fabs(plan.desc.border_color[0] - 0.25f) < 1e-6f);
+    SX_CHECK(std::fabs(plan.desc.border_color[1] - 0.5f) < 1e-6f);
+    SX_CHECK(std::fabs(plan.desc.border_color[2] - 0.75f) < 1e-6f);
+    SX_CHECK(std::fabs(plan.desc.border_color[3] - 1.0f) < 1e-6f);
+
+    // A NaN LOD or bias falls to zero, and without a mip filter the max LOD
+    // follows the min LOD.
+    uint32_t nan_lod[27] = {};
+    nan_lod[1] = nan_lod[2] = 2u;  // anisotropic
+    nan_lod[3] = 0u;               // point mips: max LOD follows min LOD
+    nan_lod[9] = 0x7FC00000u;      // quiet NaN min LOD
+    nan_lod[11] = 0x7FC00000u;     // quiet NaN bias
+    nan_lod[13] = 2u;
+    plan = plan_of(nan_lod, sizeof(nan_lod));
+    SX_CHECK(plan.decoded);
+    SX_CHECK_EQ(plan.desc.min_lod, 0.0f);
+    SX_CHECK_EQ(plan.desc.max_lod, 0.0f);
+    SX_CHECK_EQ(plan.desc.mip_lod_bias, 0.0f);
+
+    // A short block (under the 108 bytes of 27 dwords) and a null block fall
+    // back to the linear-wrap stand-in; exactly 108 bytes decodes.
+    const ConsoleSamplerSlotPlan short_plan = plan_of(aniso, 63u);
+    SX_CHECK(!short_plan.decoded);
+    SX_CHECK_EQ(short_plan.desc.filter, linear_wrap.filter);
+    SX_CHECK_EQ(short_plan.desc.max_lod, linear_wrap.max_lod);
+    SX_CHECK(!plan_of(nullptr, sizeof(aniso)).decoded);
+    SX_CHECK(plan_of(aniso, sizeof(aniso)).decoded);
+
+    // An out-of-domain enumerated field is an invalid block and falls back.
+    const auto invalid = [&](size_t index, uint32_t value) {
+        uint32_t bad[27] = {};
+        bad[1] = bad[2] = bad[6] = bad[7] = bad[8] = 1u;
+        bad[3] = 2u;
+        bad[index] = value;
+        SX_CHECK(!blackwall::gpu::ConsoleSamplerBlockValid(bad));
+        const ConsoleSamplerSlotPlan bad_plan = plan_of(bad, sizeof(bad));
+        SX_CHECK(!bad_plan.decoded);
+        SX_CHECK_EQ(bad_plan.desc.filter, linear_wrap.filter);
+    };
+    invalid(1u, 4u);
+    invalid(2u, 9u);
+    invalid(3u, 7u);
+    invalid(5u, 3u);
+    invalid(6u, 6u);
+    invalid(7u, 0xFFu);
+    invalid(8u, 9u);
+    invalid(16u, 9u);
+
+    // The static border colour enum nearest a decoded border colour.
+    HostSamplerDesc desc;
+    SX_CHECK_EQ(blackwall::gpu::StaticBorderColorOfHostSampler(desc), uint32_t{0});
+    desc.border_color[3] = 1.0f;
+    SX_CHECK_EQ(blackwall::gpu::StaticBorderColorOfHostSampler(desc), uint32_t{1});
+    desc.border_color[0] = desc.border_color[1] = desc.border_color[2] = 1.0f;
+    SX_CHECK_EQ(blackwall::gpu::StaticBorderColorOfHostSampler(desc), uint32_t{2});
+    return 0;
+}
+
 int RunGuestCallExceptionBoundaryProbe() {
     using blackwall::gdk::FormatContainedHostExceptionStatsField;
     using blackwall::gdk::kGuestCallFailureHresult;
@@ -912,10 +1373,36 @@ int RunGuestCallExceptionBoundaryProbe() {
     return 0;
 }
 
+// Issue #832: the pipeline-cache description path counters export, device free.
+// The reset zeroes every counter and a null stats pointer is refused.
+int RunPipelineCacheDescStatsProbe() {
+    SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(nullptr), -1);
+    BlackwallResetPipelineCacheDescStats();
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS stats{};
+    SX_CHECK_EQ(BlackwallGetPipelineCacheDescStats(&stats), 0);
+    SX_CHECK_EQ(stats.Seen, uint64_t{0});
+    SX_CHECK_EQ(stats.Created, uint64_t{0});
+    SX_CHECK_EQ(stats.Refused, uint64_t{0});
+    SX_CHECK_EQ(stats.DepthOnly, uint64_t{0});
+    SX_CHECK_EQ(stats.StructBlocks, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilRefused, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilCallFailed, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilPolicyRefused, uint64_t{0});
+    SX_CHECK_EQ(stats.DxilUnvalidated, uint64_t{0});
+    SX_CHECK_EQ(stats.SigUnderbound, uint64_t{0});
+    SX_CHECK_EQ(stats.SigCoverage, uint64_t{0});
+    return 0;
+}
+
 int main() {
     // Issue #830: the device-free guest-call exception boundary probe runs
     // before any device exists.
     if (RunGuestCallExceptionBoundaryProbe() != 0) return 1;
+    // Issue #832: the device-free pipeline-cache description counter probe.
+    if (RunPipelineCacheDescStatsProbe() != 0) return 1;
+    // Issue #833: the device-free console sampler slot plan and guard run
+    // before any device exists.
+    if (RunConsoleSamplerSlotDecodeDeviceFree() != 0) return 1;
 
     // 1. Direct PC D3D12 creation via D3D12XboxCreateDevice + root signature serialization
 #if defined(_WIN32)
@@ -1130,6 +1617,198 @@ int main() {
     SX_CHECK_EQ(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_blas), 0);
     SX_CHECK(D3D12XboxDestroyRaytracingAccelerationStructure(dev, dxr_blas) != 0);
 
+#if defined(_WIN32)
+    // Issue #832: the handle path accepts a graphics state with no pixel
+    // module as the standard depth-only shape, skips the pixel-stage lift and
+    // the VS-PS linkage repair, and still refuses a state with no vertex stage.
+    // A state with both stages keeps its existing shape and build.
+    {
+        // A pipeline book directory, armed before the first recorded handle
+        // state, so the depth-only state's book line is checked beside the
+        // two-stage one and both are driven through the offline warm-up and the
+        // in-run preload.
+        const std::filesystem::path book_dir =
+            std::filesystem::path(BLACKWALL_BINARY_DIR) /
+            ("bw-pr878-book-" + std::to_string(GetCurrentProcessId()));
+        std::error_code book_ec;
+        std::filesystem::remove_all(book_dir, book_ec);
+        SX_CHECK(std::filesystem::create_directories(book_dir, book_ec));
+        SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WARMUP", "0") == 0);
+        SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_BOOK", book_dir.string().c_str()) == 0);
+
+        const char* const vs_source =
+            "float4 main(uint id : SV_VertexID) : SV_Position {"
+            " return float4((float)id, 0.0f, 0.0f, 1.0f); }";
+        const char* const ps_source =
+            "float4 main(float4 p : SV_Position) : SV_Target0 {"
+            " return float4(1.0f, 0.0f, 0.0f, 1.0f); }";
+        ID3DBlob* vs_blob = nullptr;
+        ID3DBlob* ps_blob = nullptr;
+        ID3DBlob* errors = nullptr;
+        SX_CHECK(SUCCEEDED(D3DCompile(vs_source, std::strlen(vs_source), "bw_depth_vs.hlsl",
+                                      nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs_blob,
+                                      &errors)));
+        if (errors) {
+            errors->Release();
+            errors = nullptr;
+        }
+        SX_CHECK(vs_blob != nullptr);
+        SX_CHECK(SUCCEEDED(D3DCompile(ps_source, std::strlen(ps_source), "bw_depth_ps.hlsl",
+                                      nullptr, nullptr, "main", "ps_5_0", 0, 0, &ps_blob,
+                                      &errors)));
+        if (errors) {
+            errors->Release();
+            errors = nullptr;
+        }
+        SX_CHECK(ps_blob != nullptr);
+
+        D3D12XBOX_ROOT_SIGNATURE_DESC root_desc{};
+        uint64_t root = 0;
+        SX_CHECK_EQ(D3D12XboxCreateRootSignature(dev, &root_desc, &root), 0);
+
+        D3D12XBOX_GRAPHICS_PSO_DESC depth_only{};
+        depth_only.RootSignatureHandle = root;
+        depth_only.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+        depth_only.PS = {nullptr, 0};
+        depth_only.RtvFormat = 0;
+        uint64_t depth_only_pso = 0;
+        const int32_t depth_only_hr =
+            D3D12XboxCreateGraphicsPipelineState(dev, &depth_only, &depth_only_pso);
+        SX_CHECK_EQ(depth_only_hr, 0);
+        SX_CHECK(depth_only_pso != 0);
+        SX_CHECK_EQ(D3D12XboxDestroyPipelineState(dev, depth_only_pso), 0);
+
+        D3D12XBOX_GRAPHICS_PSO_DESC no_vertex{};
+        no_vertex.RootSignatureHandle = root;
+        no_vertex.VS = {nullptr, 0};
+        no_vertex.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+        uint64_t no_vertex_pso = 0;
+        SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(dev, &no_vertex, &no_vertex_pso), -1);
+        SX_CHECK_EQ(no_vertex_pso, uint64_t{0});
+
+        D3D12XBOX_GRAPHICS_PSO_DESC both{};
+        both.RootSignatureHandle = root;
+        both.VS = {vs_blob->GetBufferPointer(), vs_blob->GetBufferSize()};
+        both.PS = {ps_blob->GetBufferPointer(), ps_blob->GetBufferSize()};
+        both.RtvFormat = 28;
+        uint64_t both_pso = 0;
+        SX_CHECK_EQ(D3D12XboxCreateGraphicsPipelineState(dev, &both, &both_pso), 0);
+        SX_CHECK(both_pso != 0);
+        SX_CHECK_EQ(D3D12XboxDestroyPipelineState(dev, both_pso), 0);
+
+        // Issue #832 fix: the depth-only book record names no pixel shader with
+        // digest 0 and an empty blob name, writes no zero-byte blob and never
+        // records the empty-buffer hash; the two-stage record keeps both blobs.
+        const std::filesystem::path book_path =
+            book_dir / std::string(blackwall::gpu::kPipelineBookFileName);
+        const std::vector<blackwall::gpu::PipelineBookEntry> book =
+            blackwall::gpu::ReadPipelineBook(book_path.string());
+        SX_CHECK_EQ(book.size(), size_t{2});
+        const blackwall::gpu::PipelineBookEntry* depth_entry = nullptr;
+        const blackwall::gpu::PipelineBookEntry* both_entry = nullptr;
+        for (const blackwall::gpu::PipelineBookEntry& entry : book) {
+            if (entry.ps_digest == 0) {
+                depth_entry = &entry;
+            } else {
+                both_entry = &entry;
+            }
+        }
+        SX_CHECK(depth_entry != nullptr);
+        SX_CHECK(both_entry != nullptr);
+        SX_CHECK(depth_entry->vs_digest != 0);
+        SX_CHECK(!depth_entry->vs_blob.empty());
+        SX_CHECK(depth_entry->ps_digest == 0);
+        SX_CHECK(depth_entry->ps_blob.empty());
+        SX_CHECK(both_entry->vs_digest != 0);
+        SX_CHECK(!both_entry->vs_blob.empty());
+        SX_CHECK(both_entry->ps_digest != 0);
+        SX_CHECK(!both_entry->ps_blob.empty());
+        SX_CHECK(std::filesystem::exists(book_dir / depth_entry->vs_blob, book_ec));
+        SX_CHECK(std::filesystem::file_size(book_dir / depth_entry->vs_blob, book_ec) > 0);
+        SX_CHECK(std::filesystem::exists(book_dir / both_entry->vs_blob, book_ec));
+        SX_CHECK(std::filesystem::exists(book_dir / both_entry->ps_blob, book_ec));
+        SX_CHECK(std::filesystem::file_size(book_dir / both_entry->ps_blob, book_ec) > 0);
+        SX_CHECK(!std::filesystem::exists(
+            book_dir / blackwall::gpu::PipelineBookShaderBlobName(0xcbf29ce484222325ull),
+            book_ec));
+        {
+            std::ifstream in(book_path);
+            SX_CHECK(in.good());
+            const std::string text((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            SX_CHECK(text.find("cbf29ce484222325") == std::string::npos);
+            SX_CHECK(text.find("\"ps\":\"0000000000000000\"") != std::string::npos);
+            SX_CHECK(text.find("\"ps_blob\":\"\"") != std::string::npos);
+        }
+
+        // Offline warm-up over that book translates the vertex stage alone for
+        // the depth-only record (one shader) and both stages for the two-stage
+        // record (three shaders in all), fails nothing and marks no key bad.
+        {
+            blackwall::gpu::WarmupOptions options;
+            options.book_directory = book_dir.string();
+            options.workers = 1;
+            options.wait_ms = 5000;
+            const blackwall::gpu::WarmupSummary summary =
+                blackwall::gpu::WarmPipelineBook(options);
+            SX_CHECK_EQ(summary.report.entries, uint64_t{2});
+            SX_CHECK_EQ(summary.report.unique, uint64_t{2});
+            SX_CHECK_EQ(summary.report.warmed, uint64_t{2});
+            SX_CHECK_EQ(summary.report.failed, uint64_t{0});
+            SX_CHECK_EQ(summary.report.skipped_bad, uint64_t{0});
+            SX_CHECK_EQ(summary.shaders_translated, uint64_t{3});
+            blackwall::gpu::PipelineWorkerPool check_pool(
+                1, 5000, blackwall::gpu::kDefaultSlowPipelineMicros,
+                blackwall::gpu::kDefaultBadPipelineStrikes);
+            SX_CHECK(check_pool.LoadJournal(
+                (book_dir / std::string(blackwall::gpu::kPipelineJournalFileName)).string()));
+            SX_CHECK(!check_pool.IsBad(depth_entry->key));
+            SX_CHECK(!check_pool.IsBad(both_entry->key));
+        }
+
+        // In-run preload at device creation lifts the same book without a
+        // refusal, so the depth-only record preloads its vertex stage alone.
+        {
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WARMUP", "1") == 0);
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WAIT_MS", "5000") == 0);
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WORKERS", "2") == 0);
+            D3D12XBOX_CREATE_DEVICE_PARAMETERS preload_params{};
+            preload_params.Version = 1;
+            preload_params.PreferWarp = 1;
+            uint64_t preload_dev = 0;
+            SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&preload_params, &preload_dev), 0);
+            SX_CHECK(preload_dev != 0);
+            D3D12XBOX_PIPELINE_CACHE_STATS preload_stats{};
+            bool preload_done = false;
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            while (std::chrono::steady_clock::now() < deadline) {
+                SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(preload_dev, &preload_stats), 0);
+                if ((preload_stats.PsoPreloadSubmitted > 0 &&
+                     preload_stats.PsoPreloaded >= preload_stats.PsoPreloadSubmitted) ||
+                    preload_stats.PsoPreloadDeferred > 0 ||
+                    preload_stats.PsoPreloadCancelled > 0) {
+                    preload_done = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            SX_CHECK(preload_done);
+            SX_CHECK_EQ(preload_stats.PsoPreloadEntries, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloadAdmitted, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloadSubmitted, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloaded, uint64_t{2});
+            SX_CHECK_EQ(preload_stats.PsoPreloadRefused, uint64_t{0});
+            SX_CHECK_EQ(D3D12XboxDestroyDevice(preload_dev), 0);
+            SX_CHECK(_putenv_s("BLACKWALL_PIPELINE_WARMUP", "0") == 0);
+        }
+
+        SX_CHECK_EQ(D3D12XboxDestroyRootSignature(dev, root), 0);
+        vs_blob->Release();
+        ps_blob->Release();
+    }
+#endif
+
     SX_CHECK_EQ(D3D12XboxDestroyDevice(dev), 0);
 
     // 4. XboxBvhBuilder.dll extended APIs (prebuild, build, update, stats, single-ray trace)
@@ -1202,6 +1881,7 @@ int main() {
     }
 
 #if defined(_WIN32)
+    if (RunConsoleSamplerCoverageStandIn() != 0) return 1;
     if (RunComVtableParity() != 0) return 1;
 
     // F43: the out-of-line command-list header, first as a contract and then on

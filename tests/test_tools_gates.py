@@ -10,6 +10,7 @@ import fnmatch
 import json
 import os
 import pathlib
+import platform
 import posixpath
 import re
 import shutil
@@ -1718,10 +1719,12 @@ class TestFrameLogCiBaseline(unittest.TestCase):
             "--candidate frame-log-probe.log",
             "--max-period-p95-delta-us",
             "--max-hitch-delta",
+            "--max-gpu-p95-delta-us 20000",
             "--json frame-log-report.json",
             "--quiet",
             "BLACKWALL_FRAME_LOG: \"1\"",
             "BLACKWALL_FRAME_LOG_PATH",
+            "BLACKWALL_FRAME_LOG_GPU_US: \"1\"",
             "upload-artifact",
             "name: frame-log-report",
             "windows-latest",
@@ -1736,6 +1739,16 @@ class TestFrameLogCiBaseline(unittest.TestCase):
         frames = int(match.group(1))
         _, session = self._parse_baseline(self._baseline_text())
         self.assertEqual(session["frames"], frames)
+        # Issue #855: the GPU p95 budget sits on the same gate step and the boot
+        # step arms the GPU timestamp switch, so the candidate is a v3 log with
+        # the GPU path on. The baseline records no gpu_us, so the gate reports
+        # the GPU row as not compared with a named reason until one does.
+        self.assertIn("--max-gpu-p95-delta-us 20000", block)
+        probe_step = block.index("Boot the probe with the frame log armed")
+        gate_step = block.index("Gate the frame log against the baseline")
+        self.assertLess(probe_step, gate_step)
+        self.assertIn("BLACKWALL_FRAME_LOG_GPU_US: \"1\"",
+                      block[probe_step:gate_step])
 
 
 class TestSanitizerCiLane(unittest.TestCase):
@@ -1860,6 +1873,37 @@ class TestSanitizerCiLane(unittest.TestCase):
         self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
 
 
+SCHEMAS_DOC = os.path.join(REPO_ROOT, "docs", "SCHEMAS.md")
+
+
+def doctor_schema_members():
+    """Reads the blackwall.doctor/1 Windows member table from docs/SCHEMAS.md."""
+    with open(SCHEMAS_DOC, encoding="utf-8") as handle:
+        text = handle.read()
+    section = text.split("## 1. `blackwall.doctor/1`", 1)[1]
+    section = section.split("### Non-Windows output", 1)[0]
+    rows = {}
+    for line in section.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or cells[1] != "object":
+            continue
+        rows[cells[0].strip("`")] = tuple(re.findall(r"`([^`]+)`", cells[2]))
+    return rows
+
+
+def minimal_doctor_document():
+    document = {"schema": preflight_doctor.DOCTOR_SCHEMA}
+    for section, members in preflight_doctor.DOCTOR_SECTION_MEMBERS.items():
+        document[section] = {
+            member: ([] if member in ("warnings", "errors") else False)
+            for member in members
+        }
+    document["summary"] = {"overall_pass": True, "has_warnings": False, "has_errors": False}
+    return document
+
+
 class TestPreflightDoctor(unittest.TestCase):
     def test_instantiation(self):
         doctor = preflight_doctor.PreflightDoctor()
@@ -1875,12 +1919,99 @@ class TestPreflightDoctor(unittest.TestCase):
             text=True,
         )
         report = json.loads(result.stdout)
-        self.assertIn("gpu", report)
-        self.assertIn("agility_sdk", report)
-        self.assertIn("os_memory", report)
-        self.assertIn("tdr", report)
-        self.assertIn("summary", report)
-        self.assertIsInstance(report["summary"], dict)
+        self.assertEqual(next(iter(report)), "schema")
+        self.assertEqual(report["schema"], preflight_doctor.DOCTOR_SCHEMA)
+        if platform.system() == "Windows":
+            self.assertEqual(
+                list(report),
+                ["schema", "gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+            )
+            self.assertIsInstance(report["summary"], dict)
+            self.assertIsInstance(report["summary"]["has_warnings"], bool)
+            self.assertIsInstance(report["summary"]["has_errors"], bool)
+        else:
+            self.assertEqual(list(report), ["schema", "error"])
+            self.assertEqual(report["error"], preflight_doctor.DOCTOR_NON_WINDOWS_ERROR)
+
+    def test_schema_members_match_native_doctor_schema(self):
+        expected = doctor_schema_members()
+        self.assertEqual(
+            list(expected),
+            ["gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+        )
+        doctor = preflight_doctor.PreflightDoctor()
+        doctor.collect_sections()
+        document = doctor.build_report_document()
+        self.assertEqual(
+            list(document),
+            ["schema", "gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+        )
+        for section, members in expected.items():
+            self.assertEqual(tuple(document[section]), members, section)
+        self.assertIsInstance(document["summary"]["overall_pass"], bool)
+        self.assertIsInstance(document["summary"]["has_warnings"], bool)
+        self.assertIsInstance(document["summary"]["has_errors"], bool)
+        self.assertIs(preflight_doctor.validate_doctor_report(document), document)
+
+    def test_unknown_schema_tag_is_refused_with_named_error(self):
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.parse_doctor_report_json(json.dumps({"schema": "blackwall.doctor/99"}))
+        message = str(ctx.exception)
+        self.assertIn("doctor report refused", message)
+        self.assertIn("unknown schema tag", message)
+        self.assertIn("blackwall.doctor/99", message)
+
+    def test_missing_schema_tag_is_refused(self):
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.parse_doctor_report_json(json.dumps({"gpu": {}}))
+        self.assertIn("unknown schema tag missing", str(ctx.exception))
+
+    def test_missing_section_member_is_refused(self):
+        document = minimal_doctor_document()
+        del document["gpu"]["adapter_description"]
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.validate_doctor_report(document)
+        self.assertIn("section gpu is missing members adapter_description", str(ctx.exception))
+
+    def test_failed_feature_probe_records_named_error(self):
+        errors = []
+        self.assertFalse(
+            preflight_doctor.interpret_probe_result(0x80004005, "D3D12_FEATURE_SHADER_MODEL", errors)
+        )
+        self.assertEqual(
+            errors,
+            ["CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL) failed: HRESULT 0x80004005"],
+        )
+        self.assertTrue(
+            preflight_doctor.interpret_probe_result(0, "D3D12_FEATURE_SHADER_MODEL", errors)
+        )
+        self.assertEqual(len(errors), 1)
+
+    def test_native_json_cli_refuses_unknown_schema_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "report.json", json.dumps({"schema": "blackwall.doctor/99"}))
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "preflight_doctor.py"),
+                 "--native-json", path, "--json"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, preflight_doctor.DOCTOR_REFUSED_EXIT)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown schema tag", result.stderr)
+
+    def test_native_json_cli_accepts_valid_report(self):
+        document = minimal_doctor_document()
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "report.json", json.dumps(document))
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "preflight_doctor.py"),
+                 "--native-json", path, "--json"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), document)
 
     def test_format_bytes(self):
         self.assertEqual(preflight_doctor.format_bytes(0), "0.00 B")
@@ -1905,6 +2036,84 @@ class TestPreflightDoctor(unittest.TestCase):
         self.assertEqual(preflight_doctor.mesh_shader_tier_name(1), "tier 1")
         self.assertEqual(preflight_doctor.mesh_shader_tier_name(2), "tier 2")
         self.assertEqual(preflight_doctor.mesh_shader_tier_name(5), "unknown (5)")
+
+
+class TestConformanceFindingsBaseline(unittest.TestCase):
+    """Issue #857: the checked-in conformance findings fixture contract."""
+
+    FIXTURES = (
+        "baseline.json",
+        "run-known.json",
+        "run-new-finding.json",
+        "run-fixed.json",
+        "run-other-adapter.json",
+    )
+    OUTCOMES = ("pass", "skip", "finding", "fail")
+
+    def load(self, name):
+        path = os.path.join(REPO_ROOT, "tests", "fixtures", "conformance", name)
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_every_fixture_is_generic_and_follows_the_schema(self):
+        for name in self.FIXTURES:
+            doc = self.load(name)
+            self.assertEqual(list(doc.keys()), ["schema", "adapters"], name)
+            self.assertEqual(doc["schema"], "blackwall.conformance-findings/1", name)
+            self.assertIsInstance(doc["adapters"], list, name)
+            self.assertGreaterEqual(len(doc["adapters"]), 1, name)
+            for adapter in doc["adapters"]:
+                self.assertEqual(
+                    list(adapter.keys()),
+                    ["vendor", "device_family_class", "driver_version_class", "cases"],
+                    name,
+                )
+                self.assertRegex(adapter["vendor"], r"^0x[0-9a-f]{4}$", name)
+                self.assertTrue(adapter["device_family_class"], name)
+                self.assertRegex(
+                    adapter["driver_version_class"], r"^(n/a|[0-9]+\.[0-9]+)$", name
+                )
+                self.assertIsInstance(adapter["cases"], list, name)
+                for case in adapter["cases"]:
+                    self.assertEqual(list(case.keys()), ["case", "outcome"], name)
+                    self.assertIn(case["outcome"], self.OUTCOMES, name)
+            text = json.dumps(doc)
+            self.assertNotIn("title", text.lower(), name)
+            self.assertNotIn("rva", text.lower(), name)
+
+    def test_baseline_records_the_development_host_class_and_findings(self):
+        doc = self.load("baseline.json")
+        self.assertEqual(len(doc["adapters"]), 2)
+        adapter = doc["adapters"][0]
+        self.assertEqual(
+            (
+                adapter["vendor"],
+                adapter["device_family_class"],
+                adapter["driver_version_class"],
+            ),
+            ("0x1002", "RDNA 2", "32.0"),
+        )
+        outcomes = {case["case"]: case["outcome"] for case in adapter["cases"]}
+        self.assertEqual(
+            sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
+            [
+                "cfg_divergence",
+                "global_atomic",
+                "lds_atomics",
+                "trig_preop_f64",
+                "wave_reduce_u32",
+            ],
+        )
+        self.assertEqual(outcomes["descriptor_table"], "skip")
+        self.assertNotIn("fail", outcomes.values())
+        warp = doc["adapters"][1]
+        self.assertEqual(
+            (warp["vendor"], warp["device_family_class"], warp["driver_version_class"]),
+            ("0x1414", "warp", "10.0"),
+        )
+        self.assertEqual(
+            sorted({case["outcome"] for case in warp["cases"]}), ["skip"]
+        )
 
 
 if __name__ == "__main__":

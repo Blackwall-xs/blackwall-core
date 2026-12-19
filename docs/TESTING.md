@@ -95,8 +95,8 @@ line `[blackwall-skip] test=<name> reason=<reason>`. Every target that can
 skip sets `SKIP_RETURN_CODE 77` in `CMakeLists.txt` (`test_bcpack_gpu`,
 `test_f70_validation_matrix`, `test_f70_torture_harness`,
 `test_rdna2_gpu_conformance`, `test_d3d12_pipeline_library`,
-`test_d3d12_xs_linkage`), so `ctest` lists it as Skipped, not Passed, and the
-suite still exits 0. A skipped part inside a test whose live half ran is
+`test_d3d12_xs_linkage`, `test_golden_frame_corpus`), so `ctest` lists it as
+Skipped, not Passed, and the suite still exits 0. A skipped part inside a test whose live half ran is
 recorded with `[blackwall-skip-part] ...` and closed with
 `[blackwall-skip-summary] test=... ran=N skipped=M`. `test_skip_contract`
 (`win32;cpu`) pins the line format and the exit code path. On the default
@@ -109,6 +109,11 @@ mismatch on the Radeon RX 6750 XT bring-up host, reproduced on the pre-change
 control. `python tools/generate_status.py --build-dir build` counts the skipped
 targets from the `[blackwall-skip]` line, and the tracker states the skip
 figure beside the baseline (`CTest skips on the default run (WARP preferred)`).
+`test_golden_frame_corpus` (`win32;gpu`) renders the two synthetic golden scenes
+on the default software-raster adapter and compares them with the committed
+manifest and fixtures; on a host with no D3D12 adapter it reports the skip line
+and exits 77. The corpus, the comparator and the regeneration command are in
+[FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md) section 8.
 
 ### The CTest skip budget and evidence (issue #858)
 
@@ -245,7 +250,7 @@ pull request:
 
 | Job | Runner | What it runs |
 | :--- | :--- | :--- |
-| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G7, including the G4 registered-target count, the label audit and the G7 wording and switch reader-site check) and the Python unit tests, including `tests/test_test_labels.py`. |
+| `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G7, including the G4 registered-target count, the label audit and the G7 wording and switch reader-site check) and the Python unit tests, including `tests/test_test_labels.py` and the golden corpus comparator test `tests/test_frame_diff.py`. |
 | `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu` with JUnit XML, the `tools/check_ctest_skips.py` skip budget and duration summary uploaded as `windows-ctest-evidence` even on failure, and the opt-in `ctest_repeat_sweep` repeat of the `cpu` set (issue #858). |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
 | `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
