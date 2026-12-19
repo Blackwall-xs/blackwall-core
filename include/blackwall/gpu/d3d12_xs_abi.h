@@ -503,6 +503,27 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     uint64_t GpuUploadFlushes;
     uint64_t GpuUploadFlushRanges;
     uint64_t GpuUploadFlushBytes;
+    // Issue #765: the small shadow staging buffers carved from the placed
+    // shadow slab allocator and the packed readback staging ranges carved from
+    // the streamed buffer range pool, behind the class B switch
+    // BLACKWALL_SHADOW_SLAB_ALLOCATOR. `ShadowSlabCarves` and
+    // `StreamedRangeCarves` are the requests served from a slab; `*Fallbacks`
+    // are the requests that kept the per-buffer committed path (oversized,
+    // refused or slab exhausted); `*SlabBytes` is the bytes the live slabs
+    // hold; `*Slabs` is the live slab count; `*SlabCreates` and
+    // `*SlabReleases` count slabs created and freed once at teardown.
+    uint64_t ShadowSlabCarves;
+    uint64_t ShadowSlabFallbacks;
+    uint64_t ShadowSlabBytes;
+    uint64_t ShadowSlabs;
+    uint64_t ShadowSlabCreates;
+    uint64_t ShadowSlabReleases;
+    uint64_t StreamedRangeCarves;
+    uint64_t StreamedRangeFallbacks;
+    uint64_t StreamedRangeSlabBytes;
+    uint64_t StreamedRangeSlabs;
+    uint64_t StreamedRangeSlabCreates;
+    uint64_t StreamedRangeSlabReleases;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
@@ -581,6 +602,15 @@ typedef struct D3D12XBOX_HEAP_PLACEMENT_STATS {
     uint64_t GpuVaSpecHits;
     uint64_t GpuVaSpecPreps;
     uint64_t GpuVaBackfills;
+    // Issue #765: the placed shadow slab allocator and streamed range pool
+    // counters mirrored onto the memory stats line: slab carves, per-buffer
+    // fallbacks and slab bytes for both paths.
+    uint64_t ShadowSlabCarves;
+    uint64_t ShadowSlabFallbacks;
+    uint64_t ShadowSlabBytes;
+    uint64_t StreamedRangeCarves;
+    uint64_t StreamedRangeFallbacks;
+    uint64_t StreamedRangeSlabBytes;
     // Issue #767: the placed-resource path over an opened XMem heap. A resource
     // placed over the opened heap is counted once it succeeds, a refusal on
     // that path is counted when it happens, and a fallback to the existing

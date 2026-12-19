@@ -807,6 +807,10 @@ void LegInputEvidence(const std::filesystem::path& package_dir, const std::files
     record += text;
     record +=
         ",\"audio\":{\"present\":true},"
+        "\"save\":{\"schema\":\"blackwall.save-evidence/1\","
+        "\"key\":\"save-0123456789abcdef\",\"present\":true,\"write_count\":1,"
+        "\"readback_count\":1,\"bytes_written\":64,\"sequence\":4,"
+        "\"readback_ok\":true,\"restart_ok\":true},"
         "\"memory\":{\"measured\":true,\"peak_commit_bytes\":1000,\"budget_bytes\":2000}}";
     const blackwall::bench::PlayabilityVerdict verdict =
         blackwall::bench::VerifyPlayabilityEvidence(record);
