@@ -18,6 +18,10 @@ on:
         description: "Run the hardware Vulkan lane on a self-hosted Linux Vulkan runner"
         type: boolean
         default: false
+      ctest_repeat_sweep:
+        description: "Run the repeat-run flake sweep of the Windows cpu CTest label set"
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -62,15 +66,72 @@ jobs:
       - name: Build
         run: cmake --build build
 
-      # bash runs the block with -e, so a failing first ctest line fails the step;
-      # the Windows default PowerShell shell only reports the last command's code.
       # The two label sets are complementary by the G6 label contract: cpu is
-      # the audited no-GPU set and gpu is every remaining target.
+      # the audited no-GPU set and gpu is every remaining target. Issue #858:
+      # each call writes JUnit XML, and its LastTest.log is kept for the skip
+      # budget and duration evidence. Both sets run even when the first fails;
+      # the step still fails with the first non-zero status.
       - name: Run CTest
+        id: ctest
         shell: bash
         run: |
-          ctest --test-dir build -L cpu --output-on-failure
-          ctest --test-dir build -L gpu --output-on-failure
+          status=0
+          ctest --test-dir build -L cpu --output-on-failure --output-junit ctest-cpu.xml || status=$?
+          test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-cpu.log
+          ctest --test-dir build -L gpu --output-on-failure --output-junit ctest-gpu.xml || status=$?
+          test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-gpu.log
+          exit "$status"
+
+      # Issue #858: compare the skip markers of both sets against the documented
+      # expected map, write the skip report and the per-test duration summary,
+      # and print the slowest tests. Runs even when CTest failed, so a failure
+      # still leaves its skip and duration evidence.
+      - name: Check the CTest skip budget and write duration evidence
+        if: always() && steps.ctest.outcome != 'skipped'
+        shell: bash
+        run: |
+          python tools/check_ctest_skips.py \
+            --log ctest-cpu.log --log ctest-gpu.log \
+            --report ctest-skip-report.json \
+            --durations ctest-durations.json
+
+      # Issue #858: opt-in flake sweep. Skipped unless a maintainer dispatches
+      # the workflow with ctest_repeat_sweep=true.
+      - name: Repeat the cpu label set to sweep for flakes
+        if: github.event_name == 'workflow_dispatch' && inputs.ctest_repeat_sweep
+        shell: bash
+        run: |
+          set -e
+          for run in 1 2 3 4 5; do
+            ctest --test-dir build -L cpu --output-on-failure \
+              --output-junit "ctest-cpu-repeat-${run}.xml"
+            cp build/Testing/Temporary/LastTest.log "ctest-cpu-repeat-${run}.log"
+            python tools/check_ctest_skips.py --partial \
+              --log "ctest-cpu-repeat-${run}.log" \
+              --report "ctest-repeat-skip-report-${run}.json" \
+              --durations "ctest-repeat-durations-${run}.json" \
+              --duration-baseline ctest-durations.json
+          done
+
+      # Kept even when CTest or the skip budget fails: the XML, logs and JSON
+      # reports are what explain the failure.
+      - name: Keep the CTest evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ctest-evidence
+          path: |
+            ctest-cpu.xml
+            ctest-gpu.xml
+            ctest-cpu.log
+            ctest-gpu.log
+            ctest-skip-report.json
+            ctest-durations.json
+            ctest-cpu-repeat-*.xml
+            ctest-cpu-repeat-*.log
+            ctest-repeat-skip-report-*.json
+            ctest-repeat-durations-*.json
+          if-no-files-found: warn
 
       # Issue #652: arm the frame log on the synthetic probe through the default
       # interactive boot path under WARP for a fixed 120 frames, then gate the

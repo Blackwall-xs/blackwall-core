@@ -20,6 +20,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 sys.path.insert(0, TOOLS_DIR)
 
+import check_ctest_skips  # noqa: E402
 import check_gates  # noqa: E402
 import generate_status  # noqa: E402
 import preflight_doctor  # noqa: E402
@@ -393,6 +394,228 @@ class TestSkipContract(unittest.TestCase):
         self.assertIn(
             'set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")', text
         )
+
+
+class TestCtestSkipBudget(unittest.TestCase):
+    """Issue #858: the Windows CTest skip budget and duration evidence."""
+
+    MATCHING = (
+        (
+            "test_bcpack_gpu",
+            "[blackwall-skip] test=test_bcpack_gpu reason=software adapter (WARP): "
+            "BC decode and untile parity need a real hardware adapter",
+            4.0,
+        ),
+        (
+            "test_d3d12_pipeline_library",
+            "[blackwall-skip] test=test_d3d12_pipeline_library reason=the lifted COM "
+            "state creation needs a 32-lane wave this device does not answer",
+            8.0,
+        ),
+        ("test_pass", "[test_pass] ok", 0.5),
+    )
+
+    @staticmethod
+    def _log(blocks):
+        lines = ["Start testing: today", "-" * 58]
+        total = len(blocks)
+        for index, (name, output, seconds) in enumerate(blocks, start=1):
+            lines += [
+                "%d/%d Testing: %s" % (index, total, name),
+                "%d/%d Test: %s" % (index, total, name),
+                "Output:",
+                "-" * 58,
+                output,
+                "<end of output>",
+                "Test Passed.",
+                '"%s" time elapsed: %.2f sec' % (name, seconds),
+                "-" * 58,
+            ]
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    def test_matching_skip_set_passes_and_writes_report(self):
+        report, summary = check_ctest_skips.check(
+            [("ctest.log", self._log(self.MATCHING))]
+        )
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(
+            [entry["test"] for entry in report["skips"]],
+            ["test_bcpack_gpu", "test_d3d12_pipeline_library"],
+        )
+        self.assertEqual(summary["count"], 3)
+        self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
+        with tempfile.TemporaryDirectory() as directory:
+            log = make_file(directory, "ctest.log", self._log(self.MATCHING))
+            report_path = os.path.join(directory, "skip-report.json")
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "check_ctest_skips.py"),
+                 "--log", log, "--report", report_path],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("ctest skips: PASS", result.stdout)
+            with open(report_path, "r", encoding="utf-8") as handle:
+                written = json.load(handle)
+        self.assertEqual(written["verdict"], "pass")
+        self.assertEqual(len(written["skips"]), 2)
+
+    def test_unexpected_skip_fails_with_test_name_and_reason(self):
+        blocks = self.MATCHING + (
+            ("test_new_skip",
+             "[blackwall-skip] test=test_new_skip reason=no adapter arrived", 1.0),
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            report["unexpected"],
+            [{"test": "test_new_skip", "reason": "no adapter arrived"}],
+        )
+        failure = [f for f in report["failures"] if "unexpected skip" in f][0]
+        self.assertIn("test_new_skip", failure)
+        self.assertIn("no adapter arrived", failure)
+
+    def test_removed_known_skip_fails(self):
+        blocks = self.MATCHING[:1] + self.MATCHING[2:]
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            [entry["test"] for entry in report["missing"]],
+            ["test_d3d12_pipeline_library"],
+        )
+        self.assertTrue(
+            any("missing known skip: test_d3d12_pipeline_library" in f
+                for f in report["failures"])
+        )
+
+    def test_malformed_or_empty_log_fails_rather_than_passing(self):
+        for name, text, fragment in (
+            ("empty.log", "", "log is empty"),
+            ("blank.log", " \n\t\n", "log is empty"),
+            ("garbage.log", "not a ctest log\n", "malformed CTest log"),
+            ("missing.log", None, "log file missing or unreadable"),
+            ("bad_marker.log",
+             self._log((("test_pass", "[blackwall-skip] test=test_pass", 1.0),)),
+             "malformed skip marker"),
+            ("bad_summary.log",
+             self._log((("test_pass",
+                         "[blackwall-skip-summary] test=test_pass ran=x skipped=1",
+                         1.0),)),
+             "malformed skip summary"),
+        ):
+            with self.subTest(name=name):
+                report, _ = check_ctest_skips.check([(name, text)])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertTrue(
+                    any(fragment in f for f in report["failures"]),
+                    report["failures"],
+                )
+
+    def test_changed_skip_reason_fails_and_partial_allows_missing_expected(self):
+        blocks = (
+            ("test_bcpack_gpu",
+             "[blackwall-skip] test=test_bcpack_gpu reason=no D3D12 device for the "
+             "compute decoders", 4.0),
+            self.MATCHING[1],
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            [entry["test"] for entry in report["reason_mismatches"]],
+            ["test_bcpack_gpu"],
+        )
+        cpu_only = (("test_pass", "[test_pass] ok", 0.5),)
+        partial, _ = check_ctest_skips.check(
+            [("cpu.log", self._log(cpu_only))], partial=True
+        )
+        self.assertEqual(partial["verdict"], "pass")
+        self.assertEqual(len(partial["missing"]), 2)
+        unexpected = cpu_only + (
+            ("test_extra",
+             "[blackwall-skip] test=test_extra reason=unexpected on cpu", 1.0),
+        )
+        failed, _ = check_ctest_skips.check(
+            [("cpu.log", self._log(unexpected))], partial=True
+        )
+        self.assertEqual(failed["verdict"], "fail")
+
+    def test_duration_summary_prints_slowest_and_flags_factor(self):
+        baseline = {"test_pass": 0.5, "test_d3d12_pipeline_library": 1.0}
+        report, summary = check_ctest_skips.check(
+            [("ctest.log", self._log(self.MATCHING))],
+            baseline=baseline, baseline_name="baseline.json",
+            factor=3.0, floor=5.0,
+        )
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
+        self.assertEqual(
+            [(entry["test"], entry["ratio"]) for entry in summary["regressions"]],
+            [("test_d3d12_pipeline_library", 8.0)],
+        )
+        text = check_ctest_skips.format_report(report, summary)
+        self.assertIn("duration flag: test_d3d12_pipeline_library", text)
+        self.assertIn("slowest", text)
+
+    def test_live_tree_registers_the_expected_skips_and_ci_keeps_evidence(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r",
+                  encoding="utf-8") as handle:
+            cmake = handle.read()
+        match = re.search(
+            r"set_tests_properties\(([^)]*?)PROPERTIES\s+SKIP_RETURN_CODE\s+77\s*\)",
+            cmake, re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        registered = match.group(1).split()
+        for name in check_ctest_skips.EXPECTED_SKIPS:
+            self.assertIn(name, registered)
+        block = self._workflow_block("build-and-test")
+        for needle in (
+            "--output-junit ctest-cpu.xml",
+            "--output-junit ctest-gpu.xml",
+            "--report ctest-skip-report.json",
+            "--durations ctest-durations.json",
+            "name: windows-ctest-evidence",
+            "if: always()",
+            "ctest-cpu.xml",
+            "ctest-gpu.xml",
+            "ctest-skip-report.json",
+            "ctest-durations.json",
+            "inputs.ctest_repeat_sweep",
+            "--partial",
+            "ctest-durations.json",
+        ):
+            self.assertIn(needle, block)
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertIn("ctest_repeat_sweep:", workflow)
+        self.assertIn("default: false", workflow)
+        with open(os.path.join(REPO_ROOT, "docs", "TESTING.md"), "r",
+                  encoding="utf-8") as handle:
+            testing = handle.read()
+        for needle in (
+            "tools/check_ctest_skips.py",
+            "test_bcpack_gpu",
+            "test_d3d12_pipeline_library",
+            "windows-ctest-evidence",
+            "ctest_repeat_sweep",
+            "software adapter (WARP)",
+            "32-lane wave",
+        ):
+            self.assertIn(needle, testing)
 
 
 class TestGateG4RegisteredTargets(unittest.TestCase):
