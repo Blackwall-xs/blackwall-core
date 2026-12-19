@@ -999,12 +999,15 @@ typedef enum D3D12XBOX_VTABLE_INTERFACE_KIND {
     D3D12XBOX_VTABLE_INTERFACE_DEVICE = 0,
     D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE = 1,
     D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST = 2,
-    D3D12XBOX_VTABLE_INTERFACE_COUNT = 3
+    // Issue #844: the other proxy tables that carry a written slot map.
+    D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST = 3,
+    D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE = 4,
+    D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY = 5,
+    D3D12XBOX_VTABLE_INTERFACE_COUNT = 6
 } D3D12XBOX_VTABLE_INTERFACE_KIND;
 
-// The widest vtable any of the three proxies carries: the device's is 136 and
-// the later command list's is 150, so the telemetry counts a probe on any
-// slot of either.
+// The widest vtable any of the mapped proxies carries: the later command
+// list's is 150, so the telemetry counts a probe on any slot of them.
 #define D3D12XBOX_VTABLE_SLOT_LIMIT 160u
 
 // One slot that was probed and the number of times it was. `LastSequence` is the
@@ -1027,8 +1030,10 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotTelemetry(
 BLACKWALL_D3D12_API int32_t D3D12XboxResetVtableSlotTelemetry(void);
 
 // Issue #635: the written slot map of the device and graphics command-list
-// vtables. Every slot is either wired to a named method or an intentional probe
-// that answers E_NOTIMPL and is counted in the telemetry above.
+// vtables. Issue #844 extends it to the DMA command-list table, the IDXGI
+// device proxy and the pipeline-library proxy. Every slot is either wired to a
+// named method or an intentional probe that answers E_NOTIMPL and is counted in
+// the telemetry above.
 typedef enum D3D12XBOX_VTABLE_SLOT_STATE {
     D3D12XBOX_VTABLE_SLOT_STATE_WIRED = 0,
     D3D12XBOX_VTABLE_SLOT_STATE_PROBE = 1
@@ -1042,12 +1047,13 @@ typedef struct D3D12XBOX_VTABLE_SLOT_MAP_ENTRY {
     char Name[D3D12XBOX_VTABLE_SLOT_NAME_MAX];  // the method name, or "probe"
 } D3D12XBOX_VTABLE_SLOT_MAP_ENTRY;
 
-// Answers the written slot map of `interface_kind` (D3D12XBOX_VTABLE_INTERFACE_DEVICE
-// or D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) in slot order. `out_count`
-// is the whole table's slot count whether or not every entry fits in `capacity`.
-// A null `out_entries` asks only for the count. Returns -1 when the map and the
-// built table disagree (a slot was added without a name or an explicit probe
-// entry), -2 when the interface kind has no map, and 0 on success.
+// Answers the written slot map of `interface_kind` (device, graphics command
+// list, DMA command list, DXGI device or pipeline library) in slot order.
+// `out_count` is the whole table's slot count whether or not every entry fits in
+// `capacity`. A null `out_entries` asks only for the count. Returns -1 when the
+// map and the built table disagree (a slot was added without a name or an
+// explicit probe entry), -2 when the interface kind has no map, and 0 on
+// success.
 BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotMap(
     uint32_t interface_kind,
     D3D12XBOX_VTABLE_SLOT_MAP_ENTRY* out_entries,
@@ -1307,6 +1313,22 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoPreloadStopReason;
     uint64_t LiftCacheHits;
     uint64_t LiftCacheMisses;
+    // Issue #577: the per-state blob cache's asynchronous writer and read-ahead
+    // prefetch. `PsoBlobPending` and `PsoBlobPendingBytes` are the stores queued
+    // for the writer or being written at this moment, `PsoBlobDropped` the
+    // stores the pending-bytes cap refused; `PsoPrefetchHits` and
+    // `PsoPrefetchMisses` are the loads the read-ahead buffer answered and the
+    // loads it did not hold while it was armed, `PsoPrefetchedBytes` the blob
+    // payload bytes it read ahead and validated, and `PsoPrefetchRefused` the
+    // recorded entries refused by their size, digest or header version check.
+    // All zero while the two switches are off.
+    uint64_t PsoBlobPending;
+    uint64_t PsoBlobPendingBytes;
+    uint64_t PsoBlobDropped;
+    uint64_t PsoPrefetchHits;
+    uint64_t PsoPrefetchMisses;
+    uint64_t PsoPrefetchedBytes;
+    uint64_t PsoPrefetchRefused;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -1420,6 +1442,19 @@ BLACKWALL_D3D12_API int32_t D3D12XboxInspectConsoleSampler(
     int32_t aniso_point_mip,
     D3D12XBOX_CONSOLE_SAMPLER_INFO* out_info);
 
+// Issue #833: what the device sampler-create slot did with console sampler
+// blocks while BLACKWALL_CONSOLE_SAMPLER_DECODE is armed: blocks decoded into
+// a host sampler and blocks refused by the readable-length or domain guard
+// and staged as the linear-wrap stand-in. Both stay zero while the switch is
+// off. Process wide, cumulative since process start.
+typedef struct D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS {
+    uint64_t Decoded;
+    uint64_t Fallback;
+} D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetConsoleSamplerSlotStats(
+    D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS* out_stats);
+
 // Writes the view a console descriptor names into `heap_handle` at
 // `descriptor_index`. `dxgi_format` is the host format the caller resolved
 // for the resource the descriptor names (0 for a buffer view that is
@@ -1442,6 +1477,35 @@ BLACKWALL_D3D12_API int32_t D3D12XboxWriteConsoleSampler(
     uint32_t descriptor_index,
     const uint32_t words[27],
     int32_t aniso_point_mip);
+
+// Issue #833 test harness probe (NOT retail Xbox ABI): the static samplers of
+// the runtime-coverage twin built for a guest root-signature blob under the
+// live BLACKWALL_CONSOLE_SAMPLER_DECODE state and the remembered console sampler
+// description. It serializes the twin exactly as the twin builder does and
+// reads the samplers back out of the serialized form, so a test can assert the
+// appended static samplers device free. Writes up to `capacity` samplers
+// starting at the first one and answers the twin's total static sampler count,
+// or -1 on a host without D3D12 or a blob the twin refuses.
+typedef struct D3D12XBOX_RUNTIME_COVERAGE_SAMPLER {
+    uint32_t Filter;
+    uint32_t AddressU;
+    uint32_t AddressV;
+    uint32_t AddressW;
+    float MipLodBias;
+    uint32_t MaxAnisotropy;
+    uint32_t ComparisonFunc;
+    uint32_t BorderColor;  // D3D12_STATIC_BORDER_COLOR
+    float MinLod;
+    float MaxLod;
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t ShaderVisibility;
+} D3D12XBOX_RUNTIME_COVERAGE_SAMPLER;
+BLACKWALL_D3D12_API int32_t BlackwallGetRuntimeCoverageStaticSamplers(
+    const void* guest_blob,
+    size_t guest_bytes,
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER* out_samplers,
+    uint32_t capacity);
 
 // ---------------------------------------------------------------------------
 // Bindless descriptor tables and root signature remapping (stage C2)

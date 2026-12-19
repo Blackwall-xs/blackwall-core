@@ -45,6 +45,10 @@
 
 #include "blackwall/gpu/pass_profiler.h"
 
+namespace blackwall::audio {
+class AvSyncLiveRecorder;
+}
+
 namespace blackwall::gpu {
 
 // How a frame reached its slot.
@@ -187,6 +191,10 @@ public:
     void SetGpuTicks(GpuTickFn ticks);
     // Issue #762: installs the hook that signals a scheduled frame event.
     void SetFrameEventSignal(FrameEventSignalFn signal);
+    // Issue #619: installs a live audio and video sync recorder to feed from
+    // EndFrame. When none is installed, EndFrame uses the process-wide
+    // recorder FromEnvironment answers (nullptr with the switch off).
+    void SetLiveAvSyncRecorder(audio::AvSyncLiveRecorder* recorder);
 
     // Blocks until this frame's slot. Answers the path the frame took.
     PacingPath BeginFrame();
@@ -285,6 +293,9 @@ private:
     int64_t previous_end_us_ = 0;
     bool has_previous_end_ = false;
     uint64_t closed_frames_ = 0;
+    // Issue #619: the injected live audio and video sync recorder, or nullptr
+    // to follow the process-wide one. One cached pointer check per EndFrame.
+    audio::AvSyncLiveRecorder* live_av_sync_recorder_ = nullptr;
     // Issue #851: created lazily on the first scheduled frame event and the
     // first hardware vblank wait; both outlive a `Configure`.
     std::shared_ptr<FrameEventTimerState> frame_event_timer_;
