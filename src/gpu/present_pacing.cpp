@@ -1,10 +1,14 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/gpu/present_pacing.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 
 #include "blackwall/runtime/frame_log.h"
@@ -19,6 +23,18 @@ namespace {
 constexpr uint64_t kMaxCountedSlotSkips = 1000000;
 // Frame durations kept in the rolling window are capped at one second.
 constexpr uint32_t kMaxSampleUs = 1000000;
+
+// Issue #757: the frame log's optional `gpu_us` field is class B: exact `1`
+// arms the bounded per-frame GPU timestamp pair, anything else leaves the
+// present path reading no tick and writing no gpu_us. Read once per process,
+// like the frame log switches it belongs to.
+bool FrameGpuUsCaptureArmed() {
+    static const bool armed = [] {
+        const char* value = std::getenv(kFrameLogGpuUsSwitchName);
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return armed;
+}
 
 int64_t SteadyClockUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -67,6 +83,7 @@ void PresentPacer::Configure(const PacingConfig& config) {
     window_next_ = 0;
     previous_end_us_ = 0;
     has_previous_end_ = false;
+    gpu_pair_ = passes::FrameGpuTimestampPair{};
 }
 
 void PresentPacer::SetClock(ClockFn clock) {
@@ -81,6 +98,25 @@ void PresentPacer::SetVblankWait(VblankFn wait) {
     vblank_wait_ = std::move(wait);
     vblank_available_ = vblank_wait_ != nullptr;
     telemetry_.hardware_vblank = config_.hardware_vblank && vblank_available_;
+}
+
+void PresentPacer::SetGpuTicks(GpuTickFn ticks) { gpu_ticks_ = std::move(ticks); }
+
+void PresentPacer::SampleGpuBegin() {
+    if (!FrameGpuUsCaptureArmed() || !gpu_ticks_) return;
+    passes::FrameGpuTicks tick{};
+    if (gpu_ticks_(&tick)) gpu_pair_.Begin(tick);
+}
+
+std::optional<uint64_t> PresentPacer::SampleGpuEnd() {
+    if (!FrameGpuUsCaptureArmed() || !gpu_ticks_) return std::nullopt;
+    passes::FrameGpuTicks tick{};
+    if (!gpu_ticks_(&tick)) {
+        // The tick source had no reading: retire any open pair as untimed.
+        gpu_pair_.End(passes::FrameGpuTicks{});
+        return std::nullopt;
+    }
+    return gpu_pair_.End(tick);
 }
 
 int64_t PresentPacer::NowUs() const {
@@ -219,6 +255,7 @@ PacingPath PresentPacer::BeginFrame() {
         previous_timed_out_ = false;
         telemetry_.pacing_budget_us = 0;
         telemetry_.last_path = PacingPath::Unpaced;
+        SampleGpuBegin();
         return PacingPath::Unpaced;
     }
     telemetry_.pacing_budget_us = static_cast<uint32_t>(asked);
@@ -292,6 +329,7 @@ PacingPath PresentPacer::BeginFrame() {
             last_start_us_ = now;
             last_interval_us_ = interval;
             telemetry_.last_path = PacingPath::HardwareVblank;
+            SampleGpuBegin();
             return PacingPath::HardwareVblank;
         }
         // The output is gone or refused the wait: the frame is paced by the timer
@@ -307,6 +345,7 @@ PacingPath PresentPacer::BeginFrame() {
     }
     last_start_us_ = NowUs();
     telemetry_.last_path = PacingPath::SoftwareTimer;
+    SampleGpuBegin();
     return PacingPath::SoftwareTimer;
 }
 
@@ -341,6 +380,11 @@ void PresentPacer::EndFrame(bool presented, bool timed_out) {
                                         : FramePresentMode::Unpaced;
         sample.dropped = !presented;
         sample.timeout = timed_out;
+        // Issue #757: the optional per-frame GPU execution time, resolved from
+        // the bounded timestamp pair the frame opened in BeginFrame. Absent
+        // when the switch is off, the tick source is not installed or the pair
+        // refused; the frame period above is never redefined by it.
+        sample.gpu_us = SampleGpuEnd();
         log->Record(sample);
     }
     previous_end_us_ = now;
