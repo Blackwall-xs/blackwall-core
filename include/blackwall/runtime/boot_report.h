@@ -227,6 +227,13 @@ Status WriteBootReportJson(const std::string& path, const BootReport& report);
 // opens on an older reader. On refusal answers false and names the reason.
 bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* error);
 
+// Issue #848: the exception code the `fault_code` text of a boot report names,
+// in the `0x%08X` spelling FormatBootReportJson writes (a `0x` prefix and up to
+// eight hex digits, surrounding spaces allowed). Answers false and leaves
+// `out` untouched when the text is empty, is another spelling or names a code
+// wider than 32 bits, so a reader never mistakes a crafted line for a code.
+bool ParseBootReportFaultCode(const std::string& text, uint32_t* out) noexcept;
+
 // Arms the report the last-chance crash filter writes when the process faults
 // while a boot is in flight. `pending` is the report as it stands; a fault
 // then fills the fault fields from the exception and writes the same document

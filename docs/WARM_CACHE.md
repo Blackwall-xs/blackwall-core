@@ -410,3 +410,25 @@ refused and counted, a changed identity dropping the list, the pool answering
 a faulted key bad at `Await` with zero compile calls on the next run instance,
 a clean pipeline never added, and the loaded, skipped and written counters
 across the scripted sequence.
+
+### Device-lost compile failure attribution
+
+Issue #838 makes the failure accounting device-lost aware. A pooled compile
+carries a device-lost query, which the `d3d12_xs` shim fills with
+`GetDeviceRemovedReason() != S_OK` for the device the compile runs on. The pool
+asks it once, only after the compile fails
+(`ClassifyPipelineCompileFailure`): an answered removal is a device-lost
+failure and any other failure is a pipeline fault. A device-lost failure
+records no strike, keeps the key out of the bad set and writes nothing to
+`pipeline-faulted.txt`; the key is marked excluded for the rest of that run by
+device loss only, so `Submit` and `CompileNow` refuse it until the run ends.
+Because nothing was written under the current warm identity, the next run
+retries the key once, and a genuine fault on that retry excludes it as today.
+A pipeline fault marks only the key being compiled, so another compile in
+flight stays clean. The pool names the paths in `PipelinePoolStats`:
+`pipeline_faults` for failures charged to the pipeline, `device_lost_failures`
+for failures attributed to a lost device, `device_lost_excluded` for the keys
+marked excluded by device loss only, and `device_lost_skips` for the
+submissions and caller compiles refused by that mark. The clean path never
+asks the query and keeps its existing answer, and a run whose compiles are all
+clean or all genuine faults reads and writes the faulted store as it did.

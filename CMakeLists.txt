@@ -196,6 +196,7 @@ add_library(blackwall_core STATIC
     src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
     src/runtime/boot_report.cpp
+    src/runtime/boot_plan.cpp
     src/runtime/xmem_alloc_hooks.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
@@ -567,6 +568,7 @@ blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/boot_plan.cpp)
 blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
@@ -2248,7 +2250,7 @@ target_link_libraries(test_gen9_bringup_e2e PRIVATE
     XboxBvhBuilder
     xgameruntime
 )
-add_dependencies(test_gen9_bringup_e2e gen9_bringup)
+add_dependencies(test_gen9_bringup_e2e gen9_bringup blackwall)
 
 blackwall_add_test(test_tier12_parity tests/test_tier12_parity.cpp)
 target_link_libraries(test_tier12_parity PRIVATE xgameruntime xg_xs xapu chad)

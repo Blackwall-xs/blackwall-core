@@ -825,6 +825,130 @@ void LegInputEvidence(const std::filesystem::path& package_dir, const std::files
                 samples != nullptr ? samples->array.size() : 0);
 }
 
+// Issue #744: a synthetic in-process boot through the built runner with the
+// run evidence output and BLACKWALL_INPUT_EVIDENCE both armed writes a record
+// whose input.present is true and whose input member is the input evidence
+// document; with the input switch unset the record states input.present false.
+void LegRunEvidenceLiveFold(const std::filesystem::path& package_dir,
+                            const std::filesystem::path& xvd_path, uint64_t bundle_size) {
+    const std::filesystem::path runner =
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "blackwall.exe";
+    CHECK(std::filesystem::exists(runner));
+    if (!std::filesystem::exists(runner)) return;
+    const std::filesystem::path record_path = package_dir / "run_evidence_gen9.json";
+    const std::filesystem::path plain_record_path = package_dir / "run_evidence_gen9_plain.json";
+    const std::filesystem::path input_path = package_dir / "input_evidence_gen9_live.json";
+    for (const std::filesystem::path& stale : {record_path, plain_record_path, input_path}) {
+        std::error_code ec;
+        std::filesystem::remove(stale, ec);
+    }
+    SetEnv("BLACKWALL_GEN9_XVD", xvd_path.string());
+    SetEnv("BLACKWALL_GEN9_BUNDLE_SIZE", std::to_string(bundle_size));
+    SetEnv("BLACKWALL_GEN9_REPORT", "gen9_bringup_evidence_leg.txt");
+    SetEnv("BLACKWALL_PRESENT_VSYNC", "0");
+    SetEnv("BLACKWALL_GPU_BACKEND", "");
+    SetEnv("BLACKWALL_EVIDENCE_OUT", "");
+    SetEnv("BLACKWALL_EVIDENCE_TIER", "");
+    SetEnv("BLACKWALL_INPUT_EVIDENCE", input_path.string());
+
+    auto boot = [&](const std::filesystem::path& out_record,
+                    const std::filesystem::path& log_path) {
+        std::string command = "\"" + runner.string() + "\" boot \"" + package_dir.string() +
+                              "\" --headless --warp --evidence-out \"" + out_record.string() +
+                              "\"";
+        SECURITY_ATTRIBUTES inheritable{};
+        inheritable.nLength = sizeof(inheritable);
+        inheritable.bInheritHandle = TRUE;
+        HANDLE log = CreateFileA(log_path.string().c_str(), GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, &inheritable, CREATE_ALWAYS,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(log != INVALID_HANDLE_VALUE);
+        if (log == INVALID_HANDLE_VALUE) return 1;
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = log;
+        si.hStdError = log;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        PROCESS_INFORMATION pi{};
+        const BOOL created =
+            CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE, 0, nullptr,
+                           package_dir.string().c_str(), &si, &pi);
+        CloseHandle(log);
+        CHECK(created != FALSE);
+        if (!created) return 1;
+        const DWORD waited = WaitForSingleObject(pi.hProcess, 180000);
+        if (waited == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        }
+        DWORD code = 1;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return static_cast<int>(code);
+    };
+
+    const int armed_exit = boot(record_path, package_dir / "blackwall_evidence_armed.log");
+    std::printf("[gen9] live run evidence: armed boot exit=%d (0x%08X)\n", armed_exit,
+                static_cast<unsigned>(armed_exit));
+    CHECK(armed_exit == 0);
+    CHECK(std::filesystem::exists(record_path));
+    CHECK(std::filesystem::exists(input_path));
+    if (armed_exit == 0 && std::filesystem::exists(record_path)) {
+        std::ifstream in(record_path, std::ios::binary);
+        const std::string record((std::istreambuf_iterator<char>(in)),
+                                 std::istreambuf_iterator<char>());
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        CHECK(verdict.error.empty());
+        const blackwall::bench::PlayabilityCriterionResult* input_row =
+            verdict.Find(blackwall::bench::PlayabilityCriterion::InputPresent);
+        CHECK(input_row != nullptr && input_row->passed);
+        blackwall::diag::Json doc;
+        std::string parse_error;
+        CHECK(blackwall::diag::Json::Parse(record, &doc, &parse_error));
+        const blackwall::diag::Json* input = doc.Find("input");
+        const blackwall::diag::Json* schema = input != nullptr ? input->Find("schema") : nullptr;
+        CHECK(schema != nullptr && schema->text == blackwall::input::kInputEvidenceSchema);
+        const blackwall::diag::Json* present = input != nullptr ? input->Find("present") : nullptr;
+        CHECK(present != nullptr && present->type == blackwall::diag::Json::Type::kBool &&
+              present->boolean);
+        const blackwall::diag::Json* counts = input != nullptr ? input->Find("counts") : nullptr;
+        const blackwall::diag::Json* gamepad = counts != nullptr ? counts->Find("gamepad") : nullptr;
+        const blackwall::diag::Json* polls = gamepad != nullptr ? gamepad->Find("polls") : nullptr;
+        CHECK(polls != nullptr && polls->number >= 24.0);
+        std::printf("[gen9] live run evidence: input.present true, gamepad polls=%.0f\n",
+                    polls != nullptr ? polls->number : 0.0);
+    }
+
+    // With the input switch unset the record states today's minimal member.
+    SetEnv("BLACKWALL_INPUT_EVIDENCE", "");
+    const int plain_exit = boot(plain_record_path, package_dir / "blackwall_evidence_plain.log");
+    CHECK(plain_exit == 0);
+    CHECK(std::filesystem::exists(plain_record_path));
+    if (plain_exit == 0 && std::filesystem::exists(plain_record_path)) {
+        std::ifstream in(plain_record_path, std::ios::binary);
+        const std::string record((std::istreambuf_iterator<char>(in)),
+                                 std::istreambuf_iterator<char>());
+        const blackwall::bench::PlayabilityVerdict verdict =
+            blackwall::bench::VerifyPlayabilityEvidence(record);
+        CHECK(verdict.error.empty());
+        const blackwall::bench::PlayabilityCriterionResult* input_row =
+            verdict.Find(blackwall::bench::PlayabilityCriterion::InputPresent);
+        CHECK(input_row != nullptr && !input_row->passed);
+        blackwall::diag::Json doc;
+        std::string parse_error;
+        CHECK(blackwall::diag::Json::Parse(record, &doc, &parse_error));
+        const blackwall::diag::Json* input = doc.Find("input");
+        const blackwall::diag::Json* schema = input != nullptr ? input->Find("schema") : nullptr;
+        CHECK(schema == nullptr);
+        const blackwall::diag::Json* present = input != nullptr ? input->Find("present") : nullptr;
+        CHECK(present != nullptr && present->type == blackwall::diag::Json::Type::kBool &&
+              !present->boolean);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -873,6 +997,11 @@ int main() {
     //     the document is accepted as the playability record's `input` member
     //     with the verifier's input_present row passing.
     LegInputEvidence(package_dir, xvd_path, package.bundle.size());
+
+    // 3c. Issue #744: an in-process boot through the built runner with the run
+    //     evidence output and input evidence both armed folds the input
+    //     evidence document into the live record.
+    LegRunEvidenceLiveFold(package_dir, xvd_path, package.bundle.size());
 
     // 4. The same package twice as a child process, where the title's report lands
     //    in its own package: the numbers have to be the same both times, so the run

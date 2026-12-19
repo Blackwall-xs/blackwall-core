@@ -58,8 +58,16 @@ std::vector<MatrixConfig> PlanMatrixConfigs();
 bool SelectMatrixConfigs(const std::vector<std::string>& ids,
                          std::vector<MatrixConfig>* out);
 
+// Issue #848: the path one configuration's bounded boot writes its
+// `blackwall.boot-report/1` document to, inside the run's artifact directory
+// (`<output_dir>/<config.id>/boot-report.json`). Empty when the options named
+// no artifact directory, so the boot arguments stay unchanged.
+std::string MatrixBootReportPath(const MatrixOptions& options,
+                                 const MatrixConfig& config);
+
 // The boot arguments after the executable for one configuration, sharing the
-// diagnose command's bounded headless boot flags.
+// diagnose command's bounded headless boot flags. Issue #848: a named artifact
+// directory appends `--report <path>`; without one the list is unchanged.
 std::vector<std::string> BuildMatrixBootArgs(const MatrixOptions& options,
                                              const MatrixConfig& config);
 

@@ -417,6 +417,22 @@ A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
 `Page2MB`: if the free frames exist but no whole cluster is free, the commit
 fails with `OutOfMemory`.
 
+## Guest allocation failure reporting (issue #843)
+
+A failed guest `XMemVirtualAlloc` on the `xgameruntime` shim is counted once
+and reported on stderr only. The shim increments one failure counter and keeps
+the last host error code the failed `VirtualAlloc` reported, exposed through
+`BlackwallXMemVirtualAllocStats` (`XMEM_VIRTUAL_ALLOC_STATS`: `Failures` and
+`LastHostError` in `include/blackwall/gdk/xgameruntime_abi.h`). Both failure
+branches, the general path and the aligned retry path, take this route: they
+print their `XMemVirtualAlloc FAIL` line to stderr and add no artifact to the
+process working directory. The shim writes no relative debug log for a failed
+guest allocation; a run reads the count and the last error from the statistics
+path instead. Verified device-free in `tests/test_xgameruntime_abi.cpp`: two
+forced host failures (an unaligned commit address and a reservation past any
+host range) each move the counter by exactly one, leave the last host error
+set, print their stderr line, and leave the test working directory empty.
+
 ## Limits
 
 - The selftest is not a title run. It proves the mapping engine and the heap

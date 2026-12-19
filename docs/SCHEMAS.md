@@ -198,8 +198,9 @@ is skipped, and at most 16 entries are kept.
 
 Section 3 above is the compatibility matrix; this related-schema table is
 section 4, the playability pacing member section is section 5, the
-save evidence document section 6 and the boot-report silent-fallback
-member section 7. Every
+save evidence document section 6, the boot-report silent-fallback
+member section 7, the boot-plan section 8 and the diagnose boot-report
+member section 9. Every
 versioned schema tag emitted in the source tree has one row here: the tag,
 the producer, the reader or schema document location, and the first-member
 rule. A JSON row states the tag declared by the schema constant or literal in
@@ -218,17 +219,18 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.settings-catalog/1` | `blackwall settings-catalog`, `FormatSettingsCatalogJson` | [`SCHEMAS.md`](SCHEMAS.md) section 2, `SettingsCatalog::IsKnownSchemaTag` | `schema` first, then `rows`. |
 | `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py`, `build_matrix` | [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), `validate_matrix` | `schema` first, then `criteria`, `matrix`, `conflicts`. |
 | `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`. |
+| `blackwall.boot-plan/1` | `blackwall boot <package_dir> --print-plan`, `FormatBootPlanJson` | [`SCHEMAS.md`](SCHEMAS.md) section 8, [`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h) | `schema` first, then `runner_version`, `stage`, `package_root`, `title_id`, `profile`, `mode`, `safe_mode`, `safe_mode_set`, `package_drive`, `switches`, `command_line`. |
 | `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`. |
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
 | `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
 | `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
 | `blackwall.crash-evidence/1` | fault path beside the minidump, `WriteCrashEvidence` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/crash_report.h`](../include/blackwall/runtime/crash_report.h) | `schema` first, then `phase`, `timestamp_utc`, `process_id`, `exception`, `fault`, `dump_written`, `frames`, `boot_trace`, `switches`. |
 | `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
-| `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
+| `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `boot_report`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
 | `blackwall.matrix/1` | `blackwall matrix <package>`, `FormatMatrixJson` | [`include/blackwall/runtime/matrix_report.h`](../include/blackwall/runtime/matrix_report.h) | `schema` first, then `package`, `timeout_seconds`, `sample_interval_ms`, `frames`, `baseline`, `configs`, `diff`, `failure_mode_changing_toggles`, `progress_changing_toggles`. |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>`, `FormatInputEvidenceJson` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) | `schema` first, then `present`, `counts`, `totals`, `high_water`, `latency_sample_count`, `latency_samples`, `change_events`. |
-| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>`, `FormatSaveEvidenceJson` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h), [`SCHEMAS.md`](SCHEMAS.md) section 6, `VerifyPlayabilityEvidence` | `schema` first, then `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`. |
-| `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness`, `AvSyncEvidenceJson` | [`AV_SYNC.md`](AV_SYNC.md) | `schema` first, then `present`, `within_budget`, `video_hz`, `sample_rate`, `frames_per_audio_block`, `audio_clock_skew_ppm`, `frames_presented`, `audio_callbacks`, `samples_produced`, `samples_played`, `samples_dropped`, `samples_missing`, `underrun_events`, `overrun_events`, `max_queue_depth_samples`, `max_abs_drift_samples`, `worst_drift_samples`, `worst_drift_frame`, `worst_drift_sample`, `budgets`, `failure_count`, `failures`. |
+| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>`, `FormatSaveEvidenceJson` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h), [`SCHEMAS.md`](SCHEMAS.md) section 6, `VerifyPlayabilityEvidence` | `schema` first, then `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`, optional `restart_scope`, optional `ledger_ignored`. |
+| `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness`, `AvSyncEvidenceJson` (folded into the live record from `BLACKWALL_AUDIO_EVIDENCE=<path>`) | [`AV_SYNC.md`](AV_SYNC.md) | `schema` first, then `present`, `within_budget`, `video_hz`, `sample_rate`, `frames_per_audio_block`, `audio_clock_skew_ppm`, `frames_presented`, `audio_callbacks`, `samples_produced`, `samples_played`, `samples_dropped`, `samples_missing`, `underrun_events`, `overrun_events`, `max_queue_depth_samples`, `max_abs_drift_samples`, `worst_drift_samples`, `worst_drift_frame`, `worst_drift_sample`, `budgets`, `failure_count`, `failures`. |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness, `WriteTitleJson` | [`BENCHMARKS.md`](BENCHMARKS.md) section 4.1 | `schema` first, then `title_id`, `build`, `host`, `arms`, `adapters`, `arm_results`, `comparison`, optional `stage4`, optional `gpu_time`, `notes`. |
 | `blackwall-frame-log v3` | `BLACKWALL_FRAME_LOG=1`, `FrameLogWriter` | [`FRAME_LOG.md`](FRAME_LOG.md) | `blackwall-frame-log v3` on the first line, then `frame` records, optional `verdict` record, `session` summary last. |
 | `blackwall-frame-log session schema=1` | `BLACKWALL_FRAME_LOG=1` with session metadata, `FrameLogSessionHeaderLine` | [`FRAME_LOG.md`](FRAME_LOG.md) | `schema=1` first after the fixed `blackwall-frame-log session` prefix, then `build_id`, `adapter`, `resolution`, `target_fps`, `switches`, `session_start_utc`. |
@@ -297,8 +299,28 @@ builder.
 | `readback_count` | number | Blobs returned successfully by a save read-back. |
 | `bytes_written` | number | Total bytes of the committed blobs. |
 | `sequence` | number | Monotone event counter: each provider open, committed blob write and blob read-back increments it by one. |
-| `readback_ok` | boolean | True when a blob read back matched the bytes this run wrote for the same root, container and blob. |
-| `restart_ok` | boolean | The restart round-trip verdict: true when a fresh provider opened on the same root read back a blob written through an earlier provider session with the same bytes. |
+| `readback_ok` | boolean | True when a blob read back matched the bytes recorded for the same root, container and blob, written by this run or by an earlier provider session in the ledger. |
+| `restart_ok` | boolean | The restart round-trip verdict: true when a fresh provider opened on the same root read back a blob written through an earlier provider session with the same bytes, either in this process or in an earlier process through the ledger. |
+| `restart_scope` | string | Optional, additive (issue #835): `process` (the baseline when the verdict is not proven across processes) or `cross_process` when a read-back matched a ledger entry written by an earlier provider session in a different process. |
+| `ledger_ignored` | number | Optional, additive (issue #835): ledger entries or ledger files ignored because the ledger was truncated or malformed. |
+
+**The save evidence ledger (issue #835).** Beside the save root marker, at
+the save root path with the suffix `.blackwall-save-ledger`, the shim keeps one
+small text ledger: a `blackwall-save-ledger v1` header line and one line per
+committed blob with a redacted entry id, content hash, byte count and sequence
+(16 lowercase hex digits each for the two digests, decimal for the count and
+sequence). It holds no configuration id, container or blob name, title name,
+user path or blob bytes, and it is best-effort: a ledger that cannot be written
+never fails a save call. A provider open reads the ledger once per run; an
+entry not already recorded by this process is a foreign entry from an earlier
+process, so a read-back that matches it reports `restart_ok` true with
+`restart_scope` `cross_process`. A same-process reopen keeps `restart_scope`
+`process`. A ledger with a wrong or missing header is ignored whole and
+counted, and a malformed or truncated line is ignored and counted, in
+`ledger_ignored`. The offline directory builder accepts a `save.json` without
+the two additive members (older records keep their meaning) and refuses one
+whose `restart_scope` is not `process` or `cross_process` or whose
+`ledger_ignored` is not a whole count.
 
 **The `save_present` criterion.** `blackwall_playability_verify` passes
 `save_present` only when `save.present` is true and both `save.readback_ok` and
@@ -337,3 +359,78 @@ has no loaded shim, writes the member absent; the diagnosing log line
 `[Blackwall][xaudio2_9] silent output fallback: no host audio device, every
 sample is discarded` is what `blackwall diagnose` counts into its ranked
 `audio` finding.
+
+---
+
+## 8. `blackwall.boot-plan/1` (`blackwall boot --print-plan`)
+
+Emitted by `FormatBootPlanJson`
+([`include/blackwall/runtime/boot_plan.h`](../include/blackwall/runtime/boot_plan.h),
+[`src/runtime/boot_plan.cpp`](../src/runtime/boot_plan.cpp)), wired to
+`blackwall boot <package_dir> --print-plan` in [`src/main.cpp`](../src/main.cpp).
+It is the headless boot plan of [`docs/LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md)
+ENV-7 (follow-up 13.7, issue #777): the runner prints one document and exits 0
+without mapping the guest image, mapping a package drive letter, reserving the
+console address space, publishing a switch or creating a window.
+
+`"schema": "blackwall.boot-plan/1"` is always the first top-level member. Every
+top-level member follows, in emitted order:
+
+| Top-level member | Type | Contents |
+| :--- | :--- | :--- |
+| `schema` | string | Always `"blackwall.boot-plan/1"`. A consumer refuses any other tag and tolerates unknown additive members. |
+| `runner_version` | string | The runner version string (`blackwall::kVersionString`). |
+| `stage` | string | The planned stage; `"play"` for `boot`. |
+| `package_root` | string | Absolute package directory given on the command line. |
+| `title_id` | string | The title id read from the package config; never a title name. |
+| `profile` | object | Resolved title profile: `source` (`"explicit"` for `--profile`, `"title-id"` for the default per-title lookup), `loaded` (bool), `path` (string, present only when `--profile` was given explicitly) and `schema_version` (number, present only when a profile file was loaded). The default lookup path is never printed. |
+| `mode` | object | The four resolved boot-mode switches: `headless`, `in_process`, `import_routing`, `tls_slot0_redirect` (booleans). |
+| `safe_mode` | bool | The resolved safe mode, with precedence explicit flag > `BLACKWALL_SAFE_MODE` > profile key `safe_mode` > off. |
+| `safe_mode_set` | array of strings | The enumerated class B switches a safe-mode run turns off, in `docs/ENV_SWITCHES.md` safe-mode set order. |
+| `package_drive` | object | `requested` (letter or empty), `available` (first free host letter above the preference from the host drive mask, or empty), `collision` (bool, `available` differs from `requested`), `require_drive` (bool) and `would_refuse` (bool, `require_drive` with a collision). Nothing is mapped. |
+| `switches` | object | The effective switches of `EffectiveBootSwitches` (`include/blackwall/runtime/boot_report.h`), same member names as the `switches` object of `blackwall.boot-report/1` section 4; `gpu_backend` is resolved without publishing `BLACKWALL_GPU_BACKEND`. |
+| `command_line` | string | The invocation reconstructed as `blackwall` plus the arguments after the program name, with arguments that carry a space or a quote quoted and inner quotes escaped with a backslash. |
+
+Any refusal keeps the runner's normal exit code 1 and error line: an unknown or
+malformed switch value, a package that cannot be inspected and a title profile
+the schema refuses (`[boot] Error: title profile rejected: ...`).
+`tests/test_boot_report.cpp` resolves a plan in process and runs the built
+runner with and without `--profile`, with an unknown switch value and with a
+malformed profile.
+
+---
+
+## 9. `blackwall.diagnose/1` `boot_report` member and the bounded boot input (issue #848)
+
+`blackwall diagnose <package_dir>` and `blackwall matrix <package_dir>` pass
+`--report` to every bounded boot they run, at `boot-report.json` beside the
+run's artifacts (`<output_dir>/boot-report.json` for diagnose and
+`<output_dir>/<config.id>/boot-report.json` per matrix configuration), so the
+bounded boot writes the same `blackwall.boot-report/1` document a play run does
+(13.2 of [LAUNCHER_REQUIREMENTS.md](LAUNCHER_REQUIREMENTS.md)). The diagnose
+aggregation parses the document with `ParseBootReportJson` and folds its
+classification fields into the additive top-level `boot_report` object of
+`blackwall.diagnose/1`; the object is emitted only when a report was requested
+or found, so a fixture that names no report path keeps the earlier JSON and
+Markdown unchanged.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `state` | string | `"parsed"` when the document parsed as `blackwall.boot-report/1`, `"missing"` when a report was requested and the bounded boot wrote none, `"malformed"` when the reader refused the document. |
+| `error` | string | The refusal reason, present only when `state` is `"malformed"`. |
+| `exit_class` | string | The report's exit class (`clean`, `guest-fault`, `host-fault`, `guest-exit-nonzero`, `timeout`, `boot-error` or `stall`), present only when `state` is `"parsed"`. |
+| `fault_class` | string | The report's fault class (`access-violation`, `illegal-instruction`, `breakpoint`, `stack-overflow`, `fast-fail`, `other` or `none`), parsed state only. |
+| `fault_code` | string | The report's own `0x%08X` fault code text, empty when the boot recorded no fault, parsed state only. |
+| `device_lost` | boolean | The report's device-lost flag, parsed state only. |
+| `device_lost_reason` | string | The report's device-lost reason (`none`, `removed`, `hung`, `reset`, `driver-internal-error` or `unknown`), parsed state only. |
+
+When `state` is `"parsed"` the crash classifier reads its `boot_exit_class`,
+`fault_class`, `fault_code`, `device_lost` and `device_lost_reason` input
+fields from the report in preference to the bounded outcome and the log scrape;
+the record fields and the commit memory class still come from the crash
+evidence record and the log. A `fault_code` in another spelling reads as no
+code (`ParseBootReportFaultCode`). A `"missing"` or `"malformed"` report falls
+back to the prior log scrape and adds one ranked `boot-report` finding naming
+the absence or the refusal, and the Markdown prints one `- Boot report: ...`
+line beside the artifact line. The object carries no path, title name or guest
+address.
