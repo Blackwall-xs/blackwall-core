@@ -4,7 +4,7 @@
 title = Issue #767: live existing-heaps probe on the guest XMem path and placed resources over the opened heap
 doc = docs/HANDOFF.md
 section = handoff/milestones
-order = 24
+order = 25
 text <<BLACKWALL_TEXT
 * **Issue #767 (`n/memory-install-the-live-existing`):** `XMemSetProcessDevice`/`XMemClearProcessDevice` register the process D3D12 device from the d3d12_xs shim, `XMemProbeExistingHeapSupport` caches `D3D12_FEATURE_EXISTING_HEAPS` and `ID3D12Device3` per device, and `XMemOpenLiveExistingHeap` opens over a committed 64 KiB aligned range. `MakeXMemLiveHeapOpener` (`include/blackwall/kernel/xmem_mapping.h`, `src/kernel/xmem_mapping.cpp`) is installed by `XMemAllocatePhysicalPages` at the first rung 3 decision; `XMemLiveProbeStatsSnapshot()` counts device probes, cache hits and open outcomes, and a refusal leaves the route `FellThrough`. The placed-resource path in `src/shims/d3d12_xs_shim.cpp` opens the heap only when the cached probe reports existing heaps, adds `ALLOW_CROSS_ADAPTER` for P6 and restricts shape for P5, falls back to the copy path on refusal, and reports `OpenedHeapPlacedResources`, `OpenedHeapPlacementRefusals` and `OpenedHeapPlacementFallbacks` in `D3D12XBOX_HEAP_PLACEMENT_STATS`. Covered by extended `test_xmem_mapping` and `test_xmem_existing_heaps`; no CTest target added. Class B behind `BLACKWALL_XMEM_OPEN_HEAP`. *Honest gaps:* the positive placed-resource path requires an adapter that reports existing heaps (passed on WARP and on the RX 6750 XT hardware adapter with `BLACKWALL_PREFER_WARP=0` on this host); the synthetic guest frame address is refused by the live probe; no frame-time or residency measurement.
 BLACKWALL_TEXT
