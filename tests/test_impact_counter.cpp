@@ -150,6 +150,21 @@ void TestSummaryText() {
     const std::string capped = counter.FormatSummary(1);
     SX_REQUIRE(capped.find("#1 count=2") != std::string::npos);
     SX_REQUIRE(capped.find("[Blackwall][impact]   #2") == std::string::npos);
+
+    // Issue #774: the fixed-buffer form the crash report uses carries the same
+    // text byte for byte, and answers 0 and an empty buffer when nothing was
+    // recorded.
+    char fixed[4096] = {};
+    const size_t fixed_length = counter.FormatSummaryNonBlockingFixed(20, fixed, sizeof(fixed));
+    SX_REQUIRE(std::string(fixed) == summary);
+    SX_REQUIRE(fixed_length == summary.size());
+    const size_t capped_length = counter.FormatSummaryNonBlockingFixed(1, fixed, sizeof(fixed));
+    SX_REQUIRE(std::string(fixed) == capped);
+    SX_REQUIRE(capped_length == capped.size());
+    ImpactCounter empty;
+    char untouched[16] = {};
+    SX_REQUIRE(empty.FormatSummaryNonBlockingFixed(8, untouched, sizeof(untouched)) == 0u);
+    SX_REQUIRE(untouched[0] == '\0');
 }
 
 void TestBoundedTableAndRing() {
@@ -266,6 +281,12 @@ void TestCrashPathNeverBlocksOnTheCounterLock() {
         SX_REQUIRE(note.find("[Blackwall][impact]") != std::string::npos);
         SX_REQUIRE(note.find("lock was held by the faulting thread") != std::string::npos);
         SX_REQUIRE(note.find("mod.dll!ExportLocked") == std::string::npos);
+        // Issue #774: the fixed form gives the same single note line.
+        char fixed_note[512] = {};
+        const size_t fixed_length =
+            local.FormatSummaryNonBlockingFixed(8, fixed_note, sizeof(fixed_note));
+        SX_REQUIRE(std::string(fixed_note) == note);
+        SX_REQUIRE(fixed_length == note.size());
     }
     // Once the lock is free the non-blocking read returns the full summary, so
     // the note only shows up while the lock is actually held elsewhere.
