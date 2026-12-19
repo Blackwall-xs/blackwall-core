@@ -275,6 +275,24 @@ bool PipelineFaultedListArmedFromValue(const char* value) {
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
+// Issue #838: a failed compile is a pipeline fault unless the compile's own
+// device-lost query says the device is gone. A successful compile never asks
+// the query, so the clean path does no device work and keeps its old answer.
+PipelineCompileFailure ClassifyPipelineCompileFailure(const Status& status,
+                                                      const PipelineDeviceLostQuery& device_lost) {
+    if (status.ok()) return PipelineCompileFailure::kNone;
+    if (!device_lost) return PipelineCompileFailure::kPipelineFault;
+    bool lost = false;
+    try {
+        lost = device_lost();
+    } catch (...) {
+        // A query that cannot answer leaves the failure on the pipeline, which
+        // is the accounting the pool had before device-lost awareness.
+        lost = false;
+    }
+    return lost ? PipelineCompileFailure::kDeviceLost : PipelineCompileFailure::kPipelineFault;
+}
+
 FaultedPipelineStore::FaultedPipelineStore(std::string path, uint64_t identity, uint32_t cap)
     : path_(std::move(path)),
       identity_(identity),
@@ -762,6 +780,7 @@ struct PipelineWorkerPool::Impl {
 
     struct Job {
         Compile compile;
+        PipelineDeviceLostQuery device_lost;
         State state = State::kQueued;
         Status status;
     };
@@ -832,24 +851,38 @@ struct PipelineWorkerPool::Impl {
         }
     }
 
-    void FinishLocked(uint64_t key, Job& job, const Status& status, uint64_t elapsed_us) {
+    void FinishLocked(uint64_t key, Job& job, const Status& status, uint64_t elapsed_us,
+                      PipelineCompileFailure failure) {
         job.state = status.ok() ? State::kDone : State::kFailed;
         job.status = status;
         job.compile = nullptr;
+        job.device_lost = nullptr;
         build_micros.fetch_add(elapsed_us, std::memory_order_relaxed);
         if (status.ok()) {
             compiled.fetch_add(1, std::memory_order_relaxed);
         } else {
             failed.fetch_add(1, std::memory_order_relaxed);
-            NoteFailureLocked(key);
+            if (failure == PipelineCompileFailure::kDeviceLost) {
+                // Issue #838: a lost device is not the pipeline's fault. Record
+                // no strike, keep the key out of the bad set and write nothing
+                // to the faulted store; mark it excluded for this run only, so
+                // the next run under the same warm identity retries it once.
+                device_lost_failures.fetch_add(1, std::memory_order_relaxed);
+                if (device_lost_excluded_keys.insert(key).second) {
+                    device_lost_excluded.fetch_add(1, std::memory_order_relaxed);
+                }
+            } else {
+                pipeline_faults.fetch_add(1, std::memory_order_relaxed);
+                NoteFailureLocked(key);
+            }
         }
-        if (elapsed_us >= slow_micros) {
+        if (failure != PipelineCompileFailure::kDeviceLost && elapsed_us >= slow_micros) {
             if (slow.insert(key).second) slow_marks.fetch_add(1, std::memory_order_relaxed);
         }
         done_cv.notify_all();
     }
 
-    void DoCompile(uint64_t key, Compile compile) {
+    void DoCompile(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost) {
         const Clock::time_point start = Clock::now();
         Status status;
         try {
@@ -859,16 +892,20 @@ struct PipelineWorkerPool::Impl {
             status = Status::Error(StatusCode::NotImplemented, "pipeline compile threw");
         }
         const uint64_t elapsed = MicrosSince(start);
+        // The query runs outside the lock: it asks the device object, not the
+        // pool, and a device query that blocks must not hold the pool's mutex.
+        const PipelineCompileFailure failure = ClassifyPipelineCompileFailure(status, device_lost);
         std::lock_guard<std::mutex> lock(mutex);
         auto it = jobs.find(key);
         if (it == jobs.end()) return;
-        FinishLocked(key, it->second, status, elapsed);
+        FinishLocked(key, it->second, status, elapsed, failure);
     }
 
     void WorkerLoop() {
         for (;;) {
             uint64_t key = 0;
             Compile compile;
+            PipelineDeviceLostQuery device_lost;
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 queue_cv.wait(lock, [this]() { return stopping || !queue.empty(); });
@@ -906,8 +943,9 @@ struct PipelineWorkerPool::Impl {
                 }
                 it->second.state = State::kRunning;
                 compile = it->second.compile;
+                device_lost = it->second.device_lost;
             }
-            DoCompile(key, std::move(compile));
+            DoCompile(key, std::move(compile), std::move(device_lost));
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 --active;
@@ -925,6 +963,9 @@ struct PipelineWorkerPool::Impl {
     std::set<uint64_t> bad;
     std::set<uint64_t> slow;
     std::set<uint64_t> waited;
+    // Issue #838: keys excluded for this run because their compile failed by
+    // device loss. Never loaded from or written to the faulted store.
+    std::set<uint64_t> device_lost_excluded_keys;
     std::vector<std::thread> threads;
     uint64_t active = 0;
     bool stopping = false;
@@ -942,6 +983,10 @@ struct PipelineWorkerPool::Impl {
     std::atomic<uint64_t> build_micros{0};
     std::atomic<uint64_t> slow_marks{0};
     std::atomic<uint64_t> bad_marks{0};
+    std::atomic<uint64_t> pipeline_faults{0};
+    std::atomic<uint64_t> device_lost_failures{0};
+    std::atomic<uint64_t> device_lost_excluded{0};
+    std::atomic<uint64_t> device_lost_skips{0};
     FaultedPipelineStore faulted;
 };
 
@@ -970,15 +1015,21 @@ PipelineWorkerPool::PipelineWorkerPool(uint32_t workers, uint32_t wait_ms, uint6
 
 PipelineWorkerPool::~PipelineWorkerPool() = default;
 
-bool PipelineWorkerPool::Submit(uint64_t key, Compile compile) {
+bool PipelineWorkerPool::Submit(uint64_t key, Compile compile,
+                                PipelineDeviceLostQuery device_lost) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->bad.count(key) != 0) {
         impl_->skipped_bad.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
+    if (impl_->device_lost_excluded_keys.count(key) != 0) {
+        impl_->device_lost_skips.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     if (impl_->jobs.count(key) != 0) return false;
     Impl::Job job;
     job.compile = std::move(compile);
+    job.device_lost = std::move(device_lost);
     impl_->jobs.emplace(key, std::move(job));
     impl_->queue.push_back(key);
     impl_->submitted.fetch_add(1, std::memory_order_relaxed);
@@ -1044,18 +1095,33 @@ PipelineAwaitResult PipelineWorkerPool::Await(uint64_t key) {
     return result;
 }
 
-Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile) {
+Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile,
+                                      PipelineDeviceLostQuery device_lost) {
+    PipelineDeviceLostQuery query = std::move(device_lost);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->bad.count(key) != 0) {
             return Status::Error(StatusCode::UnsupportedFormat, "pipeline is remembered as bad");
         }
-        if (impl_->jobs.count(key) == 0) {
+        auto existing = impl_->jobs.find(key);
+        if (impl_->device_lost_excluded_keys.count(key) != 0) {
+            // Issue #838: the key is excluded for this run by device loss only;
+            // answer the failed compile's own status without running again.
+            impl_->device_lost_skips.fetch_add(1, std::memory_order_relaxed);
+            if (existing != impl_->jobs.end()) return existing->second.status;
+            return Status::Error(StatusCode::DeviceError, "pipeline excluded by device loss");
+        }
+        if (existing == impl_->jobs.end()) {
             Impl::Job job;
+            job.device_lost = query;
             impl_->jobs.emplace(key, std::move(job));
+        } else if (!query && existing->second.device_lost) {
+            // A caller that times out a submitted compile and builds the key
+            // itself keeps the query the submission carried.
+            query = existing->second.device_lost;
         }
     }
-    impl_->DoCompile(key, compile);
+    impl_->DoCompile(key, compile, std::move(query));
     std::lock_guard<std::mutex> lock(impl_->mutex);
     auto it = impl_->jobs.find(key);
     if (it == impl_->jobs.end()) {
@@ -1067,6 +1133,11 @@ Status PipelineWorkerPool::CompileNow(uint64_t key, const Compile& compile) {
 bool PipelineWorkerPool::IsBad(uint64_t key) const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->bad.count(key) != 0;
+}
+
+bool PipelineWorkerPool::IsDeviceLostExcluded(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->device_lost_excluded_keys.count(key) != 0;
 }
 
 bool PipelineWorkerPool::IsDone(uint64_t key) const {
@@ -1102,6 +1173,10 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.build_micros = impl_->build_micros.load(std::memory_order_relaxed);
     stats.slow_marks = impl_->slow_marks.load(std::memory_order_relaxed);
     stats.bad_marks = impl_->bad_marks.load(std::memory_order_relaxed);
+    stats.pipeline_faults = impl_->pipeline_faults.load(std::memory_order_relaxed);
+    stats.device_lost_failures = impl_->device_lost_failures.load(std::memory_order_relaxed);
+    stats.device_lost_excluded = impl_->device_lost_excluded.load(std::memory_order_relaxed);
+    stats.device_lost_skips = impl_->device_lost_skips.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         const PipelineFaultedListStats faulted = impl_->faulted.Stats();
@@ -1125,6 +1200,12 @@ std::vector<uint64_t> PipelineWorkerPool::BadKeys() const {
 std::vector<uint64_t> PipelineWorkerPool::SlowKeys() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return std::vector<uint64_t>(impl_->slow.begin(), impl_->slow.end());
+}
+
+std::vector<uint64_t> PipelineWorkerPool::DeviceLostExcludedKeys() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return std::vector<uint64_t>(impl_->device_lost_excluded_keys.begin(),
+                                 impl_->device_lost_excluded_keys.end());
 }
 
 bool PipelineWorkerPool::SaveJournal(const std::string& path) const {
