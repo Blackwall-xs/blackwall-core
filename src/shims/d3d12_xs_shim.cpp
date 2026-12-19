@@ -43,6 +43,7 @@
 #include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/barrier_scope.h"
 #include "blackwall/gpu/coherence.h"
+#include "blackwall/gpu/deferred_cmdlist.h"
 #include "blackwall/gpu/state_shadow_wiring.h"
 #include "blackwall/gpu/descriptor_mirror.h"
 #include "blackwall/gpu/dred_forensics.h"
@@ -637,6 +638,7 @@ DredSettingsApplied EnableDredSettings() {
             __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
             reinterpret_cast<void**>(&settings))) ||
         !settings) {
+        blackwall::gpu::PublishDredCaptureState(blackwall::gpu::DredCaptureState{});
         return applied;
     }
     applied.settings = 1;
@@ -656,6 +658,17 @@ DredSettingsApplied EnableDredSettings() {
         settings1->Release();
     }
     settings->Release();
+    // Issue #766: publish what this device creation applied so the runner's
+    // crash evidence record carries the DRED capture state beside the AV trace
+    // ring. The record is written in the runner's module on a fault.
+    blackwall::gpu::DredCaptureState state;
+    state.capture_requested = applied.settings != 0;
+    state.settings = applied.settings != 0;
+    state.settings1 = applied.settings1 != 0;
+    state.auto_breadcrumbs = applied.auto_breadcrumbs != 0;
+    state.page_fault = applied.page_fault != 0;
+    state.breadcrumb_context = applied.breadcrumb_context != 0;
+    blackwall::gpu::PublishDredCaptureState(state);
     return applied;
 }
 
@@ -9313,6 +9326,10 @@ struct XboxD3D12GraphicsCommandListProxy {
     // draw's breadcrumb names them without reading the host objects.
     uint64_t last_pso_token = 0;
     uint64_t last_root_signature_token = 0;
+    // Issue #763: the id the deferred command-list pool knows this list by,
+    // assigned the first time a draw or dispatch is recorded with the switch
+    // `BLACKWALL_DEFERRED_CMD_LISTS` on.
+    uint32_t deferred_list_id = 0;
     // What the guest last bound for compute: the root signature, the pipeline
     // state and the root arguments. A clamping pass binds a signature and a
     // state of its own and then hands the record to `ExecuteIndirect`, which
@@ -9415,6 +9432,133 @@ static_assert(offsetof(XboxD3D12GraphicsCommandListProxy, ref_count) ==
 // immediately before the draw or the dispatch that reads them. Defined with the
 // binding machinery itself, further down the file.
 static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, bool compute);
+
+// ---------------------------------------------------------------------------
+// Issue #763: the deferred command-list pool called from the recording path
+//   (BLACKWALL_DEFERRED_CMD_LISTS)
+// ---------------------------------------------------------------------------
+// The pool and the recorder that feeds it (deferred_cmdlist.h) translate the
+// waiting draw and dispatch calls of a command list on the pool's workers and
+// apply the translated commands to the host command list in list order on the
+// recording thread. This is the shim side: each draw and dispatch proxy hands
+// its call to the recorder instead of calling the host list at once, every
+// proxy that touches the host list in another way drains the list's waiting
+// calls first (so the host list sees calls in record order), Close and the
+// queue ExecuteCommandLists proxies drain the lists they are handed before the
+// host executes them, a reset or released list drops what it was still
+// holding, and the pool's counters are published on the [STATS] line while
+// the switch is on. With the switch off (the default) nothing is recorded,
+// nothing is drained and the [STATS] line is the one it was.
+
+blackwall::gpu::DeferredCmdListRecorder& SharedDeferredCmdLists() {
+    static blackwall::gpu::DeferredCmdListRecorder recorder;
+    return recorder;
+}
+
+std::atomic<uint32_t> g_next_deferred_list_id{1};
+
+// The id the pool knows `obj` by. A command list records on one thread, so the
+// first reader of the field is the only one that assigns it.
+uint32_t DeferredListIdOf(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (obj->deferred_list_id == 0) {
+        obj->deferred_list_id = g_next_deferred_list_id.fetch_add(1, std::memory_order_relaxed);
+    }
+    return obj->deferred_list_id;
+}
+
+// The worker-side translation of one recorded call. The recording thread has
+// already captured everything the host call needs (the pipeline state the call
+// runs under, as its object identity, and the draw or dispatch arguments packed
+// into the argument words), so the worker hands them back as the command the
+// applier issues. It never fails for a call the recorder accepted.
+bool TranslateShimDeferredCall(const blackwall::gpu::DeferredCall& call,
+                               blackwall::gpu::RecordedCommand& out) {
+    out = blackwall::gpu::RecordedCommand{};
+    out.kind = call.kind;
+    out.object_id = call.object_id;
+    out.arg0 = call.arg0;
+    out.arg1 = call.arg1;
+    out.arg2 = call.arg2;
+    return true;
+}
+
+// Applies one translated command to the host command list. The pool calls this
+// on the recording thread, in list order, when a batch drains.
+void ApplyDeferredShimCommand(XboxD3D12GraphicsCommandListProxy* obj,
+                              const blackwall::gpu::RecordedCommand& command) {
+    if (!obj || !obj->pc_list) return;
+    switch (command.kind) {
+        case blackwall::gpu::DeferredCallKind::kDraw: {
+            const UINT v_count = static_cast<UINT>(command.arg0 & 0xFFFFFFFFull);
+            const UINT i_count = static_cast<UINT>(command.arg0 >> 32);
+            const UINT start_v = static_cast<UINT>(command.arg1 & 0xFFFFFFFFull);
+            const UINT start_i = static_cast<UINT>(command.arg1 >> 32);
+            obj->pc_list->DrawInstanced(v_count, i_count, start_v, start_i);
+            break;
+        }
+        case blackwall::gpu::DeferredCallKind::kDrawIndexed: {
+            const UINT idx_count = static_cast<UINT>(command.arg0 & 0xFFFFFFFFull);
+            const UINT inst_count = static_cast<UINT>(command.arg0 >> 32);
+            const UINT start_idx = static_cast<UINT>(command.arg1 & 0xFFFFFFFFull);
+            const INT base_vertex = static_cast<INT>(static_cast<int32_t>(command.arg1 >> 32));
+            const UINT start_inst = static_cast<UINT>(command.arg2 & 0xFFFFFFFFull);
+            obj->pc_list->DrawIndexedInstanced(idx_count, inst_count, start_idx, base_vertex,
+                                               start_inst);
+            break;
+        }
+        case blackwall::gpu::DeferredCallKind::kDispatch: {
+            const UINT x = static_cast<UINT>(command.arg0 & 0xFFFFFFFFull);
+            const UINT y = static_cast<UINT>(command.arg0 >> 32);
+            const UINT z = static_cast<UINT>(command.arg1 & 0xFFFFFFFFull);
+            obj->pc_list->Dispatch(x, y, z);
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// Drains the list's waiting calls through the pool, applying them to the host
+// command list in list order. Every proxy that touches the host list outside a
+// deferred draw or dispatch calls this before its own host call; with the
+// switch off it is one switch read and no host call.
+void DrainDeferredShimCalls(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (!obj || !obj->pc_list || !blackwall::gpu::DeferredCmdListEnabled()) return;
+    SharedDeferredCmdLists().Drain(
+        DeferredListIdOf(obj), &TranslateShimDeferredCall,
+        [obj](const blackwall::gpu::RecordedCommand& command) {
+            ApplyDeferredShimCommand(obj, command);
+        });
+}
+
+// Records a draw or a dispatch with the pool. Answers true when the call was
+// taken (the switch is on and the call waits for the list's next drain); a
+// false answer leaves the caller's inline host call to run as it does today.
+bool TryRecordDeferredShimCall(XboxD3D12GraphicsCommandListProxy* obj,
+                               blackwall::gpu::DeferredCallKind kind, uint64_t arg0,
+                               uint64_t arg1, uint64_t arg2) {
+    if (!obj || !obj->pc_list || !blackwall::gpu::DeferredCmdListEnabled()) return false;
+    blackwall::gpu::DeferredCall call;
+    call.kind = kind;
+    // The pipeline state the call runs under, as the guest object identity the
+    // worker translates against.
+    call.object_id = obj->last_pso_token;
+    call.arg0 = arg0;
+    call.arg1 = arg1;
+    call.arg2 = arg2;
+    return SharedDeferredCmdLists().Record(
+        DeferredListIdOf(obj), call, &TranslateShimDeferredCall,
+        [obj](const blackwall::gpu::RecordedCommand& command) {
+            ApplyDeferredShimCommand(obj, command);
+        });
+}
+
+// Drops what the list was still holding, without applying it: a reset or a
+// released list discards the recording it never finished.
+void ForgetDeferredShimCalls(XboxD3D12GraphicsCommandListProxy* obj) {
+    if (!obj || obj->deferred_list_id == 0) return;
+    SharedDeferredCmdLists().Discard(obj->deferred_list_id);
+}
 
 // ---------------------------------------------------------------------------
 // i443: the resolve transition table, as the render paths consult it
@@ -9805,6 +9949,8 @@ static void BindRuntimeCoverageTable(XboxD3D12GraphicsCommandListProxy* obj, boo
     if (obj->pc_list == nullptr) return;
     const UINT slot = compute ? obj->coverage_compute_slot : obj->coverage_graphics_slot;
     if (slot == UINT32_MAX || !obj->has_coverage_heap) return;
+    // Issue #763: a host binding goes in front of the calls already waiting.
+    DrainDeferredShimCalls(obj);
     if (compute) {
         obj->pc_list->SetComputeRootDescriptorTable(slot, obj->coverage_heap_start);
     } else {
@@ -9940,6 +10086,8 @@ static void FlushPendingRootTables(XboxD3D12GraphicsCommandListProxy* obj) {
     if (!obj->pc_list || obj->pending_tables.empty()) {
         return;
     }
+    // Issue #763: the tables go in front of the calls already waiting.
+    DrainDeferredShimCalls(obj);
     for (const auto& t : obj->pending_tables) {
         if (t.compute) {
             obj->pc_list->SetComputeRootDescriptorTable(t.slot, t.handle);
@@ -9994,6 +10142,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t,
             if (r) r->Release();
         }
         ForgetComputeRootState(obj);
+        // Issue #763: what the list still deferred goes with it, never applied.
+        ForgetDeferredShimCalls(obj);
         if (obj->pc_list) obj->pc_list->Release();
 #endif
         // Stage F78: the list's pass journal goes with it.
@@ -10005,6 +10155,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRelease(void* self, uintptr_t, uintptr_t,
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetName(void* self, uintptr_t name_ptr, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && name_ptr) return static_cast<intptr_t>(obj->pc_list->SetName(reinterpret_cast<LPCWSTR>(name_ptr)));
 #endif
     return 0;
@@ -10012,6 +10164,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetName(void* self, uintptr_t name_ptr, u
 intptr_t BLACKWALL_GDK_CALLBACK CmdListGetType(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) return static_cast<intptr_t>(obj->pc_list->GetType());
 #endif
     return 0;
@@ -10020,6 +10174,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClose(void* self, uintptr_t, uintptr_t, u
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
     if (obj->pc_list) {
+        // Issue #763: the list's waiting calls reach the host list before it
+        // closes, so the closed list holds every call the title recorded.
+        DrainDeferredShimCalls(obj);
         const HRESULT hr = obj->pc_list->Close();
         if (TraceEnabled()) {
             std::cerr << "[Blackwall][d3d12_xs] CmdList::Close(self=" << self << ") -> 0x"
@@ -10041,6 +10198,9 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
         pc_pso = reinterpret_cast<ID3D12PipelineState*>(pso_proxy->pc_obj);
     }
     obj->pending_tables.clear();
+    // Issue #763: a reset list discards the recording it never finished, so
+    // any call it was still holding is dropped and its numbering restarts.
+    ForgetDeferredShimCalls(obj);
     // i401: a reset list has transitioned nothing and copied nothing, so what it
     // believes about each key goes with the recording it described.
     obj->coherence.Reset();
@@ -10083,6 +10243,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListReset(void* self, uintptr_t pAlloc, uintp
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetDescriptorHeaps(void* self, uintptr_t num, uintptr_t ppHeaps, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj->pc_list || !ppHeaps || num == 0) return 0;
     // The tables a guest recorded name a handle inside the heap set that was
     // current when it recorded them. The set is being replaced here, so those
@@ -10136,6 +10298,8 @@ D3D12_RESOURCE_STATES SanitizePcResourceState(D3D12_RESOURCE_STATES state, D3D12
 intptr_t BLACKWALL_GDK_CALLBACK CmdListResourceBarrier(void* self, uintptr_t num, uintptr_t pBarriers, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj->pc_list || !pBarriers || num == 0) return 0;
     const auto* in = reinterpret_cast<const D3D12_RESOURCE_BARRIER*>(pBarriers);
     using blackwall::gpu::barriers::BarrierKey;
@@ -10391,6 +10555,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteIndirect(
     uintptr_t countBufferOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list || !pCommandSignature || !pArgumentBuffer) return 0;
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_EXECUTE_INDIRECT, obj->command_list_id,
@@ -10603,6 +10769,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyBufferRegion(
     void* self, uintptr_t pDstBuf, uintptr_t dstOffset, uintptr_t pSrcBuf, uintptr_t srcOffset, uintptr_t numBytes) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list || !pDstBuf || !pSrcBuf) return 0;
     auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDstBuf)->pc_res;
     auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrcBuf)->pc_res;
@@ -10625,6 +10793,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
     g_copy_texture_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list || !pDst || !pSrc) return 0;
     D3D12_TEXTURE_COPY_LOCATION dst = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(pDst);
     D3D12_TEXTURE_COPY_LOCATION src = *reinterpret_cast<const D3D12_TEXTURE_COPY_LOCATION*>(pSrc);
@@ -10711,6 +10881,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTextureRegion(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListClearState(void* self, uintptr_t pPso, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         ID3D12PipelineState* pc_pso = nullptr;
         if (pPso) {
@@ -10827,13 +10999,32 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(mip_residency.oom_refusals));
         }
 #endif
+        // Issue #763: the deferred command-list pool counters, printed only
+        // while BLACKWALL_DEFERRED_CMD_LISTS arms the recording path, so the
+        // line with the switch off is the one it was.
+        char deferred_cmd_fields[192] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::DeferredCmdListEnabled()) {
+            const blackwall::gpu::DeferredCmdListStats deferred =
+                SharedDeferredCmdLists().GetStats();
+            std::snprintf(deferred_cmd_fields, sizeof(deferred_cmd_fields),
+                          "defcmd_seen=%llu defcmd_deferred=%llu defcmd_applied=%llu "
+                          "defcmd_refused=%llu defcmd_fallbacks=%llu defcmd_max_depth=%llu ",
+                          static_cast<unsigned long long>(deferred.calls_seen),
+                          static_cast<unsigned long long>(deferred.calls_deferred),
+                          static_cast<unsigned long long>(deferred.calls_applied),
+                          static_cast<unsigned long long>(deferred.refused),
+                          static_cast<unsigned long long>(deferred.inline_fallbacks),
+                          static_cast<unsigned long long>(deferred.max_queue_depth));
+        }
+#endif
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "structural=%llu structural_refused=%llu %s%s%s\n",
+                     "structural=%llu structural_refused=%llu %s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -10846,7 +11037,7 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(unsupported.refused),
                      static_cast<unsigned long long>(structural.diagnosed),
                      static_cast<unsigned long long>(structural.refused), stall_fields,
-                     mip_residency_fields,
+                     mip_residency_fields, deferred_cmd_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -11039,13 +11230,26 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawInstanced(
                     return 0;
                 }
                 if (plan.action == d3d12x::RectListAction::SubstituteStrip) {
+                    // Issue #763: the topology goes in front of the list in host
+                    // order, so the calls already waiting drain before it.
+                    DrainDeferredShimCalls(obj);
                     obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
-        obj->pc_list->DrawInstanced(static_cast<UINT>(vCount), static_cast<UINT>(iCount),
-                                    static_cast<UINT>(startV), static_cast<UINT>(startI));
+        // Issue #763: with the switch on the draw waits in the list's deferred
+        // batch and reaches the host list in its own place at the next drain;
+        // with the switch off the host call is the one it always was.
+        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDraw,
+                                       (static_cast<uint64_t>(vCount) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(iCount) << 32),
+                                       (static_cast<uint64_t>(startV) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(startI) << 32),
+                                       0)) {
+            obj->pc_list->DrawInstanced(static_cast<UINT>(vCount), static_cast<UINT>(iCount),
+                                        static_cast<UINT>(startV), static_cast<UINT>(startI));
+        }
     }
 #endif
     return 0;
@@ -11111,14 +11315,27 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDrawIndexedInstanced(
                     return 0;
                 }
                 if (plan.action == d3d12x::RectListAction::SubstituteStrip) {
+                    // Issue #763: the topology goes in front of the list in host
+                    // order, so the calls already waiting drain before it.
+                    DrainDeferredShimCalls(obj);
                     obj->pc_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
                     g_rect_list_draws.fetch_add(1, std::memory_order_relaxed);
                 }
             }
         }
-        obj->pc_list->DrawIndexedInstanced(static_cast<UINT>(idxCount), static_cast<UINT>(instCount),
-                                           static_cast<UINT>(startIdx), static_cast<INT>(baseVertex),
-                                           static_cast<UINT>(startInst));
+        // Issue #763: with the switch on the draw waits in the list's deferred
+        // batch and reaches the host list in its own place at the next drain;
+        // with the switch off the host call is the one it always was.
+        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDrawIndexed,
+                                       (static_cast<uint64_t>(idxCount) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(instCount) << 32),
+                                       (static_cast<uint64_t>(startIdx) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(static_cast<uint32_t>(baseVertex)) << 32),
+                                       static_cast<uint64_t>(startInst) & 0xFFFFFFFFull)) {
+            obj->pc_list->DrawIndexedInstanced(static_cast<UINT>(idxCount), static_cast<UINT>(instCount),
+                                               static_cast<UINT>(startIdx), static_cast<INT>(baseVertex),
+                                               static_cast<UINT>(startInst));
+        }
     }
 #endif
     return 0;
@@ -11140,7 +11357,15 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
         // i443: a dispatch writes the bound targets too, so the table ends
         // their fast clear the same way a draw does.
         NoteBoundWriteTargets(obj);
-        obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+        // Issue #763: with the switch on the dispatch waits in the list's
+        // deferred batch and reaches the host list in its own place at the next
+        // drain; with the switch off the host call is the one it always was.
+        if (!TryRecordDeferredShimCall(obj, blackwall::gpu::DeferredCallKind::kDispatch,
+                                       (static_cast<uint64_t>(x) & 0xFFFFFFFFull) |
+                                           (static_cast<uint64_t>(y) << 32),
+                                       static_cast<uint64_t>(z) & 0xFFFFFFFFull, 0)) {
+            obj->pc_list->Dispatch(static_cast<UINT>(x), static_cast<UINT>(y), static_cast<UINT>(z));
+        }
     }
 #endif
     return 0;
@@ -11148,6 +11373,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatch(void* self, uintptr_t x, uintptr
 intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyResource(void* self, uintptr_t pDst, uintptr_t pSrc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pDst && pSrc) {
         auto* dst = reinterpret_cast<XboxD3D12ResourceProxy*>(pDst);
         auto* src = reinterpret_cast<XboxD3D12ResourceProxy*>(pSrc);
@@ -11168,6 +11395,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetPrimitiveTopology(void* self, uintpt
     const uint64_t n = topo_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 8) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetPrimitiveTopology(#" << n
                   << ", self=" << self << ", topo=" << topo << ")\n";
@@ -11192,6 +11421,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetViewports(void* self, uintptr_t num,
     const uint64_t n = g_set_vp_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pViewports && num > 0) {
         auto* vp = reinterpret_cast<const D3D12_VIEWPORT*>(pViewports);
         if (TraceEnabled() && n <= 4) {
@@ -11217,6 +11448,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t n
     const uint64_t n = sc_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pRects && num > 0) {
         auto* r = reinterpret_cast<const D3D12_RECT*>(pRects);
         if (TraceEnabled() && n <= 4) {
@@ -11237,6 +11470,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetScissorRects(void* self, uintptr_t n
 intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pFactor, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         const uint64_t digest = blackwall::gpu::state::StateWriteDigest(
             0x4246ull, pFactor ? reinterpret_cast<const void*>(pFactor) : nullptr,
@@ -11251,6 +11486,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetBlendFactor(void* self, uintptr_t pF
 intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetStencilRef(void* self, uintptr_t stencilRef, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         if (obj->state_shadow.NeedsStateWrite(blackwall::gpu::state::kOutputMerger, 1u,
                                              static_cast<uint64_t>(stencilRef))) {
@@ -11266,6 +11503,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
     g_set_pso_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     obj->last_pso_token = static_cast<uint64_t>(pPso);
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE, obj->command_list_id,
@@ -11341,6 +11580,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSignature(void* self, uintptr_t pRs, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     obj->last_root_signature_token = static_cast<uint64_t>(pRs);
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_COMPUTE_ROOT_SIGNATURE,
@@ -11389,6 +11630,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSignature(void* self, uint
     g_set_grs_count.fetch_add(1, std::memory_order_relaxed);
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     obj->last_root_signature_token = static_cast<uint64_t>(pRs);
     if (obj->owner_tdr) {
         obj->owner_tdr->Record(D3D12XBOX_COMMAND_KIND_SET_GRAPHICS_ROOT_SIGNATURE,
@@ -11435,6 +11678,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootDescriptorTable(
     void* self, uintptr_t rootParamIdx, uintptr_t baseDesc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         D3D12_GPU_DESCRIPTOR_HANDLE h{static_cast<UINT64>(baseDesc)};
         RecordPendingRootTable(obj, static_cast<UINT>(rootParamIdx), h, /*compute=*/true);
@@ -11458,6 +11703,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootDescriptorTable(
     const uint64_t n = g_set_gdt_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 8) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::SetGraphicsRootDescTable(#" << n
                   << ", param=" << rootParamIdx << ", gpu=0x" << std::hex << baseDesc << std::dec << ")\n";
@@ -11478,6 +11725,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstant(
     void* self, uintptr_t rootParamIdx, uintptr_t srcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRoot32BitConstant(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(srcData), static_cast<UINT>(destOffset));
@@ -11492,6 +11741,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstant(
     void* self, uintptr_t rootParamIdx, uintptr_t srcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetGraphicsRoot32BitConstant(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(srcData), static_cast<UINT>(destOffset));
@@ -11508,6 +11759,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRoot32BitConstants(
     void* self, uintptr_t rootParamIdx, uintptr_t numVals, uintptr_t pSrcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pSrcData) {
         obj->pc_list->SetComputeRoot32BitConstants(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(numVals),
@@ -11523,6 +11776,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
     void* self, uintptr_t rootParamIdx, uintptr_t numVals, uintptr_t pSrcData, uintptr_t destOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list && pSrcData) {
         obj->pc_list->SetGraphicsRoot32BitConstants(
             static_cast<UINT>(rootParamIdx), static_cast<UINT>(numVals),
@@ -11537,6 +11792,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRoot32BitConstants(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/true);
@@ -11550,6 +11807,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootCBV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetGraphicsRootConstantBufferView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/false);
@@ -11563,6 +11822,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootCBV(void* self, uintptr_t 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetComputeRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/true);
@@ -11576,6 +11837,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootSRV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         obj->pc_list->SetGraphicsRootShaderResourceView(static_cast<UINT>(idx), static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(loc));
         ComputeRootArgument& arg = TrackedRootArgument(obj, static_cast<UINT>(idx), /*compute=*/false);
@@ -11589,6 +11852,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootSRV(void* self, uintptr_t 
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         // F10: the buffer this root descriptor names may be written by the shader,
         // so the shadow it belongs to has a writeback waiting.
@@ -11605,6 +11870,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetComputeRootUAV(void* self, uintptr_t i
 intptr_t BLACKWALL_GDK_CALLBACK CmdListSetGraphicsRootUAV(void* self, uintptr_t idx, uintptr_t loc, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     // F10: a render target a shader may write through a UAV is a write the
     // writeback has to see, the same as a compute one.
     NoteUavBindingAddress(static_cast<uint64_t>(loc));
@@ -11622,6 +11889,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetIndexBuffer(void* self, uintptr_t pV
     const uint64_t n = g_set_ib_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 4 && pView) {
         auto* ib = reinterpret_cast<const D3D12_INDEX_BUFFER_VIEW*>(pView);
         std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetIndexBuffer(#" << n
@@ -11644,6 +11913,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListIASetVertexBuffers(
     const uint64_t n = g_set_vb_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 4 && pViews && numViews > 0) {
         auto* vb = reinterpret_cast<const D3D12_VERTEX_BUFFER_VIEW*>(pViews);
         std::cerr << "[Blackwall][d3d12_xs] CmdList::IASetVertexBuffers(#" << n
@@ -11670,6 +11941,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetRenderTargets(
     const uint64_t n = g_om_set_rt_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 6) {
         uintptr_t rtv0 = (pRTVs && numRTVs > 0) ? reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pRTVs)[0].ptr : 0;
         uintptr_t dsv0 = pDSV ? reinterpret_cast<const D3D12_CPU_DESCRIPTOR_HANDLE*>(pDSV)->ptr : 0;
@@ -11765,6 +12038,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearDepthStencilView(
     uintptr_t numRects, uintptr_t pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dsv)};
         // Note: on Win64 ABI float arg3 is passed in XMM3; use ClearDepthStencilView with
@@ -11782,6 +12057,8 @@ void BLACKWALL_GDK_CALLBACK CmdListClearDepthStencilViewTyped(
     uint32_t numRects, const void* pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj->pc_list) {
         D3D12_CPU_DESCRIPTOR_HANDLE h{static_cast<SIZE_T>(dsv)};
         const auto plan = obj->state_shadow.PlanClear(
@@ -11800,6 +12077,8 @@ void BLACKWALL_GDK_CALLBACK CmdListClearRenderTargetViewTyped(
     const uint64_t n = g_clear_rtv_count.fetch_add(1, std::memory_order_relaxed) + 1;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (TraceEnabled() && n <= 5 && colorRgba) {
         std::cerr << "[Blackwall][d3d12_xs] CmdList::ClearRTV(#" << n
                   << ", rtv=0x" << std::hex << rtv << std::dec
@@ -11835,6 +12114,8 @@ intptr_t Pix3ListMarker(void* self, uintptr_t metadata, uintptr_t data, uintptr_
                         blackwall::gpu::pix3::EventKind kind) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (obj == nullptr) return 0;
     // Both switches off is the no-op the slots were before this stage: no
     // decode, no journal, no cost beyond the two cached switch reads.
@@ -11913,6 +12194,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListFlushPipelineX(void* self, uintptr_t flag
     }
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     // i401: the drain stays whole. Neither the address nor `flags` says which
     // resource the flush is about; the reasoning is at `RecordWholeGpuUavDrain`.
     RecordWholeGpuUavDrain(obj);
@@ -12063,6 +12346,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyTiles(
     uintptr_t buffer_offset, uintptr_t flags) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* tiled_res = reinterpret_cast<XboxD3D12ResourceProxy*>(pTiledResource);
     auto* buffer = reinterpret_cast<XboxD3D12ResourceProxy*>(pBuffer);
     if (!obj || !obj->pc_list || !tiled_res || !tiled_res->pc_res || !buffer || !buffer->pc_res) {
@@ -12164,6 +12449,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
     uintptr_t srcSubresource, uintptr_t format, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12Resource* dst = HostResourceOf(pDst);
     ID3D12Resource* src = HostResourceOf(pSrc);
     if (!obj || !obj->pc_list || !dst || !src) return static_cast<intptr_t>(E_INVALIDARG);
@@ -12187,6 +12474,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresource(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListExecuteBundle(void* self, uintptr_t pList, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* bundle = reinterpret_cast<XboxD3D12GraphicsCommandListProxy*>(pList);
     if (!obj || !obj->pc_list || !bundle || !bundle->pc_list) {
         return static_cast<intptr_t>(E_INVALIDARG);
@@ -12209,6 +12498,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginQuery(
     void* self, uintptr_t pHeap, uintptr_t type, uintptr_t index, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
     if (!obj || !obj->pc_list || !heap) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->BeginQuery(heap, static_cast<D3D12_QUERY_TYPE>(type), static_cast<UINT>(index));
@@ -12223,6 +12514,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEndQuery(
     void* self, uintptr_t pHeap, uintptr_t type, uintptr_t index, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
     if (!obj || !obj->pc_list || !heap) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->EndQuery(heap, static_cast<D3D12_QUERY_TYPE>(type),
@@ -12239,6 +12532,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveQueryData(
     uintptr_t pDst, uintptr_t alignedOffset) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12QueryHeap* heap = HostQueryHeapOf(pHeap);
     ID3D12Resource* dst = HostResourceOf(pDst);
     if (!obj || !obj->pc_list || !heap || !dst) return static_cast<intptr_t>(E_INVALIDARG);
@@ -12257,6 +12552,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPredication(
     void* self, uintptr_t pBuffer, uintptr_t offset, uintptr_t operation, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->SetPredication(HostResourceOf(pBuffer), static_cast<UINT64>(offset),
                                  static_cast<D3D12_PREDICATION_OP>(operation));
@@ -12273,6 +12570,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearUnorderedAccessViewUint(
     uintptr_t numRects, uintptr_t pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
     D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
     gpu.ptr = static_cast<UINT64>(viewGpu);
@@ -12293,6 +12592,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListClearUnorderedAccessViewFloat(
     uintptr_t numRects, uintptr_t pRects) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
     D3D12_CPU_DESCRIPTOR_HANDLE cpu{};
     gpu.ptr = static_cast<UINT64>(viewGpu);
@@ -12312,6 +12613,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDiscardResource(
     void* self, uintptr_t pRes, uintptr_t pRegion, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     ID3D12Resource* res = HostResourceOf(pRes);
     if (!obj || !obj->pc_list || !res) return static_cast<intptr_t>(E_INVALIDARG);
     obj->pc_list->DiscardResource(res, reinterpret_cast<const D3D12_DISCARD_REGION*>(pRegion));
@@ -12328,6 +12631,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginRenderPass(
     void* self, uintptr_t numRts, uintptr_t pRtDescs, uintptr_t pDsDesc, uintptr_t rtFlags) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (numRts != 0 && !pRtDescs) {
@@ -12350,6 +12655,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBeginRenderPass(
 intptr_t BLACKWALL_GDK_CALLBACK CmdListEndRenderPass(void* self, uintptr_t, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->EndRenderPass();
@@ -12367,6 +12674,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListOMSetDepthBounds(
     void* self, float min_bound, float max_bound, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->OMSetDepthBounds(min_bound, max_bound);
@@ -12383,6 +12692,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListResolveSubresourceRegion(
     uintptr_t pSrc, uintptr_t srcSub, uintptr_t pSrcRect, uintptr_t format, uintptr_t mode) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList1>(obj ? obj->pc_list : nullptr);
     ID3D12Resource* dst = HostResourceOf(pDst);
     ID3D12Resource* src = HostResourceOf(pSrc);
@@ -12448,6 +12759,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListBuildRaytracingAccelerationStructure(
     void* self, uintptr_t pDesc, uintptr_t numPostbuild, uintptr_t pPostbuild) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list || !pDesc) {
         if (list) list->Release();
@@ -12470,6 +12783,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEmitRaytracingAccelerationStructurePostbu
     void* self, uintptr_t pDesc, uintptr_t num, uintptr_t pSrc) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (pDesc == 0) {
@@ -12491,6 +12806,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListCopyRaytracingAccelerationStructure(
     void* self, uintptr_t dst, uintptr_t src, uintptr_t mode, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (dst == 0 || src == 0) {
@@ -12513,6 +12830,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState1(
     void* self, uintptr_t pStateObject, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (pStateObject == 0) {
@@ -12542,6 +12861,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchRays(
     void* self, uintptr_t pDesc, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList4>(obj ? obj->pc_list : nullptr);
     if (!list || !pDesc) {
         if (list) list->Release();
@@ -12560,6 +12881,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetShadingRate(
     void* self, uintptr_t base, uintptr_t pCombiners, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList5>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->RSSetShadingRate(static_cast<D3D12_SHADING_RATE>(base),
@@ -12576,6 +12899,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListRSSetShadingRateImage(
     void* self, uintptr_t pImage, uintptr_t, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList5>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     list->RSSetShadingRateImage(HostResourceOf(pImage));
@@ -12599,6 +12924,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListDispatchMesh(
     void* self, uintptr_t x, uintptr_t y, uintptr_t z, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList6>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     if (obj->last_pso_token == 0) {
@@ -12622,6 +12949,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListEnhancedBarrier(
     void* self, uintptr_t numGroups, uintptr_t pGroups, uintptr_t) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     auto* list = HostListInterface<ID3D12GraphicsCommandList7>(obj ? obj->pc_list : nullptr);
     if (!list) return static_cast<intptr_t>(E_NOTIMPL);
     const auto* groups = reinterpret_cast<const D3D12_BARRIER_GROUP*>(pGroups);
@@ -12737,6 +13066,8 @@ intptr_t CmdListSyncPointXImpl(void* self, uintptr_t sync, uintptr_t control,
                                uintptr_t address, uintptr_t size, const char* name) {
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12GraphicsCommandListProxy*>(self);
+    // Issue #763: the waiting draw and dispatch calls reach the host list first.
+    DrainDeferredShimCalls(obj);
     if (!obj || !obj->pc_list) return static_cast<intptr_t>(E_INVALIDARG);
     if (TraceEnabled()) {
         char line[160];
@@ -13388,6 +13719,14 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
     // the read views the submitted lists name.
     SyncMirroredHeapsBeforeExecute();
     auto** guest_lists = reinterpret_cast<XboxD3D12GraphicsCommandListProxy**>(ppLists);
+    // Issue #763: every call a submitted list still holds deferred reaches its
+    // host list, in that list's order, before the queue executes the list. A
+    // list that was closed already drained at Close, so this is a no-op for it.
+    if (blackwall::gpu::DeferredCmdListEnabled()) {
+        for (uintptr_t i = 0; i < num; ++i) {
+            if (guest_lists[i]) DrainDeferredShimCalls(guest_lists[i]);
+        }
+    }
     // Stage F78: the closed pass intervals the submitted lists bracketed are
     // adopted once this submission is on the queue, and the queue's timestamp
     // queries are resolved into the per-pass breakdown. Off unless
@@ -15852,6 +16191,10 @@ std::atomic<uint64_t> g_srv_translation_refusals{0};
 std::atomic<uint64_t> g_rt_format_standins{0};
 std::atomic<uint64_t> g_placed_resource_count{0};
 std::atomic<uint64_t> g_placed_fallback_count{0};
+// Issue #767: the placed-resource path over an opened XMem heap.
+std::atomic<uint64_t> g_opened_heap_placed_resources{0};
+std::atomic<uint64_t> g_opened_heap_placement_refusals{0};
+std::atomic<uint64_t> g_opened_heap_placement_fallbacks{0};
 std::atomic<uint64_t> g_aliased_placement_count{0};
 std::atomic<uint64_t> g_aliased_bytes{0};
 std::atomic<uint64_t> g_heap_refusals{0};
@@ -15887,8 +16230,19 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
     if (!device || size == 0 || !XMemOpenedHeapsEnabled()) {
         return nullptr;
     }
+    // Issue #767: only attempt the opened heap when the adapter reports the
+    // feature. The support probe is cached per device by the live probe; an
+    // unsupported adapter or missing interface falls through to the existing
+    // host heap and copy path and is counted.
+    const blackwall::XMemProbeOutcome support_outcome =
+        blackwall::XMemProbeExistingHeapSupport(device, nullptr);
+    if (support_outcome != blackwall::XMemProbeOutcome::Ok) {
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
+        return nullptr;
+    }
     ID3D12Device3* device3 = nullptr;
     if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // F38: named as the type it is rather than `auto`, because the pages this
@@ -15903,6 +16257,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
              .ok() ||
         !range) {
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     if (!runtime.Allocator()
@@ -15910,6 +16265,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
              .ok()) {
         runtime.Allocator().Release(range, static_cast<size_t>(aligned));
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // The range is its own whole allocation, committed, one protection, a buffer,
@@ -15930,6 +16286,7 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
         blackwall::XMemRung::OpenedHeap) {
         runtime.Allocator().Release(range, static_cast<size_t>(aligned));
         device3->Release();
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
     // F71: the promotion path first. The span's pages are promoted into a
@@ -15989,6 +16346,8 @@ ID3D12Heap* TryOpenHostHeapFromXMemRange(ID3D12Device* device, uint64_t size, vo
         if (FAILED(hr) || !heap) {
             device3->Release();
             runtime.Allocator().Release(range, static_cast<size_t>(aligned));
+            g_opened_heap_placement_refusals.fetch_add(1, std::memory_order_relaxed);
+            g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
             return nullptr;
         }
     }
@@ -16393,7 +16752,12 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
             obj->null_view_buffer->Release();
             obj->null_view_buffer = nullptr;
         }
-        if (obj->pc_device) obj->pc_device->Release();
+        if (obj->pc_device) {
+            if (obj->owner_device_handle == 0) {
+                blackwall::XMemClearProcessDevice(obj->pc_device);
+            }
+            obj->pc_device->Release();
+        }
         if (obj->pc_adapter) obj->pc_adapter->Release();
         // Stage F78: the device's query heap, readback buffer and resolve list
         // go with the last proxy over it.
@@ -19770,7 +20134,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
     bool record_placement = false;
     bool aliased = false;
     uint64_t aliased_bytes = 0;
-    if (heap->pc_heap && placement_bytes != 0) {
+    // Issue #767: one placed-resource path over the opened heap. The adapter
+    // must report existing heaps, the heap must have been opened over XMem, the
+    // description must be a buffer or a ROW_MAJOR texture (P5), and the placed
+    // resource over the opened heap carries ALLOW_CROSS_ADAPTER (P6). Any
+    // refusal falls back to the existing copy path and is counted.
+    const bool opened_heap = heap->opened_from_xmem;
+    const bool opened_shape_ok =
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+        desc.Layout == D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    bool opened_refused = false;
+    if (opened_heap && !opened_shape_ok) {
+        opened_refused = true;
+    } else if (heap->pc_heap && placement_bytes != 0) {
         blackwall::gpu::HeapPlacementPlan plan;
         {
             std::lock_guard<std::mutex> lock(heap->placements_mutex);
@@ -19779,9 +20155,15 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
         }
         if (plan.outcome == blackwall::gpu::HeapPlacementOutcome::Placed ||
             plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased) {
+            D3D12_RESOURCE_DESC host_desc = desc;
+            if (opened_heap) {
+                host_desc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
+                    static_cast<uint32_t>(host_desc.Flags) |
+                    D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER);
+            }
             ID3D12Resource* placed = nullptr;
             const HRESULT placed_hr = obj->pc_device->CreatePlacedResource(
-                heap->pc_heap, heapOffset, &desc, state, clear_value, IID_PPV_ARGS(&placed));
+                heap->pc_heap, heapOffset, &host_desc, state, clear_value, IID_PPV_ARGS(&placed));
             if (SUCCEEDED(placed_hr) && placed) {
                 XboxD3D12ResourceProxy* proxy = BuildResourceProxy(
                     obj, placed, desc, title_format, heap->desc.Properties.Type, state, false,
@@ -19795,6 +20177,9 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
                 aliased = plan.outcome == blackwall::gpu::HeapPlacementOutcome::Aliased;
                 aliased_bytes = plan.aliased_bytes;
                 g_placed_resource_count.fetch_add(1, std::memory_order_relaxed);
+                if (opened_heap) {
+                    g_opened_heap_placed_resources.fetch_add(1, std::memory_order_relaxed);
+                }
                 // Issue #310: placed resources count like committed ones, the
                 // routing gap covers both (see ReportDeviceResourceServed).
                 ReportDeviceResourceServed();
@@ -19812,7 +20197,20 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePlacedResource(
                 *out = proxy;
                 return 0;
             }
+            if (opened_heap) {
+                opened_refused = true;
+            }
+        } else if (opened_heap) {
+            opened_refused = true;
         }
+    } else if (opened_heap) {
+        opened_refused = true;
+    }
+    if (opened_heap) {
+        if (opened_refused) {
+            g_opened_heap_placement_refusals.fetch_add(1, std::memory_order_relaxed);
+        }
+        g_opened_heap_placement_fallbacks.fetch_add(1, std::memory_order_relaxed);
     }
 
     // The placement was not one the host could make. The title still gets its
@@ -22901,6 +23299,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
         // Stage F78: the per-queue timestamp profiler holds one query heap per
         // host device; this is where the device joins it.
         blackwall::gpu::passes::GpuPassProfiler::Global().AttachDevice(pc_dev, pc_dev);
+        blackwall::XMemSetProcessDevice(pc_dev);
         proxy->tdr.dred_auto_breadcrumbs = dred.auto_breadcrumbs;
         proxy->tdr.dred_page_fault = dred.page_fault;
         proxy->tdr.dred.settings = dred.settings != 0;
@@ -22921,6 +23320,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
     // device's own wave-lane answer).
     if (SUCCEEDED(hr) && ppvDevice != nullptr && *ppvDevice != nullptr) {
         blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppvDevice);
+        blackwall::XMemSetProcessDevice(*ppvDevice);
     }
 
     if (adapter) adapter->Release();
@@ -22957,6 +23357,7 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XsCreateDevice(
     // resolved once at device creation.
     if (created >= 0 && ppDevice != nullptr && *ppDevice != nullptr) {
         blackwall::gpu::ResolveHostDeviceFactsForDevice(*ppDevice);
+        blackwall::XMemSetProcessDevice(*ppDevice);
     }
     return created;
 #else
@@ -23192,6 +23593,8 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
             return static_cast<int32_t>(st.code);
         }
         ProbeDredSupport(static_cast<ID3D12Device*>(state->backend->NativeDevice()), state->tdr);
+        // Issue #767: the live existing-heaps probe reads the process device.
+        blackwall::XMemSetProcessDevice(state->backend->NativeDevice());
     }
     // Issue #582: publish the selected adapter's dedicated VRAM before the first
     // present so the live run evidence record's memory budget band follows the
@@ -23221,6 +23624,9 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     // carries everything the last frames drew with, and the states released on
     // the way out carry their `dropped` marks.
     FlushDrawnPsoHotset(*it->second);
+    if (it->second->backend) {
+        blackwall::XMemClearProcessDevice(it->second->backend->NativeDevice());
+    }
     g_devices.erase(it);
     return 0;
 }
@@ -24488,6 +24894,12 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
     out_stats->RefusedHeaps = g_heap_refusals.load(std::memory_order_relaxed);
     out_stats->PlacedResources = g_placed_resource_count.load(std::memory_order_relaxed);
     out_stats->CommittedFallbacks = g_placed_fallback_count.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacedResources =
+        g_opened_heap_placed_resources.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacementRefusals =
+        g_opened_heap_placement_refusals.load(std::memory_order_relaxed);
+    out_stats->OpenedHeapPlacementFallbacks =
+        g_opened_heap_placement_fallbacks.load(std::memory_order_relaxed);
     out_stats->AliasedPlacements = g_aliased_placement_count.load(std::memory_order_relaxed);
     out_stats->AliasedBytes = g_aliased_bytes.load(std::memory_order_relaxed);
     const blackwall::XMemPageRegistrySnapshot registry =
@@ -28796,6 +29208,9 @@ static uint32_t ApplyGuestRootBindings(XboxD3D12GraphicsCommandListProxy* obj, b
         static_cast<ID3D12Device*>(dev.backend->NativeDevice()) != obj->pc_device) {
         return 0;
     }
+    // Issue #763: the bindings go in front of the calls already waiting on the
+    // list, so the host list keeps the order the title recorded.
+    DrainDeferredShimCalls(obj);
     return ApplyRootBindings(dev, *rs_it->second, obj->pc_list, compute);
 }
 #endif

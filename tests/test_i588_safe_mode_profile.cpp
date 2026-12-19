@@ -426,22 +426,91 @@ void TestSyntheticBootReachesPresentWithSafeModeOn() {
     SX_REQUIRE(!plain.LastBootSafeMode());
 }
 
-bool HasReservedTitleImageLine(const std::string& text) {
+bool HasTitleImageLineContaining(const std::string& text, const std::string& needle) {
     size_t pos = 0;
     const std::string prefix = "[Blackwall][console] range=title-image";
     while ((pos = text.find(prefix, pos)) != std::string::npos) {
         const size_t end = text.find('\n', pos);
         const std::string line =
             (end == std::string::npos) ? text.substr(pos) : text.substr(pos, end - pos);
-        if (line.find("outcome=reserved") != std::string::npos) return true;
+        if (line.find(needle) != std::string::npos) return true;
         pos = (end == std::string::npos) ? text.size() : end + 1;
     }
     return false;
 }
 
+bool HasReservedTitleImageLine(const std::string& text) {
+    return HasTitleImageLineContaining(text, "outcome=reserved");
+}
+
+// The entry step reserves the guest title image window at its fixed base with
+// VirtualAlloc. A host address-space collision refuses that fixed-base range:
+// the entry step logs outcome=refused with this reason and the boot continues,
+// as documented. Any other refusal reason is a runner answer, not a host
+// collision.
+bool HasHostRefusedTitleImageLine(const std::string& text) {
+    size_t pos = 0;
+    const std::string prefix = "[Blackwall][console] range=title-image";
+    while ((pos = text.find(prefix, pos)) != std::string::npos) {
+        const size_t end = text.find('\n', pos);
+        const std::string line =
+            (end == std::string::npos) ? text.substr(pos) : text.substr(pos, end - pos);
+        if (line.find("outcome=refused") != std::string::npos &&
+            line.find("reason=\"reserve failed\"") != std::string::npos) {
+            return true;
+        }
+        pos = (end == std::string::npos) ? text.size() : end + 1;
+    }
+    return false;
+}
+
+// Runs the built runner and expects the entry step to reserve the title image
+// range. Windows randomizes the base of the process heap and the other private
+// mappings across a range that covers the guest window, so a rare child starts
+// with a mapping already inside the window; the entry step then correctly logs
+// the host refusal and the boot continues. Each retry is a fresh process with
+// a fresh address layout, so a retry on that host refusal is independent,
+// while a missing console line (the entry step skipped the reservation) or any
+// other refusal stays a hard failure.
+constexpr int kTitleImageReservationAttempts = 8;
+
+ProcessResult RunExpectingReservedTitleImage(const std::vector<std::string>& args,
+                                             const std::string& log_path) {
+    ProcessResult run;
+    for (int attempt = 1; attempt <= kTitleImageReservationAttempts; ++attempt) {
+        run = RunProcess(RunnerExe(), args, log_path);
+        if (!run.started || run.exit_code != 0) return run;
+        if (HasReservedTitleImageLine(run.output)) return run;
+        if (!HasHostRefusedTitleImageLine(run.output)) return run;
+        std::fprintf(stderr,
+                     "[test_i588] title image range refused by the host address layout "
+                     "(attempt %d of %d), retrying in a fresh process\n",
+                     attempt, kTitleImageReservationAttempts);
+    }
+    return run;
+}
+
 void TestSafeModeConsoleReservationEntry() {
     const std::string log_path = TempPath("blackwall_i588_console.log");
     const std::string package = PackagePath("default_boot_probe");
+
+    // The line parsers agree with the documented line shapes and never match
+    // each other's outcome or the summary line.
+    const std::string reserved_line =
+        "[Blackwall][console] range=title-image base=0x0000000140000000 bytes=134217728 "
+        "outcome=reserved purpose=\"guest title image window\"\n";
+    const std::string host_refused_line =
+        "[Blackwall][console] range=title-image base=0x0000000140000000 bytes=134217728 "
+        "outcome=refused reason=\"reserve failed\" purpose=\"guest title image window\"\n";
+    const std::string summary_line =
+        "[Blackwall][console] reservation reserved=1 refused=1 "
+        "ranges=title-image:refused,low4g-cushion:reserved\n";
+    SX_REQUIRE(HasReservedTitleImageLine(reserved_line));
+    SX_REQUIRE(!HasHostRefusedTitleImageLine(reserved_line));
+    SX_REQUIRE(HasHostRefusedTitleImageLine(host_refused_line));
+    SX_REQUIRE(!HasReservedTitleImageLine(host_refused_line));
+    SX_REQUIRE(!HasReservedTitleImageLine(summary_line));
+    SX_REQUIRE(!HasHostRefusedTitleImageLine(summary_line));
 
     // 1) Inherited BLACKWALL_CONSOLE_RESERVATION=1 with --safe-mode: the entry
     //    step resolves safe mode from the flag and reserves no range.
@@ -477,9 +546,13 @@ void TestSafeModeConsoleReservationEntry() {
     ClearEnvironment();
     SetEnvironment("BLACKWALL_CONSOLE_RESERVATION", "1");
     SetEnvironment("BLACKWALL_SAFE_MODE", "1");
-    run = RunProcess(RunnerExe(),
-                     {"boot", package, "--headless", "--warp", "--no-safe-mode"}, log_path);
+    run = RunExpectingReservedTitleImage(
+        {"boot", package, "--headless", "--warp", "--no-safe-mode"}, log_path);
     SX_REQUIRE(run.started);
+    if (run.exit_code != 0 || !HasReservedTitleImageLine(run.output)) {
+        std::fprintf(stderr, "[test_i588] console --no-safe-mode output:\n%s\n",
+                     run.output.c_str());
+    }
     SX_REQUIRE(run.exit_code == 0);
     SX_REQUIRE(HasReservedTitleImageLine(run.output));
 
@@ -487,8 +560,12 @@ void TestSafeModeConsoleReservationEntry() {
     //    range when the inherited switch is on.
     ClearEnvironment();
     SetEnvironment("BLACKWALL_CONSOLE_RESERVATION", "1");
-    run = RunProcess(RunnerExe(), {"boot", package, "--headless", "--warp"}, log_path);
+    run = RunExpectingReservedTitleImage({"boot", package, "--headless", "--warp"}, log_path);
     SX_REQUIRE(run.started);
+    if (run.exit_code != 0 || !HasReservedTitleImageLine(run.output)) {
+        std::fprintf(stderr, "[test_i588] console safe-mode-off output:\n%s\n",
+                     run.output.c_str());
+    }
     SX_REQUIRE(run.exit_code == 0);
     SX_REQUIRE(HasReservedTitleImageLine(run.output));
 
