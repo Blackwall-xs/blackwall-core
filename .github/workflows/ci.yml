@@ -204,8 +204,8 @@ jobs:
       - name: Configure CMake
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
-      - name: Build the benchmark harness
-        run: cmake --build build --target blackwall_bench
+      - name: Build the benchmark harness and the runner
+        run: cmake --build build --target blackwall_bench blackwall
 
       - name: Run the Stage 4 frame loop
         run: ./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json
@@ -224,6 +224,35 @@ jobs:
 
       - name: Run the Stage 4 performance regression gate at the 30 fps tier
         run: python tools/stage4_perf_gate.py --report stage4-bench-30fps.json --expect-budget-tier 30fps
+
+      # Issue #841: verify warm-cache coverage over the synthetic pipeline book
+      # (the checked-in warm-cache fixture, materialised into stage4-warm-cache)
+      # and gate its hot set floor against the baseline's warm_cache block.
+      - name: Materialise the synthetic warm cache book
+        shell: python
+        run: |
+          import os, shutil
+          fixture = os.path.join("tests", "fixtures", "warm-cache")
+          cache = "stage4-warm-cache"
+          os.makedirs(cache, exist_ok=True)
+          with open(os.path.join(fixture, "blobs.txt"), encoding="utf-8") as source:
+              for line in source:
+                  line = line.rstrip()
+                  if not line:
+                      continue
+                  name, content = line.split(" ", 1)
+                  with open(os.path.join(cache, name), "wb") as blob:
+                      blob.write(content.encode("utf-8"))
+          shutil.copyfile(os.path.join(fixture, "warm-manifest.txt"),
+                          os.path.join(cache, "warm-manifest.txt"))
+          shutil.copyfile(os.path.join(fixture, "drawn-pipelines.txt"),
+                          os.path.join(cache, "drawn-pipelines.txt"))
+
+      - name: Verify warm-cache coverage over the synthetic pipeline book
+        run: ./build/blackwall.exe prepare-shaders stage4-warm-cache --verify --coverage-json warm-cache-coverage.json
+
+      - name: Gate the warm-cache coverage hot set floor
+        run: python tools/stage4_perf_gate.py --coverage-json warm-cache-coverage.json
 
       # Kept even when the gate fails: the report is what says which metric had
       # no reading, so losing it would leave the failure unexplained.
@@ -249,6 +278,14 @@ jobs:
         with:
           name: stage4-bench-30fps-report
           path: stage4-bench-30fps.json
+          if-no-files-found: error
+
+      - name: Keep the warm-cache coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage4-warm-cache-coverage
+          path: warm-cache-coverage.json
           if-no-files-found: error
 
   cpu-shader-linux:

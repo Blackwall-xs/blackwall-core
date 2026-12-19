@@ -137,6 +137,28 @@ struct DredCaptureStateFixed {
 
 void ReadDredCaptureStateFixed(DredCaptureStateFixed* out);
 
+// Issue #837: the first device-removal reason the shim's removal latch saw in
+// this process. The latch publishes it from every removal report (present,
+// fence, submit, draw and the on-demand diagnostics read), keeping only the
+// first non-zero HRESULT. The runner reads it at boot end through a fixed
+// snapshot of the shared page every module of the process maps, so a lost
+// device reaches the boot report without the opt-in debug-print trap.
+void PublishDeviceRemoval(int32_t hresult);
+
+struct DeviceRemovalStateFixed {
+    // False when the page lock was held at the read; the fields below are then
+    // the defaults and not trustworthy.
+    bool readable = true;
+    bool removed = false;
+    int32_t hresult = 0;
+};
+
+void ReadDeviceRemovalStateFixed(DeviceRemovalStateFixed* out);
+
+// Clears the first removal record for a new boot. Called by the runner at boot
+// start and by tests.
+void ResetDeviceRemovalState();
+
 // The capture as the block of text a log or a crash report carries. The block
 // starts with a `DRED forensics` line, states what the settings objects allowed,
 // the device state and the page fault, then every breadcrumb node with its

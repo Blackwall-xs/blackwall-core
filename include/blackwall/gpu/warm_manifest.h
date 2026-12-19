@@ -244,4 +244,23 @@ uint64_t WarmCacheIdentity();
 // directory is empty.
 std::string WarmCacheFaultedListPath(const std::string& directory);
 
+// ---------------------------------------------------------------------------
+// Issue #841 - the synthetic shader blob set the Stage 4 bench drives
+// ---------------------------------------------------------------------------
+//
+// The bench's shader and PSO cache counters are measured over a fixed set of
+// synthetic shader blobs, never a title's bytes and never a binary file: the
+// same four generic blob identities and short contents as the checked-in
+// warm-cache fixture table (tests/fixtures/warm-cache/blobs.txt), carried here
+// so the bench binary does not depend on the test tree. Every blob is a name,
+// a 64-bit identity parsed from that name and a small byte string.
+struct SyntheticShaderBlob {
+    uint64_t key = 0;
+    std::string name;
+    std::string bytes;
+};
+
+// The fixed four-blob set, in ascending key order.
+const std::vector<SyntheticShaderBlob>& SyntheticShaderBlobSet();
+
 }  // namespace blackwall::gpu
