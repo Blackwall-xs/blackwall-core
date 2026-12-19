@@ -629,7 +629,12 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PRELOAD_RAM_FLOOR_MB", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PRESENT_VSYNC", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PRESENT_PACE", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #577: the asynchronous blob writer and the read-ahead prefetch
+        // change when and how blobs are read and written, never the cached
+        // bytes or the cache identity.
+        {"BLACKWALL_PSO_BLOB_ASYNC", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_BLOB_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_PSO_BLOB_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_COMPILER_GUARD", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PSO_EVICT", WarmEnvCacheClass::kRuntimeOnly},
@@ -1194,6 +1199,100 @@ std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report) {
     WriteHotsetCoverageFields(writer, report);
     writer.CloseObject();
     return writer.Take();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #577 - bounded read-ahead plan for the recorded per-state blobs
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Splits the manifest text into lines, dropping a trailing carriage return.
+std::vector<std::string> SplitManifestLines(const std::string& text) {
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < text.size()) {
+        const size_t newline = text.find('\n', start);
+        std::string line = newline == std::string::npos ? text.substr(start)
+                                                        : text.substr(start, newline - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        if (newline == std::string::npos) break;
+        start = newline + 1;
+    }
+    return lines;
+}
+
+// True when the manifest's header, trailer and body digest hold. On false the
+// caller trusts no line of it.
+bool ManifestIntegrityHolds(const std::vector<std::string>& lines) {
+    if (lines.size() < 2 || lines.front() != kWarmManifestHeader) return false;
+    const std::string& trailer = lines.back();
+    constexpr std::string_view kTrailerPrefix = "# end ";
+    uint64_t recorded_body = 0;
+    if (trailer.size() != kTrailerPrefix.size() + 16 ||
+        trailer.compare(0, kTrailerPrefix.size(), kTrailerPrefix) != 0 ||
+        !ParseHex16(trailer.substr(kTrailerPrefix.size()), &recorded_body)) {
+        return false;
+    }
+    std::string body;
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        body += lines[i];
+        body.push_back('\n');
+    }
+    return WarmManifestBodyDigest(body) == recorded_body;
+}
+
+}  // namespace
+
+WarmPsoBlobPrefetchPlan PlanWarmPsoBlobPrefetch(const std::string& directory,
+                                               uint64_t max_bytes,
+                                               uint64_t max_entries) {
+    WarmPsoBlobPrefetchPlan plan;
+    const std::filesystem::path path =
+        std::filesystem::path(directory) / std::string(kWarmManifestFileName);
+    std::vector<uint8_t> bytes;
+    if (!ReadWholeFile(path, bytes)) return plan;
+    plan.manifest_present = true;
+    const std::string text(bytes.begin(), bytes.end());
+    const std::vector<std::string> lines = SplitManifestLines(text);
+    if (!ManifestIntegrityHolds(lines)) {
+        plan.manifest_damaged = true;
+        return plan;
+    }
+    for (size_t i = 1; i + 1 < lines.size(); ++i) {
+        const std::vector<std::string> fields = SplitSpaces(lines[i]);
+        if (fields.empty() || fields[0] != "b") continue;
+        ArtifactRecord record;
+        if (!ParseArtifactLine(fields, &record)) continue;
+        if (record.kind != "psoblob") continue;
+        // The name must be a name Blackwall itself writes for the identity the
+        // line records, so a hand-edited line cannot point the read-ahead at
+        // another file in the directory.
+        if (ArtifactKind(record.name) != "psoblob" ||
+            ArtifactIdentity(record.name) != record.identity) {
+            continue;
+        }
+        ++plan.listed;
+        if (max_entries != 0 && plan.selected >= max_entries) {
+            ++plan.left_out;
+            continue;
+        }
+        if (record.size > max_bytes ||
+            record.size > max_bytes - plan.selected_bytes) {
+            ++plan.left_out;
+            continue;
+        }
+        WarmPsoBlobRecord out;
+        out.name = record.name;
+        out.key = record.identity;
+        out.size = record.size;
+        out.digest = record.digest;
+        plan.entries.push_back(std::move(out));
+        ++plan.selected;
+        plan.selected_bytes += record.size;
+    }
+    return plan;
 }
 
 const std::vector<SyntheticShaderBlob>& SyntheticShaderBlobSet() {
