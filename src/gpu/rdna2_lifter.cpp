@@ -13139,8 +13139,11 @@ void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
 // entry written by the older build is refused rather than served as if it were
 // this build's answer; stage F5's paired mapping and its LDS bound are such a
 // change, and issue #531's clamp of computed view indices (an `icmp ult` plus
-// `select` around a dynamic index) is another.
-constexpr uint64_t kLifterAbiVersion = 7;
+// `select` around a dynamic index) is another. Issue #565 is one too: a
+// wave-free compute module no longer writes the wave-size metadata tag or the
+// fixed PSV0 wave range, so an entry the older build cached still carries the
+// width a narrow-wave host refuses.
+constexpr uint64_t kLifterAbiVersion = 8;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
 // eight bytes alone.
