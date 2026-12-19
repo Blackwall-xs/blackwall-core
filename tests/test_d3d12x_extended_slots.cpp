@@ -41,6 +41,7 @@
 #include <d3dcompiler.h>
 #include <dxgi.h>
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -103,6 +104,16 @@ constexpr int kOutputGetDisplayModeListX = 21;
 constexpr HRESULT kDxgiErrorMoreData = static_cast<HRESULT>(0x887A0023u);
 constexpr int kResourceGetGpuAddress = 11;
 constexpr int kDevCreateFence = 36;
+// Issue #635: the private-data trio every COM object carries (slots 3 to 5),
+// the device's shared-handle trio (slots 31 to 33) and the heap creation slot.
+constexpr int kSlotGetPrivateData = 3;
+constexpr int kSlotSetPrivateData = 4;
+constexpr int kSlotSetPrivateDataInterface = 5;
+constexpr int kDevCreateHeap = 28;
+constexpr int kDevCreateSharedHandle = 31;
+constexpr int kDevOpenSharedHandle = 32;
+constexpr int kDevOpenSharedHandleByName = 33;
+constexpr int kResGetDesc = 10;
 // The console's pipeline-cache creation, at +0x1c8, which the cache's
 // creation job calls for every cached pipeline of a root signature.
 constexpr int kDevCreatePipelineStateCache = 57;
@@ -2102,6 +2113,287 @@ void TestStreamRootSignatureUnwrap(Renderer& r) {
     NoDebugMessages(r.live.device, "stream root signature unwrap");
 }
 
+// Issue #635: a small COM object the test hands to SetPrivateDataInterface. The
+// host takes its own reference and releases it when the entry is removed.
+class TestPrivateInterface final : public IUnknown {
+public:
+    std::atomic<ULONG> refs{1};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown)) {
+            *ppv = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return refs.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    ULONG STDMETHODCALLTYPE Release() override {
+        return refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    }
+};
+
+constexpr GUID kPrivateDataGuid = {
+    0x7c9f5a11u, 0x2b3cu, 0x4d5eu, {0x9a, 0x01, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67}};
+constexpr GUID kPrivateInterfaceGuid = {
+    0x7c9f5a12u, 0x2b3cu, 0x4d5eu, {0x9a, 0x02, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67}};
+constexpr GUID kPrivateUnknownGuid = {
+    0x7c9f5a13u, 0x2b3cu, 0x4d5eu, {0x9a, 0x03, 0x12, 0x23, 0x34, 0x45, 0x56, 0x67}};
+
+// Calls GetPrivateData, SetPrivateData and SetPrivateDataInterface on one proxy
+// and checks the host's answers: the stored bytes come back byte for byte, an
+// unknown GUID is refused without the probe's E_NOTIMPL, and an interface
+// pointer comes back as the pointer the host was given.
+// `dxgi_object` selects the IDXGIObject slot order (SetPrivateData,
+// SetPrivateDataInterface, GetPrivateData at 3 to 5) the adapter and output
+// tables carry; every other table keeps the ID3D12Object order (GetPrivateData,
+// SetPrivateData, SetPrivateDataInterface at 3 to 5).
+void CheckPrivateDataTrio(void* object, const char* who, bool dxgi_object) {
+    SX_REQUIRE(object != nullptr);
+    const int kGet = dxgi_object ? 5 : kSlotGetPrivateData;
+    const int kSet = dxgi_object ? 3 : kSlotSetPrivateData;
+    const int kSetInterface = dxgi_object ? 4 : kSlotSetPrivateDataInterface;
+    uint8_t payload[16];
+    for (uint32_t i = 0; i < 16; ++i) payload[i] = static_cast<uint8_t>(0xA0u + i);
+    SX_REQUIRE(Call(object, kSet, &kPrivateDataGuid, uintptr_t{sizeof(payload)}, payload) == 0);
+    uint8_t readback[16] = {};
+    uint32_t size = sizeof(readback);
+    SX_REQUIRE(Call(object, kGet, &kPrivateDataGuid, &size, readback) == 0);
+    SX_REQUIRE(size == sizeof(payload));
+    SX_REQUIRE(std::memcmp(payload, readback, sizeof(payload)) == 0);
+
+    uint32_t unknown_size = sizeof(readback);
+    const intptr_t unknown_hr =
+        Call(object, kGet, &kPrivateUnknownGuid, &unknown_size, readback);
+    SX_REQUIRE(unknown_hr != 0);
+    SX_REQUIRE(unknown_hr != static_cast<intptr_t>(E_NOTIMPL));
+
+    TestPrivateInterface iface;
+    SX_REQUIRE(Call(object, kSetInterface, &kPrivateInterfaceGuid,
+                    static_cast<void*>(&iface), uintptr_t{0}) == 0);
+    IUnknown* got = nullptr;
+    uint32_t iface_size = sizeof(got);
+    SX_REQUIRE(Call(object, kGet, &kPrivateInterfaceGuid, &iface_size, &got) == 0);
+    SX_REQUIRE(iface_size == sizeof(IUnknown*));
+    SX_REQUIRE(got == static_cast<IUnknown*>(&iface));
+    if (got) got->Release();
+
+    SX_REQUIRE(Call(object, kSet, &kPrivateDataGuid, uintptr_t{0},
+                    static_cast<void*>(nullptr)) == 0);
+    (void)Call(object, kSetInterface, &kPrivateInterfaceGuid, static_cast<void*>(nullptr),
+               uintptr_t{0});
+    (void)who;
+}
+
+// The private-data trio answers on every proxy kind a title can hold.
+void TestPrivateDataAcrossObjectKinds(Renderer& r) {
+    void* dxgi_device = nullptr;
+    const IID dxgi_device_iid = __uuidof(IDXGIDevice);
+    SX_REQUIRE(Call(r.live.device, kQueryInterface, reinterpret_cast<uintptr_t>(&dxgi_device_iid),
+                    reinterpret_cast<uintptr_t>(&dxgi_device)) == 0 &&
+               dxgi_device != nullptr);
+    void* adapter = nullptr;
+    SX_REQUIRE(Call(dxgi_device, kDxgiDevGetAdapter, reinterpret_cast<uintptr_t>(&adapter)) == 0 &&
+               adapter != nullptr);
+    void* output = nullptr;
+    SX_REQUIRE(Call(adapter, kAdapterEnumOutputs, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&output)) == 0 &&
+               output != nullptr);
+
+    D3D12_HEAP_PROPERTIES heap_props{};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_HEAP_DESC heap_desc{};
+    heap_desc.SizeInBytes = 65536;
+    heap_desc.Properties = heap_props;
+    heap_desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    heap_desc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    void* heap = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateHeap, &heap_desc, uintptr_t{0}, &heap) == 0 &&
+               heap != nullptr);
+
+    CheckPrivateDataTrio(r.live.device, "device", false);
+    CheckPrivateDataTrio(r.live.list, "command list", false);
+    CheckPrivateDataTrio(r.live.queue, "command queue", false);
+    CheckPrivateDataTrio(r.live.allocator, "command allocator", false);
+    CheckPrivateDataTrio(r.live.fence, "fence", false);
+    CheckPrivateDataTrio(r.rtv_heap, "descriptor heap", false);
+    CheckPrivateDataTrio(r.target, "resource", false);
+    CheckPrivateDataTrio(heap, "heap", false);
+    CheckPrivateDataTrio(r.root_signature, "root signature", false);
+    CheckPrivateDataTrio(adapter, "adapter", true);
+    CheckPrivateDataTrio(output, "output", true);
+
+    ReleaseGuest(output);
+    ReleaseGuest(adapter);
+    ReleaseGuest(dxgi_device);
+    ReleaseGuest(heap);
+}
+
+// CreateSharedHandle unwraps the resource proxy to its host resource, and
+// OpenSharedHandle returns a resource proxy over the opened host resource. The
+// opened resource is the same allocation: a copy recorded with it carries the
+// bytes the staging buffer wrote through the original shared buffer. A host or
+// proxy refusal is counted.
+void TestSharedHandleRoundTrip(Renderer& r) {
+    SX_REQUIRE(D3D12XboxResetSharedHandleStats() == 0);
+
+    // An invalid call is refused and counted.
+    HANDLE bad_handle = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateSharedHandle, uintptr_t{0}, uintptr_t{0},
+                    uintptr_t{GENERIC_ALL}, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&bad_handle)) ==
+                   static_cast<intptr_t>(E_INVALIDARG));
+    SX_REQUIRE(bad_handle == nullptr);
+    D3D12XBOX_SHARED_HANDLE_STATS stats{};
+    SX_REQUIRE(D3D12XboxGetSharedHandleStats(&stats) == 0);
+    SX_REQUIRE(stats.Refusals == 1);
+    SX_REQUIRE(stats.Created == 0);
+    SX_REQUIRE(D3D12XboxResetSharedHandleStats() == 0);
+
+    D3D12_HEAP_PROPERTIES props{};
+    props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 4096;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void* shared = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommittedResource, &props,
+                    uintptr_t{D3D12_HEAP_FLAG_SHARED}, &desc,
+                    uintptr_t{D3D12_RESOURCE_STATE_COMMON}, static_cast<void*>(nullptr),
+                    uintptr_t{0}, &shared) == 0 &&
+               shared != nullptr);
+
+    HANDLE handle = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevCreateSharedHandle,
+                    reinterpret_cast<uintptr_t>(shared), uintptr_t{0},
+                    uintptr_t{GENERIC_ALL}, uintptr_t{0},
+                    reinterpret_cast<uintptr_t>(&handle)) == 0 &&
+               handle != nullptr);
+    const IID resource_iid = __uuidof(ID3D12Resource);
+    void* opened = nullptr;
+    SX_REQUIRE(Call(r.live.device, kDevOpenSharedHandle,
+                    reinterpret_cast<uintptr_t>(handle),
+                    reinterpret_cast<uintptr_t>(&resource_iid),
+                    reinterpret_cast<uintptr_t>(&opened)) == 0 &&
+               opened != nullptr);
+    SX_REQUIRE(D3D12XboxGetSharedHandleStats(&stats) == 0);
+    SX_REQUIRE(stats.Created == 1);
+    SX_REQUIRE(stats.Opened == 1);
+    SX_REQUIRE(stats.Refusals == 0);
+
+    D3D12_RESOURCE_DESC opened_desc{};
+    // The resource description is returned through the caller's buffer, so the
+    // handler answers with the buffer's address, not a status code.
+    SX_REQUIRE(Call(opened, kResGetDesc, &opened_desc, uintptr_t{0}, uintptr_t{0}) ==
+               reinterpret_cast<intptr_t>(&opened_desc));
+    SX_REQUIRE(opened_desc.Width == desc.Width);
+    const uint64_t shared_va =
+        static_cast<uint64_t>(Call(shared, kGuestResGetGpuVirtualAddress));
+    const uint64_t opened_va =
+        static_cast<uint64_t>(Call(opened, kGuestResGetGpuVirtualAddress));
+    SX_REQUIRE(shared_va != 0);
+    SX_REQUIRE(opened_va != 0);
+
+    // The opened proxy is a working resource: a clear pattern staged in an
+    // upload buffer is copied into the shared buffer and then read back through
+    // the opened proxy.
+    D3D12_RESOURCE_DESC buffer_desc = desc;
+    void* staging = CreateResource(r.live.device, D3D12_HEAP_TYPE_UPLOAD, buffer_desc,
+                                   D3D12_RESOURCE_STATE_GENERIC_READ);
+    void* readback = CreateResource(r.live.device, D3D12_HEAP_TYPE_READBACK, buffer_desc,
+                                    D3D12_RESOURCE_STATE_COPY_DEST);
+    uint8_t* mapped = nullptr;
+    SX_REQUIRE(Call(staging, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr), &mapped) == 0 &&
+               mapped != nullptr);
+    uint8_t pattern[64];
+    for (uint32_t i = 0; i < sizeof(pattern); ++i) pattern[i] = static_cast<uint8_t>(0x30u + i);
+    std::memcpy(mapped, pattern, sizeof(pattern));
+    SX_REQUIRE(Call(staging, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+
+    Live io;
+    io.device = r.live.device;
+    D3D12_COMMAND_QUEUE_DESC queue_desc{};
+    queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommandQueue, &queue_desc,
+                    static_cast<void*>(nullptr), &io.queue) == 0);
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommandAllocator,
+                    uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                    &io.allocator) == 0);
+    SX_REQUIRE(Call(r.live.device, kDevCreateCommandList, uintptr_t{0},
+                    uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, io.allocator,
+                    static_cast<void*>(nullptr), static_cast<void*>(nullptr), &io.list) == 0);
+    SX_REQUIRE(Call(r.live.device, kDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                    static_cast<void*>(nullptr), &io.fence) == 0);
+
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.pResource = static_cast<ID3D12Resource*>(shared);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    SX_REQUIRE(Call(io.list, kListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0}) == 0);
+    SX_REQUIRE(Call(io.list, kListCopyBufferRegion, shared, uintptr_t{0}, staging,
+                    uintptr_t{0}, uintptr_t{4096}) == 0);
+    SX_REQUIRE(Call(io.list, kListClose) == 0);
+    void* write_lists[] = {io.list};
+    SX_REQUIRE(Call(io.queue, kQueueExecuteCommandLists, uintptr_t{1}, write_lists, uintptr_t{0}) == 0);
+    SX_REQUIRE(WaitForQueue(io));
+    SX_REQUIRE(Call(io.list, kListReset, io.allocator, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+
+    barrier.Transition.pResource = static_cast<ID3D12Resource*>(opened);
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    SX_REQUIRE(Call(io.list, kListResourceBarrier, uintptr_t{1}, &barrier, uintptr_t{0}) == 0);
+    SX_REQUIRE(Call(io.list, kListCopyBufferRegion, readback, uintptr_t{0}, opened,
+                    uintptr_t{0}, uintptr_t{4096}) == 0);
+    SX_REQUIRE(Call(io.list, kListClose) == 0);
+    void* read_lists[] = {io.list};
+    SX_REQUIRE(Call(io.queue, kQueueExecuteCommandLists, uintptr_t{1}, read_lists, uintptr_t{0}) == 0);
+    SX_REQUIRE(WaitForQueue(io));
+
+    uint8_t* read_mapped = nullptr;
+    SX_REQUIRE(Call(readback, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                    &read_mapped) == 0 &&
+               read_mapped != nullptr);
+    SX_REQUIRE(std::memcmp(read_mapped, pattern, sizeof(pattern)) == 0);
+    SX_REQUIRE(Call(readback, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                    uintptr_t{0}) == 0);
+
+    // OpenSharedHandleByName with a name the host does not know is refused and
+    // counted, whether the host has no named shared-handle support or simply no
+    // such handle.
+    SX_REQUIRE(D3D12XboxResetSharedHandleStats() == 0);
+    HANDLE named = nullptr;
+    const wchar_t missing_name[] = L"BlackwallNoSuchSharedHandle_i635";
+    SX_REQUIRE(Call(r.live.device, kDevOpenSharedHandleByName,
+                    reinterpret_cast<uintptr_t>(missing_name), uintptr_t{GENERIC_ALL},
+                    reinterpret_cast<uintptr_t>(&named)) != 0);
+    SX_REQUIRE(named == nullptr);
+    SX_REQUIRE(D3D12XboxGetSharedHandleStats(&stats) == 0);
+    SX_REQUIRE(stats.NamedOpened == 0);
+    SX_REQUIRE(stats.Refusals == 1);
+
+    if (handle != nullptr) CloseHandle(handle);
+    ReleaseGuest(readback);
+    ReleaseGuest(staging);
+    ReleaseGuest(opened);
+    ReleaseGuest(shared);
+    ReleaseGuest(io.fence);
+    ReleaseGuest(io.list);
+    ReleaseGuest(io.allocator);
+    ReleaseGuest(io.queue);
+    NoDebugMessages(r.live.device, "private data and shared handles");
+}
+
 }  // namespace
 
 int main() {
@@ -2136,6 +2428,8 @@ int main() {
     TestPipelineStateCacheMetadataLifts(renderer);
     TestPipelineStateCacheVertexInputLifts(renderer);
     TestStreamRootSignatureUnwrap(renderer);
+    TestPrivateDataAcrossObjectKinds(renderer);
+    TestSharedHandleRoundTrip(renderer);
     NoDebugMessages(renderer.live.device, "extended slots");
     DestroyRenderer(renderer);
 

@@ -2,7 +2,6 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // Issue #404 - XMem lock and VAD contention:
 //   * the 3-level 64 KiB PageBits radix table and its sparse scan;
-//   * the bounded 16-slot committed-region cache and its epoch invalidation;
 //   * the 32-way sharded XMem page registry;
 //   * the 16-way sharded counters and indices;
 //   * the bounded background release queue: off-lock execution, the pending
@@ -24,7 +23,6 @@
 #include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_mapping.h"
 #include "blackwall/kernel/xmem_page_bits.h"
-#include "blackwall/kernel/xmem_region_cache.h"
 #include "blackwall/kernel/xmem_release_queue.h"
 #include "blackwall/kernel/xmemory.h"
 
@@ -159,71 +157,6 @@ void TestPageBitsRadix() {
     dense.ClearAll();
     SX_REQUIRE(dense.Empty());
     SX_REQUIRE(dense.LeafCount() == 0);
-}
-
-// ---------------------------------------------------------------------------
-// The bounded committed-region cache
-// ---------------------------------------------------------------------------
-
-XMemRegionInfo MakeRegion(uint64_t base, bool committed = true, bool writable = true) {
-    XMemRegionInfo region;
-    region.base = static_cast<uintptr_t>(base);
-    region.end = static_cast<uintptr_t>(base + 0x1000);
-    region.committed = committed;
-    region.readable = committed;
-    region.writable = writable;
-    return region;
-}
-
-void TestCommittedRegionCache() {
-    static_assert(XMemCommittedRegionCache::kSlots == 16, "the cache is 16 slots");
-    XMemCommittedRegionCache cache;
-    XMemRegionInfo out;
-    SX_REQUIRE(!cache.Lookup(0x1000, 1, out));  // empty
-
-    // Fill all 16 slots: every one is found and the 17th replaces the oldest.
-    constexpr uint64_t kEpoch = 7;
-    for (uint64_t i = 0; i < XMemCommittedRegionCache::kSlots; ++i) {
-        const XMemRegionInfo region = MakeRegion(0x100000 + i * 0x1000, true, (i % 2) == 0);
-        cache.Store(kEpoch, region);
-    }
-    SX_REQUIRE(cache.Size() == XMemCommittedRegionCache::kSlots);
-    SX_REQUIRE(cache.Epoch() == kEpoch);
-    for (uint64_t i = 0; i < XMemCommittedRegionCache::kSlots; ++i) {
-        SX_REQUIRE(cache.Lookup(0x100000 + i * 0x1000 + 0x10, kEpoch, out));
-        SX_REQUIRE(out.base == 0x100000 + i * 0x1000);
-        SX_REQUIRE(out.writable == ((i % 2) == 0));
-        SX_REQUIRE(out.committed && out.readable);
-        SX_REQUIRE(out.end == out.base + 0x1000);
-    }
-    // A gap between regions is a miss.
-    SX_REQUIRE(!cache.Lookup(0x0FFFF0, kEpoch, out));
-
-    const XMemRegionInfo seventeenth = MakeRegion(0x900000);
-    cache.Store(kEpoch, seventeenth);
-    SX_REQUIRE(cache.Size() == XMemCommittedRegionCache::kSlots);  // still bounded
-    SX_REQUIRE(cache.Lookup(0x900000, kEpoch, out));
-    SX_REQUIRE(!cache.Lookup(0x100000, kEpoch, out));  // the oldest slot went
-
-    // A new epoch invalidates every slot before it can answer.
-    SX_REQUIRE(!cache.Lookup(0x900000, kEpoch + 1, out));
-    SX_REQUIRE(cache.Size() == 0);
-    SX_REQUIRE(cache.Epoch() == kEpoch + 1);
-    const XMemRegionInfo fresh = MakeRegion(0x200000, false, false);
-    cache.Store(kEpoch + 1, fresh);
-    SX_REQUIRE(cache.Lookup(0x200000, kEpoch + 1, out));
-    SX_REQUIRE(!out.committed && !out.readable && !out.writable);
-
-    // An explicit invalidate drops the slots; the same epoch then starts empty.
-    cache.Invalidate();
-    SX_REQUIRE(cache.Size() == 0);
-    SX_REQUIRE(!cache.Lookup(0x200000, kEpoch + 1, out));
-    // InvalidateIfStale keeps the current epoch's slots and drops an older one.
-    cache.Store(kEpoch + 1, fresh);
-    cache.InvalidateIfStale(kEpoch + 1);
-    SX_REQUIRE(cache.Size() == 1);
-    cache.InvalidateIfStale(kEpoch + 2);
-    SX_REQUIRE(cache.Size() == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -743,7 +676,6 @@ void TestDirtyWatchSparseScan() {
 
 int main() {
     TestPageBitsRadix();
-    TestCommittedRegionCache();
     TestShardedCountersAndIndices();
     TestRegistrySharding();
     TestReleaseQueueOffLockAndBound();
