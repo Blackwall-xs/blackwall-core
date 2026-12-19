@@ -377,6 +377,58 @@ void TestLiveSelection() {
                PackageDriveStatus::InvalidLetter);
 }
 
+void TestFallbackReclaimsStaleMapping() {
+    ClearDriveEnvironment();
+    const std::string target =
+        TrimTrailingSeparator(std::filesystem::temp_directory_path().string());
+    const char preferred = PickFreeTestLetter('G');
+    SX_REQUIRE(preferred != 0);
+    const char stale = static_cast<char>(preferred + 1);
+    SX_REQUIRE((static_cast<uint32_t>(GetLogicalDrives()) & Bit(stale)) == 0);
+    const std::string stale_marker = TempMarkerPath(stale);
+    std::remove(stale_marker.c_str());
+
+    // Occupy the preferred letter with a foreign volume and leave a stale
+    // Blackwall mapping with a dead-owner marker on the next letter, as a
+    // killed run does.
+    const std::string device = OccupyForeignLetter(preferred, target);
+    const std::string stale_device = std::string(1, stale) + ":";
+    const bool stale_defined =
+        DefineDosDeviceA(0, stale_device.c_str(), target.c_str()) != 0;
+    bool marker_written = false;
+    if (stale_defined) {
+        std::ofstream file(stale_marker, std::ios::binary);
+        if (file.good()) {
+            file << 0x7FFFFFF0UL << "\n" << target;
+            marker_written = file.good();
+            file.close();
+        }
+    }
+    PackageDriveSelection selection;
+    if (stale_defined && marker_written) {
+        selection = blackwall::vfs::MapPackageDriveWithFallback(preferred, target, false);
+    }
+    const bool stale_mapped = (static_cast<uint32_t>(GetLogicalDrives()) & Bit(stale)) != 0;
+    blackwall::vfs::UnmapPackageDrive();
+    // Clean up before asserting so a failure leaves no stale letter behind.
+    if (stale_mapped) {
+        (void)DefineDosDeviceA(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE,
+                               stale_device.c_str(), target.c_str());
+    }
+    std::remove(stale_marker.c_str());
+    ReleaseLetter(device, target);
+
+    SX_REQUIRE(stale_defined);
+    SX_REQUIRE(marker_written);
+    SX_REQUIRE(selection.mapped);
+    SX_REQUIRE(selection.collision);
+    SX_REQUIRE(selection.requested == preferred);
+    SX_REQUIRE(selection.requested_status == PackageDriveStatus::LetterBusyForeign);
+    SX_REQUIRE(selection.chosen == stale);
+    SX_REQUIRE(selection.chosen_status == PackageDriveStatus::Mapped);
+    SX_REQUIRE((static_cast<uint32_t>(GetLogicalDrives()) & Bit(stale)) == 0);
+}
+
 void TestSyntheticBootWithOccupiedPreference() {
     ClearDriveEnvironment();
     const std::filesystem::path package_dir = ProbePackage();
@@ -594,6 +646,7 @@ int main() {
     TestProfileKeys();
 #if defined(_WIN32)
     TestLiveSelection();
+    TestFallbackReclaimsStaleMapping();
     TestSyntheticBootWithOccupiedPreference();
     TestRequireDriveRefusalAndExitCode();
     TestPreferenceResolution();
