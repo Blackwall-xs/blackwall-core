@@ -110,6 +110,12 @@ struct Evidence {
     bool include_sustained = true;
     double presented_fps = 60.2;
     double sustained_seconds = kPlayabilitySustainedWindowSeconds;
+    bool include_pacing = true;
+    double pacing_p95_us = 16500.0;
+    double pacing_p99_us = 18000.0;
+    double pacing_hitches = 0.0;
+    double pacing_frames = 3600.0;
+    double pacing_seconds = kPlayabilitySustainedWindowSeconds;
     bool include_input = true;
     bool input_present = true;
     bool include_audio = true;
@@ -148,6 +154,13 @@ struct Evidence {
         if (include_sustained) {
             json += ",\"sustained\":{\"presented_fps\":" + Number(presented_fps) +
                     ",\"seconds\":" + Number(sustained_seconds) + "}";
+        }
+        if (include_pacing) {
+            json += ",\"pacing\":{\"p95_us\":" + Number(pacing_p95_us) +
+                    ",\"p99_us\":" + Number(pacing_p99_us) +
+                    ",\"hitches\":" + Number(pacing_hitches) +
+                    ",\"frames\":" + Number(pacing_frames) +
+                    ",\"seconds\":" + Number(pacing_seconds) + "}";
         }
         if (include_input) {
             json += std::string(",\"input\":{\"present\":") +
@@ -234,7 +247,7 @@ void TestPassingFixture() {
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
     SX_REQUIRE(verdict.ExitCode() == 0);
-    SX_REQUIRE(verdict.criteria.size() == 8);
+    SX_REQUIRE(verdict.criteria.size() == 9);
     SX_REQUIRE(verdict.missing_fields.empty());
     SX_REQUIRE(verdict.title_id == "synthetic-playable-run");
     SX_REQUIRE(verdict.tier == "60fps");
@@ -244,6 +257,7 @@ void TestPassingFixture() {
         PlayabilityCriterion::Boot,
         PlayabilityCriterion::FirstFrame,
         PlayabilityCriterion::SustainedFrameRate,
+        PlayabilityCriterion::FramePacing,
         PlayabilityCriterion::NoFatalFault,
         PlayabilityCriterion::InputPresent,
         PlayabilityCriterion::AudioPresent,
@@ -264,6 +278,7 @@ void TestPassingFixture() {
     const std::string text = PlayabilityVerdictText(verdict);
     SX_REQUIRE(Contains(text, "playability verdict: PASS"));
     SX_REQUIRE(Contains(text, "boot: PASS"));
+    SX_REQUIRE(Contains(text, "frame_pacing: PASS"));
     SX_REQUIRE(Contains(text, "evidence_completeness: PASS"));
     SX_REQUIRE(Contains(text, "tier: 60fps"));
 }
@@ -536,8 +551,143 @@ void TestUnknownMembersIgnored() {
     const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(json);
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
-    SX_REQUIRE(verdict.criteria.size() == 8);
+    SX_REQUIRE(verdict.criteria.size() == 9);
     SX_REQUIRE(verdict.missing_fields.empty());
+}
+
+void TestFramePacingCriterion() {
+    // The passing default record passes frame_pacing and names the criterion.
+    const PlayabilityVerdict passing = VerifyPlayabilityEvidence(Evidence{}.Build());
+    SX_REQUIRE(passing.passed());
+    SX_REQUIRE(RowPassed(passing, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Row(passing, PlayabilityCriterion::FramePacing).name == "frame_pacing");
+    SX_REQUIRE(Contains(Row(passing, PlayabilityCriterion::FramePacing).detail, "within the 60fps tier"));
+
+    // A p95 breach fails naming the criterion and the field, with the p99 still
+    // inside the tier ceiling and the evidence complete.
+    Evidence p95_breach;
+    p95_breach.pacing_p95_us = 26000.0;
+    p95_breach.pacing_p99_us = 26000.0;
+    const PlayabilityVerdict p95_verdict = VerifyPlayabilityEvidence(p95_breach.Build());
+    SX_REQUIRE(p95_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(p95_verdict.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(p95_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Row(p95_verdict, PlayabilityCriterion::FramePacing).name == "frame_pacing");
+    SX_REQUIRE(Contains(Row(p95_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p95_us"));
+    SX_REQUIRE(!Contains(Row(p95_verdict, PlayabilityCriterion::FramePacing).detail,
+                         "pacing.p99_us"));
+    SX_REQUIRE(Contains(p95_verdict.summary, "frame_pacing"));
+    SX_REQUIRE(RowPassed(p95_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // A p99 breach fails naming the field with the p95 inside its ceiling.
+    Evidence p99_breach;
+    p99_breach.pacing_p95_us = 20000.0;
+    p99_breach.pacing_p99_us = 33400.0;
+    const PlayabilityVerdict p99_verdict = VerifyPlayabilityEvidence(p99_breach.Build());
+    SX_REQUIRE(!RowPassed(p99_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(p99_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p99_us"));
+    SX_REQUIRE(!Contains(Row(p99_verdict, PlayabilityCriterion::FramePacing).detail,
+                         "pacing.p95_us"));
+    SX_REQUIRE(Contains(p99_verdict.summary, "frame_pacing"));
+    SX_REQUIRE(RowPassed(p99_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // The hitch budget is at most 1 percent of the sampled frames, rounded
+    // down: 1000 frames allow 10 hitches, 11 breach it.
+    Evidence hitch_edge;
+    hitch_edge.pacing_frames = 1000.0;
+    hitch_edge.pacing_hitches = 10.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(hitch_edge.Build()),
+                         PlayabilityCriterion::FramePacing));
+    Evidence hitch_breach = hitch_edge;
+    hitch_breach.pacing_hitches = 11.0;
+    const PlayabilityVerdict hitch_verdict =
+        VerifyPlayabilityEvidence(hitch_breach.Build());
+    SX_REQUIRE(!RowPassed(hitch_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(hitch_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.hitches"));
+    SX_REQUIRE(Contains(Row(hitch_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "hitch budget of 10"));
+    SX_REQUIRE(Contains(hitch_verdict.summary, "frame_pacing"));
+    SX_REQUIRE(RowPassed(hitch_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // The selected tier sets the ceilings: the same sample passes at 30fps and
+    // fails at 60fps, and the exact ceiling boundary is inclusive.
+    Evidence at_30;
+    at_30.tier = "30fps";
+    at_30.presented_fps = 30.2;
+    at_30.pacing_p95_us = 40000.0;
+    at_30.pacing_p99_us = 60000.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(at_30.Build()),
+                         PlayabilityCriterion::FramePacing));
+    Evidence at_60 = at_30;
+    at_60.tier = "60fps";
+    at_60.presented_fps = 60.2;
+    const PlayabilityVerdict at_60_verdict = VerifyPlayabilityEvidence(at_60.Build());
+    SX_REQUIRE(!RowPassed(at_60_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(at_60_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p95_us"));
+    SX_REQUIRE(Contains(Row(at_60_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p99_us"));
+
+    Evidence p95_edge;
+    p95_edge.pacing_p95_us = 25000.0;
+    p95_edge.pacing_p99_us = 33000.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(p95_edge.Build()),
+                         PlayabilityCriterion::FramePacing));
+    Evidence p99_edge = p95_edge;
+    p99_edge.pacing_p99_us = 33333.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(p99_edge.Build()),
+                         PlayabilityCriterion::FramePacing));
+    p99_edge.pacing_p99_us = 33334.0;
+    SX_REQUIRE(!RowPassed(VerifyPlayabilityEvidence(p99_edge.Build()),
+                          PlayabilityCriterion::FramePacing));
+
+    // An older record without the member parses and fails frame_pacing naming
+    // the missing field, never refusing the record.
+    Evidence no_pacing;
+    no_pacing.include_pacing = false;
+    const PlayabilityVerdict old_record = VerifyPlayabilityEvidence(no_pacing.Build());
+    SX_REQUIRE(old_record.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(old_record.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(old_record, PlayabilityCriterion::FramePacing).detail,
+                        "missing or invalid"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.p95_us"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.p99_us"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.hitches"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.frames"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.seconds"));
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(old_record.summary, "frame_pacing"));
+
+    // Invalid pacing values are named as invalid fields instead of passing.
+    Evidence zero_frames;
+    zero_frames.pacing_frames = 0.0;
+    const PlayabilityVerdict zero_frames_verdict =
+        VerifyPlayabilityEvidence(zero_frames.Build());
+    SX_REQUIRE(!RowPassed(zero_frames_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(zero_frames_verdict, "pacing.frames"));
+    Evidence fractional;
+    fractional.pacing_p95_us = 16500.5;
+    const PlayabilityVerdict fractional_verdict =
+        VerifyPlayabilityEvidence(fractional.Build());
+    SX_REQUIRE(!RowPassed(fractional_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(fractional_verdict, "pacing.p95_us"));
+    Evidence zero_seconds;
+    zero_seconds.pacing_seconds = 0.0;
+    const PlayabilityVerdict zero_seconds_verdict =
+        VerifyPlayabilityEvidence(zero_seconds.Build());
+    SX_REQUIRE(!RowPassed(zero_seconds_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(zero_seconds_verdict, "pacing.seconds"));
+    Evidence hitches_over_frames;
+    hitches_over_frames.pacing_frames = 100.0;
+    hitches_over_frames.pacing_hitches = 101.0;
+    const PlayabilityVerdict over_frames_verdict =
+        VerifyPlayabilityEvidence(hitches_over_frames.Build());
+    SX_REQUIRE(!RowPassed(over_frames_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(over_frames_verdict, "pacing.hitches"));
 }
 
 void TestMalformedAndRefusals() {
@@ -662,6 +812,7 @@ int main() {
     TestFailingFaultCriteria();
     TestFailingInputAndAudio();
     TestFailingMemoryHeadroom();
+    TestFramePacingCriterion();
     TestEvidenceCompleteness();
     TestUnknownMembersIgnored();
     TestMalformedAndRefusals();

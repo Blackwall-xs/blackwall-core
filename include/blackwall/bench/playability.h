@@ -17,6 +17,10 @@
 //   sustained_frame_rate  the presented frame rate held the selected tier's
 //                         floor over a window of at least
 //                         kPlayabilitySustainedWindowSeconds
+//   frame_pacing          the pacing sample's p95 and p99 frame periods stayed
+//                         inside the selected tier's ceilings and its hitch
+//                         count stayed inside the hitch budget (at most 1
+//                         percent of the sampled frames, rounded down)
 //   no_fatal_fault        exit class `clean` (the only class that passes this
 //                         criterion), no device loss, no fault recorded
 //   input_present         input evidence is present
@@ -58,6 +62,11 @@ inline constexpr const char* kPlayabilityBootReportSchema = "blackwall.boot-repo
 // seconds. One fast frame is not a sustained rate.
 inline constexpr double kPlayabilitySustainedWindowSeconds = 60.0;
 
+// The frame-pacing hitch budget: at most one hitch per this many sampled
+// frames (1 percent, rounded down by integer division). A hitch is a frame
+// period above the frame log's hitch threshold (50 ms by default).
+inline constexpr uint64_t kPlayabilityHitchBudgetDenominator = 100;
+
 // The two generic Stage 4 performance budget tiers of issue #567
 // (`Stage4BudgetTier` in targets.h). A tier has a nominal rate in its id; its
 // full thresholds are the Stage 4 budget tiers of docs/BENCHMARKS.md section
@@ -82,6 +91,7 @@ enum class PlayabilityCriterion : uint32_t {
     Boot = 0,
     FirstFrame,
     SustainedFrameRate,
+    FramePacing,
     NoFatalFault,
     InputPresent,
     AudioPresent,
@@ -90,8 +100,8 @@ enum class PlayabilityCriterion : uint32_t {
 };
 
 // The stable name a verdict carries for `criterion`: `boot`, `first_frame`,
-// `sustained_frame_rate`, `no_fatal_fault`, `input_present`, `audio_present`,
-// `memory_headroom`, `evidence_completeness`.
+// `sustained_frame_rate`, `frame_pacing`, `no_fatal_fault`, `input_present`,
+// `audio_present`, `memory_headroom`, `evidence_completeness`.
 const char* PlayabilityCriterionName(PlayabilityCriterion criterion) noexcept;
 
 // One criterion's outcome.

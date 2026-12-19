@@ -20,6 +20,7 @@
 #include <sstream>
 #include <utility>
 
+#include "blackwall/bench/targets.h"
 #include "blackwall/runtime/diag_mcp.h"
 
 namespace blackwall::bench {
@@ -203,6 +204,7 @@ const char* PlayabilityCriterionName(PlayabilityCriterion criterion) noexcept {
         case PlayabilityCriterion::Boot: return "boot";
         case PlayabilityCriterion::FirstFrame: return "first_frame";
         case PlayabilityCriterion::SustainedFrameRate: return "sustained_frame_rate";
+        case PlayabilityCriterion::FramePacing: return "frame_pacing";
         case PlayabilityCriterion::NoFatalFault: return "no_fatal_fault";
         case PlayabilityCriterion::InputPresent: return "input_present";
         case PlayabilityCriterion::AudioPresent: return "audio_present";
@@ -264,6 +266,7 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
     const Json* input = Member(&doc, "input");
     const Json* audio = Member(&doc, "audio");
     const Json* sustained = Member(&doc, "sustained");
+    const Json* pacing = Member(&doc, "pacing");
     const Json* memory = Member(&doc, "memory");
 
     // The embedded boot report must carry the one schema tag this build reads.
@@ -359,6 +362,88 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
                                    " tier floor of " + FormatNumber(verdict.tier_floor_fps) +
                                    " fps"
                              : why;
+        }
+        verdict.criteria.push_back(std::move(row));
+    }
+
+    // frame_pacing: the pacing sample's p95 and p99 frame periods stayed inside
+    // the selected tier's ceilings and its hitch count stayed inside the hitch
+    // budget. The ceilings come from Stage4TierBudgetFor (issue #567,
+    // docs/BENCHMARKS.md section 6.3.1); the hitch budget is at most 1 percent
+    // of the sampled frames, rounded down. A record without the optional
+    // `pacing` member still parses and fails this criterion naming every field
+    // it needed.
+    {
+        PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::FramePacing);
+        MissingSink sink(&row.missing_fields, &verdict.missing_fields);
+        double p95_us = 0.0;
+        double p99_us = 0.0;
+        double hitches = 0.0;
+        double frames = 0.0;
+        double seconds = 0.0;
+        bool has_p95 = sink.Count(pacing, "p95_us", "pacing.p95_us", &p95_us);
+        bool has_p99 = sink.Count(pacing, "p99_us", "pacing.p99_us", &p99_us);
+        bool has_hitches = sink.Count(pacing, "hitches", "pacing.hitches", &hitches);
+        bool has_frames = sink.Count(pacing, "frames", "pacing.frames", &frames);
+        bool has_seconds = sink.Number(pacing, "seconds", "pacing.seconds", &seconds);
+        if (has_frames && frames < 1.0) {
+            sink.Add("pacing.frames");
+            has_frames = false;
+        }
+        if (has_seconds && seconds <= 0.0) {
+            sink.Add("pacing.seconds");
+            has_seconds = false;
+        }
+        if (has_hitches && has_frames && hitches > frames) {
+            sink.Add("pacing.hitches");
+            has_hitches = false;
+        }
+        if (!has_p95 || !has_p99 || !has_hitches || !has_frames || !has_seconds) {
+            row.detail = "the frame-pacing statistics are missing or invalid";
+        } else {
+            const Stage4BudgetTier budget_tier =
+                tier == PlayabilityTier::k30Fps ? Stage4BudgetTier::Fps30
+                                                : Stage4BudgetTier::Fps60;
+            const Stage4TierBudget budget = Stage4TierBudgetFor(budget_tier);
+            const double p95_ceiling_us = budget.frame_time_p95_ms * 1000.0;
+            const double p99_ceiling_us = budget.frame_time_p99_ms * 1000.0;
+            const uint64_t frame_count = static_cast<uint64_t>(frames);
+            const uint64_t hitch_budget =
+                frame_count / kPlayabilityHitchBudgetDenominator;
+            std::string why;
+            if (p95_us > p95_ceiling_us) {
+                why = "pacing.p95_us " + FormatBytes(p95_us) + " us exceeds the " +
+                      verdict.tier + " tier p95 ceiling of " +
+                      FormatNumber(p95_ceiling_us) + " us";
+            }
+            if (p99_us > p99_ceiling_us) {
+                if (!why.empty()) {
+                    why += "; ";
+                }
+                why += "pacing.p99_us " + FormatBytes(p99_us) + " us exceeds the " +
+                       verdict.tier + " tier p99 ceiling of " +
+                       FormatNumber(p99_ceiling_us) + " us";
+            }
+            if (static_cast<uint64_t>(hitches) > hitch_budget) {
+                if (!why.empty()) {
+                    why += "; ";
+                }
+                why += "pacing.hitches " + FormatBytes(hitches) +
+                       " exceeds the hitch budget of " + std::to_string(hitch_budget) +
+                       " over " + std::to_string(frame_count) +
+                       " frames (at most 1 percent)";
+            }
+            row.passed = why.empty();
+            row.detail =
+                row.passed
+                    ? "p95 " + FormatBytes(p95_us) + " us and p99 " +
+                          FormatBytes(p99_us) + " us within the " + verdict.tier +
+                          " tier ceilings (p95 " + FormatNumber(p95_ceiling_us) +
+                          " us, p99 " + FormatNumber(p99_ceiling_us) + " us), hitches " +
+                          FormatBytes(hitches) + " within budget " +
+                          std::to_string(hitch_budget) + " over " + std::to_string(frame_count) +
+                          " frames (" + FormatNumber(seconds) + " s)"
+                    : why;
         }
         verdict.criteria.push_back(std::move(row));
     }
