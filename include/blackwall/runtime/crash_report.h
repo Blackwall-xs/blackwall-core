@@ -100,7 +100,10 @@ size_t FormatCrashReportFixed(const char* context, const void* exception_pointer
 // or `unhandled`), exception code and name, the faulting address with its
 // class (`guest`, `host-module` or `unknown`), module base name and
 // module-relative offset, the raw stack frames, the boot-trace snapshot
-// fields and the names
+// fields, the AV trace ring tail (`av_trace`, issue #766: at most the last 16
+// entries with the call token, result and short detail, and whether the ring
+// was armed and readable), the DRED capture state (`dred`, armed and whether a
+// device creation requested the capture) and the names
 // of the BLACKWALL_* switches present at crash time. It carries no title name
 // and no host path: modules are base names and the guest image is
 // `guest-image`. It is written from fixed buffers, so the first-chance path

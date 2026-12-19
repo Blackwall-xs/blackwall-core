@@ -16,6 +16,7 @@
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "sx_check.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -24,12 +25,14 @@ namespace {
 
 using blackwall::diagnose::ArtifactSummary;
 using blackwall::diagnose::BootOutcome;
+using blackwall::diagnose::BuildDiagnoseBootArgs;
 using blackwall::diagnose::BuildDiagnoseReport;
 using blackwall::diagnose::DiagnoseOptions;
 using blackwall::diagnose::DiagnoseReport;
 using blackwall::diagnose::FormatDiagnoseJson;
 using blackwall::diagnose::FormatDiagnoseMarkdown;
 using blackwall::diagnose::RefusalClass;
+using blackwall::diagnose::RunDiagnoseCommand;
 using blackwall::diagnose::SyncObject;
 using blackwall::diagnose::StubHit;
 using blackwall::diag::Json;
@@ -895,6 +898,284 @@ void TestCrashClassificationInDiagnose() {
     }
 }
 
+// Issue #766: the additive `av_trace` and `dred` objects of the crash evidence
+// record fold into the diagnose report with a Markdown line each, bounded to
+// 16 entries, and a malformed member or an older record folds nothing.
+void TestCrashEvidenceAvTraceAndDred() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(0xC0000005u);
+    ArtifactSummary artifacts;
+    artifacts.minidumps = 1;
+    std::string record =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":20,\"count\":20,"
+        "\"entries\":[";
+    for (int i = 0; i < 20; ++i) {
+        char detail[32] = {};
+        char result[32] = {};
+        std::snprintf(detail, sizeof(detail), "size=0x%x", i);
+        std::snprintf(result, sizeof(result), "0x%x", 0x1000 + i);
+        if (i != 0) record += ",";
+        record += "{\"seq\":" + std::to_string(i + 1) + ",\"api\":\"XMemAlloc\"," +
+                  "\"detail\":\"" + detail + "\",\"result\":\"" + result + "\"}";
+    }
+    record +=
+        "]},\"dred\":{\"armed\":true,\"capture_requested\":true,\"readable\":true,"
+        "\"settings\":true,\"settings1\":true,\"auto_breadcrumbs\":true,"
+        "\"page_fault\":true,\"breadcrumb_context\":true}}";
+    artifacts.crash_evidence = record;
+    const DiagnoseReport report = BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.crash_evidence.present);
+    SX_REQUIRE(report.crash_evidence.av_trace.present);
+    SX_REQUIRE(report.crash_evidence.av_trace.enabled);
+    SX_REQUIRE(report.crash_evidence.av_trace.readable);
+    SX_REQUIRE(report.crash_evidence.av_trace.recorded == 20u);
+    // Bounded: the record carried 20 entries, the report keeps 16.
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.size() == 16u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.front().seq == 1u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().seq == 16u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().api == "XMemAlloc");
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().detail == "size=0xf");
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().result == "0x100f");
+    SX_REQUIRE(report.crash_evidence.dred.present);
+    SX_REQUIRE(report.crash_evidence.dred.armed);
+    SX_REQUIRE(report.crash_evidence.dred.capture_requested);
+    SX_REQUIRE(report.crash_evidence.dred.readable);
+    SX_REQUIRE(report.crash_evidence.dred.settings);
+    SX_REQUIRE(report.crash_evidence.dred.settings1);
+    SX_REQUIRE(report.crash_evidence.dred.auto_breadcrumbs);
+    SX_REQUIRE(report.crash_evidence.dred.page_fault);
+    SX_REQUIRE(report.crash_evidence.dred.breadcrumb_context);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":20") !=
+               std::string::npos);
+    SX_REQUIRE(json.find("\"dred\":{\"armed\":true,\"capture_requested\":true") !=
+               std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    // One line each, with the newest kept entry named on the AV trace line.
+    SX_REQUIRE(markdown.find("- AV trace: 16 entries of 20 recorded, newest `XMemAlloc` -> "
+                             "`0x100f` (size=0xf)") != std::string::npos);
+    SX_REQUIRE(markdown.find("- DRED: armed, capture requested (settings present, Settings1 "
+                             "present, breadcrumb context on)") != std::string::npos);
+
+    // Unreadable sections: a held lock keeps the fields false and the Markdown
+    // says so on one line each.
+    ArtifactSummary locked;
+    locked.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":false,\"recorded\":0,\"count\":0,"
+        "\"entries\":[]},"
+        "\"dred\":{\"armed\":false,\"capture_requested\":false,\"readable\":false}}";
+    const DiagnoseReport locked_report = BuildDiagnoseReport("", options, outcome, locked);
+    SX_REQUIRE(locked_report.crash_evidence.av_trace.present);
+    SX_REQUIRE(!locked_report.crash_evidence.av_trace.readable);
+    SX_REQUIRE(locked_report.crash_evidence.dred.present);
+    SX_REQUIRE(!locked_report.crash_evidence.dred.readable);
+    const std::string locked_markdown = FormatDiagnoseMarkdown(locked_report);
+    SX_REQUIRE(locked_markdown.find("- AV trace: unreadable (ring lock held)") !=
+               std::string::npos);
+    SX_REQUIRE(locked_markdown.find("- DRED: unreadable (state lock held)") !=
+               std::string::npos);
+
+    // The trace off and no capture requested still print one line each.
+    ArtifactSummary idle;
+    idle.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"av_trace\":{\"enabled\":false,\"readable\":true,\"recorded\":0,\"count\":0,"
+        "\"entries\":[]},"
+        "\"dred\":{\"armed\":false,\"capture_requested\":false,\"readable\":true}}";
+    const std::string idle_markdown =
+        FormatDiagnoseMarkdown(BuildDiagnoseReport("", options, outcome, idle));
+    SX_REQUIRE(idle_markdown.find("- AV trace: not armed") != std::string::npos);
+    SX_REQUIRE(idle_markdown.find("- DRED: not armed, no capture requested") !=
+               std::string::npos);
+
+    // Malformed members fold nothing: a wrong type for either object leaves the
+    // JSON without the member and the Markdown without the line, and a junk
+    // entry inside a valid object is skipped without failing the record.
+    ArtifactSummary wrong_type;
+    wrong_type.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":\"not-an-object\",\"dred\":[1,2,3]}";
+    const DiagnoseReport wrong = BuildDiagnoseReport("", options, outcome, wrong_type);
+    SX_REQUIRE(wrong.crash_evidence.present);
+    SX_REQUIRE(!wrong.crash_evidence.av_trace.present);
+    SX_REQUIRE(!wrong.crash_evidence.dred.present);
+    const std::string wrong_json = FormatDiagnoseJson(wrong);
+    SX_REQUIRE(wrong_json.find("\"av_trace\"") == std::string::npos);
+    SX_REQUIRE(wrong_json.find("\"dred\"") == std::string::npos);
+    const std::string wrong_markdown = FormatDiagnoseMarkdown(wrong);
+    SX_REQUIRE(wrong_markdown.find("- AV trace:") == std::string::npos);
+    SX_REQUIRE(wrong_markdown.find("- DRED:") == std::string::npos);
+
+    ArtifactSummary junk_entries;
+    junk_entries.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":3,\"count\":3,"
+        "\"entries\":[7,\"junk\",{\"seq\":\"x\",\"api\":1,\"detail\":[],\"result\":null}]},"
+        "\"dred\":{\"armed\":\"yes\",\"capture_requested\":true}}";
+    const DiagnoseReport junk = BuildDiagnoseReport("", options, outcome, junk_entries);
+    SX_REQUIRE(junk.crash_evidence.av_trace.present);
+    SX_REQUIRE(junk.crash_evidence.av_trace.entries.size() == 1u);
+    SX_REQUIRE(junk.crash_evidence.av_trace.entries[0].api.empty());
+    SX_REQUIRE(junk.crash_evidence.dred.present);
+    // A member of another type falls back to its default rather than refusing.
+    SX_REQUIRE(!junk.crash_evidence.dred.armed);
+    SX_REQUIRE(junk.crash_evidence.dred.capture_requested);
+
+    // A crafted newline or backtick in the newest entry cannot break the
+    // Markdown line: the fields are folded to plain single-line text.
+    ArtifactSummary crafted;
+    crafted.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":1,\"count\":1,"
+        "\"entries\":[{\"seq\":1,\"api\":\"evil`tick\\nline\","
+        "\"detail\":\"de`tail\\nmore\",\"result\":\"0x1\"}]}}";
+    const std::string crafted_markdown =
+        FormatDiagnoseMarkdown(BuildDiagnoseReport("", options, outcome, crafted));
+    SX_REQUIRE(crafted_markdown.find("- AV trace: 1 entries of 1 recorded, newest `evil'tick line` "
+                                    "-> `0x1` (de'tail more)") != std::string::npos);
+
+    // An older record without the two objects keeps the pre-#766 JSON shape.
+    ArtifactSummary older;
+    older.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"dump_written\":false,\"switches\":[]}";
+    const DiagnoseReport older_report = BuildDiagnoseReport("", options, outcome, older);
+    SX_REQUIRE(older_report.crash_evidence.present);
+    SX_REQUIRE(!older_report.crash_evidence.av_trace.present);
+    SX_REQUIRE(!older_report.crash_evidence.dred.present);
+    const std::string older_json = FormatDiagnoseJson(older_report);
+    SX_REQUIRE(older_json.find("av_trace") == std::string::npos);
+    SX_REQUIRE(older_json.find("dred") == std::string::npos);
+    const std::string older_markdown = FormatDiagnoseMarkdown(older_report);
+    SX_REQUIRE(older_markdown.find("- AV trace:") == std::string::npos);
+    SX_REQUIRE(older_markdown.find("- DRED:") == std::string::npos);
+}
+
+// Issue #769: the bounded boot's launch flags pass through to the diagnose
+// boot argument list and are carried into the diagnose JSON and Markdown.
+void TestBootLaunchFlags() {
+    DiagnoseOptions defaults;
+    defaults.package = "bundle";
+    const DiagnoseReport plain =
+        BuildDiagnoseReport("", defaults, BootOutcome{}, ArtifactSummary{});
+    SX_REQUIRE(!plain.boot_flags.safe_mode);
+    SX_REQUIRE(plain.boot_flags.profile.empty());
+    SX_REQUIRE(plain.boot_flags.package_drive.empty());
+    SX_REQUIRE(plain.boot_flags.frames == 1u);
+
+    // No flag given: the argument list is the one the command always built.
+    const std::vector<std::string> base_args = BuildDiagnoseBootArgs(defaults);
+    SX_REQUIRE(base_args.size() == 11);
+    SX_REQUIRE(base_args[0] == "boot");
+    SX_REQUIRE(base_args[1] == "bundle");
+    SX_REQUIRE(base_args[4] == "--gpu");
+    SX_REQUIRE(base_args[9] == "--frames");
+    SX_REQUIRE(base_args[10] == "1");
+    for (const std::string& arg : base_args) {
+        SX_REQUIRE(arg != "--safe-mode");
+        SX_REQUIRE(arg != "--profile");
+        SX_REQUIRE(arg != "--package-drive");
+    }
+
+    // The resolved defaults are still named in the JSON and the Markdown header.
+    const std::string plain_json = FormatDiagnoseJson(plain);
+    SX_REQUIRE(plain_json.find("\"boot_flags\":{\"safe_mode\":false,\"profile\":\"\","
+                               "\"package_drive\":\"\",\"frames\":1}") !=
+               std::string::npos);
+    const std::string plain_markdown = FormatDiagnoseMarkdown(plain);
+    SX_REQUIRE(plain_markdown.find("- Boot flags: safe mode off, profile -, package drive -, "
+                                   "frames 1") != std::string::npos);
+
+    // Safe mode, a title profile, a package drive and the frame budget are
+    // appended after the frame budget and carried into the report.
+    DiagnoseOptions flagged;
+    flagged.package = "bundle";
+    flagged.safe_mode = true;
+    flagged.profile_path = "profiles/demo.json";
+    flagged.package_drive = "H";
+    flagged.frames = 3;
+    flagged.prefer_warp = true;
+    const std::vector<std::string> args = BuildDiagnoseBootArgs(flagged);
+    SX_REQUIRE(args.size() == 16);
+    SX_REQUIRE(args[4] == "--warp");
+    SX_REQUIRE(args[9] == "--frames");
+    SX_REQUIRE(args[10] == "3");
+    SX_REQUIRE(args[11] == "--safe-mode");
+    SX_REQUIRE(args[12] == "--profile");
+    SX_REQUIRE(args[13] == "profiles/demo.json");
+    SX_REQUIRE(args[14] == "--package-drive");
+    SX_REQUIRE(args[15] == "H");
+
+    const DiagnoseReport report =
+        BuildDiagnoseReport("", flagged, BootOutcome{}, ArtifactSummary{});
+    SX_REQUIRE(report.boot_flags.safe_mode);
+    SX_REQUIRE(report.boot_flags.profile == "profiles/demo.json");
+    SX_REQUIRE(report.boot_flags.package_drive == "H");
+    SX_REQUIRE(report.boot_flags.frames == 3u);
+
+    const std::string json = FormatDiagnoseJson(report);
+    Json document;
+    std::string error;
+    SX_REQUIRE(Json::Parse(json, &document, &error));
+    const Json* boot_flags = document.Find("boot_flags");
+    SX_REQUIRE(boot_flags != nullptr && boot_flags->type == Json::Type::kObject);
+    const Json* safe_mode = boot_flags->Find("safe_mode");
+    SX_REQUIRE(safe_mode != nullptr && safe_mode->type == Json::Type::kBool);
+    SX_REQUIRE(safe_mode->boolean);
+    const Json* profile = boot_flags->Find("profile");
+    SX_REQUIRE(profile != nullptr && profile->text == "profiles/demo.json");
+    const Json* package_drive = boot_flags->Find("package_drive");
+    SX_REQUIRE(package_drive != nullptr && package_drive->text == "H");
+    const Json* frames = boot_flags->Find("frames");
+    SX_REQUIRE(frames != nullptr && frames->number == 3.0);
+
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    SX_REQUIRE(markdown.find("- Boot flags: safe mode on, profile `profiles/demo.json`, "
+                             "package drive `H`, frames 3") != std::string::npos);
+
+    // A profile path with a backtick or a newline cannot break the Markdown line.
+    DiagnoseOptions crafted = flagged;
+    crafted.profile_path = "evil`tick\nline";
+    const DiagnoseReport crafted_report =
+        BuildDiagnoseReport("", crafted, BootOutcome{}, ArtifactSummary{});
+    const std::string crafted_markdown = FormatDiagnoseMarkdown(crafted_report);
+    SX_REQUIRE(crafted_markdown.find("- Boot flags: safe mode on, profile `evil'tick line`, "
+                                     "package drive `H`, frames 3") != std::string::npos);
+}
+
+int CallDiagnoseCommand(const std::vector<std::string>& args) {
+    std::vector<std::string> owned = args;
+    std::vector<char*> argv;
+    argv.reserve(owned.size());
+    for (std::string& arg : owned) argv.push_back(arg.data());
+    return RunDiagnoseCommand(static_cast<int>(argv.size()), argv.data());
+}
+
+// Issue #769: a malformed package drive or an empty or missing profile path is
+// a usage error (exit 2), never a boot.
+void TestMalformedLaunchFlagsAreUsageErrors() {
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "HH"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "1"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    std::string("H:") + "\\"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    ""}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--package-drive",
+                                    "H", "--package-drive"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--profile",
+                                    ""}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--profile"}) == 2);
+    SX_REQUIRE(CallDiagnoseCommand({"blackwall", "diagnose", "bundle", "--safe-mode",
+                                    "--package-drive", "HH"}) == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -904,9 +1185,12 @@ int main() {
     TestValidatorCallReasonHexPrefix();
     TestVerdictTimedOutWithFault();
     TestCrashEvidenceFolded();
+    TestCrashEvidenceAvTraceAndDred();
     TestStalledCompileLines();
     TestFrameStallExitCodeClassified();
     TestCrashClassificationRuleTable();
     TestCrashClassificationInDiagnose();
+    TestBootLaunchFlags();
+    TestMalformedLaunchFlagsAreUsageErrors();
     return 0;
 }

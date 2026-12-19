@@ -219,6 +219,7 @@ add_library(blackwall_core STATIC
     src/runtime/guest_breakpoints.cpp
     src/runtime/guest_reg_probe.cpp
     src/runtime/driver_cache_trim.cpp
+    src/runtime/spare_heap_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
     src/runtime/x64_prologue_relocator.cpp
@@ -1068,6 +1069,8 @@ set_tests_properties(test_run_evidence PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_kernel_hle tests/test_kernel_hle.cpp)
 blackwall_add_test(test_xmem_mapping tests/test_xmem_mapping.cpp)
 blackwall_add_test(test_xmem_existing_heaps tests/test_xmem_existing_heaps.cpp)
+# Issue #767: Part B drives the placed-resource path through the d3d12_xs shim.
+target_link_libraries(test_xmem_existing_heaps PRIVATE d3d12_xs)
 blackwall_add_test(test_xmem_filebacked_veh tests/test_xmem_filebacked_veh.cpp)
 blackwall_add_test(test_xmem_section_promotion tests/test_xmem_section_promotion.cpp)
 blackwall_add_test(test_xmem_gpu_sync tests/test_xmem_gpu_sync.cpp)
@@ -1689,6 +1692,12 @@ blackwall_enable_warnings(test_i524_residency_heartbeat)
 blackwall_add_test(test_i580_commit_valve tests/test_i580_commit_valve.cpp)
 blackwall_enable_warnings(test_i580_commit_valve)
 set_tests_properties(test_i580_commit_valve PROPERTIES LABELS "win32;cpu")
+# #752: the spare-heap trimmer value type and its periodic tick hook. Drives
+# the four real device-free pools with a fake clock and fake usage reading, no
+# device and no host API behind any of it, so it joins the cpu lane.
+blackwall_add_test(test_i752_spare_heap_trim tests/test_i752_spare_heap_trim.cpp)
+blackwall_enable_warnings(test_i752_spare_heap_trim)
+set_tests_properties(test_i752_spare_heap_trim PROPERTIES LABELS "win32;cpu")
 # Issue #582: memory budget metrics, the generic VRAM-band budgets and the
 # long-run growth check. Pure math and report serialization, device-free.
 blackwall_add_test(test_memory_budget tests/test_memory_budget.cpp)
