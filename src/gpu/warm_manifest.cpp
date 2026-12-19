@@ -538,6 +538,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_DEFERRED_CMD_LISTS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #531 folds the probed view-heap limit into the lift cache key, so
         // changing this switch invalidates cached translations.
+        // Issue #581: the shim reads this switch at retirement and at the poll site; a
+        // retired resource proxy is destroyed from memory, so no cached translation changes.
+        {"BLACKWALL_DEFERRED_RELEASE_QUEUE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_DESCRIPTOR_MIRROR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_DEVPROXY_WATCH", WarmEnvCacheClass::kRuntimeOnly},

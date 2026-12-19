@@ -3479,6 +3479,97 @@ DeferredReleaseStats DeferredReleaseQueue::GetStats() const {
 }
 
 // ---------------------------------------------------------------------------
+// The deferred release wiring (issue #581)
+// ---------------------------------------------------------------------------
+
+bool DeferredReleaseSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool DeferredReleaseQueueEnabled() noexcept {
+    // Read fresh on every decision rather than cached, so a test that flips
+    // the variable in its own process sees the flip.
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kDeferredReleaseQueueEnvVar) != 0) {
+        value = nullptr;
+    }
+    const bool enabled = DeferredReleaseSwitchIsOn(value);
+    std::free(value);
+    return enabled;
+#else
+    return DeferredReleaseSwitchIsOn(std::getenv(kDeferredReleaseQueueEnvVar));
+#endif
+}
+
+uint64_t DeferredReleaseWiring::Retire(DestroyAction destroy, uint64_t current_fence_value,
+                                      uint64_t flights) {
+    if (!destroy) return 0;
+    const uint64_t id = next_id_.fetch_add(1, std::memory_order_relaxed);
+    {
+        // The action is in the table before the queue can name the id, so a
+        // concurrent poll that finds the id ready always finds its action.
+        std::lock_guard<std::mutex> lock(actions_mutex_);
+        actions_[id] = std::move(destroy);
+    }
+    queue_.Retire(id, current_fence_value, flights);
+    return id;
+}
+
+size_t DeferredReleaseWiring::RunActions(const std::vector<uint64_t>& ids) {
+    if (ids.empty()) return 0;
+    std::vector<DestroyAction> run;
+    run.reserve(ids.size());
+    {
+        // The actions leave the table under the lock and run after it is
+        // dropped: a destroy may retire another resource without meeting a
+        // lock this object holds.
+        std::lock_guard<std::mutex> lock(actions_mutex_);
+        for (const uint64_t id : ids) {
+            auto it = actions_.find(id);
+            if (it == actions_.end()) continue;
+            run.push_back(std::move(it->second));
+            actions_.erase(it);
+        }
+    }
+    for (DestroyAction& action : run) {
+        if (action) action();
+    }
+    return run.size();
+}
+
+size_t DeferredReleaseWiring::Poll(uint64_t completed_fence_value, bool under_submission_lock) {
+    // Nothing runs while the caller holds the submission lock: the ids stay in
+    // the queue and a later poll outside the lock releases them.
+    if (under_submission_lock) return 0;
+    return RunActions(queue_.Poll(completed_fence_value));
+}
+
+size_t DeferredReleaseWiring::DrainAll(bool under_submission_lock) {
+    if (under_submission_lock) return 0;
+    return RunActions(queue_.Poll(std::numeric_limits<uint64_t>::max()));
+}
+
+size_t DeferredReleaseWiring::PendingCount() const {
+    return queue_.PendingCount();
+}
+
+DeferredReleaseStats DeferredReleaseWiring::GetStats() const {
+    return queue_.GetStats();
+}
+
+std::string FormatDeferredReleaseStats(const DeferredReleaseStats& stats) {
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "defrel_queued=%llu defrel_released=%llu defrel_peak_pending=%llu",
+                  static_cast<unsigned long long>(stats.retired),
+                  static_cast<unsigned long long>(stats.released),
+                  static_cast<unsigned long long>(stats.pending_peak));
+    return line;
+}
+
+// ---------------------------------------------------------------------------
 // The commit-headroom valve and long-session memory smoother (issue #580)
 // ---------------------------------------------------------------------------
 

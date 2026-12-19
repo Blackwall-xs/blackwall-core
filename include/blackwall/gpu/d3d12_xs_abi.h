@@ -621,6 +621,21 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
     D3D12XBOX_SHADOW_SYNC_STATS* out_stats);
 
+// Issue #581: the deferred release wiring of retired resource proxies, behind
+// the class B switch BLACKWALL_DEFERRED_RELEASE_QUEUE. `Queued` is the
+// resources retired into the wiring, `Released` the ones a poll or the
+// teardown drain has destroyed, `PendingPeak` the most the wiring held at once
+// and `Pending` the ones it holds now. With the switch off every field is 0.
+typedef struct D3D12XBOX_DEFERRED_RELEASE_STATS {
+    uint64_t Queued;
+    uint64_t Released;
+    uint64_t PendingPeak;
+    uint64_t Pending;
+} D3D12XBOX_DEFERRED_RELEASE_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetDeferredReleaseStats(
+    D3D12XBOX_DEFERRED_RELEASE_STATS* out_stats);
+
 // Issue #147 (stage F30): the host heaps the console's `CreateHeap` became, and
 // the resources placed in them.
 //

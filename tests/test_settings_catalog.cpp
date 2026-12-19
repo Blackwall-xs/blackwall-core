@@ -326,6 +326,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_D3D12X_FORMAT_PARITY", "bool"},
     {"BLACKWALL_D3D12X_TRANSLATE", "bool"},
     {"BLACKWALL_DEFERRED_CMD_LISTS", "bool"},
+    {"BLACKWALL_DEFERRED_RELEASE_QUEUE", "bool"},
     {"BLACKWALL_DESCRIPTOR_HOST_LIMIT", "uint"},
     {"BLACKWALL_DESCRIPTOR_MIRROR", "bool"},
     {"BLACKWALL_DEVPROXY_WATCH", "bool"},
