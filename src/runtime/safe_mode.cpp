@@ -53,10 +53,12 @@ const std::vector<const char*>& SafeModeDisabledSwitches() {
     static const std::vector<const char*> kSwitches = {
         "BLACKWALL_COMMIT_VALVE",
         "BLACKWALL_CONSOLE_RESERVATION",
+        "BLACKWALL_D3D12X_EXTENDED_SLOTS",
         "BLACKWALL_D3D12X_FORMAT_PARITY",
         "BLACKWALL_D3D12X_TRANSLATE",
         "BLACKWALL_DESCRIPTOR_MIRROR",
         "BLACKWALL_GPU_DIFF",
+        "BLACKWALL_GPU_STATE_SHADOW",
         "BLACKWALL_GPU_UPLOAD",
         "BLACKWALL_GPUVA_FAULTS",
         "BLACKWALL_PSO_BLOB_CACHE",

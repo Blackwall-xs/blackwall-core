@@ -6,11 +6,13 @@
 // Source voices consume their queued buffers in real time, in 10 ms steps like
 // the real engine, and report progress through the voice callbacks. No sample
 // is read or mixed.
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/audio/rate_stretcher.h"
 #include "blackwall/audio/xaudio2_abi.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -154,6 +156,8 @@ struct NullVoice {
     uint64_t front_pos = 0;      // next frame of the front buffer
     uint32_t front_loops_left = 0;
     uint64_t samples_played = 0;
+    // Issue #619: frames queued by the title, for the live sync feed pass.
+    uint64_t samples_submitted = 0;
     // Effect-chain state, so the guest-facing proxy sees the same answers from
     // the silent engine as from a real host: one entry per chain slot with the
     // title's effect object, the enable flag, the output channel count, the
@@ -186,7 +190,19 @@ struct NullEngine {
     blackwall::audio::RateStretcher stretcher;
     double stretch_ratio = 1.0;
     bool stretch_enabled = false;
+    // Issue #619: the primary started source voice and the frames already
+    // reported to the live sync feed. Null while the feed is off.
+    NullVoice* feed_voice = nullptr;
+    uint64_t feed_reported = 0;
 };
+
+// Issue #619: the shared steady clock the live audio and video sync feed
+// samples, the same clock the present pacer reads by default.
+int64_t SteadyNowUs() {
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 // The frames a buffer plays, and the region it repeats while loops remain.
 struct Region {
@@ -458,6 +474,35 @@ DWORD WINAPI EngineThread(void* param) {
         if (next + 500 < GetTickCount64()) next = GetTickCount64() + kQuantumMs;  // do not replay a long stall
         std::lock_guard<std::recursive_mutex> lock(e->mu);
         if (!e->running) continue;
+        // Issue #619: with the live sync switch on, pick the primary started
+        // source voice and remember the pass start on the shared steady clock
+        // before this pass runs. With the switch off this is one cached null
+        // pointer check and reads no clock.
+        blackwall::audio::AvSyncLiveRecorder* av_recorder =
+            blackwall::audio::AvSyncLiveRecorder::FromEnvironment();
+        NullVoice* av_voice = nullptr;
+        int64_t av_pass_us = 0;
+        uint32_t av_requested = 0;
+        if (av_recorder != nullptr) {
+            if (e->feed_voice != nullptr && e->feed_voice->started) {
+                av_voice = e->feed_voice;
+            } else {
+                for (NullVoice* v : e->voices) {
+                    if (v->is_source && v->started) {
+                        e->feed_voice = v;
+                        e->feed_reported = 0;
+                        av_voice = v;
+                        break;
+                    }
+                }
+            }
+            if (av_voice != nullptr) {
+                av_pass_us = SteadyNowUs();
+                av_requested =
+                    static_cast<uint32_t>(static_cast<double>(av_voice->rate) * kQuantumMs / 1000.0);
+                av_recorder->NoteAudioFormat(av_voice->rate, av_requested);
+            }
+        }
         // F61: one measurement/reply cycle per pass. The depth every started
         // source voice still holds is the queue the controller holds steady;
         // the ratio it answers is what every voice consumes at this pass.
@@ -481,6 +526,16 @@ DWORD WINAPI EngineThread(void* param) {
             // voice after its pass, and a submix or mastering voice once per
             // pass, which is where master, reverb and compression effects sit.
             ProcessEffects(*v, kQuantumMs);
+        }
+        if (av_recorder != nullptr && av_voice != nullptr) {
+            uint64_t produced = 0;
+            if (std::find(e->voices.begin(), e->voices.end(), av_voice) != e->voices.end() &&
+                av_voice->samples_submitted >= e->feed_reported) {
+                produced = av_voice->samples_submitted - e->feed_reported;
+                e->feed_reported = av_voice->samples_submitted;
+            }
+            blackwall::audio::NullOutputStep(*av_recorder, av_pass_us, av_requested,
+                                             static_cast<uint32_t>(produced));
         }
         for (size_t i = 0; i < e->callbacks.size(); ++i) VCall<void>(e->callbacks[i], 1);
     }
@@ -603,6 +658,10 @@ void WINAPI VoiceDestroy(NullVoice* v) {
     {
         // Waits for a processing pass that is inside this voice's callbacks.
         std::lock_guard<std::recursive_mutex> lock(e->mu);
+        if (e->feed_voice == v) {
+            e->feed_voice = nullptr;
+            e->feed_reported = 0;
+        }
         for (NullVoice::EffectSlot& slot : v->effects) UnlockEffectSlot(slot);
         for (auto it = e->voices.begin(); it != e->voices.end(); ++it) {
             if (*it == v) { e->voices.erase(it); break; }
@@ -614,6 +673,10 @@ void WINAPI VoiceDestroy(NullVoice* v) {
 int32_t WINAPI SourceStart(NullVoice* v, uint32_t, uint32_t) {
     std::lock_guard<std::recursive_mutex> lock(v->engine->mu);
     v->started = true;
+    if (v->is_source && v->engine->feed_voice == nullptr) {
+        v->engine->feed_voice = v;
+        v->engine->feed_reported = 0;
+    }
     return kOk;
 }
 int32_t WINAPI SourceStop(NullVoice* v, uint32_t, uint32_t) {
@@ -626,6 +689,9 @@ int32_t WINAPI SourceSubmit(NullVoice* v, const Buffer* buffer, const void*) {
     std::lock_guard<std::recursive_mutex> lock(v->engine->mu);
     if (v->queue.size() >= 64) return kInvalidArg;  // XAUDIO2_MAX_QUEUED_BUFFERS
     v->queue.push_back(*buffer);
+    if (v->is_source && v->block_align != 0) {
+        v->samples_submitted += buffer->audio_bytes / v->block_align;
+    }
     return kOk;
 }
 int32_t WINAPI SourceFlush(NullVoice* v) {

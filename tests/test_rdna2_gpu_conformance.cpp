@@ -60,12 +60,15 @@
 #include "skip_report.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/conformance_findings.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
@@ -96,6 +99,35 @@ using blackwall::test::ReportSkippedPart;
 using blackwall::test::ReportSkipSummary;
 
 constexpr const char* kTestName = "test_rdna2_gpu_conformance";
+
+namespace conf = blackwall::gpu::conformance;
+
+// Issue #857: the switches read by the findings baseline and triage mode. The
+// strict and dump switches keep their existing presence-based meaning.
+bool EnvStartsOne(const char* name) {
+    char* value = nullptr;
+    size_t length = 0;
+    bool on = false;
+    if (_dupenv_s(&value, &length, name) == 0 && value != nullptr) {
+        on = value[0] == '1';
+        free(value);
+    }
+    return on;
+}
+
+std::string BaselinePath() {
+    char* value = nullptr;
+    size_t length = 0;
+    std::string path;
+    if (_dupenv_s(&value, &length, "BLACKWALL_CONFORMANCE_BASELINE") == 0 && value != nullptr) {
+        if (value[0] != '\0') path = value;
+        free(value);
+    }
+    if (path.empty()) {
+        path = std::string(BLACKWALL_SOURCE_DIR) + "/tests/fixtures/conformance/baseline.json";
+    }
+    return path;
+}
 
 // The adapter name an identity line and a skip record both use.
 std::string AdapterPart(const std::string& description) {
@@ -879,6 +911,16 @@ void SafeRelease(T*& object) {
 }
 
 enum class Outcome { kPass, kSkip, kFinding, kFail };
+
+conf::CaseOutcome RecordOutcome(Outcome outcome) {
+    switch (outcome) {
+        case Outcome::kPass: return conf::CaseOutcome::kPass;
+        case Outcome::kSkip: return conf::CaseOutcome::kSkip;
+        case Outcome::kFinding: return conf::CaseOutcome::kFinding;
+        case Outcome::kFail: return conf::CaseOutcome::kFail;
+    }
+    return conf::CaseOutcome::kFail;
+}
 
 std::string BlobText(ID3DBlob* blob) {
     if (blob == nullptr) return {};
@@ -1737,6 +1779,7 @@ int main() {
     uint32_t skips = 0;
     uint32_t findings = 0;
     uint32_t failures = 0;
+    conf::FindingsSummary summary;
     for (const bool warp : {false, true}) {
         Adapter adapter;
         adapter.debug_layer = debug_layer;
@@ -1749,6 +1792,11 @@ int main() {
             ReportSkippedPart(kTestName, AdapterPart(adapter.description),
                               "no debug layer on the device, the runs report the outputs only");
         }
+        conf::AdapterRecord record;
+        record.vendor = conf::VendorIdText(adapter.vendor_id);
+        record.device_family_class =
+            conf::DeviceFamilyClass(adapter.is_warp, adapter.vendor_id, adapter.device_id);
+        record.driver_version_class = conf::DriverVersionClass(adapter.driver_version);
         for (const Case& info : kCases) {
             std::vector<uint8_t> dxbc;
             const Outcome lifted = LiftCase(info, dxbc, validator_available, validator_warned,
@@ -1756,6 +1804,7 @@ int main() {
             if (lifted != Outcome::kPass) {
                 std::cerr << "[test_rdna2_gpu_conformance] FAILED: case " << info.name
                           << " did not lift on the live pass\n";
+                record.cases.push_back({info.name, conf::CaseOutcome::kFail});
                 ++failures;
                 continue;
             }
@@ -1763,6 +1812,7 @@ int main() {
             if (!blackwall::InspectShaderContainer(dxbc, module).ok()) {
                 std::cerr << "[test_rdna2_gpu_conformance] FAILED: case " << info.name
                           << " container unreadable\n";
+                record.cases.push_back({info.name, conf::CaseOutcome::kFail});
                 ++failures;
                 continue;
             }
@@ -1770,11 +1820,13 @@ int main() {
                 ReportSkippedPart(kTestName, CasePart(adapter.description, info.name),
                                   "the live dispatch of this case faults the process inside "
                                   "this host's driver; the lift half covers it");
+                record.cases.push_back({info.name, conf::CaseOutcome::kSkip});
                 ++skips;
                 continue;
             }
             const Outcome capable = CheckCapabilities(adapter, info, module);
             if (capable != Outcome::kPass) {
+                record.cases.push_back({info.name, conf::CaseOutcome::kSkip});
                 ++skips;
                 continue;
             }
@@ -1782,6 +1834,7 @@ int main() {
             info.reference(cbv, srv, expected);
             adapter.ClearDebugMessages();
             const Outcome outcome = adapter.DispatchAndCompare(dxbc, info.metadata, expected, info);
+            record.cases.push_back({info.name, RecordOutcome(outcome)});
             if (outcome == Outcome::kPass) {
                 ++runs;
                 std::cout << "[pass] adapter=\"" << adapter.description << "\" case="
@@ -1794,11 +1847,15 @@ int main() {
                 ++failures;
             }
         }
+        summary.adapters.push_back(std::move(record));
     }
 
     std::cout << "[test_rdna2_gpu_conformance] live half: " << runs << " ran, " << skips
               << " skipped, " << findings << " findings, " << failures << " failed\n";
     ReportSkipSummary(kTestName, runs, skips);
+    // Issue #857: the machine-readable findings summary, one JSON line beside
+    // the human log, carrying the adapter class and the per-case outcome.
+    std::cout << "[blackwall-conformance-findings] " << conf::FindingsSummaryJson(summary) << "\n";
     // A live mismatch is a finding the run reports in full (the adapter, the
     // case, the pattern and every differing dword), not a silent pass and not
     // a skipped case. The exit stays 0 so the suite keeps measuring every
@@ -1814,6 +1871,35 @@ int main() {
         free(strict_env);
     }
     if (failures != 0u || (strict && findings != 0u)) return 1;
+    // Issue #857: triage mode compares the recorded outcomes with the
+    // checked-in baseline and fails on a new finding unless the allow-new
+    // switch is set. With the triage switch unset nothing below runs and the
+    // strict switch above keeps its meaning.
+    bool triage_failed = false;
+    if (EnvStartsOne("BLACKWALL_CONFORMANCE_TRIAGE")) {
+        std::ifstream file(BaselinePath(), std::ios::binary);
+        std::ostringstream text;
+        if (file) text << file.rdbuf();
+        conf::FindingsSummary baseline;
+        std::string error;
+        if (!file) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: conformance baseline cannot be "
+                         "opened\n";
+            return 1;
+        }
+        if (!conf::ParseFindingsSummary(text.str(), &baseline, &error)) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: conformance baseline: " << error
+                      << "\n";
+            return 1;
+        }
+        const conf::TriageReport report = conf::Triage(baseline, summary);
+        for (const conf::TriageEntry& entry : report.entries) {
+            std::cout << conf::TriageLine(entry) << "\n";
+        }
+        std::cout << conf::TriageSummaryLine(report) << "\n";
+        triage_failed = conf::TriageFails(report, EnvStartsOne("BLACKWALL_CONFORMANCE_ALLOW_NEW"));
+    }
+    if (triage_failed) return 1;
     if (!validator_available) {
         return blackwall::test::ReportSkip(
             kTestName, "dxil.dll not found: the lifted modules were not validated");

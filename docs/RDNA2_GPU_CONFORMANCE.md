@@ -57,6 +57,12 @@ or directly: `build\test_rdna2_gpu_conformance.exe`. Environment variables:
   host.
 - `BLACKWALL_CONFORMANCE_DUMP=1` - a container a driver refuses is left beside
   the build as `<case>.refused.dxbc` for inspection.
+- `BLACKWALL_CONFORMANCE_TRIAGE=1` - triage mode: compare the recorded outcomes
+  with the checked-in baseline per adapter class and fail on a new finding.
+- `BLACKWALL_CONFORMANCE_BASELINE=<path>` - the baseline file triage mode reads
+  (default `tests/fixtures/conformance/baseline.json` under the source tree).
+- `BLACKWALL_CONFORMANCE_ALLOW_NEW=1` - keep a new finding reported in triage
+  mode without failing the run.
 
 ## Findings on the development host
 
@@ -100,6 +106,71 @@ faults the process inside this host's AMD driver (the same `amdxc64.dll` fault
 class `test_d3d12_spill_arena` records at pipeline creation). The case carries
 a `live=false` marker: the lift half covers it and the live half skips it with
 the reason printed.
+
+## Findings baseline and triage (issue #857)
+
+Every live run closes with one machine-readable line beside the human log:
+
+```
+[blackwall-conformance-findings] {"schema":"blackwall.conformance-findings/1",...}
+```
+
+The document records one outcome (`pass`, `skip`, `finding` or `fail`) per case
+for each adapter that offered a device, keyed by adapter class: `vendor` (the
+PCI vendor ID), `device_family_class` (the PCI generation, `warp`, or the
+vendor class name) and `driver_version_class` (the major and minor fields of
+the DXGI UMD version, `n/a` when the adapter answered no version). It carries
+no title data and no user path; [SCHEMAS.md](SCHEMAS.md) section 11 is the
+member contract. The checked-in baseline,
+[`tests/fixtures/conformance/baseline.json`](../tests/fixtures/conformance/baseline.json),
+is the same document recorded from the development host: the discrete adapter
+class (vendor `0x1002`, `RDNA 2`, driver version class `32.0`: five passes,
+five findings and the `descriptor_table` skip) and the WARP class (vendor
+`0x1414`, `warp`, driver version class `10.0`, every case skipped). On this
+revision the recorded run still reports `trig_preop_f64` as a finding on the
+discrete adapter, so the baseline records that outcome; the lowering fix named
+in issue #574 is pinned separately by `test_rdna2_f64_softops`.
+
+Triage mode is off by default. With `BLACKWALL_CONFORMANCE_TRIAGE=1` the run
+compares its recorded outcomes with the baseline, per adapter class:
+
+- `known` - a recorded finding the baseline records as a finding. It is
+  reported and does not fail the run.
+- `new` - a recorded finding the baseline does not record for that adapter
+  class, including any finding on a class the baseline does not carry. Triage
+  exits 1.
+- `fixed` - a baseline finding the run records as a pass. It is reported and
+  does not fail the run.
+- `changed` - any other outcome difference (a pass or skip swap, or a baseline
+  finding now skipped or failed). It is reported and does not fail the run.
+
+A baseline recorded for another adapter class never matches: the class triple
+must agree on all three fields. `BLACKWALL_CONFORMANCE_BASELINE` names another
+baseline file, and `BLACKWALL_CONFORMANCE_ALLOW_NEW=1` keeps a new finding
+reported without failing the run. `BLACKWALL_CONFORMANCE_STRICT` keeps its own
+meaning unchanged: with it set any finding still fails the run, triage or not.
+The triage checks run in `test_conformance_triage` over the recorded fixtures
+under `tests/fixtures/conformance/` and need no adapter and no `dxil.dll`; the
+live test still returns exit code 77 when no adapter ran a live dispatch.
+
+### Baseline update rule
+
+A baseline entry changes only in a reviewed pull request, and the rule is:
+
+1. Run the conformance runner on the adapter class with triage on and keep the
+   emitted `blackwall.conformance-findings/1` line.
+2. Add a finding to the baseline only when the triage output names it `new`
+   and the cause has been triaged (a lifter gap, a driver refusal or a recorded
+   host limit) and is named in the pull request. Do not copy a whole run into
+   the baseline: only the cases whose outcome actually differs change.
+3. Remove a baseline finding in the same pull request that fixes it, after the
+   run reports it `fixed`.
+4. Never put title data, a title name, a package path, a user path or a guest
+   address in the baseline. The class triple, the case name and the outcome are
+   the whole record.
+5. Keep the fixtures under `tests/fixtures/conformance/` in the schema and
+   member order [SCHEMAS.md](SCHEMAS.md) section 11 states; neither
+   `test_conformance_triage` nor `test_schema_docs` rewrites them.
 
 ## Encoding coverage
 
@@ -172,6 +243,9 @@ the record now carries as unlisted. See
 ## Honest limits
 
 - The five findings are logged, not fixed.
+- The findings baseline is a recorded observation of one adapter class, not a
+  measurement of another class: a class the baseline does not carry treats
+  every finding as new until a reviewed baseline update records it.
 - No retail title exercises this path (ADR 0003).
 - The encoding coverage record states what the specification copy lists, not
   what the hardware executes: where the copy omits an instruction the decoder

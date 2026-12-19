@@ -123,6 +123,29 @@ an enhanced barrier, an indirect dispatch, an indirect indexed draw, a copy and
 a mesh dispatch, over seven resource snapshots and three pipelines. It carries
 no game data.
 
+### The live capture at the D3D12.X shim boundary (issue #628)
+
+The shim records a live title's frame into the same text format behind the class B
+switch `BLACKWALL_CAPTURE_FRAMES=N` and `BLACKWALL_CAPTURE_PATH` (off by default,
+see [`ENV_SWITCHES.md`](ENV_SWITCHES.md)). `LiveFrameCapture`
+(`include/blackwall/gpu/live_frame_capture.h`, `src/gpu/live_frame_capture.cpp`)
+mirrors the command-list boundary calls of the shim into a `capture::Recorder` for
+the first N command-list submissions: a frame opens on the first recorded call
+after the viewport states its size and the clear states its colour, and closes at
+the queue's `ExecuteCommandLists`. Frame 1 writes to the path and frame N to the
+same path with `.N` appended; each written frame prints one summary line
+`[Blackwall][capture] live frame capture: frames=N records=N bytes=N capped=N path=...`.
+`DrawIndexedInstanced` snapshots the first bound vertex and index buffers up to
+8192 bytes each, and only the buffers a recorded call reads are copied, so a
+capture stays text and carries no binary game data. `SetPipelineState` names a
+pipeline snapshot whose shader digests are FNV-1a over the bytecode the title
+supplied, pinned when the state is created while the switch is armed. A frame is
+bounded by a 1 MiB text cap: when it is reached the rest of that frame is dropped
+and the file ends with the named comment line
+`# capture-capped reason=byte-cap cap=N dropped=N`, which `ReadCapture` accepts and
+skips. With the switch off every hook is one disabled check and the shim path is
+unchanged.
+
 ## 4. The replay model
 
 `replay::Replay(frame, features)` translates the frame and then runs the
@@ -189,6 +212,7 @@ Linux host.
 | :--- | :--- |
 | `tests/test_vulkan_bridge.cpp` | The translation value by value: every barrier scope and access, the descriptor table shape, the op inventory of the reference frame, the feature gates and the missing-object findings. Then the **same translated list on the host's own device**: a four-slot bindless array table created and written through the range write, an enhanced barrier recorded with the bridge's own stage and access masks, an indirect dispatch (`vkCmdDispatchIndirect`) whose 256 results are read back and checked element by element, and a dynamic-rendering graphic pass whose 128 covered texels are checked. Skips when the host has no Vulkan device. |
 | `tests/test_frame_capture.cpp` | A recorded frame writes, reads back and writes again byte for byte; the reader refuses a broken file of each kind; a replay is deterministic (same hash twice, and again after a write/read round trip); the frame is not its clear colour; a dispatch and a copy each change the buffer hash; a shader swap differs across variant classes and is identical within one; a texel's history names the draws that reached it. |
+| `tests/test_live_frame_capture.cpp` | The live capture: the byte cap, the per-resource cap, the frame limit and the switch off on the capture itself, then a synthetic title on WARP drawing two indexed triangles through the guest COM path with DXBC shaders. With the switch unset the submission writes no file; armed it writes one that `ReadCapture` accepts and `Replay` matches a reference frame built from the same calls on framebuffer and storage hash. |
 
 Both run in `ctest`, and both are warning-clean at `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`.
 
@@ -212,3 +236,80 @@ Both run in `ctest`, and both are warning-clean at `-DBLACKWALL_WARNINGS_AS_ERRO
 * The render-pipeline variant of a swapped shader is the digest's variant class,
   so a swap that lands in the same class is invisible. That is stated in the
   diff's own result (`identical`) rather than being a surprise.
+* A live capture frame is one command-list submission, not one present: a title
+  that submits several lists between two presents gets one capture frame per
+  submission.
+* A live pipeline snapshot is pinned when the state is created while the switch
+  is armed, so a state created before arming records zero digests and the replay
+  selects variant 0 for it. A descriptor table record carries the root parameter
+  and the base with count 0 and kind None, because the table's range and kind
+  live in the root signature, which is not read. Resource snapshots cover the
+  first bound vertex and index buffers, read as 32-bit indices; a buffer the shim
+  holds no shadow for and cannot map records no bytes.
+
+## 8. The synthetic golden frame corpus (issue #854)
+
+A render regression can keep a command-stream hash valid and still corrupt
+pixels through a wrong swizzle, a broken clear, a missing resolve or a format
+parity change. The golden corpus turns one look at the frame into a repeatable
+check with no title data. Everything in it is generated from the repository's
+own synthetic shaders.
+
+| Piece | Where | What it is |
+| :--- | :--- | :--- |
+| The manifest | `tests/fixtures/golden/manifest.txt` | One `image` line per fixture with its dimensions, FNV-1a 64 hash, tolerance rule and recorded reason. |
+| The fixtures | `tests/fixtures/golden/clear-textured-raster.ppm`, `tests/fixtures/golden/compute-readback.ppm` | Text PPM (P3) RGB8 frames, no binary data and no title frame. |
+| The comparator | `tools/frame_diff.py` | Standard-library pixel comparator: PPM read, FNV-1a hash, tolerance and exact rules, manifest verification. |
+| The CTest target | `test_golden_frame_corpus` (`tests/test_golden_frame_corpus.cpp`) | Renders both scenes on the default software-raster (WARP) adapter through the `d3d12_xs` synthetic device, compares each against the manifest and fixtures, and returns the skip line with exit code 77 on a host with no D3D12 adapter. |
+
+### The two scenes
+
+| Id | Size | Rule | Scene |
+| :--- | :--- | :--- | :--- |
+| `clear-textured-raster` | 64x64 | tolerance (`max_channel_delta=4`, `max_differing_fraction=0.02`) | The synthetic device clears the target to its fixed clear colour and rasterises a triangle whose pixel shader draws a procedural checker and gradient (no texture resource, no title data). |
+| `compute-readback` | 16x16 | exact hash | A compute dispatch writes a deterministic RGBA8 gradient through a UAV; the synthetic device copies it to a readback heap and the CPU reads the bytes back. The image is the RGB lanes of those bytes. |
+
+The manifest's `reason` field records why each image is in the corpus. The hash
+is the 64-bit FNV-1a of the RGB8 pixel bytes in row-major order with no header,
+the same offset basis and prime the capture and replay hashes use. An `exact`
+entry passes only when the hash equals the manifest hash. A `tolerance` entry
+passes when the largest channel delta of any pixel is at most
+`max_channel_delta` and the fraction of pixels that differ in any channel is at
+most `max_differing_fraction`. A failure names the golden file, the changed
+pixel count and the maximum channel delta.
+
+### Comparator commands
+
+```sh
+python tools/frame_diff.py verify --manifest tests/fixtures/golden/manifest.txt
+python tools/frame_diff.py hash tests/fixtures/golden/compute-readback.ppm
+python tools/frame_diff.py compare actual.ppm tests/fixtures/golden/clear-textured-raster.ppm \
+    --max-channel-delta 4 --max-differing-fraction 0.02
+python tools/frame_diff.py compare actual.ppm tests/fixtures/golden/compute-readback.ppm --exact
+```
+
+`verify` checks that every fixture's dimensions and hash match the manifest;
+with `--actual-dir DIR` it also compares the manifest `file` in `DIR` against each
+golden fixture using that entry's rule. The comparator unit test
+`tests/test_frame_diff.py` runs in the CI `gates` job and covers a perturbation
+inside tolerance (passes), one beyond the channel delta (fails naming the file,
+changed count and max delta), one beyond the differing-pixel fraction (fails)
+and one pixel changed on the exact entry (fails).
+
+### Regeneration
+
+Rebuild the target and regenerate the fixtures and manifest hashes from a fresh
+software-raster render:
+
+```sh
+cmake --build build --target test_golden_frame_corpus
+build/test_golden_frame_corpus --regenerate
+python tools/frame_diff.py verify --manifest tests/fixtures/golden/manifest.txt
+```
+
+`--regenerate` overwrites the two PPM fixtures and the `hash=` value of each
+manifest entry, keeping the dimensions, rules and human-written reasons. It is a
+deliberate manual command, never part of the CTest run. The normal CTest run
+takes no flag: it compares the fresh render with the committed fixtures and
+fails with the same file name, changed pixel count and max delta a regression
+would show.

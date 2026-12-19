@@ -348,6 +348,8 @@ blackwall_frame_log_compare --baseline base.log --candidate cand.log [options]
 | `--max-period-p95-delta-us N` | Exit 1 when the candidate frame-period p95 exceeds the baseline frame-period p95 by more than N microseconds. |
 | `--max-period-low1-delta-us N` | Exit 1 when the candidate frame-period 1 percent low exceeds the baseline by more than N microseconds. |
 | `--max-hitch-delta N` | Exit 1 when the candidate hitch count exceeds the baseline hitch count by more than N. Plain decimal, 0 or more. |
+| `--max-gpu-p95-delta-us N` | Exit 1 when the candidate GPU p95 (`gpu_us`, schema v3) exceeds the baseline GPU p95 by more than N microseconds. Evaluated only when both logs carry `gpu_us` records; when either log carries none the GPU p95 row is reported as not compared with a named reason and no violation is raised (issue #855). |
+| `--gpu-hitch-threshold-us N` | Optional GPU hitch threshold: a record whose `gpu_us` is strictly above N microseconds counts as a GPU hitch. The per-log GPU line carries `, hitches X (threshold N us)` and the JSON report carries `gpu_hitches`. Plain decimal, 0 or more. |
 | `--allow-mismatch` | Proceed with the comparison even when baseline and candidate session metadata differ. Without it, any mismatch on `build_id`, `adapter`, `resolution` or `switches` (when both logs record them) exits 3 before any threshold is checked. |
 | `--json PATH` | Also write the report as JSON. `-` writes only the JSON report to stdout; the text report (and the `--quiet` verdict lines) is suppressed so stdout stays valid JSON. The exit status still reports the threshold verdict. |
 | `--quiet` | Print only the threshold verdict lines. |
@@ -355,15 +357,16 @@ blackwall_frame_log_compare --baseline base.log --candidate cand.log [options]
 Exit status: `0` no requested threshold was exceeded, `1` a requested threshold
 was exceeded, `2` usage or read error (a missing or unreadable file, an
 unparseable number, or a negative value where the option takes a count or a
-threshold: `--max-windows`, `--hitch-threshold-us`, `--max-hitch-delta`), `3`
+threshold: `--max-windows`, `--hitch-threshold-us`, `--max-hitch-delta`,
+`--gpu-hitch-threshold-us`), `3`
 incompatible session metadata (mismatched build, adapter, resolution or switches)
 unless `--allow-mismatch` is passed. A request with no threshold option exits 0.
 
 The delta budgets (`--max-median-delta-us`, `--max-p95-delta-us`,
-`--max-period-p95-delta-us`, `--max-period-low1-delta-us`) take any signed
-number with no sign guard: a negative budget is accepted as written and fails on
-any candidate delta above it. `--window-threshold-us` takes the magnitude of the
-number it is given.
+`--max-period-p95-delta-us`, `--max-period-low1-delta-us`,
+`--max-gpu-p95-delta-us`) take any signed number with no sign guard: a negative
+budget is accepted as written and fails on any candidate delta above it.
+`--window-threshold-us` takes the magnitude of the number it is given.
 
 Older logs that carry no session metadata never mismatch: absent fields on either
 side are not reported, so an old log compares against any other log.
@@ -377,9 +380,17 @@ side are not reported, so an old log compares against any other log.
   1 percent low, max, and the hitch count with the threshold it was taken at.
 - For each log, its GPU duration as its own line: `baseline gpu: N frames, mean
   X us, p95 Y us, max Z us`, or `not measured (no gpu_us records)` when the log
-  carries no `gpu_us`. When both logs measured it, a `gpu delta: mean ... us, p95
-  ... us` line follows the period delta; the period statistics and the period
-  delta stay over `cpu_us + gpu_wait_us` and never move with `gpu_us`.
+  carries no `gpu_us`. With `--gpu-hitch-threshold-us N` the line ends with
+  `, hitches X (threshold N us)`. When both logs measured it, a `gpu delta: mean
+  ... us, p95 ... us` line follows the period delta; the period statistics and
+  the period delta stay over `cpu_us + gpu_wait_us` and never move with `gpu_us`.
+- With `--max-gpu-p95-delta-us N`, one GPU p95 row: `gpu p95: delta D us,
+  budget N us` when both logs carry `gpu_us`, or `gpu p95: not compared
+  (reason)` naming which log carries no `gpu_us` records when either does. A
+  budget violation is also printed on a `threshold exceeded: gpu p95 delta D us
+  exceeds N us` line. A GPU hitch threshold with a log lacking `gpu_us` prints
+  `gpu hitches: not compared (reason)`. Without a GPU option no GPU row is
+  printed and the report keeps its earlier lines.
 - For each log, its bottleneck verdict: the recorded verdict when the log carries
   one, otherwise the verdict recomputed from the records. It prints the primary
   rule with the thread and role (or `insufficient evidence` or `within budget`),
@@ -423,6 +434,15 @@ The JSON form carries the same numbers under `baseline`, `candidate`,
 period object whose log carried `gpu_us` adds the optional members `gpu_frames`,
 `gpu_mean_us`, `gpu_p95_us` and `gpu_max_us` inside that object, so a log
 without GPU time keeps the exact JSON shape it had before issue #757.
+With a GPU option (issue #855) the report adds the GPU members: `gpu_compared`
+(`true` only when both logs carry `gpu_us` records), and either `gpu_delta_us`
+(`{"mean": ..., "p95": ...}`) when compared or `gpu_not_compared_reason` (the
+named reason: the baseline, the candidate or both logs carry no `gpu_us`
+records) when not, so a GPU gate can never pass a log that measured no GPU time
+silently. `gpu_p95_budget_us` is the requested GPU p95 budget, and
+`gpu_hitches` (`{"baseline": ..., "candidate": ..., "threshold_us": ...}`) is
+written when `--gpu-hitch-threshold-us` is given and both logs were compared.
+Without a GPU option the JSON shape is unchanged from before issue #855.
 The session metadata mismatch check runs before the report and exits 3, so it
 changes neither the text nor the JSON shape.
 
@@ -463,6 +483,24 @@ are regression budgets, not a measurement-host claim. A unit test in
 rules above (header, record keys, ascending frame ids, session summary matching
 the records) and that the workflow step names the compare tool, the baseline
 file and the same fixed frame count.
+
+## GPU-time budget in the CI frame-log gate (issue #855)
+
+The same `build-and-test` job arms the optional GPU timestamp switch on the
+probe boot (`BLACKWALL_FRAME_LOG_GPU_US: "1"`, class B, off by default), so the
+candidate log is a schema v3 log with the GPU path on, and the gate step adds
+`--max-gpu-p95-delta-us 20000`. The GPU p95 budget takes the same 20000 us CI
+VM jitter allowance as the frame-period p95 budget over the recorded baseline
+spread (period p95 16669 us, max 16670 us, spread 1 us). The checked-in
+baseline is a v2 log and records no `gpu_us`, so the gate reports the GPU row
+as not compared (today `not compared (baseline and candidate logs carry no
+gpu_us records)`) in the text and as `"gpu_compared": false` with the named
+reason in `frame-log-report.json`; when no log carries GPU time the row can
+never pass silently, and it starts gating the GPU p95 delta as soon as a live
+run records `gpu_us`. No live GPU tick
+source is wired into the present path yet, so the probe log carries the v3
+header and no `gpu_us` records. `tests/test_tools_gates.py` pins the boot
+switch and the GPU budget on the workflow step.
 <!-- BLACKWALL_NOTES_END frame-log/continuous-integration -->
 
 ## Tests
@@ -512,7 +550,14 @@ bounded timestamp pair and `ResolveFrameGpuUs` with injected ticks, the pacer
 recording the resolved `gpu_us` from the injected ticks, the GPU switch-off path
 in a child process writing no `gpu_us`, the compare tool's GPU lines and delta
 with the period block unmoved, and the Stage 4 bridge's optional `gpu_time`
-field in both writers.
+field in both writers. Issue #855 adds the GPU p95 delta budget and the optional
+GPU hitch threshold to `test_frame_log_compare`: a within-budget GPU delta
+passing, an over-budget delta exiting 1 with the metric and delta named, a
+faster GPU passing a zero budget, the GPU hitch counts in the text and JSON,
+a negative GPU hitch threshold exiting 2, the v2-log-on-either-side cases
+reported not compared with the named reason and the previous exit, the JSON
+members on both sides of the budget, and the unchanged output with no GPU
+option.
 
 `tests/test_tools_gates.py` covers the checked-in frame-log baseline and the CI
 gate step.
