@@ -32,13 +32,14 @@ namespace {
 // as its own. `ready` is published last, after the page is mapped and the
 // counters are visible, so the parent never reads a half-initialised page.
 constexpr uint32_t kChildRunStateMagicValue = 0x53525742u;  // "BWRS"
-constexpr uint32_t kChildRunStateVersionValue = 1u;
+constexpr uint32_t kChildRunStateVersionValue = 2u;
 
 struct SharedChildRunState {
     std::atomic<uint32_t> magic;
     std::atomic<uint32_t> version;
     std::atomic<uint64_t> frames_presented;
     std::atomic<uint64_t> frames_refused;
+    std::atomic<uint64_t> max_frames_stops;
     std::atomic<int64_t> last_present_tick_ms;
     std::atomic<uint32_t> ready;
 };
@@ -140,6 +141,12 @@ void ChildRunStateNoteRefused() {
     page->frames_refused.fetch_add(1, std::memory_order_relaxed);
 }
 
+void ChildRunStateNoteFrameCapStop() {
+    SharedChildRunState* page = OpenChildPage();
+    if (page == nullptr) return;
+    page->max_frames_stops.fetch_add(1, std::memory_order_relaxed);
+}
+
 void ChildRunStateResetForTest() {
     std::lock_guard<std::mutex> lock(g_child_open_mutex);
 #if defined(_WIN32)
@@ -198,6 +205,7 @@ bool ChildRunStatePage::Create() {
     page->ready.store(0u, std::memory_order_relaxed);
     page->frames_presented.store(0, std::memory_order_relaxed);
     page->frames_refused.store(0, std::memory_order_relaxed);
+    page->max_frames_stops.store(0, std::memory_order_relaxed);
     page->last_present_tick_ms.store(0, std::memory_order_relaxed);
     page->version.store(kChildRunStateVersionValue, std::memory_order_relaxed);
     page->magic.store(kChildRunStateMagicValue, std::memory_order_release);
@@ -219,6 +227,7 @@ ChildRunStateSnapshot ChildRunStatePage::Read() const noexcept {
     if (page->ready.load(std::memory_order_acquire) != 1u) return snapshot;
     snapshot.frames_presented = page->frames_presented.load(std::memory_order_relaxed);
     snapshot.frames_refused = page->frames_refused.load(std::memory_order_relaxed);
+    snapshot.max_frames_stops = page->max_frames_stops.load(std::memory_order_relaxed);
     snapshot.last_present_tick_ms = page->last_present_tick_ms.load(std::memory_order_relaxed);
     snapshot.present = true;
     return snapshot;

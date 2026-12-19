@@ -372,6 +372,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_HOST_WAVE", "enum"},
     {"BLACKWALL_IMPACT_STATS", "bool"},
     {"BLACKWALL_IMPORT_ROUTING", "bool"},
+    {"BLACKWALL_INPUT_DEVICE_SLOTS", "bool"},
     {"BLACKWALL_INPUT_EVIDENCE", "path"},
     {"BLACKWALL_INPUT_POLL_MS", "uint"},
     {"BLACKWALL_IN_PROCESS", "bool"},
