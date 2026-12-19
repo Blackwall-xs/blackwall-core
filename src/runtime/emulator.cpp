@@ -28,6 +28,7 @@
 #include "blackwall/runtime/driver_cache_trim.h"
 #include "blackwall/runtime/spare_heap_trim.h"
 #include "blackwall/runtime/child_run_state.h"
+#include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
@@ -200,6 +201,30 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     last_boot_report_status_ = Status::Ok();
     g_device_lost_observed.store(false, std::memory_order_release);
 
+    // Issue #836: the opt-in run evidence directory (`--run-dir DIR`). With the
+    // switch unset nothing is created and the boot is the one it was before.
+    // With it set, the directory is created before the boot report guard so the
+    // boot report lands under its builder name and the run's other artifacts are
+    // armed into that directory for the duration of the boot.
+    std::string run_dir_error;
+    std::string run_dir_explicit_report;
+    bool run_dir_ready = false;
+    if (!config_.run_dir.empty()) {
+        if (!PrepareRunEvidenceDirectory(config_.run_dir, &run_dir_error)) {
+            std::cerr << "[Blackwall][run-evidence-dir] directory not created: "
+                      << run_dir_error << "\n";
+        } else {
+            run_dir_ready = true;
+            const std::string run_boot_report =
+                RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceBootReportFile);
+            if (config_.report_path.empty() || config_.report_path == "-") {
+                config_.report_path = run_boot_report;
+            } else if (config_.report_path != run_boot_report) {
+                run_dir_explicit_report = config_.report_path;
+            }
+        }
+    }
+
     // Issue #759: read the unclean-end marker a previous run may have left in
     // the documented marker directory. It is reported once in this boot's
     // report and, when it came from a run that was not already a safe-mode run,
@@ -263,6 +288,93 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             }
         }
     };
+    // Issue #836: writes run.json and memory.json at every boot return path
+    // (after the input and save evidence guards have written their documents),
+    // writes the boot report into the run directory when an explicit --report
+    // path took the boot report guard, and logs the named audio skip reason.
+    struct RunEvidenceDirectoryGuard {
+        bool armed = false;
+        std::string directory;
+        std::string explicit_report_path;
+        std::string title_id;
+        uint64_t budget_bytes = 0;
+        uint64_t dedicated_video_memory_bytes = 0;
+        bool first_memory_sampled = false;
+        MemoryTelemetry first_memory;
+        runtime::BootReport* report = nullptr;
+        void Finish() {
+            if (!armed) return;
+            if (!title_id.empty()) {
+                std::string error;
+                if (!WriteRunEvidenceRunManifest(directory, title_id, &error)) {
+                    std::cerr << "[Blackwall][run-evidence-dir] run.json not written: "
+                              << error << "\n";
+                }
+            } else {
+                std::cout << "[Blackwall][run-evidence-dir] skipped run.json "
+                             "reason=no-title-id"
+                          << std::endl;
+            }
+            if (!explicit_report_path.empty() && report != nullptr) {
+                const Status boot_status = runtime::WriteBootReportJson(
+                    RunEvidenceDirectoryPath(directory, kRunEvidenceBootReportFile), *report);
+                if (!boot_status.ok()) {
+                    std::cerr << "[Blackwall][run-evidence-dir] boot-report.json not written: "
+                              << boot_status.message << "\n";
+                }
+            }
+            MemoryTelemetry telemetry = SampleMemoryTelemetry();
+            if (first_memory_sampled) {
+                const auto max_u64 = [](uint64_t a, uint64_t b) { return a > b ? a : b; };
+                telemetry.peak_rss_bytes =
+                    max_u64(max_u64(telemetry.peak_rss_bytes, first_memory.rss_bytes),
+                            telemetry.rss_bytes);
+                telemetry.peak_commit_bytes =
+                    max_u64(max_u64(telemetry.peak_commit_bytes, first_memory.commit_bytes),
+                            telemetry.commit_bytes);
+                telemetry.tracked_gpu_bytes =
+                    max_u64(telemetry.tracked_gpu_bytes, first_memory.tracked_gpu_bytes);
+            }
+            std::string error;
+            if (!WriteRunEvidenceMemoryJson(directory, telemetry, budget_bytes,
+                                            dedicated_video_memory_bytes, &error)) {
+                std::cerr << "[Blackwall][run-evidence-dir] memory.json not written: "
+                          << error << "\n";
+            }
+            const bool audio_document = std::filesystem::exists(
+                RunEvidenceDirectoryPath(directory, kRunEvidenceAvSyncFile));
+            if (!audio_document) {
+                std::cout << "[Blackwall][run-evidence-dir] skipped av-sync.json reason="
+                          << kRunEvidenceAudioAbsentReason
+                          << " (criterion: audio_present)" << std::endl;
+            } else {
+                std::cout << "[Blackwall][run-evidence-dir] av-sync.json present" << std::endl;
+            }
+            const char* files[] = {kRunEvidenceRunFile,       kRunEvidenceBootReportFile,
+                                   kRunEvidenceFrameLogFile,  kRunEvidenceInputFile,
+                                   kRunEvidenceSaveFile,      kRunEvidenceMemoryFile,
+                                   kRunEvidenceAvSyncFile};
+            int present = 0;
+            for (const char* file : files) {
+                std::error_code ec;
+                if (std::filesystem::exists(RunEvidenceDirectoryPath(directory, file), ec) &&
+                    !ec) {
+                    ++present;
+                }
+            }
+            std::cout << "[Blackwall][run-evidence-dir] artifacts=" << present << "/7"
+                      << std::endl;
+        }
+        ~RunEvidenceDirectoryGuard() { Finish(); }
+    };
+    RunEvidenceDirectoryGuard run_evidence_dir_guard;
+    run_evidence_dir_guard.armed = run_dir_ready;
+    run_evidence_dir_guard.directory = config_.run_dir;
+    run_evidence_dir_guard.explicit_report_path = run_dir_explicit_report;
+    run_evidence_dir_guard.report = &last_boot_report_;
+
+    // Constructed after the run-directory guard, so the boot report lands before
+    // the run-directory guard finishes and counts the artifacts.
     BootReportGuard boot_report_guard;
     boot_report_guard.wanted = !config_.report_path.empty() && config_.report_path != "-";
     boot_report_guard.path = config_.report_path;
@@ -278,6 +390,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             return st;
         }
     }
+    run_evidence_dir_guard.title_id = report.config.title_id;
 
     StageTimer prepare_stage(&last_boot_report_, "prepare");
     if (!report.config.IsNativeScarlett()) {
@@ -405,6 +518,23 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // process inherits the empty value.
         set_env(kRunEvidenceExitClassSwitchName, "");
     }
+    // Issue #836: the memory document's band follows the selected adapter's
+    // dedicated VRAM, and the first memory sample anchors the run's peak. A
+    // run that asked for WARP has no dedicated VRAM and states 0.
+    if (run_dir_ready) {
+        const XMemAdapterMemoryInfo run_dir_adapter =
+            config_.prefer_warp ? XMemAdapterMemoryInfo{} : QueryXMemAdapterMemoryInfo();
+        run_evidence_dir_guard.dedicated_video_memory_bytes =
+            run_dir_adapter.dedicated_video_memory;
+        uint64_t explicit_budget = 0;
+        if (!config_.evidence_memory_budget_bytes.empty()) {
+            explicit_budget =
+                std::strtoull(config_.evidence_memory_budget_bytes.c_str(), nullptr, 10);
+        }
+        run_evidence_dir_guard.budget_bytes = explicit_budget;
+        run_evidence_dir_guard.first_memory = SampleMemoryTelemetry();
+        run_evidence_dir_guard.first_memory_sampled = true;
+    }
 
     // M141: load the optional per-title profile (CLI --profile path, else the
     // default profiles/<title_id>.json) and publish any field the process
@@ -447,6 +577,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             saved.push_back({"BLACKWALL_IMPORT_ROUTING", false, {}});
             saved.push_back({"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}});
             saved.push_back({"BLACKWALL_PACKAGE_DRIVE", false, {}});
+            // Issue #836: the run evidence directory arms the frame log, input
+            // and save evidence producers for one boot and restores them here.
+            saved.push_back({blackwall::kFrameLogSwitchName, false, {}});
+            saved.push_back({blackwall::kFrameLogPathName, false, {}});
+            saved.push_back({blackwall::input::kInputEvidenceSwitchName, false, {}});
+            saved.push_back({blackwall::save_evidence::kSaveEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeRetryEnvSwitchName, false, {}});
             for (const char* name : blackwall::SafeModeDisabledSwitches()) {
@@ -477,6 +613,24 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     } boot_mode_environment_guard;
     (void)boot_mode_environment_guard;
+
+    // Issue #836: arm the run evidence directory's existing producers into the
+    // directory under the builder's exact artifact names. The boot-mode guard
+    // above snapshotted the caller's values before this point and puts them
+    // back when the boot returns. With no run directory the variables are
+    // untouched.
+    if (run_dir_ready) {
+        const std::string input_path =
+            RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceInputFile);
+        const std::string save_path =
+            RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceSaveFile);
+        const std::string frame_log_path =
+            RunEvidenceDirectoryPath(config_.run_dir, kRunEvidenceFrameLogFile);
+        set_env(blackwall::input::kInputEvidenceSwitchName, input_path.c_str());
+        set_env(blackwall::save_evidence::kSaveEvidenceSwitchName, save_path.c_str());
+        set_env(blackwall::kFrameLogSwitchName, "1");
+        set_env(blackwall::kFrameLogPathName, frame_log_path.c_str());
+    }
 
     // Issue #759: arm the one-time safe-mode retry before the safe-mode state
     // resolves. The environment guard above restores the flag when the boot

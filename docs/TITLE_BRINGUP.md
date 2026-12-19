@@ -573,7 +573,7 @@ zero-filled or invented:
 | `run.json` | `blackwall.run-evidence-dir/1` (`title_id`) | `evidence_completeness` |
 | `boot-report.json` | `blackwall.boot-report/1` | `boot`, `first_frame`, `no_fatal_fault` |
 | `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) and `frame_pacing` (period statistics when the log has frame records; `pacing` stays absent for a log with none) |
-| `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`) |
+| `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`; optional since issue #836 because no boot audio evidence producer exists yet, and absent means audio absence) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
 | `save.json` | `blackwall.save-evidence/1` (`key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`) | `save_present` (passed through whole as `save`) |
 | `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
@@ -617,6 +617,33 @@ It prints one `[run-evidence] wrote <out> title_id=<id> tier=<tier>` line, and
 `--json` also prints the record. Exit status `0` written, `1` usage error, `2`
 the input directory is missing or an artifact is missing or malformed (the error
 names the artifact and the criterion), `3` the output file could not be written.
+
+**Emitting the directory from one boot (`--run-dir DIR`).** Added 2026-12-19
+(issue [#836](https://github.com/Blackwall-xs/blackwall-core/issues/836)).
+`blackwall boot <package_dir> --run-dir DIR` is an opt-in class B flag (off by
+default). It creates `DIR` and writes the artifacts one boot produced under
+the builder's exact names: `run.json` (`blackwall.run-evidence-dir/1` carrying
+only `schema` and `title_id`), `boot-report.json` (the boot report, written by
+the boot report guard whenever `--report` did not take another path),
+`frame-log.txt` (the frame log armed for the boot), `input.json`, `save.json`
+and `memory.json` (`blackwall.run-memory/1` from the run's host memory
+measurement and the generic VRAM-band commit ceiling when no budget was
+stated). No emitted document carries a path, a directory separator or a title
+name beyond the title id contract. An audio evidence document has no boot
+producer yet: when `DIR/av-sync.json` does not exist the emitter skips that
+artifact and logs one named `[Blackwall][run-evidence-dir] skipped av-sync.json
+reason=no-audio-evidence-document (criterion: audio_present)` line, and the
+builder accepts the directory with audio evidence absent (the record's `audio`
+member states `present: false` and the verifier fails `audio_present` naming
+it). The emitter logs one `[Blackwall][run-evidence-dir] artifacts=N/7`
+summary line. With `--run-dir` absent no directory or file is created and the
+boot is the one it was before. Verified in `test_run_evidence` (the run
+manifest and memory documents, the absent audio directory accepted as audio
+absence) and `test_boot_report` (a synthetic boot with `--run-dir` through the
+built runner, every artifact parsed, no path or title name beyond the title
+id, `blackwall run-evidence` accepting the directory and its record failing
+only the criteria the synthetic run did not satisfy, and the flag absent
+creating nothing).
 
 **Honest gaps.** The evidence is produced, not yet a playable run: no
 commercial title has written an evidence record, so the passing fixtures and

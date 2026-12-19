@@ -22,12 +22,16 @@
 #include <vector>
 
 #include "blackwall/audio/xaudio2_abi.h"
+#include "blackwall/bench/playability.h"
 #include "blackwall/core/config.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/diagnose_report.h"
 #include "blackwall/runtime/emulator.h"
+#include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/unclean_end_marker.h"
 
 #if defined(_WIN32)
@@ -1289,6 +1293,175 @@ void TestBootReportAudioSilentFallback() {
 #endif
 }
 
+// Issue #836: one synthetic boot with --run-dir leaves the run-evidence
+// directory the offline builder accepts. Every emitted artifact parses, keeps
+// the title id contract only (no user or directory path), and lacks
+// av-sync.json because no audio evidence document exists; the emitter logs the
+// named skip reason, and blackwall run-evidence turns the directory into a
+// record that fails only the criteria the synthetic run did not satisfy,
+// naming audio absence. With the flag absent no directory or file is created.
+void TestRunEvidenceDirectoryThroughRunner() {
+    const std::string run_dir =
+        (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_run").string();
+    const std::string record_path = TempPath("blackwall_boot_report_run_evidence_record.json");
+    const std::string log_path = TempPath("blackwall_boot_report_run_evidence_dir.log");
+    std::error_code ec;
+    std::filesystem::remove_all(run_dir, ec);
+    std::remove(record_path.c_str());
+
+    const ProcessResult boot = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--run-dir",
+         run_dir, "--frames", "2"},
+        log_path);
+    SX_REQUIRE(boot.started);
+    if (boot.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] run-dir boot output:\n%s\n",
+                     boot.output.c_str());
+    }
+    SX_REQUIRE(boot.exit_code == 0);
+    SX_REQUIRE(boot.leaked_letters.empty());
+    SX_REQUIRE(Contains(boot.output, "[Blackwall][run-evidence-dir]"));
+    SX_REQUIRE(Contains(boot.output, "skipped av-sync.json"));
+    SX_REQUIRE(Contains(boot.output, blackwall::kRunEvidenceAudioAbsentReason));
+    SX_REQUIRE(Contains(boot.output, "artifacts=6/7"));
+
+    const char* required[] = {
+        blackwall::kRunEvidenceRunFile,        blackwall::kRunEvidenceBootReportFile,
+        blackwall::kRunEvidenceFrameLogFile,   blackwall::kRunEvidenceInputFile,
+        blackwall::kRunEvidenceSaveFile,       blackwall::kRunEvidenceMemoryFile,
+    };
+    for (const char* file : required) {
+        const std::filesystem::path path = std::filesystem::path(run_dir) / file;
+        SX_REQUIRE(std::filesystem::exists(path));
+        const std::string text = ReadText(path.string());
+        // No emitted document carries the run directory, the build directory,
+        // a directory separator or a user home path.
+        SX_REQUIRE(!Contains(text, run_dir));
+        SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+        SX_REQUIRE(!Contains(text, "Users"));
+        SX_REQUIRE(text.find('\\') == std::string::npos);
+    }
+    SX_REQUIRE(!std::filesystem::exists(std::filesystem::path(run_dir) /
+                                        blackwall::kRunEvidenceAvSyncFile));
+
+    // Every emitted JSON document parses.
+    blackwall::diag::Json doc;
+    std::string parse_error;
+    for (const char* file : {blackwall::kRunEvidenceRunFile,
+                             blackwall::kRunEvidenceBootReportFile,
+                             blackwall::kRunEvidenceInputFile,
+                             blackwall::kRunEvidenceSaveFile,
+                             blackwall::kRunEvidenceMemoryFile}) {
+        const std::string text =
+            ReadText((std::filesystem::path(run_dir) / file).string());
+        SX_REQUIRE(blackwall::diag::Json::Parse(text, &doc, &parse_error));
+    }
+    BootReport parsed_report;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(
+        ReadText((std::filesystem::path(run_dir) / blackwall::kRunEvidenceBootReportFile)
+                     .string()),
+        &parsed_report, &parse_error));
+    SX_REQUIRE(parsed_report.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(parsed_report.frames.presented == 2);
+    SX_REQUIRE(Contains(ReadText((std::filesystem::path(run_dir) /
+                                 blackwall::kRunEvidenceFrameLogFile)
+                                    .string()),
+                        blackwall::kFrameLogHeaderPrefix));
+
+    // The run-evidence verb accepts the directory and writes one record.
+    const ProcessResult verb = RunProcess(
+        RunnerExe(),
+        {"run-evidence", run_dir, "--tier", "30fps", "--out", record_path, "--json"},
+        log_path);
+    SX_REQUIRE(verb.started);
+    SX_REQUIRE(verb.exit_code == 0);
+    SX_REQUIRE(Contains(verb.output, "[run-evidence] wrote "));
+    const std::string record = ReadText(record_path);
+    SX_REQUIRE(!Contains(record, run_dir));
+    const blackwall::bench::PlayabilityVerdict verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(record);
+    SX_REQUIRE(verdict.status == blackwall::bench::PlayabilityStatus::kCriteriaFailed);
+    const auto passed = [&verdict](blackwall::bench::PlayabilityCriterion criterion) {
+        const auto* row = verdict.Find(criterion);
+        return row != nullptr && row->passed;
+    };
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::Boot));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::FirstFrame));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::NoFatalFault));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::EvidenceCompleteness));
+    // The synthetic probe presents two frames and never reads input or writes a
+    // save; those criteria fail from the run's own evidence, and audio fails
+    // naming the absent audio evidence document.
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::SustainedFrameRate));
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::AudioPresent));
+    const auto* audio_row = verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(audio_row != nullptr && Contains(audio_row->detail, "no audio"));
+    SX_REQUIRE(Contains(record, "\"audio\":{\"present\":false}"));
+
+    // When an audio evidence document exists in the directory the emitter
+    // keeps it, reports the directory complete and the builder passes audio
+    // evidence through whole.
+    {
+        std::ofstream av_doc(std::filesystem::path(run_dir) /
+                                 blackwall::kRunEvidenceAvSyncFile,
+                             std::ios::binary | std::ios::trunc);
+        SX_REQUIRE(static_cast<bool>(av_doc));
+        av_doc << "{\"schema\":\"blackwall.av-sync.evidence/1\",\"present\":true}";
+        av_doc.flush();
+        SX_REQUIRE(static_cast<bool>(av_doc));
+    }
+    const ProcessResult with_audio = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--run-dir",
+         run_dir, "--frames", "2"},
+        log_path);
+    SX_REQUIRE(with_audio.started);
+    SX_REQUIRE(with_audio.exit_code == 0);
+    SX_REQUIRE(Contains(with_audio.output, "av-sync.json present"));
+    SX_REQUIRE(Contains(with_audio.output, "artifacts=7/7"));
+    const ProcessResult audio_verb = RunProcess(
+        RunnerExe(),
+        {"run-evidence", run_dir, "--tier", "30fps", "--out", record_path, "--json"},
+        log_path);
+    SX_REQUIRE(audio_verb.started);
+    SX_REQUIRE(audio_verb.exit_code == 0);
+    SX_REQUIRE(Contains(ReadText(record_path),
+                        "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\","
+                        "\"present\":true}"));
+    std::filesystem::remove(std::filesystem::path(run_dir) /
+                            blackwall::kRunEvidenceAvSyncFile, ec);
+
+    // With the flag absent no run-directory line is printed and no directory
+    // is created.
+    const std::string absent_dir =
+        (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_absent").string();
+    std::filesystem::remove_all(absent_dir, ec);
+    const ProcessResult plain = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp"},
+        log_path);
+    SX_REQUIRE(plain.started);
+    SX_REQUIRE(plain.exit_code == 0);
+    SX_REQUIRE(!Contains(plain.output, "[Blackwall][run-evidence-dir]"));
+    SX_REQUIRE(!std::filesystem::exists(absent_dir));
+
+    // A --run-dir with no path is a usage error before the boot starts.
+    const ProcessResult missing = RunProcess(
+        RunnerExe(), {"boot", PackagePath("default_boot_probe"), "--run-dir"}, log_path);
+    SX_REQUIRE(missing.started);
+    SX_REQUIRE(missing.exit_code == 1);
+    SX_REQUIRE(Contains(missing.output, "--run-dir needs a path"));
+
+    std::filesystem::remove_all(run_dir, ec);
+    std::filesystem::remove_all(absent_dir, ec);
+    std::remove(record_path.c_str());
+    std::remove(log_path.c_str());
+}
+
 }  // namespace
 
 int main() {
@@ -1303,6 +1476,7 @@ int main() {
     TestChildRunStatePageThroughRunner();
     TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
+    TestRunEvidenceDirectoryThroughRunner();
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
 #endif
