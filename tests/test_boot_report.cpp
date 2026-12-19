@@ -359,8 +359,35 @@ std::string TrimTargetEnds(std::string value) {
     return value;
 }
 
+// A mapping target has to be compared in canonical absolute form. The package
+// argument built by PackagePath mixes separators (CMAKE_BINARY_DIR uses forward
+// slashes, path appends with backslashes), while QueryDosDeviceA reports the
+// target the runtime mapped, std::filesystem::absolute().string(), which is all
+// backslashes. Resolve the long name and the absolute path, fold every
+// separator to a backslash, drop trailing separators and compare lowercase, so
+// the same folder written two ways compares equal.
+std::string NormalizeMappingTarget(const std::string& target) {
+    if (target.empty()) return std::string();
+    std::error_code ec;
+    std::filesystem::path path = std::filesystem::absolute(std::filesystem::path(target), ec);
+    if (ec) {
+        path = std::filesystem::path(target);
+    } else {
+        std::error_code canonical_ec;
+        const std::filesystem::path canonical =
+            std::filesystem::weakly_canonical(path, canonical_ec);
+        if (!canonical_ec) path = canonical;
+    }
+    std::string value = path.lexically_normal().string();
+    for (char& c : value) {
+        if (c == '/') c = '\\';
+    }
+    return LowerAscii(TrimTargetEnds(value));
+}
+
 bool SameMappingTarget(const std::string& a, const std::string& b) {
-    return LowerAscii(TrimTargetEnds(a)) == LowerAscii(TrimTargetEnds(b));
+    const std::string left = NormalizeMappingTarget(a);
+    return !left.empty() && left == NormalizeMappingTarget(b);
 }
 
 std::string DriveMarkerPath(char letter) {
@@ -419,12 +446,13 @@ bool RemoveDosMapping(char letter, const std::string& mapped) {
 // fails visibly but leaves no stale drive on the host.
 std::string ReclaimLeakedChildMappings(const std::string& package_target, unsigned long child_pid) {
     std::string leaked;
-    if (package_target.empty() || child_pid == 0) return leaked;
+    const std::string expected = NormalizeMappingTarget(package_target);
+    if (expected.empty() || child_pid == 0) return leaked;
     for (char letter = 'A'; letter <= 'Z'; ++letter) {
         std::string mapped;
         const bool present = QueryMappedTarget(letter, &mapped);
         if (ReadDriveMarkerPid(letter) != child_pid) continue;
-        if (present && SameMappingTarget(mapped, package_target)) {
+        if (present && SameMappingTarget(mapped, expected)) {
             leaked.push_back(letter);
             RemoveDosMapping(letter, mapped);
         }
@@ -473,7 +501,7 @@ ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>&
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         const std::string package_target =
-            args.size() >= 2 && args[0] == "boot" ? args[1] : std::string();
+            args.size() >= 2 && args[0] == "boot" ? NormalizeMappingTarget(args[1]) : std::string();
         result.leaked_letters = ReclaimLeakedChildMappings(package_target, child_pid);
     }
     result.output = ReadText(log_path);
@@ -610,6 +638,9 @@ void TestCleanSyntheticBootThroughRunner() {
         std::fprintf(stderr, "[test_boot_report] clean boot output:\n%s\n", clean.output.c_str());
     }
     SX_REQUIRE(clean.exit_code == 0);
+    // A clean boot releases its package mapping through the scope guard; the
+    // harness must not have had to remove a leaked letter.
+    SX_REQUIRE(clean.leaked_letters.empty());
     SX_REQUIRE(Contains(clean.output, "Guest exited cleanly"));
     // Issue #617: with BLACKWALL_FRAME_STALL_MS unset the watchdog is off and
     // prints nothing.
@@ -652,6 +683,7 @@ void TestCleanSyntheticBootThroughRunner() {
         log_path);
     SX_REQUIRE(failed.started);
     SX_REQUIRE(failed.exit_code == 2);
+    SX_REQUIRE(failed.leaked_letters.empty());
     SX_REQUIRE(Contains(failed.output, "Boot report not written"));
     SX_REQUIRE(Contains(failed.output, "Guest exited cleanly"));
     SX_REQUIRE(!std::filesystem::exists(unwritable));
