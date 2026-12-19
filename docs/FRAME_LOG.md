@@ -595,7 +595,9 @@ on the synthetic probe boot on the hardware adapter instead:
 with `BLACKWALL_FRAME_LOG=1` and `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`,
 then checks the file is non-empty. The frame log, the Stage 4 report and the
 doctor JSON are uploaded as the `live-gpu-windows-evidence` artifact with
-`if: always()`. The performance gate runs with `--report-only` until a hardware
+`if: always()`. The armed probe boot step carries `if: always()` as well, so
+the frame log is produced even when the gpu CTest or the benchmark failed.
+The performance gate runs with `--report-only` until a hardware
 host-class baseline is recorded, and its log states so
 (`stage4-perf-gate: REPORT-ONLY`).
 <!-- BLACKWALL_NOTES_END frame-log/entries -->

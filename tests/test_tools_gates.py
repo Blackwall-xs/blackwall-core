@@ -1530,6 +1530,15 @@ class TestHardwareGpuStage4Lane(unittest.TestCase):
         with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
             return handle.read()
 
+    @staticmethod
+    def _step_block(block, name):
+        marker = "      - name: " + name
+        start = block.index(marker)
+        end = block.find("\n      - ", start + 1)
+        if end == -1:
+            end = len(block)
+        return block[start:end]
+
     def test_lane_builds_and_runs_the_stage4_benchmark_with_the_required_flags(self):
         block = self._workflow_block("live-gpu-windows")
         self.assertIn("runs-on: [self-hosted, windows, x64, gpu]", block)
@@ -1570,6 +1579,29 @@ class TestHardwareGpuStage4Lane(unittest.TestCase):
             self.assertIn(needle, block)
         upload = block[block.index("Keep the Windows GPU evidence"):]
         self.assertIn("if: always()", upload)
+        self.assertIn("name: live-gpu-windows-evidence", upload)
+        for artifact in (self.REPORT, self.FRAME_LOG, self.DOCTOR):
+            self.assertIn(artifact, upload.split("if-no-files-found")[0])
+
+    def test_evidence_steps_run_always_after_a_failed_gpu_or_bench_step(self):
+        """Round 1 review of PR #886: a failed gpu CTest or bench must not skip
+        the report and frame log. The evidence steps carry if: always() while
+        their own failure still fails the job (no continue-on-error)."""
+        block = self._workflow_block("live-gpu-windows")
+        steps = (
+            "Run the Stage 4 benchmark with the swapchain at the 30 fps tier",
+            "Boot the probe on the hardware adapter with the frame log armed",
+            "Report the Stage 4 performance gate for the hardware report",
+            "Keep the Windows GPU evidence",
+        )
+        positions = []
+        for name in steps:
+            step = self._step_block(block, name)
+            self.assertIn("        if: always()", step)
+            positions.append(block.index("      - name: " + name))
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("continue-on-error", block)
+        upload = self._step_block(block, "Keep the Windows GPU evidence")
         self.assertIn("name: live-gpu-windows-evidence", upload)
         for artifact in (self.REPORT, self.FRAME_LOG, self.DOCTOR):
             self.assertIn(artifact, upload.split("if-no-files-found")[0])

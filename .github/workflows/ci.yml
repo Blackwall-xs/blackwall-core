@@ -399,8 +399,11 @@ jobs:
       # thresholds counted as a gate. The report is written before the exit
       # status is returned, so a failed target gate still leaves the numbers
       # it failed on in stage4-hw-30fps.json. pipefail keeps the bench exit
-      # status (2 on a failed Stage 4 gate) from being masked by tee.
+      # status (2 on a failed Stage 4 gate) from being masked by tee. The step
+      # carries if: always() so a failing gpu CTest still leaves the report and
+      # the frame log for the upload; its own exit status still fails the job.
       - name: Run the Stage 4 benchmark with the swapchain at the 30 fps tier
+        if: always()
         shell: bash
         run: |
           set -o pipefail
@@ -409,8 +412,10 @@ jobs:
       # The frame log writer lives in the runner's present path, so the lane
       # arms it on the synthetic probe boot on the hardware adapter through the
       # documented switches, the same way build-and-test arms it on the probe
-      # under WARP (docs/ENV_SWITCHES.md, docs/FRAME_LOG.md).
+      # under WARP (docs/ENV_SWITCHES.md, docs/FRAME_LOG.md). if: always() keeps
+      # the frame log produced even when the benchmark or gpu CTest failed.
       - name: Boot the probe on the hardware adapter with the frame log armed
+        if: always()
         shell: bash
         env:
           BLACKWALL_FRAME_LOG: "1"
