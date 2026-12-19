@@ -390,6 +390,113 @@ GpuUploadBackingDecision DecideGpuUploadBacking(bool probed, bool supported, boo
 bool GpuUploadBackingEnabled();
 
 // ---------------------------------------------------------------------------
+// The opt-in shared-memory spill guard (issue #754)
+// ---------------------------------------------------------------------------
+//
+// When committed card memory reaches its budget the host driver pages the
+// working set into shared memory, and frame times fall with no named cause. A
+// counted, opt-in hold turns that invisible slow path into a named event
+// before a pool opens a new committed block or slab.
+//
+// `SharedMemorySpillGuard` is a value type over the card budget, the current
+// local usage reading, a hold trigger, a release mark and the opt-in switch.
+// Usage under the trigger never holds; usage at or past the trigger holds the
+// next committed allocation, counts the hold and the bytes held, and refuses
+// another allocation while the hold stands. When a later usage reading drops
+// below the release mark the hold is released, the release is counted and the
+// next allocation proceeds. An enabled guard with no usable card budget (zero)
+// or a zero-byte request refuses and counts the refusal rather than guessing.
+// With the switch off every call is a pure no-op and every counter stays zero.
+//
+// The trigger defaults to the card budget, so usage under the budget never
+// holds unless a lower trigger is configured explicitly. The release mark
+// defaults to 90 percent of the effective trigger. A pool attached to a guard
+// consults it only before a new committed block or slab; reusing an existing
+// block or slab is never held.
+
+inline constexpr const char* kSharedMemorySpillGuardEnvVar =
+    "BLACKWALL_SHARED_MEMORY_SPILL_GUARD";
+inline constexpr uint32_t kSharedMemorySpillReleasePermille = 900;
+
+enum class SharedMemorySpillDecision : uint32_t {
+    kAllow = 0,   // proceed with the new committed allocation
+    kHold = 1,    // held: local usage is at or past the hold trigger
+    kRefuse = 2,  // refused: no usable card budget or invalid request
+};
+
+const char* SharedMemorySpillDecisionName(SharedMemorySpillDecision decision) noexcept;
+
+// Exact "1" arms the guard; anything else, an unset variable included, leaves
+// it off.
+bool SharedMemorySpillGuardSwitchIsOn(const char* value) noexcept;
+
+struct SharedMemorySpillGuardConfig {
+    uint64_t card_budget_bytes = 0;
+    // Zero derives the trigger from the card budget. A trigger above the budget
+    // is clamped to the budget so usage under the budget never holds.
+    uint64_t hold_trigger_bytes = 0;
+    // Zero derives the release mark as 90 percent of the effective trigger. A
+    // mark above the trigger is clamped to the trigger.
+    uint64_t release_mark_bytes = 0;
+    bool enabled = false;
+};
+
+struct SharedMemorySpillGuardStats {
+    uint64_t holds = 0;
+    uint64_t refusals = 0;
+    // Cumulative bytes of the committed allocations held so far.
+    uint64_t bytes_held = 0;
+    uint64_t releases = 0;
+};
+
+// Thread-safe guard and accounting. The caller supplies the local usage reading
+// through SetLocalUsage; the guard never queries the host on its own.
+class SharedMemorySpillGuard {
+public:
+    explicit SharedMemorySpillGuard(SharedMemorySpillGuardConfig config = {});
+
+    void Configure(const SharedMemorySpillGuardConfig& config);
+    SharedMemorySpillGuardConfig GetConfig() const;
+
+    // Records the current local card usage in bytes. With the switch on and a
+    // hold standing, a reading below the release mark releases the hold and
+    // counts the release.
+    void SetLocalUsage(uint64_t usage_bytes);
+    uint64_t LocalUsage() const;
+
+    // Consulted before a new committed allocation of `bytes`. With the switch
+    // off this is a pure no-op answering kAllow and moving no counter.
+    SharedMemorySpillDecision ConsultNewCommit(uint64_t bytes);
+
+    // Releases a standing hold when the current reading is below the release
+    // mark and counts the release once. True when a hold was released here.
+    bool ReleaseIfBelowMark();
+
+    bool Holding() const;
+    // The bytes of the hold that is standing right now, or zero.
+    uint64_t HeldBytes() const;
+    uint64_t EffectiveHoldTriggerBytes() const;
+    uint64_t EffectiveReleaseMarkBytes() const;
+
+    SharedMemorySpillGuardStats GetStats() const;
+    void ResetCounters();
+
+private:
+    bool MaybeReleaseLocked();
+
+    mutable std::mutex mutex_;
+    SharedMemorySpillGuardConfig config_{};
+    uint64_t local_usage_bytes_ = 0;
+    bool holding_ = false;
+    uint64_t held_bytes_ = 0;
+    SharedMemorySpillGuardStats stats_{};
+};
+
+// The four counters as one stats-line fragment, pinned by tests:
+// "spillguard_holds=<n> spillguard_refusals=<n> spillguard_bytes_held=<n> spillguard_releases=<n>"
+std::string FormatSharedMemorySpillGuardStats(const SharedMemorySpillGuardStats& stats);
+
+// ---------------------------------------------------------------------------
 // Pooled VRAM slabs for small and transient buffers (stage F38)
 // ---------------------------------------------------------------------------
 //
@@ -500,6 +607,10 @@ public:
     void set_max_bytes(uint64_t max_bytes);
 
     VramSlabPoolStats GetStats() const;
+    // Attaches an optional shared-memory spill guard consulted before a new
+    // committed slab is made. Null (the default) leaves the pool unchanged.
+    void SetSpillGuard(SharedMemorySpillGuard* guard);
+    SharedMemorySpillGuard* GetSpillGuard() const;
     // The blocks a slab of `size_class` holds.
     uint32_t BlocksPerSlab(uint32_t size_class) const;
     // The slab slots the pool has made. A slot index is stable for the life of
@@ -542,6 +653,7 @@ private:
     uint64_t blocks_in_use_[kVramSlabClassCount]{};
     uint64_t bytes_in_use_[kVramSlabClassCount]{};
     VramSlabPoolStats stats_;
+    SharedMemorySpillGuard* spill_guard_ = nullptr;
     mutable std::mutex mutex_;
 };
 
@@ -1226,6 +1338,10 @@ enum class TexturePoolOutcome : uint32_t {
     // with it is refused rather than shadowing the first: `Free` would name one
     // of the two and the other would hold its bytes until `Reset`.
     DuplicateId = 3,
+    // The shared-memory spill guard held the new block this request needed.
+    Held = 4,
+    // The shared-memory spill guard was armed without a usable card budget.
+    GuardRefused = 5,
 };
 
 const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept;
@@ -1292,6 +1408,10 @@ public:
     void Reset();
 
     const TexturePoolConfig& Config() const noexcept { return config_; }
+    // Attaches an optional shared-memory spill guard consulted before a new
+    // block is committed. Null (the default) leaves the pool unchanged.
+    void SetSpillGuard(SharedMemorySpillGuard* guard);
+    SharedMemorySpillGuard* GetSpillGuard() const;
     bool Contains(uint64_t id) const;
     size_t AllocationCount() const;
 
@@ -1373,6 +1493,7 @@ private:
     Pool pools_[static_cast<size_t>(TexturePoolClass::Count)];
     std::vector<Live> live_;
     Stats stats_{};
+    SharedMemorySpillGuard* spill_guard_ = nullptr;
     mutable std::mutex mutex_;
 };
 

@@ -663,6 +663,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_SHADER_OVERRIDE_DIR", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADOW_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #754: the shared-memory spill guard is a memory-policy valve
+        // over pool allocations; it changes no cached bytes and no identity.
+        {"BLACKWALL_SHARED_MEMORY_SPILL_GUARD", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SKIP_BINK", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SMART_ADAPTER", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SPILL_ARENA", WarmEnvCacheClass::kRuntimeOnly},
