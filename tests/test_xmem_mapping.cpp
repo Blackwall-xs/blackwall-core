@@ -11,6 +11,14 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+// Linux gained MAP_FIXED_NOREPLACE in 4.17; older headers do not define it.
+#if !defined(MAP_FIXED_NOREPLACE)
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#endif
+
 #include "blackwall/core/config.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
@@ -25,10 +33,61 @@ namespace {
 
 using namespace blackwall;
 
+#if !defined(__linux__)
 // Reserved-but-unused identity addresses, all well outside the host arena.
 constexpr uintptr_t kHint64K = 0x0000013000000000ull;
 constexpr uintptr_t kHint64KSecond = 0x0000013100000000ull;
 constexpr uintptr_t kHint2MB = 0x0000014000000000ull;
+#else
+// Issue #806: a fixed synthetic hint is only free where the host has not
+// already reserved it. AddressSanitizer keeps its shadow and its shadow gap
+// mapped across much of the low address space, so a constant that is free on a
+// plain host is taken there and a fixed-address reservation at it fails. Each
+// hint is probed once with the same fixed-address mapping a reservation makes,
+// and the probe gives the range back so the test still reserves it. The
+// candidates start above the sanitizer shadow region, step one tebibyte at a
+// time and stay below the top-down mappings of the upper address space.
+uintptr_t ProbeIdentityHint(uintptr_t start, uint64_t alignment, size_t size) {
+    constexpr uintptr_t kStep = 0x0000010000000000ull;
+    constexpr uintptr_t kLimit = 0x0000600000000000ull;
+    for (uintptr_t candidate = start; candidate < kLimit; candidate += kStep) {
+        if (candidate % alignment != 0) {
+            continue;
+        }
+        void* got = mmap(reinterpret_cast<void*>(candidate), size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == MAP_FAILED) {
+            continue;
+        }
+        munmap(got, size);
+        if (reinterpret_cast<uintptr_t>(got) != candidate) {
+            continue;
+        }
+        return candidate;
+    }
+    return 0;
+}
+
+const uintptr_t kHint64K =
+    ProbeIdentityHint(0x0000100000000000ull, kXMemPageBytes, static_cast<size_t>(kXMemClusterBytes));
+const uintptr_t kHint64KSecond =
+    ProbeIdentityHint(0x0000140000000000ull, kXMemPageBytes, static_cast<size_t>(kXMemClusterBytes));
+const uintptr_t kHint2MB =
+    ProbeIdentityHint(0x0000180000000000ull, kXMemClusterBytes, static_cast<size_t>(kXMemClusterBytes));
+#endif
+
+// The synthetic identity hints every hinted reservation below uses have to be
+// distinct and aligned before any test runs. A function takes them as values
+// so a constant hint on the fixed-constant hosts is not a constant condition.
+void RequireValidIdentityHints(uintptr_t hint64k, uintptr_t hint64k_second, uintptr_t hint2mb) {
+    SX_REQUIRE(hint64k != 0);
+    SX_REQUIRE(hint64k_second != 0);
+    SX_REQUIRE(hint2mb != 0);
+    SX_REQUIRE(hint64k != hint64k_second);
+    SX_REQUIRE(hint64k % kXMemPageBytes == 0);
+    SX_REQUIRE(hint64k_second % kXMemPageBytes == 0);
+    SX_REQUIRE(hint2mb % kXMemClusterBytes == 0);
+}
 
 XMemPageSize Page64K() { return XMemPageSize::Page64KB; }
 
@@ -276,6 +335,45 @@ void TestConcurrentCopyAndClusterRelease() {
 // ---------------------------------------------------------------------------
 // Virtual allocator
 // ---------------------------------------------------------------------------
+
+#if defined(__linux__)
+// Issue #806: a hintless reservation must not depend on the fixed arena base
+// being free. With the allocator's retry window occupied, it has to place the
+// reservation at an address the host hands it and keep it aligned.
+void TestHintlessReservationEscapesBlockedArena() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    // The first hintless 64 KiB candidate is the fixed arena base and the
+    // eight failed attempts advance it by one page each. Occupy that window
+    // so every fixed candidate fails; if the host has already mapped it (a
+    // sanitizer shadow does), that is the same situation and there is nothing
+    // of ours to unmap afterwards.
+    constexpr uintptr_t kArenaBase = 0x0000010000000000ull;
+    constexpr size_t kArenaWindow = static_cast<size_t>(8 * kXMemPageBytes);
+    void* blocked = mmap(reinterpret_cast<void*>(kArenaBase), kArenaWindow, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (blocked != MAP_FAILED && reinterpret_cast<uintptr_t>(blocked) != kArenaBase) {
+        munmap(blocked, kArenaWindow);
+        blocked = MAP_FAILED;
+    }
+    const bool owned_block = blocked != MAP_FAILED;
+
+    void* base = nullptr;
+    const Status st = allocator.Reserve(nullptr, kXMemPageBytes, Page64K(), &base);
+    if (owned_block) {
+        munmap(blocked, kArenaWindow);
+    }
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(base != nullptr);
+    const uintptr_t placed = reinterpret_cast<uintptr_t>(base);
+    SX_REQUIRE(placed % kXMemPageBytes == 0);
+    SX_REQUIRE(placed < kArenaBase || placed >= kArenaBase + kArenaWindow);
+    SX_REQUIRE(allocator.Release(base, kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+#endif
 
 // Defect: a misaligned reservation hint used to be rounded up to the next
 // aligned address and reported as a success at the wrong address.
@@ -2273,6 +2371,7 @@ void TestD3D12HeapPlanOnAdapter() {
 
 int main(int argc, char** argv) {
     std::printf("xmem mapping mode: %s\n", XMemVirtualAllocator::MappingModeName());
+    RequireValidIdentityHints(kHint64K, kHint64KSecond, kHint2MB);
     const struct {
         const char* name;
         void (*run)();
@@ -2293,6 +2392,9 @@ int main(int argc, char** argv) {
         {"failed-map-rollback", TestFailedMapRollsBackBindings},
         {"frames-to-free", TestFramesToFree},
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
+#if defined(__linux__)
+        {"hintless-arena-blocked", TestHintlessReservationEscapesBlockedArena},
+#endif
         {"reservation-modes", TestReservationModesAndCopyFallback},
         {"destructor-teardown", TestDestructorReturnsOwnedFrames},
         {"destructor-copies-fallback", TestDestructorCopiesFallbackPagesToStore},
