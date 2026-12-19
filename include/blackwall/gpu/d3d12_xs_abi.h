@@ -938,6 +938,33 @@ typedef struct D3D12XBOX_BARRIER_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetBarrierStats(
     D3D12XBOX_BARRIER_STATS* out_stats);
 
+// Issue #578: the card-memory residency priority policy counters. With the
+// class B switch BLACKWALL_RESIDENCY_PRIORITY_POLICY off every field stays
+// zero. Applied counts every priority application the policy recorded
+// (creation, a title SetResidencyPriority request and a frame boundary);
+// Demotions counts the budget-pressure demotions and DemotedBytes the bytes
+// those resources cover; Refused counts requests refused as invalid input and
+// HostFailures the host SetResidencyPriority calls that failed.
+typedef struct D3D12XBOX_RESIDENCY_PRIORITY_STATS {
+    uint64_t Requests;
+    uint64_t Applied;
+    uint64_t Demotions;
+    uint64_t Restorations;
+    uint64_t Refused;
+    uint64_t HostFailures;
+    uint64_t PressureFrames;
+    uint64_t DemotedBytes;
+    uint64_t AppliedRenderTarget;
+    uint64_t AppliedDepthStencil;
+    uint64_t AppliedFrameConstant;
+    uint64_t AppliedStreaming;
+    uint64_t AppliedOther;
+} D3D12XBOX_RESIDENCY_PRIORITY_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetResidencyPriorityStats(
+    D3D12XBOX_RESIDENCY_PRIORITY_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetResidencyPriorityStats(void);
+
 // Issue #144 (stage F27): what a mirrored COM descriptor heap did. A console
 // heap larger than the host's view limit is made at the limit and its console
 // slots are placed in that pool by `DescriptorMirror`; these are the counters that
