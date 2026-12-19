@@ -176,7 +176,10 @@ private:
 // the two never disagree about the drift. `one_percent_low_fps` is the rate the
 // slowest 1% of intervals implies: 1000 divided by `frame_ms_p99`. Two separate
 // recorders feed this struct, one over rendered frames and one over presents,
-// which is why the two can disagree in a run whose present is throttled.
+// which is why the two can disagree in a run whose present is throttled. A
+// frame-log row is the exception: `presented_fps` counts the non-dropped records
+// over the period span while `presented_frame_ms_mean` covers every period, so
+// on that row the two can disagree.
 struct FramerateReport {
     uint64_t frames = 0;
     double fps = 0.0;
@@ -491,6 +494,11 @@ struct AdapterMeasurement {
     // mode the run started in.
     Resolution output_resolution;
     std::string cache_mode;
+    // Where this row's numbers came from, written in the report beside
+    // `cache_mode`: `workload` (kReportSourceWorkload) for a harness run and
+    // `frame_log` (kReportSourceFrameLog) for a report derived from a frame log
+    // (issue #650). Empty on a row a caller built by hand and did not mark.
+    std::string source;
     CacheStats cache;
     // The adapter row's own memory reading: the peak and faults of the run that
     // produced `frame_time`, which is the rung that matches the output

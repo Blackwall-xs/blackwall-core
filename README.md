@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `222/222` targets, `220` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `223/223` targets, `221` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -162,7 +162,8 @@ repository is public, so no invitation is needed.
    you open the pull request, `.github/workflows/ci.yml` runs `gates` (display name
    `Gates G1-G4`, the required check context; G1-G7 checks on `ubuntu-latest`),
    `build-and-test` (the Release configure, build and full `ctest` run above on
-   `windows-latest`, `ctest -L cpu` then `ctest -L gpu`), `stage4-bench` (display
+   `windows-latest`, `ctest -L cpu` then `ctest -L gpu`, then the 120-frame
+   frame-log probe and baseline comparison of issue #652), `stage4-bench` (display
    name `Stage 4 bench report`, the warm, cold cache and 30 fps tier bench runs
    with their performance gate), `cpu-shader-linux` (the RDNA2 CPU host tests),
    `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and

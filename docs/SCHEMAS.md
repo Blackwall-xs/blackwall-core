@@ -152,9 +152,39 @@ covers the rules with standard library `unittest` only.
 | `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py` | [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) |
 | `blackwall.boot-report/1` | `blackwall boot --report <path>` | [`include/blackwall/runtime/boot_report.h`](../include/blackwall/runtime/boot_report.h) |
 | `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/run_evidence.h`](../include/blackwall/runtime/run_evidence.h) |
+| `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h) |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) |
 | `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness` | [`docs/AV_SYNC.md`](AV_SYNC.md) |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness | [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 | `blackwall.frame-log` | `BLACKWALL_FRAME_LOG=1` | [`docs/FRAME_LOG.md`](FRAME_LOG.md) |
 | `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
+
+---
+
+## 4. `blackwall.playability.evidence/1` pacing member
+
+The run evidence record of [`docs/TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section
+10.1 carries an optional `pacing` object with the run's frame-period
+statistics. The verifier's `frame_pacing` criterion reads it.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `p95_us` | number | Nearest-rank 95th percentile of the frame period `cpu_us + gpu_wait_us`, in microseconds. |
+| `p99_us` | number | Nearest-rank 99th percentile of the frame period, in microseconds. |
+| `hitches` | number | Frames whose period is strictly over the frame log's hitch threshold (50000 us by default). |
+| `frames` | number | The sampled frame count, a positive whole number. |
+| `seconds` | number | The sampled window in seconds, positive. |
+
+**Threshold rule.** `pacing.p95_us` and `pacing.p99_us` must not exceed the
+selected tier's `frame_time_p95_ms` and `frame_time_p99_ms` ceilings from the
+Stage 4 budget tiers ([`docs/BENCHMARKS.md`](BENCHMARKS.md) section 6.3.1,
+`Stage4TierBudgetFor`), converted to microseconds. `pacing.hitches` must not
+exceed the hitch budget: at most 1 percent of `pacing.frames`, rounded down
+(`frames / 100`).
+
+An older record without `pacing` still parses and fails `frame_pacing`, naming
+`pacing.p95_us`, `pacing.p99_us`, `pacing.hitches`, `pacing.frames` and
+`pacing.seconds` as missing fields. The offline directory builder fills `pacing`
+from `frame-log.txt` when the log has frame records; a log with none leaves the
+member out rather than writing zeros.
