@@ -19,6 +19,7 @@
 #include "blackwall/runtime/guest_breakpoints.h"
 #include "blackwall/runtime/guest_reg_probe.h"
 #include "blackwall/runtime/impact_counter.h"
+#include "blackwall/runtime/thread_dump.h"
 #include "blackwall/runtime/throw_info.h"
 
 #if defined(_WIN32)
@@ -34,9 +35,10 @@ namespace {
 
 // Fixed buffers and no allocation on the way in: the filter runs in a process
 // that has already faulted, so the context string is copied once at install
-// time and the report is formatted into a stack buffer before it is written.
+// time and the report is formatted into a static buffer (issue #774) before it
+// is written with raw WriteFile calls.
 constexpr size_t kContextCapacity = 160;
-constexpr size_t kReportCapacity = 8192;
+constexpr char kCrashReportFileName[] = "blackwall-crash-report.log";
 // Issue #624: the evidence record is serialized into this fixed stack buffer.
 // Every field goes in through snprintf or an append on a fixed array, nothing
 // is allocated, and `_environ` is read in place, so the first-chance path
@@ -51,6 +53,11 @@ bool g_installed = false;
 // A fault inside the report itself leaves this set and the process is left to
 // the filter that was already there, rather than recursing.
 bool g_reporting = false;
+// Issue #774: the filter formats into this static buffer and writes it with raw
+// WriteFile calls. The append handle is opened at install time, so the fault
+// path neither opens a file nor touches the heap or the CRT stdio lock.
+char g_report[kCrashReportCapacity] = {};
+HANDLE g_report_file = INVALID_HANDLE_VALUE;
 
 // Issue #569: the last-chance observer a caller installs to record the fault
 // in its own document (the boot report) while the process is still alive.
@@ -64,9 +71,11 @@ CrashFaultObserver g_fault_observer = nullptr;
 void* g_trace_handle = nullptr;
 bool g_tracing = false;
 
+// Issue #774: raw WriteFile to the stderr handle. No CRT stdio lock and no
+// stdio buffer may be allocated on the fault path.
 void WriteReport(const char* text) {
-    std::fputs(text, stderr);
-    std::fflush(stderr);
+    if (text == nullptr) return;
+    runtime::WriteRawHandle(runtime::RawStderrHandle(), text, std::strlen(text));
 }
 
 // i316: a self-written minidump, the registry-free crash-dump mechanism.
@@ -131,6 +140,31 @@ size_t CreateDumpDirectory(const char* path) {
     }
     CreateDirectoryA(path, nullptr);
     return std::strlen(path);
+}
+
+// Issue #774: the crash report log in the crash artifact folder, opened for
+// append at install time. One fixed name, appended across crashes; the
+// retention sweep leaves it alone because it is not a dump or evidence name.
+void OpenCrashReportFile() {
+    if (g_report_file != INVALID_HANDLE_VALUE) return;
+    char dir[MAX_PATH] = {};
+    const char* env = std::getenv("BLACKWALL_MINIDUMP_DIR");
+    if (env != nullptr && env[0] != '\0') {
+        if (std::strlen(env) >= sizeof(dir)) return;
+        std::snprintf(dir, sizeof(dir), "%s", env);
+    } else {
+        const char* local = std::getenv("LOCALAPPDATA");
+        if (local == nullptr || local[0] == '\0') local = ".";
+        const int written =
+            std::snprintf(dir, sizeof(dir), "%s\\Blackwall\\minidumps", local);
+        if (written <= 0 || static_cast<size_t>(written) >= sizeof(dir)) return;
+    }
+    if (CreateDumpDirectory(dir) == 0) return;
+    char path[MAX_PATH + 64] = {};
+    const int written = std::snprintf(path, sizeof(path), "%s\\%s", dir, kCrashReportFileName);
+    if (written <= 0 || static_cast<size_t>(written) >= sizeof(path)) return;
+    g_report_file = CreateFileA(path, FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -970,6 +1004,108 @@ void PurecallHandler() {
     std::_Exit(4);
 }
 
+// Issue #774: the boot-trace block from the fixed snapshot, the same lines and
+// labels FormatBootTrace prints, formatted with no allocation.
+void AppendFixedBootField(FixedText* out, const char* label, uint64_t count, double ms,
+                          const char* value, const char* status) {
+    char head[128] = {};
+    std::snprintf(head, sizeof(head), "  %-17s %6llu", label,
+                  static_cast<unsigned long long>(count));
+    out->Raw(head);
+    if (value == nullptr || value[0] == '\0') {
+        out->Raw("  (none recorded)\n");
+        return;
+    }
+    if (ms >= 0.0) {
+        char when[48] = {};
+        std::snprintf(when, sizeof(when), "  last +%.1f ms  ", ms);
+        out->Raw(when);
+    } else {
+        out->Raw("  last              ");
+    }
+    out->Raw(value);
+    if (status != nullptr && status[0] != '\0') {
+        out->Raw(" [");
+        out->Raw(status);
+        out->Raw("]");
+    }
+    out->Raw("\n");
+}
+
+void AppendFixedBootTrace(FixedText* out) {
+    BootTraceFixedSnapshot trace;
+    ReadBootTraceFixed(&trace);
+    if (!trace.enabled) return;
+    if (trace.files_opened == 0 && trace.imports_resolved == 0 && trace.calls == 0 &&
+        trace.shim_files_opened == 0 && trace.delay_loads_resolved == 0 &&
+        trace.last_import[0] == '\0' && trace.last_call[0] == '\0') {
+        return;
+    }
+    out->Raw(
+        "[Blackwall][boot-trace] in-process start-up, times are ms after the trace was armed\n");
+    if (!trace.readable) {
+        out->Raw("  (the recorder's lock was held by the faulting thread; the fields are not "
+                 "trustworthy)\n");
+    }
+    AppendFixedBootField(out, "files opened:", trace.files_opened, trace.last_file_ms,
+                         trace.last_file, trace.last_file_status);
+    AppendFixedBootField(out, "shim opens:", trace.shim_files_opened, trace.last_shim_file_ms,
+                         trace.last_shim_file, trace.last_shim_file_origin);
+    AppendFixedBootField(out, "delay-loads:", trace.delay_loads_resolved,
+                         trace.last_delay_load_ms, trace.last_delay_load,
+                         trace.last_delay_load_status);
+    AppendFixedBootField(out, "imports resolved:", trace.imports_resolved, trace.last_import_ms,
+                         trace.last_import, trace.last_import_route);
+    AppendFixedBootField(out, "routed calls:", trace.calls, -1.0, trace.last_call, "");
+}
+
+// Issue #774: the whole report into a fixed buffer with no heap use. Same
+// fields and layout as the old string builder, so the normal report is
+// unchanged; the symbol table, symbol text and impact summary use static
+// scratch because this runs on the faulting thread's stack.
+size_t FormatCrashReportIntoFixed(const char* context, const void* exception_pointers, char* out,
+                                  size_t capacity) {
+    if (out == nullptr || capacity == 0) return 0;
+    out[0] = '\0';
+    FixedText text{out, capacity};
+    text.Raw("[Blackwall][crash] ");
+    text.Raw(context != nullptr && context[0] != '\0' ? context : "unhandled exception");
+    const EXCEPTION_POINTERS* pointers =
+        static_cast<const EXCEPTION_POINTERS*>(exception_pointers);
+    if (pointers != nullptr && pointers->ExceptionRecord != nullptr &&
+        runtime::IsMsvcCppException(pointers->ExceptionRecord->ExceptionCode)) {
+        char type_names[1024] = {};
+        if (runtime::DecodeMsvcThrowTypesFromRecordFixed(
+                pointers->ExceptionRecord->ExceptionCode,
+                pointers->ExceptionRecord->ExceptionInformation,
+                pointers->ExceptionRecord->NumberParameters,
+                reinterpret_cast<uint64_t>(pointers->ExceptionRecord->ExceptionAddress),
+                type_names, sizeof(type_names))) {
+            text.Raw("\n  C++ exception type: ");
+            text.Raw(type_names);
+        }
+    }
+    static FixedCrashSymbol symbol;
+    SymbolizeExceptionFixed(exception_pointers, &symbol);
+    static char symbol_text[4096];
+    FormatCrashSymbolText(symbol, symbol_text, sizeof(symbol_text));
+    text.Raw("\n  ");
+    for (const char* p = symbol_text; *p != '\0'; ++p) {
+        if (*p == '\n') {
+            text.Raw("\n  ");
+        } else {
+            text.Put(*p);
+        }
+    }
+    text.Raw("\n");
+    AppendFixedBootTrace(&text);
+    static char impact[8192];
+    if (FormatGlobalImpactSummaryNonBlockingFixed(impact, sizeof(impact), 8) != 0) {
+        text.Raw(impact);
+    }
+    return text.used;
+}
+
 LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
     if (g_reporting) {
         return g_previous ? g_previous(info) : EXCEPTION_CONTINUE_SEARCH;
@@ -989,12 +1125,13 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
     // The backstop dump: a fatal shape the first-chance gate did not name
     // still leaves a dump behind, whatever killed the process after this.
     WriteSelfMinidump(info, "unhandled");
-    char buffer[kReportCapacity] = {};
-    const std::string report = FormatCrashReport(g_context, info);
-    const size_t length = report.size() < sizeof(buffer) - 1 ? report.size() : sizeof(buffer) - 1;
-    std::memcpy(buffer, report.data(), length);
-    buffer[length] = 0;
-    WriteReport(buffer);
+    // Issue #774: format into the static buffer with no heap use. The file sink
+    // is finished before the report's first stderr write.
+    const size_t length = FormatCrashReportIntoFixed(g_context, info, g_report, sizeof(g_report));
+    if (g_report_file != INVALID_HANDLE_VALUE) {
+        runtime::WriteRawHandle(g_report_file, g_report, length);
+    }
+    runtime::WriteRawHandle(runtime::RawStderrHandle(), g_report, length);
     g_reporting = false;
     // The drive mapping and anything else already chained still has to run.
     return g_previous ? g_previous(info) : EXCEPTION_CONTINUE_SEARCH;
@@ -1004,57 +1141,31 @@ LONG WINAPI CrashFilter(EXCEPTION_POINTERS* info) {
 
 }  // namespace
 
-std::string FormatCrashReport(const std::string& context, const void* exception_pointers) {
-    std::string text = "[Blackwall][crash] ";
-    text += context.empty() ? "unhandled exception" : context;
+size_t FormatCrashReportFixed(const char* context, const void* exception_pointers, char* out,
+                              size_t capacity) {
+    if (out == nullptr || capacity == 0) return 0;
 #if defined(_WIN32)
-    // A C++ throw the report can name is the one fact that usually explains
-    // the fault, and it costs no symbols: the throw record carries its own
-    // type descriptors.
-    const EXCEPTION_POINTERS* pointers =
-        static_cast<const EXCEPTION_POINTERS*>(exception_pointers);
-    if (pointers && pointers->ExceptionRecord &&
-        runtime::IsMsvcCppException(pointers->ExceptionRecord->ExceptionCode)) {
-        std::string type_names;
-        if (runtime::DecodeMsvcThrowTypesFromRecord(
-                pointers->ExceptionRecord->ExceptionCode,
-                pointers->ExceptionRecord->ExceptionInformation,
-                pointers->ExceptionRecord->NumberParameters,
-                reinterpret_cast<uint64_t>(pointers->ExceptionRecord->ExceptionAddress),
-                &type_names)) {
-            text += "\n  C++ exception type: ";
-            text += type_names;
-        }
-    }
-
-    const CrashSymbol symbol = SymbolizeException(exception_pointers);
-    const std::string body = symbol.Text();
-    size_t line_start = 0;
-    while (line_start <= body.size()) {
-        const size_t newline = body.find('\n', line_start);
-        const size_t line_end = newline == std::string::npos ? body.size() : newline;
-        text += "\n  ";
-        text.append(body, line_start, line_end - line_start);
-        if (newline == std::string::npos) {
-            break;
-        }
-        line_start = newline + 1;
-    }
+    return FormatCrashReportIntoFixed(context, exception_pointers, out, capacity);
 #else
+    // A host without Windows exception structures has no fault path to keep
+    // allocation-free; the text keeps the same fields.
+    std::string text = "[Blackwall][crash] ";
+    text += (context != nullptr && context[0] != '\0') ? context : "unhandled exception";
     (void)exception_pointers;
-    text += "\n  (no exception structures on this host)";
-#endif
-    text += "\n";
-    // What the run was doing when it got here: the in-process start-up trace,
-    // when it is armed. A run without the switch appends nothing.
+    text += "\n  (no exception structures on this host)\n";
     text += FormatBootTrace();
-    // Issue #423: the ranked stub and COM slot impact summary, when the gate is
-    // on and something was counted. Capped rows so the last-chance report stays
-    // inside the filter's own buffer. A run without the gate appends nothing.
-    // Non-blocking: the faulting thread may be holding the counter's lock inside
-    // a Record, and the filter must still write its report.
     text += FormatGlobalImpactSummaryNonBlocking(8);
-    return text;
+    const size_t length = text.size() < capacity - 1 ? text.size() : capacity - 1;
+    std::memcpy(out, text.data(), length);
+    out[length] = '\0';
+    return length;
+#endif
+}
+
+std::string FormatCrashReport(const std::string& context, const void* exception_pointers) {
+    char buffer[kCrashReportCapacity] = {};
+    FormatCrashReportFixed(context.c_str(), exception_pointers, buffer, sizeof(buffer));
+    return std::string(buffer);
 }
 
 void SetCrashFaultObserver(CrashFaultObserver observer) {
@@ -1070,6 +1181,14 @@ void InstallCrashReporter(const std::string& context) {
     // Copy the context with a truncating copy: a longer name loses its tail
     // rather than growing the buffer a faulting process writes from.
     std::snprintf(g_context, sizeof(g_context), "%s", context.c_str());
+    // Issue #774: the append handle is opened here, while the heap is healthy,
+    // so the fault path only writes to it.
+    OpenCrashReportFile();
+    // Issue #774: the impact counter builds its empty table on first use (its
+    // list sentinel allocates), so prime it here while the heap is healthy and
+    // the fault path only reads it.
+    char impact_warm[1] = {};
+    FormatGlobalImpactSummaryNonBlockingFixed(impact_warm, sizeof(impact_warm), 0);
     if (g_installed) {
         return;
     }
@@ -1108,6 +1227,10 @@ void RemoveCrashReporter() {
     g_installed = false;
     g_reporting = false;
     g_context[0] = 0;
+    if (g_report_file != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_report_file);
+        g_report_file = INVALID_HANDLE_VALUE;
+    }
 #endif
 }
 

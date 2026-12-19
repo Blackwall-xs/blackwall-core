@@ -21,7 +21,13 @@ text <<BLACKWALL_TEXT
 as a Stage 4 report (issue #650): the frame periods give the frame times, the
 period sum gives the rendered and presented rates, and the rows a log cannot
 carry are reported unmeasured. The report, the tier selection and the exit
-codes are documented in [BENCHMARKS.md](BENCHMARKS.md) section 6.8.
+codes are documented in [BENCHMARKS.md](BENCHMARKS.md) section 6.8. Issue #757
+adds an optional measured field beside those rows: when the log's records carry
+`gpu_us`, `TitleMeasurement::gpu_time` (`Stage4GpuTime`: frames, mean, p95 and
+max in milliseconds) is filled and both writers print it (JSON `gpu_time`, text
+`frame-log gpu time (ms)`); a log without `gpu_us` leaves the field unmeasured
+and the report unchanged. It is not a Stage 4 metric row and does not enter any
+gate.
 BLACKWALL_TEXT
 
 [[entry]]

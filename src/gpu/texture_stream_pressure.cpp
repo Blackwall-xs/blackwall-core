@@ -628,4 +628,19 @@ uint64_t TextureStreamPager::Release(uint64_t id) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Streamed mip-residency pressure report (issue #764)
+// ---------------------------------------------------------------------------
+
+std::string FormatMipResidencyPressureReport(const MipResidencyPressureReport& report) {
+    std::string line = "active=";
+    line += report.active ? "1" : "0";
+    line += " level=";
+    line += VramPressureLevelName(report.level);
+    line += " promotions=" + std::to_string(report.promotions);
+    line += " demotions=" + std::to_string(report.demotions);
+    line += " oom_refusals=" + std::to_string(report.out_of_memory_refusals);
+    return line;
+}
+
 }  // namespace blackwall::gpu

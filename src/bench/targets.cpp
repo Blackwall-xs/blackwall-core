@@ -653,6 +653,16 @@ TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogS
     measurement.notes.push_back(
         "A frame log carries no copy traffic, no process memory and no resolution ladder, so "
         "those Stage 4 metrics are reported unmeasured and fail the measured-per-title gate.");
+    // Issue #757: the optional GPU execution time is reported on its own field
+    // when the records carry gpu_us, separately from the frame period and never
+    // as a Stage 4 metric row.
+    if (period.gpu_frames > 0) {
+        measurement.gpu_time.measured = true;
+        measurement.gpu_time.frames = period.gpu_frames;
+        measurement.gpu_time.mean_ms = static_cast<double>(period.gpu_mean_us) / 1000.0;
+        measurement.gpu_time.p95_ms = static_cast<double>(period.gpu_p95_us) / 1000.0;
+        measurement.gpu_time.max_ms = static_cast<double>(period.gpu_max_us) / 1000.0;
+    }
     measurement.stage4 = EvaluateStage4(measurement, targets, enforce_targets);
     return measurement;
 }

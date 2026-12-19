@@ -25,6 +25,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace blackwall::gpu {
@@ -432,5 +433,24 @@ private:
     uint64_t yield_until_ms_ = 0;
     Stats stats_{};
 };
+
+// ---------------------------------------------------------------------------
+// 6. Streamed mip-residency pressure report (issue #764)
+// ---------------------------------------------------------------------------
+
+// The mip-residency counters the streamed texture path keeps, together with
+// the pressure level last sampled. The shim fills it from its residency wiring
+// and prints it on the pressure report line.
+struct MipResidencyPressureReport {
+    bool active = false;
+    VramPressureLevel level = VramPressureLevel::kNone;
+    uint64_t promotions = 0;
+    uint64_t demotions = 0;
+    uint64_t out_of_memory_refusals = 0;
+};
+
+// One line: `active=<0|1> level=<none|elevated|high|critical> promotions=<n>
+// demotions=<n> oom_refusals=<n>`. Device-free and deterministic.
+std::string FormatMipResidencyPressureReport(const MipResidencyPressureReport& report);
 
 }  // namespace blackwall::gpu

@@ -7,7 +7,9 @@ pacing-miss counts, and the synthetic timing windows where one run differs from
 the other by more than a threshold. Issue #568 adds the frame-period statistics,
 the hitch counts and the period thresholds; issue #589 adds an optional session
 metadata comment line, compared on mismatch (exit 3); issue #645 adds the
-optional bottleneck verdict record and prints the verdict in the comparison.
+optional bottleneck verdict record and prints the verdict in the comparison;
+issue #757 adds schema v3 with the optional per-frame `gpu_us` field, fed from a
+bounded per-frame timestamp query pair behind `BLACKWALL_FRAME_LOG_GPU_US`.
 
 Nothing here names a title, a package or a capture. A record is the runner's own
 frame schedule, and the comparison runs on any host with no device, no clock and
@@ -24,9 +26,11 @@ the cached writer (`FrameLogWriter::FromEnvironment()`).
 | :--- | :--- | :--- |
 | `BLACKWALL_FRAME_LOG` | off | Exact `1` arms the per-frame log. Absent, empty or any other value leaves it off and no file is opened. Read once per process. |
 | `BLACKWALL_FRAME_LOG_PATH` | unset (off) | File the log is written to when `BLACKWALL_FRAME_LOG=1`. An empty or unset path leaves the log off even with the switch on. |
+| `BLACKWALL_FRAME_LOG_GPU_US` | off | Exact `1` arms the bounded per-frame GPU timestamp query pair that feeds the optional `gpu_us` field (schema v3, issue #757). Absent, empty or any other value leaves the present path reading no GPU tick and writing no `gpu_us`. Read once per process. A record still needs `BLACKWALL_FRAME_LOG=1` to be written. Classified runtime-only: it changes no warm-cache identity or cached bytes. |
 
-The switch is a class B change: with it off, `PresentPacer::EndFrame` writes
-nothing and the pacer reads no extra clock.
+Both log switches (and the GPU capture switch) are class B changes: with them
+off, `PresentPacer::EndFrame` writes nothing, no timestamp tick is read and the
+pacer reads no extra clock.
 
 <!-- BLACKWALL_NOTES_START frame-log/frame-stall-watchdog -->
 ## Frame-stall watchdog (issue #617)
@@ -63,6 +67,7 @@ chosen interval) and `EndFrame` flags give every value:
 | `frame` | 0-based index of the closed frame in this pacer, monotonic across a reconfiguration (`Configure`) and a stats reset, so one log stays ascending. |
 | `cpu_us` | Microseconds from the frame's pacing slot to the end of its present. For a title that waits for the frame origin first, this is the frame's own CPU time. |
 | `gpu_wait_us` | Microseconds the frame waited behind the schedule: its slot minus the end of the previous present, never negative and 0 for the first frame. `cpu_us + gpu_wait_us` is the frame period. |
+| `gpu_us` | Optional (schema v3, issue #757): the GPU execution time of the frame in microseconds, from the bounded per-frame timestamp pair. Written only when the pair resolved a duration; reported beside `cpu_us` and `gpu_wait_us` and never part of the frame period. |
 | `present_mode` | `unpaced`, `software` or `vblank`: the pacing path the frame took (the pacer's own `PacingPath`). |
 | `pacing_target_us` | The effective pacing interval in microseconds for that frame: the fixed interval when `fixed_interval_us` is set, otherwise the interval the limiter mode chose (the pacer's `LastIntervalUs()`), 0 when the frame was unpaced. |
 | `flags` | `none`, or `dropped`, `timeout` or `dropped+timeout` joined with `+`. `dropped` is a present the host refused. `timeout` is the `timed_out` flag the caller passed to `EndFrame`: a present or fence wait that hit its bound. The shim passes `timed_out || !presented`, so a refused present carries `dropped+timeout`, matching the pacer's `timed_out_frames` telemetry. |
@@ -96,27 +101,78 @@ the 20 frames-per-second line). The writer records the session summary with that
 default; the comparison tool takes the threshold as an option
 (`--hitch-threshold-us`). A period equal to the threshold is not a hitch.
 
-## Schema, version 2
+## Per-frame GPU execution time (issue #757)
 
-One header line, then one line per frame, then (in schema v2) an optional
-`verdict` record, then one session summary line. Fields are `key=value` tokens
-separated by single spaces and always written in this order, though a reader
-accepts any order:
+Schema v3 adds one optional record key, `gpu_us`: the microseconds the GPU spent
+on the frame. It is fed from a bounded per-frame timestamp query pair and it is
+reported separately from the CPU and wait fields. It never redefines the frame
+period: the period of a record stays `cpu_us + gpu_wait_us` and every period
+statistic and period threshold keeps reading that sum only.
+
+**The bounded pair.** `FrameGpuTimestampPair` (`include/blackwall/gpu/pass_profiler.h`,
+`src/gpu/pass_profiler.cpp`) owns the one pair of timestamp query slots the
+frame path takes from a two-slot ring (`kFrameGpuQueryCapacity` = 2, one frame
+in flight). `Begin` takes the pair and stores the frame's begin tick; a second
+`Begin` before `End` is refused. `End` always returns the slots to the ring and
+answers the GPU microseconds or `nullopt` as untimed. `ResolveFrameGpuUs` turns
+the tick pair into integer microseconds rounded down and refuses, as untimed and
+never as a negative or fabricated duration: a zero frequency, an end tick that
+does not advance past its begin (a disjoint GPU answer), a frequency that
+changed between the two ticks, and a span at or over `kFrameGpuMaxUs`
+(10 seconds). The conversion and the pair are device-free and unit-tested with
+injected ticks.
+
+**The present path.** `PresentPacer` takes an injected GPU tick source
+(`SetGpuTicks`, a callback answering one tick reading and its queue frequency).
+`BeginFrame` opens the pair on the frame's begin tick and `EndFrame` resolves it
+on the frame's end tick, so the record carries `gpu_us` when the pair answers a
+duration. Both samples happen only when `BLACKWALL_FRAME_LOG_GPU_US=1`; with the
+switch off, or with no tick source installed, the pacer reads no GPU tick and
+writes no `gpu_us`.
+
+**Hardware limits.** A GPU timestamp is a reading of the queue's timestamp
+clock, so the duration is only as good as the queue the ticks come from and a
+frame that overlaps the next one in the GPU pipeline is measured to the
+resolution the pair resolves. This change does not record into a live D3D12
+query heap: the tick source is injected, so a run with the switch on and no
+injected source writes a v3 log whose records carry no `gpu_us`, exactly like a
+v2 log. No retail title was measured with the field, and the figures below are
+made up.
+
+**The session summary block.** When at least one record carried `gpu_us`, the
+v3 session summary line carries the GPU series on its own keys after
+`hitch_threshold_us`: `gpu_frames` (records with `gpu_us`), `gpu_mean_us`
+(integer mean rounded down), `gpu_p95_us` (nearest rank over the ascending GPU
+times) and `gpu_max_us`. The block is written only when `gpu_frames > 0` and is
+computed over the records that carried `gpu_us` only; a log without GPU time
+keeps the v2 session line shape. A v1 or v2 session summary that carries a GPU
+key, a partial GPU group, a `gpu_frames` of zero, or a `gpu_frames` that
+disagrees with the records is refused. The frame period keys of the summary are
+unchanged.
+
+## Schema, version 3
+
+One header line, then one line per frame, then (in schema v2 and later) an
+optional `verdict` record, then one session summary line. Fields are
+`key=value` tokens separated by single spaces and always written in this order,
+though a reader accepts any order. `gpu_us` is optional and a schema v3 field
+(issue #757); the other keys are the v2 record:
 
 ```
-blackwall-frame-log v2
-frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
+blackwall-frame-log v3
+frame=0 cpu_us=500 gpu_wait_us=0 gpu_us=1200 present_mode=software pacing_target_us=16667 flags=none
 frame=1 cpu_us=0 gpu_wait_us=60000 present_mode=software pacing_target_us=16667 flags=timeout
 frame=2 cpu_us=0 gpu_wait_us=16667 present_mode=software pacing_target_us=16667 flags=dropped+timeout
-session frames=3 period_mean_us=25722 period_p95_us=60000 period_p99_us=60000 period_low1_us=60000 period_max_us=60000 hitches=1 hitch_threshold_us=50000
+session frames=3 period_mean_us=25722 period_p95_us=60000 period_p99_us=60000 period_low1_us=60000 period_max_us=60000 hitches=1 hitch_threshold_us=50000 gpu_frames=1 gpu_mean_us=1200 gpu_p95_us=1200 gpu_max_us=1200
 ```
 
 Values are unsigned decimal microseconds; `present_mode` is one of the three
 words above. A reader refuses a record with a missing key, a repeated key, an
-unknown key, a non-decimal number or an unknown mode or flag. It also refuses a
-frame id that does not strictly ascend, because the window merge walks both logs
-by id. Blank lines and lines starting with `#` are skipped, so a tool may
-prepend a comment without breaking the reader.
+unknown key, a non-decimal number or an unknown mode or flag, and refuses
+`gpu_us` in a v1 or v2 log. It also refuses a frame id that does not strictly
+ascend, because the window merge walks both logs by id. Blank lines and lines
+starting with `#` are skipped, so a tool may prepend a comment without breaking
+the reader.
 
 The values above are made up to show the shape; they are not a measurement.
 
@@ -257,8 +313,12 @@ backward compatibility (an old log in the current reader) holds.
 ### Reading an older log
 
 Schema v1 (`blackwall-frame-log v1`) is the same record format without the
-session summary. A reader accepts both `blackwall-frame-log v1` and
-`blackwall-frame-log v2` and refuses any other header. A v1 log, and a v2 log
+session summary. Schema v2 (`blackwall-frame-log v2`) has the session summary
+and the optional verdict record but no `gpu_us`. A reader accepts
+`blackwall-frame-log v1`, `blackwall-frame-log v2` and `blackwall-frame-log v3`
+and refuses any other header. A v2 log is read with every record's `gpu_us`
+absent and its period and summary statistics unchanged; a `gpu_us` key or a GPU
+summary block in a v1 or v2 log is refused. A v1 log, and a v2 or v3 log
 that was cut off before the writer closed (no session line), both parse with the
 frame records intact and `FrameLogSessionSummary::present == false`; the
 comparison tool recomputes every statistic from the records, so a v1 log and a
@@ -315,6 +375,11 @@ side are not reported, so an old log compares against any other log.
   is over a non-zero `pacing_target_us`) and the dropped count.
 - For each log, its frame-period statistics: frame count, period mean, p95, p99,
   1 percent low, max, and the hitch count with the threshold it was taken at.
+- For each log, its GPU duration as its own line: `baseline gpu: N frames, mean
+  X us, p95 Y us, max Z us`, or `not measured (no gpu_us records)` when the log
+  carries no `gpu_us`. When both logs measured it, a `gpu delta: mean ... us, p95
+  ... us` line follows the period delta; the period statistics and the period
+  delta stay over `cpu_us + gpu_wait_us` and never move with `gpu_us`.
 - For each log, its bottleneck verdict: the recorded verdict when the log carries
   one, otherwise the verdict recomputed from the records. It prints the primary
   rule with the thread and role (or `insufficient evidence` or `within budget`),
@@ -354,7 +419,10 @@ The JSON form carries the same numbers under `baseline`, `candidate`,
 `baseline_period`, `candidate_period`, `delta_us`, `period_delta_us`,
 `hitch_delta`, `hitch_threshold_us`, `windows`, `thresholds_exceeded` and
 `violations`, with `"schema": "blackwall-frame-log-compare"` and
-`"version": 2` (version 1 was the report before the frame-period block).
+`"version": 2` (version 1 was the report before the frame-period block). A
+period object whose log carried `gpu_us` adds the optional members `gpu_frames`,
+`gpu_mean_us`, `gpu_p95_us` and `gpu_max_us` inside that object, so a log
+without GPU time keeps the exact JSON shape it had before issue #757.
 The session metadata mismatch check runs before the report and exits 3, so it
 changes neither the text nor the JSON shape.
 
@@ -435,7 +503,16 @@ ahead of period-bound with the compile line marked as a burst, a short series
 printing insufficient evidence with no fired rule, a 25000 us period series with
 title CPU as the larger half at or under 16667 us printed as `period-bound` and
 never `within budget`, an older log judged from its records, and a malformed
-verdict record making the tool exit 2.
+verdict record making the tool exit 2. Issue #757 adds the schema v3
+`gpu_us` round trip through format and parse, a v2 log accepted with the field
+absent and `gpu_us` refused in a v1 or v2 record, malformed values refused, the
+GPU statistics against hand-computed values (mean, p95, max) with the frame
+period unchanged, the writer's optional GPU summary block and its refusals, the
+bounded timestamp pair and `ResolveFrameGpuUs` with injected ticks, the pacer
+recording the resolved `gpu_us` from the injected ticks, the GPU switch-off path
+in a child process writing no `gpu_us`, the compare tool's GPU lines and delta
+with the period block unmoved, and the Stage 4 bridge's optional `gpu_time`
+field in both writers.
 
 `tests/test_tools_gates.py` covers the checked-in frame-log baseline and the CI
 gate step.
@@ -447,7 +524,13 @@ gate step.
 as a Stage 4 report (issue #650): the frame periods give the frame times, the
 period sum gives the rendered and presented rates, and the rows a log cannot
 carry are reported unmeasured. The report, the tier selection and the exit
-codes are documented in [BENCHMARKS.md](BENCHMARKS.md) section 6.8.
+codes are documented in [BENCHMARKS.md](BENCHMARKS.md) section 6.8. Issue #757
+adds an optional measured field beside those rows: when the log's records carry
+`gpu_us`, `TitleMeasurement::gpu_time` (`Stage4GpuTime`: frames, mean, p95 and
+max in milliseconds) is filled and both writers print it (JSON `gpu_time`, text
+`frame-log gpu time (ms)`); a log without `gpu_us` leaves the field unmeasured
+and the report unchanged. It is not a Stage 4 metric row and does not enter any
+gate.
 <!-- BLACKWALL_NOTES_END frame-log/stage4-report -->
 <!-- BLACKWALL_NOTES_START frame-log/entries -->
 <!-- BLACKWALL_NOTES_END frame-log/entries -->

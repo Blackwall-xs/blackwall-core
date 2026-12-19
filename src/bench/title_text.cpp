@@ -130,6 +130,19 @@ std::string RenderFrameTime(const std::vector<AdapterMeasurement>& adapters) {
     return table.Render();
 }
 
+// Issue #757: the optional frame-log GPU execution time, shown only when the
+// log's records carried gpu_us.
+std::string RenderGpuTime(const Stage4GpuTime& gpu) {
+    if (!gpu.measured) {
+        return {};
+    }
+    Table table({false, true, true, true, true});
+    table.AddRow({"source", "frames", "mean_ms", "p95_ms", "max_ms"});
+    table.AddRow({"frame_log", std::to_string(gpu.frames), detail::FormatFixed(gpu.mean_ms),
+                  detail::FormatFixed(gpu.p95_ms), detail::FormatFixed(gpu.max_ms)});
+    return table.Render();
+}
+
 std::string RenderPageOps(const std::vector<AdapterMeasurement>& adapters) {
     Table table({false, true, true, true, true});
     table.AddRow({"adapter", "page_ops", "total_ms", "average_us", "max_us"});
@@ -450,6 +463,7 @@ Status WriteTitleText(const TitleMeasurement& measurement, std::string& out) {
     report += "\n";
     report += Section("adapters", RenderAdapters(measurement.adapters));
     report += Section("frame time (ms)", RenderFrameTime(measurement.adapters));
+    report += Section("frame-log gpu time (ms)", RenderGpuTime(measurement.gpu_time));
     report += Section("rendered vs presented fps", RenderFramerate(measurement.adapters));
     report += Section("process memory", RenderMemory(measurement.adapters));
     report += Section("page ops (us)", RenderPageOps(measurement.adapters));

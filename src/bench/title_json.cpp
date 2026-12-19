@@ -489,6 +489,17 @@ Status WriteTitleJson(const TitleMeasurement& measurement, std::string& out) {
     writer.CloseArray();
     WriteComparison(writer, measurement.Compare());
     WriteStage4(writer, measurement.stage4);
+    // Issue #757: the optional frame-log GPU execution time, written only when
+    // the log measured it so a report without gpu_us keeps its old shape.
+    if (measurement.gpu_time.measured) {
+        writer.Name("gpu_time");
+        writer.OpenObject();
+        writer.Field("frames", static_cast<uint64_t>(measurement.gpu_time.frames));
+        writer.Field("mean_ms", measurement.gpu_time.mean_ms);
+        writer.Field("p95_ms", measurement.gpu_time.p95_ms);
+        writer.Field("max_ms", measurement.gpu_time.max_ms);
+        writer.CloseObject();
+    }
     writer.Name("notes");
     writer.OpenArray();
     for (const std::string& note : measurement.notes) {
