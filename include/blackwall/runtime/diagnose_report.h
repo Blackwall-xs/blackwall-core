@@ -134,6 +134,13 @@ struct BootReportInfo {
     std::string fault;              // the first fault line, empty when none
     bool device_lost = false;
     std::string device_lost_reason;
+    // Issue #834: the boot report's presented frame count and maximum-frames
+    // cap stop count, set only when the document carried a non-zero value so
+    // an older fixture keeps its shape.
+    bool has_frames_presented = false;
+    uint64_t frames_presented = 0;
+    bool has_max_frames_stops = false;
+    uint64_t max_frames_stops = 0;
 };
 
 // The number of `av_trace` entries a diagnose report keeps from one record.

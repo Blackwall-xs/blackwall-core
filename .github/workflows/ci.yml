@@ -78,15 +78,26 @@ jobs:
       # candidate log against the checked-in baseline. The baseline carries no
       # session metadata line, so it stays comparable when the session metadata
       # line lands (issue #649) without --allow-mismatch.
+      # Issue #855: BLACKWALL_FRAME_LOG_GPU_US=1 (class B, off by default) arms
+      # the GPU timestamp pair on the same boot, so the probe log is a schema v3
+      # log with the GPU path on. The baseline records no gpu_us, so the GPU
+      # p95 budget row reports not compared with the named reason in the JSON
+      # report until a tick source records GPU time; it never passes silently.
       - name: Boot the probe with the frame log armed
         shell: bash
         env:
           BLACKWALL_FRAME_LOG: "1"
           BLACKWALL_FRAME_LOG_PATH: frame-log-probe.log
+          BLACKWALL_FRAME_LOG_GPU_US: "1"
         run: |
           ./build/blackwall.exe boot ./build/packages/default_boot_probe --warp --frames 120
           test -s frame-log-probe.log
 
+      # Issue #855: the GPU p95 budget takes the same 20000 us CI VM jitter
+      # allowance as the frame-period p95 budget over the recorded baseline
+      # spread (period p95 16669 us, max 16670 us, spread 1 us). The baseline
+      # fixture records no gpu_us, so this budget is a ceiling armed for the
+      # day the probe records GPU time, and the report says not compared today.
       - name: Gate the frame log against the baseline
         shell: bash
         run: |
@@ -95,6 +106,7 @@ jobs:
             --candidate frame-log-probe.log \
             --max-period-p95-delta-us 20000 \
             --max-hitch-delta 3 \
+            --max-gpu-p95-delta-us 20000 \
             --json frame-log-report.json \
             --quiet
 

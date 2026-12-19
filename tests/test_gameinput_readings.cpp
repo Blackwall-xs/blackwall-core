@@ -10,13 +10,20 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <string>
 #include <thread>
 #include <vector>
 
 #include "blackwall/input/gameinput_abi.h"
+
+#if defined(_WIN32)
+#include <io.h>
+#include <process.h>
+#endif
 
 namespace {
 
@@ -74,6 +81,7 @@ constexpr int kRawRelease = 2;
 constexpr int kRawGetDevice = 3;
 constexpr int kRawGetRawDataSize = 5;
 constexpr int kRawGetRawData = 6;
+constexpr int kRawSetRawData = 7;
 constexpr int kReadGetDevice = 6;
 constexpr int kReadGetRawReport = 7;
 constexpr int kReadGetControllerAxisCount = 8;
@@ -116,6 +124,88 @@ constexpr int kDevReleaseExclusiveRawDeviceAccess = 21;
 constexpr intptr_t kE_NOTIMPL = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 constexpr intptr_t kE_INVALIDARG = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
 constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0003u));
+
+void SetDeviceSlotsSwitch(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_INPUT_DEVICE_SLOTS", value);
+#else
+    if (value && value[0] != '\0') {
+        setenv("BLACKWALL_INPUT_DEVICE_SLOTS", value, 1);
+    } else {
+        unsetenv("BLACKWALL_INPUT_DEVICE_SLOTS");
+    }
+#endif
+}
+
+// Captures what the shim writes to stderr for one call, so a refused device
+// slot can be checked for its printed name and count. Windows CRT descriptor
+// only; the non-Windows build captures nothing.
+template <typename Fn>
+std::string CaptureStderr(Fn&& run) {
+#if defined(_WIN32)
+    std::fflush(stderr);
+    const int saved_fd = _dup(_fileno(stderr));
+    char path[64];
+    std::snprintf(path, sizeof(path), "bw_gi_stderr_%ld.txt", static_cast<long>(_getpid()));
+    std::FILE* file = nullptr;
+    if (fopen_s(&file, path, "w+") != 0) file = nullptr;
+    if (saved_fd < 0 || file == nullptr) return {};
+    _dup2(_fileno(file), _fileno(stderr));
+    run();
+    std::fflush(stderr);
+    _dup2(saved_fd, _fileno(stderr));
+    _close(saved_fd);
+    std::string out;
+    std::fseek(file, 0, SEEK_END);
+    const long size = std::ftell(file);
+    if (size > 0) {
+        out.resize(static_cast<size_t>(size));
+        std::fseek(file, 0, SEEK_SET);
+        out.resize(std::fread(&out[0], 1, out.size(), file));
+    }
+    std::fclose(file);
+    std::remove(path);
+    return out;
+#else
+    run();
+    return {};
+#endif
+}
+
+int DeviceRefusalCountIn(const std::string& text, const char* method) {
+    const size_t at = text.find(std::string("IGameInputDevice::") + method + " (slot ");
+    const size_t hash = at == std::string::npos ? at : text.find("(#", at);
+    if (hash == std::string::npos) return -1;
+    int count = 0;
+    for (size_t i = hash + 2; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
+        count = count * 10 + (text[i] - '0');
+    }
+    return count;
+}
+
+// One device slot with no offline answer keeps the named counted E_NOTIMPL
+// refusal: it prints its name and slot, and a second call moves the count.
+template <typename Fn>
+bool CheckDeviceRefusal(int slot, const char* method, Fn&& call) {
+    intptr_t answer = 0;
+    const std::string first = CaptureStderr([&] { answer = call(); });
+    if (answer != kE_NOTIMPL) return false;
+    const std::string second = CaptureStderr([&] { answer = call(); });
+    if (answer != kE_NOTIMPL) return false;
+#if defined(_WIN32)
+    if (first.find(std::string("IGameInputDevice::") + method + " (slot " + std::to_string(slot) + ",") ==
+            std::string::npos ||
+        first.find(") -> E_NOTIMPL (#") == std::string::npos) {
+        return false;
+    }
+    const int n1 = DeviceRefusalCountIn(first, method);
+    if (n1 <= 0 || DeviceRefusalCountIn(second, method) != n1 + 1) return false;
+#else
+    (void)slot;
+    (void)method;
+#endif
+    return true;
+}
 
 constexpr uint32_t kGamepadButtonBits[GAMEINPUT_CONTROLLER_BUTTON_COUNT] = {
     GAMEINPUT_GAMEPAD_MENU,
@@ -407,6 +497,122 @@ void TestDeviceSlotSweep() {
     CHECK_EQ(GameInputDestroy(gi), 0);
 }
 
+// Issue #845: with BLACKWALL_INPUT_DEVICE_SLOTS=1 the device raw report and
+// feature slots answer a bounded read-only view of the virtual pad's injected
+// raw report bytes, and the device slots with no offline answer keep the named
+// counted E_NOTIMPL refusal. With the switch off every one of them still
+// refuses.
+void TestDeviceRawReportViewAndRefusals() {
+    SetDeviceSlotsSwitch("1");
+    uint64_t gi = 0;
+    CHECK_EQ(GameInputCreate(&gi), 0);
+    void* input = reinterpret_cast<void*>(gi);
+
+    // A synthetic DualShock 4 USB report whose payload is a known pattern, so
+    // the view's size and bytes can be compared against the injected report.
+    std::vector<uint8_t> payload(64, 0);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>(i * 3 + 1);
+    GAMEINPUT_HID_REPORT report{};
+    report.VendorId = 0x054Cu;
+    report.ProductId = 0x09CCu;
+    report.ReportId = 0x01u;
+    report.Data = payload.data();
+    report.Length = static_cast<uint32_t>(payload.size());
+    CHECK_EQ(GameInputInjectHidReport(gi, 0, &report), 0);
+    std::vector<uint8_t> expected;
+    expected.reserve(1 + payload.size());
+    expected.push_back(report.ReportId);
+    expected.insert(expected.end(), payload.begin(), payload.end());
+
+    void* reading = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &reading),
+             0);
+    CHECK(reading != nullptr);
+    void* device = nullptr;
+    Call(reading, kReadGetDevice, &device);
+    CHECK(device != nullptr);
+    if (device) {
+        // CreateRawDeviceReport(0, GameInputRawInputReport, &report) answers the
+        // injected bytes as a bounded read-only view.
+        void* view = nullptr;
+        CHECK_EQ(Call(device, kDevCreateRawDeviceReport, uintptr_t{0}, uintptr_t{0}, &view),
+                 intptr_t{0});
+        CHECK(view != nullptr);
+        if (view) {
+            CHECK_EQ(Call(view, kRawGetRawDataSize), static_cast<intptr_t>(expected.size()));
+            std::vector<uint8_t> bytes(expected.size(), 0xAA);
+            CHECK_EQ(Call(view, kRawGetRawData, uintptr_t{bytes.size()}, bytes.data()),
+                     static_cast<intptr_t>(expected.size()));
+            CHECK(bytes == expected);
+            // Read only: a raw data write through the view changes nothing.
+            std::vector<uint8_t> zeros(expected.size(), 0);
+            CHECK_EQ(Call(view, kRawSetRawData, uintptr_t{zeros.size()}, zeros.data()), intptr_t{0});
+            std::vector<uint8_t> after(expected.size(), 0xAA);
+            CHECK_EQ(Call(view, kRawGetRawData, uintptr_t{after.size()}, after.data()),
+                     static_cast<intptr_t>(expected.size()));
+            CHECK(after == expected);
+            Call(view, kRawRelease);
+        }
+        // GetRawDeviceFeature answers the same view; SetRawDeviceFeature takes
+        // it and changes nothing.
+        view = nullptr;
+        CHECK_EQ(Call(device, kDevGetRawDeviceFeature, uintptr_t{1}, &view), intptr_t{0});
+        CHECK(view != nullptr);
+        if (view) {
+            CHECK_EQ(Call(view, kRawGetRawDataSize), static_cast<intptr_t>(expected.size()));
+            CHECK_EQ(Call(device, kDevSetRawDeviceFeature, view), intptr_t{0});
+            std::vector<uint8_t> after(expected.size(), 0xAA);
+            CHECK_EQ(Call(view, kRawGetRawData, uintptr_t{after.size()}, after.data()),
+                     static_cast<intptr_t>(expected.size()));
+            CHECK(after == expected);
+            Call(view, kRawRelease);
+        }
+        CHECK_EQ(Call(device, kDevSetRawDeviceFeature, static_cast<void*>(nullptr)), kE_INVALIDARG);
+        CHECK_EQ(Call(device, kDevCreateRawDeviceReport, uintptr_t{0}, uintptr_t{0},
+                      static_cast<void*>(nullptr)),
+                 kE_INVALIDARG);
+
+        // Every device slot with no offline answer keeps the named counted
+        // E_NOTIMPL refusal; it prints its name and slot and a second call
+        // moves the process-wide count.
+        void* object_out = nullptr;
+        CHECK(CheckDeviceRefusal(kDevCreateForceFeedbackEffect, "CreateForceFeedbackEffect", [&] {
+            return Call(device, kDevCreateForceFeedbackEffect, uintptr_t{0}, static_cast<void*>(nullptr),
+                        &object_out);
+        }));
+        CHECK(CheckDeviceRefusal(kDevSetHapticMotorState, "SetHapticMotorState", [&] {
+            return Call(device, kDevSetHapticMotorState, uintptr_t{0}, static_cast<void*>(nullptr));
+        }));
+        CHECK(CheckDeviceRefusal(kDevSendRawDeviceOutput, "SendRawDeviceOutput", [&] {
+            return Call(device, kDevSendRawDeviceOutput, static_cast<void*>(nullptr));
+        }));
+        CHECK(CheckDeviceRefusal(kDevSendRawDeviceOutputWithResponse, "SendRawDeviceOutputWithResponse", [&] {
+            return Call(device, kDevSendRawDeviceOutputWithResponse, static_cast<void*>(nullptr), &object_out);
+        }));
+        CHECK(CheckDeviceRefusal(kDevExecuteRawDeviceIoControl, "ExecuteRawDeviceIoControl", [&] {
+            return Call(device, kDevExecuteRawDeviceIoControl, uintptr_t{0}, uintptr_t{0},
+                        static_cast<void*>(nullptr), uintptr_t{0}, static_cast<void*>(nullptr),
+                        static_cast<void*>(nullptr));
+        }));
+
+        // Switch off: the three answered slots are back on the named counted
+        // E_NOTIMPL refusal and the other slots keep their old answers.
+        SetDeviceSlotsSwitch("");
+        void* refused_view = reinterpret_cast<void*>(0x1);
+        CHECK_EQ(Call(device, kDevCreateRawDeviceReport, uintptr_t{0}, uintptr_t{0}, &refused_view),
+                 kE_NOTIMPL);
+        CHECK_EQ(Call(device, kDevGetRawDeviceFeature, uintptr_t{0}, &refused_view), kE_NOTIMPL);
+        CHECK_EQ(Call(device, kDevSetRawDeviceFeature, static_cast<void*>(nullptr)), kE_NOTIMPL);
+        CHECK_EQ(Call(device, kDevCreateRawDeviceReport, uintptr_t{0}, uintptr_t{0},
+                      static_cast<void*>(nullptr)),
+                 kE_NOTIMPL);
+        Call(device, kDevRelease);
+    }
+    Call(reading, 2);
+    CHECK_EQ(GameInputDestroy(gi), 0);
+}
+
 // Issue #749: the COM reading-history slots walk the bounded ring of reading
 // snapshots from a reference reading, filtering by kind and device.
 void TestComReadingHistory() {
@@ -612,8 +818,14 @@ void TestPollPumpSharedRing() {
 }  // namespace
 
 int main() {
+#if defined(_WIN32)
+    // Issue #845: arm the shim trace so a refused device slot's printed name and
+    // count can be read from captured stderr. The flag is cached on first use.
+    _putenv_s("BLACKWALL_TRACE", "1");
+#endif
     TestSyntheticDualShock4Reading();
     TestDeviceSlotSweep();
+    TestDeviceRawReportViewAndRefusals();
     TestComReadingHistory();
     TestPollPumpSharedRing();
     if (g_failures != 0) {
