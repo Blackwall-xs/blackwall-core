@@ -581,6 +581,10 @@ switch unset nothing is counted and no document is written; the live run
 evidence session folds the shared page in as the record's `save` member only
 while the switch is armed.
 
+Every schema tag above is indexed in [SCHEMAS.md](SCHEMAS.md) section 4 with
+its producer, reader and first-member rule, beside every other versioned
+schema tag the runner emits.
+
 A `memory.json` with `measured: false` carries neither a peak nor a budget, and
 the verifier then names both missing fields. A measured `memory.json` that
 predates issue #582 carries only `peak_commit_bytes` and `budget_bytes`: the

@@ -287,6 +287,14 @@ struct RootParameterBinding {
     uint32_t constants_offset = 0;
     uint32_t applied_count = 0;
     uint32_t stale_resyncs = 0;
+    // Issue #772: the upload buffer that carries this table's indirection
+    // metadata words and the GPU address the signature's metadata root
+    // parameter is bound at. Zero while the switch is off or the plan refused
+    // the table.
+    uint64_t metadata_gpu_address = 0;
+#if defined(_WIN32)
+    ID3D12Resource* metadata_buffer = nullptr;
+#endif
 };
 
 struct RootSignatureEntry {
@@ -314,6 +322,11 @@ struct RootSignatureEntry {
     // console's own slot order is kept, so `remap[i]` is the host slot of the
     // console's parameter `i`, and `bindings[i]` is what it is bound to.
     bool bindless = false;
+    // Issue #772: the host root parameter the table-indirection metadata
+    // buffer is bound at, one past the console's own parameters, or -1 when
+    // BLACKWALL_TABLE_INDIRECTION_METADATA is off, the signature names no
+    // table, or the host's 64-DWORD budget had no room for the extra parameter.
+    int32_t table_indirection_param_idx = -1;
     std::vector<D3D12XBOX_ROOT_PARAMETER_REMAP> remap;
     std::vector<RootParameterBinding> bindings;
 #if defined(_WIN32)
@@ -329,6 +342,12 @@ struct RootSignatureEntry {
     // built the first time a state under the plain signature is refused.
     std::vector<uint8_t> serialized;
     ~RootSignatureEntry() {
+        for (RootParameterBinding& b : bindings) {
+            if (b.metadata_buffer) {
+                b.metadata_buffer->Release();
+                b.metadata_buffer = nullptr;
+            }
+        }
         if (native_extended) native_extended->Release();
         if (native) native->Release();
     }
@@ -1782,6 +1801,16 @@ bool DescriptorMirrorArmed() {
         return blackwall::gpu::DescriptorMirrorSwitchIsOn(std::getenv(name.c_str()));
     }();
     return armed;
+}
+
+// Issue #772: the table-indirection metadata buffer. A class B change, so it is
+// off unless the run asks for it (exact 1). Read fresh on every consultation so
+// a test or a run can arm it before a bindless signature is built: the switch
+// decides whether the host signature carries the metadata root parameter, and
+// with it off no buffer is allocated, written or bound.
+bool TableIndirectionMetadataArmed() {
+    const char* v = std::getenv("BLACKWALL_TABLE_INDIRECTION_METADATA");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
 // The host's own ceiling on a shader-visible heap. A run that knows the
@@ -26313,6 +26342,59 @@ int32_t D3D12XboxPlanBindlessRootSignature(
     return 0;
 }
 
+// Issue #772: a small upload buffer holding one table's indirection metadata
+// words, written once when the table is bound. The binding keeps the resource
+// alive for as long as it names it. The width is rounded up to 256 bytes so the
+// host accepts it whatever the word count.
+#if defined(_WIN32)
+static bool CreateTableMetadataUploadBuffer(ID3D12Device* native,
+                                            const std::vector<std::uint32_t>& words,
+                                            ID3D12Resource** out_buffer,
+                                            uint64_t* out_gpu_address) {
+    if (!native || words.empty() || !out_buffer || !out_gpu_address) return false;
+    *out_buffer = nullptr;
+    *out_gpu_address = 0;
+    const uint64_t byte_count =
+        (static_cast<uint64_t>(words.size()) * sizeof(std::uint32_t) + 255ull) & ~255ull;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = byte_count;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* buffer = nullptr;
+    if (FAILED(native->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(&buffer))) ||
+        buffer == nullptr) {
+        if (buffer) buffer->Release();
+        return false;
+    }
+    const D3D12_RANGE read_range{0, 0};
+    void* mapped = nullptr;
+    if (FAILED(buffer->Map(0, &read_range, &mapped)) || !mapped) {
+        buffer->Release();
+        return false;
+    }
+    std::memcpy(mapped, words.data(),
+                static_cast<size_t>(words.size()) * sizeof(std::uint32_t));
+    const D3D12_RANGE written_range{0, static_cast<SIZE_T>(byte_count)};
+    buffer->Unmap(0, &written_range);
+    uint64_t gpu_address = buffer->GetGPUVirtualAddress();
+    if (gpu_address == 0) {
+        buffer->Release();
+        return false;
+    }
+    *out_buffer = buffer;
+    *out_gpu_address = gpu_address;
+    return true;
+}
+#endif
+
 int32_t D3D12XboxCreateBindlessRootSignature(
     uint64_t device_handle,
     const D3D12XBOX_BINDLESS_ROOT_SIGNATURE_DESC* desc,
@@ -26349,6 +26431,11 @@ int32_t D3D12XboxCreateBindlessRootSignature(
     }
     auto& dev = *it->second;
     auto entry = std::make_unique<RootSignatureEntry>();
+    // Issue #772: the host parameter the table-indirection metadata buffer is
+    // bound at. It is appended after the console's own parameters when the
+    // switch is armed and the signature names a table, so no console parameter
+    // index moves; -1 keeps every other signature unchanged.
+    int32_t metadata_param_idx = -1;
 
 #if defined(_WIN32)
     // A device the Vulkan backend answers has no host D3D12 device behind it, so
@@ -26411,6 +26498,23 @@ int32_t D3D12XboxCreateBindlessRootSignature(
         params[i] = cp;
     }
 
+    // Issue #772: the metadata root parameter is an SRV root descriptor at
+    // t253, space 0, costing two DWORDs of the host's 64-DWORD budget. A
+    // signature whose table would push the budget past the limit keeps its
+    // console parameters alone and gets no metadata parameter.
+    if (TableIndirectionMetadataArmed() && plan.NumTables > 0u &&
+        plan.Cost + 2u <= D3D12XBOX_ROOT_SIGNATURE_COST_LIMIT) {
+        metadata_param_idx = static_cast<int32_t>(desc->NumParameters);
+        D3D12_ROOT_PARAMETER mp{};
+        mp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        mp.Descriptor.ShaderRegister =
+            blackwall::gpu::d3d12x::kTableIndirectionMetadataRegister;
+        mp.Descriptor.RegisterSpace =
+            blackwall::gpu::d3d12x::kTableIndirectionMetadataRegisterSpace;
+        mp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params.push_back(mp);
+    }
+
     D3D12_ROOT_SIGNATURE_DESC rs_desc{};
     rs_desc.NumParameters = static_cast<UINT>(params.size());
     rs_desc.pParameters = params.empty() ? nullptr : params.data();
@@ -26447,6 +26551,7 @@ int32_t D3D12XboxCreateBindlessRootSignature(
 #endif
 
     entry->bindless = true;
+    entry->table_indirection_param_idx = metadata_param_idx;
     entry->remap = remaps;
     entry->bindings.resize(remaps.size());
     entry->uav0_param_idx = plan.FirstUavRootDescriptor == 0xFFFFFFFFu
@@ -26579,6 +26684,15 @@ int32_t D3D12XboxSetRootTable(uint64_t device_handle,
     }
 
     RootParameterBinding& b = rs.bindings[root_param_index];
+    // Issue #772: a rebind replaces the metadata buffer the parameter carried,
+    // so the old words never outlive the table they named.
+#if defined(_WIN32)
+    if (b.metadata_buffer) {
+        b.metadata_buffer->Release();
+        b.metadata_buffer = nullptr;
+    }
+#endif
+    b.metadata_gpu_address = 0;
     b.bound = true;
     b.heap_handle = heap_handle;
     b.base_descriptor = base_descriptor;
@@ -26588,6 +26702,42 @@ int32_t D3D12XboxSetRootTable(uint64_t device_handle,
     b.table_gpu_handle =
         gpu_start + static_cast<uint64_t>(host_base_descriptor) * heap.increment;
     dev.root_binding_stats.TablesBound += 1;
+    // Issue #772: publish the table's indirection metadata. The plan names the
+    // root parameter the metadata buffer binds at, and the host parameter the
+    // signature reserved for it has to be that same slot. With the switch off
+    // no plan is asked, no buffer is made and no word is written.
+    if (TableIndirectionMetadataArmed()) {
+        const blackwall::gpu::d3d12x::TableIndirectionPlan metadata_plan =
+            blackwall::gpu::d3d12x::PlanTableIndirection(
+                num_descriptors, heap.increment,
+                static_cast<std::uint32_t>(rs.remap.size()));
+        bool metadata_ok =
+            metadata_plan.ok && rs.table_indirection_param_idx >= 0 &&
+            metadata_plan.root_parameter ==
+                static_cast<std::uint32_t>(rs.table_indirection_param_idx);
+#if defined(_WIN32)
+        if (metadata_ok) {
+            ID3D12Device* native_dev = NativeDeviceOf(dev);
+            if (!native_dev) {
+                metadata_ok = false;
+            } else {
+                const std::vector<std::uint32_t> words =
+                    blackwall::gpu::d3d12x::EncodeTableIndirectionMetadata(metadata_plan);
+                metadata_ok = !words.empty() &&
+                              CreateTableMetadataUploadBuffer(native_dev, words,
+                                                              &b.metadata_buffer,
+                                                              &b.metadata_gpu_address);
+            }
+        }
+#else
+        metadata_ok = false;
+#endif
+        if (metadata_ok) {
+            dev.root_binding_stats.TableMetadataBound += 1;
+        } else {
+            dev.root_binding_stats.TableMetadataRefused += 1;
+        }
+    }
     return 0;
 }
 
@@ -26787,6 +26937,21 @@ static uint32_t ApplyRootBindings(D3D12XsDeviceState& dev,
                     cmd->SetComputeRootDescriptorTable(slot, h);
                 } else {
                     cmd->SetGraphicsRootDescriptorTable(slot, h);
+                }
+                // Issue #772: the table's indirection metadata words, held in
+                // the binding's upload buffer, at the root parameter the plan
+                // named. A signature built with the switch off has no metadata
+                // parameter and binds nothing here.
+                if (rs.table_indirection_param_idx >= 0 && b.metadata_gpu_address != 0) {
+                    const UINT metadata_slot =
+                        static_cast<UINT>(rs.table_indirection_param_idx);
+                    if (compute) {
+                        cmd->SetComputeRootShaderResourceView(metadata_slot,
+                                                              b.metadata_gpu_address);
+                    } else {
+                        cmd->SetGraphicsRootShaderResourceView(metadata_slot,
+                                                               b.metadata_gpu_address);
+                    }
                 }
                 break;
             }

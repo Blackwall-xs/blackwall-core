@@ -1067,6 +1067,42 @@ void TestTableIndirectionMetadata() {
     SX_REQUIRE(!PlanTableIndirection(0, 32).ok);
     SX_REQUIRE(!PlanTableIndirection(4, 48).ok);
     SX_REQUIRE(!PlanTableIndirection(4, 0).ok);
+
+    // Issue #772: the plan names the root parameter the metadata buffer binds
+    // at, the host slot after the console signature's own parameters, so no
+    // console parameter index moves.
+    SX_REQUIRE(table.root_parameter == 0u);
+    const TableIndirectionPlan with_console = PlanTableIndirection(6, 32, 3);
+    SX_REQUIRE(with_console.ok);
+    SX_REQUIRE(with_console.root_parameter == 3u);
+    SX_REQUIRE(wide.root_parameter == 0u);
+
+    // The words the metadata buffer carries: three words per slot, the
+    // alignment shift, the stride and the acceleration-structure marker.
+    const std::vector<std::uint32_t> words = EncodeTableIndirectionMetadata(with_console);
+    SX_REQUIRE(words.size() == 6u * kTableIndirectionWordsPerSlot);
+    for (std::uint32_t i = 0; i < 6u; ++i) {
+        SX_REQUIRE(words[i * kTableIndirectionWordsPerSlot + 0u] == 5u);
+        SX_REQUIRE(words[i * kTableIndirectionWordsPerSlot + 1u] == 32u);
+        SX_REQUIRE(words[i * kTableIndirectionWordsPerSlot + 2u] == 0u);
+    }
+    const std::vector<std::uint32_t> wide_words = EncodeTableIndirectionMetadata(wide);
+    SX_REQUIRE(wide_words.size() == 8u * kTableIndirectionWordsPerSlot);
+    SX_REQUIRE(wide_words[0] == 6u);
+    SX_REQUIRE(wide_words[1] == 64u);
+    SX_REQUIRE(wide_words[2] == 0u);
+    // A refused plan encodes to no words, and a slot that names an
+    // acceleration structure carries its marker as the third word.
+    SX_REQUIRE(EncodeTableIndirectionMetadata(PlanTableIndirection(0, 32)).empty());
+    SX_REQUIRE(EncodeTableIndirectionMetadata(PlanTableIndirection(4, 48)).empty());
+    TableIndirectionPlan marked = PlanTableIndirection(2, 64, 1);
+    SX_REQUIRE(marked.ok);
+    marked.slots[1].rtas_structure_marker = true;
+    const std::vector<std::uint32_t> marked_words = EncodeTableIndirectionMetadata(marked);
+    SX_REQUIRE(marked_words.size() == 2u * kTableIndirectionWordsPerSlot);
+    SX_REQUIRE(marked_words[2] == 0u);
+    SX_REQUIRE(marked_words[kTableIndirectionWordsPerSlot + 2u] == 1u);
+    SX_REQUIRE(marked.root_parameter == 1u);
 }
 
 void TestExtendedSlotNames() {
