@@ -81,10 +81,23 @@ const char* CacheModeName(CacheMode mode) noexcept;
 // A hit is a range whose rung the cache already held; a miss is one the run
 // had to translate through ADR 0004's policy. `entries` is the cache's size at
 // the end of the run, which is how many distinct ranges it covers.
+//
+// Issue #841 adds the additive `shader_cache` and `pso_cache` sub-objects,
+// each with the same three counters, over the harness's synthetic shader blob
+// set. They are driven by the same cache mode: a warm run keeps what its
+// warm-up frames stored, a cold run clears both before the recorded frames.
+struct CacheKindStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t entries = 0;
+};
+
 struct CacheStats {
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t entries = 0;
+    CacheKindStats shader_cache;
+    CacheKindStats pso_cache;
 };
 
 // ---------------------------------------------------------------------------
