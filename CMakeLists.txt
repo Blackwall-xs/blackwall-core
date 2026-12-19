@@ -145,6 +145,7 @@ add_library(blackwall_core STATIC
     src/gpu/vulkan_present.cpp
     src/gpu/frame_capture.cpp
     src/gpu/frame_replay.cpp
+    src/gpu/live_frame_capture.cpp
     src/gpu/rt_bvh.cpp
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp
@@ -203,6 +204,7 @@ add_library(blackwall_core STATIC
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
     src/runtime/av_sync_harness.cpp
+    src/runtime/av_sync_live.cpp
     src/runtime/input_evidence.cpp
     src/runtime/timer_resolution.cpp
     src/runtime/ecoqos.cpp
@@ -569,6 +571,7 @@ target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
+blackwall_enable_warnings_for_source(src/runtime/av_sync_live.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_plan.cpp)
 blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
@@ -850,6 +853,24 @@ if(WIN32)
             "$<TARGET_FILE:xgameruntime>"
             "$<TARGET_FILE_DIR:silent_probe>"
     )
+    # Issue #834: the synthetic title that ignores BLACKWALL_MAX_FRAMES and
+    # presents a fixed budget of frames, so the runner's frame cap enforcement
+    # is what ends the run cleanly at the Nth presented frame.
+    add_executable(unbounded_probe tests/synthetic_games/unbounded_probe/main.cpp)
+    target_link_libraries(unbounded_probe PRIVATE d3d12_xs xgameruntime)
+    target_include_directories(unbounded_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(unbounded_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/unbounded_probe"
+    )
+    add_custom_command(TARGET unbounded_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/unbounded_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:unbounded_probe>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:d3d12_xs>"
+            "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE_DIR:unbounded_probe>"
+    )
     # Issue #837: the device-removal synthetic guest. It removes its own host
     # device and reports the removal through a present call, then exits zero,
     # so a boot with --report exercises the removal latch's boot report fields.
@@ -959,7 +980,7 @@ if(WIN32)
     # from the loaded xaudio2_9 shim, so the test links the shim and drives the
     # device-free fallback hook.
     target_link_libraries(test_boot_report PRIVATE xaudio2_9)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe unbounded_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)
@@ -1960,6 +1981,19 @@ blackwall_add_test(test_mesh_shader_emulate tests/test_mesh_shader_emulate.cpp)
 blackwall_enable_warnings(test_mesh_shader_emulate)
 blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
+# Issue #628: the live frame capture of the D3D12.X shim. The byte cap and the
+# switch need no device; the live half drives two indexed triangles through the
+# guest COM path on WARP and replays the capture against a reference frame.
+blackwall_add_test(test_live_frame_capture tests/test_live_frame_capture.cpp)
+target_link_libraries(test_live_frame_capture PRIVATE d3d12_xs)
+# Issue #854: the synthetic golden frame corpus. Renders one clear and textured
+# raster scene and one compute readback scene on the default software-raster
+# (WARP) adapter, compares each against the committed manifest and PPM
+# fixtures under tests/fixtures/golden, and reports the CTest skip line with
+# exit code 77 on a host with no D3D12 adapter.
+blackwall_add_test(test_golden_frame_corpus tests/test_golden_frame_corpus.cpp)
+target_link_libraries(test_golden_frame_corpus PRIVATE d3d12_xs)
+blackwall_enable_warnings(test_golden_frame_corpus)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 # F37: the XVD container's own integrity surface, off the DirectStorage shim: a
@@ -2142,6 +2176,11 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+# Issue #857: device-free unit test for the conformance findings baseline,
+# triage and the checked-in finding fixtures. Needs no adapter and no dxil.dll.
+blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
+blackwall_enable_warnings(test_conformance_triage)
+set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
 
 # #346: the software RDNA2 compute reference oracle. The clean-room step
 # executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers
@@ -2215,6 +2254,7 @@ set_tests_properties(
     test_rdna2_gpu_conformance
     test_d3d12_pipeline_library
     test_d3d12_xs_linkage
+    test_golden_frame_corpus
     PROPERTIES SKIP_RETURN_CODE 77
 )
 # F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the
@@ -2318,6 +2358,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/warmup-book/pipeline-book.jsonl"
 "{\"v\":1,\"key\":\"0000000000000001\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
 "
 "{\"v\":1,\"key\":\"0000000000000002\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
+"
+"{\"v\":1,\"key\":\"0000000000000003\",\"kind\":\"compute\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":0,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\",\"cs\":\"0\",\"cs_blob\":\"\"}
 "
 )
 add_test(

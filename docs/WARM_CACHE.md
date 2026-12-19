@@ -48,6 +48,40 @@ an entry and never removed. A book record that names a blob outside the
 runner's shader blob names, or a blob that is absent, is skipped instead of
 being covered.
 
+## Compute pipeline states (issue #746)
+
+A compute state created through either compute entry of the `d3d12_xs` shim
+(`ID3D12Device::CreateComputePipelineState` and
+`D3D12XboxCreateComputePipelineState`) is recorded in the same pipeline book
+once its build succeeds. A compute state has no vertex or pixel stage: it
+carries one translated shader blob, written in the compute slot of the book
+line, the additive `cs` and `cs_blob` members:
+
+```
+{"v":1,...,"kind":"compute",...,"cs":"<hex>","cs_blob":"shader-<hex>.bin"}
+```
+
+A graphics line has no `cs` or `cs_blob` member, so it is the line earlier
+builds wrote and an older reader keeps reading every graphics entry. One
+`kind: compute` entry is written per distinct compute state digest per book
+directory; a state built again or on a second device is not appended a second
+time. The warm loop translates every shader slot a record carries, so
+`warm-pipeline-cache <dir>` counts the compute entry in `entries` and `unique`
+and translates its shader in a non-dry run. The compute blob is an ordinary
+`shader-<hex>.bin` artifact in the manifest, its `p` record carries the two
+additive `cs` fields, and warm-cache coverage counts it like a graphics state.
+
+With `BLACKWALL_PSO_HOTSET_DIR` set, a compute dispatch bind records the
+compute state's digest in the drawn hot set the same way a draw bind records
+a graphics state, in the same `drawn-pipelines.txt` format, so hot-set
+coverage counts the compute states a run dispatched with. The line carries
+the state's digest as its hash and, since issue #852, the manifest pipeline
+key beside it; for a compute state the digest the book records is that
+manifest pipeline key, so the two columns hold the same value. The handle
+compute path names the state by the library digest that folds the translated
+module and the root signature blob digest, which is the same key the COM
+compute proxy carries as its manifest pipeline key.
+
 ## Verify mode
 
 Verify reads the manifest, checks its header and body digest, and then:
@@ -161,6 +195,56 @@ that state, as the Gen9 bring-up harness records. The book-to-device identity
 check is the recorded blob digest and the root signature contract digest; the
 book carries no adapter or driver identity.
 
+## Asynchronous PSO blob writer and read-ahead prefetch
+
+Issue #577. The per-state driver blob cache (`blackwall::gpu::PsoBlobCache`,
+`src/gpu/pipeline_pool.cpp`) writes a blob inline on the calling thread and reads
+each blob from disk when a state is created. Two optional paths sit behind
+switches, both off by default (class B), so with them unset the cache behaves as
+it did before.
+
+`BLACKWALL_PSO_BLOB_ASYNC=1` (exact `1`) arms the asynchronous writer. Each
+store is copied into a bounded queue and written by one writer thread through
+the same temporary file and atomic replace the inline path uses. The queue is
+FIFO and capped by pending bytes (64 MiB by default, header and payload of every
+queued or writing store). A store the cap cannot hold is dropped, counted and
+answers false immediately; the caller never waits for the writer to make room.
+`PsoBlobCache::FlushPending(bound_ms)` waits at most the bound (2000 ms by
+default) for the queue to drain and reports the pending count, pending bytes,
+cumulative dropped count and whether the queue was empty. Device teardown calls
+it, and the cache destructor waits the same bound before dropping what is left
+and joining the writer. Pointing the cache at another directory drops its queued
+stores; a write already running for the old directory is ignored when it
+finishes.
+
+`BLACKWALL_PSO_BLOB_PREFETCH=1` (exact `1`) arms the read-ahead prefetch. When
+the device's blob cache is first pointed at its directory, the per-state blob
+entries of that directory's `warm-manifest.txt` (`b psoblob` lines) are selected
+in manifest order up to a budget of recorded file bytes (16 MiB by default) and
+read into a buffer. Each entry must pass the manifest's recorded size and
+content digest and the blob's own header version, header checksum, key and
+current scope; an entry that fails any check is refused, counted and left out of
+the buffer, and its file is left for the normal load refusal path to delete. A
+load the buffer holds is answered without touching the disk; a load it does not
+hold falls through to the file. A new store of the same state drops its buffered
+copy.
+
+The counters are on `PsoBlobCacheStats` and on `D3D12XBOX_PIPELINE_CACHE_STATS`
+(`D3D12XboxGetPipelineCacheStats`): `PsoBlobPending`, `PsoBlobPendingBytes`,
+`PsoBlobDropped`, `PsoPrefetchHits`, `PsoPrefetchMisses`, `PsoPrefetchedBytes`
+(payload bytes read ahead and validated) and `PsoPrefetchRefused`. All are zero
+while the two switches are off. The warm manifest read-ahead plan is a plain
+device-free function, `PlanWarmPsoBlobPrefetch` (`include/blackwall/gpu/warm_manifest.h`),
+which selects the entries in manifest order within the byte budget and optional
+entry count and reports a missing or damaged manifest without failing.
+
+Limits: the prefetch reads only what the manifest records, so it needs a manifest
+built for the current directory; the byte budget is counted on recorded file
+sizes and the buffer holds whole payloads; the writer's drop path favours never
+stalling the caller over keeping every store, so a store can be lost under
+sustained pressure and is reported as `PsoBlobDropped`; and no retail title was
+run, so the evidence is the unit tests (`test_i532_warm_manifest`).
+
 ## Cache classification of the runner switches
 
 Every runner switch in `docs/ENV_SWITCHES.md` is classified once in
@@ -242,18 +326,45 @@ backed by a hit. The report carries its own per-state validity
 manifest pipeline record) so the coverage counts and the hot set intersection
 are made from the same judgement.
 
+#### Hot set line format and key reconciliation
+
+Issue #852. A `drawn-pipelines.txt` line is
+`<16 hex hash>[ dropped][ manifest <16 hex>]`. The hash is the draw-time state
+digest the shim records when a state is bound; the `dropped` mark is the F57
+release mark; and the `manifest` column, an additive column written when the
+runner knows the state's warm-manifest pipeline key, is the 64-bit key the
+manifest's `p` records are keyed by (the pipeline book's key: both translated
+module hashes, the colour format, the sample count and the root signature
+digest the book records). The optional fields parse in either order. A
+single-hash line written before this column parses unchanged and reads with
+`manifest_key == 0`; a zero manifest key is refused like a zero hash.
+
+`ComputeHotsetCoverage` matches each drawn state on either identity: a state
+is covered when its draw-time digest or its manifest pipeline key names a hit
+record, and its uncovered reason is taken from the best status across the
+records either identity matches (hit over corrupt over miss). A line whose two
+keys are both present and differ raises `key_mismatch_drawn_states` by one, so
+a draw path that records a different key than the manifest no longer reports
+every drawn state absent with the divergence silent: the state is covered
+through its manifest key and the mismatch is counted.
+
 `HotsetCoverageReport` carries the schema
 `blackwall.warm-cache-hotset-coverage/1`:
 
 - `drawn_states` - distinct non-zero hashes in the hot set. A repeated line is
   one state and a zero hash is not a state.
-- `covered_drawn_states` - drawn states whose recorded state is a hit.
+- `covered_drawn_states` - drawn states matched on either identity (the
+  draw-time digest or the manifest pipeline key) to a recorded state that is a
+  hit.
 - `uncovered_drawn_states` - `drawn_states - covered_drawn_states`.
 - `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states` - the
-  uncovered drawn states split by why: the hash is absent from the manifest,
-  the recorded state is corrupt, or the recorded state is missing a blob. A
-  hash with several manifest records is judged by its best record (hit over
-  corrupt over miss).
+  uncovered drawn states split by why: neither identity names a manifest
+  record, the recorded state is corrupt, or the recorded state is missing a
+  blob. A hash with several manifest records is judged by its best record (hit
+  over corrupt over miss).
+- `key_mismatch_drawn_states` - drawn states whose line carried both a
+  draw-time digest and a manifest pipeline key and the two differ. Equal keys
+  and single-hash lines raise no mismatch.
 - `coverage_pct` - `covered_drawn_states / drawn_states` as a percentage, zero
   when nothing was drawn.
 - `uncovered_hashes` - up to 64 uncovered hashes, ascending, as sixteen
@@ -271,7 +382,7 @@ when no hot set was measured.
 an error, exit 1). When a hot set is measured the command prints one extra line:
 
 ```
-[prepare-shaders] hotset-coverage=NN% (covered/drawn drawn states, uncovered, unparsed lines)
+[prepare-shaders] hotset-coverage=NN% (covered/drawn drawn states, uncovered, key mismatches, unparsed lines)
 ```
 
 A fixture cache, manifest, blob table and hot set live under
@@ -281,8 +392,11 @@ names, so no binary file is tracked) and asserts the hand-computed floor: 4
 recorded states, 4 hits, 4 drawn states, 3 covered, 75%, with the one absent
 hash uncovered. One corrupt blob lowers the drawn coverage to 50% and names
 the corrupt hash, and a missing blob does the same through the missing count.
-The same unit test runs in CI, so a regression in manifest parsing fails the
-build.
+`drawn-pipelines-mismatch.txt` is the issue #852 fixture: three drawn states,
+two of them matched only through the `manifest` column and one single-hash
+line, for 3 covered of 3 drawn (100%) and 2 key mismatches reported instead of
+two states silently absent. The same unit test runs in CI, so a regression in
+manifest parsing fails the build.
 
 Issue #841 gates the fixture in the CI `stage4-bench` job as well: the job
 materialises `tests/fixtures/warm-cache/` into `stage4-warm-cache/`, runs

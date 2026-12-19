@@ -125,13 +125,16 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     const std::function<Status(const PipelineBookEntry&)> compile =
         [&directory, &skipped_no_blob, &shaders, &bytes, &unsupported](
             const PipelineBookEntry& entry) -> Status {
-        if (entry.vs_blob.empty() && entry.ps_blob.empty()) {
+        if (entry.vs_blob.empty() && entry.ps_blob.empty() && entry.cs_blob.empty()) {
             // A lift record names a module the book does not carry the bytes of;
             // there is nothing to translate for it here.
             skipped_no_blob.fetch_add(1, std::memory_order_relaxed);
             return Status::Ok();
         }
-        const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
+        // Issue #746: a compute entry records its one translated shader blob in
+        // the compute slot (cs_blob); a graphics entry records a vertex and a
+        // pixel blob. Every recorded slot the entry carries is translated.
+        const std::string* blobs[3] = {&entry.vs_blob, &entry.ps_blob, &entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             std::vector<uint8_t> console;

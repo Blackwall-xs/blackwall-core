@@ -49,6 +49,8 @@ struct ChildRunStateSnapshot {
     uint64_t frames_presented = 0;
     uint64_t frames_refused = 0;
     int64_t last_present_tick_ms = 0;
+    // Issue #834: maximum-frames cap stops the child shim requested.
+    uint64_t max_frames_stops = 0;
 };
 
 // Child-side producers. Each is inert (one cached switch check, no page write)
@@ -65,6 +67,8 @@ void ChildRunStateMarkReady();
 void ChildRunStateNotePresented();
 // One refused present: increments frames refused.
 void ChildRunStateNoteRefused();
+// Issue #834: one clean stop the maximum-frames cap requested.
+void ChildRunStateNoteFrameCapStop();
 
 // Clears this module's cached switch answer and closes the page it opened, so
 // a test can set the switch and open again. Test-only.

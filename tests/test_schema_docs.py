@@ -135,7 +135,8 @@ EMITTERS = (
             "src/runtime/boot_report.cpp",
             ("runner_version", "exit_class", "frames_presented", "frames_refused",
              "frames_missed", "frames_late", "fault_class", "fault", "fault_code",
-             "device_lost", "device_lost_reason", "warm_cache", "stages", "switches")),
+             "device_lost", "device_lost_reason", "warm_cache", "stages", "switches"),
+            ("max_frames_stops",)),
     Emitter("boot_plan",
             ("const", "include/blackwall/runtime/boot_plan.h", "kBootPlanSchema"),
             "src/runtime/boot_plan.cpp",
@@ -240,7 +241,7 @@ EMITTERS = (
             "src/gpu/warm_manifest.cpp",
             ("drawn_states", "covered_drawn_states", "uncovered_drawn_states",
              "absent_drawn_states", "corrupt_drawn_states", "missing_drawn_states",
-             "coverage_pct", "uncovered_hashes")),
+             "key_mismatch_drawn_states", "coverage_pct", "uncovered_hashes")),
     Emitter("memory_hotspots",
             ("literal", "src/core/memory_hotspots.cpp", "blackwall.memory_hotspots/1"),
             "src/core/memory_hotspots.cpp",
@@ -256,6 +257,11 @@ EMITTERS = (
             TITLE_PROFILE_KEYS,
             first_member="version",
             fixture=("title-profile", TITLE_PROFILE_FIXTURE)),
+    Emitter("conformance_findings",
+            ("const", "include/blackwall/gpu/conformance_findings.h", "kFindingsSchema"),
+            "include/blackwall/gpu/conformance_findings.h",
+            ("adapters",),
+            fixture=("json", "tests/fixtures/conformance/baseline.json")),
 )
 
 
