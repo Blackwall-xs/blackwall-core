@@ -3617,12 +3617,24 @@ struct XboxD3D12SimpleObjectProxy {
     // answered for another.  Zero on every object that is not a root
     // signature.
     uint64_t root_sig_blob_digest = 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, the CacheDigest of the serialized blob (the same value the
+    // handle path's root signature entry keeps as its blob_digest). The
+    // manifest pipeline key folds it, so a state built on this surface names
+    // the state the handle-created book entry names. Zero on every object that
+    // is not a root signature.
+    uint64_t root_sig_manifest_digest = 0;
     // F29: the stable digest of the state, and the handle of the handle-based device
     // that built it. Both are zero on an object that is not a pipeline state and on
     // a state built by a COM device this shim does not track, which is then never a
     // candidate for a sweep. A bind of the state marks it, which is what keeps a
     // state the title draws with resident.
     uint64_t pso_cache_digest = 0;
+    // Issue #852: the manifest pipeline key of the state this proxy wraps, the
+    // identity the pipeline book and the warm manifest name it by. Zero on a
+    // state whose key is unknown and on every object that is not a pipeline
+    // state.
+    uint64_t pso_manifest_key = 0;
     uint64_t owner_device_handle = 0;
     // A command signature's indirect arguments (Tier 3, Track 3): the bytes
     // of one record and what the record runs, so that the command list can
@@ -5487,13 +5499,15 @@ void ShedForCommitHeadroom(D3D12XsDeviceState& dev) {
 }
 
 // Marks one state of a device as bound or drawn with, which is what keeps a state a
-// title uses out of a sweep. A key this shim never tracked is ignored.
-void MarkPsoDrawn(uint64_t device_handle, uint64_t key) {
+// title uses out of a sweep. A key this shim never tracked is ignored. Issue
+// #852: the manifest pipeline key rides beside the draw-time digest into the
+// hot set line so coverage can match on either identity.
+void MarkPsoDrawn(uint64_t device_handle, uint64_t key, uint64_t manifest_key) {
     // F57: the hot path's record lands before any lock is taken: two atomic
     // stores are the whole cost of knowing what the run drew with, and the
     // marks the tracker keeps under its own lock are the flusher's business.
     if (key != 0 && !ShimDrawnHotsetDirectory().empty()) {
-        ShimDrawnHotset().RecordDrawn(key);
+        ShimDrawnHotset().RecordDrawn(key, manifest_key);
     }
     if (device_handle == 0 || key == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -12284,7 +12298,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
             // are what a sweep consults, so a state that was built once and never
             // bound is the first to go.
             if (pso->pso_cache_digest != 0 && pso->owner_device_handle != 0) {
-                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest);
+                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest,
+                             pso->pso_manifest_key);
             }
             // Remembered so the GPU indirect clamping pass, which binds a state
             // of its own, can put the title's back before `ExecuteIndirect`.
@@ -18303,6 +18318,23 @@ uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc
 }
 #endif
 
+// Issue #852: the manifest pipeline key of a graphics state - the identity the
+// pipeline book records the state under and the warm manifest lists as its
+// pipeline key. The handle creation path and the COM device proxy fold the same
+// fields in the same order (both translated modules, the colour format, the
+// sample count and the root signature digest the book records), so a state
+// built from the same description answers the same key on either surface. This
+// is not the draw-time state digest, which names the state's caches.
+uint64_t GraphicsManifestPipelineKey(uint64_t vs_translated_hash, uint64_t ps_translated_hash,
+                                     uint32_t rtv_format, uint32_t sample_count,
+                                     uint64_t root_signature_blob_digest) {
+    uint64_t key = CacheFold(vs_translated_hash, ps_translated_hash);
+    key = CacheFold(key, rtv_format);
+    key = CacheFold(key, sample_count);
+    key = CacheFold(key, root_signature_blob_digest);
+    return key;
+}
+
 // i314: the VS-PS linkage repair, run before the state is handed to the host.
 // The console pairing's remaining E_INVALIDARG class after the root-coverage
 // twin: the pixel stage's ISG1 declares an input row the vertex stage's OSG1
@@ -18560,6 +18592,13 @@ intptr_t CreateGraphicsPipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
+            : 0;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -18663,6 +18702,18 @@ intptr_t CreateGraphicsPipelineStateBody(
     // carries and the per-state blob on disk - so it is computed once.
     const uint64_t state_digest =
         ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr);
+    // Issue #852: the manifest pipeline key the hot set line carries beside the
+    // draw-time digest. The colour format and sample count take the same
+    // defaults the handle creation path gives them, so both surfaces name the
+    // same state by the same manifest key.
+    const uint32_t manifest_rtv_format = static_cast<uint32_t>(desc.RTVFormats[0]) != 0
+                                             ? static_cast<uint32_t>(desc.RTVFormats[0])
+                                             : 28u;
+    const uint32_t manifest_sample_count =
+        desc.SampleDesc.Count != 0 ? static_cast<uint32_t>(desc.SampleDesc.Count) : 1u;
+    const uint64_t manifest_key = GraphicsManifestPipelineKey(
+        vs_tr.translated_hash, ps_tr.translated_hash, manifest_rtv_format,
+        manifest_sample_count, root_sig_manifest_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     if (library.library != nullptr && library.library->native != nullptr) {
@@ -18816,6 +18867,7 @@ intptr_t CreateGraphicsPipelineStateBody(
     // F29: what a bind of this state marks, and which device's residency it
     // belongs to.
     proxy->pso_cache_digest = state_digest;
+    proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
     // is off, and 0 as well when the description names no shader stages.
@@ -19135,6 +19187,13 @@ intptr_t CreateComputePipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
+            : 0;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -19244,6 +19303,9 @@ intptr_t CreateComputePipelineStateBody(
     // F29: a compute state is marked when a dispatch binds it, but the tracker
     // never names one for eviction, so this is telemetry rather than a candidate.
     proxy->pso_cache_digest = state_digest;
+    // Issue #852: the compute manifest pipeline key folds the same translated
+    // module and root signature digest the handle compute path records.
+    proxy->pso_manifest_key = CacheFold(state_digest, root_sig_manifest_digest);
     proxy->owner_device_handle = obj->owner_device_handle;
     *out = proxy;
     return 0;
@@ -19792,6 +19854,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     // is the contract digest a lift under this signature is keyed by.
     proxy->root_sig_blob_digest = blackwall::HashShaderBytes(
         reinterpret_cast<const uint8_t*>(pBlob), static_cast<size_t>(blobLen));
+    // Issue #852: the pipeline book's root signature digest is the CacheDigest
+    // of the serialized blob, so the manifest pipeline key computed on the COM
+    // path matches the one the handle path records from the same bytes.
+    proxy->root_sig_manifest_digest =
+        CacheDigest(reinterpret_cast<const void*>(pBlob), static_cast<size_t>(blobLen));
     // i311: the serialized bytes are kept so the runtime-coverage twin can be
     // built the first time a state under this signature is refused. A signature
     // every state under it binds whole keeps the plain one everywhere.
@@ -28933,10 +29000,9 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // sample count and the serialized root signature - so a state an earlier
         // run stored is found again, while the handles this session happens to use
         // play no part in it.
-        uint64_t library_digest = CacheFold(vs_tr.translated_hash, ps_tr.translated_hash);
-        library_digest = CacheFold(library_digest, rtv_fmt);
-        library_digest = CacheFold(library_digest, pso_desc.SampleDesc.Count);
-        library_digest = CacheFold(library_digest, rs_it->second->blob_digest);
+        const uint64_t library_digest = GraphicsManifestPipelineKey(
+            vs_tr.translated_hash, ps_tr.translated_hash, rtv_fmt, pso_desc.SampleDesc.Count,
+            rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
         // Stage CORE-E3 (the PR #73 nit): whether the library answered this state.
         // A state it already holds is not stored again, because a store of a state

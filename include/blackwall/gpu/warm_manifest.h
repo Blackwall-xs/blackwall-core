@@ -166,8 +166,11 @@ inline constexpr size_t kMaxHotsetUncoveredHashes = 64;
 
 // The report answers the warm-start question the manifest coverage alone cannot:
 // are the states the last run actually drew with backed by valid blobs? Every
-// drawn hash is looked up against the per-state validity `report` already
-// computed. A hash absent from the manifest is uncovered. The schema is
+// drawn state is looked up against the per-state validity `report` already
+// computed, on either identity the hot set line carries: the draw-time state
+// digest and the manifest pipeline key (issue #852). A state matched on
+// neither identity is absent from the manifest, and one whose two keys differ
+// raises the key-mismatch count. The schema is
 // `blackwall.warm-cache-hotset-coverage/1`.
 struct HotsetCoverageReport {
     static constexpr std::string_view kSchema =
@@ -187,6 +190,11 @@ struct HotsetCoverageReport {
     uint64_t absent_drawn_states = 0;
     uint64_t corrupt_drawn_states = 0;
     uint64_t missing_drawn_states = 0;
+    // Issue #852: drawn states whose line carried both a draw-time digest and
+    // a manifest pipeline key and the two differ. The state is still judged on
+    // both identities, so a state the draw-time digest alone would have
+    // reported absent is covered when its manifest pipeline key is a hit.
+    uint64_t key_mismatch_drawn_states = 0;
     // covered_drawn_states / drawn_states as a percentage, zero when no state
     // was drawn.
     double coverage_pct = 0.0;
@@ -195,8 +203,9 @@ struct HotsetCoverageReport {
 };
 
 // Pure: walks `hotset` against the per-state validity in `report` and answers
-// the drawn coverage. The hot set is a record, not a contract: duplicate
-// hashes collapse and a zero hash is ignored.
+// the drawn coverage, matching each drawn state on its draw-time digest or on
+// its manifest pipeline key. The hot set is a record, not a contract:
+// duplicate hashes collapse and a zero hash is ignored.
 HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report,
                                            const std::vector<HotsetEntry>& hotset);
 

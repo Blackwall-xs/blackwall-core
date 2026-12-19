@@ -20,7 +20,12 @@
 //    state, the uncovered list is bounded and ascending, a damaged or absent
 //    manifest leaves every drawn state uncovered, records are judged by their
 //    best status, and the hot set reader counts unparsed lines without
-//    believing them.
+//    believing them;
+//  * issue #852: a hot set line carrying the additive `manifest <16 hex>`
+//    column beside the draw-time digest is matched on either identity, a state
+//    whose two keys differ raises the key-mismatch count instead of reporting
+//    the state absent, the JSON carries the count, and single-hash lines keep
+//    answering as before with zero mismatches.
 
 #include "sx_check.h"
 
@@ -306,6 +311,7 @@ void FixtureCacheMatchesManifestAndHotsetFloor() {
     SX_REQUIRE(hotset_coverage.absent_drawn_states == 1u);
     SX_REQUIRE(hotset_coverage.corrupt_drawn_states == 0u);
     SX_REQUIRE(hotset_coverage.missing_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.key_mismatch_drawn_states == 0u);
     SX_REQUIRE(hotset_coverage.coverage_pct == 75.0);
     SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 1u);
     SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0xb001ull);
@@ -316,6 +322,7 @@ void FixtureCacheMatchesManifestAndHotsetFloor() {
     SX_REQUIRE(standalone.find("\"drawn_states\": 4") != std::string::npos);
     SX_REQUIRE(standalone.find("\"covered_drawn_states\": 3") != std::string::npos);
     SX_REQUIRE(standalone.find("\"uncovered_drawn_states\": 1") != std::string::npos);
+    SX_REQUIRE(standalone.find("\"key_mismatch_drawn_states\": 0") != std::string::npos);
     SX_REQUIRE(standalone.find("\"coverage_pct\": 75.0") != std::string::npos);
     SX_REQUIRE(standalone.find("\"000000000000b001\"") != std::string::npos);
 
@@ -490,19 +497,114 @@ void HotsetFileReaderCountsUnparsedLines() {
                           "\n"
                           "0000000000001234\n"
                           "0000000000005678 dropped\n"
+                          "0000000000009abc manifest 0000000000001234\n"
+                          "000000000000def0 dropped manifest 0000000000001234\n"
                           "0000000000001234\n"
                           "not-a-hash\n"
-                          "0000000000000000\n"));
+                          "0000000000000000\n"
+                          "0000000000007777 manifest 0000000000000000\n"
+                          "0000000000007777 manifest\n"
+                          "0000000000007777 extra\n"));
     std::vector<HotsetEntry> entries;
     uint64_t unparsed = 0;
     SX_REQUIRE(LoadDrawnHotsetFile(path, &entries, &unparsed));
-    SX_REQUIRE(entries.size() == 2u);
+    SX_REQUIRE(entries.size() == 4u);
     SX_REQUIRE(entries[0].hash == 0x1234ull);
     SX_REQUIRE(!entries[0].dropped_once);
+    SX_REQUIRE(entries[0].manifest_key == 0u);
     SX_REQUIRE(entries[1].hash == 0x5678ull);
     SX_REQUIRE(entries[1].dropped_once);
-    SX_REQUIRE(unparsed == 2u);
+    SX_REQUIRE(entries[1].manifest_key == 0u);
+    SX_REQUIRE(entries[2].hash == 0x9abcull);
+    SX_REQUIRE(!entries[2].dropped_once);
+    SX_REQUIRE(entries[2].manifest_key == 0x1234ull);
+    SX_REQUIRE(entries[3].hash == 0xdef0ull);
+    SX_REQUIRE(entries[3].dropped_once);
+    SX_REQUIRE(entries[3].manifest_key == 0x1234ull);
+    SX_REQUIRE(unparsed == 5u);
     SX_REQUIRE(!LoadDrawnHotsetFile(std::string(), &entries, &unparsed));
+}
+
+// ---------------------------------------------------------------------------
+// Issue #852 - manifest pipeline key beside the draw-time digest
+// ---------------------------------------------------------------------------
+
+void MismatchFixtureMatchesOnManifestKeyAndCountsMismatch() {
+    TempDirectory temp("bw-hotset-mismatch-fixture");
+    MaterializeFixture(temp);
+    const std::filesystem::path root(temp.path());
+    SX_REQUIRE(WriteBytes((root / std::string(kDrawnPipelinesFileName)).string(),
+                          ReadText(FixtureDirectory() / "drawn-pipelines-mismatch.txt")));
+
+    std::vector<HotsetEntry> hotset;
+    uint64_t unparsed = 99;
+    SX_REQUIRE(LoadDrawnHotsetFile(
+        (root / std::string(kDrawnPipelinesFileName)).string(), &hotset, &unparsed));
+    SX_REQUIRE(unparsed == 0u);
+    SX_REQUIRE(hotset.size() == 3u);
+    SX_REQUIRE(hotset[0].hash == 0xc001ull);
+    SX_REQUIRE(!hotset[0].dropped_once);
+    SX_REQUIRE(hotset[0].manifest_key == 0xa001ull);
+    SX_REQUIRE(hotset[1].hash == 0xc002ull);
+    SX_REQUIRE(hotset[1].dropped_once);
+    SX_REQUIRE(hotset[1].manifest_key == 0xa002ull);
+    SX_REQUIRE(hotset[2].hash == 0xa003ull);
+    SX_REQUIRE(hotset[2].manifest_key == 0u);
+
+    const WarmCacheCoverageReport coverage = ComputeWarmCacheCoverage(root.string());
+    SX_REQUIRE(coverage.recorded_states == 4u);
+    SX_REQUIRE(coverage.hit_count == 4u);
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(coverage, hotset);
+    // Every drawn state is covered: two only through their manifest key (their
+    // draw-time digest is absent from the manifest) and one by its own hash.
+    SX_REQUIRE(hotset_coverage.drawn_states == 3u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 3u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.corrupt_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.missing_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.key_mismatch_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.coverage_pct == 100.0);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.empty());
+
+    const std::string json = FormatHotsetCoverageJson(hotset_coverage);
+    SX_REQUIRE(json.find("\"key_mismatch_drawn_states\": 2") != std::string::npos);
+    const std::string extended = FormatWarmCacheCoverageJson(coverage, &hotset_coverage);
+    SX_REQUIRE(extended.find("\"key_mismatch_drawn_states\": 2") != std::string::npos);
+}
+
+void KeyMismatchMatchesOnEitherIdentity() {
+    WarmCacheCoverageReport report;
+    report.recorded_states = 3u;
+    report.states.push_back(WarmCacheStateCoverage{0x1111ull, WarmCacheStateStatus::kHit});
+    report.states.push_back(WarmCacheStateCoverage{0x2222ull, WarmCacheStateStatus::kCorrupt});
+    report.states.push_back(WarmCacheStateCoverage{0x3333ull, WarmCacheStateStatus::kHit});
+    const std::vector<HotsetEntry> hotset = {
+        // Manifest key is a hit, the draw-time digest is absent: covered.
+        HotsetEntry{0x9001ull, false, 0x3333ull},
+        // The draw-time digest is a hit, the manifest key is absent: covered.
+        HotsetEntry{0x1111ull, false, 0x9002ull},
+        // Corrupt draw-time record, hit manifest record: judged by the best.
+        HotsetEntry{0x2222ull, false, 0x3333ull},
+        // Equal keys are one identity and not a mismatch.
+        HotsetEntry{0x3333ull, false, 0x3333ull},
+        // Neither identity is a record: absent, and still a mismatch.
+        HotsetEntry{0x9003ull, false, 0x9004ull},
+        // An old single-hash line: absent, and not a mismatch.
+        HotsetEntry{0x4444ull, false},
+    };
+    const HotsetCoverageReport hotset_coverage = ComputeHotsetCoverage(report, hotset);
+    SX_REQUIRE(hotset_coverage.drawn_states == 6u);
+    SX_REQUIRE(hotset_coverage.covered_drawn_states == 4u);
+    SX_REQUIRE(hotset_coverage.uncovered_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.absent_drawn_states == 2u);
+    SX_REQUIRE(hotset_coverage.corrupt_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.missing_drawn_states == 0u);
+    SX_REQUIRE(hotset_coverage.key_mismatch_drawn_states == 4u);
+    SX_REQUIRE(std::fabs(hotset_coverage.coverage_pct - 66.6666666667) < 1e-6);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes.size() == 2u);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[0] == 0x4444ull);
+    SX_REQUIRE(hotset_coverage.uncovered_hashes[1] == 0x9003ull);
 }
 
 }  // namespace
@@ -521,6 +623,8 @@ int main() {
     UncoveredHashListIsBounded();
     DuplicateRecordsAreJudgedByBestStatus();
     HotsetFileReaderCountsUnparsedLines();
+    MismatchFixtureMatchesOnManifestKeyAndCountsMismatch();
+    KeyMismatchMatchesOnEitherIdentity();
     std::cout << "[test_warm_cache_coverage] all checks passed\n";
     return 0;
 }
