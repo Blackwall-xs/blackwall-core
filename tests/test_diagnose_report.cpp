@@ -11,6 +11,7 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
+#include "blackwall/runtime/crash_classification.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "sx_check.h"
@@ -32,6 +33,11 @@ using blackwall::diagnose::RefusalClass;
 using blackwall::diagnose::SyncObject;
 using blackwall::diagnose::StubHit;
 using blackwall::diag::Json;
+using blackwall::runtime::ClassifyCrashEvidence;
+using blackwall::runtime::CrashClass;
+using blackwall::runtime::CrashClassificationInput;
+using blackwall::runtime::CrashConfidence;
+using blackwall::runtime::CrashRuleTable;
 
 const char* const kRecordedLog =
     "[Blackwall][d3d12_xs] DXIL pass-through policy: BLACKWALL_DXIL_PASSTHROUGH=(unset) vendor=amd -> refuse\n"
@@ -490,6 +496,405 @@ void TestVerdictTimedOutWithFault() {
     SX_REQUIRE(report.verdict.find("at 0x140020040") != std::string::npos);
 }
 
+// Issue #758: the ordered crash classification table. One fixture per rule row
+// names the class and its confidence label, and the ambiguous fixtures answer
+// the first matching row in the documented order.
+void TestCrashClassificationRuleTable() {
+    size_t row_count = 0;
+    const blackwall::runtime::CrashRuleRow* rows = CrashRuleTable(&row_count);
+    SX_REQUIRE(rows != nullptr);
+    SX_REQUIRE(row_count == 12u);
+    // The table order is the documented order: device removed first, clean
+    // exit before the other-fault fallback.
+    SX_REQUIRE(rows[0].crash_class == CrashClass::DeviceRemoved);
+    SX_REQUIRE(rows[0].confidence == CrashConfidence::High);
+    SX_REQUIRE(rows[4].crash_class == CrashClass::OutOfMemory);
+    SX_REQUIRE(rows[5].crash_class == CrashClass::AccessViolation);
+    SX_REQUIRE(rows[7].crash_class == CrashClass::HangOrWatchdog);
+    SX_REQUIRE(rows[9].crash_class == CrashClass::NoBoot);
+    SX_REQUIRE(rows[10].crash_class == CrashClass::CleanExit);
+    SX_REQUIRE(rows[11].crash_class == CrashClass::OtherFault);
+    SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::DeviceRemoved)) ==
+               "device-removed");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashClassName(CrashClass::HangOrWatchdog)) ==
+               "hang-or-watchdog");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashConfidenceName(CrashConfidence::High)) ==
+               "high");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashConfidenceName(CrashConfidence::Medium)) ==
+               "medium");
+    SX_REQUIRE(std::string(blackwall::runtime::CrashConfidenceName(CrashConfidence::Low)) ==
+               "low");
+
+    // Row 1: device removed, high: the flag with a known reason.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "removed";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.matched);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "device-lost flag (reason removed)");
+    }
+    // Row 1: device removed, high: a DXGI removal code.
+    {
+        CrashClassificationInput input;
+        input.exit_code = 0x887A0005u;
+        input.boot_exit_class = "host-fault";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "device-lost code 0x887a0005");
+    }
+    // Row 2: device removed, medium: the flag with an unnamed reason.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "unknown";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+    }
+    // Row 2: device removed, medium: a known reason without the flag.
+    {
+        CrashClassificationInput input;
+        input.device_lost_reason = "hung";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+    }
+    // Row 3: device removed, low: an unknown reason without the flag.
+    {
+        CrashClassificationInput input;
+        input.device_lost_reason = "unknown";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::Low);
+        SX_REQUIRE(result.evidence == "device-lost reason unknown");
+    }
+    // Row 4: out of memory, high: each named code and the commit limit class.
+    {
+        const uint32_t codes[] = {0xC0000017u, 0xC000012Du, 0x8007000Eu};
+        for (uint32_t code : codes) {
+            CrashClassificationInput input;
+            input.boot_exit_class = "guest-fault";
+            input.fault_code = code;
+            const auto result = ClassifyCrashEvidence(input);
+            SX_REQUIRE(result.crash_class == CrashClass::OutOfMemory);
+            SX_REQUIRE(result.confidence == CrashConfidence::High);
+        }
+        CrashClassificationInput input;
+        input.memory_class = "commit-limit";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "memory class commit-limit");
+    }
+    // Row 5: out of memory, medium: the commit-headroom shed.
+    {
+        CrashClassificationInput input;
+        input.memory_class = "commit-headroom";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(result.evidence == "memory class commit-headroom");
+    }
+    // Row 6: access violation, high: the code in the record text.
+    {
+        CrashClassificationInput input;
+        input.record_present = true;
+        input.record_phase = "unhandled";
+        input.record_exception_code = "0xc0000005";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "code 0xc0000005");
+    }
+    // Row 7: access violation, medium: the fault class without a code.
+    {
+        CrashClassificationInput input;
+        input.fault_class = "access-violation";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(result.evidence == "fault class access-violation");
+    }
+    // Row 8: hang or watchdog, high: the stall exit class.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "stall";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "boot class stall");
+    }
+    // Row 9: hang or watchdog, medium: the bounded-boot timeout.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "timeout";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(result.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(result.evidence == "boot class timeout");
+    }
+    // Row 10: no boot, high: the boot never reached the guest.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "boot-error";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::NoBoot);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "boot class boot-error");
+    }
+    // Row 11: clean exit, high: nothing to report.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "clean";
+        input.fault_class = "none";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::CleanExit);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "boot class clean");
+    }
+    // Row 12: other fault, low: a fault code no named class owns, and a record
+    // that carries no code at all.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "guest-fault";
+        input.fault_code = 0xC000001Du;
+        input.fault_class = "illegal-instruction";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::OtherFault);
+        SX_REQUIRE(result.confidence == CrashConfidence::Low);
+        SX_REQUIRE(result.evidence == "boot class guest-fault");
+
+        CrashClassificationInput record_only;
+        record_only.record_present = true;
+        record_only.record_phase = "guest";
+        const auto record_result = ClassifyCrashEvidence(record_only);
+        SX_REQUIRE(record_result.crash_class == CrashClass::OtherFault);
+        SX_REQUIRE(record_result.confidence == CrashConfidence::Low);
+        SX_REQUIRE(record_result.evidence == "record phase guest");
+    }
+    // Nothing at all: no match, class none, low confidence.
+    {
+        const auto result = ClassifyCrashEvidence(CrashClassificationInput{});
+        SX_REQUIRE(!result.matched);
+        SX_REQUIRE(result.crash_class == CrashClass::None);
+        SX_REQUIRE(result.confidence == CrashConfidence::Low);
+    }
+    // First-match precedence: an input that fits the device-removed row and the
+    // access-violation row answers device-removed, the earlier row.
+    {
+        CrashClassificationInput input;
+        input.device_lost = true;
+        input.device_lost_reason = "removed";
+        input.boot_exit_class = "guest-fault";
+        input.fault_code = 0xC0000005u;
+        input.exit_code = 0x887A0005u;
+        input.fault_class = "access-violation";
+        input.record_present = true;
+        input.record_exception_code = "0xc0000005";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+        SX_REQUIRE(result.evidence == "device-lost code 0x887a0005");
+    }
+    // First-match precedence: an access violation in the record beats the stall
+    // exit class, because the access-violation rows sit above the stall row.
+    {
+        CrashClassificationInput input;
+        input.boot_exit_class = "stall";
+        input.record_present = true;
+        input.record_exception_code = "0xc0000005";
+        const auto result = ClassifyCrashEvidence(input);
+        SX_REQUIRE(result.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(result.confidence == CrashConfidence::High);
+    }
+}
+
+// Issue #758: the diagnose report carries the classification under the additive
+// `crash_classification` JSON member and prints the class beside the verdict.
+// A clean run and a malformed record emit nothing new.
+void TestCrashClassificationInDiagnose() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+
+    // Access violation from the log's terminating fault.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = static_cast<int>(0xC0000005u);
+        outcome.wall_ms = 1200;
+        const std::string log =
+            "[Blackwall][av-trace] first-chance 0xC0000005 at 0x140020040 params=2 p0=0x1 "
+            "p1=0x0 rip=0x140020040\n";
+        const DiagnoseReport report =
+            BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::AccessViolation);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"crash_classification\":{\"class\":\"access-violation\","
+                             "\"confidence\":\"high\",\"evidence\":\"code 0xc0000005\"}") !=
+                   std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        const size_t verdict_at = markdown.find("**Verdict.**");
+        const size_t class_at = markdown.find("**Crash class.**");
+        SX_REQUIRE(verdict_at != std::string::npos);
+        SX_REQUIRE(class_at != std::string::npos);
+        SX_REQUIRE(class_at > verdict_at);
+        SX_REQUIRE(markdown.find("**Crash class.** `access-violation` (confidence high): "
+                                 "code 0xc0000005") != std::string::npos);
+        SX_REQUIRE(markdown.find("\n## Ranked findings") > class_at);
+    }
+    // Device removed: a DXGI removal exit code.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = static_cast<int>(0x887A0005u);
+        outcome.wall_ms = 900;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "device-lost code 0x887a0005");
+        SX_REQUIRE(FormatDiagnoseJson(report).find("\"class\":\"device-removed\"") !=
+                   std::string::npos);
+    }
+    // Out of memory: the commit valve at its ceiling names the commit limit.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 1;
+        outcome.wall_ms = 900;
+        const std::string log =
+            "[Blackwall][commit-valve] trim state=over-limit target=4096 planned=4096 deferred=0 "
+            "cache_victims=1 staging_victims=0 shadow_victims=0 commit=1000000 ceiling=1000000\n";
+        const DiagnoseReport report =
+            BuildDiagnoseReport(log, options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "memory class commit-limit");
+        SX_REQUIRE(FormatDiagnoseMarkdown(report).find("`out-of-memory` (confidence high)") !=
+                   std::string::npos);
+    }
+    // Out of memory: an exception code in the crash evidence record.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        ArtifactSummary artifacts;
+        artifacts.crash_evidence =
+            "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+            "\"exception\":{\"code\":\"0xc0000017\",\"name\":\"STATUS_NO_MEMORY\"},"
+            "\"fault\":{\"address_class\":\"unknown\"},\"dump_written\":false,"
+            "\"frames\":[],\"switches\":[]}";
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, artifacts);
+        SX_REQUIRE(report.crash_evidence.present);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::OutOfMemory);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+    }
+    // Hang or watchdog: the frame-stall exit class while the switch is armed.
+    {
+#if defined(_WIN32)
+        _putenv_s("BLACKWALL_FRAME_STALL_MS", "250");
+#else
+        setenv("BLACKWALL_FRAME_STALL_MS", "250", 1);
+#endif
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = blackwall::runtime::kFrameStallExitCode;
+        outcome.wall_ms = 1500;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(report.crash_classification.evidence == "boot class stall");
+#if defined(_WIN32)
+        _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+#else
+        unsetenv("BLACKWALL_FRAME_STALL_MS");
+#endif
+    }
+    // Hang or watchdog, medium: a bounded boot that outlived its timeout.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.timed_out = true;
+        outcome.wall_ms = 120000;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::HangOrWatchdog);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::Medium);
+        SX_REQUIRE(FormatDiagnoseJson(report).find("\"confidence\":\"medium\"") !=
+                   std::string::npos);
+    }
+    // No boot: the boot could not be started.
+    {
+        BootOutcome outcome;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::NoBoot);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::High);
+        SX_REQUIRE(FormatDiagnoseJson(report).find("\"class\":\"no-boot\"") !=
+                   std::string::npos);
+    }
+    // A run with no crash evidence emits nothing new: a clean boot and a
+    // malformed record both leave the JSON and Markdown as they were.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        const DiagnoseReport clean =
+            BuildDiagnoseReport("", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(!clean.crash_classification.matched);
+        const std::string clean_json = FormatDiagnoseJson(clean);
+        const std::string clean_markdown = FormatDiagnoseMarkdown(clean);
+        SX_REQUIRE(clean_json.find("crash_classification") == std::string::npos);
+        SX_REQUIRE(clean_markdown.find("Crash class") == std::string::npos);
+        SX_REQUIRE(clean_markdown.find("exit class") == std::string::npos);
+        Json document;
+        std::string error;
+        SX_REQUIRE(Json::Parse(clean_json, &document, &error));
+        SX_REQUIRE(document.Find("crash_evidence") != nullptr);
+        SX_REQUIRE(document.Find("ranked_findings") != nullptr);
+
+        ArtifactSummary malformed;
+        malformed.crash_evidence = "{not json";
+        const DiagnoseReport bad =
+            BuildDiagnoseReport("", options, outcome, malformed);
+        SX_REQUIRE(!bad.crash_evidence.present);
+        SX_REQUIRE(!bad.crash_classification.matched);
+        SX_REQUIRE(FormatDiagnoseJson(bad) == clean_json);
+        SX_REQUIRE(FormatDiagnoseMarkdown(bad) == clean_markdown);
+
+        // The trap's startup arming notice is not a removal observation: a
+        // clean run with BLACKWALL_D3D_LOST_TRAP armed keeps the pre-#758
+        // JSON and Markdown.
+        const DiagnoseReport armed = BuildDiagnoseReport(
+            "[Blackwall][device-lost] trap installed\n", options, outcome, ArtifactSummary{});
+        SX_REQUIRE(!armed.crash_classification.matched);
+        SX_REQUIRE(FormatDiagnoseJson(armed) == clean_json);
+        SX_REQUIRE(FormatDiagnoseMarkdown(armed) == clean_markdown);
+    }
+    // The trap's removal observation line still classifies the run.
+    {
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        const DiagnoseReport report = BuildDiagnoseReport(
+            "[Blackwall][device-lost] thread 4321: DXGI_ERROR_DEVICE_REMOVED\n", options,
+            outcome, ArtifactSummary{});
+        SX_REQUIRE(report.crash_classification.matched);
+        SX_REQUIRE(report.crash_classification.crash_class == CrashClass::DeviceRemoved);
+        SX_REQUIRE(report.crash_classification.confidence == CrashConfidence::Medium);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -501,5 +906,7 @@ int main() {
     TestCrashEvidenceFolded();
     TestStalledCompileLines();
     TestFrameStallExitCodeClassified();
+    TestCrashClassificationRuleTable();
+    TestCrashClassificationInDiagnose();
     return 0;
 }
