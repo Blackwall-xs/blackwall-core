@@ -480,13 +480,11 @@ std::vector<uint8_t> SideEnteredTailLoopCode(size_t* out_join_offset = nullptr) 
     const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
     a.sopc(kSopcCmpLtU32, 0u, Inline(2));
     const Asm::Branch to_body = a.sopp(kSoppCbranchScc1);
-    const size_t side = a.pc();
     a.sop1(kSop1MovB32, 7u, 0u);
     const Asm::Branch side_to_join = a.sopp(kSoppBranch);
     const size_t body = a.pc();
     a.sopc(kSopcCmpEqU32, 0u, Inline(3));
     const Asm::Branch to_arm_a = a.sopp(kSoppCbranchScc1);
-    const size_t arm_b = a.pc();
     a.sop1(kSop1MovB32, 6u, 0u);
     const Asm::Branch arm_b_to_join = a.sopp(kSoppBranch);
     const size_t arm_a = a.pc();
