@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // `blackwall_frame_log_compare` - the offline comparison of two versioned frame
-// logs (docs/FRAME_LOG.md, issues #529, #568 and #589).
+// logs (docs/FRAME_LOG.md, issues #529, #568, #589, #645 and #757).
 //
 // It reads a baseline log and a candidate log, prints the frame-time median,
 // p95 and p99 of each, the frame-period statistics (mean, p95, p99, 1 percent
-// low, max and hitch count), the bottleneck verdict (#645: the recorded one
+// low, max and hitch count), the optional GPU duration (#757: mean, p95 and max
+// of `gpu_us`, its own delta, never folded into the frame period), the
+// bottleneck verdict (#645: the recorded one
 // when the log carries it, else recomputed from the records), the timed-out
 // frame count, the pacing-miss count and the synthetic timing windows where
 // the candidate's frame time differs from the baseline by more than the

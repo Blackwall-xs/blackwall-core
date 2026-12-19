@@ -81,11 +81,13 @@ std::vector<std::string> SplitTokens(const std::string& line) {
     return tokens;
 }
 
-bool ParseRecordLine(const std::string& line, FrameLogSample* sample, std::string* error) {
+bool ParseRecordLine(const std::string& line, uint32_t version, FrameLogSample* sample,
+                     std::string* error) {
     FrameLogSample parsed{};
     bool seen_frame = false;
     bool seen_cpu = false;
     bool seen_wait = false;
+    bool seen_gpu = false;
     bool seen_mode = false;
     bool seen_target = false;
     bool seen_flags = false;
@@ -117,6 +119,18 @@ bool ParseRecordLine(const std::string& line, FrameLogSample* sample, std::strin
             if (!ParseU64(value, &number)) { if (error) *error = "bad gpu_wait_us"; return false; }
             parsed.gpu_wait_us = number;
             seen_wait = true;
+        } else if (key == "gpu_us") {
+            // The optional GPU execution time is a schema v3 field (issue #757);
+            // a v1 or v2 record that carries it is refused rather than silently
+            // read as an old record.
+            if (version < 3) {
+                if (error) *error = "gpu_us requires schema v3";
+                return false;
+            }
+            if (repeated(seen_gpu)) return false;
+            if (!ParseU64(value, &number)) { if (error) *error = "bad gpu_us"; return false; }
+            parsed.gpu_us = number;
+            seen_gpu = true;
         } else if (key == "pacing_target_us") {
             if (repeated(seen_target)) return false;
             if (!ParseU64(value, &number) || number > UINT32_MAX) {
@@ -167,7 +181,8 @@ bool ParseRecordLine(const std::string& line, FrameLogSample* sample, std::strin
 // One session summary line (schema v2): the `session` keyword, then every
 // summary key once as key=value. A missing, repeated or unknown key, or a
 // number that does not parse, refuses the line.
-bool ParseSessionLine(const std::string& line, FramePeriodStatistics* period, std::string* error) {
+bool ParseSessionLine(const std::string& line, uint32_t version, FramePeriodStatistics* period,
+                      std::string* error) {
     const std::vector<std::string> tokens = SplitTokens(line);
     if (tokens.empty() || tokens[0] != "session") {
         if (error) *error = "bad session summary line";
@@ -182,6 +197,10 @@ bool ParseSessionLine(const std::string& line, FramePeriodStatistics* period, st
     bool seen_max = false;
     bool seen_hitches = false;
     bool seen_threshold = false;
+    bool seen_gpu_frames = false;
+    bool seen_gpu_mean = false;
+    bool seen_gpu_p95 = false;
+    bool seen_gpu_max = false;
     for (size_t i = 1; i < tokens.size(); ++i) {
         const std::string& token = tokens[i];
         const size_t equals = token.find('=');
@@ -245,6 +264,39 @@ bool ParseSessionLine(const std::string& line, FramePeriodStatistics* period, st
             }
             parsed.hitch_threshold_us = number;
             seen_threshold = true;
+        } else if (key == "gpu_frames" || key == "gpu_mean_us" || key == "gpu_p95_us" ||
+                   key == "gpu_max_us") {
+            // The optional GPU block is a schema v3 addition (issue #757). It is
+            // a group of four keys written together when any record carried
+            // `gpu_us`; a v1 or v2 session line cannot carry it.
+            if (version < 3) {
+                if (error) *error = "gpu summary requires schema v3";
+                return false;
+            }
+            if (key == "gpu_frames") {
+                if (repeated(seen_gpu_frames)) return false;
+                if (!ParseU64(value, &number) || number > static_cast<uint64_t>(SIZE_MAX)) {
+                    if (error) *error = "bad gpu_frames";
+                    return false;
+                }
+                parsed.gpu_frames = static_cast<size_t>(number);
+                seen_gpu_frames = true;
+            } else if (key == "gpu_mean_us") {
+                if (repeated(seen_gpu_mean)) return false;
+                if (!ParseU64(value, &number)) { if (error) *error = "bad gpu_mean_us"; return false; }
+                parsed.gpu_mean_us = number;
+                seen_gpu_mean = true;
+            } else if (key == "gpu_p95_us") {
+                if (repeated(seen_gpu_p95)) return false;
+                if (!ParseU64(value, &number)) { if (error) *error = "bad gpu_p95_us"; return false; }
+                parsed.gpu_p95_us = number;
+                seen_gpu_p95 = true;
+            } else {
+                if (repeated(seen_gpu_max)) return false;
+                if (!ParseU64(value, &number)) { if (error) *error = "bad gpu_max_us"; return false; }
+                parsed.gpu_max_us = number;
+                seen_gpu_max = true;
+            }
         } else {
             if (error) *error = "unknown key '" + key + "'";
             return false;
@@ -253,6 +305,15 @@ bool ParseSessionLine(const std::string& line, FramePeriodStatistics* period, st
     if (!seen_frames || !seen_mean || !seen_p95 || !seen_p99 || !seen_low1 || !seen_max ||
         !seen_hitches || !seen_threshold) {
         if (error) *error = "session summary is missing a required key";
+        return false;
+    }
+    const bool any_gpu = seen_gpu_frames || seen_gpu_mean || seen_gpu_p95 || seen_gpu_max;
+    if (any_gpu && !(seen_gpu_frames && seen_gpu_mean && seen_gpu_p95 && seen_gpu_max)) {
+        if (error) *error = "session summary gpu keys must be written together";
+        return false;
+    }
+    if (any_gpu && parsed.gpu_frames == 0) {
+        if (error) *error = "session summary gpu block with no gpu frames";
         return false;
     }
     *period = parsed;
@@ -289,6 +350,21 @@ FramePeriodStatistics SummarizePeriodValues(std::vector<uint64_t>* periods,
     }
     stats.low1_us = tail_sum / static_cast<uint64_t>(tail);
     return stats;
+}
+
+// The optional GPU execution-time summary over the records that carried
+// `gpu_us` (issue #757). Its own series, reported beside the frame period and
+// never folded into it. Mean is rounded down, p95 is the nearest rank, max the
+// largest; zero frames leaves every figure zero.
+void SummarizeGpuValues(std::vector<uint64_t>* gpu, FramePeriodStatistics* stats) {
+    if (gpu->empty()) return;
+    uint64_t sum = 0;
+    for (const uint64_t value : *gpu) sum += value;
+    std::sort(gpu->begin(), gpu->end());
+    stats->gpu_frames = gpu->size();
+    stats->gpu_mean_us = sum / static_cast<uint64_t>(gpu->size());
+    stats->gpu_p95_us = bench::NearestRank(*gpu, 0.95);
+    stats->gpu_max_us = gpu->back();
 }
 
 std::string JsonEscape(const std::string& text) {
@@ -502,7 +578,17 @@ void WritePeriodJson(std::string& out, const char* name, const FramePeriodStatis
            ", \"low1_us\": " + Unsigned(stats.low1_us) +
            ", \"max_us\": " + Unsigned(stats.max_us) +
            ", \"hitches\": " + Unsigned(stats.hitches) +
-           ", \"hitch_threshold_us\": " + Unsigned(stats.hitch_threshold_us) + "}";
+           ", \"hitch_threshold_us\": " + Unsigned(stats.hitch_threshold_us);
+    // Issue #757: the optional GPU block rides inside the same period object,
+    // present only when the log carried gpu_us, so a log without GPU time keeps
+    // the exact shape a pre-#757 reader saw.
+    if (stats.gpu_frames > 0) {
+        out += ", \"gpu_frames\": " + Unsigned(stats.gpu_frames) +
+               ", \"gpu_mean_us\": " + Unsigned(stats.gpu_mean_us) +
+               ", \"gpu_p95_us\": " + Unsigned(stats.gpu_p95_us) +
+               ", \"gpu_max_us\": " + Unsigned(stats.gpu_max_us);
+    }
+    out += "}";
 }
 
 const char* FramePresentModeName(FramePresentMode mode) noexcept {
@@ -942,6 +1028,9 @@ std::string FormatFrameLogSample(const FrameLogSample& sample) {
     std::string line = "frame=" + Unsigned(sample.frame);
     line += " cpu_us=" + Unsigned(sample.cpu_us);
     line += " gpu_wait_us=" + Unsigned(sample.gpu_wait_us);
+    // The optional GPU execution time is written only when the record carries
+    // one, so a log captured with the GPU switch off keeps the v2 line shape.
+    if (sample.gpu_us.has_value()) line += " gpu_us=" + Unsigned(*sample.gpu_us);
     line += " present_mode=" + std::string(FramePresentModeName(sample.present_mode));
     line += " pacing_target_us=" + Unsigned(sample.pacing_target_us);
     line += " flags=" + FlagsText(sample.dropped, sample.timeout);
@@ -1039,7 +1128,7 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
                 if (error) *error = "duplicate session summary";
                 return false;
             }
-            if (!ParseSessionLine(line, &session, error)) return false;
+            if (!ParseSessionLine(line, version, &session, error)) return false;
             seen_session = true;
             continue;
         }
@@ -1052,7 +1141,7 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
             return false;
         }
         FrameLogSample sample{};
-        if (!ParseRecordLine(line, &sample, error)) return false;
+        if (!ParseRecordLine(line, version, &sample, error)) return false;
         // The window merge walks both logs by frame id and assumes they
         // strictly ascend, so a repeated or out-of-order frame is refused here
         // rather than silently misaligning a window later.
@@ -1073,6 +1162,17 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
         if (error) {
             *error = "session summary frames " + std::to_string(session.frames) +
                      " does not match " + std::to_string(parsed.size()) + " records";
+        }
+        return false;
+    }
+    size_t gpu_records = 0;
+    for (const FrameLogSample& sample : parsed) {
+        if (sample.gpu_us.has_value()) ++gpu_records;
+    }
+    if (seen_session && session.gpu_frames != 0 && session.gpu_frames != gpu_records) {
+        if (error) {
+            *error = "session summary gpu_frames " + std::to_string(session.gpu_frames) +
+                     " does not match " + std::to_string(gpu_records) + " gpu_us records";
         }
         return false;
     }
@@ -1190,11 +1290,13 @@ void FrameLogWriter::Finish() {
     if (!file_ || failed_) return;
     std::vector<uint64_t> periods;
     periods.reserve(samples_.size());
+    std::vector<uint64_t> gpu;
     for (const FrameLogSample& sample : samples_) {
         periods.push_back(sample.cpu_us + sample.gpu_wait_us);
+        if (sample.gpu_us.has_value()) gpu.push_back(*sample.gpu_us);
     }
-    const FramePeriodStatistics period =
-        SummarizePeriodValues(&periods, kFrameLogHitchThresholdUs);
+    FramePeriodStatistics period = SummarizePeriodValues(&periods, kFrameLogHitchThresholdUs);
+    SummarizeGpuValues(&gpu, &period);
     const BottleneckVerdict verdict =
         EvaluateBottleneckVerdict(SummarizeBottleneckRun(samples_));
     samples_.clear();
@@ -1279,22 +1381,35 @@ FrameLogStatistics SummarizeFrameLog(const std::vector<FrameLogSample>& samples)
 FramePeriodStatistics SummarizeFramePeriods(const std::vector<FrameLogSample>& samples,
                                             uint64_t hitch_threshold_us) {
     std::vector<uint64_t> periods;
+    std::vector<uint64_t> gpu;
     periods.reserve(samples.size());
     for (const FrameLogSample& sample : samples) {
         periods.push_back(sample.cpu_us + sample.gpu_wait_us);
+        if (sample.gpu_us.has_value()) gpu.push_back(*sample.gpu_us);
     }
-    return SummarizePeriodValues(&periods, hitch_threshold_us);
+    FramePeriodStatistics stats = SummarizePeriodValues(&periods, hitch_threshold_us);
+    SummarizeGpuValues(&gpu, &stats);
+    return stats;
 }
 
 std::string FormatFrameLogSessionSummary(const FramePeriodStatistics& period) {
-    return "session frames=" + Unsigned(period.frames) +
-           " period_mean_us=" + Unsigned(period.mean_us) +
-           " period_p95_us=" + Unsigned(period.p95_us) +
-           " period_p99_us=" + Unsigned(period.p99_us) +
-           " period_low1_us=" + Unsigned(period.low1_us) +
-           " period_max_us=" + Unsigned(period.max_us) +
-           " hitches=" + Unsigned(period.hitches) +
-           " hitch_threshold_us=" + Unsigned(period.hitch_threshold_us);
+    std::string line = "session frames=" + Unsigned(period.frames) +
+                       " period_mean_us=" + Unsigned(period.mean_us) +
+                       " period_p95_us=" + Unsigned(period.p95_us) +
+                       " period_p99_us=" + Unsigned(period.p99_us) +
+                       " period_low1_us=" + Unsigned(period.low1_us) +
+                       " period_max_us=" + Unsigned(period.max_us) +
+                       " hitches=" + Unsigned(period.hitches) +
+                       " hitch_threshold_us=" + Unsigned(period.hitch_threshold_us);
+    // The optional GPU block is written only when records carried gpu_us, so a
+    // log without GPU time keeps the v2 session line.
+    if (period.gpu_frames > 0) {
+        line += " gpu_frames=" + Unsigned(period.gpu_frames) +
+                " gpu_mean_us=" + Unsigned(period.gpu_mean_us) +
+                " gpu_p95_us=" + Unsigned(period.gpu_p95_us) +
+                " gpu_max_us=" + Unsigned(period.gpu_max_us);
+    }
+    return line;
 }
 
 std::vector<FrameLogSessionMismatch> CompareFrameLogSessionMetadata(
@@ -1449,6 +1564,18 @@ std::string FormatFrameLogComparison(const FrameLogComparison& comparison,
     };
     period_line("baseline period", comparison.baseline_period);
     period_line("candidate period", comparison.candidate_period);
+    const auto gpu_line = [&out](const char* name, const FramePeriodStatistics& p) {
+        out += name;
+        out += ": ";
+        if (p.gpu_frames == 0) {
+            out += "not measured (no gpu_us records)\n";
+            return;
+        }
+        out += Unsigned(p.gpu_frames) + " frames, mean " + Unsigned(p.gpu_mean_us) + " us, p95 " +
+               Unsigned(p.gpu_p95_us) + " us, max " + Unsigned(p.gpu_max_us) + " us\n";
+    };
+    gpu_line("baseline gpu", comparison.baseline_period);
+    gpu_line("candidate gpu", comparison.candidate_period);
     const auto verdict_block = [&out](const char* name, const BottleneckVerdict& v) {
         out += name;
         if (!v.present) {
@@ -1500,6 +1627,18 @@ std::string FormatFrameLogComparison(const FrameLogComparison& comparison,
            " us, p99 " + std::to_string(p99_delta) + " us\n";
     out += "period delta: p95 " + std::to_string(period_p95_delta) + " us, 1% low " +
            std::to_string(period_low1_delta) + " us, hitches " + std::to_string(hitch_delta) + "\n";
+    // The GPU duration delta is reported on its own line and only when both
+    // logs measured it; the frame period delta above is untouched by it.
+    if (comparison.baseline_period.gpu_frames > 0 && comparison.candidate_period.gpu_frames > 0) {
+        const int64_t gpu_mean_delta =
+            static_cast<int64_t>(comparison.candidate_period.gpu_mean_us) -
+            static_cast<int64_t>(comparison.baseline_period.gpu_mean_us);
+        const int64_t gpu_p95_delta =
+            static_cast<int64_t>(comparison.candidate_period.gpu_p95_us) -
+            static_cast<int64_t>(comparison.baseline_period.gpu_p95_us);
+        out += "gpu delta: mean " + std::to_string(gpu_mean_delta) + " us, p95 " +
+               std::to_string(gpu_p95_delta) + " us\n";
+    }
     out += "timing windows: " + std::to_string(comparison.windows.size()) + "\n";
     for (const FrameTimingWindow& window : comparison.windows) {
         out += "  frames " + Unsigned(window.first_frame) + "-" + Unsigned(window.last_frame) + " (" +
