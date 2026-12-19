@@ -2218,6 +2218,35 @@ bool TableIndirectionMetadataArmed() {
     return v != nullptr && v[0] == '1' && v[1] == '\0';
 }
 
+// Issue #833: the console sampler-create slot decodes the 27-dword console
+// sampler description instead of answering with the linear-wrap stand-in.
+// Class B, off unless exact 1, read fresh on every consultation: with it off
+// the slot stages the stand-in and no counter moves.
+bool ConsoleSamplerDecodeArmed() {
+    const char* v = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
+    return v != nullptr && v[0] == '1' && v[1] == '\0';
+}
+
+// Issue #833: the most recent console sampler description decoded, for the
+// runtime-coverage static samplers an extended root signature appends. Root
+// signature twins are built on guest threads, so the record is mutex-guarded.
+std::mutex g_console_sampler_mutex;
+bool g_console_sampler_available = false;
+blackwall::gpu::HostSamplerDesc g_console_sampler_decoded{};
+
+void RememberConsoleSamplerDescription(const blackwall::gpu::HostSamplerDesc& desc) {
+    std::lock_guard<std::mutex> lock(g_console_sampler_mutex);
+    g_console_sampler_decoded = desc;
+    g_console_sampler_available = true;
+}
+
+bool RememberedConsoleSamplerDescription(blackwall::gpu::HostSamplerDesc& out) {
+    std::lock_guard<std::mutex> lock(g_console_sampler_mutex);
+    if (!g_console_sampler_available) return false;
+    out = g_console_sampler_decoded;
+    return true;
+}
+
 // The host's own ceiling on a shader-visible heap. A run that knows the
 // adapter's limit publishes it; a run that does not gets the Tier 3 number the
 // mirror is built around. Issue #531: it is read from the process view-heap
@@ -12157,6 +12186,18 @@ void MaybePrintStats(uint64_t frame) {
         blackwall::gdk::FormatContainedHostExceptionStatsField(
             host_exception_fields, sizeof(host_exception_fields),
             g_contained_host_exceptions.load(std::memory_order_relaxed));
+        // Issue #833: the console sampler-create slot counters, printed only
+        // while BLACKWALL_CONSOLE_SAMPLER_DECODE arms the decode, so the line
+        // with the switch off is the one it was.
+        char sampler_slot_fields[112] = {};
+        if (ConsoleSamplerDecodeArmed()) {
+            const blackwall::gpu::ConsoleSamplerSlotCounters sampler_slot =
+                blackwall::gpu::GetConsoleSamplerSlotCounters();
+            std::snprintf(sampler_slot_fields, sizeof(sampler_slot_fields),
+                          "sampler_decoded=%llu sampler_fallback=%llu ",
+                          static_cast<unsigned long long>(sampler_slot.decoded),
+                          static_cast<unsigned long long>(sampler_slot.fallback));
+        }
         // Issue #644: the RDNA 2 driver hazard gate counters, printed only
         // while a gate is armed, so the line with the switch off is the one it
         // was.
@@ -12190,7 +12231,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -12210,7 +12251,7 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      host_exception_fields, stall_fields, mip_residency_fields,
                      residency_policy_fields, shadow_slab_fields, deferred_cmd_fields,
-                     spill_guard_fields, hazard_gate_fields,
+                     spill_guard_fields, hazard_gate_fields, sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -19978,18 +20019,52 @@ void AppendRuntimeCoverageRanges(D3D12_DESCRIPTOR_RANGE_TYPE type, uint32_t spac
     }
 }
 
-// The host signature the console pairing needs: `blob`'s own parameters and
-// static samplers, then one appended table carrying the runtime coverage the
-// console implies. The twin's appended table sits at the guest's own parameter
-// count, which is what `out_table_slot` answers. A blob the host cannot read,
-// a signature with no DWORD budget left for one more table, or a serialize the
-// host refuses, leaves `*out_rs` null: the caller keeps the guest's own
-// signature and the state is built under it exactly as before.
-HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_t bytes,
-                                   ID3D12RootSignature** out_rs, UINT* out_table_slot) {
-    *out_rs = nullptr;
+#if defined(_WIN32)
+// Issue #833: one runtime-coverage static sampler: the decoded console sampler
+// description when one is available, the linear-wrap stand-in otherwise.
+D3D12_STATIC_SAMPLER_DESC CoverageStaticSampler(const blackwall::gpu::HostSamplerDesc* decoded,
+                                                uint32_t reg, uint32_t space) {
+    D3D12_STATIC_SAMPLER_DESC s{};
+    if (decoded != nullptr) {
+        s.Filter = static_cast<D3D12_FILTER>(decoded->filter);
+        s.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded->address_u);
+        s.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded->address_v);
+        s.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded->address_w);
+        s.MipLODBias = decoded->mip_lod_bias;
+        s.MaxAnisotropy = decoded->max_anisotropy;
+        s.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(decoded->comparison_func);
+        s.BorderColor = static_cast<D3D12_STATIC_BORDER_COLOR>(
+            blackwall::gpu::StaticBorderColorOfHostSampler(*decoded));
+        s.MinLOD = decoded->min_lod;
+        s.MaxLOD = decoded->max_lod;
+    } else {
+        s.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        s.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        s.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        s.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
+        s.MaxAnisotropy = 1;
+        s.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+        s.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
+        s.MaxLOD = D3D12_FLOAT32_MAX;
+    }
+    s.ShaderRegister = reg;
+    s.RegisterSpace = space;
+    s.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    return s;
+}
+#endif
+
+// The device-free half of the runtime-coverage twin: builds and serializes the
+// extended root signature for `blob` into `out_blob`, and answers the appended
+// table's slot in `out_table_slot`. A blob the host cannot read, a signature
+// with no DWORD budget left for one more table, or a serialize the host refuses
+// answers a failure and leaves `out_blob` empty.
+HRESULT SerializeExtendedRootSignature(const void* blob, size_t bytes,
+                                       std::vector<uint8_t>* out_blob, UINT* out_table_slot) {
+    if (out_blob == nullptr || out_table_slot == nullptr) return E_INVALIDARG;
+    out_blob->clear();
     *out_table_slot = 0;
-    if (device == nullptr || blob == nullptr || bytes == 0) return E_INVALIDARG;
+    if (blob == nullptr || bytes == 0) return E_INVALIDARG;
     ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
     const HRESULT des_hr = D3D12CreateVersionedRootSignatureDeserializer(
         blob, bytes, __uuidof(ID3D12VersionedRootSignatureDeserializer),
@@ -20161,13 +20236,20 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
     }
     // Sampler coverage takes the static-sampler form, because a sampler range
     // cannot share a descriptor table with the register classes above and the
-    // console model has no sampler heap of its own to bind one from. The
-    // settings are the stand-in the console sampler path itself stages - linear
-    // wrap - since the sampler block the console runtime configures is not
-    // carried in the blob the title serialized. The host caps how many static
-    // samplers one signature may carry at 2032 in total, and the guest's own
-    // count against the same cap, so the coverage's budget is what the cap
-    // leaves them; it stops there, low registers first.
+    // console model has no sampler heap of its own to bind one from. Issue #833:
+    // armed and with a console sampler description already decoded (by the
+    // sampler-create slot or the console sampler write), the coverage samplers
+    // take that description with the static border enum nearest its border
+    // colour; otherwise they keep the linear-wrap stand-in, since the sampler
+    // block the console runtime configures is not in the serialized blob. The
+    // host caps static samplers per signature at 2032, so the coverage's budget
+    // is what the cap leaves the guest's own; it stops there, low registers
+    // first.
+    bool coverage_sampler_decoded = false;
+    blackwall::gpu::HostSamplerDesc coverage_sampler{};
+    if (ConsoleSamplerDecodeArmed()) {
+        coverage_sampler_decoded = RememberedConsoleSamplerDescription(coverage_sampler);
+    }
     uint32_t sampler_budget = src_sampler_count < 2032u ? 2032u - src_sampler_count : 0u;
     for (const uint32_t space : spaces) {
         if (sampler_budget == 0u) break;
@@ -20178,21 +20260,8 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
             for (uint32_t reg = gap.BaseShaderRegister;
                  reg < gap.BaseShaderRegister + gap.NumDescriptors && sampler_budget != 0u;
                  ++reg) {
-                D3D12_STATIC_SAMPLER_DESC stand_in{};
-                stand_in.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-                stand_in.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                stand_in.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                stand_in.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-                stand_in.MipLODBias = 0.0f;
-                stand_in.MaxAnisotropy = 1;
-                stand_in.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-                stand_in.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-                stand_in.MinLOD = 0.0f;
-                stand_in.MaxLOD = D3D12_FLOAT32_MAX;
-                stand_in.ShaderRegister = reg;
-                stand_in.RegisterSpace = space;
-                stand_in.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-                samplers.push_back(stand_in);
+                samplers.push_back(CoverageStaticSampler(
+                    coverage_sampler_decoded ? &coverage_sampler : nullptr, reg, space));
                 --sampler_budget;
             }
         }
@@ -20243,14 +20312,36 @@ HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_
     if (FAILED(ser_hr) || serialized == nullptr) {
         return FAILED(ser_hr) ? ser_hr : E_FAIL;
     }
+    out_blob->assign(static_cast<const uint8_t*>(serialized->GetBufferPointer()),
+                     static_cast<const uint8_t*>(serialized->GetBufferPointer()) +
+                         serialized->GetBufferSize());
+    serialized->Release();
+    *out_table_slot = src_params;
+    return S_OK;
+}
+
+// The host signature the console pairing needs: `blob`'s own parameters and
+// static samplers, then one appended table carrying the runtime coverage the
+// console implies. The twin's appended table sits at the guest's own parameter
+// count, which is what `out_table_slot` answers. A blob the host cannot read,
+// a signature with no DWORD budget left for one more table, or a serialize the
+// host refuses, leaves `*out_rs` null: the caller keeps the guest's own
+// signature and the state is built under it exactly as before.
+HRESULT BuildExtendedRootSignature(ID3D12Device* device, const void* blob, size_t bytes,
+                                   ID3D12RootSignature** out_rs, UINT* out_table_slot) {
+    *out_rs = nullptr;
+    *out_table_slot = 0;
+    if (device == nullptr) return E_INVALIDARG;
+    std::vector<uint8_t> serialized;
+    UINT slot = 0;
+    const HRESULT ser_hr = SerializeExtendedRootSignature(blob, bytes, &serialized, &slot);
+    if (FAILED(ser_hr)) return ser_hr;
     ID3D12RootSignature* twin = nullptr;
     const HRESULT hr = device->CreateRootSignature(
-        0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
-        IID_PPV_ARGS(&twin));
-    serialized->Release();
+        0, serialized.data(), serialized.size(), IID_PPV_ARGS(&twin));
     if (SUCCEEDED(hr) && twin != nullptr) {
         *out_rs = twin;
-        *out_table_slot = src_params;
+        *out_table_slot = slot;
     }
     return hr;
 }
@@ -24489,19 +24580,38 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyUnregisterPagePool(void* /*self*/, uintptr_
 #endif
 }
 
+// Issue #833: the host sampler description a decoded console sampler block
+// becomes, the same conversion the console sampler write has always made.
+#if defined(_WIN32)
+D3D12_SAMPLER_DESC HostSamplerDescToD3d12(const blackwall::gpu::HostSamplerDesc& decoded) {
+    D3D12_SAMPLER_DESC d{};
+    d.Filter = static_cast<D3D12_FILTER>(decoded.filter);
+    d.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_u);
+    d.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_v);
+    d.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_w);
+    d.MipLODBias = decoded.mip_lod_bias;
+    d.MaxAnisotropy = decoded.max_anisotropy;
+    d.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(decoded.comparison_func);
+    for (uint32_t i = 0; i < 4u; ++i) {
+        d.BorderColor[i] = decoded.border_color[i];
+    }
+    d.MinLOD = decoded.min_lod;
+    d.MaxLOD = decoded.max_lod;
+    return d;
+}
+#endif
+
 // Slot 61 (+0x1E8): the console's sampler creation. Title start-up calls the
 // device at vtable +0x1E8 with (device, desc, record, flag) right after it
-// sets up its views, where `record` is the descriptor slot the sampler
-// belongs to and the return value is ignored. An earlier build mapped the
-// desktop CreateStateObject onto this slot, and that shape read the title's
-// description object as a state-object desc and wrote through the record
-// address as an output pointer, faulting the title at start-up. The console
-// sampler description is a 27-dword block whose layout is not decoded yet,
-// so this slot answers with a stand-in linear-wrap sampler in the record and
-// traces the first description words for the decode that replaces it. A
-// record no registered heap owns is refused the way the address-view slot
-// refuses one, and a caller of some other shape is refused, not
-// dereferenced.
+// sets up its views, where `record` is the descriptor slot the sampler belongs
+// to and the return value is ignored. The console sampler description is a
+// 27-dword block: issue #833 decodes it, behind the readable-length check on
+// all 108 bytes and the field guard in PlanConsoleSamplerSlot, while
+// BLACKWALL_CONSOLE_SAMPLER_DECODE is armed; a short, unreadable or out-of-
+// domain block stages the linear-wrap stand-in and moves the fallback counter.
+// With the switch off the slot stages the stand-in exactly as it did. The
+// fourth argument is not interpreted. A record no registered heap owns is
+// refused, and a caller of some other shape is refused, not dereferenced.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     void* self, uintptr_t pDesc, uintptr_t record, uintptr_t /*flag*/) {
 #if defined(_WIN32)
@@ -24510,7 +24620,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     const uint64_t n = g_sampler_x_count.fetch_add(1, std::memory_order_relaxed) + 1;
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateSamplerX(#" << n;
-        if (pDesc >= 0x10000ull) {
+        if (pDesc >= 0x10000ull &&
+            IsReadableHostSpan(reinterpret_cast<const void*>(pDesc), 4u * sizeof(uint32_t))) {
             const uint32_t* w = reinterpret_cast<const uint32_t*>(pDesc);
             std::cerr << ", desc[0..3]=0x" << std::hex << w[0] << "/" << w[1] << "/" << w[2]
                       << "/" << w[3] << std::dec;
@@ -24529,17 +24640,29 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateSamplerX(
     XboxD3D12DescriptorHeapProxy* mirrored_heap = nullptr;
     uint32_t mirrored_slot = 0;
     if (!TranslateMirroredDescriptorHandle(h, &mirrored_heap, &mirrored_slot)) return 0;
-    // The stand-in until the console sampler block is decoded: linear wrap,
-    // the least surprising filter a title's fallback texture path expects.
     D3D12_SAMPLER_DESC desc{};
-    desc.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-    desc.AddressU = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    desc.AddressV = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    desc.AddressW = D3D12_TEXTURE_ADDRESS_MODE_WRAP;
-    desc.MaxAnisotropy = 1;
-    desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    desc.MinLOD = 0.0f;
-    desc.MaxLOD = D3D12_FLOAT32_MAX;
+    if (ConsoleSamplerDecodeArmed()) {
+        // Issue #833: the block is read only when all 108 bytes are committed
+        // readable memory, so a title's short or stale pointer cannot fault the
+        // shim; a block that fails the guard stages the linear-wrap stand-in
+        // and moves the fallback counter.
+        const bool readable = IsReadableHostSpan(
+            reinterpret_cast<const void*>(pDesc), blackwall::gpu::kConsoleSamplerBlockBytes);
+        const blackwall::gpu::ConsoleSamplerSlotPlan plan = blackwall::gpu::PlanConsoleSamplerSlot(
+            readable ? reinterpret_cast<const uint32_t*>(pDesc) : nullptr,
+            readable ? blackwall::gpu::kConsoleSamplerBlockBytes : 0u, false);
+        if (plan.decoded) {
+            blackwall::gpu::AddConsoleSamplerSlotDecoded();
+            RememberConsoleSamplerDescription(plan.desc);
+        } else {
+            blackwall::gpu::AddConsoleSamplerSlotFallback();
+        }
+        desc = HostSamplerDescToD3d12(plan.desc);
+    } else {
+        // The linear-wrap stand-in the slot has always staged: linear min/mag/mip,
+        // wrap on the three axes, anisotropy 1, comparison never.
+        desc = HostSamplerDescToD3d12(blackwall::gpu::ConsoleLinearWrapSampler());
+    }
     obj->pc_device->CreateSampler(&desc, h);
     // Issue #583: a sampler written through the Xbox sampler entry is recorded
     // like the console sampler write, so the side table does not read stale.
@@ -25615,6 +25738,63 @@ extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetLastCacheDescFixedFunction(
     return 0;
 #else
     std::memset(out_state, 0, sizeof(*out_state));
+    return -1;
+#endif
+}
+
+// Issue #833 test harness probe (NOT retail Xbox ABI): the static samplers of
+// the runtime-coverage twin built for a guest root-signature blob under the
+// live BLACKWALL_CONSOLE_SAMPLER_DECODE state and the remembered console sampler
+// description. It serializes the twin exactly as BuildExtendedRootSignature
+// does and reads the samplers back out of the serialized form, so a test can
+// assert the appended static samplers device free. Writes up to `capacity`
+// samplers starting at the first one and answers the twin's total static
+// sampler count, or -1 on a host without D3D12 or a blob the twin refuses.
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetRuntimeCoverageStaticSamplers(
+    const void* guest_blob, size_t guest_bytes,
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER* out_samplers, uint32_t capacity) {
+    if (out_samplers == nullptr || capacity == 0u) return -1;
+#if defined(_WIN32)
+    std::vector<uint8_t> twin;
+    UINT table_slot = 0;
+    if (FAILED(SerializeExtendedRootSignature(guest_blob, guest_bytes, &twin, &table_slot))) {
+        return -1;
+    }
+    ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
+    if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(
+            twin.data(), twin.size(), __uuidof(ID3D12VersionedRootSignatureDeserializer),
+            reinterpret_cast<void**>(&deserializer))) ||
+        deserializer == nullptr) {
+        return -1;
+    }
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc =
+        deserializer->GetUnconvertedRootSignatureDesc();
+    if (desc == nullptr || desc->Version != D3D_ROOT_SIGNATURE_VERSION_1_1) {
+        deserializer->Release();
+        return -1;
+    }
+    const UINT count = desc->Desc_1_1.NumStaticSamplers;
+    for (UINT i = 0; i < count && i < capacity; ++i) {
+        const D3D12_STATIC_SAMPLER_DESC& s = desc->Desc_1_1.pStaticSamplers[i];
+        out_samplers[i].Filter = static_cast<uint32_t>(s.Filter);
+        out_samplers[i].AddressU = static_cast<uint32_t>(s.AddressU);
+        out_samplers[i].AddressV = static_cast<uint32_t>(s.AddressV);
+        out_samplers[i].AddressW = static_cast<uint32_t>(s.AddressW);
+        out_samplers[i].MipLodBias = s.MipLODBias;
+        out_samplers[i].MaxAnisotropy = s.MaxAnisotropy;
+        out_samplers[i].ComparisonFunc = static_cast<uint32_t>(s.ComparisonFunc);
+        out_samplers[i].BorderColor = static_cast<uint32_t>(s.BorderColor);
+        out_samplers[i].MinLod = s.MinLOD;
+        out_samplers[i].MaxLod = s.MaxLOD;
+        out_samplers[i].ShaderRegister = s.ShaderRegister;
+        out_samplers[i].RegisterSpace = s.RegisterSpace;
+        out_samplers[i].ShaderVisibility = static_cast<uint32_t>(s.ShaderVisibility);
+    }
+    deserializer->Release();
+    return static_cast<int32_t>(count);
+#else
+    (void)guest_blob;
+    (void)guest_bytes;
     return -1;
 #endif
 }
@@ -29091,6 +29271,17 @@ int32_t D3D12XboxInspectConsoleSampler(
     return 0;
 }
 
+int32_t D3D12XboxGetConsoleSamplerSlotStats(D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    const blackwall::gpu::ConsoleSamplerSlotCounters counters =
+        blackwall::gpu::GetConsoleSamplerSlotCounters();
+    out_stats->Decoded = counters.decoded;
+    out_stats->Fallback = counters.fallback;
+    return 0;
+}
+
 // What a console view write needs from the caller: the host format resolved
 // for the resource the descriptor names (0 for a typeless buffer view), the
 // dimension of the view, the structure stride of a structured buffer view, and
@@ -29625,19 +29816,11 @@ int32_t D3D12XboxWriteConsoleSampler(
     D3D12_CPU_DESCRIPTOR_HANDLE handle = heap.native->GetCPUDescriptorHandleForHeapStart();
     handle.ptr += static_cast<SIZE_T>(host_entry) * heap.increment;
 
-    D3D12_SAMPLER_DESC d{};
-    d.Filter = static_cast<D3D12_FILTER>(decoded.filter);
-    d.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_u);
-    d.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_v);
-    d.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(decoded.address_w);
-    d.MipLODBias = decoded.mip_lod_bias;
-    d.MaxAnisotropy = decoded.max_anisotropy;
-    d.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(decoded.comparison_func);
-    for (uint32_t i = 0; i < 4u; ++i) {
-        d.BorderColor[i] = decoded.border_color[i];
-    }
-    d.MinLOD = decoded.min_lod;
-    d.MaxLOD = decoded.max_lod;
+    // Issue #833: this console sampler write decodes the same 27-dword block
+    // the sampler-create slot decodes, so its description is recorded for the
+    // runtime-coverage static samplers an extended root signature appends.
+    RememberConsoleSamplerDescription(decoded);
+    const D3D12_SAMPLER_DESC d = HostSamplerDescToD3d12(decoded);
     // A device the Vulkan backend answers has no host D3D12 device behind it, so
     // the D3D12 objects below cannot be made: the call says which case it is
     // instead of reaching through a null backend.

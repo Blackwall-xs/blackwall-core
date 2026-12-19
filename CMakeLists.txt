@@ -2176,6 +2176,11 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+# Issue #857: device-free unit test for the conformance findings baseline,
+# triage and the checked-in finding fixtures. Needs no adapter and no dxil.dll.
+blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
+blackwall_enable_warnings(test_conformance_triage)
+set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
 
 # #346: the software RDNA2 compute reference oracle. The clean-room step
 # executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers
