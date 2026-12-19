@@ -34,6 +34,7 @@
 #include "blackwall/runtime/xmem_alloc_hooks.h"
 #include "blackwall/runtime/safe_mode.h"
 #include "blackwall/runtime/title_profile.h"
+#include "blackwall/runtime/unclean_end_marker.h"
 #include "blackwall/runtime/ecoqos.h"
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/runtime/run_evidence.h"
@@ -197,6 +198,35 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     last_boot_report_ = runtime::MakeBootReport(config_, requested_mode);
     last_boot_report_status_ = Status::Ok();
     g_device_lost_observed.store(false, std::memory_order_release);
+
+    // Issue #759: read the unclean-end marker a previous run may have left in
+    // the documented marker directory. It is reported once in this boot's
+    // report and, when it came from a run that was not already a safe-mode run,
+    // arms this boot's one-time safe-mode retry. With the directory switch
+    // unset nothing is read and the boot is the one it was before.
+    const std::string unclean_end_dir = runtime::UncleanEndDirFromEnvironment();
+    bool arm_safe_mode_retry = false;
+    if (!unclean_end_dir.empty()) {
+        const runtime::UncleanEndMarkerRead stale =
+            runtime::ReadUncleanEndMarker(unclean_end_dir);
+        if (stale.found) {
+            last_boot_report_.unclean_end.marker_found = true;
+            last_boot_report_.unclean_end.boot_id = stale.boot_id;
+            last_boot_report_.unclean_end.started_unix_ms = stale.started_unix_ms;
+            if (stale.valid && !stale.safe_mode) {
+                arm_safe_mode_retry = true;
+                last_boot_report_.unclean_end.safe_mode_retry_armed = true;
+            }
+            std::cout << "[Blackwall][unclean-end] previous run ended abnormally boot_id="
+                      << (stale.valid ? stale.boot_id : std::string("unknown"))
+                      << " started_unix_ms=" << stale.started_unix_ms
+                      << " safe_mode_retry=" << (arm_safe_mode_retry ? "armed" : "skipped");
+            if (!stale.valid) {
+                std::cout << " reason=" << stale.error;
+            }
+            std::cout << std::endl;
+        }
+    }
 
     using BootClock = std::chrono::steady_clock;
     struct StageTimer {
@@ -417,6 +447,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             saved.push_back({"BLACKWALL_TLS_SLOT0_REDIRECT", false, {}});
             saved.push_back({"BLACKWALL_PACKAGE_DRIVE", false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
+            saved.push_back({blackwall::kSafeModeRetryEnvSwitchName, false, {}});
             for (const char* name : blackwall::SafeModeDisabledSwitches()) {
                 saved.push_back({name, false, {}});
             }
@@ -446,6 +477,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     } boot_mode_environment_guard;
     (void)boot_mode_environment_guard;
 
+    // Issue #759: arm the one-time safe-mode retry before the safe-mode state
+    // resolves. The environment guard above restores the flag when the boot
+    // returns, so an arm never leaks into the caller's environment.
+    if (arm_safe_mode_retry) blackwall::PublishSafeModeRetryArm(true);
+
     blackwall::PublishProfileEnvironment(profile);
 
     // Issue #588: resolve the safe-mode switch with the documented precedence
@@ -458,6 +494,32 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (safe_mode) {
         std::fprintf(stdout, "[Blackwall][safe-mode] on disabled=%zu\n",
                      blackwall::SafeModeDisabledSwitches().size());
+    }
+
+    // Issue #759: the retry flag is consumed once the boot has resolved, so one
+    // boot is one retry. The marker written here records the state this run
+    // resolved: a stale marker whose run already ran in safe mode arms no
+    // further retry, and a clean exit deletes it.
+    if (arm_safe_mode_retry) blackwall::PublishSafeModeRetryArm(false);
+    struct UncleanEndGuard {
+        std::string dir;
+        void Clear(const char* why) const {
+            if (dir.empty()) return;
+            const Status clear_status = runtime::ClearUncleanEndMarker(dir);
+            if (!clear_status.ok()) {
+                std::cerr << "[Blackwall][unclean-end] marker not deleted on " << why << ": "
+                          << clear_status.message << "\n";
+            }
+        }
+    } unclean_end_guard;
+    unclean_end_guard.dir = unclean_end_dir;
+    if (!unclean_end_dir.empty()) {
+        const runtime::UncleanEndMarker marker = runtime::MakeUncleanEndMarker(safe_mode);
+        const Status marker_status = runtime::WriteUncleanEndMarker(unclean_end_dir, marker);
+        if (!marker_status.ok()) {
+            std::cerr << "[Blackwall][unclean-end] marker not written: " << marker_status.message
+                      << "\n";
+        }
     }
 
     // Issue #563: resolve the named interactive boot mode. Explicit overrides
@@ -835,6 +897,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                         boot_report_guard.path, last_boot_report_);
                 }
                 publish_evidence_exit_class(kRunEvidenceExitStall);
+                // Issue #759: the watchdog's controlled exit is a clean exit
+                // for the marker, so it deletes it.
+                unclean_end_guard.Clear("stall exit");
                 std::cout.flush();
                 std::cerr.flush();
             });
@@ -965,6 +1030,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
         last_boot_report_.exit_class = runtime::BootExitClass::Clean;
         publish_evidence_exit_class(kRunEvidenceExitClean);
+        unclean_end_guard.Clear("clean exit");
         return Status::Ok();
     }
 
@@ -1060,6 +1126,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
                     boot_report_guard.path, last_boot_report_);
             }
             publish_evidence_exit_class(kRunEvidenceExitStall);
+            // Issue #759: the watchdog's controlled exit is a clean exit for
+            // the marker, so it deletes it, matching the in-process hook.
+            unclean_end_guard.Clear("stall exit");
             std::cout.flush();
             std::cerr.flush();
             // Stop the stalled child with the parent so it does not linger
@@ -1147,6 +1216,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
     last_boot_report_.exit_class = runtime::BootExitClass::Clean;
     publish_evidence_exit_class(kRunEvidenceExitClean);
+    unclean_end_guard.Clear("clean exit");
     return Status::Ok();
 #else
     return Status::Error(StatusCode::NotImplemented, "Guest PE boot currently requires Windows");
