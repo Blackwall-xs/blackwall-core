@@ -349,6 +349,9 @@ void WriteAdapter(JsonWriter& writer, const AdapterMeasurement& adapter) {
     writer.Field("r2_rung", adapter.r2_rung);
     WriteResolution(writer, "output_resolution", adapter.output_resolution);
     writer.Field("cache_mode", adapter.cache_mode);
+    // Where the row's numbers came from, beside the cache mode: `workload` for
+    // a harness run and `frame_log` for a report built from a frame log.
+    writer.Field("source", adapter.source);
     WriteCache(writer, adapter.cache);
     WriteFrameTime(writer, adapter.frame_time);
     WriteFramerate(writer, "rendered", adapter.rendered);

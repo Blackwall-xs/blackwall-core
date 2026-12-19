@@ -77,7 +77,9 @@ std::string PlayabilityRecord(const std::string& input_document) {
         "{\"schema\":\"blackwall.playability.evidence/1\",\"title_id\":\"synthetic-input-evidence\","
         "\"tier\":\"60fps\",\"boot_report\":{\"schema\":\"blackwall.boot-report/1\","
         "\"exit_class\":\"clean\",\"frames_presented\":5,\"device_lost\":false,\"fault\":null},"
-        "\"sustained\":{\"presented_fps\":60.0,\"seconds\":60.0},\"input\":";
+        "\"sustained\":{\"presented_fps\":60.0,\"seconds\":60.0},"
+        "\"pacing\":{\"p95_us\":16500,\"p99_us\":18000,\"hitches\":0,\"frames\":3600,"
+        "\"seconds\":60.0},\"input\":";
     record += input_document;
     record += ",\"audio\":{\"present\":true},"
               "\"memory\":{\"measured\":true,\"peak_commit_bytes\":1000,\"budget_bytes\":2000}}";
