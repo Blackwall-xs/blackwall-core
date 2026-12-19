@@ -2276,6 +2276,23 @@ extern "C" BLACKWALL_XGR_API void __stdcall BlackwallAllocatorWindowRelease(
     ReleaseAllocatorWindow(address);
 }
 
+namespace {
+
+// Issue #843: a failed guest XMemVirtualAlloc is counted once and keeps the
+// host error it reported. The failure line prints on stderr and is never
+// written to a relative file.
+std::atomic<uint64_t> g_xmem_virtual_alloc_failures{0};
+std::atomic<uint32_t> g_xmem_virtual_alloc_last_error{0};
+
+#if defined(_WIN32)
+void RecordXMemVirtualAllocFailure(uint32_t host_error) {
+    g_xmem_virtual_alloc_failures.fetch_add(1, std::memory_order_relaxed);
+    g_xmem_virtual_alloc_last_error.store(host_error, std::memory_order_relaxed);
+}
+#endif
+
+}  // namespace
+
 void* XMemVirtualAlloc(
     void* lpAddress,
     size_t dwSize,
@@ -2413,10 +2430,7 @@ void* XMemVirtualAlloc(
                         flAlloc, flProtect, protect, err);
             std::fputs(line, stderr);
             std::fflush(stderr);
-            if (FILE* f = std::fopen("XMemVirtualAlloc_null.log", "a")) {
-                std::fputs(line, f);
-                std::fclose(f);
-            }
+            RecordXMemVirtualAllocFailure(static_cast<uint32_t>(err));
         }
         return result;
     }
@@ -2447,10 +2461,7 @@ void* XMemVirtualAlloc(
                     protect, last_err);
         std::fputs(line, stderr);
         std::fflush(stderr);
-        if (FILE* f = std::fopen("XMemVirtualAlloc_null.log", "a")) {
-            std::fputs(line, f);
-            std::fclose(f);
-        }
+        RecordXMemVirtualAllocFailure(static_cast<uint32_t>(last_err));
     }
     return nullptr;
 #else
@@ -2459,6 +2470,22 @@ void* XMemVirtualAlloc(
     (void)flProtect;
     return std::calloc(1, dwSize == 0 ? 4096 : dwSize);
 #endif
+}
+
+// Issue #843: the shim statistics path for guest allocation failures. The
+// failure count and the last host error are read from here; the failure is
+// reported on stderr and never written to a file.
+extern "C" BLACKWALL_XGR_API XGameResult BlackwallXMemVirtualAllocStats(
+    XMEM_VIRTUAL_ALLOC_STATS* pOutStats) {
+    if (!pOutStats) {
+        return XGR_E_POINTER;
+    }
+    pOutStats->Failures =
+        g_xmem_virtual_alloc_failures.load(std::memory_order_relaxed);
+    pOutStats->LastHostError =
+        g_xmem_virtual_alloc_last_error.load(std::memory_order_relaxed);
+    pOutStats->Reserved = 0;
+    return XGR_S_OK;
 }
 
 bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
