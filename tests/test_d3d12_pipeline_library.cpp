@@ -57,6 +57,7 @@
 #include "blackwall/gpu/d3d12_xs_abi.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -2305,6 +2306,67 @@ std::vector<uint8_t> ConsoleComputeCode() {
     return code;
 }
 
+// Issue #746: a built compute state recorded in the pipeline book is planned by
+// the offline warm-up: a dry run counts it in entries and unique and translates
+// nothing, and a non-dry run translates its one recorded shader blob into a
+// module dxil.dll accepts.
+int TestComputePipelineBookEntry() {
+    const std::vector<uint8_t> container = ConsoleDxbcWithXdat(5u, 0x60u, ConsoleComputeCode());
+    blackwall::ShaderTranslationResult translated{};
+    const blackwall::Status status = blackwall::TranslateXboxShaderToPc(container, translated);
+    if (!status.ok()) {
+        std::cerr << "[test_d3d12_pipeline_library] the compute container did not translate: "
+                  << status.message << "\n";
+        return 1;
+    }
+    SX_CHECK(translated.pc_bytecode.size() >= 32u);
+    if (!ValidateWithDxil(translated.pc_bytecode, "compute-book")) return 1;
+
+    TempDirectory temp("bw-compute-book");
+    const uint64_t key = 0x7460c0deull;
+    const uint64_t container_digest =
+        blackwall::HashShaderBytes(container.data(), container.size());
+    SX_CHECK(blackwall::gpu::RecordComputePipelineBookEntry(
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
+    // The same state recorded again is not appended twice.
+    SX_CHECK(!blackwall::gpu::RecordComputePipelineBookEntry(
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
+    const std::vector<blackwall::gpu::PipelineBookEntry> book =
+        blackwall::gpu::ReadPipelineBook(
+            temp.child(std::string(blackwall::gpu::kPipelineBookFileName)));
+    SX_CHECK_EQ(book.size(), size_t{1});
+    SX_CHECK(book[0].kind == "compute");
+    SX_CHECK_EQ(book[0].key, key);
+    SX_CHECK(!book[0].cs_blob.empty());
+    SX_CHECK(std::filesystem::exists(std::filesystem::path(temp.path()) / book[0].cs_blob));
+
+    // A dry run plans the compute entry and translates nothing.
+    blackwall::gpu::WarmupOptions dry;
+    dry.book_directory = temp.path();
+    dry.workers = 1;
+    dry.dry_run = true;
+    const blackwall::gpu::WarmupSummary plan = blackwall::gpu::WarmPipelineBook(dry);
+    SX_CHECK_EQ(plan.report.entries, uint64_t{1});
+    SX_CHECK_EQ(plan.report.unique, uint64_t{1});
+    SX_CHECK_EQ(plan.skipped_no_blob, uint64_t{0});
+    SX_CHECK_EQ(plan.shaders_translated, uint64_t{0});
+    SX_CHECK_EQ(plan.report.failed, uint64_t{0});
+
+    // The non-dry run translates the compute blob the entry names.
+    blackwall::gpu::WarmupOptions warm = dry;
+    warm.dry_run = false;
+    const blackwall::gpu::WarmupSummary ran = blackwall::gpu::WarmPipelineBook(warm);
+    SX_CHECK_EQ(ran.report.entries, uint64_t{1});
+    SX_CHECK_EQ(ran.report.unique, uint64_t{1});
+    SX_CHECK_EQ(ran.skipped_no_blob, uint64_t{0});
+    SX_CHECK_EQ(ran.shaders_translated, uint64_t{1});
+    SX_CHECK_EQ(ran.report.failed, uint64_t{0});
+    SX_CHECK_EQ(ran.report.warmed, uint64_t{1});
+    std::cout << "[test_d3d12_pipeline_library] Issue #746: a compute book entry planned and "
+                 "translated by the warm-up, dxil.dll-validated\n";
+    return 0;
+}
+
 // F29: one device compiles a state and writes its own blob, and a second device
 // pointed at the same cache directory asks for the same state again. What proves
 // the blob cache is that the second device's stats report a blob read and the
@@ -3031,6 +3093,9 @@ int main() {
     if (TestPsoResidency() != 0) return 1;
     if (TestPsoCompilerGuard() != 0) return 1;
     if (TestGuestCallExceptionBoundary() != 0) return 1;
+#if defined(_WIN32)
+    if (TestComputePipelineBookEntry() != 0) return 1;
+#endif
     if (note(TestComPipelineStateFromXdat()) != 0) return 1;
     if (note(TestGraphicsStateConsoleRuntimeCoverage()) != 0) return 1;
     if (note(TestLivePipelineLibrary()) != 0) return 1;

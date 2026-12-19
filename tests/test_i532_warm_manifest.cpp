@@ -47,6 +47,7 @@
 
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/warm_manifest.h"
 
 using namespace blackwall::gpu;
@@ -168,6 +169,41 @@ void TheManifestListsOnlyBlackwallArtifacts() {
     SX_REQUIRE(verify.loaded == 6u);
     SX_REQUIRE(verify.mismatched == 0u);
     SX_REQUIRE(verify.skipped == 0u);
+}
+
+// Issue #746: a compute book entry's one shader blob in the compute slot is a
+// manifest artifact and its pipeline record verifies; a compute record naming
+// an unowned blob is skipped like any other.
+void TheManifestCoversComputeBookEntries() {
+    TempDirectory temp("bw-warm-manifest-compute");
+    const std::string root = temp.path();
+    const std::vector<uint8_t> shader = {'c', 'o', 'm', 'p', 'u', 't', 'e'};
+    SX_REQUIRE(RecordComputePipelineBookEntry(
+        root, 0x8100ull, shader, blackwall::HashShaderBytes(shader.data(), shader.size()), 256u, 0x77ull));
+    SX_REQUIRE(BuildWarmManifest(root).ok);
+    const std::string manifest = ReadText(
+        (std::filesystem::path(root) / std::string(kWarmManifestFileName)).string());
+    SX_REQUIRE(manifest.find(" compute ") != std::string::npos);
+    SX_REQUIRE(manifest.find("shader-") != std::string::npos);
+    const WarmManifestVerify verify = VerifyWarmManifest(root);
+    SX_REQUIRE(verify.present);
+    SX_REQUIRE(!verify.damaged);
+    SX_REQUIRE(verify.expected == 2u);  // the shader blob and the pipeline record
+    SX_REQUIRE(verify.loaded == 2u);
+    SX_REQUIRE(verify.mismatched == 0u);
+    SX_REQUIRE(verify.skipped == 0u);
+
+    // A compute record naming a blob Blackwall does not own is skipped.
+    PipelineBookEntry foreign;
+    foreign.key = 0x8200ull;
+    foreign.kind = "compute";
+    foreign.cs_blob = "foreign.txt";
+    SX_REQUIRE(AppendPipelineBook(
+        (std::filesystem::path(root) / std::string(kPipelineBookFileName)).string(), foreign));
+    const WarmManifestBuildResult rebuilt = BuildWarmManifest(root);
+    SX_REQUIRE(rebuilt.ok);
+    SX_REQUIRE(rebuilt.pipelines == 1u);
+    SX_REQUIRE(rebuilt.skipped_entries == 1u);
 }
 
 void VerifyReportsMismatchAndMissingWithoutDeleting() {
@@ -406,6 +442,7 @@ void TheEnvClassificationStaysInSyncWithTheSwitchList() {
 
 int main() {
     TheManifestListsOnlyBlackwallArtifacts();
+    TheManifestCoversComputeBookEntries();
     VerifyReportsMismatchAndMissingWithoutDeleting();
     TheOwnershipGuardRefusesAForeignEntry();
     ADamagedManifestTrustsNothing();

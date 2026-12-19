@@ -490,6 +490,11 @@ struct PipelineBookEntry {
     std::string kind;
     uint64_t vs_digest = 0;
     uint64_t ps_digest = 0;
+    // Issue #746: a compute state records its one translated shader blob in
+    // the compute slot, written as the additive "cs" and "cs_blob" members of
+    // the book line. A graphics record leaves both zero and empty and its line
+    // is unchanged, so an older reader keeps reading every graphics entry.
+    uint64_t cs_digest = 0;
     uint64_t root_signature_digest = 0;
     uint64_t shader_bytes = 0;
     uint32_t rtv_format = 0;
@@ -498,11 +503,27 @@ struct PipelineBookEntry {
     // shader with no recorded blob has an empty name and is not warmed.
     std::string vs_blob;
     std::string ps_blob;
+    std::string cs_blob;
 };
 
 std::string PipelineBookShaderBlobName(uint64_t digest);
 bool AppendPipelineBook(const std::string& path, const PipelineBookEntry& entry);
 std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path);
+
+// Issue #746: records one built compute state in the book at `book_directory`
+// with its one console shader blob written beside it: creates the directory,
+// writes the blob as shader-<digest>.bin, and appends one `kind: compute`
+// entry whose shader sits in the compute slot. One entry is written per
+// distinct state digest per directory in this process, so a state built again
+// is not appended twice. `shader_digest` is the digest `HashShaderBytes`
+// answers for `console_shader`, the identity the book-to-blob check verifies
+// it against. Returns true when an entry was appended, false when the
+// directory is empty or unusable, the digest or shader is empty, the state was
+// already recorded, or a write failed.
+bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
+                                    const std::vector<uint8_t>& console_shader,
+                                    uint64_t shader_digest, uint64_t shader_bytes,
+                                    uint64_t root_signature_digest);
 
 // Keeps the entries whose key belongs to shard `index` of `process_count`, so
 // several processes cover the book once and never the same state twice.
