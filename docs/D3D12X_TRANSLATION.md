@@ -426,7 +426,12 @@ shape, and both title-facing creation paths now accept it.
   keeps the pixel stage empty and builds the state with zero render targets;
   a missing vertex stage still answers `-1`. A state that carries both stages
   runs the pixel lift, the linkage repair, the cache keys and the library entry
-  exactly as before.
+  exactly as before. **Pipeline book:** `RecordGraphicsPipelineInBook` records
+  an absent stage with digest `0` and an empty blob name and writes no file, so
+  a depth-only state carries `"ps":"0000000000000000"` and an empty `ps_blob`
+  instead of a phantom hash or a zero-byte blob; the in-run preload and the
+  offline warm-up translate the vertex stage alone and mark no key bad.
+  Two-stage records keep both digests and both blob files unchanged.
 
 No environment switch is added. The cache-desc path's vertex stage is lifted
 and its emitted DXIL is validated by `dxil.dll` in

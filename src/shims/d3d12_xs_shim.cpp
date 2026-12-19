@@ -5044,7 +5044,11 @@ HRESULT CompileGraphicsPipelineWithPool(ID3D12Device* native_dev,
 
 // Records one built state in the pipeline book, with the console shader blobs it
 // was built from beside it, so the offline warm-up can translate them without
-// the title. A run that named no book writes nothing.
+// the title. A run that named no book writes nothing. A stage the state does not
+// carry (issue #832: a depth-only graphics state has no pixel shader) is recorded
+// with digest 0 and an empty blob name, and names no file, so the book never
+// holds a phantom hash of an empty buffer or a zero-byte blob and both readers
+// skip the absent stage instead of failing the entry.
 void RecordGraphicsPipelineInBook(
     const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& vs_raw,
     const std::vector<uint8_t>& ps_raw, const blackwall::ShaderTranslationResult& vs_tr,
@@ -5070,15 +5074,19 @@ void RecordGraphicsPipelineInBook(
     blackwall::gpu::PipelineBookEntry entry;
     entry.key = digest;
     entry.kind = "graphics";
-    entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
-    entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+    if (!vs_raw.empty()) {
+        entry.vs_digest = blackwall::HashShaderBytes(vs_raw.data(), vs_raw.size());
+        entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
+    }
+    if (!ps_raw.empty()) {
+        entry.ps_digest = blackwall::HashShaderBytes(ps_raw.data(), ps_raw.size());
+        entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
+    }
     entry.root_signature_digest = root_signature_digest;
     entry.shader_bytes =
         static_cast<uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
     entry.rtv_format = rtv_format;
     entry.sample_count = sample_count;
-    entry.vs_blob = write_blob(vs_raw, entry.vs_digest);
-    entry.ps_blob = write_blob(ps_raw, entry.ps_digest);
     blackwall::gpu::AppendPipelineBook(
         (std::filesystem::path(book_directory) /
          std::string(blackwall::gpu::kPipelineBookFileName)).string(),
