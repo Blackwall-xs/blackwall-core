@@ -14,8 +14,11 @@
 // bounded sample buffer and full-length window above 273 presented fps, first
 // present slot run start, unstated budget; a non-zero exit never recorded as
 // `clean` (explicit finish, destructor fallback and runner-published class);
-// the `blackwall run-evidence` CLI exit codes driven in-process; and the built
-// `blackwall_playability_verify` tool run over the writer's own output.
+// the `blackwall run-evidence` CLI exit codes driven in-process; the built
+// `blackwall_playability_verify` tool run over the writer's own output; and
+// issue #836: an absent av-sync.json is an honest audio absence and the
+// run-evidence directory emitter's run manifest and memory documents parse
+// without a path.
 
 #include <algorithm>
 #include <cstdint>
@@ -53,6 +56,13 @@ using blackwall::RunEvidenceWindow;
 using blackwall::RunRunEvidenceCli;
 using blackwall::RunEvidenceSession;
 using blackwall::BuildRunEvidenceRecordFromDirectory;
+using blackwall::PrepareRunEvidenceDirectory;
+using blackwall::RunEvidenceDirectoryPath;
+using blackwall::RunEvidenceMemoryJson;
+using blackwall::RunEvidenceRunManifestJson;
+using blackwall::WriteRunEvidenceMemoryJson;
+using blackwall::WriteRunEvidenceRunManifest;
+using blackwall::kRunEvidenceAudioAbsentReason;
 using blackwall::kRunEvidenceAvSyncFile;
 using blackwall::kRunEvidenceAvSyncSchema;
 using blackwall::kRunEvidenceBootReportFile;
@@ -630,7 +640,6 @@ void TestMissingArtifactNamesFileAndCriterion() {
         {kRunEvidenceRunFile, "evidence_completeness"},
         {kRunEvidenceBootReportFile, "first_frame"},
         {kRunEvidenceFrameLogFile, "sustained_frame_rate"},
-        {kRunEvidenceAvSyncFile, "audio_present"},
         {kRunEvidenceInputFile, "input_present"},
         {kRunEvidenceSaveFile, "save_present"},
         {kRunEvidenceMemoryFile, "memory_headroom"},
@@ -648,6 +657,91 @@ void TestMissingArtifactNamesFileAndCriterion() {
         SX_REQUIRE(Contains(result.error, item.criterion));
         SX_REQUIRE(Contains(result.error, "missing artifact"));
     }
+}
+
+// Issue #836: no boot audio evidence producer exists yet, so the emitter skips
+// av-sync.json with a named reason. The builder accepts its absence as audio
+// absent (the record's audio member states present false, never an invented
+// audio document) and the verifier fails only audio_present naming it.
+void TestAbsentAudioEvidenceIsAudioAbsentNotRefused() {
+    TempDirectory temp("bw-run-evidence-audio-absent");
+    WriteFixture(temp, RunFixture{});
+    std::error_code ec;
+    std::filesystem::remove(temp.file(kRunEvidenceAvSyncFile), ec);
+    SX_REQUIRE(!ec);
+    const RunEvidenceBuildResult result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(result.ok);
+    SX_REQUIRE(Contains(result.record_json, "\"audio\":{\"present\":false}"));
+    const PlayabilityVerdict verdict = VerifyBuilt(result);
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kCriteriaFailed);
+    ExpectOnlyFailure(verdict, PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::EvidenceCompleteness));
+    const auto* row = verdict.Find(PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(row != nullptr && Contains(row->detail, "no audio"));
+    SX_REQUIRE(Contains(verdict.summary, "audio_present"));
+    SX_REQUIRE(std::string(kRunEvidenceAudioAbsentReason) == "no-audio-evidence-document");
+}
+
+// Issue #836: the emitter's run manifest and memory documents. The run manifest
+// carries only the schema and the title id and refuses a path-like id; the
+// memory document states measured false rather than zero-filling, and takes the
+// generic VRAM-band commit ceiling when no budget was stated.
+void TestRunEvidenceDirectoryEmitterDocuments() {
+    TempDirectory temp("bw-run-evidence-dir-emitter");
+    const std::string nested = (std::filesystem::path(temp.path()) / "nested" / "run").string();
+    std::string error = "unset";
+    SX_REQUIRE(PrepareRunEvidenceDirectory(nested, &error));
+    SX_REQUIRE(std::filesystem::is_directory(nested));
+    SX_REQUIRE(error.empty());
+
+    error.clear();
+    const std::string manifest = RunEvidenceRunManifestJson("synthetic-playable-run", &error);
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(manifest == std::string("{\"schema\":\"") + kRunEvidenceDirectorySchema +
+                               "\",\"title_id\":\"synthetic-playable-run\"}");
+    SX_REQUIRE(!Contains(manifest, temp.path()));
+    error.clear();
+    SX_REQUIRE(RunEvidenceRunManifestJson("../leak/title", &error).empty());
+    SX_REQUIRE(Contains(error, "title_id"));
+    error.clear();
+    SX_REQUIRE(WriteRunEvidenceRunManifest(nested, "synthetic-playable-run", &error));
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(ReadFile(std::filesystem::path(nested) / kRunEvidenceRunFile) == manifest + "\n");
+
+    MemoryTelemetry telemetry;
+    telemetry.rss_bytes = 1000;
+    telemetry.peak_rss_bytes = 2000;
+    telemetry.commit_bytes = 500;
+    telemetry.peak_commit_bytes = 4000;
+    telemetry.tracked_gpu_bytes = 300;
+    const std::string measured = RunEvidenceMemoryJson(telemetry, 8000, 0);
+    SX_REQUIRE(Contains(measured, std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+                                          "\",\"measured\":true"));
+    SX_REQUIRE(Contains(measured, "\"peak_commit_bytes\":4000"));
+    SX_REQUIRE(Contains(measured, "\"budget_bytes\":8000"));
+    SX_REQUIRE(Contains(measured, "\"rss_bytes\":1000"));
+    SX_REQUIRE(Contains(measured, "\"peak_rss_bytes\":2000"));
+    SX_REQUIRE(Contains(measured, "\"commit_bytes\":500"));
+    SX_REQUIRE(Contains(measured, "\"tracked_gpu_bytes\":300"));
+    // No stated budget takes the generic policy commit ceiling for the band:
+    // 6to10gib commits up to 6 GiB.
+    const std::string policy_budget =
+        RunEvidenceMemoryJson(telemetry, 0, 6ull * 1024ull * 1024ull * 1024ull);
+    SX_REQUIRE(Contains(policy_budget, "\"budget_bytes\":6442450944"));
+    SX_REQUIRE(Contains(policy_budget, "\"dedicated_video_memory_bytes\":6442450944"));
+    const MemoryTelemetry empty;
+    const std::string unmeasured = RunEvidenceMemoryJson(empty, 8000, 0);
+    SX_REQUIRE(unmeasured == std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+                                     "\",\"measured\":false}");
+    error.clear();
+    SX_REQUIRE(WriteRunEvidenceMemoryJson(nested, telemetry, 8000, 0, &error));
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(ReadFile(std::filesystem::path(nested) / kRunEvidenceMemoryFile) ==
+               measured + "\n");
+    SX_REQUIRE(!Contains(measured, temp.path()));
+    SX_REQUIRE(RunEvidenceDirectoryPath(nested, kRunEvidenceRunFile) ==
+               (std::filesystem::path(nested) / kRunEvidenceRunFile).string());
 }
 
 void TestWrongSchemaTagsAndFieldsRefused() {
@@ -1477,12 +1571,25 @@ void TestCliExitCodes() {
         TempDirectory missing("bw-run-evidence-cli-missing");
         WriteFixture(missing, RunFixture{});
         std::error_code ec;
-        std::filesystem::remove(missing.file(kRunEvidenceAvSyncFile), ec);
+        std::filesystem::remove(missing.file(kRunEvidenceInputFile), ec);
         SX_REQUIRE(!ec);
         SX_REQUIRE(RunCliProcess({missing.path(), "--tier", "60fps", "--out", out_path}, &out,
                                  &err) == 2);
-        SX_REQUIRE(Contains(err, "av-sync.json"));
-        SX_REQUIRE(Contains(err, "audio_present"));
+        SX_REQUIRE(Contains(err, "input.json"));
+        SX_REQUIRE(Contains(err, "input_present"));
+    }
+    {
+        // Issue #836: an absent av-sync.json is audio absence, not a refusal:
+        // the verb accepts the directory and writes the record failing audio.
+        TempDirectory absent_audio("bw-run-evidence-cli-audio-absent");
+        RunFixture fixture;
+        WriteFixture(absent_audio, fixture);
+        std::error_code ec;
+        std::filesystem::remove(absent_audio.file(kRunEvidenceAvSyncFile), ec);
+        SX_REQUIRE(!ec);
+        SX_REQUIRE(RunCliProcess({absent_audio.path(), "--tier", "60fps", "--out", out_path},
+                                 &out, &err) == 0);
+        SX_REQUIRE(Contains(ReadFile(out_path), "\"audio\":{\"present\":false}"));
     }
     {
         TempDirectory wrong_schema("bw-run-evidence-cli-schema");
@@ -1545,6 +1652,8 @@ int main() {
     TestSaveEvidenceAdditiveMembers();
     TestDegradedMemoryOverBudgetAndUnmeasured();
     TestMissingArtifactNamesFileAndCriterion();
+    TestAbsentAudioEvidenceIsAudioAbsentNotRefused();
+    TestRunEvidenceDirectoryEmitterDocuments();
     TestWrongSchemaTagsAndFieldsRefused();
     TestAccumulatorSynthetic60sPassesAt60Fps();
     TestAccumulatorShortRunFailsSustained();
