@@ -459,10 +459,11 @@ int TestVtableSlotTelemetry() {
 
     SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
 
-    // The device's slot 33 (OpenSharedHandleByName) is one the host has no
-    // method for on this proxy. Slot 42 is wired by #145's COM parity, so it is
-    // no longer an unimplemented slot to probe.
-    const intptr_t device_result = GuestSlot<FourArgFn>(guest, 33)(guest, 0, 0, 0);
+    // The device's slot 46 is an intentional probe (the slot map of issue #635
+    // marks it as one): the host has no method there. The private-data trio at
+    // 3 to 5 and the shared-handle trio at 31 to 33 are wired now, and slot 42
+    // is wired by #145's COM parity, so none of those is a slot to probe.
+    const intptr_t device_result = GuestSlot<FourArgFn>(guest, 46)(guest, 0, 0, 0);
     SX_CHECK_EQ(static_cast<int32_t>(device_result), static_cast<int32_t>(0x80004001u));
 
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
@@ -515,7 +516,7 @@ int TestVtableSlotTelemetry() {
         if (entries[i].InterfaceKind == D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) list_entry = &entries[i];
     }
     SX_CHECK(device_entry && queue_entry && list_entry);
-    SX_CHECK_EQ(device_entry->Slot, uint32_t{33});
+    SX_CHECK_EQ(device_entry->Slot, uint32_t{46});
     SX_CHECK_EQ(queue_entry->Slot, uint32_t{21});
     SX_CHECK_EQ(list_entry->Slot, uint32_t{70});
     SX_CHECK_EQ(device_entry->CallCount, uint64_t{1});
@@ -542,7 +543,7 @@ int TestVtableSlotTelemetry() {
     GuestSlot<FourArgFn>(guest, 2)(guest, 0, 0, 0);
     SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
     std::cout << "[test_title_bringup_tdr] the extended device/queue/cmdlist slots answered "
-                 "E_NOTIMPL and the telemetry named slots 33/21/70 with one hit each\n";
+                 "E_NOTIMPL and the telemetry named slots 46/21/70 with one hit each\n";
     return 0;
 }
 

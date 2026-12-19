@@ -935,6 +935,201 @@ void CopySyncedSlotRefusesAPairThatChangedLifeOrGeneration() {
     SX_REQUIRE(third.slots[0].generation == 1u);
 }
 
+// Issue #773: a slot chosen for eviction that was re-asked while resident gets
+// one second-chance promotion to the shard tail instead of being evicted, and
+// a later pass that reaches it without a new ask evicts it as a re-eviction.
+void SecondChancePromotesAReAskedSlotToTheShardTail() {
+    DescriptorMirror mirror(64, 4, 1);
+    uint32_t host_of[4] = {};
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        host_of[slot] = target.host_slot;
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.Stats().host_slots_in_use == 4u);
+
+    // Re-ask console slot 0 while it is resident: its host slot earns the mark.
+    const DescriptorMirror::WriteTarget ask = mirror.BeginWrite(0);
+    SX_REQUIRE(ask.resident);
+    SX_REQUIRE(ask.host_slot == host_of[0]);
+    mirror.CommitWrite(0);
+
+    // The next allocation scans host slots 0, 1, 2 and 3 in turn. Host slot 0 is
+    // re-asked, so it is promoted and skipped; host slot 1 is evicted instead.
+    const DescriptorMirror::WriteTarget fourth = mirror.BeginWrite(4);
+    SX_REQUIRE(fourth.host_slot == host_of[1]);
+    SX_REQUIRE(fourth.recycled);
+    mirror.CommitWrite(4);
+    DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == host_of[0]);  // promoted, not evicted
+    SX_REQUIRE(mirror.HostSlot(1) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(4) == host_of[1]);
+    const std::vector<uint32_t> clears = mirror.TakeClears();
+    SX_REQUIRE(clears.size() == 1u);
+    SX_REQUIRE(clears[0] == host_of[1]);
+
+    // The promoted slot moved to the shard tail: the next two evictions take the
+    // fresh slots 2 and 3 before the promoted slot is reached again.
+    const DescriptorMirror::WriteTarget fifth = mirror.BeginWrite(5);
+    SX_REQUIRE(fifth.host_slot == host_of[2]);
+    mirror.CommitWrite(5);
+    const DescriptorMirror::WriteTarget sixth = mirror.BeginWrite(6);
+    SX_REQUIRE(sixth.host_slot == host_of[3]);
+    mirror.CommitWrite(6);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.evictions == 3u);
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == host_of[0]);
+
+    // The next pass reaches the promoted slot with no new ask: it is evicted and
+    // counted as a re-eviction.
+    const DescriptorMirror::WriteTarget seventh = mirror.BeginWrite(7);
+    SX_REQUIRE(seventh.host_slot == host_of[0]);
+    SX_REQUIRE(seventh.recycled);
+    mirror.CommitWrite(7);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.evictions == 4u);
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.re_evictions == 1u);
+    SX_REQUIRE(stats.pool_exhaustions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(7) == host_of[0]);
+}
+
+// Issue #773: when every candidate of the shard was asked for again, the pass
+// promotes them all and the second pass in the same call evicts one of them.
+void SecondChanceSecondPassEvictsWhenEveryCandidateWasReAsked() {
+    DescriptorMirror mirror(16, 2, 1);
+    uint32_t host_of[2] = {};
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        host_of[slot] = target.host_slot;
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.BeginWrite(0).resident);
+    SX_REQUIRE(mirror.BeginWrite(1).resident);
+
+    const DescriptorMirror::WriteTarget third = mirror.BeginWrite(2);
+    SX_REQUIRE(third.host_slot == host_of[0]);
+    SX_REQUIRE(third.recycled);
+    mirror.CommitWrite(2);
+    DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.second_chance_promotions == 2u);
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(stats.re_evictions == 1u);
+    SX_REQUIRE(stats.pool_exhaustions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(1) == host_of[1]);  // the other promoted slot stays
+
+    // The remaining promoted slot is evicted on the next pass without a re-ask.
+    const DescriptorMirror::WriteTarget fourth = mirror.BeginWrite(3);
+    SX_REQUIRE(fourth.host_slot == host_of[1]);
+    mirror.CommitWrite(3);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.second_chance_promotions == 2u);
+    SX_REQUIRE(stats.evictions == 2u);
+    SX_REQUIRE(stats.re_evictions == 2u);
+    SX_REQUIRE(mirror.HostSlot(1) == kInvalidDescriptorSlot);
+}
+
+// Issue #773: a pinned window is skipped before its second-chance mark is read,
+// so a pinned slot is never promoted, never evicted and the counters stay put.
+void SecondChanceLeavesPinnedSlotsAsBefore() {
+    DescriptorMirror mirror(32, 4, 1);
+    uint32_t host_base = kInvalidDescriptorSlot;
+    SX_REQUIRE(mirror.EnsureWindow(10, 2, host_base));
+    SX_REQUIRE(mirror.HostSlot(10) == host_base);
+    SX_REQUIRE(mirror.HostSlot(11) == host_base + 1u);
+    // Re-ask both pinned slots: a pinned candidate still spends no second chance.
+    SX_REQUIRE(mirror.BeginWrite(10).resident);
+    SX_REQUIRE(mirror.BeginWrite(11).resident);
+    const DescriptorMirror::WriteTarget first_free = mirror.BeginWrite(20);
+    const DescriptorMirror::WriteTarget second_free = mirror.BeginWrite(21);
+    SX_REQUIRE(first_free.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(second_free.host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(20);
+    mirror.CommitWrite(21);
+
+    const DescriptorMirror::WriteTarget evicted = mirror.BeginWrite(22);
+    SX_REQUIRE(evicted.host_slot == first_free.host_slot);
+    SX_REQUIRE(evicted.recycled);
+    mirror.CommitWrite(22);
+    const DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.windows_pinned == 1u);
+    SX_REQUIRE(stats.second_chance_promotions == 0u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(mirror.HostSlot(10) == host_base);
+    SX_REQUIRE(mirror.HostSlot(11) == host_base + 1u);
+    SX_REQUIRE(mirror.HostSlot(20) == kInvalidDescriptorSlot);
+    mirror.ReleaseWindow(10, 2);
+}
+
+// Issue #773: a promotion keeps the twin pair, the slot kind and the resource
+// token of the slot it saves, while the evicted slot keeps the landed recycle
+// clear contract and the next sync still names the promoted slot's pair.
+void SecondChanceKeepsTwinAndSideTableContracts() {
+    DescriptorMirror mirror(64, 8, 1, true);
+    SX_REQUIRE(mirror.twin_slots());  // 4 pairs: read 0..3, twins 4..7
+    uint32_t read_of[4] = {};
+    const uint64_t kToken0 = 0x773000ull + 0u;
+    const uint64_t kToken1 = 0x773000ull + 1u;
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        read_of[slot] = target.read_slot;
+        SX_REQUIRE(target.host_slot == target.read_slot + 4u);
+        mirror.NoteSlotKind(slot, slot == 0 ? DescriptorSlotKind::ShaderResource
+                                            : DescriptorSlotKind::ConstantBuffer);
+        mirror.NoteBinding(slot, slot == 0 ? kToken0 : kToken1, DescriptorUavKind::None);
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.BeginWrite(0).resident);  // re-ask slot 0
+    mirror.CommitWrite(0);
+
+    // Slot 0 is promoted, slot 1 is evicted and its pair goes to console slot 4.
+    const DescriptorMirror::WriteTarget fifth = mirror.BeginWrite(4);
+    SX_REQUIRE(fifth.read_slot == read_of[1]);
+    SX_REQUIRE(fifth.host_slot == read_of[1] + 4u);
+    SX_REQUIRE(fifth.recycled);
+    mirror.CommitWrite(4);
+    const DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(stats.kind_clears >= 1u);
+
+    // The promoted slot keeps its read slot, write twin, kind and token; the
+    // evicted slot's kind is cleared and its token is reported for release.
+    SX_REQUIRE(mirror.HostSlot(0) == read_of[0]);
+    SX_REQUIRE(mirror.TwinSlot(0) == read_of[0] + 4u);
+    SX_REQUIRE(mirror.SlotKind(0) == DescriptorSlotKind::ShaderResource);
+    SX_REQUIRE(mirror.ResourceToken(0) == kToken0);
+    SX_REQUIRE(mirror.HostSlot(1) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.SlotKindForHostSlot(read_of[1]) == DescriptorSlotKind::Unknown);
+    const std::vector<uint64_t> released = mirror.TakeReleasedResources();
+    SX_REQUIRE(released.size() == 1u);
+    SX_REQUIRE(released[0] == kToken1);
+
+    // The promoted slot is still resident on its pair, so the next sync names it.
+    const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+    bool saw_promoted = false;
+    for (const DescriptorMirrorSync& entry : pass.slots) {
+        if (entry.console_slot == 0u) {
+            SX_REQUIRE(entry.read_slot == read_of[0]);
+            SX_REQUIRE(entry.twin_slot == read_of[0] + 4u);
+            saw_promoted = true;
+        }
+    }
+    SX_REQUIRE(saw_promoted);
+}
+
 // A copy with a null callback is refused and nothing is called.
 void CopySyncedSlotRefusesAMissingCallback() {
     DescriptorMirror mirror(64, 4, 1, true);
@@ -1011,6 +1206,10 @@ int main() {
     AnUnarmedMirrorAllocatesNoTwinArraysAndDoesNoSyncWork();
     SyncNeverStoresAStaleGenerationIntoARecycledPair();
     CopySyncedSlotRefusesAPairThatChangedLifeOrGeneration();
+    SecondChancePromotesAReAskedSlotToTheShardTail();
+    SecondChanceSecondPassEvictsWhenEveryCandidateWasReAsked();
+    SecondChanceLeavesPinnedSlotsAsBefore();
+    SecondChanceKeepsTwinAndSideTableContracts();
     CopySyncedSlotRefusesAMissingCallback();
     TheStagingRingWrapsAndCounts();
     std::cout << "[test_d3d12_descriptor_mirror] all checks passed\n";
