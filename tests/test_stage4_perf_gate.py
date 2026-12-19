@@ -62,15 +62,49 @@ def adapter(description, mean_ms, p99_ms):
     }
 
 
-def cache_adapter(description, mode, hits, misses, entries=1, mean_ms=10.0, p99_ms=10.0):
+def cache_kind(hits, misses, entries):
+    return {"hits": hits, "misses": misses, "entries": entries}
+
+
+def cache_adapter(description, mode, hits, misses, entries=1, mean_ms=10.0, p99_ms=10.0,
+                  shader=None, pso=None):
     row = adapter(description, mean_ms, p99_ms)
     if mode is not None:
         row["cache_mode"] = mode
     cache = {"hits": hits, "misses": misses}
     if entries is not None:
         cache["entries"] = entries
+    if shader is not None:
+        cache["shader_cache"] = shader
+    if pso is not None:
+        cache["pso_cache"] = pso
     row["cache"] = cache
     return row
+
+
+def coverage_document(recorded=4, hits=4, misses=0, corrupt=0,
+                      drawn=4, covered=3, uncovered=1, hot_pct=75.0):
+    return {
+        "schema": "blackwall.warm-cache-coverage/1",
+        "recorded_states": recorded,
+        "hit_count": hits,
+        "miss_count": misses,
+        "corrupt_count": corrupt,
+        "blob_bytes": 96,
+        "coverage_pct": (100.0 * hits / recorded) if recorded else 0.0,
+        "missing_or_corrupt": [],
+        "hotset_coverage": {
+            "schema": "blackwall.warm-cache-hotset-coverage/1",
+            "drawn_states": drawn,
+            "covered_drawn_states": covered,
+            "uncovered_drawn_states": uncovered,
+            "absent_drawn_states": uncovered,
+            "corrupt_drawn_states": 0,
+            "missing_drawn_states": 0,
+            "coverage_pct": hot_pct,
+            "uncovered_hashes": [],
+        },
+    }
 
 
 def cache_baseline(warm_hits_floor=1, cold_misses_floor=1,
@@ -152,8 +186,9 @@ class TestStage4PerfGate(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
 
     def run_cli(self, report_path, baseline_path=None, extra=None):
-        args = [sys.executable, os.path.join(TOOLS_DIR, "stage4_perf_gate.py"),
-                "--report", report_path]
+        args = [sys.executable, os.path.join(TOOLS_DIR, "stage4_perf_gate.py")]
+        if report_path is not None:
+            args += ["--report", report_path]
         if baseline_path is not None:
             args += ["--baseline", baseline_path]
         if extra:
@@ -750,6 +785,155 @@ class TestStage4PerfGate(unittest.TestCase):
                 result = self.run_cli(rep, base)
                 self.assertEqual(result.returncode, 0)
                 self.assertIn("PASS", result.stdout)
+
+    # --- Shader and PSO cache sub-objects (issue #841) ---
+
+    def test_warm_report_with_shader_and_pso_cache_subobjects_passes(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "warm", 60, 0,
+                          shader=cache_kind(240, 0, 4), pso=cache_kind(240, 0, 4)),
+        ]))
+        self.assertTrue(passed)
+        self.assertTrue(any("cache.shader_cache:" in line and "status=ok" in line
+                            for line in lines))
+        self.assertTrue(any("cache.pso_cache:" in line and "status=ok" in line
+                            for line in lines))
+
+    def test_cold_report_with_zero_shader_misses_fails(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "cold", 59, 1,
+                          shader=cache_kind(240, 0, 4), pso=cache_kind(236, 4, 4)),
+        ]))
+        self.assertFalse(passed)
+        shader_lines = [line for line in lines if "cache.shader_cache:" in line]
+        self.assertTrue(any("status=FAILED" in line and "cold_misses_floor" in line
+                            for line in shader_lines))
+
+    def test_declared_mode_and_subobject_count_mismatch_fails(self):
+        both = {
+            "shader": cache_kind(1, 9, 4),
+            "pso": cache_kind(236, 4, 4),
+        }
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "warm", 60, 0, **both),
+        ]))
+        self.assertFalse(passed)
+        self.assertTrue(any("cache.shader_cache:" in line and "hits 1 must exceed misses 9" in line
+                            for line in lines))
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "cold", 59, 1,
+                          shader=cache_kind(240, 0, 4), pso=cache_kind(240, 0, 4)),
+        ]))
+        self.assertFalse(passed)
+        self.assertTrue(any("cache.pso_cache:" in line and "cold_misses_floor" in line
+                            for line in lines))
+
+    def test_older_report_without_cache_subobjects_passes(self):
+        passed, lines = self._evaluate_rows(self._report_rows([
+            cache_adapter("WARP", "warm", 60, 0),
+        ]))
+        self.assertTrue(passed)
+        self.assertFalse(any("cache.shader_cache:" in line for line in lines))
+        self.assertFalse(any("cache.pso_cache:" in line for line in lines))
+
+    def test_shipped_baseline_rejects_cold_report_with_zero_shader_misses(self):
+        targets = stage4_perf_gate.load_baseline(stage4_perf_gate.baseline_path())
+        rep = self._report_rows([
+            cache_adapter("WARP", "cold", 59, 1,
+                          shader=cache_kind(240, 0, 4), pso=cache_kind(236, 4, 4)),
+        ])
+        passed, lines = stage4_perf_gate.evaluate(read_json(rep), targets)
+        self.assertFalse(passed)
+        self.assertTrue(any("cache.shader_cache:" in line and "FAILED" in line
+                            for line in lines))
+
+    def test_malformed_cache_subobjects_fail(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        valid = cache_kind(240, 0, 4)
+        cases = {
+            "subobject_not_object": lambda row: row["cache"].__setitem__(
+                "shader_cache", [1, 2]),
+            "missing_entries": lambda row: row["cache"]["shader_cache"].pop("entries"),
+            "missing_hits": lambda row: row["cache"]["pso_cache"].pop("hits"),
+            "negative_misses": lambda row: row["cache"]["shader_cache"].__setitem__(
+                "misses", -1),
+            "string_entries": lambda row: row["cache"]["pso_cache"].__setitem__(
+                "entries", "4"),
+            "bool_hits": lambda row: row["cache"]["shader_cache"].__setitem__("hits", True),
+            "float_misses": lambda row: row["cache"]["pso_cache"].__setitem__("misses", 1.5),
+        }
+        for name, mutate in cases.items():
+            with self.subTest(case=name):
+                row = cache_adapter("WARP", "warm", 60, 0,
+                                    shader=dict(valid), pso=dict(valid))
+                mutate(row)
+                rep = write_json(self.tmp, "report-%s.json" % name, report([row]))
+                with self.assertRaises(stage4_perf_gate.GateError):
+                    stage4_perf_gate.evaluate(read_json(rep),
+                                              stage4_perf_gate.load_baseline(base))
+
+    # --- Warm-cache coverage floor (issue #841) ---
+
+    def test_warm_cache_coverage_meeting_the_hotset_floor_passes(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        targets = stage4_perf_gate.load_baseline(base)
+        passed, lines = stage4_perf_gate.evaluate_warm_cache_coverage(
+            coverage_document(),
+            targets["warm_cache"]["hotset_floor_pct"],
+        )
+        self.assertTrue(passed)
+        self.assertTrue(any("hotset=3/4 (75%)" in line and "status=ok" in line
+                            for line in lines))
+
+    def test_warm_cache_coverage_below_the_hotset_floor_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        targets = stage4_perf_gate.load_baseline(base)
+        passed, lines = stage4_perf_gate.evaluate_warm_cache_coverage(
+            coverage_document(covered=2, uncovered=2, hot_pct=50.0),
+            targets["warm_cache"]["hotset_floor_pct"],
+        )
+        self.assertFalse(passed)
+        self.assertTrue(any("below hotset_floor_pct 75" in line for line in lines))
+
+    def test_warm_cache_coverage_missing_hotset_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        targets = stage4_perf_gate.load_baseline(base)
+        document = coverage_document()
+        del document["hotset_coverage"]
+        passed, lines = stage4_perf_gate.evaluate_warm_cache_coverage(
+            document, targets["warm_cache"]["hotset_floor_pct"])
+        self.assertFalse(passed)
+        self.assertTrue(any("hotset_coverage is missing" in line for line in lines))
+
+    def test_warm_cache_coverage_zero_hits_and_bad_schema_fail(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        targets = stage4_perf_gate.load_baseline(base)
+        passed, _ = stage4_perf_gate.evaluate_warm_cache_coverage(
+            coverage_document(hits=0, misses=4),
+            targets["warm_cache"]["hotset_floor_pct"])
+        self.assertFalse(passed)
+        with self.assertRaises(stage4_perf_gate.GateError):
+            stage4_perf_gate.evaluate_warm_cache_coverage(
+                {"schema": "other/1"}, targets["warm_cache"]["hotset_floor_pct"])
+
+    def test_baseline_warm_cache_hotset_floor_defaults_and_shipped_value(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        targets = stage4_perf_gate.load_baseline(base)
+        self.assertEqual(targets["warm_cache"], {"hotset_floor_pct": 75.0})
+        shipped = stage4_perf_gate.load_baseline(stage4_perf_gate.baseline_path())
+        self.assertEqual(shipped["warm_cache"], {"hotset_floor_pct": 75.0})
+
+    def test_warm_cache_coverage_cli_passes_and_fails(self):
+        base = write_json(self.tmp, "baseline.json", baseline())
+        good = write_json(self.tmp, "coverage-good.json", coverage_document())
+        result = self.run_cli(None, base, ["--coverage-json", good])
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("PASS", result.stdout)
+        failed_path = write_json(self.tmp, "coverage-bad.json",
+                                 coverage_document(covered=2, uncovered=2, hot_pct=50.0))
+        result = self.run_cli(None, base, ["--coverage-json", failed_path])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("FAIL", result.stdout)
 
     # --- Baseline cache floors (issue #656) ---
 

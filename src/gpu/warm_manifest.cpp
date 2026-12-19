@@ -1165,4 +1165,17 @@ std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report) {
     return writer.Take();
 }
 
+const std::vector<SyntheticShaderBlob>& SyntheticShaderBlobSet() {
+    // Issue #841: mirrors tests/fixtures/warm-cache/blobs.txt. The keys are
+    // synthetic identities and the bytes are generic fixture text; no binary
+    // and no title data.
+    static const std::vector<SyntheticShaderBlob> kBlobs = {
+        {0x000000000000a001ull, "shader-000000000000a001.bin", "blackwall-fixture-blob-a"},
+        {0x000000000000a002ull, "shader-000000000000a002.bin", "blackwall-fixture-blob-b"},
+        {0x000000000000a003ull, "shader-000000000000a003.bin", "blackwall-fixture-blob-c"},
+        {0x000000000000a004ull, "shader-000000000000a004.bin", "blackwall-fixture-blob-d"},
+    };
+    return kBlobs;
+}
+
 }  // namespace blackwall::gpu

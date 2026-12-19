@@ -8,7 +8,7 @@
     "ram_class": "8 GiB",
     "adapter": "Microsoft Basic Render Driver (WARP)"
   },
-  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver, 2 vCPU, 8 GiB): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter; translation cache counts derive from the harness frame loop (--frames 60 --warmup 4): warm hits 60-60, misses 0-0, entries 1-1; cold hits 59-59, misses 1-1, entries 1-1, and the local run over the same flags matched both; the cache floors warm_hits_floor 1 and cold_misses_floor 1 reject a warm report with zero hits and a cold report with zero misses without pinning the recorded frame count; the memory_bands table is the five-band memory policy fixture of issue #755 (under-4gib to 16gib-plus, the same RSS, commit and tracked GPU ceilings include/blackwall/gpu/coherence.h sets): the gate compares the report's stage4 memory_budget block and the three memory and copy metric rows of a band-selected budget tier against it, and fails a report whose memory band status is fail while targets_met is still true",
+  "source": "measured windows-latest WARP spread (Microsoft Basic Render Driver, 2 vCPU, 8 GiB): frame_time_mean_ms 18.923-35.4 ms, frame_time_p99_ms 24.912-68.8 ms; targets 27.0 ms / 45.0 ms with 50% / 75% tolerance cover normal CI VM jitter; translation cache counts derive from the harness frame loop (--frames 60 --warmup 4): warm hits 60-60, misses 0-0, entries 1-1; cold hits 59-59, misses 1-1, entries 1-1, and the local run over the same flags matched both; the cache floors warm_hits_floor 1 and cold_misses_floor 1 reject a warm report with zero hits and a cold report with zero misses without pinning the recorded frame count; the additive shader_cache and pso_cache sub-objects use the same floors over the four-blob synthetic shader set (--frames 60 --warmup 4): warm hits 240, misses 0, entries 4 each; cold hits 236, misses 4, entries 4 each, and the CI warm-cache coverage step checks the synthetic pipeline book fixture with hot set coverage 3/4 = 75% against the hotset_floor_pct 75 floor; the memory_bands table is the five-band memory policy fixture of issue #755 (under-4gib to 16gib-plus, the same RSS, commit and tracked GPU ceilings include/blackwall/gpu/coherence.h sets): the gate compares the report's stage4 memory_budget block and the three memory and copy metric rows of a band-selected budget tier against it, and fails a report whose memory band status is fail while targets_met is still true",
   "memory_bands": {
     "under-4gib": {
       "rss_limit_bytes": 2147483648,
@@ -45,6 +45,9 @@
       "warm_hits_floor": 1,
       "cold_misses_floor": 1
     }
+  },
+  "warm_cache": {
+    "hotset_floor_pct": 75.0
   },
   "metrics": {
     "frame_time_mean_ms": {
