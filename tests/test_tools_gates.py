@@ -1504,6 +1504,154 @@ class TestSanitizerCiLane(unittest.TestCase):
         self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
 
 
+class TestHardwareGpuStage4Lane(unittest.TestCase):
+    """Issue #743: the Stage 4 benchmark on the manual hardware GPU lane."""
+
+    WORKFLOW = ".github/workflows/ci.yml"
+    REPORT = "stage4-hw-30fps.json"
+    FRAME_LOG = "stage4-hw-frame-log.log"
+    DOCTOR = "live-gpu-adapter.json"
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    @staticmethod
+    def _doc(rel):
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    @staticmethod
+    def _step_block(block, name):
+        marker = "      - name: " + name
+        start = block.index(marker)
+        end = block.find("\n      - ", start + 1)
+        if end == -1:
+            end = len(block)
+        return block[start:end]
+
+    def test_lane_builds_and_runs_the_stage4_benchmark_with_the_required_flags(self):
+        block = self._workflow_block("live-gpu-windows")
+        self.assertIn("runs-on: [self-hosted, windows, x64, gpu]", block)
+        for needle in (
+            "--target blackwall blackwall_bench default_boot_probe",
+            "./build/blackwall.exe --doctor --json > " + self.DOCTOR,
+            "--present-swapchain",
+            "--budget-tier 30fps",
+            "--require-targets",
+            "--json " + self.REPORT,
+            "set -o pipefail",
+        ):
+            self.assertIn(needle, block)
+        bench_at = block.index("--present-swapchain")
+        build_at = block.index("--target blackwall blackwall_bench")
+        self.assertLess(build_at, bench_at)
+
+    def test_lane_arms_the_frame_log_and_writes_the_log_file(self):
+        block = self._workflow_block("live-gpu-windows")
+        for needle in (
+            'BLACKWALL_FRAME_LOG: "1"',
+            "BLACKWALL_FRAME_LOG_PATH: " + self.FRAME_LOG,
+            "boot ./build/packages/default_boot_probe --gpu --frames 120",
+            "test -s " + self.FRAME_LOG,
+        ):
+            self.assertIn(needle, block)
+
+    def test_lane_runs_the_perf_gate_report_only_and_uploads_the_three_artifacts(self):
+        block = self._workflow_block("live-gpu-windows")
+        for needle in (
+            "python tools/stage4_perf_gate.py",
+            "--report " + self.REPORT,
+            "--baseline tools/stage4_baseline.json",
+            "--expect-budget-tier 30fps",
+            "--report-only",
+            "--json-summary stage4-hw-gate-summary.json",
+        ):
+            self.assertIn(needle, block)
+        upload = block[block.index("Keep the Windows GPU evidence"):]
+        self.assertIn("if: always()", upload)
+        self.assertIn("name: live-gpu-windows-evidence", upload)
+        for artifact in (self.REPORT, self.FRAME_LOG, self.DOCTOR):
+            self.assertIn(artifact, upload.split("if-no-files-found")[0])
+
+    def test_evidence_steps_run_always_after_a_failed_gpu_or_bench_step(self):
+        """Round 1 review of PR #886: a failed gpu CTest or bench must not skip
+        the report and frame log. The evidence steps carry if: always() while
+        their own failure still fails the job (no continue-on-error)."""
+        block = self._workflow_block("live-gpu-windows")
+        steps = (
+            "Run the Stage 4 benchmark with the swapchain at the 30 fps tier",
+            "Boot the probe on the hardware adapter with the frame log armed",
+            "Report the Stage 4 performance gate for the hardware report",
+            "Keep the Windows GPU evidence",
+        )
+        positions = []
+        for name in steps:
+            step = self._step_block(block, name)
+            self.assertIn("        if: always()", step)
+            positions.append(block.index("      - name: " + name))
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("continue-on-error", block)
+        upload = self._step_block(block, "Keep the Windows GPU evidence")
+        self.assertIn("name: live-gpu-windows-evidence", upload)
+        for artifact in (self.REPORT, self.FRAME_LOG, self.DOCTOR):
+            self.assertIn(artifact, upload.split("if-no-files-found")[0])
+
+    def test_lane_baseline_keeps_the_warp_row_unchanged(self):
+        with open(os.path.join(REPO_ROOT, "tools", "stage4_baseline.json"),
+                  "r", encoding="utf-8") as handle:
+            shipped = json.load(handle)
+        self.assertEqual(len(shipped["host_classes"]), 1)
+        row = shipped["host_classes"][0]
+        self.assertEqual(row["name"], "windows-latest / Microsoft Basic Render Driver")
+        self.assertEqual(row["adapter_pattern"], "Microsoft Basic Render Driver*")
+        self.assertEqual(row["metrics"]["frame_time_mean_ms"]["target"], 27.0)
+        self.assertEqual(row["metrics"]["frame_time_p99_ms"]["target"], 45.0)
+
+    def test_docs_describe_the_lane_the_labels_and_the_report_only_state(self):
+        bench = self._doc("docs/BENCHMARKS.md")
+        for needle in (
+            "live-gpu-windows",
+            "[self-hosted, windows, x64, gpu]",
+            "--present-swapchain",
+            "--budget-tier 30fps",
+            "--require-targets",
+            "--report-only",
+            "REPORT-ONLY",
+            self.REPORT,
+            self.FRAME_LOG,
+            "#743",
+        ):
+            self.assertIn(needle, bench)
+        testing = self._doc("docs/TESTING.md")
+        for needle in (
+            "live-gpu-windows",
+            "self-hosted",
+            "windows",
+            "x64",
+            "gpu",
+            "--present-swapchain",
+            "--budget-tier 30fps",
+            "--require-targets",
+            "--report-only",
+            "report-only",
+            self.REPORT,
+            self.FRAME_LOG,
+            "#743",
+        ):
+            self.assertIn(needle, testing)
+        self.assertIn("Issue #743", self._doc("docs/AAA_READINESS.md"))
+
+
 class TestPreflightDoctor(unittest.TestCase):
     def test_instantiation(self):
         doctor = preflight_doctor.PreflightDoctor()

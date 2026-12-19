@@ -582,4 +582,22 @@ are real-time condition-variable waits against the injected clock, so offset
 delivery is bounded by host timer resolution; a vblank hook that never returns
 leaves its waiter thread parked and detached until the pacer dies; and no shader
 stage is touched, so `dxil.dll` validation is unchanged.
+
+## Hardware GPU lane: Stage 4 benchmark and the armed probe frame log (issue #743)
+
+The manual `live-gpu-windows` lane (runner labels `self-hosted`, `windows`,
+`x64`, `gpu`) runs the Stage 4 benchmark on the hardware adapter with
+`blackwall_bench.exe --present-swapchain --budget-tier 30fps --require-targets
+--json stage4-hw-30fps.json`. The frame log writer lives in the runner's
+present path rather than in `blackwall_bench`, so the lane arms the frame log
+on the synthetic probe boot on the hardware adapter instead:
+`blackwall.exe boot ./build/packages/default_boot_probe --gpu --frames 120`
+with `BLACKWALL_FRAME_LOG=1` and `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`,
+then checks the file is non-empty. The frame log, the Stage 4 report and the
+doctor JSON are uploaded as the `live-gpu-windows-evidence` artifact with
+`if: always()`. The armed probe boot step carries `if: always()` as well, so
+the frame log is produced even when the gpu CTest or the benchmark failed.
+The performance gate runs with `--report-only` until a hardware
+host-class baseline is recorded, and its log states so
+(`stage4-perf-gate: REPORT-ONLY`).
 <!-- BLACKWALL_NOTES_END frame-log/entries -->
