@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <system_error>
+#include <vector>
 
 #include "blackwall/core/atomic_write.h"
 #include "blackwall/runtime/save_evidence.h"
@@ -433,7 +434,17 @@ struct RecordedBlob {
     uint64_t session;
     uint64_t bytes;
     uint64_t content_hash;
+    uint64_t sequence;
     uint32_t used;
+};
+
+// One line of the ledger beside the save root: the redacted entry id, the
+// content hash, the byte count and the event sequence of one committed blob.
+struct LedgerEntry {
+    uint64_t entry_id;
+    uint64_t content_hash;
+    uint64_t bytes;
+    uint64_t sequence;
 };
 
 // One page every module of the process maps, keyed by the process id, so the
@@ -448,9 +459,12 @@ struct SharedSaveEvidence {
     uint64_t write_count;
     uint64_t readback_count;
     uint64_t bytes_written;
+    uint64_t ledger_ignored;
     uint32_t present;
     uint32_t readback_ok;
     uint32_t restart_ok;
+    uint32_t restart_cross_process;
+    uint32_t ledger_loaded;
     uint32_t next_slot;
     char key[24];
     RecordedBlob blobs[kSaveEvidenceBlobSlots];
@@ -462,13 +476,16 @@ void ResetPage(SharedSaveEvidence& page) {
     page.write_count = 0;
     page.readback_count = 0;
     page.bytes_written = 0;
+    page.ledger_ignored = 0;
     page.present = 0;
     page.readback_ok = 0;
     page.restart_ok = 0;
+    page.restart_cross_process = 0;
+    page.ledger_loaded = 0;
     page.next_slot = 0;
     page.key[0] = '\0';
     for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
-        page.blobs[i] = RecordedBlob{0, 0, 0, 0, 0};
+        page.blobs[i] = RecordedBlob{};
     }
 }
 
@@ -555,6 +572,274 @@ uint64_t BlobEntryId(uint64_t root, const std::string& container, const std::str
     return hash;
 }
 
+// Issue #835: the ledger file sits beside the save root marker, the save root
+// path with kSaveLedgerFileSuffix appended. Trailing separators are dropped so
+// the file never lands inside a save root.
+std::string LedgerPathForRoot(const std::string& root_path) {
+    if (root_path.empty()) {
+        return std::string();
+    }
+    std::string base = root_path;
+    while (base.size() > 1 && (base.back() == '/' || base.back() == '\\') &&
+           !(base.size() == 3 && base[1] == ':')) {
+        base.pop_back();
+    }
+    if (base.empty()) {
+        return std::string();
+    }
+    base += kSaveLedgerFileSuffix;
+    return base;
+}
+
+// Inserts or updates one slot of the bounded table. A commit (replace_existing
+// true) always writes its own session; a ledger load (false) never overwrites
+// an entry this process already committed, so a same-process provider reopen
+// keeps the process-scope verdict. A loaded entry carries session 0, the
+// marker of an earlier process.
+void StoreBlobLocked(SharedSaveEvidence& page, uint64_t entry_id, uint64_t session,
+                     uint64_t bytes, uint64_t hash, uint64_t sequence,
+                     bool replace_existing) {
+    uint32_t slot_index = kSaveEvidenceBlobSlots;
+    for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
+        if (page.blobs[i].used != 0 && page.blobs[i].entry_id == entry_id) {
+            if (!replace_existing && page.blobs[i].session != 0) {
+                return;
+            }
+            slot_index = i;
+            break;
+        }
+    }
+    if (slot_index == kSaveEvidenceBlobSlots) {
+        slot_index = page.next_slot % kSaveEvidenceBlobSlots;
+        page.next_slot = (slot_index + 1u) % kSaveEvidenceBlobSlots;
+    }
+    RecordedBlob& slot = page.blobs[slot_index];
+    slot.entry_id = entry_id;
+    slot.session = session;
+    slot.bytes = bytes;
+    slot.content_hash = hash;
+    slot.sequence = sequence;
+    slot.used = 1;
+}
+
+bool ParseHex64(const std::string& token, uint64_t* out) {
+    if (token.size() != 16 || out == nullptr) {
+        return false;
+    }
+    uint64_t value = 0;
+    for (char ch : token) {
+        uint64_t digit = 0;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<uint64_t>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            digit = static_cast<uint64_t>(ch - 'a') + 10u;
+        } else if (ch >= 'A' && ch <= 'F') {
+            digit = static_cast<uint64_t>(ch - 'A') + 10u;
+        } else {
+            return false;
+        }
+        value = (value << 4) | digit;
+    }
+    *out = value;
+    return true;
+}
+
+bool ParseDecimal64(const std::string& token, uint64_t* out) {
+    if (token.empty() || out == nullptr) {
+        return false;
+    }
+    uint64_t value = 0;
+    for (char ch : token) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        const uint64_t digit = static_cast<uint64_t>(ch - '0');
+        if (value > (UINT64_MAX - digit) / 10u) {
+            return false;
+        }
+        value = value * 10u + digit;
+    }
+    *out = value;
+    return true;
+}
+
+bool ParseLedgerLine(const std::string& line, LedgerEntry* entry) {
+    std::string tokens[4];
+    size_t count = 0;
+    size_t start = 0;
+    while (start <= line.size()) {
+        const size_t space = line.find(' ', start);
+        const std::string token =
+            (space == std::string::npos) ? line.substr(start) : line.substr(start, space - start);
+        if (count >= 4 || token.empty()) {
+            return false;
+        }
+        tokens[count++] = token;
+        if (space == std::string::npos) {
+            break;
+        }
+        start = space + 1;
+    }
+    if (count != 4) {
+        return false;
+    }
+    return ParseHex64(tokens[0], &entry->entry_id) &&
+           ParseHex64(tokens[1], &entry->content_hash) &&
+           ParseDecimal64(tokens[2], &entry->bytes) &&
+           ParseDecimal64(tokens[3], &entry->sequence);
+}
+
+// A ledger with a wrong or missing header is ignored whole and counted once;
+// a malformed or truncated line is ignored and counted on its own, so the
+// complete lines before it stay usable.
+void ParseLedgerText(const std::string& text, std::vector<LedgerEntry>* entries,
+                     uint64_t* ignored) {
+    size_t pos = 0;
+    bool first_line = true;
+    while (pos <= text.size()) {
+        const size_t newline = text.find('\n', pos);
+        std::string line = (newline == std::string::npos) ? text.substr(pos)
+                                                          : text.substr(pos, newline - pos);
+        pos = (newline == std::string::npos) ? text.size() + 1 : newline + 1;
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
+        if (first_line) {
+            first_line = false;
+            if (line != kSaveLedgerHeader) {
+                *ignored += 1;
+                return;
+            }
+            continue;
+        }
+        if (line.empty()) {
+            continue;
+        }
+        LedgerEntry entry{};
+        if (!ParseLedgerLine(line, &entry)) {
+            *ignored += 1;
+            continue;
+        }
+        entries->push_back(entry);
+    }
+}
+
+constexpr uint64_t kSaveLedgerMaxBytes = 8u * 1024u;
+
+void ReadLedgerFile(const std::string& ledger_path, std::vector<LedgerEntry>* entries,
+                    uint64_t* ignored) {
+    const fs::path path(ledger_path);
+    std::error_code ec;
+    const bool exists = fs::exists(path, ec);
+    if (ec) {
+        *ignored += 1;
+        return;
+    }
+    if (!exists) {
+        return;
+    }
+    const std::uintmax_t size = fs::file_size(path, ec);
+    if (ec || size > kSaveLedgerMaxBytes) {
+        *ignored += 1;
+        return;
+    }
+    std::FILE* file = nullptr;
+#if defined(_WIN32)
+    if (_wfopen_s(&file, path.wstring().c_str(), L"rb") != 0) {
+        file = nullptr;
+    }
+#else
+    file = std::fopen(path.string().c_str(), "rb");
+#endif
+    if (!file) {
+        *ignored += 1;
+        return;
+    }
+    std::string text;
+    text.resize(static_cast<size_t>(size));
+    size_t read = 0;
+    if (!text.empty()) {
+        read = std::fread(&text[0], 1, text.size(), file);
+    }
+    const bool failed = std::ferror(file) != 0;
+    std::fclose(file);
+    if (failed || read != text.size()) {
+        *ignored += 1;
+        return;
+    }
+    ParseLedgerText(text, entries, ignored);
+}
+
+// Reads the ledger once per run and merges each entry into the shared table as
+// a foreign entry (session 0). An entry this process already committed stays
+// authoritative; a ledger that is truncated or malformed is ignored and its
+// ignored lines counted.
+void LoadLedgerOnce(const std::string& ledger_path) {
+    if (ledger_path.empty()) {
+        return;
+    }
+    static std::mutex ledger_load_mutex;
+    std::lock_guard<std::mutex> guard(ledger_load_mutex);
+    SharedSaveEvidence& page = *SharedPage();
+    LockPage(page);
+    const bool already = page.ledger_loaded != 0;
+    UnlockPage(page);
+    if (already) {
+        return;
+    }
+    std::vector<LedgerEntry> entries;
+    uint64_t ignored = 0;
+    try {
+        ReadLedgerFile(ledger_path, &entries, &ignored);
+    } catch (...) {
+        ignored += 1;
+    }
+    LockPage(page);
+    for (const LedgerEntry& entry : entries) {
+        StoreBlobLocked(page, entry.entry_id, 0, entry.bytes, entry.content_hash,
+                        entry.sequence, false);
+    }
+    page.ledger_ignored += ignored;
+    page.ledger_loaded = 1;
+    UnlockPage(page);
+}
+
+// Rewrites the ledger from the shared table after a commit. Best-effort: a
+// failed write is ignored and never reaches the save call.
+void RewriteLedgerBestEffort(const std::string& ledger_path) {
+    if (ledger_path.empty()) {
+        return;
+    }
+    try {
+        static std::mutex ledger_write_mutex;
+        std::lock_guard<std::mutex> guard(ledger_write_mutex);
+        SharedSaveEvidence& page = *SharedPage();
+        RecordedBlob snapshot[kSaveEvidenceBlobSlots];
+        LockPage(page);
+        for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
+            snapshot[i] = page.blobs[i];
+        }
+        UnlockPage(page);
+        std::string text = kSaveLedgerHeader;
+        text.push_back('\n');
+        char line[96];
+        for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
+            if (snapshot[i].used == 0) {
+                continue;
+            }
+            std::snprintf(line, sizeof(line), "%016llx %016llx %llu %llu\n",
+                          static_cast<unsigned long long>(snapshot[i].entry_id),
+                          static_cast<unsigned long long>(snapshot[i].content_hash),
+                          static_cast<unsigned long long>(snapshot[i].bytes),
+                          static_cast<unsigned long long>(snapshot[i].sequence));
+            text += line;
+        }
+        WriteFileAtomicWithRetry(ledger_path, text.data(), text.size());
+    } catch (...) {
+        // The ledger is best-effort evidence; a failed write never fails a save.
+    }
+}
+
 }  // namespace
 
 bool SaveEvidenceArmed() {
@@ -616,6 +901,8 @@ SaveEvidenceProviderToken SaveEvidenceNoteProviderOpened(const std::string& conf
     token.session = session;
     token.root = root_id;
     UnlockPage(page);
+    token.ledger_path = LedgerPathForRoot(root_path);
+    LoadLedgerOnce(token.ledger_path);
     return token;
 }
 
@@ -635,24 +922,10 @@ void SaveEvidenceNoteBlobWritten(const SaveEvidenceProviderToken& provider,
     const uint64_t added = static_cast<uint64_t>(size);
     page.bytes_written = added > UINT64_MAX - page.bytes_written ? UINT64_MAX
                                                                  : page.bytes_written + added;
-    uint32_t slot_index = kSaveEvidenceBlobSlots;
-    for (uint32_t i = 0; i < kSaveEvidenceBlobSlots; ++i) {
-        if (page.blobs[i].used != 0 && page.blobs[i].entry_id == entry_id) {
-            slot_index = i;
-            break;
-        }
-    }
-    if (slot_index == kSaveEvidenceBlobSlots) {
-        slot_index = page.next_slot % kSaveEvidenceBlobSlots;
-        page.next_slot = (slot_index + 1u) % kSaveEvidenceBlobSlots;
-    }
-    RecordedBlob& slot = page.blobs[slot_index];
-    slot.entry_id = entry_id;
-    slot.session = provider.session;
-    slot.bytes = added;
-    slot.content_hash = digest;
-    slot.used = 1;
+    StoreBlobLocked(page, entry_id, provider.session, added, digest, page.sequence, true);
     UnlockPage(page);
+    // Issue #835: persist the committed entry beside the save root, best-effort.
+    RewriteLedgerBestEffort(provider.ledger_path);
 }
 
 void SaveEvidenceNoteBlobRead(const SaveEvidenceProviderToken& provider,
@@ -679,6 +952,11 @@ void SaveEvidenceNoteBlobRead(const SaveEvidenceProviderToken& provider,
         page.readback_ok = 1;
         if (slot.session != provider.session) {
             page.restart_ok = 1;
+            if (slot.session == 0) {
+                // Session 0 marks an entry loaded from the ledger, written by
+                // an earlier provider session in a different process.
+                page.restart_cross_process = 1;
+            }
         }
     }
     UnlockPage(page);
@@ -700,6 +978,9 @@ SaveEvidenceSnapshot SnapshotSaveEvidence() {
     out.sequence = page.sequence;
     out.readback_ok = page.readback_ok != 0;
     out.restart_ok = page.restart_ok != 0;
+    out.restart_scope = page.restart_cross_process != 0 ? kSaveRestartScopeCrossProcess
+                                                        : kSaveRestartScopeProcess;
+    out.ledger_ignored = page.ledger_ignored;
     UnlockPage(page);
     return out;
 }
@@ -724,6 +1005,11 @@ std::string FormatSaveEvidenceJson(const SaveEvidenceSnapshot& snapshot) {
     out += snapshot.readback_ok ? "true" : "false";
     out += ",\"restart_ok\":";
     out += snapshot.restart_ok ? "true" : "false";
+    out += ",\"restart_scope\":\"";
+    out += snapshot.restart_scope == kSaveRestartScopeCrossProcess ? kSaveRestartScopeCrossProcess
+                                                                   : kSaveRestartScopeProcess;
+    out += "\",\"ledger_ignored\":";
+    out += std::to_string(snapshot.ledger_ignored);
     out += "}";
     return out;
 }
@@ -744,6 +1030,11 @@ std::string FormatSaveEvidenceStatsLine(const SaveEvidenceSnapshot& snapshot,
     line += snapshot.readback_ok ? "yes" : "no";
     line += " restart_ok=";
     line += snapshot.restart_ok ? "yes" : "no";
+    line += " restart_scope=";
+    line += snapshot.restart_scope == kSaveRestartScopeCrossProcess ? kSaveRestartScopeCrossProcess
+                                                                   : kSaveRestartScopeProcess;
+    line += " ledger_ignored=";
+    line += std::to_string(snapshot.ledger_ignored);
     line += " document=";
     line += document_path;
     return line;

@@ -31,11 +31,25 @@
 //   bytes_written   total bytes of the committed blobs
 //   sequence        monotone event counter: each provider open, committed
 //                   blob write and blob read-back increments it by one
-//   readback_ok     true when a blob read back matched the bytes this run
-//                   wrote for the same root, container and blob
-//   restart_ok      the restart round-trip verdict: true when a fresh provider
-//                   opened on the same root read back a blob written through
-//                   an earlier provider session with the same bytes
+//   readback_ok     true when a blob read back matched the bytes recorded for
+//                   the same root, container and blob, written by this run or
+//                   by an earlier provider session in the ledger
+//   restart_ok      the restart round-trip verdict: true when a provider opened
+//                   on the same root read back a blob written through an
+//                   earlier provider session with the same bytes, either in
+//                   this process or in an earlier process through the ledger
+//   restart_scope   "process" (the baseline when the verdict is not proven
+//                   across processes) or "cross_process" when a read-back
+//                   matched a ledger entry written by an earlier provider
+//                   session in a different process
+//   ledger_ignored  ledger entries or ledger files ignored because the ledger
+//                   was truncated or malformed
+//
+// The ledger is one small text file beside the save root marker (the save
+// root path plus kSaveLedgerFileSuffix). It holds a redacted entry id, content
+// hash, byte count and sequence per committed blob, never the configuration
+// id, a container or blob name, a title name, a user path or the blob bytes.
+// It is best-effort: a ledger that cannot be written never fails a save call.
 //
 // Nothing here reads game data, a title, a package or a user path into the
 // document: it carries counters, a generated key and booleans only.
@@ -56,6 +70,16 @@ inline constexpr char kSaveEvidenceSwitchName[] = "BLACKWALL_SAVE_EVIDENCE_OUT";
 inline constexpr char kSaveEvidenceKeyPrefix[] = "save-";
 inline constexpr size_t kSaveEvidenceKeyHexDigits = 16;
 
+// The ledger lives beside the save root marker: the save root path with this
+// suffix appended. The first line is kSaveLedgerHeader; each later line is four
+// space-separated fields: entry-id hex, content-hash hex, byte count, sequence.
+inline constexpr char kSaveLedgerFileSuffix[] = ".blackwall-save-ledger";
+inline constexpr char kSaveLedgerHeader[] = "blackwall-save-ledger v1";
+
+// The two restart_scope values of the document.
+inline constexpr char kSaveRestartScopeProcess[] = "process";
+inline constexpr char kSaveRestartScopeCrossProcess[] = "cross_process";
+
 // True when BLACKWALL_SAVE_EVIDENCE_OUT is non-empty for this process, or the
 // shared page says the runner or a test armed the record.
 bool SaveEvidenceArmed();
@@ -73,13 +97,19 @@ void SaveEvidenceBeginRun();
 std::string SaveEvidenceKeyForConfiguration(const std::string& configuration_id);
 
 // Identifies one provider session in the shared page. `session` is non-zero
-// only while the record is armed.
+// only while the record is armed. `ledger_path` is the ledger file derived
+// from the provider root, kept only in the token so a committed blob can
+// update the ledger; it is never written to the ledger or the document.
 struct SaveEvidenceProviderToken {
     uint64_t session = 0;
     uint64_t root = 0;
+    std::string ledger_path;
 };
 
-// Records a provider open. `root_path` is hashed in place and never stored.
+// Records a provider open and, once per run, reads the ledger beside the save
+// root. `root_path` is hashed for the entry ids and used only to form the
+// ledger file path kept in the token; neither it nor the configuration id is
+// written to the ledger or the record.
 SaveEvidenceProviderToken SaveEvidenceNoteProviderOpened(
     const std::string& configuration_id, const std::string& root_path);
 
@@ -104,6 +134,8 @@ struct SaveEvidenceSnapshot {
     uint64_t sequence = 0;
     bool readback_ok = false;
     bool restart_ok = false;
+    std::string restart_scope = kSaveRestartScopeProcess;
+    uint64_t ledger_ignored = 0;
 };
 
 SaveEvidenceSnapshot SnapshotSaveEvidence();

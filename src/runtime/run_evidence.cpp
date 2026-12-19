@@ -1021,6 +1021,18 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
             !is_count("sequence") || !is_bool("readback_ok") || !is_bool("restart_ok")) {
             return refuse_save("a required member is missing or has the wrong type");
         }
+        // Issue #835: additive members an older save.json does not carry. When
+        // present they must hold the documented type and value.
+        if (const Json* scope = Member(&save_doc, "restart_scope")) {
+            if (scope->type != Json::Type::kString ||
+                (scope->text != save_evidence::kSaveRestartScopeProcess &&
+                 scope->text != save_evidence::kSaveRestartScopeCrossProcess)) {
+                return refuse_save("restart_scope is not process or cross_process");
+            }
+        }
+        if (Member(&save_doc, "ledger_ignored") != nullptr && !is_count("ledger_ignored")) {
+            return refuse_save("ledger_ignored is not a whole count");
+        }
     }
     record.has_save = true;
     record.save_json = save_doc.Dump();
