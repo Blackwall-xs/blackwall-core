@@ -26,6 +26,7 @@
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
+#include "blackwall/runtime/unclean_end_marker.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -762,6 +763,260 @@ void TestFrameStallWatchdogThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+void TestUncleanEndMarkerThroughRunner() {
+    // Issue #759: a forced end leaves one marker; the next boot reports it once
+    // in the boot report, arms one safe-mode retry, and clears it at its own
+    // clean exit; a second boot reports nothing.
+    const std::string dir =
+        (std::filesystem::temp_directory_path() / "blackwall_boot_report_unclean_dir").string();
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        SX_REQUIRE(!ec);
+    }
+    const std::string marker_path =
+        (std::filesystem::path(dir) / blackwall::runtime::kUncleanEndMarkerFileName).string();
+    const std::string log_path = TempPath("blackwall_boot_report_unclean.log");
+    auto count_files = [&dir]() {
+        size_t count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            (void)entry;
+            ++count;
+        }
+        return count;
+    };
+    auto write_marker = [&marker_path](bool safe_mode) {
+        std::ofstream out(marker_path, std::ios::binary | std::ios::trunc);
+        SX_REQUIRE(out.is_open());
+        out << "schema=blackwall.unclean-end/1\n"
+            << "boot_id=0x0011223344556677\n"
+            << "started_unix_ms=1797654000123\n"
+            << "safe_mode=" << (safe_mode ? "1" : "0") << "\n";
+        SX_REQUIRE(out.good());
+    };
+    auto boot_report_text = [](const std::string& path) {
+        BootReport report;
+        std::string error;
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(ReadText(path), &report, &error));
+        return report;
+    };
+
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", dir.c_str());
+
+    // 1) A clean boot writes the marker before the guest and deletes it at its
+    //    clean exit: nothing is left and the report reports no stale marker.
+    const std::string report1 = TempPath("blackwall_boot_report_unclean1.json");
+    std::remove(report1.c_str());
+    const ProcessResult clean =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report1},
+                   log_path);
+    SX_REQUIRE(clean.started);
+    if (clean.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] unclean clean boot output:\n%s\n",
+                     clean.output.c_str());
+    }
+    SX_REQUIRE(clean.exit_code == 0);
+    SX_REQUIRE(!Contains(clean.output, "[Blackwall][unclean-end]"));
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    {
+        const BootReport report = boot_report_text(report1);
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(!report.unclean_end.marker_found);
+        SX_REQUIRE(report.unclean_end.boot_id.empty());
+        SX_REQUIRE(report.unclean_end.started_unix_ms == 0);
+        SX_REQUIRE(!report.unclean_end.safe_mode_retry_armed);
+        // The report names no marker directory path.
+        SX_REQUIRE(!Contains(ReadText(report1), dir));
+    }
+    std::remove(report1.c_str());
+
+    // 2) A faulted boot ends abnormally: exactly one marker stays behind, with
+    //    no title name and no personal path.
+    const std::string fault_report = TempPath("blackwall_boot_report_unclean_fault.json");
+    std::remove(fault_report.c_str());
+    const ProcessResult faulted =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("fault_probe"), "--headless", "--warp", "--report",
+                    fault_report},
+                   log_path);
+    SX_REQUIRE(faulted.started);
+    SX_REQUIRE(faulted.exit_code != 0);
+    SX_REQUIRE(std::filesystem::exists(marker_path));
+    SX_REQUIRE(count_files() == 1);
+    const std::string marker_text = ReadText(marker_path);
+    SX_REQUIRE(Contains(marker_text, "schema=blackwall.unclean-end/1"));
+    SX_REQUIRE(Contains(marker_text, "safe_mode=0"));
+    SX_REQUIRE(!Contains(marker_text, "fault_probe"));
+    SX_REQUIRE(!Contains(marker_text, BLACKWALL_BINARY_DIR));
+    // Only the schema line carries a slash; the rest of the record carries no
+    // drive letter, separator or path punctuation.
+    const size_t schema_line_end = marker_text.find('\n');
+    SX_REQUIRE(schema_line_end != std::string::npos);
+    const std::string marker_rest = marker_text.substr(schema_line_end + 1);
+    SX_REQUIRE(marker_rest.find(':') == std::string::npos);
+    SX_REQUIRE(marker_rest.find('/') == std::string::npos);
+    SX_REQUIRE(marker_rest.find('\\') == std::string::npos);
+    blackwall::runtime::UncleanEndMarker stale;
+    std::string parse_error;
+    SX_REQUIRE(
+        blackwall::runtime::ParseUncleanEndMarker(marker_text, &stale, &parse_error));
+    std::remove(fault_report.c_str());
+
+    // 3) The next boot reports the stale marker once, arms the one-time
+    //    safe-mode retry (safe mode on) and clears the marker at its own clean
+    //    exit.
+    const std::string report2 = TempPath("blackwall_boot_report_unclean2.json");
+    std::remove(report2.c_str());
+    const ProcessResult retry =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report2},
+                   log_path);
+    SX_REQUIRE(retry.started);
+    if (retry.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] unclean retry boot output:\n%s\n",
+                     retry.output.c_str());
+    }
+    SX_REQUIRE(retry.exit_code == 0);
+    SX_REQUIRE(Contains(retry.output, "[Blackwall][unclean-end] previous run ended abnormally"));
+    SX_REQUIRE(Contains(retry.output, "boot_id=" + stale.boot_id));
+    SX_REQUIRE(Contains(retry.output, "safe_mode_retry=armed"));
+    SX_REQUIRE(Contains(retry.output, "[Blackwall][safe-mode] on"));
+    {
+        const std::string text = ReadText(report2);
+        const BootReport report = boot_report_text(report2);
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.unclean_end.marker_found);
+        SX_REQUIRE(report.unclean_end.boot_id == stale.boot_id);
+        SX_REQUIRE(report.unclean_end.started_unix_ms == stale.started_unix_ms);
+        SX_REQUIRE(report.unclean_end.safe_mode_retry_armed);
+        SX_REQUIRE(!Contains(text, dir));
+        SX_REQUIRE(!Contains(text, "default_boot_probe"));
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report2.c_str());
+
+    // 4) A second boot reports nothing and does not arm safe mode again.
+    const std::string report3 = TempPath("blackwall_boot_report_unclean3.json");
+    std::remove(report3.c_str());
+    const ProcessResult second =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report3},
+                   log_path);
+    SX_REQUIRE(second.started);
+    SX_REQUIRE(second.exit_code == 0);
+    SX_REQUIRE(!Contains(second.output, "[Blackwall][unclean-end]"));
+    SX_REQUIRE(!Contains(second.output, "[Blackwall][safe-mode] on"));
+    {
+        const BootReport report = boot_report_text(report3);
+        SX_REQUIRE(!report.unclean_end.marker_found);
+        SX_REQUIRE(!report.unclean_end.safe_mode_retry_armed);
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report3.c_str());
+
+    // 5) A stale marker whose run already resolved safe mode arms no further
+    //    retry: the retry fires once.
+    write_marker(true);
+    const std::string report4 = TempPath("blackwall_boot_report_unclean4.json");
+    std::remove(report4.c_str());
+    const ProcessResult once =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report4},
+                   log_path);
+    SX_REQUIRE(once.started);
+    SX_REQUIRE(once.exit_code == 0);
+    SX_REQUIRE(Contains(once.output, "[Blackwall][unclean-end]"));
+    SX_REQUIRE(Contains(once.output, "safe_mode_retry=skipped"));
+    SX_REQUIRE(!Contains(once.output, "[Blackwall][safe-mode] on"));
+    {
+        const BootReport report = boot_report_text(report4);
+        SX_REQUIRE(report.unclean_end.marker_found);
+        SX_REQUIRE(!report.unclean_end.safe_mode_retry_armed);
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report4.c_str());
+
+    // 6) An explicit --no-safe-mode still wins over the armed retry.
+    write_marker(false);
+    const std::string report5 = TempPath("blackwall_boot_report_unclean5.json");
+    std::remove(report5.c_str());
+    const ProcessResult no_safe =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--no-safe-mode", "--report", report5},
+                   log_path);
+    SX_REQUIRE(no_safe.started);
+    SX_REQUIRE(no_safe.exit_code == 0);
+    SX_REQUIRE(Contains(no_safe.output, "safe_mode_retry=armed"));
+    SX_REQUIRE(!Contains(no_safe.output, "[Blackwall][safe-mode] on"));
+    {
+        const BootReport report = boot_report_text(report5);
+        SX_REQUIRE(report.unclean_end.marker_found);
+        SX_REQUIRE(report.unclean_end.safe_mode_retry_armed);
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report5.c_str());
+
+    // 7) The frame-stall watchdog's controlled exit deletes the marker too.
+    write_marker(false);
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "200");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "0");
+    const ProcessResult stalled =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("stall_probe"), "--headless", "--warp"}, log_path);
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "");
+    SX_REQUIRE(stalled.started);
+    SX_REQUIRE(stalled.exit_code ==
+               static_cast<unsigned long>(blackwall::runtime::kFrameStallExitCode));
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+
+    // 8) A marker that cannot be written or deleted is logged and never aborts
+    //    the boot: a handle on the stale marker that denies delete sharing
+    //    makes the replace and the delete fail, and the boot still exits
+    //    cleanly.
+    write_marker(false);
+    HANDLE holder = CreateFileA(marker_path.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    SX_REQUIRE(holder != INVALID_HANDLE_VALUE);
+    const std::string report6 = TempPath("blackwall_boot_report_unclean6.json");
+    std::remove(report6.c_str());
+    const ProcessResult locked =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report6},
+                   log_path);
+    SX_REQUIRE(locked.started);
+    if (locked.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] unclean locked boot output:\n%s\n",
+                     locked.output.c_str());
+    }
+    SX_REQUIRE(locked.exit_code == 0);
+    SX_REQUIRE(Contains(locked.output, "[Blackwall][unclean-end] marker not written"));
+    SX_REQUIRE(Contains(locked.output, "[Blackwall][unclean-end] marker not deleted on clean exit"));
+    {
+        const BootReport report = boot_report_text(report6);
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+    }
+    CloseHandle(holder);
+    std::remove(marker_path.c_str());
+    std::remove(report6.c_str());
+
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", "");
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+    std::remove(log_path.c_str());
+}
+
 void TestFaultedSyntheticGuestThroughRunner() {
     const std::string log_path = TempPath("blackwall_boot_report_runner_fault.log");
     // In-process (interactive default): the guest faults, the crash observer
@@ -833,6 +1088,7 @@ int main() {
     TestBootErrorReportCarriesRequestedSwitches();
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();
+    TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
