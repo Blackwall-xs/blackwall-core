@@ -112,13 +112,32 @@ bool BoundedInProcessRead(uint64_t address, void* out, size_t size) {
 }
 #endif
 
+// Issue #774: the crash path decodes into a fixed buffer, so the parser appends
+// into a bounded text target instead of a std::string.
+struct ThrowText {
+    char* data;
+    size_t capacity;
+    size_t used = 0;
+    ThrowText(char* buffer, size_t size) : data(buffer), capacity(size) {
+        if (capacity > 0) data[0] = '\0';
+    }
+    bool Append(const char* text, size_t count) {
+        if (count == 0) return true;
+        if (used + count >= capacity) return false;
+        std::memcpy(data + used, text, count);
+        used += count;
+        data[used] = '\0';
+        return true;
+    }
+};
+
 // ".?AVstd@runtime_error@@" and its siblings. The leading token says what the
 // type is: ".?A" marks a data type and the next character the kind (V class,
 // U struct, T union, W4 a 4-byte enum); P, Q and S prefixes in front of the
 // A are pointer and array decorations. The name after it is
 // name@scope@scope@@, the first component the type itself and the rest the
 // enclosing scopes, the trailing @@ closing the name.
-bool DemangleOneTypeName(const char* name, size_t len, std::string* out) {
+bool DemangleInto(const char* name, size_t len, ThrowText* out) {
     if (!name || len < 6 || name[0] != '.' || name[1] != '?') return false;
     size_t at = 2;
     auto is_kind = [](const char c) {
@@ -146,13 +165,24 @@ bool DemangleOneTypeName(const char* name, size_t len, std::string* out) {
         return false;
     }
     if (at >= len) return false;
-    // The components run name@scope@scope@@: the first is the type itself,
-    // the rest its enclosing scopes. A template or array decoration can
-    // appear; the decoder keeps what it understands and stops at the first
-    // character it cannot place.
-    std::string components[16];
+    // The components run name@scope@scope@@: the first is the type itself, the
+    // rest its enclosing scopes. A template or array decoration can appear;
+    // the decoder keeps what it understands and stops at the first character it
+    // cannot place. Each component is a slice of the descriptor name.
+    struct Slice {
+        size_t start = 0;
+        size_t length = 0;
+    };
+    Slice components[16];
     unsigned component_count = 0;
-    std::string current;
+    size_t current_start = 0;
+    size_t current_length = 0;
+    auto commit = [&]() {
+        if (current_length != 0 && component_count < 16) {
+            components[component_count++] = Slice{current_start, current_length};
+        }
+        current_length = 0;
+    };
     while (at < len) {
         const char c = name[at];
         if (c == '@') {
@@ -160,55 +190,41 @@ bool DemangleOneTypeName(const char* name, size_t len, std::string* out) {
                 ++at;  // the @@ terminator; what accumulated is the last part
                 break;
             }
-            if (!current.empty() && component_count < 16) {
-                components[component_count++] = current;
-            }
-            current.clear();
+            commit();
             ++at;
+            current_start = at;
             continue;
         }
         if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
             (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '<' ||
             c == '>') {
-            current.push_back(c);
+            if (current_length == 0) current_start = at;
+            ++current_length;
             ++at;
             continue;
         }
         break;  // an unknown decoration: keep what was parsed
     }
-    if (!current.empty() && component_count < 16) {
-        components[component_count++] = current;
-        current.clear();
-    }
+    commit();
     if (component_count == 0) return false;
-    out->clear();
     // The string order is innermost first: name@scope@scope@@. The first
     // component is the type itself, the rest its enclosing scopes from the
     // deepest out, so the printed form is scope::...::name.
     for (unsigned i = component_count - 1; i > 0; --i) {
-        *out += components[i];
-        *out += "::";
+        if (!out->Append(name + components[i].start, components[i].length)) return false;
+        if (!out->Append("::", 2)) return false;
     }
-    *out += components[0];
-    return true;
+    return out->Append(name + components[0].start, components[0].length);
 }
 
-}  // namespace
-
-bool IsMsvcCppException(uint32_t code) {
-    return code == kMsvcCppExceptionCode;
-}
-
-bool DemangleMsvcTypeName(const char* name, size_t len, std::string* out) {
-    return DemangleOneTypeName(name, len, out);
-}
-
-bool DecodeMsvcThrowTypes(const uintptr_t* exception_information,
-                          uint32_t exception_information_count,
-                          uint64_t exception_address, ThrowInfoRead read_memory,
-                          std::string* out_names) {
+// The whole decode into a fixed buffer. The public forms wrap this one, so the
+// std::string report and the allocation-free crash path decode identically.
+bool DecodeThrowInto(const uintptr_t* exception_information,
+                     uint32_t exception_information_count,
+                     uint64_t exception_address, ThrowInfoRead read_memory,
+                     char* out_names, size_t out_capacity) {
     if (!exception_information || exception_information_count < 2 ||
-        !read_memory || !out_names) {
+        !read_memory || !out_names || out_capacity == 0) {
         return false;
     }
     if (exception_information[0] < kThrowMagicBase ||
@@ -275,7 +291,9 @@ bool DecodeMsvcThrowTypes(const uintptr_t* exception_information,
             return false;
         }
 
-        std::string names;
+        char names[4096] = {};
+        ThrowText text(names, sizeof(names));
+        bool any = false;
         for (int32_t i = 0; i < array.count; ++i) {
             // The array holds one 32-bit RVA per catchable type, and each
             // named structure carries the RVA of its type descriptor.
@@ -308,19 +326,21 @@ bool DecodeMsvcThrowTypes(const uintptr_t* exception_information,
             // anything else is a wrong candidate, not a type.
             if (name[0] != '.' || name[1] != '?') return false;
             const size_t len = BoundedStrlen(name, sizeof(name) - 1);
-            std::string demangled;
-            if (DemangleOneTypeName(name, len, &demangled)) {
-                if (!names.empty()) names += ", ";
-                names += demangled;
-            } else {
-                // The raw descriptor name is still worth having when the
-                // decoder cannot dress it up.
-                if (!names.empty()) names += ", ";
-                names += name;
+            char demangled[640] = {};
+            ThrowText demangled_text(demangled, sizeof(demangled));
+            // The raw descriptor name is still worth having when the decoder
+            // cannot dress it up.
+            const bool dressed = DemangleInto(name, len, &demangled_text);
+            if (any && !text.Append(", ", 2)) return false;
+            if (!text.Append(dressed ? demangled : name, dressed ? demangled_text.used : len)) {
+                return false;
             }
+            any = true;
         }
-        if (names.empty()) return false;
-        *out_names = names;
+        if (!any) return false;
+        const size_t count = text.used < out_capacity - 1 ? text.used : out_capacity - 1;
+        std::memcpy(out_names, names, count);
+        out_names[count] = '\0';
         return true;
     };
 
@@ -350,6 +370,35 @@ bool DecodeMsvcThrowTypes(const uintptr_t* exception_information,
     return false;
 }
 
+}  // namespace
+
+bool IsMsvcCppException(uint32_t code) {
+    return code == kMsvcCppExceptionCode;
+}
+
+bool DemangleMsvcTypeName(const char* name, size_t len, std::string* out) {
+    if (out == nullptr) return false;
+    char buffer[640] = {};
+    ThrowText text(buffer, sizeof(buffer));
+    if (!DemangleInto(name, len, &text)) return false;
+    *out = buffer;
+    return true;
+}
+
+bool DecodeMsvcThrowTypes(const uintptr_t* exception_information,
+                          uint32_t exception_information_count,
+                          uint64_t exception_address, ThrowInfoRead read_memory,
+                          std::string* out_names) {
+    if (out_names == nullptr) return false;
+    char buffer[4096] = {};
+    if (!DecodeThrowInto(exception_information, exception_information_count,
+                         exception_address, read_memory, buffer, sizeof(buffer))) {
+        return false;
+    }
+    *out_names = buffer;
+    return true;
+}
+
 bool DecodeMsvcThrowTypesFromRecord(uint32_t exception_code,
                                     const uintptr_t* exception_information,
                                     uint32_t exception_information_count,
@@ -365,6 +414,26 @@ bool DecodeMsvcThrowTypesFromRecord(uint32_t exception_code,
     (void)exception_information_count;
     (void)exception_address;
     (void)out_names;
+    return false;
+#endif
+}
+
+bool DecodeMsvcThrowTypesFromRecordFixed(uint32_t exception_code,
+                                         const uintptr_t* exception_information,
+                                         uint32_t exception_information_count,
+                                         uint64_t exception_address,
+                                         char* out_names, size_t out_capacity) {
+    if (out_names == nullptr || out_capacity == 0) return false;
+    out_names[0] = '\0';
+    if (!IsMsvcCppException(exception_code)) return false;
+#if defined(_WIN32)
+    return DecodeThrowInto(exception_information, exception_information_count,
+                           exception_address, &BoundedInProcessRead, out_names,
+                           out_capacity);
+#else
+    (void)exception_information;
+    (void)exception_information_count;
+    (void)exception_address;
     return false;
 #endif
 }

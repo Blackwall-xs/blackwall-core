@@ -64,4 +64,13 @@ bool DecodeMsvcThrowTypesFromRecord(uint32_t exception_code,
                                     uint64_t exception_address,
                                     std::string* out_names);
 
+/// Issue #774: the same decode into a fixed buffer, no heap allocation, for the
+/// crash report's fixed formatting path. Writes the names NUL-terminated into
+/// `out_names` and answers false when the record names no type or does not fit.
+bool DecodeMsvcThrowTypesFromRecordFixed(uint32_t exception_code,
+                                         const uintptr_t* exception_information,
+                                         uint32_t exception_information_count,
+                                         uint64_t exception_address,
+                                         char* out_names, size_t out_capacity);
+
 }  // namespace blackwall::runtime

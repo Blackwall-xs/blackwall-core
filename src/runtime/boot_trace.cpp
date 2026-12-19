@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/runtime/boot_trace.h"
 
 #include <atomic>
@@ -67,10 +69,26 @@ SharedTrace* SharedTracePage() {
     static SharedTrace* page = nullptr;
     static std::once_flag once;
     std::call_once(once, [] {
-        const std::wstring name = std::wstring(L"Local\\BlackwallBootTrace-") +
-                                  std::to_wstring(GetCurrentProcessId());
+        // Issue #774: the mapping name is built in a fixed buffer. The crash
+        // path can be the first caller, and a std::wstring here would allocate
+        // inside the fault.
+        wchar_t name[64] = L"Local\\BlackwallBootTrace-";
+        size_t at = 0;
+        while (name[at] != L'\0') ++at;
+        const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+        wchar_t digits[16] = {};
+        size_t digit_count = 0;
+        unsigned long value = pid;
+        do {
+            digits[digit_count++] = static_cast<wchar_t>(L'0' + value % 10ul);
+            value /= 10ul;
+        } while (value != 0ul);
+        while (digit_count > 0 && at + 1 < sizeof(name) / sizeof(name[0])) {
+            name[at++] = digits[--digit_count];
+        }
+        name[at] = L'\0';
         HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-                                            sizeof(SharedTrace), name.c_str());
+                                            sizeof(SharedTrace), name);
         if (mapping != nullptr) {
             void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedTrace));
             if (view != nullptr) {
@@ -383,17 +401,10 @@ bool BootTraceEnabled() {
     if (state < 0) {
         // The one place the two spellings of the switch meet: with the flag
         // absent, the environment decides.
-#if defined(_MSC_VER)
-        char* value = nullptr;
-        size_t length = 0;
-        const bool read =
-            _dupenv_s(&value, &length, "BLACKWALL_BOOT_TRACE") == 0 && value != nullptr;
-        state = (read && value[0] != '\0' && value[0] != '0') ? 1 : 0;
-        std::free(value);
-#else
+        // Issue #774: read in place. The crash path can reach this on its
+        // first call, and _dupenv_s would allocate a copy of the value.
         const char* value = std::getenv("BLACKWALL_BOOT_TRACE");
         state = (value && value[0] != '\0' && value[0] != '0') ? 1 : 0;
-#endif
         g_enabled.store(state, std::memory_order_relaxed);
     }
     return state == 1;
@@ -597,8 +608,10 @@ void ReadBootTraceFixed(BootTraceFixedSnapshot* out) {
     }
     CopyInto(out->last_file, sizeof(out->last_file), g_last_file);
     CopyInto(out->last_file_status, sizeof(out->last_file_status), g_last_file_status);
+    out->last_file_ms = g_last_file_ms;
     CopyInto(out->last_import, sizeof(out->last_import), g_last_import);
     CopyInto(out->last_import_route, sizeof(out->last_import_route), g_last_import_route);
+    out->last_import_ms = g_last_import_ms;
     const uint32_t last_id = LastCallId();
     if (last_id != 0 && static_cast<size_t>(last_id) <= g_call_names.size()) {
         CopyInto(out->last_call, sizeof(out->last_call), g_call_names[last_id - 1]);
@@ -613,7 +626,11 @@ void ReadBootTraceFixed(BootTraceFixedSnapshot* out) {
     }
     out->shim_files_opened = shared.shim_files_opened;
     out->delay_loads_resolved = shared.delay_loads_resolved;
+    out->last_shim_file_ms = shared.shim_file_ms;
+    out->last_delay_load_ms = shared.delay_load_ms;
     CopyInto(out->last_shim_file, sizeof(out->last_shim_file), shared.shim_file);
+    CopyInto(out->last_shim_file_origin, sizeof(out->last_shim_file_origin),
+             shared.shim_file_origin);
     CopyInto(out->last_shim_file_status, sizeof(out->last_shim_file_status),
              shared.shim_file_status);
     CopyInto(out->last_delay_load, sizeof(out->last_delay_load), shared.delay_load);

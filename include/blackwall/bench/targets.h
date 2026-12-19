@@ -54,6 +54,19 @@ inline constexpr char kReportSourceFrameLog[] = "frame_log";
 // The title id a frame-log report is filed under when the caller names none.
 inline constexpr char kFrameLogReportTitleId[] = "frame-log";
 
+// Issue #757: the optional per-frame GPU execution time a frame log carries in
+// `gpu_us`, exposed by the Stage 4 frame-log bridge as an optional measured
+// field beside the metric rows. `measured` is false for a log without gpu_us (a
+// v1 or v2 log, or a v3 log written with the capture switch off). It never
+// enters a Stage 4 metric row and never changes the frame period.
+struct Stage4GpuTime {
+    bool measured = false;
+    size_t frames = 0;
+    double mean_ms = 0.0;
+    double p95_ms = 0.0;
+    double max_ms = 0.0;
+};
+
 // The quantities Stage 4 measures for a title. The order is the order a report
 // lists them in, and the names are stable across releases because a stored
 // report and the next one are compared by name.
@@ -302,7 +315,10 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
 // beside `cache_mode`), and the report is judged against `targets` and
 // `enforce_targets` with the same verdict, writers and exit codes as a
 // synthetic run. An empty `title_id` files the report under
-// `kFrameLogReportTitleId`.
+// `kFrameLogReportTitleId`. Issue #757: when the log's records carry `gpu_us`,
+// the report's `gpu_time` field carries their mean, p95 and max in
+// milliseconds separately from the frame period; without `gpu_us` it stays
+// unmeasured.
 TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogSample>& samples,
                                           const std::string& title_id,
                                           const Stage4Targets& targets, bool enforce_targets);

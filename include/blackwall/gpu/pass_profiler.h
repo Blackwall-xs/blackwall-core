@@ -27,6 +27,13 @@
 // One limit is a rule of the host API, not a choice: a copy command list
 // records no queries, so a pass bracketed on a COPY queue is journalled by
 // name and counted untimed rather than inserted into.
+//
+// Issue #757: the same timestamp machinery carries the optional per-frame GPU
+// execution time the frame log records as `gpu_us`. One bounded pair (two
+// query slots, one frame in flight) brackets the frame; the tick pair becomes
+// integer microseconds in the device-free FrameGpuTimestampPair, unit-tested
+// with injected ticks, and the present path reads it behind the class B switch
+// `BLACKWALL_FRAME_LOG_GPU_US`.
 namespace blackwall::gpu::passes {
 
 enum class QueueKind : uint8_t {
@@ -142,6 +149,47 @@ struct ResolveOutcome {
 ResolveOutcome ResolvePassTimings(const std::vector<PassInterval>& intervals,
                                   const uint64_t* slot_values, size_t slot_count,
                                   uint64_t frequency_hz);
+
+// Issue #757: the per-frame GPU execution time pair. The bound is two query
+// slots (one pair, one frame in flight), the capacity of the ring the pair
+// takes its slots from; a frame that spans kFrameGpuMaxUs microseconds or more
+// is refused as untimed rather than reported as a fabricated duration.
+inline constexpr uint32_t kFrameGpuQueryCapacity = 2;
+inline constexpr uint64_t kFrameGpuMaxUs = 10000000;  // 10 s
+
+// One injected tick reading and the queue frequency it is in, so the tick path
+// is exercised with no D3D12 device in the process.
+struct FrameGpuTicks {
+    uint64_t ticks = 0;
+    uint64_t frequency_hz = 0;
+};
+
+// Tick pair to integer microseconds (rounded down). Refuses a zero frequency,
+// an end that does not advance past its begin (a disjoint GPU answer) and a
+// span at or over kFrameGpuMaxUs; a refusal is nullopt, never a negative or a
+// clamped duration.
+std::optional<uint64_t> ResolveFrameGpuUs(uint64_t begin_ticks, uint64_t end_ticks,
+                                          uint64_t frequency_hz);
+
+// The bounded per-frame pair. Begin takes the one pair of the two-slot ring
+// and stores the frame's begin tick; a second Begin before End is refused and
+// leaves the open pair untouched. End resolves the pair, always returns its
+// slots to the ring and answers the GPU microseconds, or nullopt as untimed
+// (not open, frequency changed between the ticks, or ResolveFrameGpuUs
+// refused). Never allocates and never grows.
+class FrameGpuTimestampPair {
+public:
+    bool Begin(const FrameGpuTicks& tick);
+    std::optional<uint64_t> End(const FrameGpuTicks& tick);
+    bool open() const { return open_; }
+    uint32_t used_queries() const { return ring_.used_queries(); }
+
+private:
+    SlotRing ring_{kFrameGpuQueryCapacity};
+    bool open_ = false;
+    SlotPair pair_{};
+    FrameGpuTicks begin_{};
+};
 
 // The run's totals, per queue and per pass name, from the resolved passes.
 struct QueueAggregate {

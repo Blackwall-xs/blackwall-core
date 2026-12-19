@@ -87,6 +87,42 @@ void TestAtomicWriteSuccess() {
 }
 
 #if defined(_WIN32)
+// Holds a file open with no sharing allowed, the way an antivirus scanner or
+// the search indexer holds a just-written file for a moment. The handle stays
+// held until Release() runs or the object leaves scope.
+class ExclusiveFileHold {
+  public:
+    explicit ExclusiveFileHold(const std::string& path)
+        : handle_(CreateFileA(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr)) {
+        SX_REQUIRE(handle_ != INVALID_HANDLE_VALUE);
+    }
+    ~ExclusiveFileHold() { Release(); }
+    ExclusiveFileHold(const ExclusiveFileHold&) = delete;
+    ExclusiveFileHold& operator=(const ExclusiveFileHold&) = delete;
+
+    void Release() {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+        }
+    }
+
+  private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+bool HasStaleTemporaryFile(const std::string& root, const std::string& target_stem) {
+    std::error_code ec;
+    for (const std::filesystem::directory_entry& entry :
+         std::filesystem::directory_iterator(root, ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind(target_stem + ".tmp", 0) == 0) return true;
+    }
+    SX_REQUIRE(!ec);
+    return false;
+}
+
 void TestAtomicWriteRetriesOnTransientLock() {
     const std::string root = TempRoot();
     std::filesystem::create_directories(root);
@@ -95,45 +131,83 @@ void TestAtomicWriteRetriesOnTransientLock() {
     RemoveQuietly(target);
     RemoveQuietly(temp);
 
-    WriteAll(target, "old");
-    WriteAll(temp, "new");
+    // The retry count is proven while the target is locked for the whole call.
+    // These checks involve no second thread and no sleep, so no scheduler delay
+    // can turn them into a single attempt. Removing the retry loop leaves
+    // attempts at 1 and fails here.
+    const blackwall::AtomicWriteOptions spent_options{4, 1};
+    {
+        WriteAll(target, "old");
+        WriteAll(temp, "new");
+        {
+            ExclusiveFileHold hold(target);
+            const blackwall::AtomicWriteOutcome outcome =
+                blackwall::ReplaceFileWithRetry(temp, target, spent_options);
+            SX_REQUIRE(!outcome.ok);
+            SX_REQUIRE(outcome.attempts == spent_options.max_attempts);
+            SX_REQUIRE(blackwall::IsTransientReplaceError(outcome.last_error));
+            SX_REQUIRE(ReadAll(temp) == "new");
+        }
+        // The locked target is readable again once the hold is released.
+        SX_REQUIRE(ReadAll(target) == "old");
+    }
 
-    // Hold the target with no sharing allowed, the way an antivirus scanner or
-    // the search indexer holds a just-written file for a moment.
-    HANDLE lock = CreateFileA(target.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-    SX_REQUIRE(lock != INVALID_HANDLE_VALUE);
-    std::thread release([lock] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        CloseHandle(lock);
-    });
-    const blackwall::AtomicWriteOptions options{10, 10};
-    const blackwall::AtomicWriteOutcome outcome =
-        blackwall::ReplaceFileWithRetry(temp, target, options);
-    release.join();
-    SX_REQUIRE(outcome.ok);
-    SX_REQUIRE(outcome.attempts > 1);
-    SX_REQUIRE(ReadAll(target) == "new");
+    // The full atomic writer spends the same budget on the same lock and
+    // removes its temporary file when it gives up.
+    RemoveQuietly(temp);
+    {
+        WriteAll(target, "old2");
+        {
+            ExclusiveFileHold hold(target);
+            const blackwall::AtomicWriteOutcome written =
+                blackwall::WriteFileAtomicWithRetry(target, "new2", 4, spent_options);
+            SX_REQUIRE(!written.ok);
+            SX_REQUIRE(written.attempts == spent_options.max_attempts);
+            SX_REQUIRE(blackwall::IsTransientReplaceError(written.last_error));
+        }
+        SX_REQUIRE(ReadAll(target) == "old2");
+    }
+    SX_REQUIRE(!HasStaleTemporaryFile(root, "atomic_retry.bin"));
 
-    // The full atomic writer retries the same lock.
-    WriteAll(target, "old2");
-    lock = CreateFileA(target.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                       FILE_ATTRIBUTE_NORMAL, nullptr);
-    SX_REQUIRE(lock != INVALID_HANDLE_VALUE);
-    std::thread release2([lock] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(80));
-        CloseHandle(lock);
-    });
-    const blackwall::AtomicWriteOutcome written =
-        blackwall::WriteFileAtomicWithRetry(target, "new2", 4, options);
-    release2.join();
-    SX_REQUIRE(written.ok);
-    SX_REQUIRE(written.attempts > 1);
-    SX_REQUIRE(ReadAll(target) == "new2");
+    // A lock that clears while the writer still has budget ends in a successful
+    // replace. The hold is far shorter than the retry budget, so the call
+    // succeeds whether the lock clears before the first attempt or between two
+    // retries; the attempt count is already proven by the locked runs above.
+    const blackwall::AtomicWriteOptions patient_options{12, 50};
+    {
+        WriteAll(target, "old3");
+        WriteAll(temp, "new3");
+        ExclusiveFileHold hold(target);
+        std::thread release([&hold] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            hold.Release();
+        });
+        const blackwall::AtomicWriteOutcome outcome =
+            blackwall::ReplaceFileWithRetry(temp, target, patient_options);
+        release.join();
+        SX_REQUIRE(outcome.ok);
+        SX_REQUIRE(ReadAll(target) == "new3");
+    }
+
+    // The full atomic writer clears the same kind of lock.
+    {
+        WriteAll(target, "old4");
+        ExclusiveFileHold hold(target);
+        std::thread release([&hold] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            hold.Release();
+        });
+        const blackwall::AtomicWriteOutcome written =
+            blackwall::WriteFileAtomicWithRetry(target, "new4", 4, patient_options);
+        release.join();
+        SX_REQUIRE(written.ok);
+        SX_REQUIRE(ReadAll(target) == "new4");
+    }
+    SX_REQUIRE(!HasStaleTemporaryFile(root, "atomic_retry.bin"));
 
     // A missing temporary file is not a transient error: one attempt, then fail.
     const blackwall::AtomicWriteOutcome missing =
-        blackwall::ReplaceFileWithRetry(root + "/does_not_exist.tmp", target, options);
+        blackwall::ReplaceFileWithRetry(root + "/does_not_exist.tmp", target, spent_options);
     SX_REQUIRE(!missing.ok);
     SX_REQUIRE(missing.attempts == 1);
     SX_REQUIRE(!blackwall::IsTransientReplaceError(ERROR_FILE_NOT_FOUND));

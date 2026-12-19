@@ -467,6 +467,9 @@ void TestCrashReportCarriesTheTrace() {
     CHECK_CONTAINS(traced, "[Blackwall][crash] a run with the switch on");
     CHECK_CONTAINS(traced, "[Blackwall][boot-trace]");
     CHECK_CONTAINS(traced, "G:\\data\\late.rpf");
+    // Issue #774: the crash report's fixed path renders the same boot-trace
+    // block FormatBootTrace answers.
+    CHECK(traced.find(blackwall::FormatBootTrace()) != std::string::npos);
     // The report is one block: the trace follows the symbolized body, and the
     // context line stays the first line.
     CHECK(traced.compare(0, 20, "[Blackwall][crash] a") == 0);

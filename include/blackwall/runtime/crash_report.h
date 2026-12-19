@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -40,6 +41,12 @@ inline constexpr uintptr_t kMainModuleSpan = 0x20000000ull;
 // printed on the report's first line (for example "in-process guest
 // game_scarlett_master.exe"); it must not be a path. Installing twice replaces
 // the context and leaves one filter chain on the process, as `Remove` does.
+//
+// Issue #774: install also opens the append handle for the crash report log,
+// `blackwall-crash-report.log` in the crash artifact folder
+// (`BLACKWALL_MINIDUMP_DIR`, or %LOCALAPPDATA%\Blackwall\minidumps), so the
+// fault path never opens a file. A filter that fires writes the report to that
+// handle (when it could be opened) and to stderr through raw WriteFile calls.
 void InstallCrashReporter(const std::string& context);
 
 // Takes the reporter out again and restores the filter that was installed
@@ -70,6 +77,16 @@ void SetCrashFaultObserver(CrashFaultObserver observer);
 // exception without killing the process that checks it. On a host without
 // Windows structures this answers the context line alone.
 std::string FormatCrashReport(const std::string& context, const void* exception_pointers);
+
+// Capacity of the fixed crash report buffer (issue #774).
+inline constexpr size_t kCrashReportCapacity = 16384;
+
+// Issue #774: the allocation-free form of FormatCrashReport. Writes the same
+// fields into `out` (NUL-terminated, at most `capacity` bytes) with no heap use,
+// for the last-chance filter. Returns the bytes written, never more than
+// `capacity - 1`. `context` may be null or empty.
+size_t FormatCrashReportFixed(const char* context, const void* exception_pointers,
+                              char* out, size_t capacity);
 
 // Issue #624: the crash evidence record and bounded minidump retention.
 //
