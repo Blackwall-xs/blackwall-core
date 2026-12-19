@@ -28,6 +28,7 @@
 #endif
 
 #include "blackwall/gpu/descriptor_mirror.h"
+#include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/pipeline_pool.h"
@@ -37,6 +38,7 @@
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_wave.h"
 #include "blackwall/gpu/rdna2_waterfall.h"
+#include "blackwall/gpu/shader_ir.h"
 
 namespace blackwall::rdna2 {
 
@@ -1526,6 +1528,15 @@ bool LoopReportEnabled() noexcept { return ExactOneEnv(kLoopReportEnvVar); }
 
 bool LoopShapeEnabled() noexcept { return ExactOneEnv(kLoopShapeEnvVar); }
 
+bool HazardCountTestFoldEnabled(const LiftOptions& options) noexcept {
+    // Issue #644: the repeated-count test fold is an AMD-class gate. The gate
+    // bit must be set and the device class tag must carry the AMD vendor bit,
+    // so another vendor's class (tag 0) and the RDNA 2 bit on its own answer
+    // false and the fold never fires there.
+    return (options.hazard_gates & static_cast<uint32_t>(HazardGate::kCountTestFold)) != 0u &&
+           (options.host_device_class_tag & blackwall::gpu::kDeviceClassAmdBit) != 0u;
+}
+
 LiftReport ReportFromLiftedModule(const std::vector<uint8_t>& dxbc) {
     LiftReport report{};
     // The container is a DXBC one, so its chunk offset table is at a fixed place:
@@ -1748,6 +1759,20 @@ Status LiftRdna2ToDxil(
         if (!st.ok()) return st;
     }
     const bool metadata_driven = resource_plan.metadata_driven;
+
+    // Issue #644: the RDNA 2 driver hazard gates this lift runs, one flag per
+    // gate. Every one of them is off unless `LiftOptions::hazard_gates` names
+    // it; the count-test fold also needs the AMD device class bit, so it can
+    // never fire on another vendor's class. The counters are what `LiftReport`
+    // and the process-wide hazard counter table report.
+    const bool hazard_discards =
+        (options.hazard_gates & static_cast<uint32_t>(HazardGate::kDiscardExitBlock)) != 0u;
+    const bool hazard_count_fold = HazardCountTestFoldEnabled(options);
+    const bool hazard_read_mask =
+        (options.hazard_gates & static_cast<uint32_t>(HazardGate::kWaveReadMask)) != 0u;
+    uint32_t pixel_discard_exits = 0;
+    uint32_t count_test_edges_folded = 0;
+    uint32_t wave_lane_reads_masked = 0;
 
     dxil::BitcodeModule mod;
     const dxil::Ty void_t = mod.Void();
@@ -4495,6 +4520,15 @@ Status LiftRdna2ToDxil(
             // wave the destination lane is in, so the host's own lane number is
             // the low five bits.
             src = mod.EmitBin(b, dxil::Bin::And, src, mod.I32(kWave64HalfLanes - 1u));
+            if (hazard_read_mask) ++wave_lane_reads_masked;
+        } else if (hazard_read_mask) {
+            // Issue #644: the RDNA 2 wave-lane read mask rule. The read index is
+            // masked to the guest wave's lane mask before `dx.op.waveReadLaneAt`,
+            // the rule the ISA states for `v_readlane_b32`; the other read sites
+            // already carry the mask. Off by default, so the module is the one
+            // the tree emitted before the gate existed.
+            src = mod.EmitBin(b, dxil::Bin::And, src, mod.I32(guest_lane_mask));
+            ++wave_lane_reads_masked;
         }
         const dxil::V value = read_op(b, inst, v.src[0]);
         const dxil::V own = read_op(b, inst, *v.dst);
@@ -12322,6 +12356,18 @@ Status LiftRdna2ToDxil(
     // writer, behind its own default-off switch, so the module it rewrites is
     // the one the optimizer and the validator see.
     if (LoopShapeEnabled()) (void)mod.NormalizeLoopShape();
+    // Issue #644: the RDNA 2 driver hazard gates that rewrite the module. The
+    // pixel discard gate runs on the module the translator built, so one pixel
+    // program exits through one block; the repeated-count fold runs ahead of
+    // the optimizer (which cleans up behind it) and only on an AMD host class.
+    // Neither runs unless its gate bit is set, so every gate off leaves the
+    // module byte for byte what it was.
+    if (hazard_discards && program.stage == HwStage::Ps) {
+        pixel_discard_exits = static_cast<uint32_t>(mod.UnifyPixelDiscardExits());
+    }
+    if (options.optimize && hazard_count_fold) {
+        count_test_edges_folded = static_cast<uint32_t>(mod.FoldRepeatedCountTest());
+    }
     if (options.optimize) (void)mod.Optimize();
     const bool module_int64 = use_int64 && mod.UsesInt64();
     const bool module_doubles = use_doubles && mod.UsesDouble();
@@ -12893,6 +12939,10 @@ Status LiftRdna2ToDxil(
         report->loop_literal_exempt = loop_literal_exempt;
         // Issue #531: the computed view indices the lift clamped.
         report->view_index_clamps = view_index_clamps;
+        // Issue #644: what the RDNA 2 driver hazard gates did to this module.
+        report->pixel_discard_exits = pixel_discard_exits;
+        report->count_test_edges_folded = count_test_edges_folded;
+        report->wave_lane_reads_masked = wave_lane_reads_masked;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
@@ -13079,6 +13129,9 @@ uint64_t LiftOptionsDigest(
     // choices, so a module lifted under one device class is never served for
     // another.
     h = Fold(h, options.host_device_class_tag);
+    // Issue #644: the RDNA 2 driver hazard gates change what a lift emits, so
+    // a changed gate set is a different entry and never answers for this one.
+    h = Fold(h, options.hazard_gates);
     // Issue #211: the fences change what a lift emits, so they are part of
     // what the option digest signs.
     h = Fold(h, options.lds_wave_fences ? 1u : 0u);

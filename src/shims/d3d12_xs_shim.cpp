@@ -75,6 +75,7 @@
 #include "blackwall/gpu/shader_ir.h"
 #include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/submission_split.h"
+#include "blackwall/gpu/execute_hazards.h"
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/core/memory_hotspots.h"
@@ -11381,13 +11382,27 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(deferred.max_queue_depth));
         }
 #endif
+        // Issue #644: the RDNA 2 driver hazard gate counters, printed only
+        // while a gate is armed, so the line with the switch off is the one it
+        // was.
+        char hazard_gate_fields[192] = {};
+        if (blackwall::ActiveHazardGates() != 0u) {
+            const blackwall::HazardGateCounters hazard =
+                blackwall::GetHazardGateCounters();
+            std::snprintf(hazard_gate_fields, sizeof(hazard_gate_fields),
+                          "hz_compare=%llu hz_discard=%llu hz_countfold=%llu hz_readmask=%llu ",
+                          static_cast<unsigned long long>(hazard.compare_lists_separated),
+                          static_cast<unsigned long long>(hazard.discard_exits_unified),
+                          static_cast<unsigned long long>(hazard.count_tests_folded),
+                          static_cast<unsigned long long>(hazard.wave_reads_masked));
+        }
         const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
         std::fprintf(stderr,
                      "[STATS] fps=%.1f draws/f=%.1f disp/f=%.1f pso/f=%.1f grs/f=%.1f "
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "structural=%llu structural_refused=%llu %s%s%s%s%s\n",
+                     "structural=%llu structural_refused=%llu %s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11401,7 +11416,7 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(structural.diagnosed),
                      static_cast<unsigned long long>(structural.refused), stall_fields,
                      mip_residency_fields, shadow_slab_fields, deferred_cmd_fields,
-                     blackwall::FormatMemoryTelemetry(memory).c_str());
+                     hazard_gate_fields, blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
         std::fprintf(stderr, "[STATS] mem %s\n",
@@ -14153,6 +14168,40 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         }
         return false;
     };
+    // Issue #644: the RDNA 2 compare-list separation gate. Each submitted
+    // list's compare set and write set are recorded off its bottom-of-pipe
+    // commands at this execute call. With the gate on, a list whose compare set
+    // meets the write set of a list submitted ahead of it in this batch is kept
+    // in an ExecuteCommandLists call of its own, so a buffer an earlier list
+    // promoted to a copy destination is never read as a root SRV by the same
+    // call; with the gate off, the plan is one call for the whole batch.
+    blackwall::gpu::ExecuteCallPlan hazard_plan;
+    const uint32_t hazard_gates = blackwall::ActiveHazardGates();
+    const bool hazard_compare_gate =
+        (hazard_gates & static_cast<uint32_t>(blackwall::HazardGate::kCompareListSeparate)) != 0u;
+    if (hazard_compare_gate) {
+        std::vector<blackwall::gpu::ExecuteListHazardSet> hazard_sets(
+            static_cast<size_t>(num));
+        for (uintptr_t i = 0; i < num; ++i) {
+            if (!guest_lists[i]) continue;
+            hazard_sets[static_cast<size_t>(i)] =
+                blackwall::gpu::RecordExecuteListHazards(guest_lists[i]->bottom_of_pipe);
+        }
+        hazard_plan = blackwall::gpu::PlanExecuteCalls(hazard_sets, true);
+        if (hazard_plan.separated_lists != 0) {
+            blackwall::AddHazardGateCount(blackwall::HazardGate::kCompareListSeparate,
+                                          hazard_plan.separated_lists);
+            if (TraceEnabled()) {
+                std::cerr << "[Blackwall][d3d12_xs] compare-list gate: "
+                          << hazard_plan.separated_lists
+                          << " list(s) separated into their own execute call\n";
+            }
+        }
+    }
+    auto hazard_boundary_at = [&hazard_compare_gate, &hazard_plan](uintptr_t index) {
+        if (!hazard_compare_gate || index == 0) return false;
+        return hazard_plan.StartsCall(static_cast<uint32_t>(index));
+    };
     // F8/F28: what the submitted lists recorded for the bottom of the pipe. A
     // wait recorded by `WaitOnAddress` is ordered on this queue before the
     // submission; a wait recorded by the console's `WaitForValue` splits the
@@ -14251,11 +14300,12 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         const bool splits_here =
             any_split && ExtendedSlotsEnabled() &&
             !list_plans[i].waits.empty();
-        if (splits_here || split_boundary_at(i)) {
+        if (splits_here || split_boundary_at(i) || hazard_boundary_at(i)) {
             // Everything ahead of this list is submitted first, then the wait
             // it named is honoured on this queue (F28), then its own commands
-            // are recorded after the wait; a splitter boundary (F81) closes
-            // the segment the same way, without a wait of its own.
+            // are recorded after the wait; a splitter boundary (F81) or the
+            // compare-list gate (issue #644) closes the segment the same way,
+            // without a wait of its own.
             if (!prepared) {
                 prepare_gpu_side();
                 prepared = true;

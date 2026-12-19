@@ -185,6 +185,77 @@ struct StructuralValidationCounters {
 StructuralValidationCounters GetStructuralValidationCounters();
 void ResetStructuralValidationCounters();
 
+// Issue #644: the RDNA 2 driver hazard gates.
+//
+// The RX 6000 class is the reference target. Four small gates each close a
+// named failure class on that class, and each is off by default until a run
+// measures it. The bits are collected in one mask (`HazardGate`), carried on
+// `rdna2::LiftOptions::hazard_gates` and folded into the lift key, so a changed
+// gate set invalidates cached translations and every gate off reproduces the
+// module bytes the tree emitted before the gates existed.
+//
+//  - `kCompareListSeparate`: a submitted list whose compare set meets the
+//    write set of an earlier list of the same `ExecuteCommandLists` batch is
+//    executed in a call of its own (`execute_hazards.h`, the shim's execute
+//    call site).
+//  - `kDiscardExitBlock`: a pixel program's discard calls are unified into one
+//    exit block, so killed lanes stay alive through the quad and derivative
+//    work of the program instead of leaving early.
+//  - `kCountTestFold`: a repeated count test behind a join is folded on an
+//    AMD host only, where the join's joined constant decides the branch. It
+//    never fires on another vendor's class.
+//  - `kWaveReadMask`: every wave-lane read index the lowering emits is masked
+//    to the guest wave's lane mask (the RDNA 2 rule that `v_readlane_b32`
+//    masks its lane source to the wave's width).
+inline constexpr const char* kHazardGatesEnv = "BLACKWALL_RDNA2_HAZARD_GATES";
+
+enum class HazardGate : uint32_t {
+    kNone = 0u,
+    kCompareListSeparate = 1u << 0,
+    kDiscardExitBlock = 1u << 1,
+    kCountTestFold = 1u << 2,
+    kWaveReadMask = 1u << 3,
+};
+
+inline constexpr uint32_t kAllHazardGates = 0x0Fu;
+
+// The word the docs, the log line and the tests spell one gate with:
+// "compare-list", "discards", "count-fold" and "read-mask".
+const char* HazardGateName(HazardGate gate) noexcept;
+
+// Parses one spelling of `BLACKWALL_RDNA2_HAZARD_GATES`. The accepted values
+// are `all` (every gate), `off`, `0`, `false`, `no` or empty (no gate, the
+// default), or a comma- or plus-separated list of gate words, each of which
+// accepts the short and the long spelling (`compare`/`compare-list`,
+// `discard`/`discards`, `count`/`count-fold`, `mask`/`read-mask`). A token that
+// names no gate is skipped and reported through `out_unparseable` when the
+// caller passes one, so a typo cannot pass for a deliberate spelling.
+uint32_t ResolveHazardGates(const char* env_value, bool* out_unparseable = nullptr) noexcept;
+
+// The gate mask the process environment holds, read fresh on every call so a
+// test can flip it in-process.
+uint32_t ActiveHazardGates() noexcept;
+
+// What the process's gates have done since the counters were last reset.
+// `compare_lists_separated` counts the lists given an execute call of their
+// own, `discard_exits_unified` the pixel discard calls moved into the one exit
+// block, `count_tests_folded` the join edges bypassed by the count-test fold
+// and `wave_reads_masked` the wave-lane read indices the mask rule covered.
+// Process-wide and atomic, printed on the shim's `[STATS]` line while a gate
+// is armed and read by tests.
+struct HazardGateCounters {
+    uint64_t compare_lists_separated = 0;
+    uint64_t discard_exits_unified = 0;
+    uint64_t count_tests_folded = 0;
+    uint64_t wave_reads_masked = 0;
+};
+
+HazardGateCounters GetHazardGateCounters();
+void ResetHazardGateCounters();
+
+// Adds `count` to one gate's counter. A null count adds nothing.
+void AddHazardGateCount(HazardGate gate, uint64_t count) noexcept;
+
 uint64_t HashShaderBytes(const uint8_t* data, size_t size);
 
 Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModuleInfo& out_info);

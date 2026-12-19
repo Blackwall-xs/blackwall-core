@@ -239,6 +239,29 @@ public:
     };
     size_t NormalizeLoopShape(LoopShapeReport* report = nullptr);
 
+    /// Issue #644: the RDNA 2 pixel discard gate (gate 2 of 4). `dx.op.discard`
+    /// calls that end a return block are moved into one shared exit block, and
+    /// every return block branches there instead of returning, so a pixel
+    /// program has one exit block and the killed lanes stay alive through the
+    /// program's remaining work. A return block whose last instruction is not
+    /// the discard call (an observable side effect after the discard) keeps its
+    /// call where it is. Returns how many discard calls were moved; a program
+    /// with fewer than two return blocks, or with no discard call to move,
+    /// answers 0 and is left unchanged.
+    size_t UnifyPixelDiscardExits();
+
+    /// Issue #644: the AMD-only repeated-count test fold (gate 3 of 4). A join
+    /// block whose body is join phis, one integer comparison of a phi against a
+    /// constant, and the conditional branch that comparison decides, is
+    /// bypassed on every incoming edge whose phi value is a constant: the edge
+    /// goes straight to the branch side the constant takes. The fold only
+    /// fires when the module makes the same comparison against the same
+    /// constant somewhere else (the repeated count test), and only for an edge
+    /// that can be redirected without breaking the graph: the destination must
+    /// carry no phis, the join must keep at least one predecessor, and no other
+    /// block may read the join's phis. Returns how many edges were bypassed.
+    size_t FoldRepeatedCountTest();
+
     /// Whether the module carries a function declaration (a body-less
     /// function) with this exact name.  Diagnostics for the sweep's tests, in
     /// the same spirit as the instruction and block counts.

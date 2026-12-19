@@ -152,7 +152,23 @@ struct LiftOptions {
     // fields of their own (`host_wave_size`, `pixel_heap_index`,
     // `lds_wave_fences`).
     uint32_t host_device_class_tag = 0;
+
+    // Issue #644: the RDNA 2 driver hazard gates this lift applies, as the bits
+    // `blackwall::HazardGate` (`shader_ir.h`) names. Zero (every gate off, the
+    // default) emits the module bytes the tree emitted before the gates
+    // existed. The count-test fold is the one gate that also reads
+    // `host_device_class_tag`: it fires only when the AMD bit is set, never on
+    // another vendor's class. The mask is folded into the lift key, so a
+    // changed gate set invalidates cached translations.
+    uint32_t hazard_gates = 0;
 };
+
+/// Issue #644: whether the repeated-count test fold runs for a lift under
+/// `options`. The `count-fold` gate bit must be set and the device class tag
+/// must carry the AMD vendor bit, so the fold fires on an AMD host class and
+/// never on another class: a zero tag and the RDNA 2 bit on its own both answer
+/// false.
+bool HazardCountTestFoldEnabled(const LiftOptions& options) noexcept;
 
 /// The iteration cap a guarded loop's counter reaches before the guard takes
 /// its exit edge, for a program of `stage` (stage i354).  The cap is per stage
@@ -285,6 +301,15 @@ struct LiftReport {
     // cold lift no longer; that is a cache format change, not this stage's.
     uint32_t loop_guards = 0;
     uint32_t loop_counter_cap = 0;
+    // Issue #644: what the RDNA 2 driver hazard gates did to this module.
+    // `pixel_discard_exits` counts the pixel discard calls moved into the one
+    // exit block (gate 2), `count_test_edges_folded` the join edges the
+    // repeated-count fold bypassed (gate 3) and `wave_lane_reads_masked` the
+    // wave-lane read indices the mask rule covered (gate 4). Each is zero when
+    // its gate is off or the program has nothing for the gate to act on.
+    uint32_t pixel_discard_exits = 0;
+    uint32_t count_test_edges_folded = 0;
+    uint32_t wave_lane_reads_masked = 0;
     // Issue #527: how many natural loops the exemption above took off the cap
     // because the loop is literal-counted (the program states a finite count
     // through its own scalar counter, compare and add).  A loop named here has
