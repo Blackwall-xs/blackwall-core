@@ -474,21 +474,31 @@ set, print their stderr line, and leave the test working directory empty.
   (`PageFailureCount`) rather than throwing, so an unwatchable view degrades to
   the unwatched behaviour.
 - `BLACKWALL_XMEM_VEH_WATCH`/`BLACKWALL_XMEM_FILEBACKED` are read by the store
-  and the unified manager when they are constructed. The runner and its tests
-  pass their options explicitly, so the switches apply to the host-side engine
-  and not yet to a guest `XMem` call routed through the shims.
+  and the unified manager when they are constructed, and by the guest XMem
+  allocator when it builds `XMemSectionOptions` once (issue #847). The switches
+  are stamped on each routed guest allocation's range descriptor only when set,
+  the armed state is logged once, and armed allocations are counted in the
+  router stats: the watched range is registered with the dirty watch and
+  reported as `watched_ranges` and `watched_range_bytes`, and the file-backed
+  flag as `armed_file_backed`. What is not done yet: the guest allocation's
+  mapped section views are not protected page by page by the watch, and the
+  shim's own guest physical-page section is still pagefile-backed, so the
+  file-backed flag on a guest allocation is carried and counted rather than
+  changing that section's backing.
 - The existing `xgameruntime` / `xmem.dll` shim page table remains in place and
   still answers every guest XMem call. Issue #638 wires a guest allocation's
   range descriptor into the per-range policy behind `BLACKWALL_XMEM_OPEN_HEAP`
-  (off by default), and issue #767 installs the live existing-heaps probe on
-  that path: the d3d12_xs shim registers the process D3D12 device, the first
-  rung 3 decision probes `D3D12_FEATURE_EXISTING_HEAPS` and `ID3D12Device3`
-  once per device, and the support answer is cached per device. A range must be
-  a committed, 64 KiB aligned host range; a null device, unsupported feature,
-  missing interface or refused open leaves the range on the current shim path
-  and is counted. The guest allocation's synthetic frame address is not a host
-  address, so the live probe refuses it and the shim path serves the allocation,
-  as before.
+  (off by default), issue #847 routes every guest allocation through the policy
+  on rungs 1 and 2 whenever the mapping engine is on (`BLACKWALL_XMEM_MAPPING`,
+  published by `--xmem-mapping`), and issue #767 installs the live
+  existing-heaps probe on that path: the d3d12_xs shim registers the process
+  D3D12 device, the first rung 3 decision probes `D3D12_FEATURE_EXISTING_HEAPS`
+  and `ID3D12Device3` once per device, and the support answer is cached per
+  device. A range must be a committed, 64 KiB aligned host range; a null
+  device, unsupported feature, missing interface or refused open leaves the
+  range on the current shim path and is counted. The guest allocation's
+  synthetic frame address is not a host address, so the live probe refuses it
+  and the shim path serves the allocation, as before.
 - Per-frame copied bytes are rolled by the caller. There is no frame boundary
   hook in the current guest loop.
 - The per-range policy decides and counts, and the guest router is the one path
@@ -511,7 +521,7 @@ set, print their stderr line, and leave the test working directory empty.
   frame reads the previous frame's bytes until something fences it. R3 stays
   level C on rung 2 until M1's `r3-rowmajor-sample` arm runs.
 
-## Guest allocation routing (issue #638)
+## Guest allocation routing (issue #638 and #847)
 
 The policy decided and counted but served no guest call. `XMemGuestAllocationRouter`
 (`include/blackwall/kernel/xmem_mapping.h`, `src/kernel/xmem_mapping.cpp`), owned
@@ -519,11 +529,18 @@ by `XMemRuntime` as `GuestAllocations()`, is the guest-facing wiring. It makes
 no platform call: the existing-heaps probe is injected as an
 `XMemGuestHeapOpenFn`, and `XMemProbeOutcome` is the probe's vocabulary.
 
-- **The switch.** `XMemOpenHeapSwitchIsOn` reads `BLACKWALL_XMEM_OPEN_HEAP` (on
-  when the value is non-empty and not exactly `0`, off by default, the same rule
-  the `d3d12_xs` open-heap path uses). With the switch off `Route` returns an
+- **The switches.** `XMemSwitchIsOn` is the shared parser (on when the value is
+  non-empty and not exactly `0`); `XMemOpenHeapSwitchIsOn` keeps that rule under
+  its old name for `BLACKWALL_XMEM_OPEN_HEAP` (off by default). The runner
+  publishes `BLACKWALL_XMEM_MAPPING` from `--xmem-mapping` (`1` on, `0` off)
+  and the `xgameruntime` shim enables the router when that switch or
+  `BLACKWALL_XMEM_OPEN_HEAP` is on. With the router disabled `Route` returns an
   unobserved `Unchanged` route and calls neither the policy, the metrics nor the
-  probe, so a run behaves exactly as before.
+  probe, so a run with the engine off behaves exactly as before. With the
+  engine on and `BLACKWALL_XMEM_OPEN_HEAP` off, rungs 1 and 2 are still decided
+  and counted and a rung 3 decision is recorded and falls through with no
+  opener installed (`probe=missing`), because the heap rung stays behind the
+  open-heap switch.
 - **The route.** With the switch on the guest allocation's descriptor is
   completed as one whole allocation when the caller left both allocation fields
   zero, then fed to `XMemRangePolicy::Apply`. The policy counters record the
@@ -541,7 +558,23 @@ no platform call: the existing-heaps probe is injected as an
 - **Other rungs.** Rung 1, 2 and 4 are recorded (`CustomUmaHeap`, `StagingCopy`,
   `Refused`) and fall through to the current shim path unchanged. A range that
   cannot open a heap stays on rung 2 and is counted in both the policy metrics
-  and the router stats.
+  and the router stats. Every observed call records the rung, the placement and
+  the action: the placement is the probe's opened heap (`base`, `size` and `heap`)
+  on an accepted rung 3, and the range's own base and size wherever the page
+  table serves it, including a refused probe and a refused rung 4 range. The
+  shim's `guest-route` trace line carries the placement (`placement=base+size`,
+  `heap=yes|no`), the rung and the action beside the armed watch and backing.
+- **The section options (issue #847).** `MakeXMemGuestAllocationDescriptor`
+  takes an `XMemSectionOptions` and stamps `dirty_page_watch` and
+  `file_backed_sections` on the descriptor only when the options set them. The
+  shim builds those options once from `XMemSectionOptionsFromEnvironment()`,
+  shares them with the unified manager, logs the armed state once
+  (`guest-allocation options watch=... backing=...`) when either is set, and the
+  router counts an armed allocation in `armed_dirty_page_watch` and
+  `armed_file_backed`. An allocation with the watch option registers its range
+  with `XMemDirtyPageWatch` and reports it on the existing `Stats` as
+  `watched_ranges` and `watched_range_bytes`; the router answers
+  `WatchedRangeCount()` and `IsRangeWatched(base, size)`.
 - **The guest call.** `XMemAllocatePhysicalPages` in
   `src/shims/xgameruntime_shim.cpp` calls the router when the switch is on, with
   a descriptor built from the allocation's page range and section commitment;
@@ -556,7 +589,14 @@ the copy bytes counted, every non-accepting probe outcome and the missing-probe
 fall-through, the R6 refusal and log, the live opener with no process device,
 the live support probe cached per device on a WARP device, opening over a real
 committed 2 MiB range when the feature is reported, and a refused range leaving
-the route on `FellThrough`, plus `XMemRuntime` owning the router. The Linux
+the route on `FellThrough`, plus `XMemRuntime` owning the router. Issue #847
+adds `guest-route-placement-every-rung` (rungs 1, 2, 3, a refused probe and a
+refused rung 4 range each record rung, placement and action, and the refused
+range falls through with a count), `guest-route-descriptor-options` (the
+`XMemSwitchIsOn` spelling and the descriptor flags on, off and both) and
+`guest-route-armed-watch` (an armed allocation registers its range with the
+dirty watch and reports it in the router stats, while an unarmed descriptor
+arms and counts nothing). The Linux
 `test_xmem_mapping_host` build compiles `src/kernel/xmem_existing_heaps.cpp`
 too because the router reads the probe outcome names. `tests/test_xmem_existing_heaps.cpp`
 covers the placed-resource path over the opened heap and the counted fallback
