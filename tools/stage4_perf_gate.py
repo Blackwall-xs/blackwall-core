@@ -47,15 +47,37 @@ against the same table, and a memory band status of `fail` must leave
 `stage4.targets_met` false, because the band status is a gate input. A report
 with no `memory_band` (a tier with no band) or no `memory_budget` block is
 tolerated so older reports keep passing.
+
+Host classes (issue #842): the baseline may carry a `host_classes` list of
+class rows, each keyed by an adapter description glob pattern plus its cpu and
+ram class, with its own metric ceilings, tolerances and cache floors. The gate
+selects the class whose pattern matches every adapter row in the report (a
+matching cpu/ram class breaks a tie when several patterns match), compares
+against that class's ceilings and cache floors, and prints the selected class
+in the delta output. A report whose adapter rows match no class is refused
+with exit status 3 and a NO-HOST-CLASS message listing the known classes,
+never compared against a foreign ceiling. A legacy single-object baseline
+(no `host_classes` list) is still accepted and keeps its existing behaviour.
+`--json-summary PATH` writes the selected class and verdict as a JSON summary.
 """
 
 import argparse
+import fnmatch
 import json
 import math
 import os
+import re
 import sys
 
 SCHEMA = "blackwall.bench.title/1"
+SUMMARY_SCHEMA = "blackwall.stage4-gate-summary/1"
+
+# Exit statuses. 1 is a malformed report, a baseline problem, a regression or a
+# failed cache/tier/memory check; 3 is the distinct cross-class refusal of a
+# report whose adapters match no baseline host class (issue #842).
+EXIT_OK = 0
+EXIT_FAIL = 1
+EXIT_NO_HOST_CLASS = 3
 
 # Largest finite value the gate accepts as a measurement or a baseline target.
 # A frame time in the trillions of milliseconds cannot be a real reading, so
@@ -112,6 +134,14 @@ DEFAULT_TOLERANCE_PCT = 25.0
 
 class GateError(Exception):
     """A malformed report or a baseline problem the gate cannot compare against."""
+
+
+class HostClassError(GateError):
+    """The report's adapter rows match no baseline host class (issue #842)."""
+
+    def __init__(self, message, known_classes=()):
+        super().__init__(message)
+        self.known_classes = list(known_classes)
 
 
 def load_json(path, what):
@@ -235,6 +265,83 @@ def validate_report(report):
     return adapters
 
 
+def load_metric_rows(metrics, what):
+    """Validate one metrics object and return its target/tolerance table."""
+    if not isinstance(metrics, dict):
+        raise GateError("%s is missing or not an object" % what)
+    targets = {}
+    for metric in METRICS:
+        row = metrics.get(metric)
+        if not isinstance(row, dict):
+            raise GateError("%s.%s is missing or not an object" % (what, metric))
+        target = require_number(row.get("target"), "%s.%s.target" % (what, metric))
+        if target <= 0:
+            raise GateError("%s.%s.target must be positive: %s" % (what, metric, target))
+        tolerance = row.get("tolerance_pct", DEFAULT_TOLERANCE_PCT)
+        tolerance = require_number(tolerance, "%s.%s.tolerance_pct" % (what, metric))
+        if tolerance < 0 or not math.isfinite(tolerance):
+            raise GateError(
+                "%s.%s.tolerance_pct must be finite and non-negative" % (what, metric)
+            )
+        targets[metric] = {"target": target, "tolerance_pct": float(tolerance)}
+    return targets
+
+
+def resolve_cache_floors(raw, what):
+    """Validate one direct cache floors object, or return the defaults."""
+    floors = dict(DEFAULT_CACHE_FLOORS)
+    if raw is None:
+        return floors
+    require_mapping(raw, what)
+    for key in CACHE_FLOOR_KEYS:
+        if key not in raw:
+            raise GateError("%s is missing field: %s" % (what, key))
+        floors[key] = require_count(raw.get(key), "%s.%s" % (what, key))
+    return floors
+
+
+def load_host_class_row(raw, index, baseline):
+    """Validate one host-class row of the baseline's host_classes list."""
+    what = "baseline.host_classes[%d]" % index
+    require_mapping(raw, what)
+    for key in ("name", "adapter_pattern", "cpu_count", "ram_class", "metrics"):
+        if key not in raw:
+            raise GateError("%s is missing field: %s" % (what, key))
+    name = raw.get("name")
+    if not isinstance(name, str) or not name:
+        raise GateError("%s.name is missing or not a non-empty string" % what)
+    pattern = raw.get("adapter_pattern")
+    if not isinstance(pattern, str) or not pattern:
+        raise GateError("%s.adapter_pattern is missing or not a non-empty string" % what)
+    cpu_count = require_count(raw.get("cpu_count"), what + ".cpu_count")
+    if cpu_count <= 0:
+        raise GateError("%s.cpu_count must be positive: %s" % (what, cpu_count))
+    ram_class = raw.get("ram_class")
+    if not isinstance(ram_class, str) or not ram_class:
+        raise GateError("%s.ram_class is missing or not a non-empty string" % what)
+    metrics = load_metric_rows(raw.get("metrics"), what + ".metrics")
+    if "cache" in raw and raw.get("cache") is not None:
+        floors = resolve_cache_floors(raw.get("cache"), what + ".cache")
+    elif baseline.get("cache") is not None:
+        # An older cache block keyed by host-class name still resolves for a
+        # matching class row, so the two shapes can sit beside each other.
+        cache = require_mapping(baseline.get("cache"), "baseline.cache")
+        row = cache.get(name)
+        if not isinstance(row, dict):
+            raise GateError("baseline.cache has no entry for host class %r" % name)
+        floors = resolve_cache_floors(row, "baseline.cache[%r]" % name)
+    else:
+        floors = dict(DEFAULT_CACHE_FLOORS)
+    return {
+        "name": name,
+        "adapter_pattern": pattern,
+        "cpu_count": cpu_count,
+        "ram_class": ram_class,
+        "metrics": metrics,
+        "cache": floors,
+    }
+
+
 def load_baseline(path):
     baseline = load_json(path, "baseline")
     require_mapping(baseline, "baseline")
@@ -244,24 +351,30 @@ def load_baseline(path):
             "baseline schema %r is not %r" % (schema, SCHEMA)
         )
     require_title_id(baseline.get("title_id"), "baseline.title_id")
-    metrics = baseline.get("metrics")
-    if not isinstance(metrics, dict):
-        raise GateError("baseline.metrics is missing or not an object")
-    targets = {}
-    for metric in METRICS:
-        row = metrics.get(metric)
-        if not isinstance(row, dict):
-            raise GateError("baseline.metrics.%s is missing or not an object" % metric)
-        target = require_number(row.get("target"), "baseline.metrics.%s.target" % metric)
-        if target <= 0:
-            raise GateError("baseline.metrics.%s.target must be positive: %s" % (metric, target))
-        tolerance = row.get("tolerance_pct", DEFAULT_TOLERANCE_PCT)
-        tolerance = require_number(tolerance, "baseline.metrics.%s.tolerance_pct" % metric)
-        if tolerance < 0 or not math.isfinite(tolerance):
-            raise GateError("baseline.metrics.%s.tolerance_pct must be finite and non-negative" % metric)
-        targets[metric] = {"target": target, "tolerance_pct": float(tolerance)}
+    if "host_classes" in baseline:
+        classes = baseline.get("host_classes")
+        if not isinstance(classes, list) or not classes:
+            raise GateError("baseline.host_classes is missing, empty or not an array")
+        resolved = []
+        names = set()
+        for index, raw in enumerate(classes):
+            row = load_host_class_row(raw, index, baseline)
+            if row["name"] in names:
+                raise GateError(
+                    "baseline.host_classes has duplicate name %r" % row["name"]
+                )
+            names.add(row["name"])
+            resolved.append(row)
+        return {
+            "host_classes": resolved,
+            "memory_bands": load_memory_bands(baseline),
+        }
+    targets = load_metric_rows(baseline.get("metrics"), "baseline.metrics")
     targets["cache"] = load_cache_floors(baseline)
     targets["memory_bands"] = load_memory_bands(baseline)
+    host_class = baseline.get("host_class")
+    if isinstance(host_class, str) and host_class:
+        targets["host_class"] = host_class
     return targets
 
 
@@ -329,6 +442,97 @@ def load_memory_bands(baseline):
             ceilings[key] = value
         resolved[name] = ceilings
     return resolved
+
+
+def parse_ram_bytes(text):
+    """Parse a ram class string such as '8 GiB' or '8192 MiB' into bytes."""
+    if not isinstance(text, str):
+        return None
+    match = re.match(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]+)\s*$", text)
+    if match is None:
+        return None
+    factors = {
+        "b": 1, "byte": 1, "bytes": 1,
+        "kib": 1024, "mib": 1024 ** 2, "gib": 1024 ** 3,
+        "kb": 1000, "mb": 1000 ** 2, "gb": 1000 ** 3,
+    }
+    factor = factors.get(match.group(2).lower())
+    if factor is None:
+        return None
+    return int(round(float(match.group(1)) * factor))
+
+
+def parse_report_host(report):
+    """Return (cpu_count, ram_bytes) parsed from the report's host string, or Nones."""
+    host = report.get("host") if isinstance(report, dict) else None
+    if isinstance(host, dict):
+        cpu = host.get("cpu_count")
+        cpu = cpu if isinstance(cpu, int) and not isinstance(cpu, bool) and cpu > 0 else None
+        ram_class = host.get("ram_class")
+        ram = parse_ram_bytes(ram_class) if isinstance(ram_class, str) else None
+        return cpu, ram
+    if not isinstance(host, str):
+        return None, None
+    cpu = None
+    ram = None
+    match = re.search(r"(\d+)\s+logical\s+cpus?", host, re.IGNORECASE)
+    if match is not None:
+        cpu = int(match.group(1))
+    match = re.search(r"(\d+)\s+(MiB|GiB|MB|GB)\s+ram", host, re.IGNORECASE)
+    if match is not None:
+        ram = parse_ram_bytes(match.group(1) + " " + match.group(2))
+    return cpu, ram
+
+
+def adapter_pattern_matches(pattern, description):
+    """Case-insensitive whole-string shell glob match against an adapter description."""
+    if not isinstance(description, str):
+        return False
+    return fnmatch.fnmatchcase(description.casefold(), pattern.casefold())
+
+
+def select_host_class(report, targets):
+    """Choose the baseline host class matching every adapter row (issue #842).
+
+    Returns None for a legacy single-object baseline. Raises HostClassError
+    with the known class names when no listed class matches. When several
+    patterns match, a row whose cpu_count and ram_class agree with the report's
+    host description wins; remaining ties go to the first declared row.
+    """
+    classes = targets.get("host_classes")
+    if not classes:
+        return None
+    descriptions = [
+        adapter.get("description")
+        for adapter in report.get("adapters", [])
+        if isinstance(adapter, dict)
+    ]
+    known = [cls["name"] for cls in classes]
+    candidates = [
+        cls for cls in classes
+        if descriptions
+        and all(adapter_pattern_matches(cls["adapter_pattern"], desc) for desc in descriptions)
+    ]
+    if not candidates:
+        raise HostClassError(
+            "report adapter(s) %s match no baseline host class; known classes: %s"
+            % (", ".join(repr(desc) for desc in descriptions), ", ".join(known)),
+            known_classes=known,
+        )
+    if len(candidates) > 1:
+        cpu, ram_bytes = parse_report_host(report)
+        narrowed = []
+        for cls in candidates:
+            if cpu is not None and cls["cpu_count"] != cpu:
+                continue
+            if ram_bytes is not None:
+                cls_ram = parse_ram_bytes(cls["ram_class"])
+                if cls_ram is not None and cls_ram != ram_bytes:
+                    continue
+            narrowed.append(cls)
+        if narrowed:
+            candidates = narrowed
+    return candidates[0]
 
 
 def is_regression(metric, value, target, tolerance_pct):
@@ -561,18 +765,49 @@ def evaluate_memory_band(report, band_table):
     return passed, [line]
 
 
-def evaluate(report, targets, expected_budget_tier=None):
-    """Return (passed, lines) comparing every adapter against the baseline."""
+def evaluate_with_context(report, targets, expected_budget_tier=None):
+    """Return (passed, lines, context) comparing every adapter against the baseline."""
     adapters = validate_report(report)
-    floors = cache_floors(targets)
+    selected = select_host_class(report, targets)
+    if selected is not None:
+        active = selected["metrics"]
+        floors = selected["cache"]
+        context = {
+            "host_class": selected["name"],
+            "adapter_pattern": selected["adapter_pattern"],
+            "cpu_count": selected["cpu_count"],
+            "ram_class": selected["ram_class"],
+            "legacy_baseline": False,
+        }
+    else:
+        active = targets
+        floors = cache_floors(targets)
+        context = {
+            "host_class": targets.get("host_class", "legacy"),
+            "adapter_pattern": None,
+            "cpu_count": None,
+            "ram_class": None,
+            "legacy_baseline": True,
+        }
     lines = []
     passed = True
     title = report.get("title_id", "<unknown>")
     lines.append("Stage 4 performance gate for title %r" % title)
+    if selected is not None:
+        lines.append(
+            "selected host class: %s (adapter_pattern=%r cpu_count=%d ram_class=%s)"
+            % (selected["name"], selected["adapter_pattern"],
+               selected["cpu_count"], selected["ram_class"])
+        )
+    else:
+        lines.append(
+            "selected host class: %s (legacy single-object baseline)"
+            % context["host_class"]
+        )
     lines.append("baseline targets: mean_ms=%g p99_ms=%g (tolerance %g%%)"
-                 % (targets["frame_time_mean_ms"]["target"],
-                    targets["frame_time_p99_ms"]["target"],
-                    targets["frame_time_mean_ms"]["tolerance_pct"]))
+                 % (active["frame_time_mean_ms"]["target"],
+                    active["frame_time_p99_ms"]["target"],
+                    active["frame_time_mean_ms"]["tolerance_pct"]))
     lines.append("cache floors: warm_hits_floor=%d cold_misses_floor=%d"
                  % (floors["warm_hits_floor"], floors["cold_misses_floor"]))
     for index, adapter in enumerate(adapters):
@@ -581,7 +816,7 @@ def evaluate(report, targets, expected_budget_tier=None):
         lines.append("adapter %d: %s" % (index, description))
         for metric in METRICS:
             key = metric_frame_time_key(metric)
-            target_row = targets[metric]
+            target_row = active[metric]
             target = target_row["target"]
             tolerance = target_row["tolerance_pct"]
             value = frame_time[key]
@@ -607,7 +842,47 @@ def evaluate(report, targets, expected_budget_tier=None):
         if not tier_passed:
             passed = False
         lines.extend(tier_lines)
+    return passed, lines, context
+
+
+def evaluate(report, targets, expected_budget_tier=None):
+    """Return (passed, lines) comparing every adapter against the baseline."""
+    passed, lines, _ = evaluate_with_context(report, targets, expected_budget_tier)
     return passed, lines
+
+
+def build_summary(report, context, passed, exit_code, lines, error=None, known_classes=None):
+    """Build the blackwall.stage4-gate-summary/1 JSON summary for --json-summary."""
+    title_id = ""
+    if isinstance(report, dict) and isinstance(report.get("title_id"), str):
+        title_id = report.get("title_id")
+    summary = {
+        "schema": SUMMARY_SCHEMA,
+        "title_id": title_id,
+        "host_class": context.get("host_class") if context else None,
+        "legacy_baseline": bool(context.get("legacy_baseline")) if context else False,
+        "passed": bool(passed),
+        "exit_code": exit_code,
+        "lines": list(lines),
+    }
+    if context and context.get("adapter_pattern") is not None:
+        summary["adapter_pattern"] = context["adapter_pattern"]
+        summary["cpu_count"] = context["cpu_count"]
+        summary["ram_class"] = context["ram_class"]
+    if known_classes:
+        summary["known_classes"] = list(known_classes)
+    if error is not None:
+        summary["error"] = error
+    return summary
+
+
+def write_summary(path, summary):
+    try:
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(summary, handle, indent=2)
+            handle.write("\n")
+    except OSError as error:
+        raise GateError("cannot write JSON summary '%s': %s" % (path, error))
 
 
 def baseline_path():
@@ -629,23 +904,56 @@ def main(argv=None):
         default=None,
         help="Also assert the stage4 verdict names this budget tier and reports every metric.",
     )
+    parser.add_argument(
+        "--json-summary",
+        default=None,
+        help="Write the selected host class and the gate verdict as a JSON summary document.",
+    )
     args = parser.parse_args(argv)
 
+    report = None
     try:
         report = load_json(args.report, "report")
         targets = load_baseline(args.baseline)
-        passed, lines = evaluate(report, targets, args.expect_budget_tier)
+        passed, lines, context = evaluate_with_context(
+            report, targets, args.expect_budget_tier
+        )
+    except HostClassError as error:
+        message = "stage4-perf-gate: NO-HOST-CLASS: %s" % error
+        print(message)
+        if args.json_summary:
+            summary = build_summary(
+                report, None, False, EXIT_NO_HOST_CLASS, [message],
+                error=str(error), known_classes=error.known_classes,
+            )
+            try:
+                write_summary(args.json_summary, summary)
+            except GateError as write_error:
+                print("stage4-perf-gate: ERROR: %s" % write_error)
+                return EXIT_FAIL
+        return EXIT_NO_HOST_CLASS
     except GateError as error:
         print("stage4-perf-gate: ERROR: %s" % error)
-        return 1
+        return EXIT_FAIL
+
+    exit_code = EXIT_OK if passed else EXIT_FAIL
+    if args.json_summary:
+        try:
+            write_summary(
+                args.json_summary,
+                build_summary(report, context, passed, exit_code, lines),
+            )
+        except GateError as error:
+            print("stage4-perf-gate: ERROR: %s" % error)
+            return EXIT_FAIL
 
     for line in lines:
         print(line)
     if passed:
         print("stage4-perf-gate: PASS - no regression beyond documented tolerances and every reported cache count agreed")
-        return 0
+        return EXIT_OK
     print("stage4-perf-gate: FAIL - a gate rule failed (regression, cache counts or budget tier)")
-    return 1
+    return EXIT_FAIL
 
 
 if __name__ == "__main__":
