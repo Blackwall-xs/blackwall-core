@@ -201,6 +201,64 @@ pull request:
 | `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
 | `vulkan-portable-linux` | `ubuntu-latest` | The four portable Vulkan host targets, with an empty display, `--verbose` and the log and JUnit XML uploaded as `vulkan-portable-linux-log`. |
+| `sanitizers-linux` (display name `Linux ASan and UBSan (portable host targets)`) | `ubuntu-latest` | Issue #775: the same portable Linux host targets in a separate `build-sanitize` tree configured with the address and undefined sanitizers, run with the documented sanitizer options and the log uploaded as `linux-sanitizers-log`. Not a required check. |
+
+### Sanitizer lane (issue #775)
+
+The `sanitizers-linux` job on `ubuntu-latest` builds the portable Linux host
+targets in their own build tree with the address sanitizer and the undefined
+behavior sanitizer, and runs them with documented options. It is a separate job
+and a separate build directory, so the three non-sanitizer Linux jobs
+(`cpu-shader-linux`, `xmem-mapping-linux` and `vulkan-portable-linux`) keep
+their configure flags, behaviour and timing. The job is not a required check in
+the `protect-main` ruleset until one clean run is recorded.
+
+The configure step passes:
+
+```sh
+cmake -S . -B build-sanitize -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBLACKWALL_WARNINGS_AS_ERRORS=ON \
+  -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+```
+
+`RelWithDebInfo` keeps a line table for sanitizer stack traces while still
+optimizing. `-fno-sanitize-recover=all` turns every undefined behavior report
+into a non-zero exit instead of a warning line.
+
+The run step sets an empty `DISPLAY` and `WAYLAND_DISPLAY`, then runs the eight
+CTest host targets through
+`ctest --test-dir build-sanitize -L linux-safe -R '_host$' --output-on-failure --verbose`
+and `test_placed_shadow_slab_allocator_host` directly, with these exact
+sanitizer options:
+
+| Variable | Value |
+| :--- | :--- |
+| `ASAN_OPTIONS` | `detect_leaks=1:abort_on_error=1` |
+| `UBSAN_OPTIONS` | `print_stacktrace=1:halt_on_error=1` |
+
+Both runs write to `linux-sanitizers-ctest.log`, uploaded with `if: always()`
+as the `linux-sanitizers-log` artifact. A sanitizer report fails the job. A
+pre-existing finding is filed as its own issue naming the target and is not
+silenced by dropping an option.
+
+To reproduce the lane locally on a Linux host:
+
+```sh
+cmake -S . -B build-sanitize -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DBLACKWALL_WARNINGS_AS_ERRORS=ON \
+  -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+  -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+  -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+cmake --build build-sanitize --target test_xmem_mapping_host test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host test_placed_shadow_slab_allocator_host
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 DISPLAY= WAYLAND_DISPLAY= \
+  ctest --test-dir build-sanitize -L linux-safe -R '_host$' --output-on-failure --verbose
+ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  ./build-sanitize/test_placed_shadow_slab_allocator_host
+```
 
 ### Optional hardware GPU lanes
 

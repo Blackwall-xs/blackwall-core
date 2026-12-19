@@ -253,6 +253,68 @@ jobs:
             vulkan-portable-ctest.xml
           if-no-files-found: warn
 
+  # Issue #775: the portable Linux host targets run with no sanitizer in the
+  # three Linux jobs above, where an out-of-bounds, signed overflow or
+  # use-after-free can only show up as a hard crash on a real title run. This
+  # job configures its own build tree with the address and undefined
+  # sanitizers, builds the same host targets and runs them with the documented
+  # sanitizer options, uploading the log as an artifact even on failure. It is
+  # a separate job and a separate build directory, so the three non-sanitizer
+  # Linux jobs keep their behaviour and timing, and it is a non-required check
+  # until one clean run is recorded.
+  sanitizers-linux:
+    name: Linux ASan and UBSan (portable host targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake with ASan and UBSan
+        run: |
+          cmake -S . -B build-sanitize -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBLACKWALL_WARNINGS_AS_ERRORS=ON \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build the portable host targets with ASan and UBSan
+        run: |
+          cmake --build build-sanitize --target \
+            test_xmem_mapping_host \
+            test_rdna2_cpu_host \
+            test_rdna2_cfg_host \
+            test_rdna2_isa_coverage_host \
+            test_vulkan_quirks_host \
+            test_vulkan_descriptor_heap_host \
+            test_udmabuf_host \
+            test_vulkan_bridge_host \
+            test_placed_shadow_slab_allocator_host
+
+      - name: Run the portable host targets under ASan and UBSan
+        env:
+          DISPLAY: ""
+          WAYLAND_DISPLAY: ""
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+        run: |
+          set -o pipefail
+          status=0
+          ctest --test-dir build-sanitize -L linux-safe -R '_host$' \
+            --output-on-failure --verbose 2>&1 \
+            | tee linux-sanitizers-ctest.log || status=$?
+          ./build-sanitize/test_placed_shadow_slab_allocator_host 2>&1 \
+            | tee -a linux-sanitizers-ctest.log || status=$?
+          exit "$status"
+
+      - name: Keep the sanitizer log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-sanitizers-log
+          path: linux-sanitizers-ctest.log
+          if-no-files-found: warn
+
   # Hardware GPU lane 1 of 2 (issue #570): manual trigger only. Runner
   # requirements: a self-hosted Windows x64 host with a D3D12-capable hardware
   # adapter, the D3D12 Agility SDK runtime where the image needs it, and the

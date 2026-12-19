@@ -1137,6 +1137,126 @@ class TestFrameLogCiBaseline(unittest.TestCase):
         self.assertEqual(session["frames"], frames)
 
 
+class TestSanitizerCiLane(unittest.TestCase):
+    """Issue #775: the optional ASan and UBSan lane for the portable Linux host targets."""
+
+    HOST_TARGETS = (
+        "test_xmem_mapping_host",
+        "test_rdna2_cpu_host",
+        "test_rdna2_cfg_host",
+        "test_rdna2_isa_coverage_host",
+        "test_vulkan_quirks_host",
+        "test_vulkan_descriptor_heap_host",
+        "test_udmabuf_host",
+        "test_vulkan_bridge_host",
+        "test_placed_shadow_slab_allocator_host",
+    )
+    CONFIGURE_FLAGS = (
+        "-B build-sanitize",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DBLACKWALL_WARNINGS_AS_ERRORS=ON",
+        "-DCMAKE_C_FLAGS=\"-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all\"",
+        "-DCMAKE_CXX_FLAGS=\"-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all\"",
+        "-DCMAKE_EXE_LINKER_FLAGS=\"-fsanitize=address,undefined\"",
+    )
+    RUNTIME_OPTIONS = (
+        "ASAN_OPTIONS: \"detect_leaks=1:abort_on_error=1\"",
+        "UBSAN_OPTIONS: \"print_stacktrace=1:halt_on_error=1\"",
+    )
+
+    @classmethod
+    def _workflow_block(cls, job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    @staticmethod
+    def _doc(rel):
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_job_configures_builds_and_runs_the_portable_hosts_under_sanitizers(self):
+        block = self._workflow_block("sanitizers-linux")
+        self.assertIn("name: Linux ASan and UBSan (portable host targets)", block)
+        self.assertIn("runs-on: ubuntu-latest", block)
+        for needle in self.CONFIGURE_FLAGS:
+            self.assertIn(needle, block)
+        for target in self.HOST_TARGETS:
+            self.assertIn(target, block)
+        for needle in self.RUNTIME_OPTIONS:
+            self.assertIn(needle, block)
+        self.assertIn("DISPLAY: \"\"", block)
+        self.assertIn("WAYLAND_DISPLAY: \"\"", block)
+        self.assertIn("set -o pipefail", block)
+        self.assertIn("ctest --test-dir build-sanitize -L linux-safe -R '_host$'", block)
+        self.assertIn("--output-on-failure --verbose", block)
+        self.assertIn("./build-sanitize/test_placed_shadow_slab_allocator_host", block)
+        self.assertIn("if: always()", block)
+        self.assertIn("name: linux-sanitizers-log", block)
+        self.assertIn("path: linux-sanitizers-ctest.log", block)
+        # The sanitizer lane keeps its own build directory, so the three
+        # non-sanitizer Linux jobs keep their configure flags and timing.
+        for unchanged in ("cpu-shader-linux", "xmem-mapping-linux", "vulkan-portable-linux"):
+            self.assertNotIn("build-sanitize", self._workflow_block(unchanged))
+            self.assertNotIn("-fsanitize=address,undefined", self._workflow_block(unchanged))
+
+    def test_existing_linux_jobs_keep_their_behaviour(self):
+        cpu = self._workflow_block("cpu-shader-linux")
+        for needle in (
+            "-DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON",
+            "test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host",
+            "ctest --test-dir build -R '^test_rdna2_(cpu|cfg|isa_coverage)_host$' --output-on-failure",
+            "./build/test_placed_shadow_slab_allocator_host",
+        ):
+            self.assertIn(needle, cpu)
+        xmem = self._workflow_block("xmem-mapping-linux")
+        for needle in (
+            "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release\n",
+            "cmake --build build --target test_xmem_mapping_host",
+            "ctest --test-dir build -R test_xmem_mapping_host --output-on-failure",
+        ):
+            self.assertIn(needle, xmem)
+        self.assertNotIn("WARNINGS_AS_ERRORS", xmem)
+        vulkan = self._workflow_block("vulkan-portable-linux")
+        for needle in (
+            "test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host",
+            "ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose",
+            "name: vulkan-portable-linux-log",
+        ):
+            self.assertIn(needle, vulkan)
+
+    def test_docs_describe_the_lane_and_the_exact_options(self):
+        testing = self._doc("docs/TESTING.md")
+        for needle in (
+            "sanitizers-linux",
+            "Linux ASan and UBSan (portable host targets)",
+            "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all",
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+            "ASAN_OPTIONS",
+            "detect_leaks=1:abort_on_error=1",
+            "UBSAN_OPTIONS",
+            "print_stacktrace=1:halt_on_error=1",
+            "linux-sanitizers-log",
+        ):
+            self.assertIn(needle, testing)
+        handoff = self._doc("docs/HANDOFF.md")
+        for needle in (
+            "sanitizers-linux",
+            "Linux ASan and UBSan (portable host targets)",
+            "detect_leaks=1:abort_on_error=1",
+            "print_stacktrace=1:halt_on_error=1",
+        ):
+            self.assertIn(needle, handoff)
+        self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
+
+
 class TestPreflightDoctor(unittest.TestCase):
     def test_instantiation(self):
         doctor = preflight_doctor.PreflightDoctor()
