@@ -229,7 +229,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `boot_report`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
 | `blackwall.matrix/1` | `blackwall matrix <package>`, `FormatMatrixJson` | [`include/blackwall/runtime/matrix_report.h`](../include/blackwall/runtime/matrix_report.h) | `schema` first, then `package`, `timeout_seconds`, `sample_interval_ms`, `frames`, `baseline`, `configs`, `diff`, `failure_mode_changing_toggles`, `progress_changing_toggles`. |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>`, `FormatInputEvidenceJson` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) | `schema` first, then `present`, `counts`, `totals`, `high_water`, `latency_sample_count`, `latency_samples`, `change_events`. |
-| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>`, `FormatSaveEvidenceJson` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h), [`SCHEMAS.md`](SCHEMAS.md) section 6, `VerifyPlayabilityEvidence` | `schema` first, then `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`. |
+| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>`, `FormatSaveEvidenceJson` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h), [`SCHEMAS.md`](SCHEMAS.md) section 6, `VerifyPlayabilityEvidence` | `schema` first, then `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`, optional `restart_scope`, optional `ledger_ignored`. |
 | `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness`, `AvSyncEvidenceJson` | [`AV_SYNC.md`](AV_SYNC.md) | `schema` first, then `present`, `within_budget`, `video_hz`, `sample_rate`, `frames_per_audio_block`, `audio_clock_skew_ppm`, `frames_presented`, `audio_callbacks`, `samples_produced`, `samples_played`, `samples_dropped`, `samples_missing`, `underrun_events`, `overrun_events`, `max_queue_depth_samples`, `max_abs_drift_samples`, `worst_drift_samples`, `worst_drift_frame`, `worst_drift_sample`, `budgets`, `failure_count`, `failures`. |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness, `WriteTitleJson` | [`BENCHMARKS.md`](BENCHMARKS.md) section 4.1 | `schema` first, then `title_id`, `build`, `host`, `arms`, `adapters`, `arm_results`, `comparison`, optional `stage4`, optional `gpu_time`, `notes`. |
 | `blackwall-frame-log v3` | `BLACKWALL_FRAME_LOG=1`, `FrameLogWriter` | [`FRAME_LOG.md`](FRAME_LOG.md) | `blackwall-frame-log v3` on the first line, then `frame` records, optional `verdict` record, `session` summary last. |
@@ -299,8 +299,28 @@ builder.
 | `readback_count` | number | Blobs returned successfully by a save read-back. |
 | `bytes_written` | number | Total bytes of the committed blobs. |
 | `sequence` | number | Monotone event counter: each provider open, committed blob write and blob read-back increments it by one. |
-| `readback_ok` | boolean | True when a blob read back matched the bytes this run wrote for the same root, container and blob. |
-| `restart_ok` | boolean | The restart round-trip verdict: true when a fresh provider opened on the same root read back a blob written through an earlier provider session with the same bytes. |
+| `readback_ok` | boolean | True when a blob read back matched the bytes recorded for the same root, container and blob, written by this run or by an earlier provider session in the ledger. |
+| `restart_ok` | boolean | The restart round-trip verdict: true when a fresh provider opened on the same root read back a blob written through an earlier provider session with the same bytes, either in this process or in an earlier process through the ledger. |
+| `restart_scope` | string | Optional, additive (issue #835): `process` (the baseline when the verdict is not proven across processes) or `cross_process` when a read-back matched a ledger entry written by an earlier provider session in a different process. |
+| `ledger_ignored` | number | Optional, additive (issue #835): ledger entries or ledger files ignored because the ledger was truncated or malformed. |
+
+**The save evidence ledger (issue #835).** Beside the save root marker, at
+the save root path with the suffix `.blackwall-save-ledger`, the shim keeps one
+small text ledger: a `blackwall-save-ledger v1` header line and one line per
+committed blob with a redacted entry id, content hash, byte count and sequence
+(16 lowercase hex digits each for the two digests, decimal for the count and
+sequence). It holds no configuration id, container or blob name, title name,
+user path or blob bytes, and it is best-effort: a ledger that cannot be written
+never fails a save call. A provider open reads the ledger once per run; an
+entry not already recorded by this process is a foreign entry from an earlier
+process, so a read-back that matches it reports `restart_ok` true with
+`restart_scope` `cross_process`. A same-process reopen keeps `restart_scope`
+`process`. A ledger with a wrong or missing header is ignored whole and
+counted, and a malformed or truncated line is ignored and counted, in
+`ledger_ignored`. The offline directory builder accepts a `save.json` without
+the two additive members (older records keep their meaning) and refuses one
+whose `restart_scope` is not `process` or `cross_process` or whose
+`ledger_ignored` is not a whole count.
 
 **The `save_present` criterion.** `blackwall_playability_verify` passes
 `save_present` only when `save.present` is true and both `save.readback_ok` and
