@@ -1986,6 +1986,14 @@ blackwall_add_test(test_mesh_shader_emulate tests/test_mesh_shader_emulate.cpp)
 blackwall_enable_warnings(test_mesh_shader_emulate)
 blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
+# Issue #854: the synthetic golden frame corpus. Renders one clear and textured
+# raster scene and one compute readback scene on the default software-raster
+# (WARP) adapter, compares each against the committed manifest and PPM
+# fixtures under tests/fixtures/golden, and reports the CTest skip line with
+# exit code 77 on a host with no D3D12 adapter.
+blackwall_add_test(test_golden_frame_corpus tests/test_golden_frame_corpus.cpp)
+target_link_libraries(test_golden_frame_corpus PRIVATE d3d12_xs)
+blackwall_enable_warnings(test_golden_frame_corpus)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 # F37: the XVD container's own integrity surface, off the DirectStorage shim: a
@@ -2241,6 +2249,7 @@ set_tests_properties(
     test_rdna2_gpu_conformance
     test_d3d12_pipeline_library
     test_d3d12_xs_linkage
+    test_golden_frame_corpus
     PROPERTIES SKIP_RETURN_CODE 77
 )
 # F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the
