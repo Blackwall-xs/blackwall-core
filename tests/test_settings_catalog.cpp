@@ -373,6 +373,8 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_HDR10", "bool"},
     {"BLACKWALL_HEADLESS", "bool"},
     {"BLACKWALL_HOST_WAVE", "enum"},
+    {"BLACKWALL_HUD", "uint"},
+    {"BLACKWALL_HUD_IMAGE", "path"},
     {"BLACKWALL_IMPACT_STATS", "bool"},
     {"BLACKWALL_IMPORT_ROUTING", "bool"},
     {"BLACKWALL_INPUT_DEVICE_SLOTS", "bool"},

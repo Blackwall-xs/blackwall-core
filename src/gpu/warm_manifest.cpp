@@ -594,6 +594,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_HDR10", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HEADLESS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #625: the diagnostic HUD observes the present path only; it
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_HUD", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_HUD_IMAGE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #845: the device-slot answers change no cached bytes or cache

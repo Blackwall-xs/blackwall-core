@@ -82,6 +82,8 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/gpu/live_frame_capture.h"
+#include "blackwall/gpu/diagnostic_hud_feed.h"
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/core/memory_hotspots.h"
 #include "blackwall/core/sharded_counter.h"
 #include "blackwall/kernel/xmem_mapping.h"
@@ -1640,6 +1642,10 @@ void PresentPacingPresentBegin() {
     state.slot_open = true;
 }
 
+// Issue #625: the diagnostic HUD feed at frame end, defined below where the
+// shim's counters are in scope.
+void NoteDiagnosticHudFrame();
+
 // Closes the frame's slot and records the frame against it.
 void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     // Issue #617: the present path feeds the shared frame-stall counter. With
@@ -1654,6 +1660,9 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     if (!state.slot_open) return;
     state.pacer.EndFrame(presented, timed_out);
     state.slot_open = false;
+    // Issue #625: the diagnostic HUD is fed at frame end from the counters the
+    // shim already keeps. With BLACKWALL_HUD unset this is one cached branch.
+    if (presented) NoteDiagnosticHudFrame();
 }
 
 // ---------------------------------------------------------------------------
@@ -12285,6 +12294,65 @@ void MaybePrintStats(uint64_t frame) {
     last_dedup_hits = g_mip_dedup_hits.load();
 }
 
+// ---------------------------------------------------------------------------
+// Issue #625: the diagnostic HUD feed at frame end.
+//
+// The present path notes one presented frame here while BLACKWALL_HUD arms the
+// HUD; with the switch unset NoteDiagnosticHudFrame returns after one cached
+// branch and samples nothing. While armed it samples the counters the shim
+// already keeps (draws from the draw counters, PSO states created and refused
+// from the process-wide counters the pipeline-state creation boundaries move,
+// unsupported opcode translations from the shader counters, the tracked GPU
+// bytes and local budget from memory_telemetry.h, and the audio buffer health
+// from the live sync page) and the frame period is the interval between two
+// presented frames. The work runs inside the feed, which times itself in its
+// microsecond counters.
+// ---------------------------------------------------------------------------
+std::atomic<uint64_t> g_hud_pso_created{0};
+std::atomic<uint64_t> g_hud_pso_refused{0};
+std::atomic<uint64_t> g_hud_vram_budget_bytes{0};
+
+// One pipeline-state creation outcome at the handle or guest COM boundary: a
+// created state counts in the HUD's created counter, a refusal in its refused
+// counter.
+void NoteHudPsoOutcome(bool created) {
+    if (created) {
+        g_hud_pso_created.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_hud_pso_refused.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NoteDiagnosticHudFrame() {
+    blackwall::gpu::DiagnosticHudFeed& feed = blackwall::gpu::DiagnosticHudFeed::Process();
+    if (!feed.armed()) return;
+    static std::atomic<uint64_t> last_ns{0};
+    const uint64_t now_ns = SteadyNowNs();
+    const uint64_t previous_ns = last_ns.exchange(now_ns, std::memory_order_relaxed);
+    const uint64_t period_us =
+        (previous_ns != 0 && now_ns > previous_ns) ? (now_ns - previous_ns) / 1000ull : 0ull;
+    blackwall::gpu::DiagnosticHudFrameCounters counters;
+    counters.draws = g_draw_instanced_count.load(std::memory_order_relaxed) +
+                     g_draw_indexed_count.load(std::memory_order_relaxed);
+    counters.pso_created = g_hud_pso_created.load(std::memory_order_relaxed);
+    counters.pso_refused = g_hud_pso_refused.load(std::memory_order_relaxed);
+    const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
+        blackwall::GetShaderUnsupportedOpcodeCounters();
+    counters.shader_fallbacks = unsupported.diagnosed;
+    counters.unsupported_opcodes = unsupported.diagnosed + unsupported.refused;
+    const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+    counters.vram_used_bytes = memory.tracked_gpu_bytes;
+    counters.vram_budget_bytes = g_hud_vram_budget_bytes.load(std::memory_order_relaxed);
+    if (counters.vram_budget_bytes != 0) {
+        const uint64_t percent =
+            (counters.vram_used_bytes * 100ull) / counters.vram_budget_bytes;
+        counters.vram_pressure_percent =
+            static_cast<uint32_t>(percent > 100ull ? 100ull : percent);
+    }
+    counters.audio_buffer_health_percent = blackwall::audio::LiveAudioBufferHealthPercent();
+    feed.NoteFrame(period_us, counters);
+}
+
 #if defined(_WIN32)
 // F8: the console's own primitive topologies. The shared enumeration ends at
 // triangle strip; a rectangle list and a quad list are the console's, and the
@@ -19549,7 +19617,10 @@ intptr_t CreateGraphicsPipelineStateBody(
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
     return RunShimGuestCallBoundary("CreateGraphicsPipelineState", [&]() -> intptr_t {
-        return CreateGraphicsPipelineStateBody(self, pDesc, riid, ppPso);
+        const intptr_t result = CreateGraphicsPipelineStateBody(self, pDesc, riid, ppPso);
+        // Issue #625: the HUD counts every creation and refusal at the boundary.
+        NoteHudPsoOutcome(result == 0);
+        return result;
     });
 }
 
@@ -19977,7 +20048,9 @@ intptr_t CreateComputePipelineStateBody(
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
     return RunShimGuestCallBoundary("CreateComputePipelineState", [&]() -> intptr_t {
-        return CreateComputePipelineStateBody(self, pDesc, riid, ppPso);
+        const intptr_t result = CreateComputePipelineStateBody(self, pDesc, riid, ppPso);
+        NoteHudPsoOutcome(result == 0);
+        return result;
     });
 }
 
@@ -25382,10 +25455,14 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
             // band reflects it (no-op while the evidence writer is off).
             blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
                 static_cast<uint64_t>(chosen.DedicatedVideoMemory));
+            // Issue #625: the local VRAM budget the diagnostic HUD reports.
+            g_hud_vram_budget_bytes.store(static_cast<uint64_t>(chosen.DedicatedVideoMemory),
+                                          std::memory_order_relaxed);
         } else {
             std::fprintf(stderr, "[Blackwall][d3d12] Adapter: none\n");
             std::fflush(stderr);
             blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(0u);
+            g_hud_vram_budget_bytes.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -25936,6 +26013,22 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     // no-op while the evidence writer is off.
     blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
         state->backend ? state->backend->AdapterInfo().dedicated_video_memory : 0u);
+    // Issue #625: the local VRAM budget the diagnostic HUD reports, from DXGI's
+    // local segment budget where the host answers one and the adapter's
+    // dedicated memory otherwise.
+    {
+        uint64_t hud_budget = 0;
+#if defined(_WIN32)
+        if (state->backend && state->backend->NativeDevice()) {
+            hud_budget = QueryShadowBudgetBytes(
+                static_cast<ID3D12Device*>(state->backend->NativeDevice()));
+        }
+#endif
+        if (hud_budget == 0 && state->backend) {
+            hud_budget = state->backend->AdapterInfo().dedicated_video_memory;
+        }
+        g_hud_vram_budget_bytes.store(hud_budget, std::memory_order_relaxed);
+    }
     // Issue #531: the same early view-heap probe the COM device path takes, so
     // the effective limit is recorded and logged before the first translation.
     (void)blackwall::gpu::ProbedDescriptorViewHeapLimit();
@@ -26501,6 +26594,49 @@ void BlackwallResetFrameCapForTest(void) {
     g_frame_cap_stops.store(0, std::memory_order_relaxed);
     g_frame_cap_stop_requested.store(false, std::memory_order_release);
     g_frame_cap_guest_thread.store(0, std::memory_order_release);
+}
+
+// Issue #625: the in-process synchronisation point of the diagnostic HUD. A
+// test reads the HUD state for a given frame here after its present returns.
+int32_t BlackwallGetDiagnosticHudStats(D3D12XBOX_DIAGNOSTIC_HUD_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    const blackwall::gpu::DiagnosticHudSnapshot snapshot =
+        blackwall::gpu::DiagnosticHudFeed::Process().Snapshot();
+    out_stats->Armed = snapshot.armed ? 1u : 0u;
+    out_stats->EveryFrames = snapshot.every_frames;
+    out_stats->FramesSeen = snapshot.frames_seen;
+    out_stats->FramesLogged = snapshot.frames_logged;
+    out_stats->ImagesWritten = snapshot.images_written;
+    out_stats->LastFrameIndex = snapshot.last_frame_index;
+    out_stats->LastLineCount = static_cast<uint32_t>(snapshot.last_lines.size());
+    out_stats->LastCostUs = snapshot.last_cost_us;
+    out_stats->MaxCostUs = snapshot.max_cost_us;
+    out_stats->TotalCostUs = snapshot.total_cost_us;
+    out_stats->LastPsoCreated = snapshot.last_pso_created;
+    out_stats->LastPsoRefused = snapshot.last_pso_refused;
+    return 0;
+}
+
+int32_t BlackwallGetDiagnosticHudLines(char* buffer, uint32_t capacity) {
+    if (buffer == nullptr || capacity == 0) return -1;
+    buffer[0] = '\0';
+    const blackwall::gpu::DiagnosticHudSnapshot snapshot =
+        blackwall::gpu::DiagnosticHudFeed::Process().Snapshot();
+    uint32_t written = 0;
+    for (size_t i = 0; i < snapshot.last_lines.size(); ++i) {
+        if (i != 0 && written + 1 < capacity) buffer[written++] = '\n';
+        for (char c : snapshot.last_lines[i]) {
+            if (written + 1 >= capacity) break;
+            buffer[written++] = c;
+        }
+    }
+    buffer[written] = '\0';
+    return static_cast<int32_t>(written);
+}
+
+void BlackwallResetDiagnosticHudForTest(void) {
+    blackwall::gpu::DiagnosticHudFeed::Process().ResetForTest();
 }
 
 int32_t D3D12XboxGetFrameStatisticsX(uint64_t device_handle,
@@ -29783,7 +29919,7 @@ int32_t D3D12XboxWriteConsoleSampler(
 #endif
 }
 
-int32_t D3D12XboxCreateGraphicsPipelineState(
+static int32_t CreateGraphicsPipelineStateHandleBody(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
@@ -30107,7 +30243,17 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     return 0;
 }
 
-int32_t D3D12XboxCreateComputePipelineState(
+int32_t D3D12XboxCreateGraphicsPipelineState(
+    uint64_t device_handle,
+    const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
+    uint64_t* out_pso_handle) {
+    const int32_t result =
+        CreateGraphicsPipelineStateHandleBody(device_handle, desc, out_pso_handle);
+    NoteHudPsoOutcome(result == 0);
+    return result;
+}
+
+static int32_t CreateComputePipelineStateHandleBody(
     uint64_t device_handle,
     const D3D12XBOX_COMPUTE_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
@@ -30261,6 +30407,16 @@ int32_t D3D12XboxCreateComputePipelineState(
     dev.psos[handle] = std::move(entry);
     *out_pso_handle = handle;
     return 0;
+}
+
+int32_t D3D12XboxCreateComputePipelineState(
+    uint64_t device_handle,
+    const D3D12XBOX_COMPUTE_PSO_DESC* desc,
+    uint64_t* out_pso_handle) {
+    const int32_t result =
+        CreateComputePipelineStateHandleBody(device_handle, desc, out_pso_handle);
+    NoteHudPsoOutcome(result == 0);
+    return result;
 }
 
 int32_t D3D12XboxDestroyPipelineState(uint64_t device_handle, uint64_t pso_handle) {
