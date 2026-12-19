@@ -107,3 +107,151 @@ the same rule applies and the command still exits 0.
   `crash_evidence` object.
 - It is a deterministic table over recorded fields, not a diagnosis: it names
   the evidence class a launcher can show and a person can check.
+
+## Log redaction rules and the local support bundle (issue #780)
+
+A crash evidence record and a minidump show what a failed run left behind. A
+support bundle is the larger set of logs a contributor may hand to a maintainer
+with an issue, and it needs a written redaction contract so the hand-over leaks
+no user folder name, no secret-shaped value, no bearer token, no email address
+and no account id. This section is that contract. The optional offline checker
+[`tools/redaction_check.py`](../tools/redaction_check.py) applies the rules and
+names every rule it used, and the fixture
+[`tests/fixtures/redaction/support-bundle-fixture.log`](../tests/fixtures/redaction/support-bundle-fixture.log)
+carries one synthetic value per class. The fixture values are invented for the
+test; none is a real credential, mailbox, account or user folder.
+
+### Redaction classes
+
+A matched value is replaced whole with its placeholder: a partial mask (`a***z`)
+never appears. On a `key=value` log line the key and separator stay and the
+value is replaced, so a line still says which field was hidden. Rules run in the
+fixed order of this table, a placeholder never matches a rule, and a second
+pass over redacted text leaves it unchanged.
+
+| Class | What is hidden | Rule ids | Placeholder |
+| :--- | :--- | :--- | :--- |
+| `user-folder` | A drive-letter `Users` path (`<drive>:\Users\<name>`), a rooted `Users` or `home` path (`\Users\<name>`, `/Users/<name>`, `/home/<name>`), or a profile environment reference (`%USERPROFILE%`, `%LOCALAPPDATA%`, `%APPDATA%`, `%TEMP%`, `%TMP%`). The path root and the folder name go together. | `user-folder-drive-path`, `user-folder-rooted-path`, `user-folder-env-reference` | `<redacted:user-folder>` |
+| `secret-shaped` | Any value under a key whose name carries a credential word (`password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `credential`, `authorization`, `private_key`, `signature`), whether or not the value looks like a credential; and any token with one of the public credential prefixes the checker lists itself (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`, `AKIA`, `ASIA`, `sk-`, `xoxb-`, `xoxp-`) and a body of 12 or more characters. | `secret-assignment`, `secret-prefix` | `<redacted:secret-shaped>` |
+| `bearer-token` | An `Authorization` bearer or basic header, scheme word and value together, and a JWT-shaped three-part token wherever it appears. | `bearer-header`, `basic-header`, `jwt-token` | `<redacted:bearer-token>` |
+| `email` | An email address. | `email-address` | `<redacted:email>` |
+| `account-id` | Any value under a key that names an account, user id, player id, gamertag, XUID or Live id. | `account-id-field` | `<redacted:account-id>` |
+
+**When unsure, hide more.** Any value under a sensitive key is hidden even when
+it reads like ordinary text (`password_hint` or `token`: hide the value). A value
+two rules could match takes the earlier rule in the table. Text a rule cannot
+classify keeps its bytes; the reviewer reads the report first and drops a line
+that still looks personal. The credential prefixes in the table are this
+project's own short list; no external pattern list or regex is included.
+
+### Never collected
+
+A bundle never carries a title name or title identifier, title package data, a
+guest RVA offset or raw address table, the bytes of any executable, shader or
+game file, a host environment dump, or a minidump unless the opt-in dump is
+asked for (see the layout below). The evidence records the runner already writes
+follow the same rule: `blackwall.crash-evidence/1` carries a phase, exception
+code and address class, and never a title name or host user path
+(`LAUNCHER_REQUIREMENTS.md` CRASH-4).
+
+### Support bundle layout and caps
+
+A bundle is a local folder with a `manifest.json` at its root and up to three
+run folders named `run-1` (newest) through `run-3` (oldest). At most 3 runs are
+kept. A file longer than its cap is cut at the cap with the head kept, and the
+manifest marks that file `truncated`. Files are added newest run first; a file
+that would push the bundle past the total cap is left out and is absent from
+the manifest's file list.
+
+| Item | Location | Contents | Cap (bytes) |
+| :--- | :--- | :--- | ---: |
+| `manifest.json` | bundle root | the `blackwall.support-bundle-manifest/1` document below | 16384 |
+| `frame-log.txt` | each run folder | the run's frame log (`FRAME_LOG.md`) after redaction | 2097152 |
+| `boot-report.json` | each run folder | the run's `blackwall.boot-report/1` record after redaction | 262144 |
+| `diagnose.txt` | each run folder | the run's `blackwall diagnose` readable report after redaction | 262144 |
+| `crash-evidence.json` | each run folder | the newest `blackwall.crash-evidence/1` record after redaction | 65536 |
+| `crash-report.log` | each run folder | the run's `blackwall-crash-report.log` after redaction | 262144 |
+| `minidump.dmp` | each run folder, opt-in only | the newest minidump, present only when the opt-in dump is requested; excluded by default | 67108864 |
+
+The bundle total cap is 4194304 bytes without the dump and 67108864 bytes with
+the opt-in dump. The dump is opt-in: it is never included by default, and a
+bundle without the dump names no `.dmp` file. Building a bundle is an explicit
+local action. Nothing in this contract uploads, posts or opens a network
+connection: the folder stays on the local disk and a contributor attaches it by
+hand after reading the redaction report. There is no automatic upload.
+
+### `blackwall.support-bundle-manifest/1`
+
+Written at the bundle root (and by the checker with `--manifest-out` for one
+file). The `schema` member is always first.
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `schema` | string | Always `blackwall.support-bundle-manifest/1`. |
+| `rules_version` | number | The redaction rule set version, `1`. |
+| `dump_included` | boolean | True only when the opt-in dump is in the bundle; false otherwise. |
+| `files` | array of objects | One entry per file present in the bundle, newest first. Each entry has `name` (relative path, e.g. `run-1/frame-log.txt`), `bytes` (bytes kept), `truncated` (boolean) and `classes_redacted` (object mapping each of the five classes, in class table order, to its replacement count). |
+
+A bundler may add `created_utc` (ISO-8601 UTC) additively. The checker omits it
+so one input always renders byte-identical output:
+
+```json
+{
+  "schema": "blackwall.support-bundle-manifest/1",
+  "rules_version": 1,
+  "dump_included": false,
+  "files": [
+    {
+      "name": "run-1/frame-log.txt",
+      "bytes": 1247,
+      "truncated": false,
+      "classes_redacted": {
+        "user-folder": 2,
+        "secret-shaped": 3,
+        "bearer-token": 3,
+        "email": 1,
+        "account-id": 1
+      }
+    }
+  ]
+}
+```
+
+### The optional checker
+
+```
+python tools/redaction_check.py PATH [--redacted-out PATH] [--manifest-out PATH] [--max-bytes N]
+python tools/redaction_check.py --list-rules
+```
+
+The checker reads one local file, applies the rules in order, prints one summary
+line and one `class=<class> rule=<rule id> count=<n>` line per rule that matched,
+and then runs a residual scan over its own output. `--redacted-out` writes the
+redacted text, `--manifest-out` writes the single-file
+`blackwall.support-bundle-manifest/1` document, and `--max-bytes N` keeps the
+first `N` bytes like the per-file cap (0 keeps the whole file). Exit status is
+`0` when the residual scan finds no class left, `1` if redacted text still
+matches a class (a rule bug, never expected), and `2` on a usage error or an
+unreadable input. The checker opens no network connection and reads no title or
+package.
+
+On the fixture the checker reports one matched rule per class and the residual
+scan reads zero:
+
+```
+redaction-check: rules_version=1 source=support-bundle-fixture.log classes=5 values=10 residual=0
+class=user-folder rule=user-folder-rooted-path count=1
+class=user-folder rule=user-folder-env-reference count=1
+class=bearer-token rule=bearer-header count=1
+class=bearer-token rule=basic-header count=1
+class=bearer-token rule=jwt-token count=1
+class=email rule=email-address count=1
+class=account-id rule=account-id-field count=1
+class=secret-shaped rule=secret-assignment count=2
+class=secret-shaped rule=secret-prefix count=1
+```
+
+`tests/test_redaction_check.py` (standard library `unittest`, run in the CI
+`gates` job) holds the class table, rule ids, caps and opt-in default of this
+section equal to the checker constants, runs the fixture through the checker,
+and checks that the redacted output leaves no class behind.
