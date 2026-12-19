@@ -440,6 +440,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_SAVE_ROOT", "path"},
     {"BLACKWALL_SHADER_HEAP_CEILING", "bool"},
     {"BLACKWALL_SHADER_HEAP_LIMIT_BYTES", "bytes"},
+    {"BLACKWALL_SHADER_MODE_TRAPS", "bool"},
     {"BLACKWALL_SHADER_OVERRIDE_DIR", "path"},
     {"BLACKWALL_SHADOW_BUFFERS", "bool"},
     {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", "bool"},

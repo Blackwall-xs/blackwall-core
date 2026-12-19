@@ -43,6 +43,7 @@ constexpr uint32_t kSoppCbranchVccz = 0x006;
 constexpr uint32_t kSoppCbranchExecz = 0x008;
 constexpr uint32_t kSoppCbranchExecnz = 0x009;
 constexpr uint32_t kSoppBarrier = 0x00A;
+constexpr uint32_t kSoppTrap = 0x012;
 constexpr uint32_t kSop1MovB32 = 0x003;
 constexpr uint32_t kSop1AndSaveexecB32 = 0x03C;
 constexpr uint32_t kSop1GetpcB64 = 0x01F;
@@ -2967,12 +2968,128 @@ int main() {
         }
     }
 
+    // 14. Issue #639: a wave-ending form in the middle of a block ends the block
+    //     on a branch to the shared trap block, and the block's own exit edges go
+    //     with it.  The program below has a trap in block B whose cbranch exit
+    //     would reach D (taken) and J (not taken); J joins with a value from C as
+    //     well and so carries a phi, and D is reachable only through B.  With the
+    //     switch on, B ends at the trap, J's phi drops the edge from B, and D is
+    //     not laid out at all because the writer emits only blocks reachable from
+    //     the entry.  With the switch off the lift is the one it was, with both
+    //     exports laid out.
+    {
+        using blackwall::rdna2::kShaderModeTrapsEnvVar;
+
+        Asm a;
+        a.sopc(kSopcCmpLtU32, 0u, Inline(2));  // scc = s0 < 2
+        const Asm::Branch to_c = a.sopp(kSoppCbranchScc1);  // taken C, fallthrough B
+        // Block B: the trap sits in the middle of the block.
+        a.sopp_imm(kSoppTrap, 0u);
+        a.sop1(kSop1MovB32, 4u, Inline(9));   // s4 = 9, never reached
+        a.sop1(kSop1MovB32, 5u, Inline(3));   // s5 = 3, never reached
+        const Asm::Branch to_d = a.sopp(kSoppCbranchScc1);  // taken D, fallthrough J
+        // Block J: the join, reached from B's fallthrough and from C.
+        const size_t join_offset = a.pc();
+        a.vop1(kVop1MovB32, 0u, 0x80u | 4u);  // v0 = s4 (phi)
+        a.vop1(kVop1MovB32, 1u, 0x80u | 5u);  // v1 = s5 (phi)
+        a.export_mrt0(0u, 1u);
+        a.stop();
+        // Block C: the other predecessor of J.
+        const size_t c_offset = a.pc();
+        a.sop1(kSop1MovB32, 4u, Inline(2));
+        a.sop1(kSop1MovB32, 5u, Inline(1));
+        const Asm::Branch to_j = a.sopp(kSoppBranch);
+        // Block D: only B's taken edge reached it.
+        const size_t d_offset = a.pc();
+        a.vop1(kVop1MovB32, 1u, Inline(7));
+        a.export_mrt0(1u, 0u);
+        a.stop();
+        a.bind(to_c, c_offset);
+        a.bind(to_d, d_offset);
+        a.bind(to_j, join_offset);
+
+        // The IR shape the test relies on: J has two predecessors and a phi, and
+        // D is a block of its own.
+        IrProgram ir;
+        SX_CHECK(BuildsIr(a.code, ir));
+        size_t join_block = ir.blocks.size();
+        size_t d_block = ir.blocks.size();
+        for (size_t i = 0; i < ir.blocks.size(); ++i) {
+            if (ir.blocks[i].offset == join_offset) join_block = i;
+            if (ir.blocks[i].offset == d_offset) d_block = i;
+        }
+        SX_CHECK(join_block < ir.blocks.size());
+        SX_CHECK(d_block < ir.blocks.size());
+        SX_CHECK(ir.blocks[join_block].preds.size() == 2u);
+        SX_CHECK(!ir.blocks[join_block].phis.empty());
+
+        const auto count_store_outputs = [](const LiftedLayout& layout) {
+            size_t n = 0;
+            for (const LiftedBlock& block : layout.blocks) {
+                for (const std::string& call : block.calls) {
+                    if (call == "dx.op.storeOutput.f32") ++n;
+                }
+            }
+            return n;
+        };
+
+        // Switch off: the old lowering, both exports laid out and no trap count.
+        SetEnvSwitch(kShaderModeTrapsEnvVar, nullptr);
+        std::vector<uint8_t> off_dxbc;
+        LiftReport off_report{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), off_dxbc, UnoptimizedLift(),
+                                 &off_report)
+                     .ok());
+        SX_CHECK(off_report.unsupported_opcodes.empty());
+        SX_CHECK(off_report.mid_block_traps == 0u);
+        SX_CHECK(ModuleValidates(off_dxbc, "mid-block trap with the switch off"));
+        LiftedLayout off_layout;
+        SX_CHECK(ReadLiftedLayout(off_dxbc, off_layout));
+        const size_t off_exports = count_store_outputs(off_layout);
+        SX_CHECK(off_exports == 4u);
+
+        // Switch on: the trap ends block B, J keeps only C's incoming edge and
+        // D, reachable only from B, is not laid out.  The module validates
+        // unoptimized and optimized, and differs from the old bytes.
+        SetEnvSwitch(kShaderModeTrapsEnvVar, "1");
+        std::vector<uint8_t> on_dxbc;
+        LiftReport on_report{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), on_dxbc, UnoptimizedLift(),
+                                 &on_report)
+                     .ok());
+        SX_CHECK(on_report.unsupported_opcodes.empty());
+        SX_CHECK(on_report.mid_block_traps == 1u);
+        SX_CHECK(ModuleValidates(on_dxbc, "mid-block trap, switch on, unoptimized"));
+        SX_CHECK(on_dxbc != off_dxbc);
+        LiftedLayout on_layout;
+        SX_CHECK(ReadLiftedLayout(on_dxbc, on_layout));
+        SX_CHECK(count_store_outputs(on_layout) == 2u);
+
+        std::vector<uint8_t> on_opt_dxbc;
+        LiftReport on_opt_report{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), on_opt_dxbc, LiftOptions{},
+                                 &on_opt_report)
+                     .ok());
+        SX_CHECK(on_opt_report.mid_block_traps == 1u);
+        SX_CHECK(ModuleValidates(on_opt_dxbc, "mid-block trap, switch on, optimized"));
+        LiftedLayout on_opt_layout;
+        SX_CHECK(ReadLiftedLayout(on_opt_dxbc, on_opt_layout));
+        SX_CHECK(count_store_outputs(on_opt_layout) == 2u);
+
+        // The switch is read fresh on every lift: turning it off restores the
+        // old module bytes exactly.
+        SetEnvSwitch(kShaderModeTrapsEnvVar, nullptr);
+        std::vector<uint8_t> restored_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), restored_dxbc, UnoptimizedLift()).ok());
+        SX_CHECK(restored_dxbc == off_dxbc);
+    }
+
     std::cout << "[PASS] test_rdna2_cfg (CFG structuring, irreducible loops, bounded "
               << "s_setpc_b64 returns, quad helper lanes and discard, pixel heap-index "
               << "scalarization, bounded loop counters with a real exit edge on every "
               << "natural loop the structuring names, lane-mask-ended counted loops, the "
               << "bound ahead of a group barrier, side-entered loop tails, entry-edge "
-              << "phi wiring behind its switch; "
+              << "phi wiring and mid-block trap exits behind their switches; "
               << validated_modules << " modules checked by dxil.dll)\n";
     return 0;
 }

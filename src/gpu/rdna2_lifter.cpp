@@ -1528,6 +1528,8 @@ bool LoopReportEnabled() noexcept { return ExactOneEnv(kLoopReportEnvVar); }
 
 bool LoopShapeEnabled() noexcept { return ExactOneEnv(kLoopShapeEnvVar); }
 
+bool ShaderModeTrapsEnabled() noexcept { return ExactOneEnv(kShaderModeTrapsEnvVar); }
+
 bool HazardCountTestFoldEnabled(const LiftOptions& options) noexcept {
     // Issue #644: the repeated-count test fold is an AMD-class gate. The gate
     // bit must be set and the device class tag must carry the AMD vendor bit,
@@ -2952,6 +2954,118 @@ Status LiftRdna2ToDxil(
             unsupported_opcodes.end()) {
             unsupported_opcodes.push_back(text);
         }
+    };
+
+    // Issue #639: the switch that records the mode register's effect on the
+    // float operations after a write and gives a wave-ending form in the middle
+    // of a block its own exit.  With the switch off the lift is the one it was.
+    const bool shader_mode_traps = ShaderModeTrapsEnabled();
+    // Which IR blocks ended at a wave-ending form before their own exit, so the
+    // exit edges the IR named are not edges of the module any more.  The phi and
+    // loop counter wiring below drop the incoming entries these blocks would
+    // have contributed, and a successor nothing else reaches is never laid out
+    // because the writer emits only the blocks reachable from the entry.
+    std::vector<uint8_t> trap_ended(ir.blocks.size(), 0u);
+    size_t trap_block = SIZE_MAX;
+    auto ensure_trap_block = [&]() -> size_t {
+        if (trap_block == SIZE_MAX) {
+            trap_block = mod.NewBlock();
+            mod.Terminate(trap_block, dxil::Term::Ret());
+        }
+        return trap_block;
+    };
+    uint32_t mid_block_traps = 0;
+    uint32_t float_mode_writes = 0;
+    // A form whose name carries a float width token is a float operation for the
+    // mode register's rule: every float arithmetic, conversion, compare and
+    // packet form of the GFX10 table names `_f16`, `_f32` or `_f64`.
+    auto is_float_form_name = [](std::string_view form) {
+        if (form.empty()) return false;
+        return form.find("_f16") != std::string_view::npos ||
+               form.find("_f32") != std::string_view::npos ||
+               form.find("_f64") != std::string_view::npos;
+    };
+    std::vector<uint8_t> block_has_float(ir.blocks.size(), 0u);
+    bool program_has_float = false;
+    for (size_t i = 0; i < ir.blocks.size(); ++i) {
+        for (const IrInst& inst : ir.blocks[i].insts) {
+            const std::string_view form =
+                inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
+            if (!is_float_form_name(form)) continue;
+            block_has_float[i] = 1u;
+            program_has_float = true;
+        }
+    }
+    auto append_block_successors = [&](size_t b, std::vector<size_t>& out) {
+        if (b >= ir.blocks.size()) return;
+        const IrBlock& blk = ir.blocks[b];
+        switch (blk.exit.kind) {
+            case Exit::Kind::Jump:
+                out.push_back(blk.exit.taken);
+                break;
+            case Exit::Kind::Branch:
+                out.push_back(blk.exit.taken);
+                out.push_back(blk.exit.not_taken);
+                break;
+            case Exit::Kind::Indirect:
+                out.insert(out.end(), blk.exit.targets.begin(), blk.exit.targets.end());
+                break;
+            case Exit::Kind::End:
+                break;
+        }
+    };
+    // Whether a float operation can run after the instruction at `inst_index` of
+    // block `b`: later in the same block, or in a block reachable from it.  A
+    // block reached again from one of its own successors runs after the write,
+    // so any float operation in it counts, those ahead of the write included.
+    auto float_can_follow = [&](size_t b, size_t inst_index) -> bool {
+        const auto& insts = ir.blocks[b].insts;
+        for (size_t k = inst_index + 1u; k < insts.size(); ++k) {
+            const std::string_view form = insts[k].machine.name
+                                              ? std::string_view(insts[k].machine.name)
+                                              : std::string_view{};
+            if (is_float_form_name(form)) return true;
+        }
+        std::vector<size_t> work;
+        append_block_successors(b, work);
+        std::vector<uint8_t> seen(ir.blocks.size(), 0u);
+        while (!work.empty()) {
+            const size_t at = work.back();
+            work.pop_back();
+            if (at >= ir.blocks.size() || seen[at] != 0u) continue;
+            seen[at] = 1u;
+            if (block_has_float[at] != 0u) return true;
+            append_block_successors(at, work);
+        }
+        return false;
+    };
+    // The mode register's float fields: rounding in bits 0..3, denormal
+    // flushing in bits 4..7.  A write to another field changes no float answer.
+    auto mode_write_touches_float_fields = [](const HwRegField& field) {
+        if (field.id != static_cast<uint32_t>(HwReg::kMode)) return false;
+        if (field.offset >= 8u || field.size == 0u) return false;
+        return true;
+    };
+    // Whether a write of `value` to `field` leaves the float fields in a state
+    // other than the register's reset state.  A run-time value (no constant to
+    // read) may be anything, so it counts as a change.
+    auto mode_write_changes_float_fields = [&](const HwRegField& field, uint32_t value,
+                                               bool value_is_known) {
+        const uint32_t reset =
+            InitialHwReg(HwReg::kMode, program.sgprs, program.vgprs, program.lds_bytes);
+        if (!value_is_known) return true;
+        const uint32_t after = WriteHwRegField(reset, field, value);
+        return (after & 0xFFu) != (reset & 0xFFu);
+    };
+    // Flags one mode-register write that can change the rounding or flushing of
+    // a float operation after it.  The write's form name joins the unsupported
+    // list (so kReject refuses the program instead of emitting a numeric path
+    // with the wrong rounding) and `float_mode_writes` counts the write.
+    auto flag_float_mode_write = [&](std::string_view form, size_t b, size_t inst_index) {
+        if (!shader_mode_traps || !program_has_float) return;
+        if (!float_can_follow(b, inst_index)) return;
+        record_unsupported(form);
+        ++float_mode_writes;
     };
 
     // Stage F45: what the lift decided about the program's lane predicates and
@@ -7001,8 +7115,19 @@ Status LiftRdna2ToDxil(
                     // The same field written back.  What the write does to the
                     // modelled value is exact; a mode change that would alter the
                     // rounding of the float operations after it is not carried
-                    // into the DXIL those operations are lowered to (stage F39).
+                    // into the DXIL those operations are lowered to (stage F39),
+                    // and issue #639's switch records that write in the report
+                    // (and refuses it under kReject) where a float operation can
+                    // follow it.
                     const HwRegField field = DecodeHwRegField(*sop->imm);
+                    if (shader_mode_traps && mode_write_touches_float_fields(field)) {
+                        const std::optional<uint32_t> constant =
+                            ConstantOperandValue(inst.machine, sop->src[0]);
+                        if (mode_write_changes_float_fields(field, constant.value_or(0u),
+                                                            constant.has_value())) {
+                            flag_float_mode_write(name, b, inst_index);
+                        }
+                    }
                     hwreg_write(field.id, b,
                                 hwreg_field_write(hwreg_read(field.id, b), field,
                                                   read_op(cur, inst, sop->src[0])));
@@ -11147,20 +11272,40 @@ Status LiftRdna2ToDxil(
                     // module; the halt variant still halts the wave it was
                     // issued on, which is the wave end below.
                     if (name == "s_sendmsghalt") {
-                        mod.Terminate(cur, dxil::Term::Ret());
-                        block_ended = true;
+                        if (shader_mode_traps) {
+                            // Issue #639: the halt is a wave end wherever it
+                            // sits, so it leaves the block through the shared
+                            // trap exit and the block's own exit edges go.
+                            mod.Terminate(cur, dxil::Term::Br(ensure_trap_block()));
+                            block_ended = true;
+                            trap_ended[b] = 1u;
+                            if (inst_index + 1u < block.insts.size()) ++mid_block_traps;
+                        } else {
+                            mod.Terminate(cur, dxil::Term::Ret());
+                            block_ended = true;
+                        }
                     }
                 } else if (name == "s_sethalt" || name == "s_setkill" ||
                            name == "s_trap") {
                     // The three ways a program ends a wave before its own end:
                     // halting it, killing it, and trapping it.  DXIL's thread
-                    // end is the only exit a module has, so a form that closes
-                    // its block ends this thread there and the rest of the block
-                    // is not emitted.  One that sits in the middle of a block
-                    // leaves the block whole: ending it would leave the phis of
-                    // the blocks that follow it with an entry for an edge that no
-                    // longer branches, which the validator refuses (stage F39).
-                    if (&inst == &block.insts.back()) {
+                    // end is the only exit a module has, so with issue #639's
+                    // switch off a form that closes its block ends this thread
+                    // there and one in the middle of a block leaves the block
+                    // whole (stage F39).  With the switch on a form in the middle
+                    // of a block ends it too: the block branches to one shared
+                    // trap block that returns, the block's own exit edges are
+                    // gone, and the phi and loop wiring below drop the incoming
+                    // entries that named those edges, so no phi is left with a
+                    // dead edge.  A block that only this trap block reached is
+                    // never laid out because the writer emits only blocks
+                    // reachable from the entry.
+                    if (shader_mode_traps) {
+                        mod.Terminate(cur, dxil::Term::Br(ensure_trap_block()));
+                        block_ended = true;
+                        trap_ended[b] = 1u;
+                        if (inst_index + 1u < block.insts.size()) ++mid_block_traps;
+                    } else if (&inst == &block.insts.back()) {
                         mod.Terminate(cur, dxil::Term::Ret());
                         block_ended = true;
                     }
@@ -11169,12 +11314,19 @@ Status LiftRdna2ToDxil(
                     // The value is recorded in the model so a `s_getreg_b32` of
                     // the same field reads back what the program wrote, but the
                     // float operations after it keep the rounding the DXIL module
-                    // was compiled with (stage F39).
+                    // was compiled with (stage F39).  With issue #639's switch on
+                    // a write that changes either field and can be followed by a
+                    // float operation is recorded in the report and refused under
+                    // kReject instead of staying silent.
                     const uint32_t id = static_cast<uint32_t>(HwReg::kMode);
                     const HwRegField field = name == "s_round_mode"
                                                  ? HwRegField{id, 0u, 4u, false}
                                                  : HwRegField{id, 4u, 4u, false};
                     const uint32_t value = sopp->imm;
+                    if (shader_mode_traps && mode_write_touches_float_fields(field) &&
+                        mode_write_changes_float_fields(field, value, true)) {
+                        flag_float_mode_write(name, b, inst_index);
+                    }
                     hwreg_write(id, b, hwreg_field_write(hwreg_read(id, b), field,
                                                          mod.I32(value)));
                 } else {
@@ -11664,6 +11816,18 @@ Status LiftRdna2ToDxil(
         const size_t header = loop.header;
         if (header >= ir.blocks.size()) continue;
         if (ir.blocks[header].preds.empty()) continue;
+        // Issue #639: a loop carrying a block whose own exit was replaced by a
+        // trap still has a real exit edge (the trap block), so it needs no
+        // guard, and the counter phi below must not name the edges the trap took
+        // away.
+        bool loop_has_trap_exit = false;
+        for (size_t member : loop.blocks) {
+            if (member < trap_ended.size() && trap_ended[member] != 0u) {
+                loop_has_trap_exit = true;
+                break;
+            }
+        }
+        if (loop_has_trap_exit) continue;
         // Issue #527: a loop that counts itself to a literal constant has a
         // finite iteration count the program states, so it keeps its own exit
         // and no stage-scaled guard is put on it.
@@ -11748,6 +11912,9 @@ Status LiftRdna2ToDxil(
         std::map<size_t, dxil::V> increments;
         const auto ahead = loop_ahead.find(header);
         for (size_t pred : header_ir.preds) {
+            // Issue #639: a predecessor whose block ended on a trap no longer
+            // branches to the header, so the counter phi must not name it.
+            if (pred < trap_ended.size() && trap_ended[pred] != 0u) continue;
             const auto edge = edge_end.find({pred, header});
             const size_t edge_block = carried_edge_block(
                 edge != edge_end.end() ? edge->second : block_end[pred]);
@@ -11797,6 +11964,10 @@ Status LiftRdna2ToDxil(
                 inc.reserve(phi.args.size());
                 for (size_t k = 0; k < phi.args.size(); ++k) {
                     const size_t pred = block.preds[k];
+                    // Issue #639: a predecessor whose block ended on a trap no
+                    // longer branches here, so its incoming entry is dropped
+                    // rather than left naming an edge the module does not have.
+                    if (pred < trap_ended.size() && trap_ended[pred] != 0u) continue;
                     const auto edge = edge_end.find({pred, b});
                     // i354: a predecessor whose terminator the loop guard moved
                     // behind its own exit edge reaches this block from the
@@ -12953,6 +13124,8 @@ Status LiftRdna2ToDxil(
     out_dxbc = dxil::BuildDxbcContainer(container_parts);
     if (report != nullptr) {
         report->unsupported_opcodes = unsupported_opcodes;
+        report->mid_block_traps = mid_block_traps;
+        report->float_mode_writes = float_mode_writes;
         // The spill arena is the UAV at register 1: a module that reached it is a
         // module whose `scratch_*` accesses have somewhere to go only once the
         // runtime binds that register.
@@ -13196,6 +13369,10 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, LoopCounterCap(program.stage));
     h = Fold(h, LoopReportEnabled() ? 1u : 0u);
     h = Fold(h, LoopShapeEnabled() ? 1u : 0u);
+    // Issue #639: the mode-register rule and the mid-block trap lowering change
+    // what a lift emits and what it refuses, so a run with the switch flipped
+    // never reuses an entry made under the other state.
+    h = Fold(h, ShaderModeTrapsEnabled() ? 1u : 0u);
     // Issue #531: the probed host view-heap limit decides the null slot a
     // computed view index is clamped to, so a run under another limit never
     // reuses an entry made under this one.
