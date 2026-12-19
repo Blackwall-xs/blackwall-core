@@ -145,6 +145,55 @@ covers the rules with standard library `unittest` only.
 
 ---
 
+## 3.1 `blackwall.crash-evidence/1` additive members `av_trace` and `dred`
+
+Issue #766 adds two objects to the crash evidence record written by
+`WriteCrashEvidence`
+([`include/blackwall/runtime/crash_report.h`](../include/blackwall/runtime/crash_report.h),
+[`src/runtime/crash_report.cpp`](../src/runtime/crash_report.cpp)). Both are
+additive members of the existing `blackwall.crash-evidence/1` tag: a consumer
+that does not know them still reads every earlier member, and an older record
+without them still parses. Both are copied inside the fault path from fixed
+snapshots (`ReadAvTraceFixed`, `ReadDredCaptureStateFixed`) that allocate
+nothing and use a try-lock, so a lock the faulting thread holds leaves the
+section `readable: false` instead of waiting. Neither object carries a host
+path, a title name or a guest address.
+
+`av_trace` is the bounded tail of the AV trace ring:
+
+| Member | Type | Contract |
+| :--- | :--- | :--- |
+| `enabled` | bool | True when the AV trace switch was armed (`BLACKWALL_AV_TRACE` or its alias `BLACKWALL_TRACE_AV`). |
+| `readable` | bool | False when the ring lock was held at the read; the entries are then absent and not trustworthy. |
+| `recorded` | number | Total records the ring had taken at the read, not the bounded entry count. |
+| `count` | number | Number of entries present, at most 16. |
+| `entries` | array of objects | Oldest first, the last `count` records: `seq` (number, the ring's record number), `api` (string, the call token the producer recorded, at most 31 characters), `detail` (string, short detail, at most 55 characters, path-like text reduced to its file name), `result` (string, `"0x..."` hex of the returned value). |
+
+`dred` is the DRED capture state published at device creation:
+
+| Member | Type | Contract |
+| :--- | :--- | :--- |
+| `armed` | bool | True when `BLACKWALL_DRED=1` armed the deep breadcrumb-context capture. |
+| `capture_requested` | bool | True when a device creation applied the DRED settings object and forced auto-breadcrumbs and page-fault reporting on. |
+| `readable` | bool | False when the published state's lock was held at the read; the fields below are then false and not trustworthy. |
+| `settings` | bool | The `ID3D12DeviceRemovedExtendedDataSettings` object was present. |
+| `settings1` | bool | The `ID3D12DeviceRemovedExtendedDataSettings1` object was present. |
+| `auto_breadcrumbs` | bool | Auto-breadcrumbs were forced on. |
+| `page_fault` | bool | Page-fault reporting was forced on. |
+| `breadcrumb_context` | bool | Breadcrumb context capture was forced on (`BLACKWALL_DRED=1`). |
+
+`blackwall diagnose` folds both objects into the `crash_evidence` object of
+`blackwall.diagnose/1` as `av_trace` and `dred` with the same members, and the
+Markdown prints one line for each: `- AV trace: ...` (not armed, unreadable, or
+the entry count with the newest call token and result) and `- DRED: ...` (armed
+or not armed, capture requested or not, and the settings summary). Both are
+emitted only when the record carried the object, so an older or malformed
+record keeps the pre-#766 diagnose JSON and Markdown unchanged. A member of
+another type folds nothing; an `av_trace.entries` element that is not an object
+is skipped, and at most 16 entries are kept.
+
+---
+
 ## 4. Related Versioned Schemas
 
 Section 3 above is the compatibility matrix; this related-schema table is
