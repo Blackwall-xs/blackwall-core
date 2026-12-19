@@ -394,6 +394,9 @@ std::string RenderStage4(const Stage4Verdict& verdict) {
     if (!verdict.budget_tier.empty()) {
         body += "budget_tier: " + verdict.budget_tier + "\n";
     }
+    if (!verdict.memory_band.empty()) {
+        body += "memory_band: " + verdict.memory_band + "\n";
+    }
     if (!verdict.source.empty()) {
         body += "source: " + verdict.source + "\n";
     }

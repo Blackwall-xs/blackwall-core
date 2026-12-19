@@ -2928,8 +2928,12 @@ Status PlanAliasPoolPacking(const XMemPageRegistry& registry,
 }
 
 XMemPageRegistry& SharedXMemPageRegistry() {
-    static XMemPageRegistry registry;
-    return registry;
+    // Deliberately never destroyed: a shim module can still read the registry
+    // (the live run evidence session samples tracked GPU bytes) while the
+    // module unloads at process exit, after its function-local statics have
+    // been destroyed.
+    static XMemPageRegistry* registry = new XMemPageRegistry();
+    return *registry;
 }
 
 // ---------------------------------------------------------------------------

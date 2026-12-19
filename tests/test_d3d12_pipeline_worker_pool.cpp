@@ -343,6 +343,125 @@ void ABadStateIsSkipped() {
     SX_REQUIRE(bad[0] == key);
 }
 
+// Issue #838: a failed compile is attributed to device loss when the compile's
+// device-lost query says the device is gone, and to the pipeline otherwise. A
+// device-lost failure records no strike, leaves the key not bad and marks it
+// excluded for the run only; a pipeline fault marks only the key being
+// compiled while another in-flight key stays clean.
+void DeviceLostFailuresAreNotPipelineFaults() {
+    // Pure classification: a success never asks the query, a failure asks it
+    // once, and a query that throws leaves the failure on the pipeline.
+    int asked = 0;
+    const PipelineDeviceLostQuery gone = [&asked]() {
+        ++asked;
+        return true;
+    };
+    const PipelineDeviceLostQuery throwing = []() -> bool { throw 1; };
+    SX_REQUIRE(ClassifyPipelineCompileFailure(Status::Ok(), gone) ==
+               PipelineCompileFailure::kNone);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(Status::Ok(), throwing) ==
+               PipelineCompileFailure::kNone);
+    SX_REQUIRE(asked == 0);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::DeviceError, "synthetic failure"), gone) ==
+               PipelineCompileFailure::kDeviceLost);
+    SX_REQUIRE(asked == 1);
+    const PipelineDeviceLostQuery healthy = []() { return false; };
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::DeviceError, "synthetic failure"), healthy) ==
+               PipelineCompileFailure::kPipelineFault);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::ShaderError, "synthetic failure"),
+                   PipelineDeviceLostQuery{}) == PipelineCompileFailure::kPipelineFault);
+    SX_REQUIRE(ClassifyPipelineCompileFailure(
+                   Status::Error(StatusCode::DeviceError, "synthetic failure"), throwing) ==
+               PipelineCompileFailure::kPipelineFault);
+
+    // A device-lost failure leaves the key not bad, records no strike and marks
+    // it excluded for the rest of the run.
+    PipelineWorkerPool pool(1, 100);
+    std::atomic<bool> device_lost{true};
+    std::atomic<int> calls{0};
+    const uint64_t key = 0xd838ull;
+    SX_REQUIRE(pool.Submit(
+        key,
+        [&calls]() {
+            calls.fetch_add(1);
+            return Status::Error(StatusCode::DeviceError, "synthetic device lost");
+        },
+        [&device_lost]() { return device_lost.load(); }));
+    SX_REQUIRE(pool.Await(key).outcome == PipelineWait::kBad);
+    pool.Drain();
+    SX_REQUIRE(calls.load() == 1);
+    SX_REQUIRE(!pool.IsBad(key));
+    SX_REQUIRE(pool.BadKeys().empty());
+    SX_REQUIRE(pool.IsDeviceLostExcluded(key));
+    const std::vector<uint64_t> excluded = pool.DeviceLostExcludedKeys();
+    SX_REQUIRE(excluded.size() == 1u);
+    SX_REQUIRE(excluded[0] == key);
+    SX_REQUIRE(!pool.Submit(key, []() { return Status::Ok(); }));
+    const Status refused = pool.CompileNow(key, [&calls]() {
+        calls.fetch_add(1);
+        return Status::Ok();
+    });
+    SX_REQUIRE(!refused.ok());
+    SX_REQUIRE(calls.load() == 1);
+    PipelinePoolStats stats = pool.Stats();
+    SX_REQUIRE(stats.failed == 1u);
+    SX_REQUIRE(stats.bad_marks == 0u);
+    SX_REQUIRE(stats.pipeline_faults == 0u);
+    SX_REQUIRE(stats.device_lost_failures == 1u);
+    SX_REQUIRE(stats.device_lost_excluded == 1u);
+    SX_REQUIRE(stats.device_lost_skips == 2u);
+
+    // A genuine pipeline fault marks only the key being compiled, while a second
+    // compile still in flight stays clean and finishes ready.
+    PipelineWorkerPool two(2, 5000);
+    std::atomic<int> entered{0};
+    std::atomic<bool> release{false};
+    std::atomic<bool> other_done{false};
+    const uint64_t faulty = 0xd839ull;
+    const uint64_t other = 0xd83aull;
+    SX_REQUIRE(two.Submit(
+        faulty,
+        [&entered, &release]() -> Status {
+            entered.fetch_add(1);
+            const auto deadline = Clock::now() + std::chrono::seconds(5);
+            while (!release.load() && Clock::now() < deadline) std::this_thread::yield();
+            return Status::Error(StatusCode::ShaderError, "synthetic pipeline fault");
+        },
+        []() { return false; }));
+    SX_REQUIRE(two.Submit(
+        other,
+        [&entered, &other_done]() -> Status {
+            entered.fetch_add(1);
+            other_done.store(true);
+            return Status::Ok();
+        },
+        []() { return false; }));
+    // Let both compiles run together before either answers, so the clean one is
+    // genuinely in flight when the faulty one is charged.
+    const auto enter_deadline = Clock::now() + std::chrono::seconds(5);
+    while (entered.load() < 2 && Clock::now() < enter_deadline) std::this_thread::yield();
+    SX_REQUIRE(entered.load() == 2);
+    SX_REQUIRE(other_done.load());
+    release.store(true);
+    two.Drain();
+    SX_REQUIRE(two.IsBad(faulty));
+    SX_REQUIRE(!two.IsBad(other));
+    SX_REQUIRE(!two.IsDeviceLostExcluded(faulty));
+    SX_REQUIRE(!two.IsDeviceLostExcluded(other));
+    SX_REQUIRE(two.IsDone(other));
+    stats = two.Stats();
+    SX_REQUIRE(stats.bad_marks == 1u);
+    SX_REQUIRE(stats.pipeline_faults == 1u);
+    SX_REQUIRE(stats.device_lost_failures == 0u);
+    SX_REQUIRE(stats.device_lost_excluded == 0u);
+    const std::vector<uint64_t> bad_keys = two.BadKeys();
+    SX_REQUIRE(bad_keys.size() == 1u);
+    SX_REQUIRE(bad_keys[0] == faulty);
+}
+
 // A compile that takes longer than the threshold is remembered as slow, so a run
 // can name the states responsible for its hitches.
 void ASlowStateIsRemembered() {
@@ -1121,6 +1240,7 @@ int main() {
     ACompileMayCreateAnotherState();
     TheDisabledWaitLeavesTheCallerItsOwnCompile();
     ABadStateIsSkipped();
+    DeviceLostFailuresAreNotPipelineFaults();
     ASlowStateIsRemembered();
     TheJournalSurvivesTheProcess();
     TheBookIsRecordedAndSharded();

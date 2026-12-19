@@ -67,6 +67,10 @@ struct CliOptions {
     // wins over any title-id profile, including the synthetic one.
     bool has_budget_tier = false;
     blackwall::bench::Stage4BudgetTier budget_tier = blackwall::bench::Stage4BudgetTier::Fps30;
+    // Issue #755: the VRAM band a budget tier's three memory and copy ceilings
+    // come from when the host publishes no dedicated VRAM. With no band the
+    // three rows stay measured and carry no ceiling.
+    blackwall::bench::Stage4MemoryBand memory_band{};
 };
 
 void PrintUsage() {
@@ -104,6 +108,11 @@ void PrintUsage() {
         "  --budget-tier ID           judge the run against a generic performance budget\n"
         "                             tier, 30fps or 60fps, instead of the title-id profile;\n"
         "                             an unknown or malformed id is refused (default: none)\n"
+        "  --memory-band BAND         the VRAM band a budget tier's three memory and copy\n"
+        "                             ceilings come from: under-4gib, 4to6gib, 6to10gib,\n"
+        "                             10to16gib or 16gib-plus. Used only when no adapter\n"
+        "                             publishes dedicated VRAM (default: none, the three\n"
+        "                             rows stay measured and carry no ceiling)\n"
         "\n"
         "exit status: 0 the run and its gates passed, 1 the run failed, 2 the Stage 4 gate\n"
         "failed\n");
@@ -270,6 +279,13 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
                 return false;
             }
             options.has_budget_tier = true;
+        } else if (flag == "--memory-band" && has_value) {
+            const blackwall::Status parsed =
+                blackwall::bench::ParseStage4MemoryBand(argv[++index], options.memory_band);
+            if (!parsed.ok()) {
+                std::fprintf(stderr, "blackwall_bench: %s\n", parsed.message.c_str());
+                return false;
+            }
         } else {
             std::fprintf(stderr, "blackwall_bench: unknown or incomplete argument: %s\n",
                          flag.c_str());
@@ -426,9 +442,12 @@ int main(int argc, char** argv) {
         const std::string title_id =
             options.has_title ? options.title_id
                               : std::string(blackwall::bench::kFrameLogReportTitleId);
+        // A frame log opens no adapter, so the band option is the only band a
+        // budget tier can take its three cost ceilings from.
         const blackwall::bench::Stage4Targets targets =
             options.has_budget_tier
-                ? blackwall::bench::Stage4BudgetTierTargets(title_id, options.budget_tier)
+                ? blackwall::bench::Stage4BudgetTierTargets(title_id, options.budget_tier,
+                                                            options.memory_band)
                 : blackwall::bench::DefaultStage4Targets(title_id);
         blackwall::bench::TitleMeasurement measurement =
             blackwall::bench::Stage4ReportFromFrameLog(samples, title_id, targets,
@@ -543,10 +562,15 @@ int main(int argc, char** argv) {
     if (options.evaluate_stage4) {
         // An explicit budget tier is the acceptance bar even for the synthetic
         // title id: selecting a tier never needs the synthetic ladder profile.
+        // Issue #755: a tier's three cost ceilings come from the narrowest band
+        // among the adapters that publish dedicated VRAM, else from the band
+        // option when none publishes one, else no band.
+        const blackwall::bench::Stage4MemoryBand band =
+            blackwall::bench::Stage4MemoryBandForMeasurement(measurement, options.memory_band);
         const blackwall::bench::Stage4Targets targets =
             options.has_budget_tier
                 ? blackwall::bench::Stage4BudgetTierTargets(options.title_id,
-                                                            options.budget_tier)
+                                                            options.budget_tier, band)
                 : blackwall::bench::DefaultStage4Targets(options.title_id);
         measurement.stage4 =
             blackwall::bench::EvaluateStage4(measurement, targets, options.require_targets);

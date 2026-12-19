@@ -538,6 +538,7 @@ build/blackwall_bench --internal-resolutions 1280x720,1920x1080,2560x1440
 build/blackwall_bench --output-resolution 1920x1080 --cache-mode cold
 build/blackwall_bench --arm r1-rung2-vs-rung3 --duration-s 60 --json r1.json
 build/blackwall_bench --title my-title --budget-tier 30fps --require-targets
+build/blackwall_bench --title my-title --budget-tier 60fps --memory-band 10to16gib
 ```
 
 | Flag | Default | Meaning |
@@ -558,6 +559,7 @@ build/blackwall_bench --title my-title --budget-tier 30fps --require-targets
 | `--no-stage4` | off | Skip the Stage 4 verdict: the report carries no `stage4` block and no gate runs |
 | `--require-targets` | off | Count the title's thresholds as a gate: the run fails when a measured metric is outside its target |
 | `--budget-tier ID` | none | Judge the run against the generic `30fps` or `60fps` performance budget tier instead of the title-id profile; an unknown or malformed id is refused with a named error |
+| `--memory-band BAND` | none | The VRAM band (`under-4gib`, `4to6gib`, `6to10gib`, `10to16gib`, `16gib-plus`) a budget tier's three memory and copy ceilings come from when no adapter publishes dedicated VRAM; an unknown id is refused with a named error. With no band the three rows stay measured and carry no ceiling (section 6.3.2) |
 | `--from-frame-log PATH` | none | Judge a run's frame log instead of running the synthetic workload (section 6.8): no adapter is opened, the log's frame periods give the frame times and both rates, and the copy, memory and ladder rows are reported unmeasured |
 
 The exit status is `0` when the run and the gates it counted passed, `1` when the
@@ -638,7 +640,13 @@ Three rules keep the verdict from reading better than it is:
   no sample at all is the unmeasured case;
 - a title with no thresholds is not a pass for the targets gate. It is reported
   as measured, and `--require-targets` on it fails, because a run cannot meet
-  targets that were never written.
+  targets that were never written;
+- the memory band status is a gate input (issue #755): when the report's
+  generic VRAM-band budget (section 1.5) has an overall status of `fail`, the
+  run is outside its memory budget whatever the metric rows say, and
+  `targets_met` is false. The band is reported and not enforced on a shared
+  runner, the same as any other threshold, so `--require-targets` is what turns
+  a failed band into a failed run.
 
 ### 6.3 Profiles
 
@@ -699,10 +707,9 @@ the report in the same `metrics[]` rows as the synthetic profile: `target` in
 the metric's own unit, `at_least` for the direction and `target_met` for the
 comparison. The 60fps tier shares its frame-time and rate ceilings with the
 synthetic profile's 60 fps floor; it differs in the ladder (one rung, no scaled
-rung required) and in the three rows a tier does not threshold
-(`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`). Those three
-are costs of the harness's own path rather than part of a package's frame
-budget, so a tier leaves them measured and unthresholded.
+rung required) and in the three memory and copy rows
+(`bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes`), which carry
+a ceiling only when a memory band was selected (section 6.3.2).
 
 The verdict names the tier in `budget_tier` and in its summary
 (`(profile: <title_id>, budget tier: 30fps)`), so a playability criterion can
@@ -710,6 +717,58 @@ reference the tier id and the thresholds the report already carries instead of
 copying the numbers. `Stage4BudgetTierTargets(title_id, tier)` is the
 programmatic entry point for a package that judges its own measurement without
 the CLI.
+
+### 6.3.2 Memory band ceilings for a tier (issue #755)
+
+The three cost rows a tier leaves open take their ceilings from the memory
+policy of a VRAM band (section 1.5), so the memory budget that the report
+already computes can fail a run instead of only printing beside it.
+
+**Selecting the band.** The band is the adapter's own band, classified from the
+dedicated VRAM the report's adapters publish: the narrowest band among the
+adapters that publish dedicated VRAM, because a gate the smallest card passes
+and a larger one misses has not been passed. When the host publishes no
+dedicated VRAM at all (zero, an integrated or software adapter), the
+`--memory-band BAND` option supplies the band instead; with neither the tier
+selects no band and no ceiling is invented. The five band ids are the stable
+names `under-4gib`, `4to6gib`, `6to10gib`, `10to16gib` and `16gib-plus`, the
+same names `gpu::VramBandName` gives; an unknown id is refused with
+`StatusCode::InvalidArgument` naming the refused text and the five names, and
+`blackwall_bench` exits `1`. `--memory-band` applies to a budget tier only and
+is ignored without one, because the synthetic profile keeps its own ceilings.
+
+| Metric | Unit | Direction | 6to10gib ceiling (one band) | Where it comes from |
+| :--- | :--- | :--- | :--- | :--- |
+| `bytes_copied_per_frame` | `bytes` | at most | 4 GiB | the band's tracked GPU ceiling |
+| `peak_rss_bytes` | `bytes` | at most | 4 GiB | the band's RSS ceiling |
+| `peak_commit_bytes` | `bytes` | at most | 6 GiB | the band's commit ceiling |
+
+The ceilings per band are the three limits `MemoryBudgetPolicyForBand` sets
+(`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`): the copy row takes
+the tracked GPU ceiling, the two process-memory rows their own ceilings. They
+reach the report in the same `metrics[]` rows as every other threshold
+(`has_target`, `target`, `at_least`, `target_met`), and the verdict carries the
+band id in `memory_band` and in its summary
+(`(profile: <title_id>, budget tier: 60fps, memory band: 6to10gib)`).
+`Stage4TierBudgetFor(tier, band)` and `Stage4BudgetTierTargets(title_id, tier,
+band)` are the programmatic forms; the one-argument and two-argument forms
+select no band, so the three rows stay measured and unthresholded.
+
+**The no-band case.** A tier with no band still measures
+`bytes_copied_per_frame`, `peak_rss_bytes` and `peak_commit_bytes` and carries
+no ceiling for them: the rows report `has_target` false and the verdict reports
+`memory_band` empty. That is the old tier behaviour, unchanged, and it is what
+a host that publishes no VRAM gets when no `--memory-band` is given.
+
+**The band status as a gate input.** The generic VRAM-band budget of section
+1.5 is evaluated against the same band: an adapter that publishes dedicated
+VRAM keeps its own band, and an adapter that publishes none is judged at the
+selected band (or at the lowest band when no band was selected, as before).
+When the overall band status is `fail` the targets gate cannot be met:
+`targets_met` is false even if all ten metric rows are inside their ceilings,
+which is how a tracked GPU allocation over the band ceiling fails a run that
+its memory rows do not catch. The summary and the failure text name the band
+and the failing readings (`memory band 6to10gib status is fail (gpu)`).
 
 ### 6.4 The verdict in the report
 
@@ -724,9 +783,10 @@ The `stage4` object:
 | :--- | :--- | :--- |
 | `profile` | string | The profile's title id |
 | `budget_tier` | string | The generic budget tier the thresholds came from, `30fps` or `60fps`, or empty when the profile was selected by title id alone |
+| `memory_band` | string | Issue #755: the VRAM memory band a tier's three memory and copy ceilings came from, `under-4gib` to `16gib-plus`, or empty when no band was selected |
 | `source` | string | Where the thresholds come from, in one sentence |
 | `measured_per_title` | bool | The first gate |
-| `targets_met` | bool | The second gate as computed |
+| `targets_met` | bool | The second gate as computed; false when a measured metric is outside its target, when no threshold is set, or when the memory band status is fail |
 | `targets_enforced` | bool | Whether the second gate counted on this run |
 | `summary` | string | What the two gates concluded, in one sentence |
 | `metrics` | array of object | One entry per metric, in the order of section 6.1 |
@@ -853,6 +913,23 @@ names in section 6.1) has a `measured` reading with a value. It does not turn
 the tier thresholds into a gate; that stays `--require-targets` on a quiet
 host. The 30 fps CI invocation runs the gate with this assertion.
 
+**Memory band input (issue #755).** The gate always reads the report's stage4
+memory band fields when they are present (a report without a `stage4` block or
+without a `memory_budget` block is tolerated so older reports keep passing).
+The baseline `memory_bands` table is the fixture the checks read: the five band
+ids, each with the three ceiling keys of the band's memory policy
+(`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the same numbers
+section 1.5 documents. The gate checks three things: the
+`stage4.memory_budget` block's `band` is one of the five and its three limits
+equal that band's table entry; when `stage4.memory_band` names a band, the
+three rows `bytes_copied_per_frame` (`gpu_limit_bytes`), `peak_rss_bytes`
+(`rss_limit_bytes`) and `peak_commit_bytes` (`commit_limit_bytes`) are measured
+and carry targets equal to that band's ceilings, while a report whose
+`memory_band` is empty (a tier with no band) is left with the three rows
+measured and unthresholded; and a `memory_budget.status` of `fail` requires
+`stage4.targets_met` to be false. A mismatch fails the gate with a line naming
+the band, the row or the limit that disagreed.
+
 A cost regresses when it rises above `target * (1 + tolerance / 100)`. The
 check runs on every adapter the report covers: a gate a fast adapter passes
 and a slow one misses has not been passed (section 6.2). It prints plain-text
@@ -883,7 +960,10 @@ each metric across repeated runs) and the host in the baseline's `source`
 field so the next reviewer can see the evidence the ceiling stands on. The
 additive `cache` floors follow the same rule: edit them with the host class and
 record the measured cache counts in `source`, and never lower a floor to let a
-zero-hit warm report or a zero-miss cold report pass.
+zero-hit warm report or a zero-miss cold report pass. The additive
+`memory_bands` table follows the memory policy of section 1.5: change it in the
+same PR as the policy change it mirrors and name both in the commit, never move
+a band ceiling to make a report pass.
 
 ### 6.7 The playability acceptance bar
 

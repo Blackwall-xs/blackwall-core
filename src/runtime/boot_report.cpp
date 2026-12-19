@@ -612,6 +612,29 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     return true;
 }
 
+bool ParseBootReportFaultCode(const std::string& text, uint32_t* out) noexcept {
+    if (out == nullptr || text.size() < 3) return false;
+    size_t begin = 0;
+    size_t end = text.size();
+    while (begin < end && (text[begin] == ' ' || text[begin] == '\t')) ++begin;
+    while (end > begin && (text[end - 1] == ' ' || text[end - 1] == '\t')) --end;
+    if (end - begin < 3) return false;
+    if (text[begin] != '0' || (text[begin + 1] != 'x' && text[begin + 1] != 'X')) return false;
+    uint64_t value = 0;
+    for (size_t i = begin + 2; i < end; ++i) {
+        const char ch = text[i];
+        int digit = -1;
+        if (ch >= '0' && ch <= '9') digit = ch - '0';
+        else if (ch >= 'a' && ch <= 'f') digit = 10 + (ch - 'a');
+        else if (ch >= 'A' && ch <= 'F') digit = 10 + (ch - 'A');
+        if (digit < 0) return false;
+        value = (value << 4) | static_cast<uint64_t>(digit);
+        if (value > 0xFFFFFFFFull) return false;
+    }
+    *out = static_cast<uint32_t>(value);
+    return true;
+}
+
 void ArmBootReportForFault(const std::string& path, const BootReport& pending) {
     if (path.empty() || path == "-") {
         DisarmBootReportForFault();
