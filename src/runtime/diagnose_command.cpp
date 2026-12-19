@@ -10,6 +10,8 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
+#include "blackwall/runtime/virtual_drive.h"
+
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -28,6 +30,7 @@ using blackwall::runtime::LocalTimestampName;
 using blackwall::runtime::ReadWholeFile;
 using blackwall::runtime::RunBoundedBoot;
 using blackwall::runtime::WriteWholeFile;
+using blackwall::vfs::ParsePackageDriveLetter;
 
 // Issue #624: the newest `blackwall-crash-evidence-<pid>-<tick>-<phase>.json`
 // the fault path left in the dump folder, by the tick in its own name. Empty
@@ -96,7 +99,10 @@ void PrintUsage() {
         << "  --out DIR       artifact directory (default: a new directory under the temp dir)\n"
         << "  --warp          run the boot on WARP instead of the host adapter\n"
         << "  --sample-ms N   thread sample interval (default 1000)\n"
-        << "  --frames N      frames the boot may run (default 1)\n";
+        << "  --frames N      frames the boot may run (default 1)\n"
+        << "  --safe-mode     pass --safe-mode to the boot\n"
+        << "  --profile PATH  pass --profile PATH to the boot (a title profile file)\n"
+        << "  --package-drive L  pass --package-drive with one letter A-Z to the boot\n";
 }
 
 bool ParsePositive(unsigned* out, const char* text, unsigned maximum) {
@@ -112,17 +118,7 @@ BoundedBootOutcome RunDiagnoseBoot(const DiagnoseOptions& options,
                                    const std::string& log_path) {
     BoundedBootRequest request;
     request.executable = CurrentExecutablePath();
-    request.args = {"boot",
-                    options.package,
-                    "--headless",
-                    "--in-process",
-                    options.prefer_warp ? "--warp" : "--gpu",
-                    "--boot-trace",
-                    "--import-routing",
-                    "--tls-slot0-redirect",
-                    "--trace",
-                    "--frames",
-                    std::to_string(options.frames)};
+    request.args = BuildDiagnoseBootArgs(options);
     request.timeout_seconds = options.timeout_seconds;
     request.log_path = log_path;
     request.label = "diagnose";
@@ -172,6 +168,26 @@ int RunDiagnoseCommand(int argc, char** argv) {
                 std::cerr << "[diagnose] --frames needs a positive number\n";
                 return 2;
             }
+        } else if (arg == "--safe-mode") {
+            options.safe_mode = true;
+        } else if (arg == "--profile") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::cerr << "[diagnose] --profile needs a file path\n";
+                return 2;
+            }
+            options.profile_path = argv[++i];
+        } else if (arg == "--package-drive") {
+            if (i + 1 >= argc) {
+                std::cerr << "[diagnose] --package-drive needs one letter A-Z\n";
+                return 2;
+            }
+            const char letter = ParsePackageDriveLetter(argv[++i]);
+            if (letter == 0) {
+                std::cerr << "[diagnose] --package-drive needs one letter A-Z, got '"
+                          << argv[i] << "'\n";
+                return 2;
+            }
+            options.package_drive.assign(1, letter);
         } else if (arg == "--warp") {
             options.prefer_warp = true;
         } else if (arg == "--gpu") {

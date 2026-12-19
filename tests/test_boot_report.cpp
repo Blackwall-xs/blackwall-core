@@ -745,8 +745,22 @@ void TestBootPlanInProcess() {
     const uint32_t in_use_before = blackwall::vfs::PackageDriveLettersInUse();
     const char free_letter = blackwall::vfs::PickPackageDriveLetter('G', in_use_before);
     SX_REQUIRE(free_letter != 0);
-    const uint32_t free_bit = 1u << static_cast<uint32_t>(free_letter - 'A');
-    SX_REQUIRE((in_use_before & free_bit) == 0);
+    // A letter a real host volume already holds, for the collision check: the
+    // system volume letter when it is present, else the first used letter. It
+    // stays busy for the whole run, unlike a free letter another parallel test
+    // can map for a moment.
+    char busy_letter = 0;
+    if ((in_use_before & (1u << ('C' - 'A'))) != 0) {
+        busy_letter = 'C';
+    } else {
+        for (char c = 'A'; c <= 'Z'; ++c) {
+            if ((in_use_before & (1u << (c - 'A'))) != 0) {
+                busy_letter = c;
+                break;
+            }
+        }
+    }
+    SX_REQUIRE(busy_letter != 0);
 
     const std::string profile_path = TempPath("blackwall_boot_plan_profile.json");
     WriteTextFile(profile_path,
@@ -782,8 +796,8 @@ void TestBootPlanInProcess() {
     SX_REQUIRE(plan.safe_mode_set.front() == "BLACKWALL_COMMIT_VALVE");
     SX_REQUIRE(plan.safe_mode_set.back() == "BLACKWALL_XMEM_OPEN_HEAP");
     SX_REQUIRE(plan.requested_drive == free_letter);
-    SX_REQUIRE(plan.available_drive == free_letter);
-    SX_REQUIRE(!plan.drive_collision);
+    SX_REQUIRE(plan.available_drive >= 'A' && plan.available_drive <= 'Z');
+    SX_REQUIRE(plan.drive_collision == (plan.available_drive != free_letter));
     SX_REQUIRE(!plan.require_drive);
     SX_REQUIRE(!plan.would_refuse);
     SX_REQUIRE(plan.switches.gpu_backend == "vulkan");
@@ -791,9 +805,8 @@ void TestBootPlanInProcess() {
     SX_REQUIRE(plan.switches.in_process);
     SX_REQUIRE(!plan.switches.import_routing);
     // No side effects: --vulkan was reported, not published to the process
-    // environment, and the available drive letter is still free.
+    // environment.
     SX_REQUIRE(!EnvVarIsSet("BLACKWALL_GPU_BACKEND"));
-    SX_REQUIRE((blackwall::vfs::PackageDriveLettersInUse() & free_bit) == 0);
 
     const std::string json = blackwall::runtime::FormatBootPlanJson(
         plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
@@ -804,10 +817,31 @@ void TestBootPlanInProcess() {
     SX_REQUIRE(Contains(json, "\"schema_version\": 1"));
     SX_REQUIRE(Contains(json, "blackwall_boot_plan_profile.json"));
     SX_REQUIRE(Contains(json, "\"requested\": \"" + std::string(1, free_letter) + "\""));
-    SX_REQUIRE(Contains(json, "\"available\": \"" + std::string(1, free_letter) + "\""));
+    SX_REQUIRE(Contains(json, "\"available\": \""));
     SX_REQUIRE(Contains(json, "\"safe_mode\": false"));
     SX_REQUIRE(Contains(json, "\"gpu_backend\": \"vulkan\""));
     SX_REQUIRE(Contains(json, "\"command_line\": \"blackwall boot "));
+    // A requested letter the host already holds collides: the available letter
+    // is a different one, and --require-drive would refuse the boot. The
+    // explicit --package-drive letter beats the profile key.
+    blackwall::EmulatorConfig busy_config = config;
+    busy_config.package_drive = busy_letter;
+    busy_config.require_package_drive = true;
+    blackwall::runtime::BootPlan busy_plan;
+    const blackwall::Status busy_status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), busy_config, false, &busy_plan);
+    SX_REQUIRE(busy_status.ok());
+    SX_REQUIRE(busy_plan.requested_drive == busy_letter);
+    SX_REQUIRE(busy_plan.available_drive >= 'A' && busy_plan.available_drive <= 'Z');
+    SX_REQUIRE(busy_plan.available_drive != busy_letter);
+    SX_REQUIRE(busy_plan.drive_collision);
+    SX_REQUIRE(busy_plan.require_drive);
+    SX_REQUIRE(busy_plan.would_refuse);
+    const std::string busy_json = blackwall::runtime::FormatBootPlanJson(
+        busy_plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
+    SX_REQUIRE(Contains(busy_json, "\"requested\": \"" + std::string(1, busy_letter) + "\""));
+    SX_REQUIRE(Contains(busy_json, "\"collision\": true"));
+    SX_REQUIRE(Contains(busy_json, "\"would_refuse\": true"));
     std::remove(profile_path.c_str());
 
     // Without --profile the default per-title lookup is named by source and no
@@ -845,20 +879,30 @@ void TestBootPlanInProcess() {
 
 void TestBootPrintPlanThroughRunner() {
     // Issue #777: the built runner prints the resolved plan and exits 0 without
-    // mapping the image: no package drive outcome line, no guest exit, no boot
-    // report member, and the requested drive letter is still free on the host
-    // after the run.
+    // mapping the image: no package drive outcome line, no guest exit and no
+    // boot report member. The requested letter is one the host already holds,
+    // so the plan reports a collision and a different available letter without
+    // mapping anything.
     const std::string log_path = TempPath("blackwall_boot_plan_runner.log");
     const uint32_t in_use_before = blackwall::vfs::PackageDriveLettersInUse();
-    const char free_letter = blackwall::vfs::PickPackageDriveLetter('G', in_use_before);
-    SX_REQUIRE(free_letter != 0);
-    const uint32_t free_bit = 1u << static_cast<uint32_t>(free_letter - 'A');
-    const std::string letter(1, free_letter);
+    char busy_letter = 0;
+    if ((in_use_before & (1u << ('C' - 'A'))) != 0) {
+        busy_letter = 'C';
+    } else {
+        for (char c = 'A'; c <= 'Z'; ++c) {
+            if ((in_use_before & (1u << (c - 'A'))) != 0) {
+                busy_letter = c;
+                break;
+            }
+        }
+    }
+    SX_REQUIRE(busy_letter != 0);
+    const std::string letter(1, busy_letter);
     const std::string package = PackagePath("default_boot_probe");
     const std::string profile_path = TempPath("blackwall_boot_plan_runner_profile.json");
     WriteTextFile(profile_path,
                   std::string("{\"version\": 1, \"safe_mode\": true, ") +
-                      "\"package_drive\": \"" + letter + "\"}");
+                      "\"package_drive\": \"G\"}");
 
     const ProcessResult ok = RunProcess(
         RunnerExe(),
@@ -891,10 +935,16 @@ void TestBootPrintPlanThroughRunner() {
     SX_REQUIRE(Contains(ok.output, "\"BLACKWALL_COMMIT_VALVE\""));
     SX_REQUIRE(Contains(ok.output, "\"BLACKWALL_XMEM_OPEN_HEAP\""));
     SX_REQUIRE(Contains(ok.output, "\"requested\": \"" + letter + "\""));
-    SX_REQUIRE(Contains(ok.output, "\"available\": \"" + letter + "\""));
-    SX_REQUIRE(Contains(ok.output, "\"collision\": false"));
+    SX_REQUIRE(Contains(ok.output, "\"collision\": true"));
     SX_REQUIRE(Contains(ok.output, "\"require_drive\": false"));
     SX_REQUIRE(Contains(ok.output, "\"would_refuse\": false"));
+    const std::string available_marker = "\"available\": \"";
+    const size_t available_at = ok.output.find(available_marker);
+    SX_REQUIRE(available_at != std::string::npos);
+    SX_REQUIRE(available_at + available_marker.size() < ok.output.size());
+    const char available_letter = ok.output[available_at + available_marker.size()];
+    SX_REQUIRE(available_letter >= 'A' && available_letter <= 'Z');
+    SX_REQUIRE(available_letter != busy_letter);
     SX_REQUIRE(Contains(ok.output, "\"prefer_warp\": false"));
     SX_REQUIRE(Contains(ok.output, "\"gpu_backend\": \"vulkan\""));
     SX_REQUIRE(Contains(ok.output, "\"trace\": true"));
@@ -911,14 +961,13 @@ void TestBootPrintPlanThroughRunner() {
     SX_REQUIRE(Contains(ok.output, "\"reserved_cores\": \"1\""));
     SX_REQUIRE(Contains(ok.output, "\"guest_cpu_topology\": \"8c16t\""));
     SX_REQUIRE(Contains(ok.output, "\"command_line\": \"blackwall boot "));
-    // No map stage ran: no package drive outcome line, no guest exit line, no
-    // boot report member, and the drive letter is still free on the host.
+    // No map stage ran: no package drive outcome line, no guest exit line and
+    // no boot report member.
     SX_REQUIRE(!Contains(ok.output, "[Blackwall][vfs]"));
     SX_REQUIRE(!Contains(ok.output, "status=mapped"));
     SX_REQUIRE(!Contains(ok.output, "Guest exited"));
     SX_REQUIRE(!Contains(ok.output, "\"exit_class\""));
     SX_REQUIRE(!Contains(ok.output, "\"stages\""));
-    SX_REQUIRE((blackwall::vfs::PackageDriveLettersInUse() & free_bit) == 0);
 
     // A second run without --profile names the default lookup by source and
     // prints no profile path at all.

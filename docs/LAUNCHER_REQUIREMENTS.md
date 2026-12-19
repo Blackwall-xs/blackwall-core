@@ -155,6 +155,19 @@ Stage rules:
 | STG-5 | Warm-up and play use the same runner executable path and the same environment hash. The launcher records the last warm-up's driver version, runner build, translator identity, environment hash and date in its own configuration and compares them before offering the next launch. |
 | STG-6 | Each stage writes its own per-run log (section 7) and reports a single terminal outcome. The launcher surfaces the named failure text, not only an exit code. |
 
+**Diagnostic stage launch flags (implemented, issue #769).** `blackwall diagnose
+<package_dir>` and `blackwall matrix <package_dir>` accept `--safe-mode`,
+`--profile <path>`, `--package-drive <letter>` and `--frames N` beside their own
+options, print them in their usage text and pass them to every bounded boot the
+command runs. `--package-drive` accepts one letter A to Z, with or without a
+trailing colon and in either case, and the resolved value is the uppercase
+letter. A malformed package drive, an empty profile path or a missing option
+value is a usage error with exit status 2 and no boot. The diagnose JSON report
+carries the resolved flags in a `boot_flags` object (`safe_mode`, `profile`,
+`package_drive`, `frames`) and the Markdown header names them; the matrix JSON
+and text carry the same object and header line. `--frames` was already a
+diagnose and matrix option and now also appears in `boot_flags`.
+
 ---
 
 ## 6. Safe-mode retry `[launcher]` with `[runner]` switch

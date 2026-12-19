@@ -12,6 +12,7 @@
 #include "blackwall/runtime/matrix_report.h"
 
 #include "blackwall/runtime/bounded_boot.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #include <cstdlib>
 #include <filesystem>
@@ -33,6 +34,7 @@ using blackwall::runtime::LocalTimestampName;
 using blackwall::runtime::ReadWholeFile;
 using blackwall::runtime::RunBoundedBoot;
 using blackwall::runtime::WriteWholeFile;
+using blackwall::vfs::ParsePackageDriveLetter;
 
 void PrintUsage() {
     std::cout
@@ -46,6 +48,9 @@ void PrintUsage() {
         << "  --out DIR       artifact directory (default: a new directory under the temp dir)\n"
         << "  --sample-ms N   thread sample interval (default 1000)\n"
         << "  --frames N      frames each boot may run (default 1)\n"
+        << "  --safe-mode     pass --safe-mode to every configuration's boot\n"
+        << "  --profile PATH  pass --profile PATH to every configuration's boot (a title profile)\n"
+        << "  --package-drive L  pass --package-drive with one letter A-Z to every boot\n"
         << "  --only a,b      run only the named configurations\n"
         << "  --list          print the planned configurations and exit without booting\n";
 }
@@ -154,6 +159,26 @@ int RunMatrixCommand(int argc, char** argv) {
                 std::cerr << "[matrix] --frames needs a positive number\n";
                 return 2;
             }
+        } else if (arg == "--safe-mode") {
+            options.safe_mode = true;
+        } else if (arg == "--profile") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::cerr << "[matrix] --profile needs a file path\n";
+                return 2;
+            }
+            options.profile_path = argv[++i];
+        } else if (arg == "--package-drive") {
+            if (i + 1 >= argc) {
+                std::cerr << "[matrix] --package-drive needs one letter A-Z\n";
+                return 2;
+            }
+            const char letter = ParsePackageDriveLetter(argv[++i]);
+            if (letter == 0) {
+                std::cerr << "[matrix] --package-drive needs one letter A-Z, got '"
+                          << argv[i] << "'\n";
+                return 2;
+            }
+            options.package_drive.assign(1, letter);
         } else if (arg == "--only" && i + 1 < argc) {
             only = SplitList(argv[++i]);
         } else if (arg == "--list") {
