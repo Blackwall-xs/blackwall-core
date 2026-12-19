@@ -434,15 +434,24 @@ bool ResolveClassBSwitch(const std::optional<bool>& explicit_value,
     return ResolveModeFlag(explicit_value, default_value, profile_value, env_name);
 }
 
-Status LoadTitleProfile(const std::string& path, TitleProfile& out) {
+Status LoadTitleProfile(const std::string& path, TitleProfile& out, bool* loaded) {
+    if (loaded != nullptr) *loaded = false;
     std::ifstream file(path, std::ios::binary);
     if (!file) return Status::Ok();  // optional: missing file is not an error
     std::ostringstream contents;
     contents << file.rdbuf();
-    return ParseProfileObject(contents.str(), out);
+    const Status status = ParseProfileObject(contents.str(), out);
+    if (status.ok() && loaded != nullptr) *loaded = true;
+    return status;
 }
 
-Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out) {
+Status LoadTitleProfile(const std::string& path, TitleProfile& out) {
+    return LoadTitleProfile(path, out, nullptr);
+}
+
+Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out,
+                                  bool* loaded) {
+    if (loaded != nullptr) *loaded = false;
     if (!TitleIdSafeForFilename(title_id)) {
         return Status::Ok();  // unsafe title id: no profile, not an error
     }
@@ -455,7 +464,11 @@ Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out
     std::string root = home ? home : ".";
     const std::string path = root + "/.config/blackwall/profiles/" + std::string(title_id) + ".json";
 #endif
-    return LoadTitleProfile(path, out);
+    return LoadTitleProfile(path, out, loaded);
+}
+
+Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out) {
+    return LoadTitleProfileForTitleId(title_id, out, nullptr);
 }
 
 void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
