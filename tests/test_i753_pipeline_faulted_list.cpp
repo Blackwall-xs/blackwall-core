@@ -460,6 +460,151 @@ void ThePoolRemembersFaultedKeysAcrossRuns() {
     }
 }
 
+// Issue #838: a device-lost failure writes nothing to the faulted store and
+// records no strike, so the next run instance retries the key once; a genuine
+// fault on that retry excludes it as today and writes the list.
+void DeviceLostFailureIsRetriedOnceOnTheNextRun() {
+    SavedEnvironment switch_env("BLACKWALL_PIPELINE_FAULTED_LIST");
+    SavedEnvironment book_env("BLACKWALL_PIPELINE_BOOK");
+    SavedEnvironment host_wave("BLACKWALL_HOST_WAVE");
+    SetEnvironment("BLACKWALL_HOST_WAVE", nullptr);
+    SetEnvironment("BLACKWALL_PIPELINE_FAULTED_LIST", "1");
+
+    TempDirectory temp("bw-pipeline-device-lost");
+    SetEnvironment("BLACKWALL_PIPELINE_BOOK", temp.path().c_str());
+    const std::string path = WarmCacheFaultedListPath(temp.path());
+    const uint64_t base_identity = WarmCacheIdentity();
+    constexpr uint64_t kLost = 0xd10dull;
+    constexpr uint64_t kFaultedOnRetry = 0xd10eull;
+    constexpr uint64_t kFaulted = 0xd10full;
+
+    // First run: two keys fail while the device is gone and one key faults
+    // genuinely. Only the genuine fault is remembered and written.
+    {
+        std::atomic<int> calls{0};
+        std::atomic<bool> device_lost{true};
+        const PipelineDeviceLostQuery lost = [&device_lost]() { return device_lost.load(); };
+        PipelineWorkerPool first(2, 100);
+        SX_REQUIRE(first.Submit(
+            kLost,
+            [&calls]() {
+                calls.fetch_add(1);
+                return Status::Error(StatusCode::DeviceError, "synthetic device lost");
+            },
+            lost));
+        SX_REQUIRE(first.Submit(
+            kFaultedOnRetry,
+            [&calls]() {
+                calls.fetch_add(1);
+                return Status::Error(StatusCode::DeviceError, "synthetic device lost");
+            },
+            lost));
+        first.Drain();
+        SX_REQUIRE(calls.load() == 2);
+        SX_REQUIRE(!first.IsBad(kLost));
+        SX_REQUIRE(!first.IsBad(kFaultedOnRetry));
+        SX_REQUIRE(first.IsDeviceLostExcluded(kLost));
+        SX_REQUIRE(first.IsDeviceLostExcluded(kFaultedOnRetry));
+        SX_REQUIRE(first.FaultedListStats().written == 0u);
+        SX_REQUIRE(!std::filesystem::exists(path));
+        PipelinePoolStats stats = first.Stats();
+        SX_REQUIRE(stats.device_lost_failures == 2u);
+        SX_REQUIRE(stats.device_lost_excluded == 2u);
+        SX_REQUIRE(stats.pipeline_faults == 0u);
+        SX_REQUIRE(stats.bad_marks == 0u);
+        SX_REQUIRE(stats.faulted_written == 0u);
+
+        // A genuine pipeline fault in the same run is written as today.
+        SX_REQUIRE(first.Submit(
+            kFaulted,
+            [&calls]() {
+                calls.fetch_add(1);
+                return Status::Error(StatusCode::ShaderError, "synthetic pipeline fault");
+            },
+            []() { return false; }));
+        SX_REQUIRE(first.Await(kFaulted).outcome == PipelineWait::kBad);
+        first.Drain();
+        SX_REQUIRE(first.IsBad(kFaulted));
+        SX_REQUIRE(first.FaultedListStats().written == 1u);
+        FaultedPipelineStore check(path, base_identity);
+        SX_REQUIRE(check.Load());
+        SX_REQUIRE(check.Contains(kFaulted));
+        SX_REQUIRE(!check.Contains(kLost));
+        SX_REQUIRE(!check.Contains(kFaultedOnRetry));
+    }
+
+    // Second run under the same warm identity: the keys excluded only by
+    // device loss were not written, so each is attempted once; the genuine
+    // fault stays excluded with no compile.
+    {
+        std::atomic<int> lost_calls{0};
+        std::atomic<int> retry_calls{0};
+        std::atomic<int> faulted_calls{0};
+        PipelineWorkerPool second(2, 100);
+        SX_REQUIRE(second.FaultedListStats().loaded == 1u);
+        SX_REQUIRE(second.IsBad(kFaulted));
+        SX_REQUIRE(!second.IsBad(kLost));
+        SX_REQUIRE(!second.IsBad(kFaultedOnRetry));
+        SX_REQUIRE(!second.IsDeviceLostExcluded(kLost));
+        SX_REQUIRE(!second.Submit(kFaulted, [&faulted_calls]() {
+            faulted_calls.fetch_add(1);
+            return Status::Ok();
+        }));
+        SX_REQUIRE(faulted_calls.load() == 0);
+
+        // kLost gets its one-more-chance retry and builds clean.
+        SX_REQUIRE(second.Submit(
+            kLost,
+            [&lost_calls]() {
+                lost_calls.fetch_add(1);
+                return Status::Ok();
+            },
+            []() { return false; }));
+        SX_REQUIRE(second.Await(kLost).outcome == PipelineWait::kReady);
+        SX_REQUIRE(lost_calls.load() == 1);
+        SX_REQUIRE(!second.IsBad(kLost));
+        SX_REQUIRE(second.IsDone(kLost));
+
+        // kFaultedOnRetry gets its one retry and that retry is a genuine fault,
+        // so it is excluded as today and written to the store.
+        SX_REQUIRE(second.Submit(
+            kFaultedOnRetry,
+            [&retry_calls]() {
+                retry_calls.fetch_add(1);
+                return Status::Error(StatusCode::DeviceError, "synthetic genuine fault");
+            },
+            []() { return false; }));
+        SX_REQUIRE(second.Await(kFaultedOnRetry).outcome == PipelineWait::kBad);
+        second.Drain();
+        SX_REQUIRE(retry_calls.load() == 1);
+        SX_REQUIRE(second.IsBad(kFaultedOnRetry));
+        SX_REQUIRE(!second.IsDeviceLostExcluded(kFaultedOnRetry));
+        SX_REQUIRE(second.FaultedListStats().written == 1u);
+        FaultedPipelineStore check(path, base_identity);
+        SX_REQUIRE(check.Load());
+        SX_REQUIRE(check.Contains(kFaulted));
+        SX_REQUIRE(check.Contains(kFaultedOnRetry));
+        SX_REQUIRE(!check.Contains(kLost));
+    }
+
+    // Third run: both faulted keys stay excluded, the recovered one still runs.
+    {
+        std::atomic<int> calls{0};
+        PipelineWorkerPool third(2, 100);
+        SX_REQUIRE(third.FaultedListStats().loaded == 2u);
+        SX_REQUIRE(third.IsBad(kFaulted));
+        SX_REQUIRE(third.IsBad(kFaultedOnRetry));
+        SX_REQUIRE(!third.IsBad(kLost));
+        SX_REQUIRE(third.Submit(kLost, [&calls]() {
+            calls.fetch_add(1);
+            return Status::Ok();
+        }));
+        SX_REQUIRE(third.Await(kLost).outcome == PipelineWait::kReady);
+        third.Drain();
+        SX_REQUIRE(calls.load() == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -468,6 +613,7 @@ int main() {
     RefusedFilesAreCountedAndTrustedNothing();
     ChangedIdentityDropsTheList();
     ThePoolRemembersFaultedKeysAcrossRuns();
+    DeviceLostFailureIsRetriedOnceOnTheNextRun();
     std::cout << "[test_i753_pipeline_faulted_list] all checks passed\n";
     return 0;
 }

@@ -308,6 +308,29 @@ struct PipelineAwaitResult {
     uint64_t waited_us = 0;
 };
 
+// Issue #838: what a failed pipeline compile is attributed to. A pipeline fault
+// is charged to the key being compiled; a device loss is not the pipeline's
+// fault, records no strike and writes nothing to the faulted store.
+enum class PipelineCompileFailure : uint8_t {
+    kNone = 0,       // the compile succeeded
+    kPipelineFault,  // the driver refused or faulted the pipeline being compiled
+    kDeviceLost,     // the device running the compile was removed
+};
+
+// The device-lost query one compile carries. It is asked once, only after the
+// compile fails, and answers true when the device that ran it is gone. An empty
+// query makes every failure a pipeline fault, which is the behaviour before
+// issue #838.
+using PipelineDeviceLostQuery = std::function<bool()>;
+
+// Classifies one compile result from its status and the query: a successful
+// compile is kNone and never asks the query, a failed compile whose query
+// answers true is kDeviceLost, and every other failure is kPipelineFault. A
+// query that throws is read as false. Pure, so the decision is testable without
+// a pool or a device.
+PipelineCompileFailure ClassifyPipelineCompileFailure(const Status& status,
+                                                      const PipelineDeviceLostQuery& device_lost);
+
 struct PipelinePoolStats {
     uint64_t submitted = 0;
     uint64_t compiled = 0;   // finished on a worker
@@ -323,14 +346,26 @@ struct PipelinePoolStats {
     uint64_t faulted_loaded = 0;
     uint64_t faulted_skipped = 0;
     uint64_t faulted_written = 0;
+    // Issue #838: compile failure attribution. `pipeline_faults` counts failed
+    // compiles charged to the pipeline key; `device_lost_failures` counts failed
+    // compiles attributed to a lost device (no strike, no faulted store write);
+    // `device_lost_excluded` counts the keys excluded for the rest of this run by
+    // device loss only, each left for the next run's single retry;
+    // `device_lost_skips` counts submissions and caller compiles refused because
+    // the key is excluded by device loss.
+    uint64_t pipeline_faults = 0;
+    uint64_t device_lost_failures = 0;
+    uint64_t device_lost_excluded = 0;
+    uint64_t device_lost_skips = 0;
 };
 
 // One worker pool over pipeline compiles.
 //
 // The compile a caller submits is its own: no buffer, description or device is
 // interpreted here. A compile returns `Status`, and a failed one is recorded
-// against its key. `Submit` never blocks on a worker and never runs the compile
-// on the calling thread.
+// against its key unless the compile's device-lost query names the failure as a
+// lost device. `Submit` never blocks on a worker and never runs the compile on
+// the calling thread.
 class PipelineWorkerPool {
 public:
     using Compile = std::function<Status()>;
@@ -359,19 +394,28 @@ public:
     PipelineWorkerPool& operator=(const PipelineWorkerPool&) = delete;
 
     // Starts a compile for `key`. False when the key is already queued or
-    // finished, or is remembered as bad (nothing is started for it).
-    bool Submit(uint64_t key, Compile compile);
+    // finished, is remembered as bad, or was excluded for this run by device
+    // loss (nothing is started for it). `device_lost` is asked only when the
+    // compile fails; empty means every failure is a pipeline fault.
+    bool Submit(uint64_t key, Compile compile, PipelineDeviceLostQuery device_lost = {});
 
     // Waits for `key`, at most once and at most `wait_ms`. The first call for a
     // key waits; a later call returns the state it sees without waiting.
     PipelineAwaitResult Await(uint64_t key);
 
     // Runs `compile` on the calling thread, unless `key` is remembered as bad
-    // (a StatusCode::Unsupported refusal then, without running anything).
-    Status CompileNow(uint64_t key, const Compile& compile);
+    // (a StatusCode::Unsupported refusal then, without running anything) or was
+    // excluded for this run by device loss (the failed compile's own status,
+    // without running anything).
+    Status CompileNow(uint64_t key, const Compile& compile,
+                      PipelineDeviceLostQuery device_lost = {});
 
     bool IsBad(uint64_t key) const;
     bool IsSlow(uint64_t key) const;
+    // Issue #838: true when this run excluded `key` after its compile failed by
+    // device loss. The key is not bad and nothing was written to the faulted
+    // store, so the next run retries it once.
+    bool IsDeviceLostExcluded(uint64_t key) const;
     // True when this pool already built `key`: it is queued nowhere and its
     // compile finished successfully.
     bool IsDone(uint64_t key) const;
@@ -386,6 +430,7 @@ public:
 
     std::vector<uint64_t> BadKeys() const;
     std::vector<uint64_t> SlowKeys() const;
+    std::vector<uint64_t> DeviceLostExcludedKeys() const;
 
     // The journal survives the process, so a bad state stays bad on the next
     // boot instead of stalling it a second time. `Load` adds the journal's
