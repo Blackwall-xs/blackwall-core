@@ -921,6 +921,10 @@ blackwall_add_test(test_skip_contract tests/test_skip_contract.cpp)
 blackwall_enable_warnings(test_skip_contract)
 set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_title_profile tests/test_title_profile.cpp)
+if(WIN32)
+    # Issue #860: the test runs the built runner's `profile validate` verb.
+    add_dependencies(test_title_profile blackwall)
+endif()
 # Issue #588: the runner safe-mode switch, the documented safe-mode set drift
 # check, the versioned title profile validation and precedence with explicit
 # CLI flags, and a synthetic boot with safe mode on that still reaches present.

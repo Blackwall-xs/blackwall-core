@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -72,6 +74,174 @@ std::string ReadEnvVar(const char* name) {
     return value != nullptr ? std::string(value) : std::string();
 #endif
 }
+
+// Issue #860: the checked-in title profile examples.
+std::string FixturePath(const char* name) {
+    return (std::filesystem::path(BLACKWALL_SOURCE_DIR) / "tests" / "fixtures" /
+            "title-profile" / name)
+        .string();
+}
+
+int CountNewlines(const std::string& text) {
+    int lines = 0;
+    for (const char c : text) {
+        if (c == '\n') ++lines;
+    }
+    return lines;
+}
+
+// Issue #860: drives the CLI handler in process with an argv whose argv[0] is
+// the `profile` command word, the way main passes it.
+struct CliResult {
+    int code = -1;
+    std::string out;
+    std::string err;
+};
+
+CliResult RunProfileCli(const std::vector<std::string>& args) {
+    std::vector<char*> argv;
+    argv.reserve(args.size());
+    // RunProfileValidateCli only reads argv; the const_cast mirrors main's argv.
+    for (const std::string& arg : args) argv.push_back(const_cast<char*>(arg.c_str()));
+    CliResult result;
+    result.code = blackwall::RunProfileValidateCli(static_cast<int>(argv.size()), argv.data(),
+                                                  &result.out, &result.err);
+    return result;
+}
+
+#if defined(_WIN32)
+struct RunnerRun {
+    bool started = false;
+    unsigned long exit_code = 1;
+    std::string output;
+};
+
+// Issue #860: runs the built runner with the arguments given and returns its
+// exit code and combined stdout/stderr. The verb never boots, so the child is
+// expected to finish at once.
+RunnerRun RunRunner(const std::vector<std::string>& args) {
+    RunnerRun result;
+    const std::string exe =
+        (std::filesystem::path(BLACKWALL_BINARY_DIR) / "blackwall.exe").string();
+    const std::string log_path = TempProfilePath("RUNNERLOG860.log");
+    std::string command = "\"" + exe + "\"";
+    for (const std::string& arg : args) command += " \"" + arg + "\"";
+    SECURITY_ATTRIBUTES inheritable = {};
+    inheritable.nLength = sizeof(inheritable);
+    inheritable.bInheritHandle = TRUE;
+    HANDLE log = CreateFileA(log_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             &inheritable, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    SX_REQUIRE(log != INVALID_HANDLE_VALUE);
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = log;
+    si.hStdError = log;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi = {};
+    const BOOL created = CreateProcessA(nullptr, command.data(), nullptr, nullptr, TRUE, 0,
+                                        nullptr, nullptr, &si, &pi);
+    CloseHandle(log);
+    if (created) {
+        result.started = true;
+        if (WaitForSingleObject(pi.hProcess, 180000) == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+        }
+        DWORD exit_code = 1;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        result.exit_code = static_cast<unsigned long>(exit_code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    std::ifstream log_file(log_path, std::ios::binary);
+    if (log_file.good()) {
+        result.output.assign(std::istreambuf_iterator<char>(log_file),
+                             std::istreambuf_iterator<char>());
+    }
+    std::remove(log_path.c_str());
+    return result;
+}
+
+void TestProfileValidateThroughRunner() {
+    const std::string v1_path = FixturePath("valid-v1.json");
+    const std::string v0_path = FixturePath("legacy-v0.json");
+
+    // Valid v1 and legacy v0 examples exit 0 with one result line and no boot.
+    struct ValidCase {
+        std::string path;
+        const char* version_text;
+    };
+    const ValidCase valid_cases[] = {{v1_path, "version=1"}, {v0_path, "version=0"}};
+    for (const ValidCase& valid : valid_cases) {
+        const RunnerRun ok = RunRunner({"profile", "validate", valid.path});
+        SX_REQUIRE(ok.started);
+        if (ok.exit_code != 0) {
+            std::fprintf(stderr, "[test_title_profile] validate output:\n%s\n", ok.output.c_str());
+        }
+        SX_REQUIRE(ok.exit_code == 0);
+        SX_REQUIRE(CountNewlines(ok.output) == 1);
+        SX_REQUIRE(ok.output.find("[profile] valid:") != std::string::npos);
+        SX_REQUIRE(ok.output.find("schema=blackwall.title-profile/1") != std::string::npos);
+        SX_REQUIRE(ok.output.find(valid.version_text) != std::string::npos);
+        // Nothing of a boot: no runner log line, no guest exit, no package read.
+        SX_REQUIRE(ok.output.find("[Blackwall]") == std::string::npos);
+        SX_REQUIRE(ok.output.find("Guest exited") == std::string::npos);
+        SX_REQUIRE(ok.output.find("[boot]") == std::string::npos);
+    }
+
+    // Each refusal exits 1 with the named parser reason and no boot line.
+    struct Refusal {
+        const char* name;
+        const char* body;
+        const char* reason;
+    };
+    const Refusal refusals[] = {
+        {"RUNUNKNOWN860", "{\"version\": 1, \"unknown_future_knob\": true}",
+         "unknown title profile key 'unknown_future_knob'"},
+        {"RUNVERSION860", "{\"version\": 2}", "unsupported title profile version 2"},
+        {"RUNDUP860", "{\"version\": 1, \"hdr10\": true, \"hdr10\": false}",
+         "duplicate title profile key 'hdr10'"},
+        {"RUNWRONG860", "{\"version\": 1, \"safe_mode\": \"maybe\"}",
+         "invalid title profile value for key 'safe_mode'"},
+    };
+    for (const Refusal& refusal : refusals) {
+        const std::string path = TempProfilePath(refusal.name);
+        WriteProfile(path, refusal.body);
+        const RunnerRun refused = RunRunner({"profile", "validate", path});
+        SX_REQUIRE(refused.started);
+        SX_REQUIRE(refused.exit_code == 1);
+        SX_REQUIRE(CountNewlines(refused.output) == 1);
+        SX_REQUIRE(refused.output.find("[profile] refused:") != std::string::npos);
+        SX_REQUIRE(refused.output.find(refusal.reason) != std::string::npos);
+        SX_REQUIRE(refused.output.find("[Blackwall]") == std::string::npos);
+        RemoveProfile(path);
+    }
+
+    // A missing file is refused, never reported valid.
+    const std::string absent = TempProfilePath("RUNMISSING860");
+    RemoveProfile(absent);
+    const RunnerRun missing = RunRunner({"profile", "validate", absent});
+    SX_REQUIRE(missing.started);
+    SX_REQUIRE(missing.exit_code == 1);
+    SX_REQUIRE(missing.output.find("cannot read title profile file") != std::string::npos);
+
+    // Usage errors exit 2 with the usage line.
+    const std::vector<std::vector<std::string>> usage_cases = {
+        {"profile"},
+        {"profile", "bogus", v1_path},
+        {"profile", "validate"},
+        {"profile", "validate", v1_path, "extra"},
+    };
+    for (const std::vector<std::string>& args : usage_cases) {
+        const RunnerRun usage = RunRunner(args);
+        SX_REQUIRE(usage.started);
+        SX_REQUIRE(usage.exit_code == 2);
+        SX_REQUIRE(CountNewlines(usage.output) == 1);
+        SX_REQUIRE(usage.output.find("[profile] usage: blackwall profile validate") !=
+                   std::string::npos);
+    }
+}
+#endif
 
 }  // namespace
 
@@ -458,6 +628,113 @@ int main() {
         UnsetEnvVar(kEnv);
         RemoveProfile(path);
     }
+
+    // --- Issue #860: the schema tag, the checked-in examples and the validate verb ---
+    {
+        SX_REQUIRE(std::string(blackwall::kTitleProfileSchema) == "blackwall.title-profile/1");
+        const std::string v1_path = FixturePath("valid-v1.json");
+        const std::string v0_path = FixturePath("legacy-v0.json");
+
+        // Both checked-in examples validate through the one parser.
+        int version = -1;
+        SX_REQUIRE(blackwall::ValidateTitleProfileFile(v1_path, &version).ok());
+        SX_REQUIRE(version == blackwall::kTitleProfileVersion);
+        version = -1;
+        SX_REQUIRE(blackwall::ValidateTitleProfileFile(v0_path, &version).ok());
+        SX_REQUIRE(version == blackwall::kTitleProfileMinVersion);
+
+        // The v1 example parses through the public parser entry into fields.
+        std::string v1_text;
+        {
+            std::ifstream file(v1_path, std::ios::binary);
+            SX_REQUIRE(file.good());
+            v1_text.assign(std::istreambuf_iterator<char>(file),
+                           std::istreambuf_iterator<char>());
+        }
+        blackwall::TitleProfile parsed;
+        int parsed_version = -1;
+        SX_REQUIRE(blackwall::ParseTitleProfileJson(v1_text, parsed, &parsed_version).ok());
+        SX_REQUIRE(parsed_version == blackwall::kTitleProfileVersion);
+        SX_REQUIRE(parsed.prefer_warp.has_value() && *parsed.prefer_warp == true);
+        SX_REQUIRE(parsed.gpu_backend.has_value() && *parsed.gpu_backend == "vulkan");
+        SX_REQUIRE(parsed.frame_rate.has_value() && *parsed.frame_rate == 60);
+        SX_REQUIRE(parsed.package_drive.has_value() && *parsed.package_drive == 'G');
+        SX_REQUIRE(parsed.safe_mode.has_value() && *parsed.safe_mode == false);
+        SX_REQUIRE(parsed.xmem_open_heap.has_value() && *parsed.xmem_open_heap == false);
+
+        // A missing file is refused by name, unlike the boot loader's optional lookup.
+        version = -1;
+        const blackwall::Status missing =
+            blackwall::ValidateTitleProfileFile(TempProfilePath("NOSUCHFILE860"), &version);
+        SX_REQUIRE(!missing.ok());
+        SX_REQUIRE(missing.message.find("cannot read title profile file") != std::string::npos);
+
+        // CLI handler: valid v1 and legacy v0 exit 0 with one result line each.
+        const CliResult v1_cli = RunProfileCli({"profile", "validate", v1_path});
+        SX_REQUIRE(v1_cli.code == 0);
+        SX_REQUIRE(v1_cli.err.empty());
+        SX_REQUIRE(CountNewlines(v1_cli.out) == 1);
+        SX_REQUIRE(v1_cli.out.find("[profile] valid:") != std::string::npos);
+        SX_REQUIRE(v1_cli.out.find("schema=blackwall.title-profile/1") != std::string::npos);
+        SX_REQUIRE(v1_cli.out.find("version=1") != std::string::npos);
+        const CliResult v0_cli = RunProfileCli({"profile", "validate", v0_path});
+        SX_REQUIRE(v0_cli.code == 0);
+        SX_REQUIRE(v0_cli.err.empty());
+        SX_REQUIRE(CountNewlines(v0_cli.out) == 1);
+        SX_REQUIRE(v0_cli.out.find("version=0") != std::string::npos);
+
+        // Refusals: exit 1, the parser reason on stderr, one line, nothing on stdout.
+        struct Refusal {
+            const char* name;
+            const char* body;
+            const char* reason;
+        };
+        const Refusal refusals[] = {
+            {"UNKNOWNKEY860", "{\"version\": 1, \"unknown_future_knob\": true}",
+             "unknown title profile key 'unknown_future_knob'"},
+            {"VERSION860", "{\"version\": 2}", "unsupported title profile version 2"},
+            {"DUPLICATE860", "{\"version\": 1, \"hdr10\": true, \"hdr10\": false}",
+             "duplicate title profile key 'hdr10'"},
+            {"WRONGTYPE860", "{\"version\": 1, \"safe_mode\": \"maybe\"}",
+             "invalid title profile value for key 'safe_mode'"},
+        };
+        for (const Refusal& refusal : refusals) {
+            const std::string path = TempProfilePath(refusal.name);
+            WriteProfile(path, refusal.body);
+            const CliResult refused = RunProfileCli({"profile", "validate", path});
+            SX_REQUIRE(refused.code == 1);
+            SX_REQUIRE(refused.out.empty());
+            SX_REQUIRE(CountNewlines(refused.err) == 1);
+            SX_REQUIRE(refused.err.find("[profile] refused:") != std::string::npos);
+            if (refused.err.find(refusal.reason) == std::string::npos) {
+                std::fprintf(stderr, "[test_title_profile] refusal reason missing: %s\n",
+                             refused.err.c_str());
+            }
+            SX_REQUIRE(refused.err.find(refusal.reason) != std::string::npos);
+            RemoveProfile(path);
+        }
+
+        // Usage errors: exit 2, one usage line on stderr, nothing on stdout.
+        const std::vector<std::vector<std::string>> usage_cases = {
+            {"profile"},
+            {"profile", "bogus", v1_path},
+            {"profile", "validate"},
+            {"profile", "validate", v1_path, "extra"},
+            {"profile", "validate", ""},
+        };
+        for (const std::vector<std::string>& args : usage_cases) {
+            const CliResult usage = RunProfileCli(args);
+            SX_REQUIRE(usage.code == 2);
+            SX_REQUIRE(usage.out.empty());
+            SX_REQUIRE(CountNewlines(usage.err) == 1);
+            SX_REQUIRE(usage.err.find("[profile] usage: blackwall profile validate") !=
+                       std::string::npos);
+        }
+    }
+
+#if defined(_WIN32)
+    TestProfileValidateThroughRunner();
+#endif
 
     std::cout << "[test_title_profile] PASSED\n";
     return 0;

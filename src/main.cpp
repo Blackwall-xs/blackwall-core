@@ -26,6 +26,7 @@
 #include "blackwall/runtime/preflight_doctor.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/settings_catalog.h"
+#include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/diagnose_report.h"
@@ -42,6 +43,10 @@ void PrintUsage() {
               << "  blackwall --version\n"
               << "  blackwall --doctor [--json]\n"
               << "  blackwall settings-catalog\n"
+              << "  blackwall profile validate <path>\n"
+              << "    Validates one title profile file offline through the title profile\n"
+              << "    parser and prints one result line: 0 valid, 1 refused with the parser\n"
+              << "    reason, 2 usage error. Never boots and reads no package.\n"
               << "  blackwall inspect <package_dir>\n"
               << "  blackwall diagnose <package_dir> [--timeout S] [--out DIR] [--warp]\n"
               << "         [--sample-ms N] [--frames N] [--safe-mode] [--profile PATH]\n"
@@ -780,6 +785,17 @@ int main(int argc, char** argv) {
         std::string out;
         std::string err;
         const int code = blackwall::RunRunEvidenceCli(argc - 1, argv + 1, &out, &err);
+        std::cout << out << std::flush;
+        std::cerr << err << std::flush;
+        return code;
+    }
+
+    if (cmd == "profile") {
+        // Issue #860: the offline title profile validation verb. It calls the
+        // one profile parser and returns before any package or boot code runs.
+        std::string out;
+        std::string err;
+        const int code = blackwall::RunProfileValidateCli(argc - 1, argv + 1, &out, &err);
         std::cout << out << std::flush;
         std::cerr << err << std::flush;
         return code;
