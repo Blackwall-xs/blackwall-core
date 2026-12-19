@@ -1125,6 +1125,213 @@ Status DecodePipelineCacheStageMetadata(const uint8_t* rows, size_t bytes,
     return Status::Ok();
 }
 
+// Issue #831: decodes the pipeline-cache fixed-function block into the host's
+// own numeric enum values.  The grammar is this tree's reading of the record's
+// lead structure block and lives in docs/D3D12X_TRANSLATION.md; the shape
+// validator and the offset constants live in structural_validators.h.  Every
+// field word is checked against the host's enum table: a zero word is not
+// stated and keeps the caller's default, a valid word is applied and counted,
+// and a refused word keeps the default and is counted.  A stated enable whose
+// dependent factor or function is unstated or refused receives the documented
+// host-valid fallback so the state the caller builds is one the host accepts.
+Status DecodePipelineCacheFixedFunction(const uint8_t* data, size_t bytes,
+                                        CacheFixedFunctionState& out) {
+    out = CacheFixedFunctionState{};
+    const StructuralPolicy structural_policy =
+        ResolveStructuralPolicy(std::getenv(kStructuralPolicyEnv));
+    const Status structural_st = EnforceStructuralPolicy(
+        gpu::ValidatePipelineCacheFixedFunctionStructure(data, bytes),
+        HashShaderBytes(data, bytes), "cache-fx", structural_policy);
+    if (!structural_st.ok()) return structural_st;
+    if (data == nullptr || bytes < gpu::kCacheFixedFunctionHeaderBytes ||
+        bytes > gpu::kCacheFixedFunctionMaxBytes || (bytes % 4u) != 0u) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block that is not a whole number of words "
+                             "between its header size and the block ceiling");
+    }
+    if (ReadU32(data) != gpu::kCacheFixedFunctionTag) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block whose header tag is not the block tag");
+    }
+    if (ReadU32(data + 4u) != bytes) {
+        return Status::Error(
+            StatusCode::ShaderError,
+            "a fixed-function block whose header size word does not name its bytes");
+    }
+    if (ReadU32(data + 8u) != gpu::kCacheFixedFunctionVersion) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block whose header version is not 1");
+    }
+    const uint32_t group_mask = ReadU32(data + 12u);
+    if ((group_mask & ~gpu::kCacheFixedFunctionGroupMask) != 0u) {
+        return Status::Error(StatusCode::ShaderError,
+                             "a fixed-function block whose group mask sets a reserved bit");
+    }
+    struct GroupBound {
+        uint32_t bit;
+        const char* name;
+        size_t end;
+    };
+    const GroupBound bounds[] = {
+        {gpu::kCacheFixedFunctionGroupRasterizer, "rasterizer",
+         gpu::kCacheFixedFunctionDepthStencilOffset},
+        {gpu::kCacheFixedFunctionGroupDepthStencil, "depth-stencil",
+         gpu::kCacheFixedFunctionBlendOffset},
+        {gpu::kCacheFixedFunctionGroupBlend, "blend",
+         gpu::kCacheFixedFunctionRenderTargetsOffset},
+        {gpu::kCacheFixedFunctionGroupRenderTargets, "render-targets",
+         gpu::kCacheFixedFunctionSampleOffset},
+        {gpu::kCacheFixedFunctionGroupSample, "sample",
+         gpu::kCacheFixedFunctionTopologyOffset},
+        {gpu::kCacheFixedFunctionGroupTopology, "topology", gpu::kCacheFixedFunctionBytes},
+    };
+    for (const GroupBound& group : bounds) {
+        if ((group_mask & group.bit) != 0u && bytes < group.end) {
+            return Status::Error(StatusCode::ShaderError,
+                                 std::string("a fixed-function block whose ") + group.name +
+                                     " group extends past the block");
+        }
+    }
+
+    constexpr uint32_t kBlendOne = 2u;          // D3D12_BLEND_ONE
+    constexpr uint32_t kBlendOpAdd = 1u;        // D3D12_BLEND_OP_ADD
+    constexpr uint32_t kComparisonAlways = 8u;  // D3D12_COMPARISON_FUNC_ALWAYS
+    constexpr uint32_t kStencilKeep = 1u;       // D3D12_STENCIL_OP_KEEP
+    const auto valid_bool = [](uint32_t v) { return v == 1u || v == 2u; };
+    const auto valid_fill = [](uint32_t v) { return v == 2u || v == 3u; };
+    const auto valid_cull = [](uint32_t v) { return v >= 1u && v <= 3u; };
+    const auto valid_forced_samples = [](uint32_t v) {
+        return v == 1u || v == 2u || v == 4u || v == 8u || v == 16u;
+    };
+    const auto valid_depth_write = [](uint32_t v) { return v == 1u; };
+    const auto valid_compare = [](uint32_t v) { return v >= 1u && v <= 8u; };
+    const auto valid_stencil_op = [](uint32_t v) { return v >= 1u && v <= 8u; };
+    const auto valid_mask8 = [](uint32_t v) { return v >= 1u && v <= 255u; };
+    const auto valid_blend = [](uint32_t v) {
+        return (v >= 1u && v <= 11u) || (v >= 14u && v <= 19u);
+    };
+    const auto valid_blend_op = [](uint32_t v) { return v >= 1u && v <= 5u; };
+    const auto valid_write_mask = [](uint32_t v) { return v >= 1u && v <= 15u; };
+    const auto valid_rt_count = [](uint32_t v) { return v >= 1u && v <= 8u; };
+    const auto valid_rt_format = [](uint32_t v) { return v >= 1u && v <= 190u; };
+    const auto valid_dsv_format = [](uint32_t v) {
+        return v == 20u || v == 40u || v == 45u || v == 55u;
+    };
+    const auto valid_sample_count = [](uint32_t v) {
+        return v == 1u || v == 2u || v == 4u || v == 8u || v == 16u || v == 32u;
+    };
+    const auto valid_never = [](uint32_t) { return false; };
+    const auto valid_topology = [](uint32_t v) { return v >= 1u && v <= 4u; };
+
+    // A word of zero is not stated; a stated valid word is applied and counted;
+    // a refused word keeps the default (or the host-valid fallback when a
+    // stated enable needs one) and is counted.
+    const auto take = [&](size_t at, auto valid, uint32_t* dst, uint32_t fill_when_absent) {
+        const uint32_t word = ReadU32(data + at);
+        if (word == 0u) {
+            if (fill_when_absent != 0u) {
+                *dst = fill_when_absent;
+                ++out.defaulted_fields;
+            } else {
+                *dst = 0u;
+            }
+            return;
+        }
+        if (valid(word)) {
+            *dst = word;
+            ++out.decoded_fields;
+            return;
+        }
+        *dst = fill_when_absent;
+        ++out.defaulted_fields;
+    };
+
+    if ((group_mask & gpu::kCacheFixedFunctionGroupRasterizer) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionRasterizerOffset;
+        take(base + 0x00u, valid_fill, &out.fill_mode, 0u);
+        take(base + 0x04u, valid_cull, &out.cull_mode, 0u);
+        take(base + 0x08u, valid_bool, &out.front_counter_clockwise, 0u);
+        take(base + 0x0Cu, valid_bool, &out.depth_clip_enable, 0u);
+        take(base + 0x10u, valid_bool, &out.multisample_enable, 0u);
+        take(base + 0x14u, valid_bool, &out.antialiased_line_enable, 0u);
+        take(base + 0x18u, valid_forced_samples, &out.forced_sample_count, 0u);
+        take(base + 0x1Cu, valid_bool, &out.conservative_raster, 0u);
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupDepthStencil) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionDepthStencilOffset;
+        take(base + 0x00u, valid_bool, &out.depth_enable, 0u);
+        take(base + 0x04u, valid_depth_write, &out.depth_write_mask, 0u);
+        take(base + 0x08u, valid_compare, &out.depth_func,
+             out.depth_enable == 1u ? kComparisonAlways : 0u);
+        take(base + 0x0Cu, valid_bool, &out.stencil_enable, 0u);
+        take(base + 0x10u, valid_mask8, &out.stencil_read_mask, 0u);
+        take(base + 0x14u, valid_mask8, &out.stencil_write_mask, 0u);
+        const uint32_t face_fill = out.stencil_enable == 1u ? kStencilKeep : 0u;
+        const uint32_t func_fill = out.stencil_enable == 1u ? kComparisonAlways : 0u;
+        take(base + 0x18u, valid_stencil_op, &out.front_stencil_fail_op, face_fill);
+        take(base + 0x1Cu, valid_stencil_op, &out.front_stencil_depth_fail_op, face_fill);
+        take(base + 0x20u, valid_stencil_op, &out.front_stencil_pass_op, face_fill);
+        take(base + 0x24u, valid_compare, &out.front_stencil_func, func_fill);
+        take(base + 0x28u, valid_stencil_op, &out.back_stencil_fail_op, face_fill);
+        take(base + 0x2Cu, valid_stencil_op, &out.back_stencil_depth_fail_op, face_fill);
+        take(base + 0x30u, valid_stencil_op, &out.back_stencil_pass_op, face_fill);
+        take(base + 0x34u, valid_compare, &out.back_stencil_func, func_fill);
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupBlend) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionBlendOffset;
+        take(base + 0x00u, valid_bool, &out.independent_blend_enable, 0u);
+        for (uint32_t i = 0; i < gpu::kCacheFixedFunctionRenderTargetCount; ++i) {
+            const size_t entry = base + 0x04u + static_cast<size_t>(i) * 0x20u;
+            CacheFixedFunctionBlendTarget& target = out.blend_targets[i];
+            take(entry + 0x00u, valid_bool, &target.blend_enable, 0u);
+            const uint32_t factor_fill = target.blend_enable == 1u ? kBlendOne : 0u;
+            const uint32_t op_fill = target.blend_enable == 1u ? kBlendOpAdd : 0u;
+            take(entry + 0x04u, valid_blend, &target.src_blend, factor_fill);
+            take(entry + 0x08u, valid_blend, &target.dest_blend, factor_fill);
+            take(entry + 0x0Cu, valid_blend_op, &target.blend_op, op_fill);
+            take(entry + 0x10u, valid_blend, &target.src_blend_alpha, factor_fill);
+            take(entry + 0x14u, valid_blend, &target.dest_blend_alpha, factor_fill);
+            take(entry + 0x18u, valid_blend_op, &target.blend_op_alpha, op_fill);
+            take(entry + 0x1Cu, valid_write_mask, &target.write_mask, 0u);
+        }
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupRenderTargets) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionRenderTargetsOffset;
+        take(base + 0x00u, valid_rt_count, &out.num_render_targets, 0u);
+        for (uint32_t i = 0; i < gpu::kCacheFixedFunctionRenderTargetCount; ++i) {
+            take(base + 0x04u + static_cast<size_t>(i) * 4u, valid_rt_format,
+                 &out.rtv_formats[i], 0u);
+        }
+        take(base + 0x24u, valid_dsv_format, &out.dsv_format, 0u);
+        // A stated count above one needs every one of its render-target formats
+        // to be host-valid; a format the record leaves unstated keeps the
+        // current default form (R8G8B8A8_UNORM, 28) and is counted.
+        if (out.num_render_targets > 1u) {
+            for (uint32_t i = 0; i < out.num_render_targets &&
+                                 i < gpu::kCacheFixedFunctionRenderTargetCount;
+                 ++i) {
+                if (out.rtv_formats[i] == 0u) {
+                    out.rtv_formats[i] = 28u;
+                    ++out.defaulted_fields;
+                }
+            }
+        }
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupSample) != 0u) {
+        const size_t base = gpu::kCacheFixedFunctionSampleOffset;
+        take(base + 0x00u, valid_sample_count, &out.sample_count, 0u);
+        // A stated quality word is refused unless it is the standard zero the
+        // absent word keeps; the host requires quality 0 for the standard
+        // sample counts, so any stated word is counted as defaulted.
+        take(base + 0x04u, valid_never, &out.sample_quality, 0u);
+    }
+    if ((group_mask & gpu::kCacheFixedFunctionGroupTopology) != 0u) {
+        take(gpu::kCacheFixedFunctionTopologyOffset, valid_topology,
+             &out.primitive_topology_type, 0u);
+    }
+    return Status::Ok();
+}
+
 Status TranslateXboxShaderToPc(
     const std::vector<uint8_t>& xbox_bytecode,
     ShaderTranslationResult& out_result,
