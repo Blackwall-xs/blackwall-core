@@ -17,6 +17,19 @@ Emitted by `FormatPreflightDoctorReportJson`
 [`src/runtime/preflight_doctor.cpp`](../src/runtime/preflight_doctor.cpp)).
 Validated via `IsKnownPreflightDoctorSchemaTag`.
 
+The standalone mirror [`tools/preflight_doctor.py`](../tools/preflight_doctor.py)
+(`python tools/preflight_doctor.py [--json]`) emits the same member lists in
+the same order on Windows and the same `schema` plus `error` shape on
+non-Windows hosts. It enumerates DXGI adapters and probes the D3D12 device
+through COM vtable calls at the native doctor's Gen9 thresholds, and checks the
+same colocated and System32 `D3D12Core.dll` locations. `--native-json FILE`
+reads a saved native report, `--prefer-native` runs a built
+`build/blackwall.exe --doctor --json` when one exists, and `--runner-dir DIR`
+sets the directory searched for the colocated runtime. An unknown or missing
+schema tag, a non-object top level, a schema that is not the first member or a
+missing section member is refused with a named `DoctorReportError` on stderr
+and exit code 2 instead of a report.
+
 `"schema": "blackwall.doctor/1"` is always emitted as the **first** top-level
 member on both Windows and non-Windows hosts.
 
@@ -215,7 +228,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 
 | Schema tag | Producer | Reader or schema document | First member rule |
 | :--- | :--- | :--- | :--- |
-| `blackwall.doctor/1` | `blackwall --doctor --json`, `FormatPreflightDoctorReportJson` | [`SCHEMAS.md`](SCHEMAS.md) section 1, `IsKnownPreflightDoctorSchemaTag` | `schema` first, then `gpu`, `agility_sdk`, `os_memory`, `tdr`, `summary` (non-Windows: optional `error` only). |
+| `blackwall.doctor/1` | `blackwall --doctor --json`, `tools/preflight_doctor.py`, `FormatPreflightDoctorReportJson` | [`SCHEMAS.md`](SCHEMAS.md) section 1, `IsKnownPreflightDoctorSchemaTag` | `schema` first, then `gpu`, `agility_sdk`, `os_memory`, `tdr`, `summary` (non-Windows: optional `error` only). |
 | `blackwall.settings-catalog/1` | `blackwall settings-catalog`, `FormatSettingsCatalogJson` | [`SCHEMAS.md`](SCHEMAS.md) section 2, `SettingsCatalog::IsKnownSchemaTag` | `schema` first, then `rows`. |
 | `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py`, `build_matrix` | [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), `validate_matrix` | `schema` first, then `criteria`, `matrix`, `conflicts`. |
 | `blackwall.stage4-gate-summary/1` | `tools/stage4_perf_gate.py --json-summary <path>`, `build_summary` | [`BENCHMARKS.md`](BENCHMARKS.md) section 6.6 | `schema` first, then `title_id`, `host_class`, `legacy_baseline`, `passed`, `exit_code`, `lines`, optional `adapter_pattern`, optional `cpu_count`, optional `ram_class`, optional `known_classes`, optional `error`. |
