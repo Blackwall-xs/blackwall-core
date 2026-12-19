@@ -523,3 +523,38 @@ per-format multisample quality levels, so a non-zero quality word is always
 refused to the standard zero; and a render-target format the host refuses at
 state creation still fails that record's state creation rather than retrying
 with defaults.
+
+## Depth-only graphics pipeline state (issue #832)
+
+A graphics pipeline state with no pixel shader is the standard depth-only
+shape, and both title-facing creation paths now accept it.
+
+- **Pipeline-cache description path** (`CreatePipelineStateCacheDescBody`, slot
+  57): only a null vertex stage is refused, with the named reason `no usable
+  vertex stage (vs=0 ps=1)` (or `ps=0` when both are absent), `E_INVALIDARG`,
+  the refused-record dump and the existing refused counter. A record with a
+  vertex stage and no pixel stage translates the vertex stage alone, leaves
+  the pixel stage empty, names no render target (`NumRenderTargets` 0) and lets
+  the host build the depth-only state. A successful vertex-only record moves
+  the depth-only counter instead of the refused counter, and the periodic
+  `pipeline-cache records:` stats line carries `depth_only=<n>` beside `seen`,
+  `created` and `refused`. `BlackwallGetPipelineCacheDescStats` and
+  `BlackwallResetPipelineCacheDescStats` (`include/blackwall/gpu/d3d12_xs_abi.h`)
+  expose the counters for the tests.
+- **Handle path** (`D3D12XboxCreateGraphicsPipelineState`): a missing pixel
+  module skips the pixel-stage lift and the vertex-to-pixel linkage repair,
+  keeps the pixel stage empty and builds the state with zero render targets;
+  a missing vertex stage still answers `-1`. A state that carries both stages
+  runs the pixel lift, the linkage repair, the cache keys and the library entry
+  exactly as before. **Pipeline book:** `RecordGraphicsPipelineInBook` records
+  an absent stage with digest `0` and an empty blob name and writes no file, so
+  a depth-only state carries `"ps":"0000000000000000"` and an empty `ps_blob`
+  instead of a phantom hash or a zero-byte blob; the in-run preload and the
+  offline warm-up translate the vertex stage alone and mark no key bad.
+  Two-stage records keep both digests and both blob files unchanged.
+
+No environment switch is added. The cache-desc path's vertex stage is lifted
+and its emitted DXIL is validated by `dxil.dll` in
+`tests/test_d3d12_xs_cache_decoder.cpp`; the handle path is exercised in
+`tests/test_d3d12_xs_abi.cpp` and the counter export in both. No retail title
+was run, so the evidence is the synthetic records and the WARP device.

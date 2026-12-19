@@ -242,18 +242,45 @@ backed by a hit. The report carries its own per-state validity
 manifest pipeline record) so the coverage counts and the hot set intersection
 are made from the same judgement.
 
+#### Hot set line format and key reconciliation
+
+Issue #852. A `drawn-pipelines.txt` line is
+`<16 hex hash>[ dropped][ manifest <16 hex>]`. The hash is the draw-time state
+digest the shim records when a state is bound; the `dropped` mark is the F57
+release mark; and the `manifest` column, an additive column written when the
+runner knows the state's warm-manifest pipeline key, is the 64-bit key the
+manifest's `p` records are keyed by (the pipeline book's key: both translated
+module hashes, the colour format, the sample count and the root signature
+digest the book records). The optional fields parse in either order. A
+single-hash line written before this column parses unchanged and reads with
+`manifest_key == 0`; a zero manifest key is refused like a zero hash.
+
+`ComputeHotsetCoverage` matches each drawn state on either identity: a state
+is covered when its draw-time digest or its manifest pipeline key names a hit
+record, and its uncovered reason is taken from the best status across the
+records either identity matches (hit over corrupt over miss). A line whose two
+keys are both present and differ raises `key_mismatch_drawn_states` by one, so
+a draw path that records a different key than the manifest no longer reports
+every drawn state absent with the divergence silent: the state is covered
+through its manifest key and the mismatch is counted.
+
 `HotsetCoverageReport` carries the schema
 `blackwall.warm-cache-hotset-coverage/1`:
 
 - `drawn_states` - distinct non-zero hashes in the hot set. A repeated line is
   one state and a zero hash is not a state.
-- `covered_drawn_states` - drawn states whose recorded state is a hit.
+- `covered_drawn_states` - drawn states matched on either identity (the
+  draw-time digest or the manifest pipeline key) to a recorded state that is a
+  hit.
 - `uncovered_drawn_states` - `drawn_states - covered_drawn_states`.
 - `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states` - the
-  uncovered drawn states split by why: the hash is absent from the manifest,
-  the recorded state is corrupt, or the recorded state is missing a blob. A
-  hash with several manifest records is judged by its best record (hit over
-  corrupt over miss).
+  uncovered drawn states split by why: neither identity names a manifest
+  record, the recorded state is corrupt, or the recorded state is missing a
+  blob. A hash with several manifest records is judged by its best record (hit
+  over corrupt over miss).
+- `key_mismatch_drawn_states` - drawn states whose line carried both a
+  draw-time digest and a manifest pipeline key and the two differ. Equal keys
+  and single-hash lines raise no mismatch.
 - `coverage_pct` - `covered_drawn_states / drawn_states` as a percentage, zero
   when nothing was drawn.
 - `uncovered_hashes` - up to 64 uncovered hashes, ascending, as sixteen
@@ -271,7 +298,7 @@ when no hot set was measured.
 an error, exit 1). When a hot set is measured the command prints one extra line:
 
 ```
-[prepare-shaders] hotset-coverage=NN% (covered/drawn drawn states, uncovered, unparsed lines)
+[prepare-shaders] hotset-coverage=NN% (covered/drawn drawn states, uncovered, key mismatches, unparsed lines)
 ```
 
 A fixture cache, manifest, blob table and hot set live under
@@ -281,8 +308,24 @@ names, so no binary file is tracked) and asserts the hand-computed floor: 4
 recorded states, 4 hits, 4 drawn states, 3 covered, 75%, with the one absent
 hash uncovered. One corrupt blob lowers the drawn coverage to 50% and names
 the corrupt hash, and a missing blob does the same through the missing count.
-The same unit test runs in CI, so a regression in manifest parsing fails the
-build.
+`drawn-pipelines-mismatch.txt` is the issue #852 fixture: three drawn states,
+two of them matched only through the `manifest` column and one single-hash
+line, for 3 covered of 3 drawn (100%) and 2 key mismatches reported instead of
+two states silently absent. The same unit test runs in CI, so a regression in
+manifest parsing fails the build.
+
+Issue #841 gates the fixture in the CI `stage4-bench` job as well: the job
+materialises `tests/fixtures/warm-cache/` into `stage4-warm-cache/`, runs
+`blackwall prepare-shaders stage4-warm-cache --verify --coverage-json
+warm-cache-coverage.json`, validates that document with `python
+tools/stage4_perf_gate.py --coverage-json warm-cache-coverage.json` against
+the `warm_cache.hotset_floor_pct` floor of 75 in
+`tools/stage4_baseline.json`, and uploads the JSON as the
+`stage4-warm-cache-coverage` artifact. The Stage 4 bench report itself carries
+the additive `shader_cache` and `pso_cache` sub-objects in its `cache` block,
+measured over the same four generic synthetic shader blob identities (exposed
+as `SyntheticShaderBlobSet` in `include/blackwall/gpu/warm_manifest.h` so the
+bench does not read the test tree) and driven by the existing `--cache-mode`.
 
 ## Translator identity, cache retirement and ownership
 

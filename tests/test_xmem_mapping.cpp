@@ -20,6 +20,7 @@
 #endif
 
 #include "blackwall/core/config.h"
+#include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 #if defined(_WIN32)
@@ -2318,6 +2319,211 @@ void TestGuestRouteRuntimeOwned() {
     SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
 }
 
+void TestGuestRoutePlacementOnEveryRung() {
+    // Issue #847: a router driven with rungs 1, 2, 3 and 4 records the rung,
+    // the placement and the action on every observed call, and a refused range
+    // falls through to the page table with a count.
+    const uint64_t base = 0x0000015400000000ull;
+
+    // Rung 1: integrated adapter, no heap opened, the range's own placement.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, IntegratedAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+        const XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+        const XMemGuestAllocationRoute route = router.Route(range);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::CustomUmaHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::CustomUmaHeap);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(probe_calls == 0);
+        SX_REQUIRE(router.GetStats().custom_uma_heap == 1);
+    }
+
+    // Rung 2: the range cannot open a heap, the page table serves its own
+    // base and size and the copy bytes are counted in the class.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+        range.committed = false;
+        const XMemGuestAllocationRoute route = router.Route(range);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::StagingCopy);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::StagingCopy);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(router.GetStats().staging_copy == 1);
+    }
+
+    // Rung 3: the probe's opened placement is the one recorded.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr, 0x8470ull));
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::OpenedHeap);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == reinterpret_cast<void*>(static_cast<uintptr_t>(0x8470ull)));
+        SX_REQUIRE(probe_calls == 1);
+        SX_REQUIRE(router.GetStats().opened_heap == 1);
+    }
+
+    // Rung 3 refused by the probe: the placement returns to the range's own
+    // base and size and the fall-through is counted.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        router.SetHeapOpener([](const XMemRangeDescriptor&, XMemGuestHeapPlacement& placement) {
+            placement = {};
+            return XMemProbeOutcome::Refused;
+        });
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.fell_through == 1);
+        SX_REQUIRE(stats.probe_refused == 1);
+    }
+
+    // Rung 4: refused and logged, the page table serves the range unchanged
+    // and both the router and the policy count the refusal.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        const XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R6Other);
+        const XMemGuestAllocationRoute route = router.Route(range);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::Refused);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::Refused);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(router.GetStats().refused == 1);
+        SX_REQUIRE(metrics.Snapshot(0, 0).refused_ranges == 1);
+        SX_REQUIRE(!policy.RefusalLog().empty());
+    }
+}
+
+void TestGuestRouteDescriptorOptions() {
+    // Issue #847: the switch parser and the descriptor flags. The descriptor
+    // carries the watch and file-backed options only when the switches set
+    // them; the default empty options leave both off.
+    SX_REQUIRE(!XMemSwitchIsOn(nullptr));
+    SX_REQUIRE(!XMemSwitchIsOn(""));
+    SX_REQUIRE(!XMemSwitchIsOn("0"));
+    SX_REQUIRE(XMemSwitchIsOn("1"));
+    SX_REQUIRE(XMemSwitchIsOn("true"));
+    SX_REQUIRE(XMemSwitchIsOn("00"));
+
+    const XMemRangeDescriptor plain = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    SX_REQUIRE(!plain.dirty_page_watch);
+    SX_REQUIRE(!plain.file_backed_sections);
+
+    XMemSectionOptions watch_on;
+    watch_on.dirty_page_tracking = true;
+    const XMemRangeDescriptor watched = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu, watch_on);
+    SX_REQUIRE(watched.dirty_page_watch);
+    SX_REQUIRE(!watched.file_backed_sections);
+
+    XMemSectionOptions file_on;
+    file_on.file_backed_sections = true;
+    const XMemRangeDescriptor file_backed = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu, file_on);
+    SX_REQUIRE(!file_backed.dirty_page_watch);
+    SX_REQUIRE(file_backed.file_backed_sections);
+
+    XMemSectionOptions both;
+    both.dirty_page_tracking = true;
+    both.file_backed_sections = true;
+    const XMemRangeDescriptor armed = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu, both);
+    SX_REQUIRE(armed.dirty_page_watch);
+    SX_REQUIRE(armed.file_backed_sections);
+}
+
+void TestGuestRouteArmedWatch() {
+    // Issue #847: an armed guest allocation registers its range with the dirty
+    // watch and reports a watched range on the existing router stats. A
+    // descriptor without the options arms nothing.
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    router.SetEnabled(true);
+
+    const uint64_t armed_base = 0x0000015600000000ull;
+    const uint64_t armed_size = kXMemClusterBytes;
+    const size_t registered_before = watch.RegisteredRangeCount();
+    XMemSectionOptions options;
+    options.dirty_page_tracking = true;
+    options.file_backed_sections = true;
+    XMemRangeDescriptor armed_range = MakeXMemGuestAllocationDescriptor(
+        armed_base, armed_size, XMemRangeClass::R2CpuAndGpu, options);
+    armed_range.committed = false;  // rung 2, so the shim path serves the range
+    const XMemGuestAllocationRoute armed_route = router.Route(armed_range);
+    SX_REQUIRE(armed_route.observed);
+    SX_REQUIRE(armed_route.served.rung == XMemRung::StagingCopy);
+    SX_REQUIRE(armed_route.action == XMemGuestRouteAction::StagingCopy);
+    SX_REQUIRE(armed_route.placement.base == armed_base);
+    SX_REQUIRE(armed_route.placement.size == armed_size);
+    SX_REQUIRE(router.IsRangeWatched(armed_base, armed_size));
+    SX_REQUIRE(router.WatchedRangeCount() == 1);
+    SX_REQUIRE(watch.IsRangeRegistered(armed_base, armed_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before + 1);
+    const XMemGuestAllocationRouter::Stats armed_stats = router.GetStats();
+    SX_REQUIRE(armed_stats.armed_dirty_page_watch == 1);
+    SX_REQUIRE(armed_stats.armed_file_backed == 1);
+    SX_REQUIRE(armed_stats.watched_ranges == 1);
+    SX_REQUIRE(armed_stats.watched_range_bytes == armed_size);
+
+    // A descriptor with the options off arms nothing and counts nothing.
+    const uint64_t plain_base = 0x0000015700000000ull;
+    const XMemGuestAllocationRoute plain_route = router.Route(MakeXMemGuestAllocationDescriptor(
+        plain_base, armed_size, XMemRangeClass::R2CpuAndGpu));
+    SX_REQUIRE(plain_route.observed);
+    SX_REQUIRE(!router.IsRangeWatched(plain_base, armed_size));
+    SX_REQUIRE(router.WatchedRangeCount() == 1);
+    SX_REQUIRE(!watch.IsRangeRegistered(plain_base, armed_size));
+    const XMemGuestAllocationRouter::Stats plain_stats = router.GetStats();
+    SX_REQUIRE(plain_stats.armed_dirty_page_watch == 1);
+    SX_REQUIRE(plain_stats.armed_file_backed == 1);
+    SX_REQUIRE(plain_stats.watched_ranges == 1);
+    SX_REQUIRE(plain_stats.watched_range_bytes == armed_size);
+
+    watch.UnregisterRange(armed_base, armed_size);
+    SX_REQUIRE(!watch.IsRangeRegistered(armed_base, armed_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before);
+}
+
 void TestRuntimeSelfTest() {
     XMemAdapterMemoryInfo adapter{};
     adapter.description = "synthetic";
@@ -2512,6 +2718,9 @@ int main(int argc, char** argv) {
         {"guest-route-probe-outcomes", TestGuestRouteProbeOutcomes},
         {"guest-route-live-opener-no-device", TestGuestRouteLiveOpenerWithoutDevice},
         {"guest-route-runtime-owned", TestGuestRouteRuntimeOwned},
+        {"guest-route-placement-every-rung", TestGuestRoutePlacementOnEveryRung},
+        {"guest-route-descriptor-options", TestGuestRouteDescriptorOptions},
+        {"guest-route-armed-watch", TestGuestRouteArmedWatch},
         {"runtime-selftest", TestRuntimeSelfTest},
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)

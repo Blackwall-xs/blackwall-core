@@ -6,8 +6,12 @@
 
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
+
+#include "blackwall/gpu/warm_manifest.h"
 
 namespace {
 
@@ -353,6 +357,59 @@ void TestReportCarriesTheMemoryBandCeilings() {
     SX_REQUIRE(!Contains(plain_text, "memory_band:"));
 }
 
+void TestJsonAndTextCarryCacheSubobjects() {
+    TitleMeasurement measurement = SampleTitle();
+    measurement.adapters[0].cache = blackwall::bench::CacheStats{};
+    measurement.adapters[0].cache.hits = 60;
+    measurement.adapters[0].cache.entries = 1;
+    measurement.adapters[0].cache.shader_cache = {240, 0, 4};
+    measurement.adapters[0].cache.pso_cache = {236, 4, 4};
+    measurement.adapters[0].cache_mode = "warm";
+
+    std::string json;
+    SX_REQUIRE(WriteTitleJson(measurement, json).ok());
+    SX_REQUIRE(Contains(json, "\"shader_cache\": {"));
+    SX_REQUIRE(Contains(json, "\"pso_cache\": {"));
+    const size_t shader_at = json.find("\"shader_cache\": {");
+    const size_t pso_at = json.find("\"pso_cache\": {");
+    SX_REQUIRE(shader_at != std::string::npos);
+    SX_REQUIRE(pso_at != std::string::npos && pso_at > shader_at);
+    const std::string shader_block = json.substr(shader_at, pso_at - shader_at);
+    SX_REQUIRE(Contains(shader_block, "\"hits\": 240"));
+    SX_REQUIRE(Contains(shader_block, "\"misses\": 0"));
+    SX_REQUIRE(Contains(shader_block, "\"entries\": 4"));
+    const std::string pso_block = json.substr(pso_at, 200);
+    SX_REQUIRE(Contains(pso_block, "\"hits\": 236"));
+    SX_REQUIRE(Contains(pso_block, "\"misses\": 4"));
+    SX_REQUIRE(Contains(pso_block, "\"entries\": 4"));
+
+    std::string text;
+    SX_REQUIRE(WriteTitleText(measurement, text).ok());
+    SX_REQUIRE(Contains(text, "warm cache counters"));
+    SX_REQUIRE(Contains(text, "shader_hits"));
+    SX_REQUIRE(Contains(text, "pso_misses"));
+}
+
+void TestSyntheticShaderBlobSetMatchesTheFixture() {
+    const std::vector<blackwall::gpu::SyntheticShaderBlob>& blobs =
+        blackwall::gpu::SyntheticShaderBlobSet();
+    SX_REQUIRE(blobs.size() == 4u);
+    const std::string fixture_path =
+        std::string(BLACKWALL_SOURCE_DIR) + "/tests/fixtures/warm-cache/blobs.txt";
+    std::ifstream fixture(fixture_path, std::ios::binary);
+    SX_REQUIRE(static_cast<bool>(fixture));
+    const std::string table((std::istreambuf_iterator<char>(fixture)),
+                            std::istreambuf_iterator<char>());
+    SX_REQUIRE(!table.empty());
+    for (const blackwall::gpu::SyntheticShaderBlob& blob : blobs) {
+        SX_REQUIRE(!blob.name.empty());
+        SX_REQUIRE(!blob.bytes.empty());
+        SX_REQUIRE(Contains(table, blob.name + " " + blob.bytes));
+    }
+    SX_REQUIRE(blobs[0].key == 0x000000000000a001ull);
+    SX_REQUIRE(blobs[3].key == 0x000000000000a004ull);
+}
+
 }  // namespace
 
 int main() {
@@ -368,6 +425,8 @@ int main() {
     TestTextReport();
     TestTextReportOmitsEmptySections();
     TestReportCarriesTheMemoryBandCeilings();
+    TestJsonAndTextCarryCacheSubobjects();
+    TestSyntheticShaderBlobSetMatchesTheFixture();
     std::printf("test_bench_report: all checks passed\n");
     return 0;
 }
