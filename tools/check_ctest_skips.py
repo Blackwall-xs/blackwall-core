@@ -19,7 +19,7 @@ known skip is still reported but does not fail; an unexpected skip always
 fails. Exit status is 0 when the log matches the expected map and 1 otherwise.
 
 The same pass collects each test's duration from the log's
-`"<name>" time elapsed: <seconds> sec` line, prints the slowest tests, and with
+`Test time = <seconds> sec` line, prints the slowest tests, and with
 --duration-baseline flags any test that grew past DURATION_FACTOR times its
 baseline and at least DURATION_MIN_SECONDS; a flagged duration is printed and
 recorded in the summary and does not fail the skip budget.
@@ -60,9 +60,7 @@ SLOWEST_COUNT = 10
 DEFAULT_LOG = os.path.join("build", "Testing", "Temporary", "LastTest.log")
 
 TEST_BLOCK_HEADING = re.compile(r"^\d+/\d+ Testing: (\S+)\s*$", re.MULTILINE)
-ELAPSED = re.compile(
-    r'^"(\S+)" time elapsed:\s+([0-9]+(?:\.[0-9]+)?)\s+sec\s*$', re.MULTILINE
-)
+TEST_TIME = re.compile(r"^Test time =\s+([0-9]+(?:\.[0-9]+)?)\s+sec\s*$", re.MULTILINE)
 SKIP_LINE = re.compile(r"^\[blackwall-skip\]\s+test=(\S+)\s+reason=(.+)$")
 SUMMARY_LINE = re.compile(
     r"^\[blackwall-skip-summary\]\s+test=(\S+)\s+ran=(\d+)\s+skipped=(\d+)\s*$"
@@ -122,9 +120,9 @@ def parse_log(text, log_name="log"):
                      "skipped": int(match.group(3)), "log": log_name})
             elif line.startswith(PART_PREFIX):
                 result["skip_parts"] += 1
-        for elapsed in ELAPSED.finditer(block):
-            if elapsed.group(1) == name:
-                result["durations"][name] = float(elapsed.group(2))
+        times = TEST_TIME.findall(block)
+        if times:
+            result["durations"][name] = float(times[-1])
     return result
 
 

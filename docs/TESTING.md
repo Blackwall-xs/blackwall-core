@@ -143,8 +143,8 @@ budget step runs after both sets even when they fail, and the
 `ctest-cpu.xml`, `ctest-gpu.xml`, both logs, `ctest-skip-report.json` and
 `ctest-durations.json`.
 
-The duration summary records each test's elapsed time from
-`"<name>" time elapsed: <seconds> sec`, prints the ten slowest tests, and with
+The duration summary records each test's elapsed time from the CTest log's
+`Test time = <seconds> sec` line, prints the ten slowest tests, and with
 `--duration-baseline` flags a test whose duration is more than 3.0 times its
 baseline and at least 5.0 seconds longer. A flagged duration is printed and
 recorded under `regressions`; it does not fail the skip budget.

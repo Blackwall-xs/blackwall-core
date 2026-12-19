@@ -434,8 +434,10 @@ class TestCtestSkipBudget(unittest.TestCase):
                 "-" * 58,
                 output,
                 "<end of output>",
+                "Test time = %6.2f sec" % seconds,
+                "-" * 58,
                 "Test Passed.",
-                '"%s" time elapsed: %.2f sec' % (name, seconds),
+                '"%s" time elapsed: 00:00:%02d' % (name, int(seconds)),
                 "-" * 58,
             ]
         return "\n".join(lines) + "\n"
