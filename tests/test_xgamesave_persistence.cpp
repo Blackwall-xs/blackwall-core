@@ -572,6 +572,7 @@ bool SaveEvidenceRoundTrip(XUserHandle user, const fs::path& save_base,
     CHECK(after_read.readback_count == 2u);
     CHECK(after_read.readback_ok);
     CHECK(!after_read.restart_ok);
+    CHECK(after_read.restart_scope == save_evidence::kSaveRestartScopeProcess);
     CHECK(after_read.sequence == 5u);
     CHECK(after_read.sequence > after_write.sequence);
 
@@ -589,6 +590,7 @@ bool SaveEvidenceRoundTrip(XUserHandle user, const fs::path& save_base,
     CHECK(after_restart.readback_count == 4u);
     CHECK(after_restart.readback_ok);
     CHECK(after_restart.restart_ok);
+    CHECK(after_restart.restart_scope == save_evidence::kSaveRestartScopeProcess);
     CHECK(after_restart.sequence == 8u);
     CHECK(after_restart.sequence > after_read.sequence);
 
@@ -616,6 +618,7 @@ bool SaveEvidenceRoundTrip(XUserHandle user, const fs::path& save_base,
     const std::string written((std::istreambuf_iterator<char>(document_file)),
                               std::istreambuf_iterator<char>());
     CHECK(written == save_evidence::FormatSaveEvidenceJson(after_restart) + "\n");
+    CHECK(written.find("\"restart_scope\":\"process\"") != std::string::npos);
     CHECK(written.find(config) == std::string::npos);
     CHECK(written.find(save_base.string()) == std::string::npos);
     CHECK(written.find(sandbox.string()) == std::string::npos);
@@ -717,6 +720,190 @@ bool SaveEvidenceRoundTrip(XUserHandle user, const fs::path& save_base,
     return true;
 }
 
+// Issue #835: the save evidence ledger beside the save root. A blob committed
+// in one simulated process is recorded in the ledger and a read-back in the
+// next simulated process (a fresh page and session generation) reports
+// restart_ok true with restart_scope cross_process; a truncated or malformed
+// ledger is ignored and counted; and the ledger and the document carry no
+// configuration id, title name or user path.
+bool SaveEvidenceLedger(XUserHandle user, const fs::path& save_base,
+                        const fs::path& sandbox) {
+    namespace save_evidence = blackwall::save_evidence;
+    using save_evidence::SaveEvidenceSnapshot;
+    const char* config = "00000000-0000-0000-0000-00005ca00571";
+    const fs::path ledger_path =
+        save_base / (std::string(config) + save_evidence::kSaveLedgerFileSuffix);
+    const fs::path document_path = sandbox / "save-evidence-ledger.json";
+    SetEnvVar(save_evidence::kSaveEvidenceSwitchName, document_path.string().c_str());
+
+    const std::string profile = "cross-process profile: level=3 hp=80";
+    const std::string world = Repeated('L', 40);
+
+    const auto read_file_text = [](const fs::path& path, std::string* out) {
+        std::ifstream file(path, std::ios::binary);
+        if (!file.good()) {
+            return false;
+        }
+        *out = std::string((std::istreambuf_iterator<char>(file)),
+                           std::istreambuf_iterator<char>());
+        return true;
+    };
+
+    // Process A: two blobs are committed and the ledger is written beside the
+    // save root.
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(save_evidence::SaveEvidenceArmed());
+    CHECK(!fs::exists(ledger_path));
+    XGameSaveProviderHandle provider = nullptr;
+    XGameSaveContainerHandle container = nullptr;
+    CHECK(OpenProvider(user, config, &provider));
+    const SaveEvidenceSnapshot first_opened = save_evidence::SnapshotSaveEvidence();
+    CHECK(first_opened.ledger_ignored == 0u);
+    CHECK(first_opened.restart_scope == save_evidence::kSaveRestartScopeProcess);
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(SubmitBlobs(container, {{"profile.dat", profile}, {"world.dat", world}}) ==
+          XGR_S_OK);
+    const SaveEvidenceSnapshot after_write = save_evidence::SnapshotSaveEvidence();
+    CHECK(after_write.write_count == 2u);
+    CHECK(!after_write.restart_ok);
+    CHECK(after_write.restart_scope == save_evidence::kSaveRestartScopeProcess);
+    CHECK(fs::exists(ledger_path));
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+
+    // The ledger holds only redacted ids, hashes, sizes and sequences: no
+    // configuration id, name or path.
+    std::string ledger_text;
+    CHECK(read_file_text(ledger_path, &ledger_text));
+    CHECK(ledger_text.rfind(save_evidence::kSaveLedgerHeader, 0) == 0);
+    CHECK(ledger_text.find(config) == std::string::npos);
+    CHECK(ledger_text.find(save_base.string()) == std::string::npos);
+    CHECK(ledger_text.find(sandbox.string()) == std::string::npos);
+    CHECK(ledger_text.find("profile.dat") == std::string::npos);
+    CHECK(ledger_text.find("cross-process profile") == std::string::npos);
+    {
+        size_t line_count = 0;
+        for (char ch : ledger_text) {
+            if (ch == '\n') {
+                ++line_count;
+            }
+        }
+        CHECK(line_count == 3u);
+    }
+
+    // Process B: a fresh page (the run start of a new process) reads the
+    // ledger when its provider opens and reads both blobs back. The ledger
+    // entry was written by an earlier process, so the verdict is cross
+    // process.
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    std::string read;
+    CHECK(ReadBlob(container, "profile.dat", &read) && read == profile);
+    CHECK(ReadBlob(container, "world.dat", &read) && read == world);
+    const SaveEvidenceSnapshot second = save_evidence::SnapshotSaveEvidence();
+    CHECK(second.present);
+    CHECK(second.write_count == 0u);
+    CHECK(second.readback_count == 2u);
+    CHECK(second.readback_ok);
+    CHECK(second.restart_ok);
+    CHECK(second.restart_scope == save_evidence::kSaveRestartScopeCrossProcess);
+    CHECK(second.ledger_ignored == 0u);
+    const std::string second_document = save_evidence::FormatSaveEvidenceJson(second);
+    CHECK(second_document.find("\"restart_ok\":true") != std::string::npos);
+    CHECK(second_document.find("\"restart_scope\":\"cross_process\"") != std::string::npos);
+    CHECK(second_document.find(config) == std::string::npos);
+    CHECK(second_document.find(save_base.string()) == std::string::npos);
+    CHECK(second_document.find(sandbox.string()) == std::string::npos);
+    std::string error;
+    CHECK(save_evidence::WriteSaveEvidenceDocument(document_path.string(), second, &error));
+    std::string written;
+    CHECK(read_file_text(document_path, &written));
+    CHECK(written.find("\"restart_scope\":\"cross_process\"") != std::string::npos);
+    CHECK(written.find(config) == std::string::npos);
+    CHECK(written.find(save_base.string()) == std::string::npos);
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+
+    // Split the good ledger into its header and two entry lines.
+    std::vector<std::string> lines;
+    {
+        size_t start = 0;
+        while (start < ledger_text.size()) {
+            const size_t newline = ledger_text.find('\n', start);
+            if (newline == std::string::npos) {
+                lines.push_back(ledger_text.substr(start));
+                break;
+            }
+            lines.push_back(ledger_text.substr(start, newline - start));
+            start = newline + 1;
+        }
+    }
+    CHECK(lines.size() == 3u);
+
+    // Valid prefix plus a truncated tail: the complete entry still matches and
+    // the partial line is ignored and counted.
+    PlantFile(ledger_path, lines[0] + "\n" + lines[1] + "\n" + lines[2].substr(0, 10));
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(ReadBlob(container, "profile.dat", &read));
+    CHECK(ReadBlob(container, "world.dat", &read));
+    const SaveEvidenceSnapshot prefix = save_evidence::SnapshotSaveEvidence();
+    CHECK(prefix.readback_ok);
+    CHECK(prefix.restart_ok);
+    CHECK(prefix.restart_scope == save_evidence::kSaveRestartScopeCrossProcess);
+    CHECK(prefix.ledger_ignored == 1u);
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+
+    // A ledger truncated inside its first entry line: nothing is trusted, the
+    // partial line is ignored and counted, and no cross-process restart is
+    // claimed.
+    PlantFile(ledger_path, lines[0] + "\n" + lines[1].substr(0, 8));
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(ReadBlob(container, "profile.dat", &read));
+    CHECK(ReadBlob(container, "world.dat", &read));
+    const SaveEvidenceSnapshot truncated = save_evidence::SnapshotSaveEvidence();
+    CHECK(!truncated.readback_ok);
+    CHECK(!truncated.restart_ok);
+    CHECK(truncated.restart_scope == save_evidence::kSaveRestartScopeProcess);
+    CHECK(truncated.ledger_ignored == 1u);
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+
+    // A malformed header: the whole ledger is ignored and counted once, even
+    // though a well-formed entry line follows it.
+    PlantFile(ledger_path, std::string("not-a-ledger-header\n") + lines[1] + "\n");
+    save_evidence::SaveEvidenceBeginRun();
+    CHECK(OpenProvider(user, config, &provider));
+    CHECK(XGameSaveCreateContainer(provider, "slot_0", &container) == XGR_S_OK);
+    CHECK(ReadBlob(container, "profile.dat", &read));
+    CHECK(ReadBlob(container, "world.dat", &read));
+    const SaveEvidenceSnapshot malformed = save_evidence::SnapshotSaveEvidence();
+    CHECK(!malformed.readback_ok);
+    CHECK(!malformed.restart_ok);
+    CHECK(malformed.restart_scope == save_evidence::kSaveRestartScopeProcess);
+    CHECK(malformed.ledger_ignored == 1u);
+    XGameSaveCloseContainer(container);
+    XGameSaveCloseProvider(provider);
+    provider = nullptr;
+    container = nullptr;
+
+    SetEnvVar(save_evidence::kSaveEvidenceSwitchName, nullptr);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -756,7 +943,28 @@ int main() {
     QuotaEnforcement(user, save_base);
     MidWriteInterruption(user, save_base);
     CorruptStagingCleanup(user, save_base);
+
+    // Issue #835: with the save evidence switch unset no ledger was written by
+    // any of the runs above.
+    {
+        size_t ledger_files = 0;
+        std::error_code walk_ec;
+        for (const auto& entry : fs::recursive_directory_iterator(save_base, walk_ec)) {
+            if (entry.is_regular_file(walk_ec) &&
+                entry.path().filename().string().find(
+                    blackwall::save_evidence::kSaveLedgerFileSuffix) != std::string::npos) {
+                ++ledger_files;
+            }
+        }
+        if (ledger_files != 0u) {
+            std::cerr << "[test_xgamesave_persistence] FAILED: a save ledger exists with "
+                         "the switch unset\n";
+            return 1;
+        }
+    }
+
     SaveEvidenceRoundTrip(user, save_base, sandbox);
+    SaveEvidenceLedger(user, save_base, sandbox);
 
     XUserCloseHandle(user);
     XTaskQueueCloseHandle(queue);
