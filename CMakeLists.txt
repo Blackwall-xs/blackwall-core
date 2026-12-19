@@ -851,6 +851,24 @@ if(WIN32)
             "$<TARGET_FILE:xgameruntime>"
             "$<TARGET_FILE_DIR:silent_probe>"
     )
+    # Issue #834: the synthetic title that ignores BLACKWALL_MAX_FRAMES and
+    # presents a fixed budget of frames, so the runner's frame cap enforcement
+    # is what ends the run cleanly at the Nth presented frame.
+    add_executable(unbounded_probe tests/synthetic_games/unbounded_probe/main.cpp)
+    target_link_libraries(unbounded_probe PRIVATE d3d12_xs xgameruntime)
+    target_include_directories(unbounded_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    set_target_properties(unbounded_probe PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/packages/unbounded_probe"
+    )
+    add_custom_command(TARGET unbounded_probe POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/synthetic_games/unbounded_probe/MicrosoftGame.Config"
+            "$<TARGET_FILE_DIR:unbounded_probe>/MicrosoftGame.Config"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "$<TARGET_FILE:d3d12_xs>"
+            "$<TARGET_FILE:xgameruntime>"
+            "$<TARGET_FILE_DIR:unbounded_probe>"
+    )
     # Issue #837: the device-removal synthetic guest. It removes its own host
     # device and reports the removal through a present call, then exits zero,
     # so a boot with --report exercises the removal latch's boot report fields.
@@ -960,7 +978,7 @@ if(WIN32)
     # from the loaded xaudio2_9 shim, so the test links the shim and drives the
     # device-free fallback hook.
     target_link_libraries(test_boot_report PRIVATE xaudio2_9)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe silent_probe unbounded_probe device_lost_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)

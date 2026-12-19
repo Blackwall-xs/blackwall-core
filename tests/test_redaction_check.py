@@ -30,6 +30,7 @@ sys.path.insert(0, TOOLS_DIR)
 
 import check_gates  # noqa: E402
 import redaction_check  # noqa: E402
+import support_bundle  # noqa: E402
 
 # Sensitive values the fixture carries. None is a real credential, account,
 # mailbox or folder name.
@@ -57,6 +58,27 @@ def run_tool(*args):
         capture_output=True,
         text=True,
     )
+
+
+def run_bundle(*args):
+    return subprocess.run(
+        [sys.executable, os.path.join(TOOLS_DIR, "support_bundle.py")] + list(args),
+        capture_output=True,
+        text=True,
+    )
+
+
+def write_tree(directory, files):
+    """Write {relative path: text or bytes} under directory and return it."""
+    for relative, content in files.items():
+        path = os.path.join(directory, *relative.split("/"))
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        with open(path, "wb") as handle:
+            handle.write(data)
+    return directory
 
 
 def parse_report(stdout):
@@ -516,6 +538,7 @@ class TestFixtureCli(unittest.TestCase):
     def test_tracked_files_pass_g1(self):
         files = [
             os.path.join(TOOLS_DIR, "redaction_check.py"),
+            os.path.join(TOOLS_DIR, "support_bundle.py"),
             os.path.abspath(__file__),
             FIXTURE_PATH,
             CRASH_DOC,
@@ -595,6 +618,277 @@ class TestDocDrift(unittest.TestCase):
         self.assertIn("tests/fixtures/redaction/support-bundle-fixture.log", self.doc)
         self.assertTrue(os.path.isfile(FIXTURE_PATH))
         self.assertTrue(os.path.isfile(os.path.join(TOOLS_DIR, "redaction_check.py")))
+
+
+BUNDLE_LAYOUT_NAMES = (
+    "frame-log.txt",
+    "boot-report.json",
+    "diagnose.txt",
+    "crash-evidence.json",
+    "crash-report.log",
+)
+
+
+def synthetic_run(tag, secret=False):
+    frame = "# blackwall-frame-log session schema=1 build_id=cl-%s\nframe=0 cpu_us=500\n" % tag
+    diagnose = "**Verdict.** ok run=%s\n" % tag
+    if secret:
+        drive = "X" + ":" + "\\Users\\" + "alice"
+        frame += (
+            "home=" + drive + "\n"
+            "Authorization: Bearer synthetic-bearer-value-12345\n"
+            "api_key=synthetic-fixture-key-value\n"
+            "mail=player.one@example.invalid\n"
+            "xuid=2535410000000001\n"
+        )
+        diagnose += "token=synthetic-diagnose-token\n"
+    return {
+        "frame-log.txt": frame,
+        "boot-report.json": '{"schema": "blackwall.boot-report/1", "run": "%s"}\n' % tag,
+        "diagnose.txt": diagnose,
+        "crash-evidence.json": '{"schema": "blackwall.crash-evidence/1", "run": "%s"}\n' % tag,
+        "crash-report.log": "context: run %s\n" % tag,
+    }
+
+
+class TestSupportBundleAssembler(unittest.TestCase):
+    def _runs_dir(self, directory, tags, secret_tag=None):
+        runs = os.path.join(directory, "runs")
+        os.makedirs(runs)
+        for index, tag in enumerate(tags):
+            run_dir = write_tree(
+                os.path.join(runs, tag), synthetic_run(tag, secret=(tag == secret_tag))
+            )
+            stamp = 1000 + index * 10
+            for root, _, names in os.walk(run_dir):
+                for name in names:
+                    os.utime(os.path.join(root, name), (stamp, stamp))
+        return runs
+
+    def test_builds_bundle_from_newest_three_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runs = self._runs_dir(
+                directory, ["oldest", "third", "second", "newest"], secret_tag="newest"
+            )
+            bundle = os.path.join(directory, "bundle")
+            result = run_bundle(runs, "--out", bundle)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = [line for line in result.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(lines), 1)
+            summary = dict(
+                token.split("=", 1) for token in lines[0].split()[1:] if "=" in token
+            )
+            self.assertEqual(summary["rules_version"], "1")
+            self.assertEqual(summary["runs"], "3")
+            self.assertEqual(summary["files"], "15")
+            self.assertEqual(summary["residual"], "0")
+            self.assertEqual(summary["dump"], "excluded")
+            manifest_path = os.path.join(bundle, "manifest.json")
+            manifest_text = read_text(manifest_path)
+            manifest = json.loads(manifest_text)
+            self.assertEqual(list(manifest)[0], "schema")
+            self.assertEqual(manifest["schema"], redaction_check.SCHEMA)
+            self.assertEqual(manifest["rules_version"], redaction_check.RULES_VERSION)
+            self.assertFalse(manifest["dump_included"])
+            expected = [
+                "run-%d/%s" % (index, name)
+                for index in (1, 2, 3)
+                for name in BUNDLE_LAYOUT_NAMES
+            ]
+            self.assertEqual([entry["name"] for entry in manifest["files"]], expected)
+            self.assertNotIn("run-4", manifest_text)
+            for index, tag in ((1, "newest"), (2, "second"), (3, "third")):
+                text = read_text(os.path.join(bundle, "run-%d" % index, "frame-log.txt"))
+                self.assertIn("cl-" + tag, text)
+                self.assertNotIn("cl-oldest", text)
+            for entry in manifest["files"]:
+                path = os.path.join(bundle, *entry["name"].split("/"))
+                self.assertEqual(entry["bytes"], os.path.getsize(path))
+                self.assertFalse(entry["truncated"])
+                self.assertEqual(list(entry["classes_redacted"]), list(redaction_check.CLASSES))
+            self.assertEqual(
+                manifest["files"][0]["classes_redacted"],
+                {
+                    "user-folder": 1,
+                    "bearer-token": 1,
+                    "secret-shaped": 1,
+                    "email": 1,
+                    "account-id": 1,
+                },
+            )
+            total = 0
+            for root, _, names in os.walk(bundle):
+                for name in names:
+                    path = os.path.join(root, name)
+                    total += os.path.getsize(path)
+                    data = read_text(path)
+                    for secret in ("exampleuser", "synthetic-bearer-value", "alice", "player.one@example.invalid", "2535410000000001"):
+                        self.assertNotIn(secret, data)
+            self.assertEqual(summary["bytes"], str(total))
+            self.assertLessEqual(total, redaction_check.BUNDLE_CAP_BYTES)
+            second = os.path.join(directory, "bundle-second")
+            self.assertEqual(run_bundle(runs, "--out", second).returncode, 0)
+            self.assertEqual(read_text(os.path.join(second, "manifest.json")), manifest_text)
+            for entry in manifest["files"]:
+                parts = entry["name"].split("/")
+                self.assertEqual(
+                    read_text(os.path.join(second, *parts)),
+                    read_text(os.path.join(bundle, *parts)),
+                )
+
+    def test_oversize_file_is_truncated_at_cap_and_marked(self):
+        cap = redaction_check.FILE_CAPS["frame-log.txt"]
+        with tempfile.TemporaryDirectory() as directory:
+            runs = os.path.join(directory, "runs")
+            write_tree(os.path.join(runs, "r"), {
+                "frame-log.txt": ("frame=0 cpu_us=500\n" * ((cap // 18) + 4)).encode("utf-8")[: cap + 4096],
+                "boot-report.json": '{"schema": "blackwall.boot-report/1"}\n',
+            })
+            bundle = os.path.join(directory, "bundle")
+            result = run_bundle(runs, "--out", bundle)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            manifest = json.loads(read_text(os.path.join(bundle, "manifest.json")))
+            entries = {entry["name"]: entry for entry in manifest["files"]}
+            frame = entries["run-1/frame-log.txt"]
+            self.assertTrue(frame["truncated"])
+            self.assertEqual(frame["bytes"], cap)
+            self.assertEqual(
+                os.path.getsize(os.path.join(bundle, "run-1", "frame-log.txt")), cap
+            )
+            self.assertFalse(entries["run-1/boot-report.json"]["truncated"])
+
+    def test_file_that_exceeds_bundle_cap_is_left_out(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runs = self._runs_dir(directory, ["older", "newer"])
+            first = os.path.join(directory, "bundle")
+            self.assertEqual(run_bundle(runs, "--out", first).returncode, 0)
+            manifest_path = os.path.join(first, "manifest.json")
+            manifest = json.loads(read_text(manifest_path))
+            total = sum(entry["bytes"] for entry in manifest["files"]) + os.path.getsize(
+                manifest_path
+            )
+            last = manifest["files"][-1]["name"]
+            saved = support_bundle.BUNDLE_CAP_BYTES
+            support_bundle.BUNDLE_CAP_BYTES = total - 1
+            try:
+                second = os.path.join(directory, "bundle-capped")
+                summary = support_bundle.assemble(runs, second, False)
+            finally:
+                support_bundle.BUNDLE_CAP_BYTES = saved
+            capped = json.loads(read_text(os.path.join(second, "manifest.json")))
+            names = [entry["name"] for entry in capped["files"]]
+            self.assertNotIn(last, names)
+            self.assertEqual(names, [entry["name"] for entry in manifest["files"][:-1]])
+            self.assertFalse(os.path.exists(os.path.join(second, *last.split("/"))))
+            capped_total = sum(entry["bytes"] for entry in capped["files"]) + os.path.getsize(
+                os.path.join(second, "manifest.json")
+            )
+            self.assertLessEqual(capped_total, total - 1)
+            self.assertIn("files=%d" % len(names), summary)
+
+    def test_residual_secret_refuses_bundle(self):
+        import io
+        from contextlib import redirect_stderr
+
+        with tempfile.TemporaryDirectory() as directory:
+            runs = os.path.join(directory, "runs")
+            write_tree(os.path.join(runs, "r"), synthetic_run("leaky", secret=True))
+            clean = os.path.join(directory, "bundle-clean")
+            self.assertEqual(run_bundle(runs, "--out", clean).returncode, 0)
+            out = os.path.join(directory, "bundle")
+            original = support_bundle.redact_text
+
+            def leaky(text):
+                _, counts = original(text)
+                return text, counts
+
+            support_bundle.redact_text = leaky
+            stderr = io.StringIO()
+            try:
+                with redirect_stderr(stderr):
+                    code = support_bundle.main([runs, "--out", out])
+            finally:
+                support_bundle.redact_text = original
+            self.assertEqual(code, 1)
+            self.assertIn("bundle refused", stderr.getvalue())
+            self.assertFalse(os.path.exists(out))
+
+    def test_minidump_excluded_by_default_and_with_opt_in(self):
+        dump = b"SYNTHETIC-DUMP-DATA-0123456789"
+        with tempfile.TemporaryDirectory() as directory:
+            files = synthetic_run("dump")
+            del files["crash-evidence.json"]
+            files["blackwall-crash-evidence-1-100-guest.json"] = '{"old": true}\n'
+            files["blackwall-crash-evidence-2-200-unhandled.json"] = '{"newer": true}\n'
+            files["dumps/blackwall-minidump-123-456-guest.dmp"] = dump
+            run_dir = write_tree(os.path.join(directory, "runs", "r"), files)
+            os.utime(os.path.join(run_dir, "blackwall-crash-evidence-1-100-guest.json"), (100, 100))
+            os.utime(os.path.join(run_dir, "blackwall-crash-evidence-2-200-unhandled.json"), (200, 200))
+            runs = os.path.join(directory, "runs")
+            default = os.path.join(directory, "bundle-default")
+            result = run_bundle(runs, "--out", default)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dump=excluded", result.stdout)
+            manifest = json.loads(read_text(os.path.join(default, "manifest.json")))
+            self.assertFalse(manifest["dump_included"])
+            names = [entry["name"] for entry in manifest["files"]]
+            self.assertEqual([name for name in names if name.endswith(".dmp")], [])
+            self.assertFalse(os.path.exists(os.path.join(default, "run-1", "minidump.dmp")))
+            self.assertIn(
+                "newer", read_text(os.path.join(default, "run-1", "crash-evidence.json"))
+            )
+            opted = os.path.join(directory, "bundle-opted")
+            result = run_bundle(runs, "--out", opted, "--include-dump")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("dump=included", result.stdout)
+            manifest = json.loads(read_text(os.path.join(opted, "manifest.json")))
+            self.assertTrue(manifest["dump_included"])
+            entries = {entry["name"]: entry for entry in manifest["files"]}
+            self.assertIn("run-1/minidump.dmp", entries)
+            self.assertEqual(entries["run-1/minidump.dmp"]["bytes"], len(dump))
+            self.assertFalse(entries["run-1/minidump.dmp"]["truncated"])
+            self.assertEqual(list(entries["run-1/minidump.dmp"]["classes_redacted"]), list(redaction_check.CLASSES))
+            self.assertEqual(sum(entries["run-1/minidump.dmp"]["classes_redacted"].values()), 0)
+            with open(os.path.join(opted, "run-1", "minidump.dmp"), "rb") as handle:
+                self.assertEqual(handle.read(), dump)
+
+    def test_usage_errors_exit_2(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runs = os.path.join(directory, "runs")
+            write_tree(os.path.join(runs, "r"), synthetic_run("one"))
+            out = os.path.join(directory, "bundle")
+            self.assertEqual(run_bundle("--out", out).returncode, 2)
+            self.assertEqual(
+                run_bundle(os.path.join(directory, "missing"), "--out", out).returncode, 2
+            )
+            occupied = write_tree(os.path.join(directory, "occupied"), {"keep.txt": "x"})
+            self.assertEqual(run_bundle(runs, "--out", occupied).returncode, 2)
+            self.assertTrue(os.path.isfile(os.path.join(occupied, "keep.txt")))
+            empty = os.path.join(directory, "empty-runs")
+            os.makedirs(empty)
+            self.assertEqual(run_bundle(empty, "--out", out).returncode, 2)
+
+    def test_constants_match_checker_contract(self):
+        self.assertEqual(support_bundle.SCHEMA, redaction_check.SCHEMA)
+        self.assertEqual(support_bundle.RULES_VERSION, redaction_check.RULES_VERSION)
+        self.assertEqual(support_bundle.CLASSES, redaction_check.CLASSES)
+        self.assertEqual(support_bundle.MAX_RUNS, redaction_check.MAX_RUNS)
+        self.assertEqual(support_bundle.FILE_CAPS, redaction_check.FILE_CAPS)
+        self.assertEqual(support_bundle.BUNDLE_CAP_BYTES, redaction_check.BUNDLE_CAP_BYTES)
+        self.assertEqual(
+            support_bundle.OPT_IN_DUMP_CAP_BYTES, redaction_check.OPT_IN_DUMP_CAP_BYTES
+        )
+
+    def test_doc_names_command_and_no_upload_statement(self):
+        doc = read_text(CRASH_DOC)
+        self.assertIn("### The support bundle assembler", doc)
+        self.assertIn(
+            "python tools/support_bundle.py RUNS_DIR --out BUNDLE_DIR [--include-dump]", doc
+        )
+        section = doc[doc.index("### The support bundle assembler"):]
+        self.assertIn("../tools/support_bundle.py", section)
+        self.assertIn("never uploads", section.lower())
+        self.assertIn("--include-dump", section)
 
 
 if __name__ == "__main__":
