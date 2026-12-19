@@ -515,6 +515,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_ASYNC_SUBMIT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AUDIO_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AUDIO_RATE_STRETCH", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #619: the live sync evidence feed observes the present and audio
+        // paths and writes one document; it changes no cached bytes or identity.
+        {"BLACKWALL_AV_SYNC_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AV_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},

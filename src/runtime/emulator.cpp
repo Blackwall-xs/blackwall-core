@@ -38,6 +38,7 @@
 #include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/unclean_end_marker.h"
 #include "blackwall/runtime/ecoqos.h"
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/input/input_evidence.h"
 #include "blackwall/runtime/save_evidence.h"
 #include "blackwall/runtime/run_evidence.h"
@@ -926,6 +927,20 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         }
     } input_evidence_guard;
     (void)input_evidence_guard;
+
+    // Issue #619: live audio and video sync evidence is opt-in by environment.
+    // With BLACKWALL_AV_SYNC_EVIDENCE set to a path, the present pacer and the
+    // null XAudio2 output feed one shared live accumulator and the runner
+    // writes the blackwall.av-sync.evidence/1 document there at run end; unset
+    // opens no file and changes nothing. The feed records only when at least
+    // one frame or audio pass was observed, so a child-process boot whose
+    // shims ran in the guest process writes no document here.
+    struct AvSyncEvidenceGuard {
+        ~AvSyncEvidenceGuard() {
+            (void)blackwall::audio::FinishAvSyncEvidenceFromEnvironment();
+        }
+    } av_sync_evidence_guard;
+    (void)av_sync_evidence_guard;
 
     // Issue #742: save evidence is opt-in by environment. With
     // BLACKWALL_SAVE_EVIDENCE_OUT set to a path, the run starts from cleared

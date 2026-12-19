@@ -203,6 +203,7 @@ add_library(blackwall_core STATIC
     src/runtime/hle_api.cpp
     src/runtime/audio_guardrails.cpp
     src/runtime/av_sync_harness.cpp
+    src/runtime/av_sync_live.cpp
     src/runtime/input_evidence.cpp
     src/runtime/timer_resolution.cpp
     src/runtime/ecoqos.cpp
@@ -569,6 +570,7 @@ target_link_libraries(blackwall_playability_verify PRIVATE blackwall_core)
 blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
+blackwall_enable_warnings_for_source(src/runtime/av_sync_live.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_plan.cpp)
 blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
