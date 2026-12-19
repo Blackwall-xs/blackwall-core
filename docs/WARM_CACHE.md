@@ -102,6 +102,65 @@ One strict summary line is printed on every outcome:
 [prepare-shaders] result=<word> exit=<code> expected=N loaded=N mismatched=N skipped=N warmed=N failed=N
 ```
 
+## In-run preload at device creation
+
+Issue #576. `BLACKWALL_PIPELINE_WARMUP` (exact `1`, off by default) wires the
+recorded pipeline book into device creation. With the switch armed and
+`BLACKWALL_PIPELINE_BOOK` naming a directory, device creation reads the book,
+plans the recorded states (`PlanPipelinePreload`) against the frame pipeline
+worker pool's bad set (read only), admits them through the same warm-start
+preload ceiling the offline warm-up uses (`BLACKWALL_PRELOAD_CARD_TENTHS`,
+`BLACKWALL_PRELOAD_RAM_FLOOR_MB`) and submits each admitted state to a preload
+worker pool the run owns (`PipelinePreloadRun::Start`). That pool is separate
+from every frame pool and has the persistent faulted store disabled, so a
+preload that succeeds or fails can neither answer a frame's pooled compile for
+the same key, push that compile onto the title thread, mark the key bad in the
+frame pool nor write it to `pipeline-faulted.txt`. Each worker reads the
+recorded shader blobs from the book directory, refuses a blob whose digest does
+not match the digest the book recorded for it, holds one compile-job gate slot
+and lifts the blob into the device's lifted-DXIL cache under the book's root
+signature digest as the lift contract. Device creation returns while the
+workers run, so the lift is off the frame critical path.
+
+The lift contract digest is one value across all three surfaces: the handle
+root signature entry records `lift_contract_digest` = `HashShaderBytes` over the
+serialized signature bytes, the pipeline book records that value as
+`root_signature_digest`, the preload lifts under it, the handle graphics and
+compute PSO paths look up under it, and the COM device proxy paths key their
+lifts with `HashShaderBytes` over the root signature blob the title passed to
+`CreateRootSignature`. A state the preload lifted is therefore answered from
+the cache on the handle paths and on a real-title COM device proxy, with no
+second lift.
+
+Each device (synthetic, guest proxy or real-title proxy) keeps its own preload
+run and its own lift cache, so a second device or a guest device fills its own
+cache instead of treating another device's completed lifts as its own. Device
+teardown waits on its run before releasing the cache.
+
+One line is logged at device creation:
+
+```
+[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom>
+```
+
+`D3D12XboxGetPipelineCacheStats` reports this device's own run in the
+`PsoPreloadEntries`, `PsoPreloadUnique`, `PsoPreloadAdmitted`,
+`PsoPreloadSubmitted`, `PsoPreloaded`, `PsoPreloadDeferred`,
+`PsoPreloadRefused`, `PsoPreloadCancelled`, `PsoPreloadAdmittedBytes` and
+`PsoPreloadStopReason` fields, plus the device lift cache's `LiftCacheHits` and
+`LiftCacheMisses`. A state refused by the ceiling or by a bad record is left to
+on-demand loading and never fails the device creation. The synthetic harness API
+`BlackwallGetProxyLiftCacheStats` exposes a COM device proxy's lift cache hit
+and miss counts to the tests.
+
+Limits: the preload lifts recorded shader modules; it does not build host
+pipeline states at device creation, because the book records shader blobs and
+root signature digests, not the full pipeline description. A host whose widest
+wave is narrower than the lifted module's wave refuses the driver compile of
+that state, as the Gen9 bring-up harness records. The book-to-device identity
+check is the recorded blob digest and the root signature contract digest; the
+book carries no adapter or driver identity.
+
 ## Cache classification of the runner switches
 
 Every runner switch in `docs/ENV_SWITCHES.md` is classified once in
