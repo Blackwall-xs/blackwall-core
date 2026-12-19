@@ -193,11 +193,19 @@ void TestFourPoolsWithFakeClockAndUsage() {
     SX_REQUIRE(textures.Free(1));
     SX_REQUIRE(textures.IdleBlockBytes() == 64 * kKiB);
 
-    ShadowSlabPool shadows(1 * kMiB, 64 * kKiB, 4 * kKiB, 4 * kMiB);
-    ShadowSlabPlacement shadow_placement;
-    SX_REQUIRE(shadows.Allocate(8 * kKiB, shadow_placement) == ShadowSlabOutcome::Placed);
-    SX_REQUIRE(shadows.Release(shadow_placement));
-    SX_REQUIRE(shadows.GetStats().kept_bytes == 1 * kMiB);
+    // Issue #765 removed the duplicate F80 ShadowSlabPool, so the shadow-slab
+    // probe drives the surviving PlacedShadowSlabAllocator: its RetireUnusedSlabs
+    // gives the empty slab back and the bytes it reclaimed are the trim answer.
+    PlacedShadowSlabAllocator shadows(1 * kMiB, 4 * kKiB);
+    SlabAllocation shadow_placement;
+    SX_REQUIRE(shadows.Allocate(8 * kKiB, 4 * kKiB, &shadow_placement).ok());
+    SX_REQUIRE(shadows.Free(shadow_placement).ok());
+    SX_REQUIRE(shadows.Stats().kept_slab_bytes == 1 * kMiB);
+    auto trim_shadows = [&shadows]() -> uint64_t {
+        const uint64_t before = shadows.Stats().kept_slab_bytes;
+        (void)shadows.RetireUnusedSlabs();
+        return before - shadows.Stats().kept_slab_bytes;
+    };
 
     rootbinding::ConstantBufferPool buffers;
     rootbinding::ConstantBufferBlock buffer_block;
@@ -216,8 +224,8 @@ void TestFourPoolsWithFakeClockAndUsage() {
              .spare_bytes = textures.IdleBlockBytes(),
              .trim = [&textures]() { return textures.Trim().bytes_released; }},
             {.pool = SpareHeapPool::kShadowSlabs,
-             .spare_bytes = shadows.GetStats().kept_bytes,
-             .trim = [&shadows]() { return shadows.Trim(); }},
+             .spare_bytes = shadows.Stats().kept_slab_bytes,
+             .trim = trim_shadows},
             {.pool = SpareHeapPool::kConstantBuffers,
              .spare_bytes = buffers.cached_bytes(),
              .trim = [&buffers]() { return buffers.Trim(); }}};
@@ -233,7 +241,7 @@ void TestFourPoolsWithFakeClockAndUsage() {
     SX_REQUIRE(result.gate == SpareHeapTrimGate::kBelowTarget);
     SX_REQUIRE(slabs.GetStats().committed_bytes == kVramSlabBytes);
     SX_REQUIRE(textures.IdleBlockBytes() == 64 * kKiB);
-    SX_REQUIRE(shadows.GetStats().kept_bytes == 1 * kMiB);
+    SX_REQUIRE(shadows.Stats().kept_slab_bytes == 1 * kMiB);
     SX_REQUIRE(buffers.cached_bytes() == 256);
 
     // Fake usage reading at the target: every idle pool's Trim runs and the
@@ -249,7 +257,7 @@ void TestFourPoolsWithFakeClockAndUsage() {
     // The pools really gave the memory back.
     SX_REQUIRE(slabs.GetStats().committed_bytes == 0);
     SX_REQUIRE(textures.IdleBlockBytes() == 0 && textures.BlockBytes() == 0);
-    SX_REQUIRE(shadows.GetStats().kept_bytes == 0);
+    SX_REQUIRE(shadows.Stats().kept_slab_bytes == 0);
     SX_REQUIRE(buffers.cached_bytes() == 0);
     const SpareHeapTrimStats stats = trimmer.GetStats();
     SX_REQUIRE(stats.passes == 1 && stats.bytes_total == expected_total);

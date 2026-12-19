@@ -26,6 +26,17 @@
   "audio": {
     "present": true
   },
+  "save": {
+    "schema": "blackwall.save-evidence/1",
+    "key": "save-0123456789abcdef",
+    "present": true,
+    "write_count": 2,
+    "readback_count": 2,
+    "bytes_written": 4096,
+    "sequence": 6,
+    "readback_ok": true,
+    "restart_ok": true
+  },
   "memory": {
     "measured": true,
     "peak_commit_bytes": 3435973836,
