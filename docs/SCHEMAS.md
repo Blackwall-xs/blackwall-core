@@ -196,25 +196,60 @@ is skipped, and at most 16 entries are kept.
 
 ## 4. Related Versioned Schemas
 
-| Schema tag | Producer | Reference |
-| :--- | :--- | :--- |
-| `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py` | [`docs/COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md) |
-| `blackwall.boot-report/1` | `blackwall boot --report <path>` | [`include/blackwall/runtime/boot_report.h`](../include/blackwall/runtime/boot_report.h) |
-| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/run_evidence.h`](../include/blackwall/runtime/run_evidence.h) |
-| `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h) |
-| `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) |
-| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h) |
-| `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness` | [`docs/AV_SYNC.md`](AV_SYNC.md) |
-| `blackwall.bench.title/1` | Stage 4 benchmark harness | [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
-| `blackwall.frame-log` | `BLACKWALL_FRAME_LOG=1` | [`docs/FRAME_LOG.md`](FRAME_LOG.md) |
-| `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
-| `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |
-| `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`docs/CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) |
-| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>` (one file; the bundle-root manifest contract) | [`docs/CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle (issue #780)" |
+Section 3 above is the compatibility matrix; this related-schema table is
+section 4, the playability pacing member section is section 5, the
+save evidence document section 6 and the boot-report silent-fallback
+member section 7. Every
+versioned schema tag emitted in the source tree has one row here: the tag,
+the producer, the reader or schema document location, and the first-member
+rule. A JSON row states the tag declared by the schema constant or literal in
+its producer, and the rule lists the first top-level member and every required
+top-level member after it in declared order (`optional` marks a member a
+reader tolerates when absent). The `blackwall-frame-log` rows and the
+`blackwall.unclean-end/1` row are the versioned text records: [FRAME_LOG.md](FRAME_LOG.md)
+states its versions in the header line and in the session metadata `schema=`
+token, and the unclean-end marker of
+[LAUNCHER_REQUIREMENTS.md](LAUNCHER_REQUIREMENTS.md) SAFE-4 states its tag on
+its first `key=value` line, rather than in a JSON `schema` member.
+
+| Schema tag | Producer | Reader or schema document | First member rule |
+| :--- | :--- | :--- | :--- |
+| `blackwall.doctor/1` | `blackwall --doctor --json`, `FormatPreflightDoctorReportJson` | [`SCHEMAS.md`](SCHEMAS.md) section 1, `IsKnownPreflightDoctorSchemaTag` | `schema` first, then `gpu`, `agility_sdk`, `os_memory`, `tdr`, `summary` (non-Windows: optional `error` only). |
+| `blackwall.settings-catalog/1` | `blackwall settings-catalog`, `FormatSettingsCatalogJson` | [`SCHEMAS.md`](SCHEMAS.md) section 2, `SettingsCatalog::IsKnownSchemaTag` | `schema` first, then `rows`. |
+| `blackwall.compatibility-matrix/1` | `tools/compatibility_matrix.py`, `build_matrix` | [`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md), `validate_matrix` | `schema` first, then `criteria`, `matrix`, `conflicts`. |
+| `blackwall.boot-report/1` | `blackwall boot --report <path>`, `FormatBootReportJson` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) section 4, `ParseBootReportJson` | `schema` first, then `runner_version`, `exit_class`, `frames_presented`, `frames_refused`, `frames_missed`, `frames_late`, `fault_class`, `fault`, `fault_code`, `device_lost`, `device_lost_reason`, `warm_cache`, `stages`, `switches`. |
+| `blackwall.playability.evidence/1` | `BLACKWALL_EVIDENCE_OUT=<path>`, `RunEvidenceRecordJson` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `VerifyPlayabilityEvidence` | `schema` first, then `title_id`, `tier`, `boot_report`, `sustained`, optional `pacing`, `input`, `audio`, optional `save`, `memory`. |
+| `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>`, `PlayabilityVerdictJson` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h), `VerifyPlayabilityEvidence` | `schema` first, then `passed`, `status`, optional `error`, `title_id`, `tier`, `tier_floor_fps`, `criteria`, `missing_fields`, `summary`. |
+| `blackwall.run-evidence-dir/1` | `run.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `title_id`. |
+| `blackwall.run-memory/1` | `memory.json` in a run evidence directory, read by `blackwall run-evidence` | [`TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section 10.1, `BuildRunEvidenceRecordFromDirectory` | `schema` first, then `measured`, `peak_commit_bytes`, `budget_bytes`, optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`. |
+| `blackwall.crash-evidence/1` | fault path beside the minidump, `WriteCrashEvidence` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/crash_report.h`](../include/blackwall/runtime/crash_report.h) | `schema` first, then `phase`, `timestamp_utc`, `process_id`, `exception`, `fault`, `dump_written`, `frames`, `boot_trace`, `switches`. |
+| `blackwall.support-bundle-manifest/1` | `tools/redaction_check.py --manifest-out <path>`, `build_manifest` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md) section "Log redaction rules and the local support bundle", [`tools/redaction_check.py`](../tools/redaction_check.py) | `schema` first, then `rules_version`, `dump_included`, `files`. |
+| `blackwall.diagnose/1` | `blackwall diagnose <package>`, `FormatDiagnoseJson` | [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md), [`include/blackwall/runtime/diagnose_report.h`](../include/blackwall/runtime/diagnose_report.h) | `schema` first, then `package`, `verdict`, `boot`, `artifacts`, `pso_cache_summary`, `stalled_compiles`, `fault`, `crash_evidence`, optional `crash_classification`, `refusals`, `unreleased_sync`, `wait_chains`, `stubs`, `ranked_findings`. |
+| `blackwall.matrix/1` | `blackwall matrix <package>`, `FormatMatrixJson` | [`include/blackwall/runtime/matrix_report.h`](../include/blackwall/runtime/matrix_report.h) | `schema` first, then `package`, `timeout_seconds`, `sample_interval_ms`, `frames`, `baseline`, `configs`, `diff`, `failure_mode_changing_toggles`, `progress_changing_toggles`. |
+| `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>`, `FormatInputEvidenceJson` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) | `schema` first, then `present`, `counts`, `totals`, `high_water`, `latency_sample_count`, `latency_samples`, `change_events`. |
+| `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>`, `FormatSaveEvidenceJson` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h), [`SCHEMAS.md`](SCHEMAS.md) section 6, `VerifyPlayabilityEvidence` | `schema` first, then `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`. |
+| `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness`, `AvSyncEvidenceJson` | [`AV_SYNC.md`](AV_SYNC.md) | `schema` first, then `present`, `within_budget`, `video_hz`, `sample_rate`, `frames_per_audio_block`, `audio_clock_skew_ppm`, `frames_presented`, `audio_callbacks`, `samples_produced`, `samples_played`, `samples_dropped`, `samples_missing`, `underrun_events`, `overrun_events`, `max_queue_depth_samples`, `max_abs_drift_samples`, `worst_drift_samples`, `worst_drift_frame`, `worst_drift_sample`, `budgets`, `failure_count`, `failures`. |
+| `blackwall.bench.title/1` | Stage 4 benchmark harness, `WriteTitleJson` | [`BENCHMARKS.md`](BENCHMARKS.md) section 4.1 | `schema` first, then `title_id`, `build`, `host`, `arms`, `adapters`, `arm_results`, `comparison`, optional `stage4`, optional `gpu_time`, `notes`. |
+| `blackwall-frame-log v3` | `BLACKWALL_FRAME_LOG=1`, `FrameLogWriter` | [`FRAME_LOG.md`](FRAME_LOG.md) | `blackwall-frame-log v3` on the first line, then `frame` records, optional `verdict` record, `session` summary last. |
+| `blackwall-frame-log session schema=1` | `BLACKWALL_FRAME_LOG=1` with session metadata, `FrameLogSessionHeaderLine` | [`FRAME_LOG.md`](FRAME_LOG.md) | `schema=1` first after the fixed `blackwall-frame-log session` prefix, then `build_id`, `adapter`, `resolution`, `target_fps`, `switches`, `session_start_utc`. |
+| `blackwall.unclean-end/1` | `blackwall-unclean-end.marker` in `BLACKWALL_UNCLEAN_END_DIR`, `FormatUncleanEndMarker` | [`LAUNCHER_REQUIREMENTS.md`](LAUNCHER_REQUIREMENTS.md) SAFE-4, [`include/blackwall/runtime/unclean_end_marker.h`](../include/blackwall/runtime/unclean_end_marker.h) | `schema=blackwall.unclean-end/1` first, then `boot_id`, `started_unix_ms`, `safe_mode`, one `key=value` line each. |
+| `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>`, `FormatWarmCacheCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `recorded_states`, `hit_count`, `miss_count`, `corrupt_count`, `blob_bytes`, `coverage_pct`, `missing_or_corrupt`, optional `hotset_coverage`. |
+| `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `drawn_states`, `covered_drawn_states`, `uncovered_drawn_states`, `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states`, `coverage_pct`, `uncovered_hashes`. |
+| `blackwall.memory_hotspots/1` | `--diag-mcp` `memory_hotspots` tool, `MemoryHotspotsJson` | [`include/blackwall/core/memory_hotspots.h`](../include/blackwall/core/memory_hotspots.h) | `schema` first, then `elapsed_ms`, `dirty_pages_total`, `dirty_takes_total`, `dirty_regions_tracked`, `dirty_regions_dropped`, `top_dirty_regions`, `copy`, `stalls`. |
+| `blackwall.run-report.v1` | `blackwall boot --run-report <path>`, `WriteRunReportJson` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`include/blackwall/loader/import_router.h`](../include/blackwall/loader/import_router.h) | `schema` first, then `import_routing`, `stub_calls`, `stub_hits_total`. |
+
+[`tests/test_schema_docs.py`](../tests/test_schema_docs.py) is the drift test for
+the table. It records the grep list it runs over `include/`, `src/` and
+`tools/`, checks every row's tag against the declared schema constant or
+literal and its required member list against the producer source and the
+checked-in fixtures, and fails when a row is removed, a tag is misspelled or a
+required member is dropped. The compatibility matrix and settings catalog rows
+are also validated in `tests/test_settings_catalog.cpp` and
+`tests/test_compatibility_matrix.py` respectively.
 
 ---
 
-## 4. `blackwall.playability.evidence/1` pacing member
+## 5. `blackwall.playability.evidence/1` pacing member
 
 The run evidence record of [`docs/TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section
 10.1 carries an optional `pacing` object with the run's frame-period
@@ -243,7 +278,7 @@ member out rather than writing zeros.
 
 ---
 
-## 5. `blackwall.save-evidence/1` save evidence document and the `save` member
+## 6. `blackwall.save-evidence/1` save evidence document and the `save` member
 
 Written at run end when `BLACKWALL_SAVE_EVIDENCE_OUT` names a path
 ([`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h),
@@ -277,7 +312,7 @@ file and the criterion.
 
 ---
 
-## 6. `blackwall.boot-report/1` `audio_silent_fallback` member (issue #768)
+## 7. `blackwall.boot-report/1` `audio_silent_fallback` member (issue #768)
 
 Emitted by `FormatBootReportJson`
 ([`include/blackwall/runtime/boot_report.h`](../include/blackwall/runtime/boot_report.h),
