@@ -6713,9 +6713,13 @@ void FlushGuestTextureWrites(ID3D12CommandQueue* queue) {
     // are consumed.
     auto& pressure_wiring = SharedTexturePressureWiring();
     const bool pressure_on = TexturePressureActive();
+    const bool mip_guard_on = blackwall::gpu::MipResidencyGuardEnabled();
     ID3D12Device* flush_device = nullptr;
-    if (pressure_on && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&flush_device)))) {
-        SampleTexturePressureBudget(flush_device);
+    // Either switch takes the flush device: the mip-residency guard arms on its
+    // own switch, while the budget sample feeds the pressure ladder only.
+    if ((pressure_on || mip_guard_on) &&
+        SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&flush_device)))) {
+        if (pressure_on) SampleTexturePressureBudget(flush_device);
     }
     struct FlushDeviceGuard {
         ID3D12Device* device;
