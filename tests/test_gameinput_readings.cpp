@@ -108,7 +108,7 @@ constexpr int kDevReleaseExclusiveRawDeviceAccess = 21;
 
 constexpr intptr_t kE_NOTIMPL = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
 constexpr intptr_t kE_INVALIDARG = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
-constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0002u));
+constexpr intptr_t kReadingNotFound = static_cast<intptr_t>(static_cast<int32_t>(0x838A0003u));
 
 constexpr uint32_t kGamepadButtonBits[GAMEINPUT_CONTROLLER_BUTTON_COUNT] = {
     GAMEINPUT_GAMEPAD_MENU,

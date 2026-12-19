@@ -47,7 +47,7 @@ constexpr int32_t kE_INVALIDARG = static_cast<int32_t>(0x80070057u);
 constexpr int32_t kE_HANDLE = static_cast<int32_t>(0x80070006u);
 constexpr int32_t kE_POINTER = static_cast<int32_t>(0x80004003u);
 constexpr int32_t kE_NOTIMPL = static_cast<int32_t>(0x80004001u);
-constexpr int32_t kGAMEINPUT_E_READING_NOT_FOUND = static_cast<int32_t>(0x838A0002u);
+constexpr int32_t kGAMEINPUT_E_READING_NOT_FOUND = static_cast<int32_t>(0x838A0003u);
 constexpr int32_t kGAMEINPUT_E_REFERENCE_READING_TOO_OLD = static_cast<int32_t>(0x838A0004u);
 // Issue #749: the bounded ring of COM reading snapshots behind next/previous.
 constexpr size_t kReadingRingCapacity = 64;
