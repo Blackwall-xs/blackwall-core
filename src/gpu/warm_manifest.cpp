@@ -519,6 +519,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #628: the live frame capture observes the boundary calls only;
+        // it changes no cached bytes and no cache identity.
+        {"BLACKWALL_CAPTURE_FRAMES", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_CAPTURE_PATH", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #747: the child run-state page carries run counters only and
         // changes no cached bytes and no cache identity.
         {"BLACKWALL_CHILD_RUN_STATE", WarmEnvCacheClass::kRuntimeOnly},

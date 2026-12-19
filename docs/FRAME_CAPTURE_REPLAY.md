@@ -123,6 +123,29 @@ an enhanced barrier, an indirect dispatch, an indirect indexed draw, a copy and
 a mesh dispatch, over seven resource snapshots and three pipelines. It carries
 no game data.
 
+### The live capture at the D3D12.X shim boundary (issue #628)
+
+The shim records a live title's frame into the same text format behind the class B
+switch `BLACKWALL_CAPTURE_FRAMES=N` and `BLACKWALL_CAPTURE_PATH` (off by default,
+see [`ENV_SWITCHES.md`](ENV_SWITCHES.md)). `LiveFrameCapture`
+(`include/blackwall/gpu/live_frame_capture.h`, `src/gpu/live_frame_capture.cpp`)
+mirrors the command-list boundary calls of the shim into a `capture::Recorder` for
+the first N command-list submissions: a frame opens on the first recorded call
+after the viewport states its size and the clear states its colour, and closes at
+the queue's `ExecuteCommandLists`. Frame 1 writes to the path and frame N to the
+same path with `.N` appended; each written frame prints one summary line
+`[Blackwall][capture] live frame capture: frames=N records=N bytes=N capped=N path=...`.
+`DrawIndexedInstanced` snapshots the first bound vertex and index buffers up to
+8192 bytes each, and only the buffers a recorded call reads are copied, so a
+capture stays text and carries no binary game data. `SetPipelineState` names a
+pipeline snapshot whose shader digests are FNV-1a over the bytecode the title
+supplied, pinned when the state is created while the switch is armed. A frame is
+bounded by a 1 MiB text cap: when it is reached the rest of that frame is dropped
+and the file ends with the named comment line
+`# capture-capped reason=byte-cap cap=N dropped=N`, which `ReadCapture` accepts and
+skips. With the switch off every hook is one disabled check and the shim path is
+unchanged.
+
 ## 4. The replay model
 
 `replay::Replay(frame, features)` translates the frame and then runs the
@@ -189,6 +212,7 @@ Linux host.
 | :--- | :--- |
 | `tests/test_vulkan_bridge.cpp` | The translation value by value: every barrier scope and access, the descriptor table shape, the op inventory of the reference frame, the feature gates and the missing-object findings. Then the **same translated list on the host's own device**: a four-slot bindless array table created and written through the range write, an enhanced barrier recorded with the bridge's own stage and access masks, an indirect dispatch (`vkCmdDispatchIndirect`) whose 256 results are read back and checked element by element, and a dynamic-rendering graphic pass whose 128 covered texels are checked. Skips when the host has no Vulkan device. |
 | `tests/test_frame_capture.cpp` | A recorded frame writes, reads back and writes again byte for byte; the reader refuses a broken file of each kind; a replay is deterministic (same hash twice, and again after a write/read round trip); the frame is not its clear colour; a dispatch and a copy each change the buffer hash; a shader swap differs across variant classes and is identical within one; a texel's history names the draws that reached it. |
+| `tests/test_live_frame_capture.cpp` | The live capture: the byte cap, the per-resource cap, the frame limit and the switch off on the capture itself, then a synthetic title on WARP drawing two indexed triangles through the guest COM path with DXBC shaders. With the switch unset the submission writes no file; armed it writes one that `ReadCapture` accepts and `Replay` matches a reference frame built from the same calls on framebuffer and storage hash. |
 
 Both run in `ctest`, and both are warning-clean at `-DBLACKWALL_WARNINGS_AS_ERRORS=ON`.
 
@@ -212,3 +236,13 @@ Both run in `ctest`, and both are warning-clean at `-DBLACKWALL_WARNINGS_AS_ERRO
 * The render-pipeline variant of a swapped shader is the digest's variant class,
   so a swap that lands in the same class is invisible. That is stated in the
   diff's own result (`identical`) rather than being a surprise.
+* A live capture frame is one command-list submission, not one present: a title
+  that submits several lists between two presents gets one capture frame per
+  submission.
+* A live pipeline snapshot is pinned when the state is created while the switch
+  is armed, so a state created before arming records zero digests and the replay
+  selects variant 0 for it. A descriptor table record carries the root parameter
+  and the base with count 0 and kind None, because the table's range and kind
+  live in the root signature, which is not read. Resource snapshots cover the
+  first bound vertex and index buffers, read as 32-bit indices; a buffer the shim
+  holds no shadow for and cannot map records no bytes.

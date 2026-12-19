@@ -313,6 +313,8 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_BCPACK_CACHE_DIR", "path"},
     {"BLACKWALL_BOOT_TRACE", "bool"},
     {"BLACKWALL_CACHE_DUMP_DIR", "path"},
+    {"BLACKWALL_CAPTURE_FRAMES", "uint"},
+    {"BLACKWALL_CAPTURE_PATH", "path"},
     {"BLACKWALL_CHILD_RUN_STATE", "string"},
     {"BLACKWALL_COMMIT_HEADROOM_FLOOR_BYTES", "bytes"},
     {"BLACKWALL_COMMIT_VALVE", "bool"},
