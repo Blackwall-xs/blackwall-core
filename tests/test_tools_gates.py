@@ -576,6 +576,251 @@ class TestGateG7Wording(unittest.TestCase):
         self.assertIn("headings", failures[0])
 
 
+class TestGateG7ReverseSwitchDrift(unittest.TestCase):
+    DEMO_SOURCE = (
+        "#include <cstdlib>\n"
+        'const char* kDemoSwitch = "BLACKWALL_DEMO";\n'
+    )
+
+    def _doc(self, runner_rows, test_rows=()):
+        lines = [
+            "# Switches",
+            "",
+            "## Runner switches",
+            "",
+            "| Name | Default | Effect | Where read |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        for name in runner_rows:
+            lines.append("| `%s` | off | Demo switch. | `reader.cpp` |" % name)
+        lines.extend(
+            [
+                "",
+                "## Test and synthetic-title switches",
+                "",
+                "| Name | Default | Effect | Where read |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for name in test_rows:
+            lines.append("| `%s` | off | Demo test switch. | `reader.cpp` |" % name)
+        return "\n".join(lines) + "\n"
+
+    def _catalog(self, names):
+        rows = "".join(
+            '    { "%s", "bool", "off", "demo", "none", "read at use", '
+            '"reader.cpp" },\n' % name
+            for name in names
+        )
+        return "const SettingsCatalogRow kCatalogRows[] = {\n" + rows + "};\n"
+
+    def _warm(self, names):
+        rows = "".join(
+            '        {"%s", WarmEnvCacheClass::kRuntimeOnly},\n' % name
+            for name in names
+        )
+        return (
+            "const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {\n"
+            "    static const std::vector<WarmEnvSwitchClass> kClasses = {\n"
+            + rows
+            + "    };\n    return kClasses;\n}\n"
+        )
+
+    def _tree(
+        self,
+        directory,
+        sources,
+        runner_rows,
+        catalog_rows,
+        warm_rows,
+        test_rows=(),
+    ):
+        doc = make_file(directory, "ENV_SWITCHES.md", self._doc(runner_rows, test_rows))
+        catalog = make_file(directory, "settings_catalog.cpp", self._catalog(catalog_rows))
+        warm = make_file(directory, "warm_manifest.cpp", self._warm(warm_rows))
+        paths = [
+            make_file(directory, rel, text) for rel, text in sources.items()
+        ]
+        return paths, doc, catalog, warm
+
+    def _run(self, tree, **kwargs):
+        sources, doc, catalog, warm = tree
+        return check_gates.gate_g7_reverse_switch_drift(
+            sources,
+            doc_path=doc,
+            catalog_path=catalog,
+            warm_path=warm,
+            **kwargs
+        )
+
+    def test_clean_tree_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            failures, checked = self._run(tree)
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 1)
+
+    def test_include_header_is_scanned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            header = (
+                "inline constexpr const char* kHeaderSwitch = "
+                '"BLACKWALL_HEADER_SWITCH";\n'
+            )
+            tree = self._tree(
+                directory,
+                {"include/demo.h": header},
+                ["BLACKWALL_HEADER_SWITCH"],
+                ["BLACKWALL_HEADER_SWITCH"],
+                ["BLACKWALL_HEADER_SWITCH"],
+            )
+            failures, checked = self._run(tree)
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 1)
+
+    def test_missing_doc_row_fails_with_source_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            self.assertEqual(self._run(tree)[0], [])
+            make_file(directory, "ENV_SWITCHES.md", self._doc([]))
+            failures, checked = self._run(tree)
+        self.assertEqual(checked, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("src/demo.cpp:2", failures[0])
+        self.assertIn("has no row in", failures[0])
+        self.assertIn("ENV_SWITCHES.md", failures[0])
+
+    def test_missing_catalog_row_fails_with_source_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            self.assertEqual(self._run(tree)[0], [])
+            make_file(directory, "settings_catalog.cpp", self._catalog([]))
+            failures, checked = self._run(tree)
+        self.assertEqual(checked, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("src/demo.cpp:2", failures[0])
+        self.assertIn("no settings catalog row", failures[0])
+        self.assertIn("settings_catalog.cpp", failures[0])
+
+    def test_missing_warm_classification_fails_with_source_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            self.assertEqual(self._run(tree)[0], [])
+            make_file(directory, "warm_manifest.cpp", self._warm([]))
+            failures, checked = self._run(tree)
+        self.assertEqual(checked, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("src/demo.cpp:2", failures[0])
+        self.assertIn("no warm cache classification", failures[0])
+        self.assertIn("warm_manifest.cpp", failures[0])
+
+    def test_allowlisted_test_only_name_passes(self):
+        hook_source = 'const char* kHook = "BLACKWALL_TEST_HOOK";\n'
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/hook.cpp": hook_source},
+                [],
+                [],
+                [],
+                test_rows=["BLACKWALL_TEST_HOOK"],
+            )
+            failures, checked = self._run(
+                tree, allowlist={"BLACKWALL_TEST_HOOK": "test hook read only in tests"}
+            )
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 0)
+
+    def test_test_switch_table_name_is_excluded(self):
+        test_source = 'const char* kTestSwitch = "BLACKWALL_TEST_ONLY";\n'
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/test_hook.cpp": test_source},
+                [],
+                [],
+                [],
+                test_rows=["BLACKWALL_TEST_ONLY"],
+            )
+            failures, checked = self._run(tree, allowlist={})
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 0)
+
+    def test_literal_that_is_not_a_switch_passes(self):
+        content = (
+            '// const char* commented = "BLACKWALL_COMMENTED";\n'
+            'const char* prefix = "BLACKWALL_";\n'
+            'const char* sentence = "set BLACKWALL_DEMO to 1";\n'
+            'const char* suffix = "BLACKWALL_DEMO=1";\n'
+            'const char* lower = "blackwall_demo";\n'
+            '#include "blackwall/demo.h"\n'
+            'const char* path = "src/BLACKWALL_DEMO.cpp";\n'
+            "const char* empty = \"\";\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/not_switches.cpp": content},
+                [],
+                [],
+                [],
+            )
+            failures, checked = self._run(tree, allowlist={})
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 0)
+
+    def test_current_tree_passes(self):
+        previous = os.getcwd()
+        os.chdir(REPO_ROOT)
+        try:
+            files = check_gates.tracked_files()
+            failures, checked = check_gates.gate_g7_reverse_switch_drift(files)
+            doc_text = check_gates.read_text("docs/ENV_SWITCHES.md")
+            runner_names, test_names = check_gates.switch_table_names(doc_text)
+            catalog_names = check_gates.settings_catalog_names(
+                check_gates.read_text("src/runtime/settings_catalog.cpp")
+            )
+            warm_names = check_gates.warm_classified_names(
+                check_gates.read_text("src/gpu/warm_manifest.cpp")
+            )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(failures, [])
+        self.assertGreater(checked, 100)
+        self.assertEqual(len(runner_names), len(set(runner_names)))
+        self.assertEqual(set(runner_names), set(catalog_names))
+        self.assertEqual(set(runner_names), set(warm_names))
+        self.assertLessEqual(
+            set(check_gates.REVERSE_SWITCH_ALLOWLIST), set(test_names)
+        )
+
+
 BASELINE_CMAKE_FIXTURE = (
     "function(blackwall_add_test name src)\n"
     "    add_test(NAME ${name} COMMAND ${name})\n"

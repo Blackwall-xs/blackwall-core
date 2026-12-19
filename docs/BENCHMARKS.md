@@ -899,17 +899,46 @@ writes the report, the gate reads it, validates the required fields
 `frame_time.p99_ms` on every adapter), and compares the mean and p99 frame
 times against the baseline targets using the documented tolerances.
 
-The baseline keeps one ceiling per metric and a tolerance percentage, in the
-units docs/BENCHMARKS.md section 6.1 uses, keyed to the runner class named in
-`host_class`. The baseline file (`tools/stage4_baseline.json`) carries the
-measured host beside the ceilings so a ceiling is never read without the host
-it was measured on:
+The baseline carries a list of host classes (`host_classes`, issue #842), each
+row keyed by an adapter description pattern plus its cpu and ram class, with
+its own metric ceilings, tolerances and cache floors. A baseline without that
+list is the legacy single-object shape and is still accepted: it uses the
+top-level `metrics` object and its optional `cache` block keyed by the top-level
+`host_class`. The shipped baseline file (`tools/stage4_baseline.json`) carries
+one `host_classes` row for the shared CI runner class beside the measured host
+details in its `source` field, so a ceiling is never read without the host it
+was measured on:
 
-- host fields: `host.cpu_count`, `host.ram_class`, `host.adapter`
+- class row fields: `name` (the row's identifier, printed by the gate),
+  `adapter_pattern` (case-insensitive whole-string shell glob over each
+  `adapters[].description`), `cpu_count`, `ram_class`, `metrics` and optional
+  `cache`
+- the shipped class row: `name` `windows-latest / Microsoft Basic Render
+  Driver`, `adapter_pattern` `Microsoft Basic Render Driver*`, `cpu_count` `2`,
+  `ram_class` `8 GiB`
 - `frame_time_mean_ms`: target `27.0` ms (ceiling), tolerance `50%`
 - `frame_time_p99_ms`: target `45.0` ms (ceiling), tolerance `75%`
-- additive `cache` block, keyed by `host_class`: `warm_hits_floor` `1` (warm
-  hits floor) and `cold_misses_floor` `1` (cold misses floor)
+- per-class `cache` block: `warm_hits_floor` `1` (warm hits floor) and
+  `cold_misses_floor` `1` (cold misses floor)
+
+**Host class selection (issue #842).** The gate reads the report's adapter
+rows and selects the baseline host class whose `adapter_pattern` glob matches
+every `adapters[].description` in the report (case-insensitive whole-string
+match). Each class row carries its own metric targets, tolerances and cache
+floors, and only the selected row's ceilings and floors are compared. When
+several patterns match, a row whose `cpu_count` and `ram_class` agree with the
+report's `host` description breaks the tie (the report's `host` line of the
+form `windows / <n> logical cpus / <m> MiB ram` is parsed when present); any
+remaining tie goes to the first matching row in baseline order. When no class
+matches, the gate compares the report against no ceiling at all: it exits with
+the distinct non-zero status `3` and a `NO-HOST-CLASS` message listing the
+known class names. The selected class is printed on the `selected host class:`
+line of the delta output, and `--json-summary PATH` writes the
+`blackwall.stage4-gate-summary/1` document carrying `host_class`, the pattern,
+the cpu/ram class, the verdict and the lines. A legacy single-object baseline
+performs no selection and prints its legacy label instead. The three CI reports
+of section 6.5 name the `Microsoft Basic Render Driver` adapter, which matches
+the shipped runner class row.
 
 **Translation cache counts (issue #656).** When an adapter carries a `cache`
 block the gate reads `hits`, `misses` and `entries`. A warm run (`cache_mode`
@@ -924,9 +953,10 @@ hits than misses and reach the warm hits floor in each sub-object, and a cold
 report must reach the cold misses floor in each, so a cold report whose
 `shader_cache` reports zero misses fails. A missing `cache` block, or an older
 `cache` block without the two sub-objects, is tolerated so older reports keep
-passing. The `cache`
-block in `tools/stage4_baseline.json` is additive and keyed by the baseline's
-`host_class`; a baseline without one uses floor 1 for each.
+passing. In the `host_classes` shape the cache floors live in the selected
+class row's `cache` object (an older top-level `cache` keyed by the class
+`name` still resolves); in the legacy shape the top-level `cache` block is
+keyed by `host_class`; a baseline without one uses floor 1 for each.
 
 **Warm-cache coverage floor (issue #841).** With `--coverage-json PATH` the
 gate reads a `blackwall.warm-cache-coverage/1` document instead of a bench
@@ -986,22 +1016,26 @@ fails once it rises above `target * (1 + tolerance / 100)`.
 
 **Updating the baseline.** The baseline is checked in with the tree. To raise
 a ceiling because the host the profile was written for genuinely changed, edit
-`tools/stage4_baseline.json` (target and tolerance together, keeping
-`host.cpu_count`, `host.ram_class` and `host.adapter` matching the host the
-new number was measured on), re-run
+the matching `host_classes` row of `tools/stage4_baseline.json` (target and
+tolerance together, keeping `adapter_pattern`, `cpu_count` and `ram_class`
+matching the host the new number was measured on; give a genuinely new host
+class its own row rather than widening an existing pattern until it swallows a
+foreign adapter), re-run
 `python tools/stage4_perf_gate.py --report stage4-bench.json --baseline
-tools/stage4_baseline.json` against a fresh report to confirm it passes, and
-commit both files in the same PR as the change that justifies the new number.
-Never lower a target to make an existing report pass: that hides a
-regression behind a moved goalpost. Record the measured spread (min-max of
-each metric across repeated runs) and the host in the baseline's `source`
-field so the next reviewer can see the evidence the ceiling stands on. The
-additive `cache` floors follow the same rule: edit them with the host class and
-record the measured cache counts in `source`, and never lower a floor to let a
-zero-hit warm report or a zero-miss cold report pass. The additive
-`memory_bands` table follows the memory policy of section 1.5: change it in the
-same PR as the policy change it mirrors and name both in the commit, never move
-a band ceiling to make a report pass.
+tools/stage4_baseline.json` against a fresh report to confirm that report
+selects the row and passes, and commit both files in the same PR as the change
+that justifies the new number. Never lower a target to make an existing report
+pass: that hides a regression behind a moved goalpost. Never add or widen a
+pattern to make a foreign report pass: add its own class row with ceilings
+measured on that class. Record the measured spread (min-max of each metric
+across repeated runs) and the host in the baseline's `source` field so the next
+reviewer can see the evidence the ceiling stands on. The per-class `cache`
+floors follow the same rule: edit them with the class row and record the
+measured cache counts in `source`, and never lower a floor to let a zero-hit
+warm report or a zero-miss cold report pass. The additive `memory_bands` table
+follows the memory policy of section 1.5: change it in the same PR as the
+policy change it mirrors and name both in the commit, never move a band
+ceiling to make a report pass.
 
 ### 6.7 The playability acceptance bar
 
@@ -1114,9 +1148,12 @@ numbers, the unmeasured reasons, both tiers and the CLI.
   says. A run worth quoting uses hundreds of frames.
 
 - **The baseline is host-keyed, not title-truth.** `tools/stage4_baseline.json`
-  carries `host.cpu_count`, `host.ram_class` and `host.adapter` beside the
-  ceilings, and the gate rejects a report or baseline whose `schema` or
-  `title_id` is wrong, missing or null. It also rejects `null`, string and
+  carries a `host_classes` list keyed by adapter description pattern plus cpu
+  and ram class beside the ceilings (a legacy single-object baseline is still
+  accepted), and the gate rejects a report or baseline whose `schema` or
+  `title_id` is wrong, missing or null. A report whose adapter rows match no
+  baseline host class is refused with exit status 3 instead of being judged
+  against a foreign class ceiling. It also rejects `null`, string and
   boolean readings, `-Infinity` readings, and huge finite readings, so a
   malformed report fails the job instead of being compared against a ceiling it
   was never measured on.
