@@ -264,6 +264,20 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
     out += Fixed3(record.sustained_seconds);
     out += "}";
 
+    if (record.has_pacing) {
+        out += ",\"pacing\":{\"p95_us\":";
+        out += std::to_string(record.pacing_p95_us);
+        out += ",\"p99_us\":";
+        out += std::to_string(record.pacing_p99_us);
+        out += ",\"hitches\":";
+        out += std::to_string(record.pacing_hitches);
+        out += ",\"frames\":";
+        out += std::to_string(record.pacing_frames);
+        out += ",\"seconds\":";
+        out += Fixed3(record.pacing_seconds);
+        out += "}";
+    }
+
     out += ",\"input\":";
     if (!record.input_json.empty()) {
         out += record.input_json;
@@ -537,6 +551,29 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
     const RunEvidenceWindow window = SustainedWindow();
     record.presented_fps = window.presented_fps;
     record.sustained_seconds = window.seconds;
+    // Issue #741: the pacing sample over the retained timestamps: the periods
+    // between consecutive retained frames. Absent until two retained frames
+    // span a positive interval.
+    if (window_.size() >= 2u) {
+        std::vector<FrameLogSample> pacing_samples;
+        pacing_samples.reserve(window_.size() - 1u);
+        for (size_t index = 1; index < window_.size(); ++index) {
+            FrameLogSample sample;
+            sample.cpu_us = static_cast<uint64_t>(window_[index] - window_[index - 1]);
+            pacing_samples.push_back(sample);
+        }
+        const FramePeriodStatistics period = SummarizeFramePeriods(pacing_samples);
+        const double pacing_seconds =
+            static_cast<double>(window_.back() - window_.front()) / 1000000.0;
+        if (period.frames > 0u && pacing_seconds > 0.0) {
+            record.has_pacing = true;
+            record.pacing_p95_us = period.p95_us;
+            record.pacing_p99_us = period.p99_us;
+            record.pacing_hitches = period.hitches;
+            record.pacing_frames = static_cast<uint64_t>(period.frames);
+            record.pacing_seconds = pacing_seconds;
+        }
+    }
     record.input_present = input_present_;
     record.input_json = input_json_;
     record.audio_present = audio_present_;
@@ -879,6 +916,22 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     record.presented_fps =
         seconds > 0.0 ? static_cast<double>(presented) / seconds : 0.0;
     record.sustained_seconds = seconds;
+    // Issue #741: derive the frame-pacing statistics from the frame log's
+    // periods. Use the hitch threshold the log's own summary was taken at when
+    // it carries one, the frame log default otherwise. A log with no frame
+    // records has no period statistics, so `pacing` stays absent instead of
+    // being zero-filled.
+    const uint64_t hitch_threshold =
+        session.present ? session.period.hitch_threshold_us : kFrameLogHitchThresholdUs;
+    const FramePeriodStatistics period = SummarizeFramePeriods(samples, hitch_threshold);
+    if (period.frames > 0u && seconds > 0.0) {
+        record.has_pacing = true;
+        record.pacing_p95_us = period.p95_us;
+        record.pacing_p99_us = period.p99_us;
+        record.pacing_hitches = static_cast<uint64_t>(period.hitches);
+        record.pacing_frames = static_cast<uint64_t>(period.frames);
+        record.pacing_seconds = seconds;
+    }
 
     // 4. av-sync.json: the audio and video sync evidence (audio_present),
     //    passed through whole as the record's audio member.

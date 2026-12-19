@@ -419,6 +419,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             for (const char* name : blackwall::SafeModeDisabledSwitches()) {
                 saved.push_back({name, false, {}});
             }
+            // Issue #750: the console-parity class B profile keys publish to
+            // their switches, so those switches are restored after the boot too
+            // and a second boot resolves from its own profile.
+            for (const blackwall::ClassBProfileKey& key : blackwall::ClassBProfileKeys()) {
+                saved.push_back({key.env_switch, false, {}});
+            }
             for (Saved& entry : saved) {
                 const char* value = std::getenv(entry.name);
                 entry.present = value != nullptr;
@@ -565,9 +571,13 @@ Status Emulator::BootPackage(const std::string& package_dir) {
 
     // F52: the thread-placement switch and the BLACKWALL_CORES selection are
     // published before the package boots, so the HLE affinity remap and the
-    // runner's own thread placement read one answer.
-    set_env("BLACKWALL_THREAD_PLACEMENT",
-            config_.enable_thread_placement ? "on" : "off");
+    // runner's own thread placement read one answer. Issue #750: the switch
+    // keeps the documented precedence explicit --thread-placement flag >
+    // existing environment value > thread_placement profile key > off.
+    const bool thread_placement = blackwall::ResolveClassBSwitch(
+        config_.enable_thread_placement ? std::optional<bool>(true) : std::nullopt,
+        profile.thread_placement, "BLACKWALL_THREAD_PLACEMENT", false);
+    set_env("BLACKWALL_THREAD_PLACEMENT", thread_placement ? "on" : "off");
     if (!config_.core_selection.empty()) {
         set_env("BLACKWALL_CORES", config_.core_selection.c_str());
     }

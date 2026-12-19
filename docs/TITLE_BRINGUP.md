@@ -328,7 +328,7 @@ the HTTP exports are the pre-fix state, and a re-run should find 16.
 Added 2026-12-17 (issue [#562](https://github.com/Blackwall-xs/blackwall-core/issues/562)).
 This is the shared pass bar for "a playable AAA title run". Booting to a frame
 is one criterion, not the whole bar. A run is **playable** when its run evidence
-record satisfies all eight criteria at one of the generic performance budget
+record satisfies all nine criteria at one of the generic performance budget
 tiers:
 
 | Criterion | What must hold | Evidence fields |
@@ -336,6 +336,7 @@ tiers:
 | `boot` | The run wrote a boot report with an exit class. | `boot_report.schema`, `boot_report.exit_class` |
 | `first_frame` | At least one frame was presented. | `boot_report.frames_presented` |
 | `sustained_frame_rate` | The presented frame rate held the selected tier's floor over a window of at least 60 s. | `sustained.presented_fps`, `sustained.seconds`, `tier` |
+| `frame_pacing` | The pacing sample's p95 and p99 frame periods stayed inside the selected tier's ceilings and its hitch count stayed inside the hitch budget (at most 1 percent of the sampled frames, rounded down). | `pacing.p95_us`, `pacing.p99_us`, `pacing.hitches`, `pacing.frames`, `pacing.seconds`, `tier` |
 | `no_fatal_fault` | Clean exit class, no device loss, no fault recorded. | `boot_report.exit_class`, `boot_report.device_lost`, `boot_report.fault` |
 | `input_present` | Input evidence is present. | `input.present` |
 | `audio_present` | Audio evidence is present. | `audio.present` |
@@ -381,6 +382,22 @@ nominal rate each one names as its contract. The sustained criterion uses the
 tier's nominal rate as its floor and requires the measurement window to be at
 least 60 seconds.
 
+**The frame-pacing rule.** The optional `pacing` object carries the run's
+frame-period statistics: `p95_us` and `p99_us` (nearest-rank percentiles of the
+frame period `cpu_us + gpu_wait_us` in microseconds, the same rule as the frame
+statistics of [FRAME_LOG.md](FRAME_LOG.md)), `hitches` (periods strictly over
+the log's hitch threshold, 50000 us by default), `frames` and `seconds` (the
+sampled window). The criterion compares `pacing.p95_us` and `pacing.p99_us`
+against the selected tier's `frame_time_p95_ms` and `frame_time_p99_ms` ceilings
+from the same Stage 4 budget tiers of [BENCHMARKS.md](BENCHMARKS.md) section
+6.3.1, converted to microseconds. The hitch budget is this bar's own rule: at
+most 1 percent of the sampled frames, rounded down (`pacing.frames / 100`), so
+a 3600-frame sample allows 36 hitches. A record without `pacing` still parses
+and fails `frame_pacing`, naming `pacing.p95_us`, `pacing.p99_us`,
+`pacing.hitches`, `pacing.frames` and `pacing.seconds` as missing; a pacing
+field of the wrong type or an invalid value (zero frames, non-positive
+seconds, fractional counts, hitches over frames) fails the same way.
+
 **The boot report.** The `boot_report` object is the boot-wide report under the
 `blackwall.boot-report/1` schema of
 [LAUNCHER_REQUIREMENTS.md](LAUNCHER_REQUIREMENTS.md) section 4 (issue
@@ -416,6 +433,7 @@ One JSON object per title run, on one host:
 | `tier` | string | The selected generic budget tier: `30fps` or `60fps`; an unknown tier id is refused |
 | `boot_report` | object | The boot report under `blackwall.boot-report/1`, carrying `schema`, `exit_class`, `frames_presented`, `device_lost` and `fault` (`null`, an empty string or absent when no fault was recorded) |
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
+| `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window). Older records without it still parse and fail `frame_pacing` with the missing fields named |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded |
 | `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the per-metric statuses (`rss_status`, `commit_status`, `gpu_status`, each emitted only when its metric has a reading) and the overall `budget_status` (the worst emitted status); and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; `memory_headroom` keeps reading `peak_commit_bytes` against `budget_bytes` |
@@ -526,7 +544,7 @@ zero-filled or invented:
 | :--- | :--- | :--- |
 | `run.json` | `blackwall.run-evidence-dir/1` (`title_id`) | `evidence_completeness` |
 | `boot-report.json` | `blackwall.boot-report/1` | `boot`, `first_frame`, `no_fatal_fault` |
-| `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) |
+| `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) and `frame_pacing` (period statistics when the log has frame records; `pacing` stays absent for a log with none) |
 | `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
 | `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
@@ -578,4 +596,12 @@ derives the band and the three ceilings from the adapter's dedicated VRAM
 zero meaning the lowest band) and attaches the statuses to every measured
 record. The offline builder computes the band and statuses from the optional
 byte fields when present; a growth object exists only in a live session, because
-the directory builder reads one memory artifact and not a series.
+the directory builder reads one memory artifact and not a series. The offline
+builder derives `pacing` from every frame record of `frame-log.txt` (using the
+summary's hitch threshold when the log carries one, the 50000 us default
+otherwise); the live accumulator derives `pacing` from the periods between its
+retained timestamps (the last 60 s or `kRunEvidenceMaxWindowSamples` frames,
+whichever is fewer), so its `pacing.frames` can be smaller than the sustained
+window's frame count on a run above 273 presented frames per second. No retail
+title has written a record, so the pacing criterion is exercised by the
+synthetic records and the built fixtures only.
