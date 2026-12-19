@@ -27,3 +27,4 @@ EXPORTS
     Xma2DecodePacket @23
     BlackwallXAudio2EffectStats @24
     BlackwallXAudio2Xma2Stats @25
+    BlackwallXAudio2SilentOutputStats @26

@@ -909,7 +909,11 @@ endif()
 blackwall_add_test(test_boot_report tests/test_boot_report.cpp)
 blackwall_enable_warnings(test_boot_report)
 if(WIN32)
-    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe blackwall d3d12_xs xgameruntime)
+    # Issue #768: the boot report reads the silent XAudio2 output fallback fact
+    # from the loaded xaudio2_9 shim, so the test links the shim and drives the
+    # device-free fallback hook.
+    target_link_libraries(test_boot_report PRIVATE xaudio2_9)
+    add_dependencies(test_boot_report default_boot_probe fault_probe stall_probe blackwall d3d12_xs xgameruntime xaudio2_9)
 endif()
 blackwall_add_test(test_game_config tests/test_game_config.cpp)
 blackwall_add_test(test_pe_loader tests/test_pe_loader.cpp)

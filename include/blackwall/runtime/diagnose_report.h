@@ -184,7 +184,7 @@ struct FaultInfo {
 // hand: the fault first, then the refusals that fed it, then the objects and
 // threads it left behind, then the stubs that ran.
 struct Finding {
-    std::string kind;  // "fault", "refusal", "sync", "wait-chain", "stub"
+    std::string kind;  // "fault", "refusal", "sync", "wait-chain", "stub", "stall", "audio"
     int64_t score = 0;
     std::string title;
     std::string detail;
@@ -208,6 +208,11 @@ struct DiagnoseReport {
     // from the shim's `[Blackwall][pipeline] compile_stalled` lines. Each line
     // is one compile whose caller stopped waiting at `BLACKWALL_PIPELINE_STALL_MS`.
     uint64_t stalled_compiles = 0;
+    // Issue #768: silent XAudio2 output engines the run fell back to, counted
+    // from the shim's `[Blackwall][xaudio2_9] silent output fallback:` lines.
+    // Every sample of such a run was discarded; a positive count adds one
+    // ranked `audio` finding.
+    uint64_t silent_audio_fallbacks = 0;
     FaultInfo fault;
     CrashEvidenceInfo crash_evidence;
     // Issue #758: the crash evidence classified by the first-match rule table
