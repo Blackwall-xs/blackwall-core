@@ -44,6 +44,7 @@
 
 #include "blackwall/core/status.h"
 #include "blackwall/gpu/pipeline_startup_limits.h"
+#include "blackwall/gpu/pso_seh_guard.h"
 
 namespace blackwall::gpu {
 
@@ -97,6 +98,72 @@ inline constexpr std::string_view kPipelineBookFileName = "pipeline-book.jsonl";
 // The file name prefix of a recorded shader blob, followed by its hexadecimal
 // digest and ".bin".
 inline constexpr std::string_view kPipelineShaderPrefix = "shader-";
+
+// Issue #575: the compute compiler containment switch. Exact "1" arms the
+// containment: a compute pipeline compile that the guard catches as a driver
+// compiler fault is answered with the named refusal BW_PSO_SEH_E_COMPILE_FAULT
+// instead of E_FAIL, records the compute shape beside the faulting module and
+// state digest, and the device records the failed state as refused so a later
+// request for the same state is answered with the same refusal without calling
+// the driver again. Any other value or unset leaves every compile the call it
+// was before.
+inline constexpr std::string_view kComputeFaultContainmentEnvVar =
+    "BLACKWALL_COMPUTE_FAULT_CONTAINMENT";
+
+// True only for the exact spelling "1"; anything else leaves containment off.
+bool ComputeFaultContainmentFromValue(const char* value);
+
+// How many refused compute states one device remembers.
+inline constexpr uint32_t kDefaultPsoRefusalCap = 64;
+
+// Issue #575: one refused compute state. The fields are the guard's own fault
+// record plus the key the pipeline cache names the state by, so a diagnostic
+// line or a test can read back the module, its RVA, the state and shader
+// digests and the compute shape that faulted.
+struct PsoRefusalRecord {
+    uint64_t key = 0;
+    uint64_t state_digest = 0;
+    uint64_t shader_hash = 0;
+    uint64_t fault_address = 0;
+    uint64_t module_base = 0;
+    uint64_t module_rva = 0;
+    uint32_t fault_code = 0;
+    uint32_t compute_shape = 0;
+    char what[BW_PSO_SEH_WHAT_CHARS] = {};
+    char module[BW_PSO_SEH_MODULE_CHARS] = {};
+};
+
+// Builds the refusal record from the guard's fault.
+PsoRefusalRecord MakePsoRefusalRecord(uint64_t key, const BwPsoCompileFault& fault);
+
+struct PsoRefusalTableStats {
+    uint64_t recorded = 0;  // new keys inserted
+    uint64_t hits = 0;      // lookups answered refused
+    uint64_t evicted = 0;   // oldest keys dropped to make room at the cap
+};
+
+// Issue #575: the bounded per-device table of compute states the driver
+// compiler faulted on. The table holds at most `cap` records in insertion order
+// (oldest first), evicts the oldest at the cap and is safe to share between
+// threads. A hit is what keeps a title that re-requests a faulted state from
+// driving the driver compiler in a tight loop.
+class PsoRefusalTable {
+public:
+    explicit PsoRefusalTable(uint32_t cap = kDefaultPsoRefusalCap);
+
+    bool Record(uint64_t key, const PsoRefusalRecord& record);
+    bool Find(uint64_t key, PsoRefusalRecord* out = nullptr) const;
+    uint32_t size() const;
+    uint32_t cap() const noexcept { return cap_; }
+    PsoRefusalTableStats Stats() const;
+    void Reset();
+
+private:
+    mutable std::mutex mutex_;
+    std::vector<PsoRefusalRecord> entries_;
+    uint32_t cap_ = kDefaultPsoRefusalCap;
+    mutable PsoRefusalTableStats stats_{};
+};
 
 // Issue #753: the faulted-pipeline store. A key whose compile is contained as a
 // fault is remembered across runs in a small fixed-size list beside the warm
