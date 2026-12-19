@@ -110,6 +110,56 @@ control. `python tools/generate_status.py --build-dir build` counts the skipped
 targets from the `[blackwall-skip]` line, and the tracker states the skip
 figure beside the baseline (`CTest skips on the default run (WARP preferred)`).
 
+### The CTest skip budget and evidence (issue #858)
+
+`tools/check_ctest_skips.py` parses the `Testing/Temporary/LastTest.log`
+files of the two Windows CTest calls (`-L cpu` and `-L gpu`), collects the
+`[blackwall-skip] test=<name> reason=<reason>` whole-test skip lines and the
+`[blackwall-skip-summary] test=<name> ran=N skipped=M` partial-skip lines, and
+compares the skip set with `EXPECTED_SKIPS`, the documented map of test name
+to reason for the shared Windows runner:
+
+| Test | Expected reason fragment |
+| :--- | :--- |
+| `test_bcpack_gpu` | `software adapter (WARP)` |
+| `test_d3d12_pipeline_library` | `32-lane wave` |
+| `test_rdna2_gpu_conformance` | `no adapter ran a live dispatch` |
+
+An expected reason matches when its normalised text is a substring of the
+reported reason. The tool exits non-zero on an unexpected skip (naming the
+test and reason), a missing known skip, a changed skip reason, or a malformed
+or empty log, and `--report` writes a small JSON skip report. Changing the
+expected list is a deliberate edit to `EXPECTED_SKIPS` and this table in the
+same pull request. The shared runner skips these three targets because its WARP
+adapter answers a four-lane wave; the bring-up host with a hardware adapter
+runs the live half of `test_rdna2_gpu_conformance` and skips only the first two.
+The tool's `--partial` option reports a missing known skip without failing for
+such a host, or for the one-label-set repeat sweep.
+
+The `build-and-test` job runs both CTest calls with `--output-junit` and saves
+each run's `LastTest.log` as `ctest-cpu.log` and `ctest-gpu.log`. CTest places
+a relative `--output-junit` file in the build directory (`--test-dir build`),
+so the step copies `build/ctest-cpu.xml` and `build/ctest-gpu.xml` to the
+workspace root before upload. The skip budget step runs after both sets even
+when they fail, and the `windows-ctest-evidence` artifact is uploaded with
+`if: always()` carrying the workspace-root `ctest-cpu.xml` and `ctest-gpu.xml`,
+both logs, `ctest-skip-report.json` and `ctest-durations.json`.
+
+The duration summary records each test's elapsed time from the CTest log's
+`Test time = <seconds> sec` line, prints the ten slowest tests, and with
+`--duration-baseline` flags a test whose duration is more than 3.0 times its
+baseline and at least 5.0 seconds longer. A flagged duration is printed and
+recorded under `regressions`; it does not fail the skip budget.
+
+The repeat-run sweep is opt-in with the `ctest_repeat_sweep` manual dispatch
+input (default `false`). When it is set, the `build-and-test` job reruns the
+`cpu` label set five times after the normal run, writes a JUnit XML and log
+for each repeat (copying the XML out of `build/` to the workspace root like the
+main run), checks each repeat with `--partial` (so the three
+shared-runner skips are allowed to be absent) and compares its durations against
+`ctest-durations.json` from the main run; any failing repeat fails the job. On
+a push or pull request the repeat step is skipped.
+
 ## 2. Running each label set locally
 
 ### Windows (the full suite family)
@@ -196,7 +246,7 @@ pull request:
 | Job | Runner | What it runs |
 | :--- | :--- | :--- |
 | `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G7, including the G4 registered-target count, the label audit and the G7 wording and switch reader-site check) and the Python unit tests, including `tests/test_test_labels.py`. |
-| `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
+| `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu` with JUnit XML, the `tools/check_ctest_skips.py` skip budget and duration summary uploaded as `windows-ctest-evidence` even on failure, and the opt-in `ctest_repeat_sweep` repeat of the `cpu` set (issue #858). |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
 | `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
