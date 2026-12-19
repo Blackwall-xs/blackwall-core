@@ -26,16 +26,21 @@
 // update build is never deduplicated, the scratch a rebuild borrows is the
 // buffer the previous build gave back to the pool, every rebuild publishes a
 // fresh generation, a batched build publishes its whole batch in one pass and
-// a copy writes a fresh generation of the destination.
+// a copy writes a fresh generation of the destination. With the unbuilt
+// structure policy armed, a top level built in the same batch as the bottom
+// level its instance names is kept and counted as built, while a top level
+// naming a structure nothing built is dropped and counted.
 
 #include "sx_check.h"
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
 
@@ -529,6 +534,8 @@ extern "C" void BwXboxBvhBuildBatchedX(void* self, void* cmd_list, uint32_t num_
                                        const void* descs);
 extern "C" void BwXboxBvhCopyAs(void* self, void* cmd_list, uint64_t dest_va, uint64_t src_va,
                                 uint32_t mode);
+extern "C" int32_t BwXboxBvhSerializeX(void* self, uint64_t structure_va, void* blob,
+                                       uint64_t blob_size, uint64_t* out_size);
 
 namespace {
 
@@ -764,6 +771,78 @@ void RunShimBatchAndCopyChecks(ID3D12Device5* device) {
                1u);
     SX_REQUIRE(after_copy.structure_publication_batches - before_copy.structure_publication_batches ==
                1u);
+    // Issue #751: with the policy armed, a top level whose instance names a
+    // bottom level built earlier in the same batch is a valid build: the
+    // bottom level's generation is staged but its build generation is only
+    // recorded when the batch answers, after the top level's instance check.
+    // The same-batch build must not be dropped or counted, and the top level
+    // must exist afterwards; a top level naming a structure nothing built is
+    // still dropped and counted.
+    const char* previous_policy = std::getenv("BLACKWALL_RT_UNBUILT_POLICY");
+    const std::string saved_policy = previous_policy ? previous_policy : "";
+    _putenv_s("BLACKWALL_RT_UNBUILT_POLICY", "drop");
+    blackwall::ResetRtUnbuiltPolicyState();
+    {
+        constexpr uint64_t kSameBatchBlas = 0x5F674000ull;
+        constexpr uint64_t kSameBatchTlas = 0x5F675000ull;
+        constexpr uint64_t kUnbuiltTlas = 0x5F676000ull;
+        constexpr uint64_t kNeverBuilt = 0x5F67F000ull;
+        D3D12_RAYTRACING_INSTANCE_DESC instance{};
+        instance.InstanceID = 0u;
+        instance.InstanceMask = 0xFFu;
+        instance.AccelerationStructure = kSameBatchBlas;
+        instance.Transform[0][0] = 1.0f;
+        instance.Transform[1][1] = 1.0f;
+        instance.Transform[2][2] = 1.0f;
+
+        ShimBuildDesc same_batch[2]{};
+        same_batch[0].dest_va = kSameBatchBlas;
+        same_batch[0].inputs.kind = 1u;  // BOTTOM_LEVEL
+        same_batch[0].inputs.num_descs = 1u;
+        same_batch[0].inputs.descs = reinterpret_cast<uint64_t>(&geometry);
+        same_batch[1].dest_va = kSameBatchTlas;
+        same_batch[1].inputs.kind = 0u;  // TOP_LEVEL
+        same_batch[1].inputs.num_descs = 1u;
+        same_batch[1].inputs.descs = reinterpret_cast<uint64_t>(&instance);
+        BwXboxBvhBuildBatchedX(&self, nullptr, 2u, same_batch);
+        SX_REQUIRE(!Removed(device));
+        const blackwall::RtUnbuiltCounters same_batch_counters =
+            blackwall::RtUnbuiltPolicyCounters();
+        SX_REQUIRE(same_batch_counters.drops == 0u);
+        SX_REQUIRE(same_batch_counters.clears == 0u);
+        SX_REQUIRE(same_batch_counters.builds_seen == 2u);
+        uint64_t tlas_bytes = 0;
+        SX_REQUIRE(BwXboxBvhSerializeX(&self, kSameBatchTlas, nullptr, 0u, &tlas_bytes) == 0);
+        SX_REQUIRE(tlas_bytes > 0u);
+        SX_REQUIRE(blackwall::RtBuildGeneration(kSameBatchBlas) != 0u);
+        SX_REQUIRE(blackwall::RtBuildGeneration(kSameBatchTlas) != 0u);
+
+        // The armed policy still drops a top level whose instance names a
+        // structure nothing built, and counts it.
+        D3D12_RAYTRACING_INSTANCE_DESC unbuilt_instance = instance;
+        unbuilt_instance.AccelerationStructure = kNeverBuilt;
+        ShimBuildDesc unbuilt_tlas{};
+        unbuilt_tlas.dest_va = kUnbuiltTlas;
+        unbuilt_tlas.inputs.kind = 0u;  // TOP_LEVEL
+        unbuilt_tlas.inputs.num_descs = 1u;
+        unbuilt_tlas.inputs.descs = reinterpret_cast<uint64_t>(&unbuilt_instance);
+        BwXboxBvhBuildBatchedX(&self, nullptr, 1u, &unbuilt_tlas);
+        SX_REQUIRE(!Removed(device));
+        const blackwall::RtUnbuiltCounters unbuilt_counters =
+            blackwall::RtUnbuiltPolicyCounters();
+        SX_REQUIRE(unbuilt_counters.drops == 1u);
+        SX_REQUIRE(unbuilt_counters.clears == 1u);
+        SX_REQUIRE(unbuilt_counters.builds_seen == 2u);
+        uint64_t unbuilt_bytes = 0;
+        SX_REQUIRE(BwXboxBvhSerializeX(&self, kUnbuiltTlas, nullptr, 0u, &unbuilt_bytes) != 0);
+        std::printf("[test_dxr_rt_cache] shim: same-batch BLAS+TLAS kept under drop "
+                    "(drops=%llu builds_seen=%llu)\n",
+                    static_cast<unsigned long long>(same_batch_counters.drops),
+                    static_cast<unsigned long long>(same_batch_counters.builds_seen));
+    }
+    blackwall::ResetRtUnbuiltPolicyState();
+    _putenv_s("BLACKWALL_RT_UNBUILT_POLICY", saved_policy.c_str());
+
     std::printf("[test_dxr_rt_cache] shim: batch published 2 generations in one pass, copy "
                 "wrote a fresh generation\n");
     bvh_gpu::HostDeviceOverride() = nullptr;

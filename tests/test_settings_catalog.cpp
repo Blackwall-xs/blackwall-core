@@ -421,6 +421,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", "uint"},
     {"BLACKWALL_ROOT_BINDING_PROMOTION", "bool"},
     {"BLACKWALL_RT_DUMP", "path"},
+    {"BLACKWALL_RT_UNBUILT_POLICY", "enum"},
     {"BLACKWALL_SAFE_MODE", "bool"},
     {"BLACKWALL_SAFE_MODE_RETRY", "bool"},
     {"BLACKWALL_SAVE_EVIDENCE_OUT", "path"},

@@ -196,6 +196,7 @@ add_library(blackwall_core STATIC
     src/io/streaming_pagefault.cpp
     src/runtime/emulator.cpp
     src/runtime/boot_report.cpp
+    src/runtime/boot_plan.cpp
     src/runtime/xmem_alloc_hooks.cpp
     src/runtime/virtual_drive.cpp
     src/runtime/hle_api.cpp
@@ -567,6 +568,7 @@ blackwall_enable_warnings(blackwall_playability_verify)
 blackwall_enable_warnings_for_source(src/bench/playability.cpp)
 blackwall_enable_warnings_for_source(src/runtime/av_sync_harness.cpp)
 blackwall_enable_warnings_for_source(src/runtime/boot_report.cpp)
+blackwall_enable_warnings_for_source(src/runtime/boot_plan.cpp)
 blackwall_enable_warnings_for_source(src/runtime/unclean_end_marker.cpp)
 blackwall_enable_warnings_for_source(src/runtime/input_evidence.cpp)
 blackwall_enable_warnings_for_source(src/runtime/frame_log.cpp)
@@ -1731,6 +1733,13 @@ set_tests_properties(test_i580_commit_valve PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_i752_spare_heap_trim tests/test_i752_spare_heap_trim.cpp)
 blackwall_enable_warnings(test_i752_spare_heap_trim)
 set_tests_properties(test_i752_spare_heap_trim PROPERTIES LABELS "win32;cpu")
+# Issue #751: the ray tracing unbuilt-structure policy, its build generation
+# record, its switch, its counters, its one-time log line and the empty, valid
+# root a dropped call answers. Value types and the shared record only, so no
+# device and no host API: it joins the cpu lane.
+blackwall_add_test(test_i751_rt_unbuilt_policy tests/test_i751_rt_unbuilt_policy.cpp)
+blackwall_enable_warnings(test_i751_rt_unbuilt_policy)
+set_tests_properties(test_i751_rt_unbuilt_policy PROPERTIES LABELS "win32;cpu")
 # Issue #582: memory budget metrics, the generic VRAM-band budgets and the
 # long-run growth check. Pure math and report serialization, device-free.
 blackwall_add_test(test_memory_budget tests/test_memory_budget.cpp)
