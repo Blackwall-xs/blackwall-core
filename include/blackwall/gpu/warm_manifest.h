@@ -214,6 +214,46 @@ HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report
 std::string FormatHotsetCoverageJson(const HotsetCoverageReport& report);
 
 // ---------------------------------------------------------------------------
+// Issue #577 - bounded read-ahead plan for the recorded per-state blobs
+// ---------------------------------------------------------------------------
+//
+// The read-ahead prefetch of the per-state blob cache takes its work list from
+// the warm manifest: the `b psoblob` lines, in manifest order, bounded by a byte
+// budget (the recorded file sizes) and an optional entry count. Nothing is read
+// here; the plan only names what the cache may read ahead. A missing or damaged
+// manifest selects nothing and says so, never failing.
+
+// One recorded per-state blob entry of a warm manifest.
+struct WarmPsoBlobRecord {
+    std::string name;    // psoblob-<16 hex>.bin
+    uint64_t key = 0;    // the identity parsed from the name
+    uint64_t size = 0;   // the recorded file size in bytes
+    uint64_t digest = 0; // the recorded content digest
+};
+
+struct WarmPsoBlobPrefetchPlan {
+    bool manifest_present = false;
+    // The header, trailer or body digest did not hold: nothing is selected.
+    bool manifest_damaged = false;
+    // `b psoblob` entries the manifest lists.
+    uint64_t listed = 0;
+    // Entries selected for read-ahead, and their recorded total bytes.
+    uint64_t selected = 0;
+    uint64_t selected_bytes = 0;
+    // Listed entries left out because the byte budget or the entry bound filled.
+    uint64_t left_out = 0;
+    std::vector<WarmPsoBlobRecord> entries;
+};
+
+// Reads `directory`'s warm manifest and selects its per-state blob entries in
+// manifest order: each entry is taken while the running recorded size stays
+// within `max_bytes` and, when `max_entries` is non-zero, fewer than
+// `max_entries` entries are already selected. `max_bytes` zero selects nothing.
+WarmPsoBlobPrefetchPlan PlanWarmPsoBlobPrefetch(const std::string& directory,
+                                                uint64_t max_bytes,
+                                                uint64_t max_entries = 0);
+
+// ---------------------------------------------------------------------------
 // Cache relevance of every runner switch
 // ---------------------------------------------------------------------------
 //
