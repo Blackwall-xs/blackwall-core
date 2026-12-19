@@ -449,16 +449,24 @@ PackageDriveSelection MapPackageDriveWithFallback(char preferred, const std::str
         first.status == PackageDriveStatus::AlreadyMapped) {
         return selection;
     }
-    // The picker never returns a letter already present on the host or one
-    // this process maps, and every failed attempt adds its letter, so a
-    // refused letter is never retried.
+    // Walk the letters above the preference in the picker's wrap order. A
+    // letter held by another volume is skipped, but one that carries a stale
+    // Blackwall mapping is reclaimed before a fresh letter is consumed, so a
+    // killed run reuses its old letter instead of leaking a new one each run.
+    // Every failed attempt adds its letter, so a refused letter is never
+    // retried.
     uint32_t unavailable = PackageDriveLettersInUse();
     unavailable |= LetterBit(preferred);
-    char cursor = LetterInRange(preferred) ? preferred : kDefaultPackageDriveLetter;
-    for (int attempt = 0; attempt < 26; ++attempt) {
-        const char candidate = PickPackageDriveLetter(cursor, unavailable);
-        if (!LetterInRange(candidate) || candidate == cursor) {
-            break;
+    const char start = LetterInRange(preferred) ? preferred : kDefaultPackageDriveLetter;
+    for (int step = 1; step < 26; ++step) {
+        const int index = ((start - 'A') + step) % 26;
+        const char candidate = static_cast<char>('A' + index);
+        const uint32_t bit = LetterBit(candidate);
+        if ((unavailable & bit) != 0) {
+            if (!RecoverStaleDrive(candidate)) {
+                continue;
+            }
+            unavailable &= ~bit;
         }
         const PackageDriveMapResult mapped = TryMapPackageDrive(candidate, target);
         if (mapped.ok()) {
@@ -468,8 +476,7 @@ PackageDriveSelection MapPackageDriveWithFallback(char preferred, const std::str
             return selection;
         }
         selection.chosen_status = mapped.status;
-        unavailable |= LetterBit(candidate);
-        cursor = candidate;
+        unavailable |= bit;
     }
     return selection;
 }
