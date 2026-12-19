@@ -44,6 +44,7 @@
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "blackwall/gpu/structural_validators.h"
 
 #define SX_CHECK(cond)                                                                \
     do {                                                                              \
@@ -121,6 +122,34 @@ std::vector<uint8_t> InputSignatureBlob(const std::vector<const char*>& names,
     put_word(0x38u, static_cast<uint32_t>(blob.size()) - 76u);  // the size word
     for (size_t i = 0; i < trailing_pad_bytes; ++i) blob.push_back(0u);
     return blob;
+}
+
+// Issue #831: a synthetic fixed-function block in the word table the decoder
+// reads (docs/D3D12X_TRANSLATION.md), built from its header and named group
+// words. No game byte is here.
+struct FixedFunctionBlock {
+    std::vector<uint8_t> bytes;
+
+    explicit FixedFunctionBlock(uint32_t group_mask) {
+        bytes.resize(blackwall::gpu::kCacheFixedFunctionBytes, 0u);
+        Put(0x00u, blackwall::gpu::kCacheFixedFunctionTag);
+        Put(0x04u, static_cast<uint32_t>(bytes.size()));
+        Put(0x08u, blackwall::gpu::kCacheFixedFunctionVersion);
+        Put(0x0Cu, group_mask);
+    }
+
+    void Put(size_t at, uint32_t word) {
+        for (int i = 0; i < 4; ++i) {
+            bytes[at + i] = static_cast<uint8_t>((word >> (i * 8)) & 0xFFu);
+        }
+    }
+};
+
+bool HasFinding(const blackwall::gpu::StructuralReport& report, const char* rule) {
+    for (const auto& finding : report.findings) {
+        if (finding.rule == rule) return true;
+    }
+    return false;
 }
 
 // The stage-metadata rows of the i316 class: a sampler and a CBV sharing one
@@ -657,6 +686,272 @@ int TestDecodes() {
         }
     }
 
+    // Issue #831: the fixed-function block decodes into the host's own enum
+    // values - depth test, stencil, cull, fill, blend factors, two render
+    // targets, sample description and topology - and the empty or malformed
+    // block leaves the defaults and is refused with a named reason.
+    {
+        const uint32_t all_groups = blackwall::gpu::kCacheFixedFunctionGroupMask;
+        FixedFunctionBlock block(all_groups);
+        const size_t ras = blackwall::gpu::kCacheFixedFunctionRasterizerOffset;
+        block.Put(ras + 0x00u, 2u);    // D3D12_FILL_MODE_WIREFRAME
+        block.Put(ras + 0x04u, 3u);    // D3D12_CULL_MODE_BACK
+        block.Put(ras + 0x08u, 1u);    // front counter clockwise on
+        block.Put(ras + 0x0Cu, 2u);    // depth clip off
+        block.Put(ras + 0x10u, 1u);    // multisample on
+        block.Put(ras + 0x14u, 2u);    // antialiased lines off
+        block.Put(ras + 0x18u, 4u);    // forced sample count 4
+        block.Put(ras + 0x1Cu, 1u);    // conservative raster on
+        const size_t ds = blackwall::gpu::kCacheFixedFunctionDepthStencilOffset;
+        block.Put(ds + 0x00u, 1u);     // depth enable on
+        block.Put(ds + 0x04u, 1u);     // depth write mask ALL
+        block.Put(ds + 0x08u, 2u);     // D3D12_COMPARISON_FUNC_LESS
+        block.Put(ds + 0x0Cu, 1u);     // stencil enable on
+        block.Put(ds + 0x10u, 0xFFu);  // stencil read mask
+        block.Put(ds + 0x14u, 0x0Fu);  // stencil write mask
+        block.Put(ds + 0x18u, 1u);     // front fail KEEP
+        block.Put(ds + 0x1Cu, 2u);     // front depth fail ZERO
+        block.Put(ds + 0x20u, 3u);     // front pass REPLACE
+        block.Put(ds + 0x24u, 4u);     // front func GREATER
+        block.Put(ds + 0x28u, 5u);     // back fail DECR_SAT
+        block.Put(ds + 0x2Cu, 6u);     // back depth fail INVERT
+        block.Put(ds + 0x30u, 7u);     // back pass INCR
+        block.Put(ds + 0x34u, 2u);     // back func LESS
+        const size_t bl = blackwall::gpu::kCacheFixedFunctionBlendOffset;
+        block.Put(bl + 0x00u, 1u);     // independent blend on
+        block.Put(bl + 0x04u + 0x00u, 1u);   // RT0 blend on
+        block.Put(bl + 0x04u + 0x04u, 5u);   // SRC_ALPHA
+        block.Put(bl + 0x04u + 0x08u, 6u);   // INV_SRC_ALPHA
+        block.Put(bl + 0x04u + 0x0Cu, 1u);   // ADD
+        block.Put(bl + 0x04u + 0x10u, 2u);   // ONE
+        block.Put(bl + 0x04u + 0x14u, 6u);   // INV_SRC_ALPHA
+        block.Put(bl + 0x04u + 0x18u, 1u);   // ADD
+        block.Put(bl + 0x04u + 0x1Cu, 0x0Fu);  // write mask ALL
+        block.Put(bl + 0x24u + 0x00u, 1u);   // RT1 blend on
+        block.Put(bl + 0x24u + 0x04u, 2u);   // ONE
+        block.Put(bl + 0x24u + 0x08u, 2u);   // ONE
+        block.Put(bl + 0x24u + 0x0Cu, 1u);   // ADD
+        block.Put(bl + 0x24u + 0x10u, 2u);   // ONE
+        block.Put(bl + 0x24u + 0x14u, 2u);   // ONE
+        block.Put(bl + 0x24u + 0x18u, 1u);   // ADD
+        block.Put(bl + 0x24u + 0x1Cu, 0x0Fu);  // write mask ALL
+        const size_t rt = blackwall::gpu::kCacheFixedFunctionRenderTargetsOffset;
+        block.Put(rt + 0x00u, 2u);     // two render targets
+        block.Put(rt + 0x04u, 28u);    // R8G8B8A8_UNORM
+        block.Put(rt + 0x08u, 10u);    // R16G16B16A16_FLOAT
+        block.Put(rt + 0x24u, 45u);    // D24_UNORM_S8_UINT
+        block.Put(blackwall::gpu::kCacheFixedFunctionSampleOffset + 0x00u, 4u);
+        block.Put(blackwall::gpu::kCacheFixedFunctionTopologyOffset, 3u);
+
+        // The structural validator accepts the block as built.
+        SX_CHECK(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                     block.bytes.data(), block.bytes.size())
+                     .ok());
+        blackwall::CacheFixedFunctionState fx{};
+        const blackwall::Status st = blackwall::DecodePipelineCacheFixedFunction(
+            block.bytes.data(), block.bytes.size(), fx);
+        SX_CHECK(st.ok());
+        SX_CHECK_EQ(fx.fill_mode, 2u);
+        SX_CHECK_EQ(fx.cull_mode, 3u);
+        SX_CHECK_EQ(fx.front_counter_clockwise, 1u);
+        SX_CHECK_EQ(fx.depth_clip_enable, 2u);
+        SX_CHECK_EQ(fx.forced_sample_count, 4u);
+        SX_CHECK_EQ(fx.conservative_raster, 1u);
+        SX_CHECK_EQ(fx.depth_enable, 1u);
+        SX_CHECK_EQ(fx.depth_write_mask, 1u);
+        SX_CHECK_EQ(fx.depth_func, 2u);
+        SX_CHECK_EQ(fx.stencil_enable, 1u);
+        SX_CHECK_EQ(fx.stencil_read_mask, 0xFFu);
+        SX_CHECK_EQ(fx.stencil_write_mask, 0x0Fu);
+        SX_CHECK_EQ(fx.front_stencil_pass_op, 3u);
+        SX_CHECK_EQ(fx.front_stencil_func, 4u);
+        SX_CHECK_EQ(fx.back_stencil_fail_op, 5u);
+        SX_CHECK_EQ(fx.back_stencil_depth_fail_op,6u);
+        SX_CHECK_EQ(fx.independent_blend_enable, 1u);
+        SX_CHECK_EQ(fx.blend_targets[0].blend_enable, 1u);
+        SX_CHECK_EQ(fx.blend_targets[0].src_blend, 5u);
+        SX_CHECK_EQ(fx.blend_targets[0].dest_blend, 6u);
+        SX_CHECK_EQ(fx.blend_targets[0].blend_op, 1u);
+        SX_CHECK_EQ(fx.blend_targets[0].src_blend_alpha, 2u);
+        SX_CHECK_EQ(fx.blend_targets[0].dest_blend_alpha, 6u);
+        SX_CHECK_EQ(fx.blend_targets[0].write_mask, 0x0Fu);
+        SX_CHECK_EQ(fx.blend_targets[1].src_blend, 2u);
+        SX_CHECK_EQ(fx.num_render_targets, 2u);
+        SX_CHECK_EQ(fx.rtv_formats[0], 28u);
+        SX_CHECK_EQ(fx.rtv_formats[1], 10u);
+        SX_CHECK_EQ(fx.dsv_format, 45u);
+        SX_CHECK_EQ(fx.sample_count, 4u);
+        SX_CHECK_EQ(fx.primitive_topology_type, 3u);
+        SX_CHECK_EQ(fx.decoded_fields, 45u);
+        SX_CHECK_EQ(fx.defaulted_fields, 0u);
+    }
+    // A word the host's enum table refuses keeps the field's default, is
+    // counted, and does not fail the block; a stated enable fills its
+    // dependent fields with the host-valid fallback and a stated render-target
+    // count fills a missing format with the current default form.
+    {
+        const uint32_t mask = blackwall::gpu::kCacheFixedFunctionGroupRasterizer |
+                              blackwall::gpu::kCacheFixedFunctionGroupBlend |
+                              blackwall::gpu::kCacheFixedFunctionGroupRenderTargets;
+        FixedFunctionBlock block(mask);
+        const size_t ras = blackwall::gpu::kCacheFixedFunctionRasterizerOffset;
+        block.Put(ras + 0x00u, 2u);     // fill mode WIREFRAME is valid
+        block.Put(ras + 0x04u, 0xFFFFu);  // cull mode outside the enum table
+        block.Put(blackwall::gpu::kCacheFixedFunctionBlendOffset + 0x04u, 1u);  // RT0 blend on
+        block.Put(blackwall::gpu::kCacheFixedFunctionBlendOffset + 0x08u, 12u);  // SRC_BLEND gap
+        const size_t rt = blackwall::gpu::kCacheFixedFunctionRenderTargetsOffset;
+        block.Put(rt + 0x00u, 2u);
+        block.Put(rt + 0x04u, 28u);
+        blackwall::CacheFixedFunctionState fx{};
+        SX_CHECK(blackwall::DecodePipelineCacheFixedFunction(
+                     block.bytes.data(), block.bytes.size(), fx)
+                     .ok());
+        SX_CHECK_EQ(fx.fill_mode, 2u);
+        SX_CHECK_EQ(fx.cull_mode, 0u);
+        // RT0 blend enable and RT0 format are the stated valid words; the run
+        // of six dependent blend words and the missing second format are the
+        // counted fallbacks, and the refused cull word is one more.
+        SX_CHECK_EQ(fx.blend_targets[0].blend_enable, 1u);
+        SX_CHECK_EQ(fx.blend_targets[0].src_blend, 2u);  // fallback ONE
+        SX_CHECK_EQ(fx.blend_targets[0].dest_blend, 2u);
+        SX_CHECK_EQ(fx.blend_targets[0].blend_op, 1u);
+        SX_CHECK_EQ(fx.rtv_formats[0], 28u);
+        SX_CHECK_EQ(fx.rtv_formats[1], 28u);
+        SX_CHECK_EQ(fx.decoded_fields, 4u);
+        SX_CHECK_EQ(fx.defaulted_fields, 8u);
+    }
+    // Zeroed and undecodable blocks: the strict header checks refuse them with
+    // a named reason and leave the state cleared, and a valid header with
+    // zeroed words decodes to zero fields so the caller keeps every default.
+    {
+        std::vector<uint8_t> zeroed(32u, 0u);
+        blackwall::CacheFixedFunctionState fx{};
+        const blackwall::Status zero_st =
+            blackwall::DecodePipelineCacheFixedFunction(zeroed.data(), zeroed.size(), fx);
+        SX_CHECK(!zero_st.ok());
+        SX_CHECK(zero_st.message.find("tag") != std::string::npos);
+        SX_CHECK_EQ(fx.decoded_fields, 0u);
+
+        std::vector<uint8_t> garbage(32u, 0xAAu);
+        SX_CHECK(!blackwall::DecodePipelineCacheFixedFunction(
+                      garbage.data(), garbage.size(), fx)
+                      .ok());
+
+        FixedFunctionBlock empty_words(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        const blackwall::Status empty_st = blackwall::DecodePipelineCacheFixedFunction(
+            empty_words.bytes.data(), empty_words.bytes.size(), fx);
+        SX_CHECK(empty_st.ok());
+        SX_CHECK_EQ(fx.decoded_fields, 0u);
+        SX_CHECK_EQ(fx.defaulted_fields, 0u);
+        SX_CHECK_EQ(fx.fill_mode, 0u);
+        SX_CHECK_EQ(fx.depth_enable, 0u);
+        SX_CHECK_EQ(fx.num_render_targets, 0u);
+
+        // A stated depth enable with no function receives the documented
+        // host-valid fallback (ALWAYS) and counts as one defaulted field.
+        FixedFunctionBlock depth_only(blackwall::gpu::kCacheFixedFunctionGroupDepthStencil);
+        depth_only.Put(blackwall::gpu::kCacheFixedFunctionDepthStencilOffset, 1u);
+        SX_CHECK(blackwall::DecodePipelineCacheFixedFunction(
+                     depth_only.bytes.data(), depth_only.bytes.size(), fx)
+                     .ok());
+        SX_CHECK_EQ(fx.depth_enable, 1u);
+        SX_CHECK_EQ(fx.depth_func, 8u);
+        SX_CHECK_EQ(fx.decoded_fields, 1u);
+        SX_CHECK_EQ(fx.defaulted_fields, 1u);
+
+        // Header words the reader refuses each name the reason they failed.
+        FixedFunctionBlock bad_size(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        bad_size.Put(0x04u, 0x100u);
+        const blackwall::Status size_st = blackwall::DecodePipelineCacheFixedFunction(
+            bad_size.bytes.data(), bad_size.bytes.size(), fx);
+        SX_CHECK(!size_st.ok());
+        SX_CHECK(size_st.message.find("size") != std::string::npos);
+
+        FixedFunctionBlock bad_version(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        bad_version.Put(0x08u, 2u);
+        const blackwall::Status version_st = blackwall::DecodePipelineCacheFixedFunction(
+            bad_version.bytes.data(), bad_version.bytes.size(), fx);
+        SX_CHECK(!version_st.ok());
+        SX_CHECK(version_st.message.find("version") != std::string::npos);
+
+        FixedFunctionBlock bad_mask(0x40u);
+        const blackwall::Status mask_st = blackwall::DecodePipelineCacheFixedFunction(
+            bad_mask.bytes.data(), bad_mask.bytes.size(), fx);
+        SX_CHECK(!mask_st.ok());
+        SX_CHECK(mask_st.message.find("reserved") != std::string::npos);
+
+        FixedFunctionBlock truncated(blackwall::gpu::kCacheFixedFunctionGroupRasterizer);
+        truncated.bytes.resize(0x20u);
+        truncated.Put(0x04u, 0x20u);
+        const blackwall::Status bounds_st = blackwall::DecodePipelineCacheFixedFunction(
+            truncated.bytes.data(), truncated.bytes.size(), fx);
+        SX_CHECK(!bounds_st.ok());
+        SX_CHECK(bounds_st.message.find("rasterizer") != std::string::npos);
+    }
+    // The structural validator names each rule the shape breaks.
+    {
+        FixedFunctionBlock clean(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        SX_CHECK(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                     clean.bytes.data(), clean.bytes.size())
+                     .ok());
+        FixedFunctionBlock bad_tag(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        bad_tag.Put(0x00u, 0u);
+        SX_CHECK(HasFinding(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                                bad_tag.bytes.data(), bad_tag.bytes.size()),
+                            "cache.fx.tag"));
+        FixedFunctionBlock bad_size(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        bad_size.Put(0x04u, 0x100u);
+        SX_CHECK(HasFinding(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                                bad_size.bytes.data(), bad_size.bytes.size()),
+                            "cache.fx.size"));
+        FixedFunctionBlock bad_version(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        bad_version.Put(0x08u, 2u);
+        SX_CHECK(HasFinding(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                                bad_version.bytes.data(), bad_version.bytes.size()),
+                            "cache.fx.version"));
+        FixedFunctionBlock bad_mask(0x40u);
+        SX_CHECK(HasFinding(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                                bad_mask.bytes.data(), bad_mask.bytes.size()),
+                            "cache.fx.group_mask"));
+        FixedFunctionBlock truncated(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        truncated.bytes.resize(0x20u);
+        truncated.Put(0x04u, 0x20u);
+        SX_CHECK(HasFinding(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                                truncated.bytes.data(), truncated.bytes.size()),
+                            "cache.fx.group_bounds"));
+        SX_CHECK(HasFinding(blackwall::gpu::ValidatePipelineCacheFixedFunctionStructure(
+                                clean.bytes.data(), 8u),
+                            "cache.fx.shape"));
+    }
+    // The record's two stage programs - the shapes the pipeline-cache path
+    // lifts into the host description - still translate to modules dxil.dll
+    // accepts, so the fixed-function decode is not masking a stage regression.
+    {
+        for (uint32_t target : {12u, 8u}) {
+            const std::vector<uint8_t> program = BareProgram(target);
+            blackwall::ShaderTranslationResult tr{};
+            const blackwall::Status lift = blackwall::TranslateXboxShaderToPc(program, tr);
+            SX_CHECK(lift.ok());
+            SX_CHECK(!tr.pc_bytecode.empty());
+            if (lift.ok() && !tr.pc_bytecode.empty()) {
+                const blackwall::dxil::DxilValidationResult vr =
+                    blackwall::dxil::ValidateDxbcContainer(tr.pc_bytecode);
+                if (!vr.available) {
+                    std::cout << "[test_d3d12_xs_cache_decoder] no dxil.dll, the lifted record "
+                                 "stage is not judged here\n";
+                } else {
+                    if (!vr.passed) {
+                        std::fprintf(stderr,
+                                     "[test_d3d12_xs_cache_decoder] dxil.dll refused the "
+                                     "lifted record stage: %s\n",
+                                     vr.error.c_str());
+                    }
+                    SX_CHECK(vr.passed);
+                }
+            }
+        }
+    }
+
     std::cout << "[test_d3d12_xs_cache_decoder] the four decodes answer\n";
     return 0;
 }
@@ -814,6 +1109,155 @@ int TestRecordsLiveOnWarp() {
         return 1;
     }
     CallComObject(pso, kGuestRelease);
+
+    // Issue #831: the 0xAA lead block carries no fixed-function tag, so the
+    // state kept the documented defaults and the record counted as defaulted.
+    D3D12XBOX_CACHE_DESC_FIXED_FUNCTION before{ };
+    SX_CHECK_EQ(BlackwallGetLastCacheDescFixedFunction(&before), 0);
+    SX_CHECK_EQ(before.DecodedFields, 0u);
+    SX_CHECK_EQ(before.DefaultedFields, 0u);
+    SX_CHECK_EQ(before.DepthEnable, 0u);
+    SX_CHECK_EQ(before.CullMode, static_cast<uint32_t>(D3D12_CULL_MODE_NONE));
+    SX_CHECK_EQ(before.FillMode, static_cast<uint32_t>(D3D12_FILL_MODE_SOLID));
+    SX_CHECK_EQ(before.DepthClipEnable, 1u);
+    SX_CHECK_EQ(before.BlendEnable[0], 0u);
+    SX_CHECK_EQ(before.NumRenderTargets, 1u);
+    SX_CHECK_EQ(before.RTVFormats[0], static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM));
+    SX_CHECK_EQ(before.SampleCount, 1u);
+    SX_CHECK_EQ(before.DecodedRecords, 0u);
+    SX_CHECK_EQ(before.DefaultedRecords, 1u);
+
+    // Issue #831: a record whose fixed-function block states depth test on
+    // with LESS, cull BACK, solid fill, a blend on render target 0, two
+    // render-target formats, a 4x sample description and triangle topology
+    // builds a state whose captured description carries every one of them.
+    {
+        FixedFunctionBlock fx(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        const size_t ras = blackwall::gpu::kCacheFixedFunctionRasterizerOffset;
+        fx.Put(ras + 0x00u, 3u);  // D3D12_FILL_MODE_SOLID
+        fx.Put(ras + 0x04u, 3u);  // D3D12_CULL_MODE_BACK
+        const size_t ds = blackwall::gpu::kCacheFixedFunctionDepthStencilOffset;
+        fx.Put(ds + 0x00u, 1u);   // depth enable on
+        fx.Put(ds + 0x04u, 1u);   // depth write mask ALL
+        fx.Put(ds + 0x08u, 2u);   // D3D12_COMPARISON_FUNC_LESS
+        const size_t bl = blackwall::gpu::kCacheFixedFunctionBlendOffset;
+        fx.Put(bl + 0x04u + 0x00u, 1u);     // RT0 blend on
+        fx.Put(bl + 0x04u + 0x04u, 5u);     // SRC_ALPHA
+        fx.Put(bl + 0x04u + 0x08u, 6u);     // INV_SRC_ALPHA
+        fx.Put(bl + 0x04u + 0x0Cu, 1u);     // ADD
+        fx.Put(bl + 0x04u + 0x10u, 2u);     // ONE
+        fx.Put(bl + 0x04u + 0x14u, 6u);     // INV_SRC_ALPHA
+        fx.Put(bl + 0x04u + 0x18u, 1u);     // ADD
+        fx.Put(bl + 0x04u + 0x1Cu, 0x0Fu);  // write mask ALL
+        const size_t rt = blackwall::gpu::kCacheFixedFunctionRenderTargetsOffset;
+        fx.Put(rt + 0x00u, 2u);   // two render targets
+        fx.Put(rt + 0x04u, 28u);  // R8G8B8A8_UNORM
+        fx.Put(rt + 0x08u, 10u);  // R16G16B16A16_FLOAT
+        fx.Put(blackwall::gpu::kCacheFixedFunctionSampleOffset, 4u);
+        fx.Put(blackwall::gpu::kCacheFixedFunctionTopologyOffset, 3u);
+        const std::vector<uint8_t> fx_record = BuildRecord(
+            root_signature, fx.bytes, second_structure, vs_code, vs_meta, ps_code, ps_meta);
+        void* fx_pso = nullptr;
+        const intptr_t fx_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(fx_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&fx_pso));
+        if (fx_hr != 0 || fx_pso == nullptr) {
+            std::fprintf(stderr,
+                         "[test_d3d12_xs_cache_decoder] the fixed-function record was "
+                         "refused: 0x%08llx\n",
+                         static_cast<unsigned long long>(static_cast<uint32_t>(fx_hr)));
+            return 1;
+        }
+        CallComObject(fx_pso, kGuestRelease);
+        D3D12XBOX_CACHE_DESC_FIXED_FUNCTION got{};
+        SX_CHECK_EQ(BlackwallGetLastCacheDescFixedFunction(&got), 0);
+        SX_CHECK_EQ(got.DepthEnable, 1u);
+        SX_CHECK_EQ(got.DepthFunc, static_cast<uint32_t>(D3D12_COMPARISON_FUNC_LESS));
+        SX_CHECK_EQ(got.DepthWriteMask, static_cast<uint32_t>(D3D12_DEPTH_WRITE_MASK_ALL));
+        SX_CHECK_EQ(got.CullMode, static_cast<uint32_t>(D3D12_CULL_MODE_BACK));
+        SX_CHECK_EQ(got.FillMode, static_cast<uint32_t>(D3D12_FILL_MODE_SOLID));
+        SX_CHECK_EQ(got.BlendEnable[0], 1u);
+        SX_CHECK_EQ(got.SrcBlend[0], static_cast<uint32_t>(D3D12_BLEND_SRC_ALPHA));
+        SX_CHECK_EQ(got.DestBlend[0], static_cast<uint32_t>(D3D12_BLEND_INV_SRC_ALPHA));
+        SX_CHECK_EQ(got.BlendOp[0], static_cast<uint32_t>(D3D12_BLEND_OP_ADD));
+        SX_CHECK_EQ(got.SrcBlendAlpha[0], static_cast<uint32_t>(D3D12_BLEND_ONE));
+        SX_CHECK_EQ(got.DestBlendAlpha[0], static_cast<uint32_t>(D3D12_BLEND_INV_SRC_ALPHA));
+        SX_CHECK_EQ(got.BlendOpAlpha[0], static_cast<uint32_t>(D3D12_BLEND_OP_ADD));
+        SX_CHECK_EQ(got.RenderTargetWriteMask[0], 0x0Fu);
+        SX_CHECK_EQ(got.NumRenderTargets, 2u);
+        SX_CHECK_EQ(got.RTVFormats[0], static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM));
+        SX_CHECK_EQ(got.RTVFormats[1], static_cast<uint32_t>(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        SX_CHECK_EQ(got.SampleCount, 4u);
+        SX_CHECK_EQ(got.SampleQuality, 0u);
+        SX_CHECK_EQ(got.PrimitiveTopologyType,
+                    static_cast<uint32_t>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
+        SX_CHECK_EQ(got.DecodedFields, 18u);
+        SX_CHECK_EQ(got.DefaultedFields, 0u);
+        SX_CHECK_EQ(got.DecodedRecords, before.DecodedRecords + 1u);
+        SX_CHECK_EQ(got.DefaultedRecords, before.DefaultedRecords);
+    }
+
+    // Issue #831: a record whose fixed-function block has a valid header and
+    // zeroed field words still builds with the current defaults and increments
+    // the counted fallback; nothing crashes.
+    {
+        D3D12XBOX_CACHE_DESC_FIXED_FUNCTION prior{};
+        SX_CHECK_EQ(BlackwallGetLastCacheDescFixedFunction(&prior), 0);
+        FixedFunctionBlock zeroed(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        const std::vector<uint8_t> zeroed_record = BuildRecord(
+            root_signature, zeroed.bytes, second_structure, vs_code, vs_meta, ps_code, ps_meta);
+        void* zero_pso = nullptr;
+        const intptr_t zero_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(zeroed_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&zero_pso));
+        SX_CHECK_EQ(zero_hr, 0);
+        SX_CHECK(zero_pso != nullptr);
+        if (zero_pso != nullptr) CallComObject(zero_pso, kGuestRelease);
+        D3D12XBOX_CACHE_DESC_FIXED_FUNCTION got{};
+        SX_CHECK_EQ(BlackwallGetLastCacheDescFixedFunction(&got), 0);
+        SX_CHECK_EQ(got.DepthEnable, 0u);
+        SX_CHECK_EQ(got.CullMode, static_cast<uint32_t>(D3D12_CULL_MODE_NONE));
+        SX_CHECK_EQ(got.FillMode, static_cast<uint32_t>(D3D12_FILL_MODE_SOLID));
+        SX_CHECK_EQ(got.DepthClipEnable, 1u);
+        SX_CHECK_EQ(got.BlendEnable[0], 0u);
+        SX_CHECK_EQ(got.NumRenderTargets, 1u);
+        SX_CHECK_EQ(got.RTVFormats[0], static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM));
+        SX_CHECK_EQ(got.SampleCount, 1u);
+        SX_CHECK_EQ(got.PrimitiveTopologyType,
+                    static_cast<uint32_t>(D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE));
+        SX_CHECK_EQ(got.DecodedFields, 0u);
+        SX_CHECK_EQ(got.DecodedRecords, prior.DecodedRecords);
+        SX_CHECK_EQ(got.DefaultedRecords, prior.DefaultedRecords + 1u);
+    }
+
+    // Issue #831: a block that claims the fixed-function tag but carries a
+    // size word that does not name its bytes is refused with its named reason
+    // and the record still builds with the defaults.
+    {
+        D3D12XBOX_CACHE_DESC_FIXED_FUNCTION prior{};
+        SX_CHECK_EQ(BlackwallGetLastCacheDescFixedFunction(&prior), 0);
+        FixedFunctionBlock bad_size(blackwall::gpu::kCacheFixedFunctionGroupMask);
+        bad_size.Put(0x04u, 0x100u);
+        const std::vector<uint8_t> bad_record = BuildRecord(
+            root_signature, bad_size.bytes, second_structure, vs_code, vs_meta, ps_code, ps_meta);
+        void* bad_pso = nullptr;
+        const intptr_t bad_hr = CallComObject(
+            guest_device, kGuestDevCreatePipelineStateCacheDesc,
+            reinterpret_cast<uintptr_t>(bad_record.data()), uintptr_t{0},
+            reinterpret_cast<uintptr_t>(&bad_pso));
+        SX_CHECK_EQ(bad_hr, 0);
+        SX_CHECK(bad_pso != nullptr);
+        if (bad_pso != nullptr) CallComObject(bad_pso, kGuestRelease);
+        D3D12XBOX_CACHE_DESC_FIXED_FUNCTION got{};
+        SX_CHECK_EQ(BlackwallGetLastCacheDescFixedFunction(&got), 0);
+        SX_CHECK_EQ(got.DepthEnable, 0u);
+        SX_CHECK_EQ(got.NumRenderTargets, 1u);
+        SX_CHECK_EQ(got.DecodedFields, 0u);
+        SX_CHECK_EQ(got.DecodedRecords, prior.DecodedRecords);
+        SX_CHECK_EQ(got.DefaultedRecords, prior.DefaultedRecords + 1u);
+    }
 
     // Issue #832: a record with a vertex stage only is the standard depth-only
     // shape. It builds and returns a state, moves the depth-only counter once

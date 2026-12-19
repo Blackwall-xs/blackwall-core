@@ -291,12 +291,26 @@ WarmupWorkerPlan PlanWarmupWorkers(uint32_t requested_workers, uint32_t logical_
 // the directory itself, not a flag: a run that wants a book says where.
 std::string PipelineBookFromValue(const char* value);
 
+// Issue #839: how often a wait polls its supplied device-removed predicate,
+// in milliseconds. The wait stays bounded by the caller's own wait: a poll
+// never starts past the deadline, and with no predicate supplied the wait is
+// the single bounded wait it was, with no poll at all. Zero is read as this
+// default so a poll interval of zero cannot spin.
+inline constexpr uint32_t kDefaultPipelineDevicePollMs = 25;
+
+// The device-removed predicate a wait carries. It answers true when the device
+// that runs the compile is gone. The wait path asks it outside the pool's lock,
+// at most once per poll interval, and only while a thread is waiting on a
+// compile that has not finished. A predicate that throws is read as false.
+using PipelineDeviceRemovedPredicate = std::function<bool()>;
+
 // What an `Await` decided.
 enum class PipelineWait : uint8_t {
-    kReady,     // the compile finished; the state can be used
-    kTimedOut,  // the wait ran out; the caller compiles it itself
-    kBad,       // the state is remembered as bad; do not wait for it
-    kSkipped,   // no compile is tracked under this key
+    kReady,       // the compile finished; the state can be used
+    kTimedOut,    // the wait ran out; the caller compiles it itself
+    kBad,         // the state is remembered as bad; do not wait for it
+    kSkipped,     // no compile is tracked under this key
+    kDeviceLost,  // Issue #839: the device was removed while this call waited
 };
 
 struct PipelineAwaitResult {
@@ -357,6 +371,13 @@ struct PipelinePoolStats {
     uint64_t device_lost_failures = 0;
     uint64_t device_lost_excluded = 0;
     uint64_t device_lost_skips = 0;
+    // Issue #839: the device-removed wait wake. `removal_wakes` counts awaits
+    // answered with the device-removed status (the waiters a removal woke or
+    // answered), and `poll_iterations` counts the device-removed predicate polls
+    // the wait path ran. Neither moves when no thread waits on a compile or no
+    // predicate was supplied.
+    uint64_t removal_wakes = 0;
+    uint64_t poll_iterations = 0;
 };
 
 // One worker pool over pipeline compiles.
@@ -401,7 +422,17 @@ public:
 
     // Waits for `key`, at most once and at most `wait_ms`. The first call for a
     // key waits; a later call returns the state it sees without waiting.
-    PipelineAwaitResult Await(uint64_t key);
+    //
+    // Issue #839: while this call waits, it polls `device_removed` at most once
+    // per `poll_ms` (zero keeps `kDefaultPipelineDevicePollMs`) and answers
+    // `PipelineWait::kDeviceLost` as soon as the predicate answers true. Every
+    // waiter parked on the pool at that moment is woken with the same status. A
+    // clean compile that finishes first answers `kReady` exactly as it did, an
+    // empty predicate runs no poll, and a wait for a key with no compile in
+    // flight runs none either. The removal is not latched for later waits: an
+    // await that starts after the wake is a fresh wait on its own predicate.
+    PipelineAwaitResult Await(uint64_t key, PipelineDeviceRemovedPredicate device_removed = {},
+                              uint32_t poll_ms = kDefaultPipelineDevicePollMs);
 
     // Runs `compile` on the calling thread, unless `key` is remembered as bad
     // (a StatusCode::Unsupported refusal then, without running anything) or was

@@ -20,6 +20,18 @@
 // or wait timed out is excluded from the pacing window. The clock, timer wait,
 // spin wait and vblank wait are injected, so the schedule is tested with no
 // device and no sleep.
+//
+// Issue #851: the hardware vblank wait is given a deadline. The pacer runs the
+// injected vblank hook on a small pacer-owned waiter and joins it with a
+// bounded wait (`PacingConfig::vblank_timeout_us`, two frame intervals when
+// zero); a display that does not answer inside the bound is
+// counted as a vblank timeout and the frame is held on the runner's timer
+// instead. A scheduled frame event is delivered by one pacer-owned timer, armed
+// at the frame origin and signalling the event at origin plus offset, so the
+// event reaches a worker or audio thread waiting on it even while the title
+// thread is busy and without the frame-event wait call holding the frame. The
+// pending event queue holds one slot: a new origin replaces the previous
+// deadline and handle.
 
 #ifndef BLACKWALL_GPU_PRESENT_PACING_H
 #define BLACKWALL_GPU_PRESENT_PACING_H
@@ -28,6 +40,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 
 #include "blackwall/gpu/pass_profiler.h"
@@ -94,6 +107,12 @@ struct PacingConfig {
     uint32_t max_fps = 0;
     // Lateness past the target that counts as a real stall and rebases the grid.
     uint32_t stall_rebase_us = 2000;
+    // Issue #851: the deadline a hardware vblank wait is given, in
+    // microseconds. Zero derives the bound as two frame intervals (one refresh
+    // period plus scheduling headroom, so a healthy display always answers),
+    // so a display that stops answering cannot hold the frame thread without a
+    // bound; a positive value is capped at one second.
+    uint32_t vblank_timeout_us = 0;
 };
 
 // The numbers a run reports. `missed_frames` counts slots that went by before the
@@ -104,6 +123,9 @@ struct PacingTelemetry {
     uint64_t frames_refused = 0;   // the host refused the present
     uint64_t vblank_waits = 0;
     uint64_t vblank_failures = 0;  // the output stopped answering WaitForVBlank
+    // Issue #851: the subset of the vblank failures that hit the wait deadline
+    // and fell to the timer path.
+    uint64_t vblank_timeouts = 0;
     uint64_t software_waits = 0;
     uint64_t missed_frames = 0;
     uint64_t late_frames = 0;
@@ -142,6 +164,14 @@ public:
     using FrameEventSignalFn = std::function<void(uintptr_t event_handle)>;
 
     PresentPacer();
+    // Issue #851: the pacer owns a frame-event timer thread and a bounded vblank
+    // waiter. Both are stopped when the pacer dies; moving a pacer hands them
+    // over, and a pacer is never copied.
+    PresentPacer(PresentPacer&& other) noexcept;
+    PresentPacer& operator=(PresentPacer&& other) noexcept;
+    PresentPacer(const PresentPacer&) = delete;
+    PresentPacer& operator=(const PresentPacer&) = delete;
+    ~PresentPacer();
 
     // Takes the frame interval, the period and the target. The telemetry is
     // cleared, because the numbers belong to the schedule they were taken under.
@@ -167,7 +197,8 @@ public:
                                           PacingPath* out_path = nullptr);
 
     // Issue #762: records the event handle, kind, offset and flags to signal at
-    // each frame origin. The schedule stays armed until replaced.
+    // each frame origin, delivered by the pacer's one frame-event timer at origin
+    // plus offset (issue #851). The schedule stays armed until replaced.
     void ScheduleFrameEvent(uint32_t event_kind, uint64_t offset_us,
                             uintptr_t event_handle, uint32_t flags = 0);
     const FrameEventConfig& FrameEvent() const { return frame_event_; }
@@ -191,9 +222,23 @@ public:
 private:
     static constexpr size_t kMaxWindowFrames = 256;
 
+    // Issue #851: the pacer's one frame-event timer and its bounded vblank
+    // waiter, both defined in src/gpu/present_pacing.cpp.
+    struct FrameEventTimerState;
+    class VblankWaiter;
+
     int64_t NowUs() const;
     void SleepTo(int64_t deadline_us);
-    void SignalScheduledFrameEvent(int64_t origin_us);
+    // Issue #851: arms the pacer-owned timer for `origin_us` plus the recorded
+    // event offset instead of sleeping in the caller and signalling inline.
+    void ArmScheduledFrameEvent(int64_t origin_us);
+    // The deadline a vblank wait is given for a frame of `interval_us`.
+    int64_t VblankTimeoutUs(int64_t interval_us) const;
+    // Runs the injected vblank hook on the bounded waiter. Answers the hook's
+    // answer, or false with `*timed_out` set when the deadline passed first.
+    bool RunVblankWait(int64_t timeout_us, bool* timed_out);
+    void StopRuntime();
+    void SwapState(PresentPacer& other) noexcept;
     int64_t EffectiveAskedIntervalUs() const;
     void PushSample(uint32_t sample_us);
     uint32_t MedianSampleUs() const;
@@ -240,6 +285,10 @@ private:
     int64_t previous_end_us_ = 0;
     bool has_previous_end_ = false;
     uint64_t closed_frames_ = 0;
+    // Issue #851: created lazily on the first scheduled frame event and the
+    // first hardware vblank wait; both outlive a `Configure`.
+    std::shared_ptr<FrameEventTimerState> frame_event_timer_;
+    std::shared_ptr<VblankWaiter> vblank_waiter_;
 };
 
 }  // namespace blackwall::gpu
