@@ -454,9 +454,10 @@ struct RunEvidenceBuildResult {
 // Reads the run evidence directory at `directory` and builds the record the
 // verifier reads at `tier`. Every artifact is field-checked and never invented.
 // Issue #836: `av-sync.json` is optional because no boot audio evidence
-// producer exists yet: when it is absent the record carries no audio member,
-// the verifier fails `audio_present` naming audio absence, and a present but
-// malformed file is still refused naming the artifact and criterion.
+// producer exists yet: when it is absent the record's audio member states
+// `present: false`, the verifier fails `audio_present` naming audio absence,
+// and a present but malformed file is still refused naming the artifact and
+// criterion.
 RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& directory,
                                                            bench::PlayabilityTier tier);
 

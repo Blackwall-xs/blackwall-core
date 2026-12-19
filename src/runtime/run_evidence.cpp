@@ -1076,8 +1076,9 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     //    passed through whole as the record's audio member. Issue #836: no boot
     //    producer writes an audio evidence document yet, so the emitter skips
     //    this artifact with a named reason and the builder accepts its absence:
-    //    the record carries no audio member and the verifier fails audio_present
-    //    naming audio absence. A present but malformed file is still refused.
+    //    the record's audio member states present false and the verifier fails
+    //    audio_present naming audio absence. A present but malformed file is
+    //    still refused.
     {
         const std::filesystem::path av_path = root / kRunEvidenceAvSyncFile;
         if (std::filesystem::exists(av_path, ec) && !ec) {
