@@ -734,6 +734,18 @@ BLACKWALL_XGR_API bool XMemVirtualFree(
     size_t size,
     uint32_t freeType);
 
+// Guest XMemVirtualAlloc failure statistics (issue #843). A failed guest
+// allocation is counted once here with the last host error it reported on
+// stderr; the shim never writes the failure to a file.
+typedef struct XMEM_VIRTUAL_ALLOC_STATS {
+    uint64_t Failures;
+    uint32_t LastHostError;
+    uint32_t Reserved;
+} XMEM_VIRTUAL_ALLOC_STATS;
+
+BLACKWALL_XGR_API XGameResult BlackwallXMemVirtualAllocStats(
+    XMEM_VIRTUAL_ALLOC_STATS* pOutStats);
+
 typedef struct XMEM_PHYSICAL_MEMORY_STATS {
     uint64_t TotalPhysicalBytes;
     uint64_t ActivePhysicalCount;

@@ -551,6 +551,74 @@ int main() {
   std::memset(vmem, 0x55, 0x10000);
   CHECK(XMemVirtualFree(vmem, 0, 0) == true);
 
+#if defined(_WIN32)
+  // Issue #843: a failed guest allocation is counted once, keeps the last
+  // host error, prints on stderr and never writes a relative file.
+  {
+    XMEM_VIRTUAL_ALLOC_STATS before{99u, 99u, 99u};
+    CHECK(BlackwallXMemVirtualAllocStats(&before) == XGR_S_OK);
+    CHECK(before.Reserved == 0u);
+    CHECK(BlackwallXMemVirtualAllocStats(nullptr) == XGR_E_POINTER);
+
+    const fs::path failure_dir =
+        fs::temp_directory_path() /
+        ("blackwall_test_xmem_alloc_failure_" + std::to_string(CurrentProcessId()));
+    const fs::path capture_path =
+        fs::temp_directory_path() /
+        ("blackwall_test_xmem_alloc_failure_stderr_" + std::to_string(CurrentProcessId()) +
+         ".txt");
+    std::error_code failure_ec;
+    fs::remove_all(failure_dir, failure_ec);
+    fs::create_directories(failure_dir, failure_ec);
+    CHECK(fs::exists(failure_dir));
+    const fs::path saved_cwd = fs::current_path();
+    fs::current_path(failure_dir);
+
+    uint32_t first_error = 0;
+    uint32_t second_error = 0;
+    std::string fail_log;
+    {
+      StderrCapture capture(capture_path.string().c_str());
+
+      // An unaligned, non-null commit address the host refuses: the general
+      // path fails once.
+      CHECK(XMemVirtualAlloc(reinterpret_cast<void *>(1), 0x1000, 0x1000, 0, 0x04) == nullptr);
+      XMEM_VIRTUAL_ALLOC_STATS after_first{};
+      CHECK(BlackwallXMemVirtualAllocStats(&after_first) == XGR_S_OK);
+      CHECK(after_first.Failures == before.Failures + 1u);
+      first_error = after_first.LastHostError;
+      CHECK(first_error != 0u);
+
+      // A 2 MiB page reservation past any host range: the aligned retry path
+      // fails once more, so the counter moves exactly once for this call too.
+      CHECK(XMemVirtualAlloc(nullptr, static_cast<size_t>(1) << 62,
+                             0x20000000u | 0x3000u, 1, 0x04) == nullptr);
+      XMEM_VIRTUAL_ALLOC_STATS after_second{};
+      CHECK(BlackwallXMemVirtualAllocStats(&after_second) == XGR_S_OK);
+      CHECK(after_second.Failures == before.Failures + 2u);
+      second_error = after_second.LastHostError;
+      CHECK(second_error != 0u);
+      fail_log = capture.Text();
+    }
+
+    // Both stderr lines printed and no file appeared in the test working
+    // directory.
+    CHECK(fail_log.find("XMemVirtualAlloc FAIL addr=") != std::string::npos);
+    CHECK(fail_log.find("XMemVirtualAlloc FAIL(aligned)") != std::string::npos);
+    size_t working_entries = 0;
+    for (const auto &entry : fs::directory_iterator(failure_dir)) {
+      (void)entry;
+      ++working_entries;
+    }
+    CHECK(working_entries == 0u);
+    CHECK(!fs::exists(failure_dir / "XMemVirtualAlloc_null.log"));
+
+    fs::current_path(saved_cwd);
+    fs::remove_all(failure_dir, failure_ec);
+    fs::remove(capture_path, failure_ec);
+  }
+#endif
+
   // 8. XThread
   CHECK(XThreadIsTimeSensitive() == false);
   CHECK(XThreadSetTimeSensitive(true) == XGR_S_OK);
