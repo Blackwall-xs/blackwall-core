@@ -398,10 +398,10 @@ int main() {
         SX_CHECK(global_flat.ok);
         SX_CHECK(Validate(global_flat.dxbc, "compute shader over the flat address space",
                           dxil_available));
-        // The global memory buffer is one raw SRV (the loads) and one raw UAV
-        // (the store and the atomic) at register 0, exactly as a `global_*`
-        // access names them.
-        SX_CHECK(binding_count(global_flat) == 2u);
+        // The global memory buffer is one raw UAV at register 0: the loads,
+        // the store and the atomic name the same resource, because a load has
+        // to observe what the store and the atomic wrote (issue #572).
+        SX_CHECK(binding_count(global_flat) == 1u);
 
         // The same instructions through the shared-memory aperture: no resource
         // at all, and a module of its own (the addresses are the group's block).
