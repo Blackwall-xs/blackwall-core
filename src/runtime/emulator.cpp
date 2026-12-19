@@ -27,6 +27,7 @@
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
 #include "blackwall/runtime/spare_heap_trim.h"
+#include "blackwall/runtime/child_run_state.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
@@ -1058,6 +1059,34 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
 
     StageTimer spawn_stage(&last_boot_report_, "spawn");
+    // Issue #747: the child-process run-state page. The parent creates one
+    // named page per child boot and publishes its name in the child
+    // environment for the spawn only. When the page cannot be created the
+    // child path is the one it was before: no page, no name, no watcher.
+    runtime::ChildRunStatePage child_run_state_page;
+    const bool child_run_state_created = child_run_state_page.Create();
+    struct ChildRunStateEnvGuard {
+        bool armed = false;
+        bool had_value = false;
+        std::string saved;
+        ~ChildRunStateEnvGuard() {
+            if (!armed) return;
+            if (had_value) {
+                SetEnvironmentVariableA(runtime::kChildRunStateSwitchName, saved.c_str());
+                _putenv_s(runtime::kChildRunStateSwitchName, saved.c_str());
+            } else {
+                SetEnvironmentVariableA(runtime::kChildRunStateSwitchName, nullptr);
+                _putenv_s(runtime::kChildRunStateSwitchName, "");
+            }
+        }
+    } child_run_state_env_guard;
+    if (child_run_state_created) {
+        const char* previous = std::getenv(runtime::kChildRunStateSwitchName);
+        child_run_state_env_guard.had_value = previous != nullptr;
+        child_run_state_env_guard.saved = previous != nullptr ? previous : "";
+        set_env(runtime::kChildRunStateSwitchName, child_run_state_page.name().c_str());
+        child_run_state_env_guard.armed = true;
+    }
     STARTUPINFOA si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
@@ -1085,16 +1114,96 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     }
 
     StageTimer wait_stage(&last_boot_report_, "wait");
+    // Issue #747: the frame-stall watchdog covers the child boot too. With
+    // BLACKWALL_FRAME_STALL_MS unset (default 0) no thread starts, and with no
+    // page created the child path is the one it was before.
+    const runtime::FrameStallConfig child_frame_stall_config =
+        runtime::FrameStallConfigFromEnvironment();
+    runtime::FrameStallWatchdog child_frame_stall_watchdog(child_frame_stall_config);
+    std::atomic<bool> child_frame_stall_stop{false};
+    std::thread child_frame_stall_thread;
+    struct ChildFrameStallThreadGuard {
+        std::atomic<bool>* stop;
+        std::thread* thread;
+        ~ChildFrameStallThreadGuard() {
+            if (stop != nullptr) stop->store(true, std::memory_order_release);
+            if (thread != nullptr && thread->joinable()) thread->join();
+        }
+    } child_frame_stall_thread_guard{&child_frame_stall_stop, &child_frame_stall_thread};
+    (void)child_frame_stall_thread_guard;
+    if (child_frame_stall_config.Enabled() && child_run_state_created) {
+        // The watchdog polls the frame count the child publishes on its page.
+        // An absent page reads zero; the baseline is taken before the child
+        // can have presented.
+        child_frame_stall_watchdog.SetPresentCounter(
+            [&child_run_state_page]() { return child_run_state_page.Read().frames_presented; });
+        child_frame_stall_watchdog.SetExitHook([&]() {
+            const runtime::ChildRunStateSnapshot snapshot = child_run_state_page.Read();
+            if (snapshot.present) {
+                last_boot_report_.frames.presented = snapshot.frames_presented;
+                last_boot_report_.frames.refused = snapshot.frames_refused;
+            }
+            last_boot_report_.exit_class = runtime::BootExitClass::Stall;
+            if (boot_report_guard.wanted) {
+                runtime::DisarmBootReportForFault();
+                last_boot_report_status_ = runtime::WriteBootReportJson(
+                    boot_report_guard.path, last_boot_report_);
+            }
+            publish_evidence_exit_class(kRunEvidenceExitStall);
+            // Issue #759: the watchdog's controlled exit is a clean exit for
+            // the marker, so it deletes it, matching the in-process hook.
+            unclean_end_guard.Clear("stall exit");
+            std::cout.flush();
+            std::cerr.flush();
+            // Stop the stalled child with the parent so it does not linger
+            // past the stall exit.
+            TerminateProcess(pi.hProcess, 1);
+        });
+        child_frame_stall_watchdog.Start();
+        child_frame_stall_thread = std::thread([&]() {
+            const uint32_t poll_ms = child_frame_stall_config.poll_ms;
+            while (!child_frame_stall_stop.load(std::memory_order_acquire)) {
+                if (child_frame_stall_watchdog.Poll() ==
+                    runtime::FrameStallWatchdog::Step::Exited) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(poll_ms));
+            }
+        });
+        std::cout << "[Blackwall][frame-stall] armed threshold_ms="
+                  << child_frame_stall_config.stall_ms
+                  << " grace_ms=" << child_frame_stall_config.grace_ms
+                  << " poll_ms=" << child_frame_stall_config.poll_ms << " child=yes report="
+                  << (child_frame_stall_config.report_path.empty() ? "stderr" : "stderr+file")
+                  << std::endl;
+    }
     const bool timed_out = WaitForSingleObject(pi.hProcess, 60000) == WAIT_TIMEOUT;
     if (timed_out) {
         TerminateProcess(pi.hProcess, 1);
         WaitForSingleObject(pi.hProcess, 5000);
     }
+    // Stop the watchdog before the page is read and the report is written, so
+    // a stalled window during teardown cannot race the report write.
+    child_frame_stall_stop.store(true, std::memory_order_release);
+    if (child_frame_stall_thread.joinable()) child_frame_stall_thread.join();
     DWORD exit_code = 1;
     GetExitCodeProcess(pi.hProcess, &exit_code);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     wait_stage.Stop();
+    // Issue #747: the frame counts the child published on its run-state page.
+    // A page the child never marked ready is reported absent and the frames
+    // stay zero as before, never read as a measured zero.
+    const runtime::ChildRunStateSnapshot child_run_state = child_run_state_page.Read();
+    if (child_run_state.present) {
+        last_boot_report_.frames.presented = child_run_state.frames_presented;
+        last_boot_report_.frames.refused = child_run_state.frames_refused;
+        std::cout << "[Blackwall][child-run-state] present=yes frames_presented="
+                  << child_run_state.frames_presented
+                  << " frames_refused=" << child_run_state.frames_refused << std::endl;
+    } else if (child_run_state_created) {
+        std::cout << "[Blackwall][child-run-state] present=no" << std::endl;
+    }
 
     if (timed_out) {
         last_boot_report_.exit_class = runtime::BootExitClass::Timeout;

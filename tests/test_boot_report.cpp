@@ -28,6 +28,7 @@
 #include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/diagnose_report.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/safe_mode.h"
@@ -769,6 +770,150 @@ void TestFrameStallWatchdogThroughRunner() {
     std::remove(log_path.c_str());
 }
 
+void TestChildRunStatePageThroughRunner() {
+    // Issue #747: the child-process run-state page. A child that presents three
+    // frames reports frames.presented equal to three; a child that loaded the
+    // shim and presented nothing reports a ready page with zero frames; a child
+    // that stops presenting past the armed stall window exits 86 with a stall
+    // boot report and diagnose classifies the run as a stall.
+    const std::string log_path = TempPath("blackwall_boot_report_child_run_state.log");
+    const std::string report_path = TempPath("blackwall_boot_report_child_run_state.json");
+
+    std::remove(report_path.c_str());
+    _putenv_s("BLACKWALL_MAX_FRAMES", "3");
+    const ProcessResult three = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path},
+        log_path);
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    SX_REQUIRE(three.started);
+    if (three.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] child three-frame output:\n%s\n",
+                     three.output.c_str());
+    }
+    SX_REQUIRE(three.exit_code == 0);
+    SX_REQUIRE(Contains(three.output, "[Blackwall][child-run-state] present=yes"));
+    SX_REQUIRE(Contains(three.output, "frames_presented=3"));
+    BootReport three_report;
+    std::string error;
+    const std::string three_text = ReadText(report_path);
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(three_text, &three_report, &error));
+    SX_REQUIRE(three_report.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(three_report.frames.presented == 3);
+    SX_REQUIRE(three_report.frames.refused == 0);
+    SX_REQUIRE(!Contains(three_text, "default_boot_probe"));
+    std::remove(report_path.c_str());
+
+    // A child that created a device and presented nothing is a measured zero.
+    std::remove(report_path.c_str());
+    const ProcessResult silent = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("silent_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path},
+        log_path);
+    SX_REQUIRE(silent.started);
+    SX_REQUIRE(silent.exit_code == 0);
+    SX_REQUIRE(Contains(silent.output, "[Blackwall][child-run-state] present=yes"));
+    SX_REQUIRE(Contains(silent.output, "frames_presented=0"));
+    BootReport silent_report;
+    const std::string silent_text = ReadText(report_path);
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(silent_text, &silent_report, &error));
+    SX_REQUIRE(silent_report.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(silent_report.frames.presented == 0);
+    std::remove(report_path.c_str());
+
+    // A child that stops presenting past the armed stall window exits 86.
+    // Issue #759: the watchdog's controlled exit is a clean exit for the
+    // unclean-end marker in child mode too, so a stale marker is read and the
+    // marker this run writes is deleted by the child stall exit hook.
+    const std::string unclean_dir =
+        (std::filesystem::temp_directory_path() / "blackwall_boot_report_child_unclean_dir")
+            .string();
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(unclean_dir, ec);
+        std::filesystem::create_directories(unclean_dir, ec);
+        SX_REQUIRE(!ec);
+    }
+    const std::string marker_path =
+        (std::filesystem::path(unclean_dir) / blackwall::runtime::kUncleanEndMarkerFileName)
+            .string();
+    {
+        std::ofstream out(marker_path, std::ios::binary | std::ios::trunc);
+        SX_REQUIRE(out.is_open());
+        out << "schema=blackwall.unclean-end/1\n"
+            << "boot_id=0x0011223344556677\n"
+            << "started_unix_ms=1797654000123\n"
+            << "safe_mode=0\n";
+        SX_REQUIRE(out.good());
+    }
+    SX_REQUIRE(std::filesystem::exists(marker_path));
+    const std::string stall_path = TempPath("blackwall_frame_stall_child_report.txt");
+    std::remove(report_path.c_str());
+    std::remove(stall_path.c_str());
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", unclean_dir.c_str());
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "1000");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "0");
+    _putenv_s("BLACKWALL_FRAME_STALL_REPORT", stall_path.c_str());
+    const ProcessResult stalled = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("stall_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path},
+        log_path);
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_REPORT", "");
+    SX_REQUIRE(stalled.started);
+    SX_REQUIRE(stalled.exit_code ==
+               static_cast<unsigned long>(blackwall::runtime::kFrameStallExitCode));
+    // The stall exit terminates the child and releases the package drive
+    // mapping; no stale mapping and no unclean-end marker may remain.
+    SX_REQUIRE(stalled.leaked_letters.empty());
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][unclean-end] previous run ended abnormally"));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] armed"));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] FRAME STALL"));
+    const std::string stall_text = ReadText(stall_path);
+    SX_REQUIRE(Contains(stall_text, "[Blackwall][frame-stall] FRAME STALL"));
+    SX_REQUIRE(Contains(stall_text, "[Blackwall][frame-stall] end"));
+    std::remove(stall_path.c_str());
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(unclean_dir, ec);
+    }
+    BootReport stalled_report;
+    const std::string stalled_text = ReadText(report_path);
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(stalled_text, &stalled_report, &error));
+    SX_REQUIRE(stalled_report.exit_class == BootExitClass::Stall);
+    SX_REQUIRE(stalled_report.frames.presented <= 1);
+    SX_REQUIRE(stalled_report.unclean_end.marker_found);
+
+    // diagnose classifies the observed stall exit as a stall while the switch
+    // is armed.
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "1000");
+    blackwall::diagnose::DiagnoseOptions options;
+    options.package = "synthetic";
+    blackwall::diagnose::BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(stalled.exit_code);
+    outcome.wall_ms = 1500;
+    outcome.log_path = "boot.log";
+    const blackwall::diagnose::ArtifactSummary artifacts;
+    const blackwall::diagnose::DiagnoseReport diagnosed =
+        blackwall::diagnose::BuildDiagnoseReport(stalled.output, options, outcome, artifacts);
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+    SX_REQUIRE(diagnosed.boot_exit_class == "stall");
+    bool saw_stall = false;
+    for (const auto& finding : diagnosed.findings) {
+        if (finding.kind == "stall") saw_stall = true;
+    }
+    SX_REQUIRE(saw_stall);
+    std::remove(report_path.c_str());
+    std::remove(log_path.c_str());
+}
+
 void TestUncleanEndMarkerThroughRunner() {
     // Issue #759: a forced end leaves one marker; the next boot reports it once
     // in the boot report, arms one safe-mode retry, and clears it at its own
@@ -1075,6 +1220,11 @@ void TestFaultedSyntheticGuestThroughRunner() {
     SX_REQUIRE(child_report.exit_class == BootExitClass::GuestFault);
     SX_REQUIRE(child_report.fault_class == "access-violation");
     SX_REQUIRE(child_report.fault == "guest access-violation (0xC0000005)");
+    // Issue #747: this child never loads the shim, so the run-state page is
+    // reported absent and the frames stay zero rather than a measured zero.
+    SX_REQUIRE(Contains(child.output, "[Blackwall][child-run-state] present=no"));
+    SX_REQUIRE(child_report.frames.presented == 0);
+    SX_REQUIRE(child_report.frames.refused == 0);
     SX_REQUIRE(!Contains(child_text, "fault_probe"));
     SX_REQUIRE(!Contains(child_text, "140000000"));
     SX_REQUIRE(!Contains(child_text, "0x14"));
@@ -1470,6 +1620,7 @@ int main() {
     TestBootErrorReportCarriesRequestedSwitches();
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();
+    TestChildRunStatePageThroughRunner();
     TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
     TestBootPlanInProcess();
