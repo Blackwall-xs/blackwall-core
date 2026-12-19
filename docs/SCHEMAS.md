@@ -204,7 +204,7 @@ is skipped, and at most 16 entries are kept.
 | `blackwall.playability.verdict/1` | `blackwall_playability_verify --json <path>` | [`include/blackwall/bench/playability.h`](../include/blackwall/bench/playability.h) |
 | `blackwall.input-evidence/1` | `BLACKWALL_INPUT_EVIDENCE=<path>` | [`include/blackwall/input/input_evidence.h`](../include/blackwall/input/input_evidence.h) |
 | `blackwall.save-evidence/1` | `BLACKWALL_SAVE_EVIDENCE_OUT=<path>` | [`include/blackwall/runtime/save_evidence.h`](../include/blackwall/runtime/save_evidence.h) |
-| `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness` | [`docs/AV_SYNC.md`](AV_SYNC.md) |
+| `blackwall.av-sync.evidence/1` | `AudioVideoSyncHarness`; folded into the live record from `BLACKWALL_AUDIO_EVIDENCE=<path>` | [`docs/AV_SYNC.md`](AV_SYNC.md) |
 | `blackwall.bench.title/1` | Stage 4 benchmark harness | [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 | `blackwall.frame-log` | `BLACKWALL_FRAME_LOG=1` | [`docs/FRAME_LOG.md`](FRAME_LOG.md) |
 | `blackwall.warm-cache-coverage/1` | `prepare-shaders --coverage-json <path>` | [`docs/WARM_CACHE.md`](WARM_CACHE.md) |

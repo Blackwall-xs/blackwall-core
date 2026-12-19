@@ -97,6 +97,13 @@ void OnDeviceLostDebugMessage(const char* message, uint32_t thread_id,
                               void* /*user*/) {
     namespace rt = blackwall::runtime;
     g_device_lost_observed.store(true, std::memory_order_release);
+    // Issue #744: record the first device loss and its fault line process-wide,
+    // so the run evidence session in whichever module finishes writes it. Inert
+    // while the evidence writer is unset.
+    char fault_line[160];
+    std::snprintf(fault_line, sizeof(fault_line), "device lost trap: %s",
+                  message ? message : "");
+    NoteRunEvidenceDeviceLost(fault_line);
     char header[256];
     const int header_len =
         std::snprintf(header, sizeof(header),
@@ -403,6 +410,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // environment must not leak into this run's record, and a child guest
         // process inherits the empty value.
         set_env(kRunEvidenceExitClassSwitchName, "");
+        // Issue #744: clear the process-wide device-lost flag and fault line
+        // for this boot before the trap is installed or the guest starts. With
+        // the writer unset the page is never mapped.
+        ResetRunEvidenceDeviceLost();
     }
 
     // M141: load the optional per-title profile (CLI --profile path, else the

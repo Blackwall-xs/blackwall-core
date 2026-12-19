@@ -948,7 +948,15 @@ int main(int argc, char** argv) {
         if (blackwall::RunEvidenceSession* session =
                 blackwall::RunEvidenceSession::FromEnvironment()) {
             if (session->observed()) {
-                session->Finish(blackwall::RunEvidenceExitClassForBootStatus(st));
+                // Issue #744: pass the device-lost state and the fault line the
+                // boot observed into Finish, so a live record states them.
+                const blackwall::runtime::BootReport& boot_report = emu.LastBootReport();
+                std::string fault_line = boot_report.fault;
+                if (fault_line.empty() && boot_report.device_lost) {
+                    fault_line = "device lost: " + boot_report.device_lost_reason;
+                }
+                session->Finish(blackwall::RunEvidenceExitClassForBootStatus(st),
+                                boot_report.device_lost, fault_line);
             }
         }
         if (!st.ok()) {
