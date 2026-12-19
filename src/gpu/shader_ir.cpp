@@ -696,6 +696,18 @@ Status InspectShaderContainer(const std::vector<uint8_t>& bytecode, ShaderModule
             } else if ((fourcc == "OSGN" || fourcc == "OSG1") &&
                        data_off + 4 <= bytecode.size() && chunk_size >= 4) {
                 out_info.output_param_count = ReadU32(bytecode.data() + data_off);
+            } else if (fourcc == "PSV0") {
+                // Issue #565: the runtime info block begins after its own size
+                // word, and the declared wave lane range is the two dwords at
+                // offsets 16 and 20 of that block. A module with no wave
+                // operation leaves them 0 and UINT32_MAX, the unconstrained
+                // range the DXIL metadata omits for it.
+                if (chunk_size >= 28u && data_off + 28ull <= bytecode.size()) {
+                    out_info.wave_lane_count_min =
+                        ReadU32(bytecode.data() + data_off + 4u + 16u);
+                    out_info.wave_lane_count_max =
+                        ReadU32(bytecode.data() + data_off + 4u + 20u);
+                }
             } else if (fourcc == "RDAT") {
                 out_info.has_raytracing_exports = true;
                 if (out_info.stage == ShaderStage::Unknown) {

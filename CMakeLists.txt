@@ -2168,6 +2168,12 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+# Issue #565: the WARP software adapter compiles a wave-free lifted compute
+# container (CreateComputePipelineState, debug layer clean and dxil.dll
+# validated) and refuses a module that declares 32-lane waves on a 4-lane
+# adapter with the diagnosed message.
+blackwall_add_test(test_warp_shader_compile tests/test_warp_shader_compile.cpp)
+blackwall_enable_warnings(test_warp_shader_compile)
 # Issue #857: device-free unit test for the conformance findings baseline,
 # triage and the checked-in finding fixtures. Needs no adapter and no dxil.dll.
 blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
@@ -2244,6 +2250,7 @@ set_tests_properties(
     test_f70_validation_matrix
     test_f70_torture_harness
     test_rdna2_gpu_conformance
+    test_warp_shader_compile
     test_d3d12_pipeline_library
     test_d3d12_xs_linkage
     test_golden_frame_corpus

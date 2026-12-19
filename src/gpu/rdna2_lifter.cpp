@@ -12436,8 +12436,11 @@ Status LiftRdna2ToDxil(
     // translator's own bookkeeping can name a use the optimizer folded away,
     // and a declared flag with no remaining `dx.op.wave*` call is refused
     // ("Flags declared=524288, actual=0"), so the answer comes off the module
-    // (i351).
-    if (mod.UsesWaveOps()) {
+    // (i351). The same answer decides whether the module declares a wave
+    // size (issue #565): only a module whose own wave operations depend on
+    // the width asks the host to run it at a fixed width.
+    const bool module_wave_ops = mod.UsesWaveOps();
+    if (module_wave_ops) {
         shader_flags |= (1ull << 19);  // WAVE_OPS (524288)
     }
     if (module_int64) {
@@ -12506,9 +12509,21 @@ Status LiftRdna2ToDxil(
             md_i32(host_threads[1]),
             md_i32(host_threads[2]),
         }));
-        // Tag 11: wave size (only for compute shaders per DXIL spec)
-        prop_entries.push_back(md_i32(11));
-        prop_entries.push_back(mod.MdNode({md_i32(host_wave)}));
+        // Tag 11: wave size (only for compute shaders per DXIL spec). It is
+        // the width the module asks the host to run it at, and it is written
+        // only when the module's own `dx.op.wave*` operations depend on that
+        // width. A module with none answers the same at any wave width, so it
+        // declares no width (the tag is absent, the PSV0 range stays
+        // 0..UINT32_MAX) the way a dxc module without a wave-size attribute
+        // does. Issue #565: a host whose wave lane range does not contain 32
+        // (WARP reports 4..4) refuses a module that demands 32 at
+        // CreateComputeShader with "Shader wants wave lane count of 32 but
+        // maximum wave lane count for device is 4", so a needless
+        // requirement kept every lifted container off the software adapter.
+        if (module_wave_ops) {
+            prop_entries.push_back(md_i32(11));
+            prop_entries.push_back(mod.MdNode({md_i32(host_wave)}));
+        }
     }
     if (is_hull) {
         // Tag 3: hull state - the patch constant function, the control point
@@ -12816,7 +12831,10 @@ Status LiftRdna2ToDxil(
     // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
     if (program.stage == HwStage::Cs) {
         psv_info.threads = host_threads;
-        psv_info.wave_size = host_wave;
+        // The runtime info states the same wave range the entry metadata does
+        // (issue #565): only a module whose wave operations need a width
+        // declares one, and a wave-free module leaves the range open.
+        if (module_wave_ops) psv_info.wave_size = host_wave;
     }
     if (is_mesh) {
         psv_info.threads = program.threads;

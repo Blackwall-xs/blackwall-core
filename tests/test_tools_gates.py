@@ -1755,8 +1755,25 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             (warp["vendor"], warp["device_family_class"], warp["driver_version_class"]),
             ("0x1414", "warp", "10.0"),
         )
+        # Issue #565: the wave-free lifted modules pass on WARP, the f64 case
+        # reports the same finding the discrete adapter does and the six
+        # wave-using cases skip on the host wave range.
+        warp_outcomes = {case["case"]: case["outcome"] for case in warp["cases"]}
         self.assertEqual(
-            sorted({case["outcome"] for case in warp["cases"]}), ["skip"]
+            warp_outcomes,
+            {
+                "alu_i32": "pass",
+                "alu_f32_exact": "pass",
+                "i64_alu": "pass",
+                "trig_preop_f64": "finding",
+                "lds_atomics": "skip",
+                "global_atomic": "skip",
+                "quad_swizzle": "skip",
+                "crosslane_bpermute": "skip",
+                "wave_reduce_u32": "skip",
+                "cfg_divergence": "skip",
+                "descriptor_table": "skip",
+            },
         )
 
 

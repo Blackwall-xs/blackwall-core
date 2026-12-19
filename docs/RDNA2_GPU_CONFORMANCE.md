@@ -95,11 +95,25 @@ The mismatch shapes suggest lifter-side lowering gaps for several of them
 rather than driver miscompiles. The attribution is open work; the runner's job
 is to make the mismatches visible and reproducible per adapter.
 
-**WARP refusal:** on this host WARP refuses every lifted container at
-`CreateComputePipelineState` with `0x80070057` while the same containers pass
-`dxil.dll` and execute on the discrete adapter. Each refusal is logged as a
-clean skip with the HRESULT. The cause is open; the refused containers are the
-starting point.
+**WARP software adapter:** on this host WARP reports a 4..4 wave lane range
+(`D3D12_OPTIONS1`) and used to refuse every lifted container at
+`CreateComputePipelineState` with `0x80070057`. The debug layer named the
+cause: "ID3D12Device::CreateComputeShader: Shader wants wave lane count of 32
+but maximum wave lane count for device is 4. To check for support, check
+device caps via the CheckFeatureSupport() API". The lifter wrote a required
+wave width of 32 (DXIL entry metadata tag 11 and the PSV0 wave range) into
+every compute module, including modules with no `dx.op.wave*` call whose
+answer does not depend on the wave width. Issue #565 aligns the declaration
+with the module's own needs: a wave-free module declares no width (the PSV0
+range 0..UINT32_MAX) and WARP compiles and runs it, so `alu_i32`,
+`alu_f32_exact` and `i64_alu` pass on WARP and `trig_preop_f64` reports the
+same finding as the discrete adapter (identical expected and actual dwords). A
+module that uses wave operations keeps declaring 32..32; the runner's
+capability check skips a case whose declared range the adapter cannot meet and
+names both ranges, so the six wave-using cases skip on WARP's 4-lane range
+with "the module declares a required wave of 32..32 lanes, the adapter runs
+4..4". A pipeline refusal still carries the debug-layer text beside the
+HRESULT. The regression test is `test_warp_shader_compile`.
 
 **Descriptor-table case gating:** the live dispatch of `descriptor_table`
 faults the process inside this host's AMD driver (the same `amdxc64.dll` fault
@@ -126,10 +140,12 @@ member contract. The checked-in baseline,
 is the same document recorded from the development host: the discrete adapter
 class (vendor `0x1002`, `RDNA 2`, driver version class `32.0`: five passes,
 five findings and the `descriptor_table` skip) and the WARP class (vendor
-`0x1414`, `warp`, driver version class `10.0`, every case skipped). On this
-revision the recorded run still reports `trig_preop_f64` as a finding on the
-discrete adapter, so the baseline records that outcome; the lowering fix named
-in issue #574 is pinned separately by `test_rdna2_f64_softops`.
+`0x1414`, `warp`, driver version class `10.0`: three passes, the
+`trig_preop_f64` finding the discrete adapter also reports, and six skips on
+its 4-lane wave range). On this revision the recorded run still reports
+`trig_preop_f64` as a finding on both adapters, so the baseline records that
+outcome; the lowering fix named in issue #574 is pinned separately by
+`test_rdna2_f64_softops`.
 
 Triage mode is off by default. With `BLACKWALL_CONFORMANCE_TRIAGE=1` the run
 compares its recorded outcomes with the baseline, per adapter class:
