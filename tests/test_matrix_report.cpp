@@ -32,6 +32,7 @@ using blackwall::matrix::MatrixDiff;
 using blackwall::matrix::MatrixOptions;
 using blackwall::matrix::MatrixRunResult;
 using blackwall::matrix::PlanMatrixConfigs;
+using blackwall::matrix::RunMatrixCommand;
 using blackwall::matrix::SelectMatrixConfigs;
 
 using BootOutcome = BoundedBootOutcome;
@@ -210,6 +211,35 @@ void TestBootArgs() {
     const std::vector<std::string> skip_bink =
         BuildMatrixBootArgs(options, ConfigById(plan, "skip-bink"));
     SX_REQUIRE(skip_bink == baseline);
+
+    // Issue #769: safe mode, a title profile and a package drive are appended
+    // after the frame budget for every configuration; unset flags append nothing.
+    MatrixOptions flagged;
+    flagged.package = "bundle";
+    flagged.frames = 7;
+    flagged.safe_mode = true;
+    flagged.profile_path = "profiles/demo.json";
+    flagged.package_drive = "H";
+    const std::vector<std::string> flagged_baseline =
+        BuildMatrixBootArgs(flagged, ConfigById(plan, "baseline"));
+    SX_REQUIRE(flagged_baseline.size() == 16);
+    SX_REQUIRE(flagged_baseline[9] == "--frames");
+    SX_REQUIRE(flagged_baseline[10] == "7");
+    SX_REQUIRE(flagged_baseline[11] == "--safe-mode");
+    SX_REQUIRE(flagged_baseline[12] == "--profile");
+    SX_REQUIRE(flagged_baseline[13] == "profiles/demo.json");
+    SX_REQUIRE(flagged_baseline[14] == "--package-drive");
+    SX_REQUIRE(flagged_baseline[15] == "H");
+    const std::vector<std::string> flagged_warp =
+        BuildMatrixBootArgs(flagged, ConfigById(plan, "warp"));
+    SX_REQUIRE(flagged_warp[4] == "--warp");
+    SX_REQUIRE(flagged_warp.size() == flagged_baseline.size());
+    for (size_t i = 11; i < flagged_baseline.size(); ++i) {
+        SX_REQUIRE(flagged_warp[i] == flagged_baseline[i]);
+    }
+    const std::vector<std::string> flagged_env =
+        BuildMatrixBootArgs(flagged, ConfigById(plan, "skip-bink"));
+    SX_REQUIRE(flagged_env == flagged_baseline);
 }
 
 void TestResultFromRecordedLogs() {
@@ -518,6 +548,66 @@ void TestFormatJsonAndText() {
                          "xaudio2-silent, gpu-skip-dispatch") != std::string::npos);
     SX_REQUIRE(text.find("Toggles that change frames rendered only: progress-only (1 -> 4)") !=
                std::string::npos);
+
+    // Issue #769: the resolved launch flags are carried in the JSON and the
+    // text header, with their defaults when no flag was given.
+    const Json* boot_flags = document.Find("boot_flags");
+    SX_REQUIRE(boot_flags != nullptr && boot_flags->type == Json::Type::kObject);
+    const Json* safe_mode = boot_flags->Find("safe_mode");
+    SX_REQUIRE(safe_mode != nullptr && safe_mode->type == Json::Type::kBool);
+    SX_REQUIRE(!safe_mode->boolean);
+    SX_REQUIRE(TextField(*boot_flags, "profile").empty());
+    SX_REQUIRE(TextField(*boot_flags, "package_drive").empty());
+    SX_REQUIRE(NumberField(*boot_flags, "frames") == 2.0);
+    SX_REQUIRE(text.find("boot flags: safe mode no, profile -, package drive -, frames 2") !=
+               std::string::npos);
+
+    MatrixOptions flagged;
+    flagged.package = "bundle";
+    flagged.timeout_seconds = 45;
+    flagged.sample_interval_ms = 500;
+    flagged.frames = 2;
+    flagged.safe_mode = true;
+    flagged.profile_path = "profiles/demo.json";
+    flagged.package_drive = "H";
+    const std::string flagged_json = FormatMatrixJson(flagged, results, diffs);
+    Json flagged_document;
+    SX_REQUIRE(Json::Parse(flagged_json, &flagged_document, &error));
+    const Json* flagged_flags = flagged_document.Find("boot_flags");
+    SX_REQUIRE(flagged_flags != nullptr && flagged_flags->type == Json::Type::kObject);
+    const Json* flagged_safe = flagged_flags->Find("safe_mode");
+    SX_REQUIRE(flagged_safe != nullptr && flagged_safe->type == Json::Type::kBool);
+    SX_REQUIRE(flagged_safe->boolean);
+    SX_REQUIRE(TextField(*flagged_flags, "profile") == "profiles/demo.json");
+    SX_REQUIRE(TextField(*flagged_flags, "package_drive") == "H");
+    SX_REQUIRE(NumberField(*flagged_flags, "frames") == 2.0);
+    const std::string flagged_text = FormatMatrixText(flagged, results, diffs);
+    SX_REQUIRE(flagged_text.find("boot flags: safe mode yes, profile profiles/demo.json, "
+                                 "package drive H, frames 2") != std::string::npos);
+}
+
+int CallMatrixCommand(const std::vector<std::string>& args) {
+    std::vector<std::string> owned = args;
+    std::vector<char*> argv;
+    argv.reserve(owned.size());
+    for (std::string& arg : owned) argv.push_back(arg.data());
+    return RunMatrixCommand(static_cast<int>(argv.size()), argv.data());
+}
+
+// Issue #769: a malformed package drive or an empty or missing profile path is
+// a usage error (exit 2), never a boot.
+void TestMalformedLaunchFlagsAreUsageErrors() {
+    SX_REQUIRE(CallMatrixCommand({"blackwall", "matrix", "bundle", "--package-drive",
+                                  "HH"}) == 2);
+    SX_REQUIRE(CallMatrixCommand({"blackwall", "matrix", "bundle", "--package-drive",
+                                  "1"}) == 2);
+    SX_REQUIRE(CallMatrixCommand({"blackwall", "matrix", "bundle", "--package-drive",
+                                  ""}) == 2);
+    SX_REQUIRE(CallMatrixCommand({"blackwall", "matrix", "bundle", "--package-drive"}) == 2);
+    SX_REQUIRE(CallMatrixCommand({"blackwall", "matrix", "bundle", "--profile", ""}) == 2);
+    SX_REQUIRE(CallMatrixCommand({"blackwall", "matrix", "bundle", "--profile"}) == 2);
+    SX_REQUIRE(CallMatrixCommand({"blackwall", "matrix", "bundle", "--safe-mode",
+                                  "--package-drive", "HH"}) == 2);
 }
 
 }  // namespace
@@ -529,5 +619,6 @@ int main() {
     TestResultFromRecordedLogs();
     TestDiff();
     TestFormatJsonAndText();
+    TestMalformedLaunchFlagsAreUsageErrors();
     return 0;
 }
