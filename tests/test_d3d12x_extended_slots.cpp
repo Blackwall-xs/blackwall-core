@@ -2215,6 +2215,8 @@ void TestPrivateDataAcrossObjectKinds(Renderer& r) {
                heap != nullptr);
 
     CheckPrivateDataTrio(r.live.device, "device", false);
+    // Issue #844: the IDXGI device proxy keeps IDXGIObject's slot order.
+    CheckPrivateDataTrio(dxgi_device, "dxgi device", true);
     CheckPrivateDataTrio(r.live.list, "command list", false);
     CheckPrivateDataTrio(r.live.queue, "command queue", false);
     CheckPrivateDataTrio(r.live.allocator, "command allocator", false);
