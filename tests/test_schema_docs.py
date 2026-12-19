@@ -239,7 +239,7 @@ EMITTERS = (
             "src/gpu/warm_manifest.cpp",
             ("drawn_states", "covered_drawn_states", "uncovered_drawn_states",
              "absent_drawn_states", "corrupt_drawn_states", "missing_drawn_states",
-             "coverage_pct", "uncovered_hashes")),
+             "key_mismatch_drawn_states", "coverage_pct", "uncovered_hashes")),
     Emitter("memory_hotspots",
             ("literal", "src/core/memory_hotspots.cpp", "blackwall.memory_hotspots/1"),
             "src/core/memory_hotspots.cpp",
