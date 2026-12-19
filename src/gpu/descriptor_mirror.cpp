@@ -401,6 +401,8 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
         std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     slot_kind_ =
         std::make_unique<std::atomic<uint8_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
+    slot_second_chance_ =
+        std::make_unique<std::atomic<uint8_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     slot_fence_ =
         std::make_unique<std::atomic<uint64_t>[]>(host_slots_ == 0 ? 1u : host_slots_);
     // Issue #647: the pair side arrays exist only with twins on, indexed by the
@@ -423,6 +425,7 @@ DescriptorMirror::DescriptorMirror(uint32_t console_slots, uint32_t host_slots,
         slot_resource_[i].store(kNoKeptDescriptorResource, std::memory_order_relaxed);
         slot_kind_[i].store(static_cast<uint8_t>(DescriptorSlotKind::Unknown),
                             std::memory_order_relaxed);
+        slot_second_chance_[i].store(0, std::memory_order_relaxed);
         slot_fence_[i].store(0, std::memory_order_relaxed);
     }
 
@@ -488,6 +491,33 @@ void DescriptorMirror::NoteSlotTaken(const Shard& shard, uint32_t host_slot) {
     }
 }
 
+void DescriptorMirror::NoteSlotAskedAgain(uint32_t host_slot) noexcept {
+    if (host_slot >= host_slots_) return;
+    if ((slot_second_chance_[host_slot].load(std::memory_order_relaxed) &
+         kSecondChanceAskedAgain) != 0) {
+        return;
+    }
+    slot_second_chance_[host_slot].fetch_or(kSecondChanceAskedAgain, std::memory_order_acq_rel);
+}
+
+uint32_t DescriptorMirror::EvictSlotLocked(Shard& shard, uint32_t index,
+                                           uint32_t console_slot) {
+    const uint32_t host_slot = shard.first + index;
+    const uint8_t state = slot_second_chance_[host_slot].load(std::memory_order_acquire);
+    ReleaseLocked(shard, host_slot, true);
+    SetUsed(shard, index, true);
+    --shard.free_slots;
+    shard.cursor = index + 1u;
+    owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
+    NoteSlotTaken(shard, host_slot);
+    slot_second_chance_[host_slot].store(0, std::memory_order_release);
+    evictions_.fetch_add(1, std::memory_order_relaxed);
+    if ((state & kSecondChancePromoted) != 0) {
+        re_evictions_.fetch_add(1, std::memory_order_relaxed);
+    }
+    return host_slot;
+}
+
 uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot) {
     if (shard.count == 0) return kInvalidDescriptorSlot;
     // A free host slot first. The scan starts where the previous one stopped so
@@ -501,9 +531,16 @@ uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot) {
         --shard.free_slots;
         shard.cursor = index + 1u;
         owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
+        slot_second_chance_[host_slot].store(0, std::memory_order_release);
         NoteSlotTaken(shard, host_slot);
         return host_slot;
     }
+    // Issue #773: the first eviction pass gives every unpinned, recyclable
+    // candidate that was asked for again one second chance. Its asked-again
+    // mark is consumed, the promoted record is set, the shard cursor moves past
+    // it (the shard tail) and the scan continues. A candidate with no ask is
+    // evicted now; a pinned or still in-flight slot is skipped as before.
+    uint32_t promotions = 0;
     for (uint32_t step = 0; step < shard.count; ++step) {
         const uint32_t index = (start + step) % shard.count;
         if (!IsUsed(shard, index)) continue;
@@ -513,14 +550,32 @@ uint32_t DescriptorMirror::AllocateLocked(Shard& shard, uint32_t console_slot) {
             delayed_recycles_.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
-        ReleaseLocked(shard, host_slot, true);
-        SetUsed(shard, index, true);
-        --shard.free_slots;
-        shard.cursor = index + 1u;
-        owner_[host_slot].store(console_slot + 1u, std::memory_order_release);
-        NoteSlotTaken(shard, host_slot);
-        evictions_.fetch_add(1, std::memory_order_relaxed);
-        return host_slot;
+        if ((slot_second_chance_[host_slot].load(std::memory_order_acquire) &
+             kSecondChanceAskedAgain) != 0) {
+            slot_second_chance_[host_slot].fetch_and(
+                static_cast<uint8_t>(~kSecondChanceAskedAgain), std::memory_order_acq_rel);
+            slot_second_chance_[host_slot].fetch_or(kSecondChancePromoted,
+                                                    std::memory_order_acq_rel);
+            second_chance_promotions_.fetch_add(1, std::memory_order_relaxed);
+            ++promotions;
+            shard.cursor = index + 1u;
+            continue;
+        }
+        return EvictSlotLocked(shard, index, console_slot);
+    }
+    // Issue #773: every recyclable candidate spent its second chance in this
+    // pass, so a second pass over the shard with no intervening write finds
+    // their asked-again mark clear and evicts the first one it reaches, counted
+    // as a re-eviction. In-flight slots were counted once above, not again.
+    if (promotions != 0) {
+        for (uint32_t step = 0; step < shard.count; ++step) {
+            const uint32_t index = (start + step) % shard.count;
+            if (!IsUsed(shard, index)) continue;
+            const uint32_t host_slot = shard.first + index;
+            if (pins_[host_slot].load(std::memory_order_acquire) != 0) continue;
+            if (!IsSlotSafeToRecycle(host_slot)) continue;
+            return EvictSlotLocked(shard, index, console_slot);
+        }
     }
     exhaustions_.fetch_add(1, std::memory_order_relaxed);
     return kInvalidDescriptorSlot;
@@ -543,6 +598,9 @@ void DescriptorMirror::ReleaseLocked(Shard& shard, uint32_t host_slot, bool clea
                                     std::memory_order_release);
         kind_clears_.fetch_add(1, std::memory_order_relaxed);
     }
+    // Issue #773: a recycled host slot starts its new life with no second-chance
+    // state, so the next owner is evicted on its first pass unless re-asked.
+    slot_second_chance_[host_slot].store(0, std::memory_order_release);
     if (slot_fence_[host_slot].exchange(0, std::memory_order_acq_rel) != 0) {
         slots_retired_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -589,6 +647,9 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
     const uint32_t resident = mapping_[console_slot].load(std::memory_order_acquire);
     if (resident != 0) {
         const uint32_t read_slot = resident - 1u;
+        // Issue #773: a resident slot asked for again earns one second chance on
+        // the next eviction pass that reaches it.
+        NoteSlotAskedAgain(read_slot);
         target.host_slot = TwinOfHostSlot(read_slot);
         target.read_slot = read_slot;
         target.resident = true;
@@ -604,6 +665,7 @@ DescriptorMirror::WriteTarget DescriptorMirror::BeginWrite(uint32_t console_slot
         const uint32_t again = mapping_[console_slot].load(std::memory_order_acquire);
         if (again != 0) {
             const uint32_t read_slot = again - 1u;
+            NoteSlotAskedAgain(read_slot);
             target.host_slot = TwinOfHostSlot(read_slot);
             target.read_slot = read_slot;
             target.resident = true;
@@ -882,6 +944,8 @@ bool DescriptorMirror::EnsureWindow(uint32_t base, uint32_t count, uint32_t& hos
                 slot_kind_[host_slot].store(static_cast<uint8_t>(carried),
                                             std::memory_order_release);
             }
+            // Issue #773: a window occupant starts with no second-chance state.
+            slot_second_chance_[host_slot].store(0, std::memory_order_release);
             pins_[host_slot].fetch_add(1, std::memory_order_acq_rel);
             if (previous != host_slot + 1u) NoteSlotTaken(shard, host_slot);
         }
@@ -1119,6 +1183,9 @@ DescriptorMirrorStats DescriptorMirror::Stats() const {
     stats.writes = writes_.load(std::memory_order_relaxed);
     stats.marks = marks_.load(std::memory_order_relaxed);
     stats.evictions = evictions_.load(std::memory_order_relaxed);
+    stats.second_chance_promotions =
+        second_chance_promotions_.load(std::memory_order_relaxed);
+    stats.re_evictions = re_evictions_.load(std::memory_order_relaxed);
     stats.clears = clears_reported_.load(std::memory_order_relaxed);
     stats.pool_exhaustions = exhaustions_.load(std::memory_order_relaxed);
     stats.windows_pinned = windows_pinned_.load(std::memory_order_relaxed);
