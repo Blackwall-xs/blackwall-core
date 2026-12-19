@@ -658,6 +658,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // writes its document at run end; it changes no cached bytes and no
         // cache identity.
         {"BLACKWALL_SAVE_EVIDENCE_OUT", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #849: the second interrupt test point of the save journal,
+        // read at use; it changes no warm-cache identity or cached bytes.
+        {"BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_INTERRUPT_AFTER_STAGED_BLOBS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_QUOTA_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
