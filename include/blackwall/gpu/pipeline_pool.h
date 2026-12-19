@@ -85,6 +85,68 @@ inline constexpr std::string_view kPipelineBookFileName = "pipeline-book.jsonl";
 // digest and ".bin".
 inline constexpr std::string_view kPipelineShaderPrefix = "shader-";
 
+// Issue #753: the faulted-pipeline store. A key whose compile is contained as a
+// fault is remembered across runs in a small fixed-size list beside the warm
+// manifest, stamped with the warm cache identity digest (WarmCacheIdentity, in
+// warm_manifest.h). The list is loaded at pool construction and answered as bad,
+// so a later run refuses the key without a compile, and a changed identity drops
+// the list. The whole store is behind BLACKWALL_PIPELINE_FAULTED_LIST (exact
+// "1", off by default until measured).
+inline constexpr std::string_view kPipelineFaultedListEnvVar = "BLACKWALL_PIPELINE_FAULTED_LIST";
+inline constexpr std::string_view kPipelineFaultedListFileName = "pipeline-faulted.txt";
+inline constexpr uint32_t kMaxFaultedPipelineKeys = 256;
+
+// True only for the exact spelling "1"; anything else leaves the store off.
+bool PipelineFaultedListArmedFromValue(const char* value);
+
+struct PipelineFaultedListStats {
+    uint64_t loaded = 0;          // keys read from a valid list under the current identity
+    uint64_t skipped = 0;         // list files refused (torn, truncated, bad checksum, over-cap, other identity)
+    uint64_t written = 0;         // atomic replaces that succeeded
+    uint64_t evicted = 0;         // oldest keys dropped to make room at the cap
+    uint64_t write_failures = 0;  // atomic replaces that failed
+};
+
+// One faulted-pipeline list on disk: at most `cap` keys in insertion order,
+// oldest first, stamped with an identity digest, with a key count, a key byte
+// length and an FNV-1a checksum. Load refuses a file whose header, key count,
+// key length, checksum or identity does not hold, counting it as skipped and
+// loading nothing; Add appends a new key, evicts the oldest at the cap and
+// replaces the file atomically, counting the write. The store takes no lock of
+// its own: a caller sharing it across threads serialises its own access.
+class FaultedPipelineStore {
+public:
+    FaultedPipelineStore() = default;
+    FaultedPipelineStore(std::string path, uint64_t identity,
+                         uint32_t cap = kMaxFaultedPipelineKeys);
+
+    // Reads the file at path(). False when absent, refused or another identity;
+    // stats().loaded or stats().skipped records which. Replaces the in-memory
+    // list either way.
+    bool Load();
+    // Appends key when it is not already present (evicting the oldest at the
+    // cap) and writes the file atomically. False when there is no path, the key
+    // is already present or the write failed.
+    bool Add(uint64_t key);
+    // Writes the current list atomically.
+    bool Save();
+
+    bool Contains(uint64_t key) const;
+    std::vector<uint64_t> Keys() const;
+    PipelineFaultedListStats Stats() const noexcept { return stats_; }
+    const std::string& path() const noexcept { return path_; }
+    uint64_t identity() const noexcept { return identity_; }
+    uint32_t cap() const noexcept { return cap_; }
+    bool armed() const noexcept { return !path_.empty(); }
+
+private:
+    std::string path_;
+    uint64_t identity_ = 0;
+    uint32_t cap_ = kMaxFaultedPipelineKeys;
+    std::vector<uint64_t> keys_;
+    PipelineFaultedListStats stats_;
+};
+
 // ---------------------------------------------------------------------------
 // i378: the pool width the machine decides
 // ---------------------------------------------------------------------------
@@ -257,6 +319,10 @@ struct PipelinePoolStats {
     uint64_t build_micros = 0;  // total compile time on the workers
     uint64_t slow_marks = 0;
     uint64_t bad_marks = 0;
+    // Issue #753: the faulted-pipeline store counters (see FaultedPipelineStore).
+    uint64_t faulted_loaded = 0;
+    uint64_t faulted_skipped = 0;
+    uint64_t faulted_written = 0;
 };
 
 // One worker pool over pipeline compiles.
@@ -269,10 +335,19 @@ class PipelineWorkerPool {
 public:
     using Compile = std::function<Status()>;
 
+    // Issue #753: when BLACKWALL_PIPELINE_FAULTED_LIST is exact "1" and a cache
+    // directory is known (the faulted_directory argument when non-empty,
+    // otherwise the BLACKWALL_PIPELINE_BOOK directory), the pool loads
+    // pipeline-faulted.txt from that directory at construction, stamped with
+    // WarmCacheIdentity() unless faulted_identity is non-zero. Every loaded key
+    // joins the bad set before the first compile; every key that becomes bad
+    // afterwards is appended and the file replaced atomically.
     explicit PipelineWorkerPool(uint32_t workers = kDefaultPipelineWorkers,
                                 uint32_t wait_ms = kDefaultPipelineWaitMs,
                                 uint64_t slow_micros = kDefaultSlowPipelineMicros,
-                                uint32_t bad_strikes = kDefaultBadPipelineStrikes);
+                                uint32_t bad_strikes = kDefaultBadPipelineStrikes,
+                                const std::string& faulted_directory = std::string(),
+                                uint64_t faulted_identity = 0);
     ~PipelineWorkerPool();
 
     PipelineWorkerPool(const PipelineWorkerPool&) = delete;
@@ -308,10 +383,14 @@ public:
     std::vector<uint64_t> SlowKeys() const;
 
     // The journal survives the process, so a bad state stays bad on the next
-    // boot instead of stalling it a second time. `Load` replaces what the pool
-    // remembers; `Save` writes what it holds now.
+    // boot instead of stalling it a second time. `Load` adds the journal's
+    // records to what the pool already remembers (a faulted list loaded at
+    // construction survives it); `Save` writes what it holds now.
     bool SaveJournal(const std::string& path) const;
     bool LoadJournal(const std::string& path);
+
+    // Issue #753: the faulted-pipeline store counters for this pool.
+    PipelineFaultedListStats FaultedListStats() const;
 
     uint32_t wait_ms() const noexcept { return wait_ms_; }
 

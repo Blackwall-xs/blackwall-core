@@ -1,6 +1,10 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// std::getenv is the switch reader the rest of the tree uses; MSVC marks it
+// deprecated without this, which this file's warning policy turns into an error.
+#define _CRT_SECURE_NO_WARNINGS
+
 #include "blackwall/gpu/pipeline_pool.h"
 
 #include "blackwall/core/atomic_write.h"
@@ -15,6 +19,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <system_error>
@@ -24,6 +29,7 @@
 
 #include "blackwall/core/thread_placement.h"
 #include "blackwall/core/thread_priority.h"
+#include "blackwall/gpu/warm_manifest.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 
 #if defined(_WIN32)
@@ -100,6 +106,130 @@ std::string HexKey(uint64_t key) {
     return std::string(text);
 }
 
+// Issue #753: the faulted-pipeline list text helpers. A key is exactly sixteen
+// lower-case hex digits, and the checksum is the warm manifest's own 64-bit
+// FNV-1a digest over the body between the header and the checksum line.
+constexpr std::string_view kFaultedListHeader = "# Blackwall faulted pipeline list v1";
+constexpr std::string_view kFaultedListChecksumPrefix = "checksum ";
+
+bool ParseFaultedHex16(std::string_view text, uint64_t* out) {
+    if (text.size() != 16) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+        uint64_t digit = 0;
+        if (c >= '0' && c <= '9') {
+            digit = static_cast<uint64_t>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            digit = static_cast<uint64_t>(c - 'a' + 10);
+        } else {
+            return false;
+        }
+        value = (value << 4) | digit;
+    }
+    if (out != nullptr) *out = value;
+    return true;
+}
+
+bool ParseFaultedDecimal(std::string_view text, uint64_t* out) {
+    if (text.empty() || text.size() > 20) return false;
+    uint64_t value = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        const uint64_t digit = static_cast<uint64_t>(c - '0');
+        if (value > (std::numeric_limits<uint64_t>::max() - digit) / 10u) return false;
+        value = value * 10u + digit;
+    }
+    if (out != nullptr) *out = value;
+    return true;
+}
+
+// The largest file a list of `cap` keys can occupy, so an oversized or over-cap
+// file on disk is refused before it is parsed.
+size_t MaxFaultedListFileBytes(uint32_t cap) {
+    return 160u + static_cast<size_t>(cap) * 17u;
+}
+
+// The keys of a valid list text under `expected_identity`, or false when the
+// file is torn, truncated, over-cap, mis-checksummed or another identity.
+bool ParseFaultedListText(std::string_view text, uint64_t expected_identity, uint32_t cap,
+                          std::vector<uint64_t>* out) {
+    out->clear();
+    if (text.size() < kFaultedListHeader.size() + 2) return false;
+    if (text.compare(0, kFaultedListHeader.size(), kFaultedListHeader) != 0) return false;
+    if (text[kFaultedListHeader.size()] != '\n') return false;
+    if (text.back() != '\n') return false;
+    const size_t trailer_end = text.size() - 1;
+    const size_t trailer_at = text.rfind('\n', trailer_end - 1);
+    if (trailer_at == std::string_view::npos) return false;
+    const std::string_view trailer = text.substr(trailer_at + 1, trailer_end - trailer_at - 1);
+    if (trailer.size() != kFaultedListChecksumPrefix.size() + 16) return false;
+    if (trailer.compare(0, kFaultedListChecksumPrefix.size(), kFaultedListChecksumPrefix) != 0) {
+        return false;
+    }
+    uint64_t recorded = 0;
+    if (!ParseFaultedHex16(trailer.substr(kFaultedListChecksumPrefix.size()), &recorded)) {
+        return false;
+    }
+    const size_t body_start = kFaultedListHeader.size() + 1;
+    if (trailer_at < body_start) return false;
+    const std::string_view body = text.substr(body_start, trailer_at + 1 - body_start);
+    if (WarmManifestDigest64(body.data(), body.size()) != recorded) return false;
+
+    std::vector<std::string_view> lines;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        const size_t newline = body.find('\n', pos);
+        if (newline == std::string_view::npos) return false;
+        lines.push_back(body.substr(pos, newline - pos));
+        pos = newline + 1;
+    }
+    if (lines.size() < 2) return false;
+    constexpr std::string_view kIdentityPrefix = "identity ";
+    if (lines[0].size() != kIdentityPrefix.size() + 16 ||
+        lines[0].compare(0, kIdentityPrefix.size(), kIdentityPrefix) != 0) {
+        return false;
+    }
+    uint64_t identity = 0;
+    if (!ParseFaultedHex16(lines[0].substr(kIdentityPrefix.size()), &identity)) return false;
+    if (identity != expected_identity) return false;
+
+    constexpr std::string_view kEntriesPrefix = "entries ";
+    if (lines[1].size() <= kEntriesPrefix.size() ||
+        lines[1].compare(0, kEntriesPrefix.size(), kEntriesPrefix) != 0) {
+        return false;
+    }
+    const std::string_view counts = lines[1].substr(kEntriesPrefix.size());
+    const size_t space = counts.find(' ');
+    if (space == std::string_view::npos) return false;
+    uint64_t count = 0;
+    uint64_t key_bytes = 0;
+    if (!ParseFaultedDecimal(counts.substr(0, space), &count)) return false;
+    if (!ParseFaultedDecimal(counts.substr(space + 1), &key_bytes)) return false;
+    if (count > cap) return false;
+    if (lines.size() != 2 + static_cast<size_t>(count)) return false;
+    uint64_t actual_bytes = 0;
+    for (size_t i = 2; i < lines.size(); ++i) {
+        uint64_t key = 0;
+        if (!ParseFaultedHex16(lines[i], &key)) {
+            out->clear();
+            return false;
+        }
+        actual_bytes += lines[i].size() + 1;
+        for (uint64_t seen : *out) {
+            if (seen == key) {
+                out->clear();
+                return false;
+            }
+        }
+        out->push_back(key);
+    }
+    if (actual_bytes != key_bytes) {
+        out->clear();
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 bool OnPipelineWorkerThread() noexcept { return t_pipeline_worker; }
@@ -136,6 +266,96 @@ bool PipelineWarmupFromValue(const char* value) {
     // Exact spelling only: the switch is off unless the run asked for it with 1.
     return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
+
+// ---------------------------------------------------------------------------
+// Issue #753: the faulted-pipeline store
+// ---------------------------------------------------------------------------
+
+bool PipelineFaultedListArmedFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+FaultedPipelineStore::FaultedPipelineStore(std::string path, uint64_t identity, uint32_t cap)
+    : path_(std::move(path)),
+      identity_(identity),
+      cap_(cap == 0 ? kMaxFaultedPipelineKeys : cap) {}
+
+bool FaultedPipelineStore::Load() {
+    keys_.clear();
+    if (path_.empty()) return false;
+    std::ifstream in(path_, std::ios::binary);
+    if (!in) return false;  // absent: not a refused file
+    in.seekg(0, std::ios::end);
+    const std::streamoff size = in.tellg();
+    if (size < 0 || static_cast<uint64_t>(size) > MaxFaultedListFileBytes(cap_)) {
+        ++stats_.skipped;
+        return false;
+    }
+    in.seekg(0, std::ios::beg);
+    std::string text(static_cast<size_t>(size), '\0');
+    if (size > 0 && !in.read(text.data(), static_cast<std::streamsize>(size))) {
+        ++stats_.skipped;
+        return false;
+    }
+    std::vector<uint64_t> keys;
+    if (!ParseFaultedListText(text, identity_, cap_, &keys)) {
+        ++stats_.skipped;
+        return false;
+    }
+    keys_ = std::move(keys);
+    stats_.loaded += static_cast<uint64_t>(keys_.size());
+    return true;
+}
+
+bool FaultedPipelineStore::Add(uint64_t key) {
+    if (path_.empty()) return false;
+    if (std::find(keys_.begin(), keys_.end(), key) != keys_.end()) return false;
+    if (keys_.size() >= cap_) {
+        keys_.erase(keys_.begin());
+        ++stats_.evicted;
+    }
+    keys_.push_back(key);
+    return Save();
+}
+
+bool FaultedPipelineStore::Save() {
+    if (path_.empty()) return false;
+    std::string key_lines;
+    for (uint64_t key : keys_) {
+        key_lines += HexKey(key);
+        key_lines.push_back('\n');
+    }
+    std::string body;
+    body += "identity ";
+    body += HexKey(identity_);
+    body.push_back('\n');
+    body += "entries ";
+    body += std::to_string(keys_.size());
+    body.push_back(' ');
+    body += std::to_string(key_lines.size());
+    body.push_back('\n');
+    body += key_lines;
+    std::string text;
+    text += kFaultedListHeader;
+    text.push_back('\n');
+    text += body;
+    text += kFaultedListChecksumPrefix;
+    text += HexKey(WarmManifestDigest64(body.data(), body.size()));
+    text.push_back('\n');
+    const AtomicWriteOutcome outcome = WriteFileAtomicWithRetry(path_, text.data(), text.size());
+    if (!outcome.ok) {
+        ++stats_.write_failures;
+        return false;
+    }
+    ++stats_.written;
+    return true;
+}
+
+bool FaultedPipelineStore::Contains(uint64_t key) const {
+    return std::find(keys_.begin(), keys_.end(), key) != keys_.end();
+}
+
+std::vector<uint64_t> FaultedPipelineStore::Keys() const { return keys_; }
 
 // ---------------------------------------------------------------------------
 // i378: the pool width the machine decides
@@ -546,8 +766,21 @@ struct PipelineWorkerPool::Impl {
         Status status;
     };
 
-    Impl(uint32_t workers, uint32_t wait, uint64_t slow, uint32_t strikes)
+    Impl(uint32_t workers, uint32_t wait, uint64_t slow, uint32_t strikes,
+         const std::string& faulted_directory, uint64_t faulted_identity)
         : wait_ms(wait), slow_micros(slow), bad_strikes(strikes == 0 ? 1u : strikes) {
+        // Issue #753: the faulted-pipeline list is read at pool construction,
+        // before any worker can run, and its keys join the bad set, so the
+        // first wait for a key another run found faulted answers bad with no
+        // compile. The 256-key default cap is the store's own.
+        if (!faulted_directory.empty()) {
+            const uint64_t identity =
+                faulted_identity == 0 ? WarmCacheIdentity() : faulted_identity;
+            faulted = FaultedPipelineStore(WarmCacheFaultedListPath(faulted_directory), identity);
+            if (faulted.Load()) {
+                for (uint64_t key : faulted.Keys()) bad.insert(key);
+            }
+        }
         const uint32_t count = std::min(std::max(workers, 1u), kMaxPipelineWorkers);
         // F52: the pool's workers are the runner's own long-lived threads, so the
         // placement switch has a production consumer here. With placement off
@@ -592,6 +825,10 @@ struct PipelineWorkerPool::Impl {
         ++count;
         if (count >= bad_strikes && bad.insert(key).second) {
             bad_marks.fetch_add(1, std::memory_order_relaxed);
+            // Issue #753: a key that becomes bad is a faulted pipeline for this
+            // warm identity, so it is appended to the store and the list is
+            // replaced atomically. A clean compile never reaches this path.
+            if (faulted.armed()) faulted.Add(key);
         }
     }
 
@@ -705,11 +942,29 @@ struct PipelineWorkerPool::Impl {
     std::atomic<uint64_t> build_micros{0};
     std::atomic<uint64_t> slow_marks{0};
     std::atomic<uint64_t> bad_marks{0};
+    FaultedPipelineStore faulted;
 };
 
 PipelineWorkerPool::PipelineWorkerPool(uint32_t workers, uint32_t wait_ms, uint64_t slow_micros,
-                                       uint32_t bad_strikes)
-    : impl_(std::make_unique<Impl>(workers, wait_ms, slow_micros, bad_strikes)), wait_ms_(wait_ms) {}
+                                       uint32_t bad_strikes, const std::string& faulted_directory,
+                                       uint64_t faulted_identity)
+    : wait_ms_(wait_ms) {
+    // Issue #753: the store is armed by the switch and sits beside the warm
+    // manifest, in the book directory. The explicit directory a warm-up passes
+    // wins over BLACKWALL_PIPELINE_BOOK; with the switch off nothing is read
+    // and nothing is written.
+    std::string directory;
+    const std::string armed_name(kPipelineFaultedListEnvVar);
+    if (PipelineFaultedListArmedFromValue(std::getenv(armed_name.c_str()))) {
+        directory = faulted_directory;
+        if (directory.empty()) {
+            const std::string book_name(kPipelineBookEnvVar);
+            directory = PipelineBookFromValue(std::getenv(book_name.c_str()));
+        }
+    }
+    impl_ = std::make_unique<Impl>(workers, wait_ms, slow_micros, bad_strikes, directory,
+                                   faulted_identity);
+}
 
 PipelineWorkerPool::~PipelineWorkerPool() = default;
 
@@ -845,7 +1100,19 @@ PipelinePoolStats PipelineWorkerPool::Stats() const {
     stats.build_micros = impl_->build_micros.load(std::memory_order_relaxed);
     stats.slow_marks = impl_->slow_marks.load(std::memory_order_relaxed);
     stats.bad_marks = impl_->bad_marks.load(std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        const PipelineFaultedListStats faulted = impl_->faulted.Stats();
+        stats.faulted_loaded = faulted.loaded;
+        stats.faulted_skipped = faulted.skipped;
+        stats.faulted_written = faulted.written;
+    }
     return stats;
+}
+
+PipelineFaultedListStats PipelineWorkerPool::FaultedListStats() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->faulted.Stats();
 }
 
 std::vector<uint64_t> PipelineWorkerPool::BadKeys() const {
@@ -896,7 +1163,10 @@ bool PipelineWorkerPool::LoadJournal(const std::string& path) {
         }
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->bad = std::move(bad);
+    // Issue #753: the journal adds its records to what the pool already
+    // remembers, so a faulted list loaded at construction is not dropped when
+    // the shim or the warm-up loads the journal afterwards.
+    for (uint64_t key : bad) impl_->bad.insert(key);
     impl_->slow = std::move(slow);
     return true;
 }

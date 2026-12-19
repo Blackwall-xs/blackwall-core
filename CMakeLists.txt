@@ -219,6 +219,7 @@ add_library(blackwall_core STATIC
     src/runtime/guest_breakpoints.cpp
     src/runtime/guest_reg_probe.cpp
     src/runtime/driver_cache_trim.cpp
+    src/runtime/spare_heap_trim.cpp
     src/runtime/device_lost_trap.cpp
     src/runtime/boot_trace.cpp
     src/runtime/x64_prologue_relocator.cpp
@@ -1316,6 +1317,9 @@ if(NOT WIN32)
         src/gpu/descriptor_mirror.cpp
         src/gpu/dxil_lifted_dump.cpp
         src/gpu/pipeline_pool.cpp
+        # Issue #753: the faulted-pipeline store beside the warm manifest uses
+        # WarmCacheIdentity and WarmManifestDigest64 from warm_manifest.cpp.
+        src/gpu/warm_manifest.cpp
         src/core/atomic_write.cpp
         src/core/thread_placement.cpp
         src/core/thread_priority.cpp
@@ -1686,6 +1690,12 @@ blackwall_enable_warnings(test_i524_residency_heartbeat)
 blackwall_add_test(test_i580_commit_valve tests/test_i580_commit_valve.cpp)
 blackwall_enable_warnings(test_i580_commit_valve)
 set_tests_properties(test_i580_commit_valve PROPERTIES LABELS "win32;cpu")
+# #752: the spare-heap trimmer value type and its periodic tick hook. Drives
+# the four real device-free pools with a fake clock and fake usage reading, no
+# device and no host API behind any of it, so it joins the cpu lane.
+blackwall_add_test(test_i752_spare_heap_trim tests/test_i752_spare_heap_trim.cpp)
+blackwall_enable_warnings(test_i752_spare_heap_trim)
+set_tests_properties(test_i752_spare_heap_trim PROPERTIES LABELS "win32;cpu")
 # Issue #582: memory budget metrics, the generic VRAM-band budgets and the
 # long-run growth check. Pure math and report serialization, device-free.
 blackwall_add_test(test_memory_budget tests/test_memory_budget.cpp)
@@ -1782,6 +1792,13 @@ blackwall_add_test(test_i585_translator_cache_retirement tests/test_i585_transla
 blackwall_enable_warnings(test_i585_translator_cache_retirement)
 blackwall_add_test(test_d3d12_pipeline_worker_pool tests/test_d3d12_pipeline_worker_pool.cpp)
 blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
+# Issue #753: the faulted-pipeline store beside the warm manifest - the switch,
+# the warm identity digest, the capped file with checksum and oldest eviction,
+# refused torn and over-cap files, and the pool answering a faulted key bad
+# without a compile on the next run instance.
+blackwall_add_test(test_i753_pipeline_faulted_list tests/test_i753_pipeline_faulted_list.cpp)
+blackwall_enable_warnings(test_i753_pipeline_faulted_list)
+set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cpu")
 # Issue #576: the recorded pipeline book is preloaded at device creation and the
 # synthetic frame on WARP reuses the preloaded state with no duplicate lift and
 # no second driver compile.

@@ -36,6 +36,20 @@ struct DiagnoseOptions {
     unsigned sample_interval_ms = 1000;
     unsigned frames = 1;
     bool prefer_warp = false;
+    // Issue #769: the boot's own launch flags, passed through to the bounded
+    // boot. All unset by default, so a run without them is unchanged.
+    bool safe_mode = false;
+    std::string profile_path;
+    std::string package_drive;
+};
+
+// Issue #769: the launch flags the bounded boot ran with, resolved from the
+// command line. Defaults mean no flag was given and the boot is unchanged.
+struct BootFlags {
+    bool safe_mode = false;
+    std::string profile;        // title profile path, empty when unset
+    std::string package_drive;  // one uppercase letter A-Z, empty when unset
+    unsigned frames = 1;
 };
 
 // The bounded boot's own outcome, as the runner observed it. It is the shared
@@ -137,6 +151,9 @@ struct Finding {
 
 struct DiagnoseReport {
     std::string package;
+    // Issue #769: the launch flags the bounded boot ran with, emitted as a
+    // `boot_flags` object in JSON and on the Markdown header.
+    BootFlags boot_flags;
     BootOutcome boot;
     // Issue #617: the boot's exit class from the bounded outcome's exit code
     // (`clean`, `guest-fault`, ..., `stall`); a frame-stall exit names `stall`
@@ -172,6 +189,17 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
                                    const BootOutcome& outcome,
                                    const ArtifactSummary& artifacts);
 
+// Issue #769: appends the launch flags a bounded boot may carry (safe mode,
+// title profile, package drive) to an argument list that already ends with the
+// frame budget. Absent flags append nothing, so the list is unchanged.
+void AppendBootLaunchFlags(bool safe_mode, const std::string& profile_path,
+                           const std::string& package_drive,
+                           std::vector<std::string>* args);
+
+// Issue #769: the bounded boot's argument list (after the executable) for one
+// diagnose run, including the launch flags the options set.
+std::vector<std::string> BuildDiagnoseBootArgs(const DiagnoseOptions& options);
+
 // The report as one JSON document (no trailing newline).
 std::string FormatDiagnoseJson(const DiagnoseReport& report);
 
@@ -180,9 +208,10 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report);
 std::string FormatDiagnoseMarkdown(const DiagnoseReport& report);
 
 // The command: `blackwall diagnose <package> [--timeout S] [--out DIR]
-// [--warp] [--sample-ms N] [--frames N]`. Runs the bounded headless boot with
-// the forensics armed, aggregates what it left, and writes the two reports and
-// the artifacts. Answers the process exit code.
+// [--warp] [--sample-ms N] [--frames N] [--safe-mode] [--profile PATH]
+// [--package-drive LETTER]`. Runs the bounded headless boot with the forensics
+// armed, aggregates what it left, and writes the two reports and the artifacts.
+// Answers the process exit code.
 int RunDiagnoseCommand(int argc, char** argv);
 
 }  // namespace blackwall::diagnose
