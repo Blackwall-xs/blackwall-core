@@ -5404,6 +5404,26 @@ bool PsoBlobCacheArmed() {
     return armed;
 }
 
+// Issue #577: whether blob stores are queued to the bounded writer thread. Exact
+// "1", read once per process; any other value or unset keeps the inline store.
+bool PsoBlobAsyncArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPsoBlobAsyncEnvVar);
+        return blackwall::gpu::PsoBlobSwitchFromValue(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
+// Issue #577: whether the bounded read-ahead prefetch of the recorded per-state
+// blobs is armed from the warm manifest. Exact "1", read once per process.
+bool PsoBlobPrefetchArmed() {
+    static const bool armed = []() {
+        const std::string name(blackwall::gpu::kPsoBlobPrefetchEnvVar);
+        return blackwall::gpu::PsoBlobSwitchFromValue(std::getenv(name.c_str()));
+    }();
+    return armed;
+}
+
 // Whether cold graphics states are released from host memory. It is off unless the
 // run asks for it: releasing a state changes what a later creation costs, so it is
 // a decision the run makes and not one a shim makes for it.
@@ -5526,6 +5546,18 @@ void EnsurePsoBlobCache(D3D12XsDeviceState& dev, ID3D12Device* device) {
     }
     dev.pso_blobs.SetDirectory(dev.pipeline_cache_directory);
     dev.pso_blobs.SetScope(scope);
+    // Issue #577: both options are off unless their switch is armed, so with
+    // them unset the cache reads and writes as it did. The prefetch reads the
+    // recorded per-state blobs of the warm manifest in the cache directory ahead
+    // of the loads, bounded by the default byte budget and checked against the
+    // manifest and the blob header.
+    if (PsoBlobAsyncArmed()) {
+        dev.pso_blobs.EnableAsyncWriter(blackwall::gpu::kDefaultPsoBlobPendingBytes);
+    }
+    if (PsoBlobPrefetchArmed()) {
+        dev.pso_blobs.EnablePrefetch(blackwall::gpu::kDefaultPsoBlobPrefetchBytes);
+        dev.pso_blobs.PrefetchFromWarmManifest();
+    }
     dev.pso_blob_scope_set = true;
 }
 
@@ -25962,6 +25994,10 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     // carries everything the last frames drew with, and the states released on
     // the way out carry their `dropped` marks.
     FlushDrawnPsoHotset(*it->second);
+    // Issue #577: end of run flushes the asynchronous blob writer within its
+    // bound; whatever is still pending and the cap's drop count stay on the
+    // cache stats, and the cache's destructor stops the writer thread.
+    it->second->pso_blobs.FlushPending();
 #if defined(_WIN32)
     // Issue #765: the device's shadow slab lane and streamed range pool release
     // every slab they still hold once, before the host device goes.
@@ -31110,6 +31146,16 @@ int32_t D3D12XboxGetPipelineCacheStats(
     out_stats->PsoBlobLoads = dev.pso_blob_loads;
     out_stats->PsoBlobMisses = dev.pso_blob_misses;
     out_stats->PsoBlobPersistFailures = dev.pso_blob_persist_failures;
+    // Issue #577: the writer queue's pending and dropped counts and the
+    // read-ahead prefetch's hits, misses, prefetched bytes and refusals.
+    const blackwall::gpu::PsoBlobCacheStats blob_stats = dev.pso_blobs.Stats();
+    out_stats->PsoBlobPending = blob_stats.pending;
+    out_stats->PsoBlobPendingBytes = blob_stats.pending_bytes;
+    out_stats->PsoBlobDropped = blob_stats.dropped;
+    out_stats->PsoPrefetchHits = blob_stats.prefetch_hits;
+    out_stats->PsoPrefetchMisses = blob_stats.prefetch_misses;
+    out_stats->PsoPrefetchedBytes = blob_stats.prefetched_bytes;
+    out_stats->PsoPrefetchRefused = blob_stats.prefetch_refused;
     out_stats->PsoColdEvictions = dev.pso_cold_evictions;
     out_stats->PsoHostResidentGraphics = dev.pso_residency.resident_graphics();
     out_stats->PsoCompilerFaults = g_pso_compiler_faults.load(std::memory_order_relaxed);
