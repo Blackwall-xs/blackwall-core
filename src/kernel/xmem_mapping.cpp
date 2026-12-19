@@ -2248,6 +2248,27 @@ bool XMemOpenHeapSwitchIsOn(const char* value) noexcept {
     return !(value[0] == '0' && value[1] == '\0');
 }
 
+XMemGuestHeapOpenFn MakeXMemLiveHeapOpener() {
+    return [](const XMemRangeDescriptor& range, XMemGuestHeapPlacement& out_placement) {
+        out_placement = {};
+        void* device = XMemProcessDevice();
+        if (!device) {
+            return XMemProbeOutcome::Skipped;
+        }
+        void* heap = nullptr;
+        const XMemProbeOutcome outcome = XMemOpenLiveExistingHeap(
+            device, reinterpret_cast<void*>(static_cast<uintptr_t>(range.base)), range.size,
+            &heap);
+        if (outcome != XMemProbeOutcome::Ok || !heap) {
+            return outcome == XMemProbeOutcome::Ok ? XMemProbeOutcome::Failed : outcome;
+        }
+        out_placement.base = range.base;
+        out_placement.size = range.size;
+        out_placement.heap = heap;
+        return XMemProbeOutcome::Ok;
+    };
+}
+
 const char* XMemGuestRouteActionName(XMemGuestRouteAction action) noexcept {
     switch (action) {
         case XMemGuestRouteAction::Unchanged: return "unchanged";
