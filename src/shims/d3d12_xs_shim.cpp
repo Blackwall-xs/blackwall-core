@@ -519,7 +519,13 @@ struct TdrTracker {
     // Stage F49: the DRED capture as a value. It is filled only once the device is
     // removed, because that is when the runtime fills its own structures in, and it
     // is what the formatted report and the learned-fallback table both read.
+    // Issue #837: the capture happens in the removal latch, exactly once, claimed
+    // under this tracker's mutex before any DRED query is issued.
     blackwall::gpu::DredForensics dred;
+    bool dred_capture_claimed = false;
+    uint32_t dred_captured = 0;
+    uint32_t dred_skipped_already_captured = 0;
+    uint32_t dred_failed = 0;
     // Stage F49: the pixel shader each graphics pipeline state was built from, by
     // the console container's own hash. A removal names a state, and the state
     // names the shader, which is the entry the next boot lifts differently. The
@@ -593,10 +599,44 @@ struct TdrTracker {
     }
 
     void MarkRemoved(int32_t reason) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (removed == 0) {
+                removed = 1;
+                removed_reason = reason;
+            }
+        }
+        // Issue #837: the first removal reason is published process-wide so the
+        // runner reads it at boot end without the debug-print trap; a later
+        // reason never overwrites the first.
+        if (reason != 0) {
+            blackwall::gpu::PublishDeviceRemoval(reason);
+            char fault_line[96];
+            std::snprintf(fault_line, sizeof(fault_line), "device lost: 0x%08X",
+                          static_cast<unsigned>(static_cast<uint32_t>(reason)));
+            blackwall::NoteRunEvidenceDeviceLost(fault_line);
+        }
+    }
+
+    // Issue #837: the once-flag that guards the DRED capture, under the tracker
+    // mutex. The first caller claims it; every later removal report counts a
+    // skip and issues no DRED query and writes nothing to `dred`.
+    bool ClaimDredCapture() {
         std::lock_guard<std::mutex> lock(mutex);
-        if (removed == 0) {
-            removed = 1;
-            removed_reason = reason;
+        if (dred_capture_claimed) {
+            ++dred_skipped_already_captured;
+            return false;
+        }
+        dred_capture_claimed = true;
+        return true;
+    }
+
+    void RecordDredCaptureResult(bool captured) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (captured) {
+            ++dred_captured;
+        } else {
+            ++dred_failed;
         }
     }
 
@@ -628,7 +668,15 @@ struct TdrTracker {
         dred_nodes = 0;
         dred_last_completed = -1;
         dred_page_fault_address = 0;
-        dred = blackwall::gpu::DredForensics{};
+        // Issue #837: once a removal latched the capture, a diagnostics reset
+        // keeps the stored copy and counters the on-demand read returns.
+        if (removed == 0) {
+            dred = blackwall::gpu::DredForensics{};
+            dred_capture_claimed = false;
+            dred_captured = 0;
+            dred_skipped_already_captured = 0;
+            dred_failed = 0;
+        }
         pixel_shader_of_pso.clear();
         learned_recorded = 0;
     }
@@ -846,7 +894,10 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
             dred->Release();
         }
     }
-    if (!captured) return;
+    if (!captured) {
+        tdr.RecordDredCaptureResult(false);
+        return;
+    }
     // The state the runtime saw the device in (hung, fault, page fault) is only on
     // the second interface.
     ID3D12DeviceRemovedExtendedData2* dred2 = nullptr;
@@ -868,9 +919,26 @@ void CaptureDredOutput(ID3D12Device* device, TdrTracker& tdr) {
         tdr.dred_page_fault_address = page_fault_address;
         tdr.dred = forensics;
     }
+    tdr.RecordDredCaptureResult(true);
     // F49: the evidence is what a learned fallback is made of, so the capture ends
     // by turning it into one entry.
     LearnFromTdrRemoval(tdr);
+}
+
+// Issue #837: the removal latch. The first failure report records the reason,
+// publishes it process-wide and claims the one DRED capture; every later report
+// from any caller (another draw, a fence, a present or the diagnostics read)
+// counts a skipped capture and overwrites nothing.
+void MarkRemovedWithDevice(ID3D12Device* device, TdrTracker* tdr, int32_t reason) {
+    if (reason == 0) return;
+    if (tdr == nullptr) {
+        blackwall::gpu::PublishDeviceRemoval(reason);
+        return;
+    }
+    tdr->MarkRemoved(reason);
+    if (device == nullptr) return;
+    if (!tdr->ClaimDredCapture()) return;
+    CaptureDredOutput(device, *tdr);
 }
 #endif  // defined(_WIN32)
 
@@ -3617,12 +3685,24 @@ struct XboxD3D12SimpleObjectProxy {
     // answered for another.  Zero on every object that is not a root
     // signature.
     uint64_t root_sig_blob_digest = 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, the CacheDigest of the serialized blob (the same value the
+    // handle path's root signature entry keeps as its blob_digest). The
+    // manifest pipeline key folds it, so a state built on this surface names
+    // the state the handle-created book entry names. Zero on every object that
+    // is not a root signature.
+    uint64_t root_sig_manifest_digest = 0;
     // F29: the stable digest of the state, and the handle of the handle-based device
     // that built it. Both are zero on an object that is not a pipeline state and on
     // a state built by a COM device this shim does not track, which is then never a
     // candidate for a sweep. A bind of the state marks it, which is what keeps a
     // state the title draws with resident.
     uint64_t pso_cache_digest = 0;
+    // Issue #852: the manifest pipeline key of the state this proxy wraps, the
+    // identity the pipeline book and the warm manifest name it by. Zero on a
+    // state whose key is unknown and on every object that is not a pipeline
+    // state.
+    uint64_t pso_manifest_key = 0;
     uint64_t owner_device_handle = 0;
     // A command signature's indirect arguments (Tier 3, Track 3): the bytes
     // of one record and what the record runs, so that the command list can
@@ -5495,13 +5575,15 @@ void ShedForCommitHeadroom(D3D12XsDeviceState& dev) {
 }
 
 // Marks one state of a device as bound or drawn with, which is what keeps a state a
-// title uses out of a sweep. A key this shim never tracked is ignored.
-void MarkPsoDrawn(uint64_t device_handle, uint64_t key) {
+// title uses out of a sweep. A key this shim never tracked is ignored. Issue
+// #852: the manifest pipeline key rides beside the draw-time digest into the
+// hot set line so coverage can match on either identity.
+void MarkPsoDrawn(uint64_t device_handle, uint64_t key, uint64_t manifest_key) {
     // F57: the hot path's record lands before any lock is taken: two atomic
     // stores are the whole cost of knowing what the run drew with, and the
     // marks the tracker keeps under its own lock are the flusher's business.
     if (key != 0 && !ShimDrawnHotsetDirectory().empty()) {
-        ShimDrawnHotset().RecordDrawn(key);
+        ShimDrawnHotset().RecordDrawn(key, manifest_key);
     }
     if (device_handle == 0 || key == 0) return;
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -10728,7 +10810,7 @@ inline bool DeviceRemovedFor(ID3D12Device* device, TdrTracker* tdr) {
     if (!device) return true;
     const HRESULT reason = device->GetDeviceRemovedReason();
     if (reason != S_OK) {
-        if (tdr) tdr->MarkRemoved(static_cast<int32_t>(reason));
+        MarkRemovedWithDevice(device, tdr, static_cast<int32_t>(reason));
         return true;
     }
     return false;
@@ -12292,7 +12374,8 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListSetPipelineState(void* self, uintptr_t pP
             // are what a sweep consults, so a state that was built once and never
             // bound is the first to go.
             if (pso->pso_cache_digest != 0 && pso->owner_device_handle != 0) {
-                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest);
+                MarkPsoDrawn(pso->owner_device_handle, pso->pso_cache_digest,
+                             pso->pso_manifest_key);
             }
             // Remembered so the GPU indirect clamping pass, which binds a state
             // of its own, can put the title's back before `ExecuteIndirect`.
@@ -15851,6 +15934,16 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     bool pacing_timed_out = false;
 #if defined(_WIN32)
     auto* obj = static_cast<XboxD3D12CommandQueueProxy*>(self);
+    // Issue #837: a present after a removal latches it once and refuses the
+    // frame with the host's reason instead of calling into the removed device.
+    if (obj->pc_device != nullptr) {
+        const HRESULT removed = obj->pc_device->GetDeviceRemovedReason();
+        if (removed != S_OK) {
+            MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr, static_cast<int32_t>(removed));
+            PresentPacingEndFrame(false, true);
+            return static_cast<intptr_t>(removed);
+        }
+    }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
     // Reading it by role is what keeps this file free of raw offsets.
@@ -16134,6 +16227,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
                                               "device lost: present returned 0x%08X",
                                               static_cast<unsigned>(present_hr));
                                 blackwall::NoteRunEvidenceDeviceLost(fault_line);
+                                MarkRemovedWithDevice(obj->pc_device, obj->owner_tdr,
+                                                      static_cast<int32_t>(present_hr));
                             }
                             // The game keeps running when the output is lost, so say so.
                             static std::atomic<uint64_t> not_ok{0};
@@ -18311,6 +18406,23 @@ uint64_t ComGraphicsLibraryDigest(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc
 }
 #endif
 
+// Issue #852: the manifest pipeline key of a graphics state - the identity the
+// pipeline book records the state under and the warm manifest lists as its
+// pipeline key. The handle creation path and the COM device proxy fold the same
+// fields in the same order (both translated modules, the colour format, the
+// sample count and the root signature digest the book records), so a state
+// built from the same description answers the same key on either surface. This
+// is not the draw-time state digest, which names the state's caches.
+uint64_t GraphicsManifestPipelineKey(uint64_t vs_translated_hash, uint64_t ps_translated_hash,
+                                     uint32_t rtv_format, uint32_t sample_count,
+                                     uint64_t root_signature_blob_digest) {
+    uint64_t key = CacheFold(vs_translated_hash, ps_translated_hash);
+    key = CacheFold(key, rtv_format);
+    key = CacheFold(key, sample_count);
+    key = CacheFold(key, root_signature_blob_digest);
+    return key;
+}
+
 // i314: the VS-PS linkage repair, run before the state is handed to the host.
 // The console pairing's remaining E_INVALIDARG class after the root-coverage
 // twin: the pixel stage's ISG1 declares an input row the vertex stage's OSG1
@@ -18568,6 +18680,13 @@ intptr_t CreateGraphicsPipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
+            : 0;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -18671,6 +18790,18 @@ intptr_t CreateGraphicsPipelineStateBody(
     // carries and the per-state blob on disk - so it is computed once.
     const uint64_t state_digest =
         ComGraphicsLibraryDigest(desc, vs_tr, ps_tr, gs_tr, hs_tr, ds_tr);
+    // Issue #852: the manifest pipeline key the hot set line carries beside the
+    // draw-time digest. The colour format and sample count take the same
+    // defaults the handle creation path gives them, so both surfaces name the
+    // same state by the same manifest key.
+    const uint32_t manifest_rtv_format = static_cast<uint32_t>(desc.RTVFormats[0]) != 0
+                                             ? static_cast<uint32_t>(desc.RTVFormats[0])
+                                             : 28u;
+    const uint32_t manifest_sample_count =
+        desc.SampleDesc.Count != 0 ? static_cast<uint32_t>(desc.SampleDesc.Count) : 1u;
+    const uint64_t manifest_key = GraphicsManifestPipelineKey(
+        vs_tr.translated_hash, ps_tr.translated_hash, manifest_rtv_format,
+        manifest_sample_count, root_sig_manifest_digest);
     const std::wstring library_name = PipelineLibraryName(state_digest);
     bool answered_by_library = false;
     if (library.library != nullptr && library.library->native != nullptr) {
@@ -18824,6 +18955,7 @@ intptr_t CreateGraphicsPipelineStateBody(
     // F29: what a bind of this state marks, and which device's residency it
     // belongs to.
     proxy->pso_cache_digest = state_digest;
+    proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
     // N7: the bytes this pipeline holds against the ceiling. 0 while the switch
     // is off, and 0 as well when the description names no shader stages.
@@ -19143,6 +19275,13 @@ intptr_t CreateComputePipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_blob_digest
             : 0;
+    // Issue #852: the digest the pipeline book records for the same root
+    // signature, read before the pointer is remapped to the host object.
+    const uint64_t root_sig_manifest_digest =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_manifest_digest
+            : 0;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -19252,6 +19391,9 @@ intptr_t CreateComputePipelineStateBody(
     // F29: a compute state is marked when a dispatch binds it, but the tracker
     // never names one for eviction, so this is telemetry rather than a candidate.
     proxy->pso_cache_digest = state_digest;
+    // Issue #852: the compute manifest pipeline key folds the same translated
+    // module and root signature digest the handle compute path records.
+    proxy->pso_manifest_key = CacheFold(state_digest, root_sig_manifest_digest);
     proxy->owner_device_handle = obj->owner_device_handle;
     *out = proxy;
     return 0;
@@ -19800,6 +19942,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     // is the contract digest a lift under this signature is keyed by.
     proxy->root_sig_blob_digest = blackwall::HashShaderBytes(
         reinterpret_cast<const uint8_t*>(pBlob), static_cast<size_t>(blobLen));
+    // Issue #852: the pipeline book's root signature digest is the CacheDigest
+    // of the serialized blob, so the manifest pipeline key computed on the COM
+    // path matches the one the handle path records from the same bytes.
+    proxy->root_sig_manifest_digest =
+        CacheDigest(reinterpret_cast<const void*>(pBlob), static_cast<size_t>(blobLen));
     // i311: the serialized bytes are kept so the runtime-coverage twin can be
     // built the first time a state under this signature is refused. A signature
     // every state under it binds whole keeps the plain one everywhere.
@@ -25516,6 +25663,20 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
         PresentPacingEndFrame(false);
         return -4;
     }
+#if defined(_WIN32)
+    // Issue #837: a present on a removed device latches the removal once and
+    // returns the host's reason instead of counting a frame the GPU never took.
+    if (dev.backend) {
+        if (auto* present_device = static_cast<ID3D12Device*>(dev.backend->NativeDevice())) {
+            const HRESULT removed = present_device->GetDeviceRemovedReason();
+            if (removed != S_OK) {
+                MarkRemovedWithDevice(present_device, &dev.tdr, static_cast<int32_t>(removed));
+                PresentPacingEndFrame(false);
+                return static_cast<int32_t>(removed);
+            }
+        }
+    }
+#endif
 
 #if defined(_WIN32)
     if (params->CommandQueue) {
@@ -29021,10 +29182,9 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
         // sample count and the serialized root signature - so a state an earlier
         // run stored is found again, while the handles this session happens to use
         // play no part in it.
-        uint64_t library_digest = CacheFold(vs_tr.translated_hash, ps_tr.translated_hash);
-        library_digest = CacheFold(library_digest, rtv_fmt);
-        library_digest = CacheFold(library_digest, pso_desc.SampleDesc.Count);
-        library_digest = CacheFold(library_digest, rs_it->second->blob_digest);
+        const uint64_t library_digest = GraphicsManifestPipelineKey(
+            vs_tr.translated_hash, ps_tr.translated_hash, rtv_fmt, pso_desc.SampleDesc.Count,
+            rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
         // Stage CORE-E3 (the PR #73 nit): whether the library answered this state.
         // A state it already holds is not stored again, because a store of a state
@@ -29412,7 +29572,7 @@ int32_t D3D12XboxDispatchCompute(
                    pso_it->second->root_sig_handle, group_x);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
     }
 
@@ -29551,7 +29711,7 @@ int32_t D3D12XboxDispatchCompute(
     // Stage CORE-E3: the submission is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -29618,7 +29778,7 @@ int32_t D3D12XboxRenderWithPipelineState(
                    pso_it->second->root_sig_handle, vertex_count);
     const HRESULT pre_submit_reason = native_dev->GetDeviceRemovedReason();
     if (pre_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(pre_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
     }
 
@@ -29763,7 +29923,7 @@ int32_t D3D12XboxRenderWithPipelineState(
     // Stage CORE-E3: the frame is only read back if the device survived it.
     const HRESULT post_submit_reason = native_dev->GetDeviceRemovedReason();
     if (post_submit_reason != S_OK) {
-        dev.tdr.MarkRemoved(static_cast<int32_t>(post_submit_reason));
+        MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(post_submit_reason));
         cleanup();
         return static_cast<int32_t>(post_submit_reason);
     }
@@ -30867,6 +31027,9 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
     out->DredPageFaultFreedAllocations =
         static_cast<uint32_t>(tdr.dred.recently_freed_allocations.size());
     out->LearnedPixelShadersRecorded = tdr.learned_recorded;
+    out->DredCaptured = tdr.dred_captured;
+    out->DredSkippedAlreadyCaptured = tdr.dred_skipped_already_captured;
+    out->DredFailed = tdr.dred_failed;
     out->BreadcrumbsRecorded = tdr.recorded;
     out->BreadcrumbRingCount = tdr.recorded < tdr.ring.size() ? tdr.recorded : tdr.ring.size();
     out->Submissions = tdr.submissions;
@@ -30902,10 +31065,11 @@ int32_t D3D12XboxGetTdrDiagnostics(uint64_t device_handle,
         out_diagnostics->DeviceRemovedReason = reason;
         out_diagnostics->DeviceRemoved = reason == 0 ? 0u : 1u;
         if (reason != 0) {
-            // The host's own state is the authority, so the tracker is brought in
-            // line with it before DRED's output is read.
-            tdr.MarkRemoved(reason);
-            CaptureDredOutput(native_device, tdr);
+            // The host's own state is the authority, so the removal latch is
+            // brought in line with it. A removal already latched by a present,
+            // fence or submit call captured once; this read returns that stored
+            // copy and asks DRED nothing again.
+            MarkRemovedWithDevice(native_device, &tdr, reason);
         }
     }
 #else

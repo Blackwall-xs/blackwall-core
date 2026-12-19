@@ -10,6 +10,7 @@
 #include "blackwall/runtime/crash_report.h"
 #include "blackwall/runtime/save_roots.h"
 #include "blackwall/runtime/save_evidence.h"
+#include "blackwall/runtime/save_journal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -233,17 +234,24 @@ fs::path SaveRootForUser(XUserHandle user, const std::string& config_id) {
 // Crash-safe blob updates
 //
 // An update stages every blob it writes under a temporary name in the same
-// container directory, flushes it to disk, and only then moves each staged
-// file over its destination in one replace. A process that ends during the
-// staging phase leaves every committed blob as it was, plus at most a few
-// staging files. The marker in the name makes a staging file recognisable: it
-// never counts as a blob, never counts against the quota, and the next open
-// of the provider or the container sweeps it away.
+// container directory, flushes it to disk, writes one update journal (issue
+// #849: update id, ordered blob list, old and new content hashes), and only
+// then moves each staged file over its destination in one replace. A process
+// that ends during the staging phase leaves every committed blob as it was,
+// plus at most a few staging files. A process that ends between two replaces
+// leaves the journal and the remaining staged files, and the next provider or
+// container open replays the journal. The staging marker and the journal
+// marker make both recognisable as metadata: neither ever counts as a blob,
+// never counts against the quota, and the next open sweeps the remaining
+// staging files away. The journal itself is removed once the last replace and
+// the deletes have completed.
 // ---------------------------------------------------------------------------
 std::atomic<uint64_t> g_save_staging_counter{0};
+std::atomic<uint64_t> g_save_journal_update_counter{0};
 
+// True for a staging file only, so the sweep never removes the journal.
 bool IsSaveStagingName(const std::string& name) {
-    return blackwall::IsSaveMetadataName(name);
+    return name.find(blackwall::kSaveStagingMarker) != std::string::npos;
 }
 
 fs::path StagingPathFor(const fs::path& final_path) {
@@ -336,6 +344,201 @@ uint64_t ExistingBlobSize(const fs::path& path) {
     }
     const uint64_t size = static_cast<uint64_t>(fs::file_size(path, ec));
     return ec ? 0 : size;
+}
+
+// Issue #849: one journal resolution per open of a container that carries a
+// journal. A complete journal is rolled forward, an incomplete one (a torn
+// write) is rolled back and a malformed or unusable one is refused; each is
+// counted once and logged once.
+enum class FileHashState { kAbsent, kPresent, kFailed };
+
+FileHashState HashRegularFile(const fs::path& path, uint64_t* out_hash) {
+    if (out_hash) {
+        *out_hash = 0;
+    }
+    std::error_code ec;
+    const bool exists = fs::exists(path, ec);
+    if (ec) {
+        return FileHashState::kFailed;
+    }
+    if (!exists) {
+        return FileHashState::kAbsent;
+    }
+    ec.clear();
+    if (!fs::is_regular_file(path, ec) || ec) {
+        return FileHashState::kFailed;
+    }
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        return FileHashState::kFailed;
+    }
+    uint64_t hash = blackwall::kSaveJournalHashBasis;
+    char buffer[65536];
+    while (in) {
+        in.read(buffer, sizeof(buffer));
+        const std::streamsize got = in.gcount();
+        if (got > 0) {
+            hash = blackwall::SaveJournalHashUpdate(hash, buffer, static_cast<size_t>(got));
+        }
+    }
+    if (!in.eof()) {
+        return FileHashState::kFailed;
+    }
+    if (out_hash) {
+        *out_hash = hash;
+    }
+    return FileHashState::kPresent;
+}
+
+void LogSaveJournalAction(const char* action, uint64_t update_id, size_t blobs) {
+    char line[160] = {};
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][save-journal] action=%s update_id=%016llx blobs=%zu\n", action,
+                  static_cast<unsigned long long>(update_id), blobs);
+    std::fputs(line, stderr);
+    std::fflush(stderr);
+}
+
+enum class SaveJournalResolution { kNone, kReplayed, kRolledBack, kRefused };
+
+SaveJournalResolution ResolveContainerJournal(const fs::path& dir) {
+    const fs::path journal_path = dir / blackwall::kSaveJournalFileName;
+    std::error_code ec;
+    const bool exists = fs::exists(journal_path, ec);
+    if (ec || !exists) {
+        return SaveJournalResolution::kNone;
+    }
+    blackwall::SaveJournal journal;
+    const blackwall::SaveJournalParseResult parsed =
+        blackwall::ReadSaveJournalFile(journal_path, &journal);
+    if (parsed == blackwall::SaveJournalParseResult::kIncomplete) {
+        // A torn write precedes the first replace, so every committed blob is
+        // still the old one: drop the journal and the staged debris.
+        std::error_code cleanup_ec;
+        fs::remove(journal_path, cleanup_ec);
+        SweepStagingFiles(dir);
+        blackwall::SaveJournalNoteRolledBack();
+        LogSaveJournalAction("roll_back", journal.update_id, journal.blobs.size());
+        return SaveJournalResolution::kRolledBack;
+    }
+    if (parsed != blackwall::SaveJournalParseResult::kComplete) {
+        std::error_code cleanup_ec;
+        fs::remove(journal_path, cleanup_ec);
+        SweepStagingFiles(dir);
+        blackwall::SaveJournalNoteRefused();
+        LogSaveJournalAction("refused", 0, 0);
+        return SaveJournalResolution::kRefused;
+    }
+
+    // Roll forward every entry of the complete journal in its recorded order.
+    bool ok = true;
+    for (const blackwall::SaveJournalBlob& blob : journal.blobs) {
+        const fs::path final_path = dir / blob.name;
+        uint64_t dest_hash = 0;
+        const FileHashState dest_state = HashRegularFile(final_path, &dest_hash);
+        if (dest_state == FileHashState::kFailed) {
+            ok = false;
+            break;
+        }
+        if (!blob.new_present) {
+            // Delete entry: an already absent destination is the finished state.
+            if (dest_state == FileHashState::kPresent) {
+                if (!blob.old_present || dest_hash != blob.old_hash) {
+                    ok = false;
+                    break;
+                }
+                std::error_code remove_ec;
+                fs::remove(final_path, remove_ec);
+                if (remove_ec) {
+                    ok = false;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (dest_state == FileHashState::kPresent && dest_hash == blob.new_hash) {
+            continue;  // already replaced before the interruption
+        }
+        const bool matches_old =
+            blob.old_present
+                ? (dest_state == FileHashState::kPresent && dest_hash == blob.old_hash)
+                : (dest_state == FileHashState::kAbsent);
+        if (!matches_old) {
+            ok = false;
+            break;
+        }
+        // Find the staged replacement carrying the new bytes, and drop any
+        // duplicate staging files of the same destination.
+        const std::string staging_prefix = blob.name + blackwall::kSaveStagingMarker;
+        fs::path chosen;
+        std::vector<fs::path> extras;
+        std::error_code iter_ec;
+        for (const auto& entry : fs::directory_iterator(dir, iter_ec)) {
+            if (iter_ec) {
+                break;
+            }
+            if (!entry.is_regular_file(iter_ec)) {
+                continue;
+            }
+            const std::string name = entry.path().filename().string();
+            if (name.rfind(staging_prefix, 0) != 0) {
+                continue;
+            }
+            if (chosen.empty()) {
+                uint64_t staged_hash = 0;
+                if (HashRegularFile(entry.path(), &staged_hash) == FileHashState::kPresent &&
+                    staged_hash == blob.new_hash) {
+                    chosen = entry.path();
+                    continue;
+                }
+            }
+            extras.push_back(entry.path());
+        }
+        if (iter_ec || chosen.empty()) {
+            ok = false;
+            break;
+        }
+        const blackwall::AtomicWriteOutcome replaced = blackwall::ReplaceFileWithRetry(
+            chosen.string(), final_path.string());
+        for (const fs::path& extra : extras) {
+            std::error_code extra_ec;
+            fs::remove(extra, extra_ec);
+        }
+        if (!replaced.ok) {
+            ok = false;
+            break;
+        }
+    }
+    if (!ok) {
+        // The staged bytes no longer complete the journal: refuse it rather
+        // than replay it again on every open, and keep what disk holds.
+        std::error_code cleanup_ec;
+        fs::remove(journal_path, cleanup_ec);
+        SweepStagingFiles(dir);
+        blackwall::SaveJournalNoteRefused();
+        LogSaveJournalAction("refused", journal.update_id, journal.blobs.size());
+        return SaveJournalResolution::kRefused;
+    }
+    std::error_code remove_ec;
+    fs::remove(journal_path, remove_ec);
+    SweepStagingFiles(dir);
+    blackwall::SaveJournalNoteReplayed();
+    LogSaveJournalAction("roll_forward", journal.update_id, journal.blobs.size());
+    return SaveJournalResolution::kReplayed;
+}
+
+// Resolves the journal of every container under a provider root before any
+// staging debris is swept.
+void ResolveContainerJournalsInRoot(const fs::path& root) {
+    std::error_code ec;
+    if (!fs::exists(root, ec)) {
+        return;
+    }
+    for (const auto& entry : fs::directory_iterator(root, ec)) {
+        if (entry.is_directory(ec)) {
+            ResolveContainerJournal(entry.path());
+        }
+    }
 }
 
 // Bytes the provider would hold once the update is committed: `base_size`
@@ -1171,8 +1374,11 @@ XGameResult XGameSaveInitializeProvider(
     if (quota_override != 0) {
         p->max_quota_bytes = quota_override;
     }
-    // An interrupted update can leave staging files behind; opening the
-    // provider sweeps them so a restart starts from committed blobs only.
+    // An interrupted update can leave a journal and staging files behind;
+    // opening the provider resolves every journal first (a complete one
+    // needs its staged files to roll forward), then sweeps the debris so a
+    // restart starts from committed blobs only.
+    ResolveContainerJournalsInRoot(p->root_dir);
     SweepContainerStagingFiles(p->root_dir);
     p->evidence_token = blackwall::save_evidence::SaveEvidenceNoteProviderOpened(
         p->config_id, p->root_dir.string());
@@ -1299,6 +1505,7 @@ XGameResult XGameSaveCreateContainer(
     c->dir_path = provider->root_dir / SanitizeSaveName(name);
     std::error_code ec;
     fs::create_directories(c->dir_path, ec);
+    ResolveContainerJournal(c->dir_path);
     SweepStagingFiles(c->dir_path);
     RegisterValidHandle(c);
     *containerContext = c;
@@ -1380,7 +1587,7 @@ XGameResult XGameSaveEnumerateContainerInfo(
         uint64_t total_size = 0;
         for (const auto& f : fs::directory_iterator(entry.path(), ec)) {
             if (f.is_regular_file(ec) &&
-                !IsSaveStagingName(f.path().filename().string())) {
+                !blackwall::IsSaveMetadataName(f.path().filename().string())) {
                 ++blob_count;
                 total_size += f.file_size(ec);
             }
@@ -1526,6 +1733,9 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
 
     std::error_code ec;
     fs::create_directories(dir, ec);
+    // A journal an earlier update of this container left behind is resolved
+    // before this update touches anything, then the staging debris goes.
+    ResolveContainerJournal(dir);
     SweepStagingFiles(dir);
 
     // The quota is settled before any temporary is created or any blob is
@@ -1550,6 +1760,10 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
     struct StagedBlob {
         fs::path staging_path;
         fs::path final_path;
+        std::string destination_name;
+        bool old_present = false;
+        uint64_t old_hash = 0;
+        uint64_t new_hash = 0;
     };
     std::vector<StagedBlob> staged;
     staged.reserve(updateContext->pending_writes.size());
@@ -1567,10 +1781,44 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
             }
             return XGR_E_FAIL;
         }
-        staged.push_back({std::move(staging_path), std::move(final_path)});
+        StagedBlob entry;
+        entry.staging_path = std::move(staging_path);
+        entry.final_path = final_path;
+        entry.destination_name = final_path.filename().string();
+        entry.new_hash = blackwall::SaveJournalHash(
+            bytes.empty() ? nullptr : bytes.data(), bytes.size());
+        uint64_t old_hash = 0;
+        const FileHashState old_state = HashRegularFile(final_path, &old_hash);
+        if (old_state == FileHashState::kFailed) {
+            std::error_code cleanup_ec;
+            fs::remove(entry.staging_path, cleanup_ec);
+            for (const auto& staged_blob : staged) {
+                fs::remove(staged_blob.staging_path, cleanup_ec);
+            }
+            return XGR_E_FAIL;
+        }
+        entry.old_present = old_state == FileHashState::kPresent;
+        entry.old_hash = old_hash;
+        // Two raw names can sanitize to one destination; the earlier staged
+        // file of the same destination is superseded here so the journal lists
+        // every destination once, in replace order.
+        bool superseded = false;
+        for (auto& earlier : staged) {
+            if (earlier.destination_name == entry.destination_name) {
+                std::error_code cleanup_ec;
+                fs::remove(earlier.staging_path, cleanup_ec);
+                earlier.staging_path = std::move(entry.staging_path);
+                earlier.new_hash = entry.new_hash;
+                superseded = true;
+                break;
+            }
+        }
+        if (!superseded) {
+            staged.push_back(std::move(entry));
+        }
         if (interrupt_after != 0 && staged.size() >= interrupt_after) {
             // Simulated interruption for the crash-safety test: the update
-            // stops as if the process had ended before the replace phase.
+            // stops as if the process had ended before the journal is written.
             // Nothing is replaced and the staged files stay as the debris a
             // crash leaves for the next open to sweep.
             interrupted = true;
@@ -1581,20 +1829,71 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
         return XGR_E_ABORT;
     }
 
+    // Issue #849: one update journal before the first replace, naming the
+    // update id, the ordered blob list and the old and new content hashes of
+    // every blob. A clean update removes it after the last replace and the
+    // deletes.
+    blackwall::SaveJournal journal;
+    journal.update_id =
+        g_save_journal_update_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    for (const auto& staged_blob : staged) {
+        blackwall::SaveJournalBlob entry;
+        entry.name = staged_blob.destination_name;
+        entry.old_present = staged_blob.old_present;
+        entry.old_hash = staged_blob.old_hash;
+        entry.new_present = true;
+        entry.new_hash = staged_blob.new_hash;
+        journal.blobs.push_back(std::move(entry));
+    }
+    for (const auto& del_name : updateContext->pending_deletes) {
+        if (updateContext->pending_writes.count(del_name) != 0) {
+            continue;
+        }
+        const std::string dest_name = SanitizeSaveName(del_name);
+        uint64_t old_hash = 0;
+        const FileHashState old_state = HashRegularFile(dir / dest_name, &old_hash);
+        if (old_state != FileHashState::kPresent) {
+            continue;  // a delete of a blob that does not exist changes nothing
+        }
+        blackwall::SaveJournalBlob entry;
+        entry.name = dest_name;
+        entry.old_present = true;
+        entry.old_hash = old_hash;
+        entry.new_present = false;
+        journal.blobs.push_back(std::move(entry));
+    }
+    const fs::path journal_path = dir / blackwall::kSaveJournalFileName;
+    const bool use_journal = !journal.blobs.empty();
+    if (use_journal && !blackwall::WriteSaveJournalFile(journal_path, journal)) {
+        std::error_code cleanup_ec;
+        fs::remove(journal_path, cleanup_ec);
+        for (const auto& staged_blob : staged) {
+            fs::remove(staged_blob.staging_path, cleanup_ec);
+        }
+        return XGR_E_FAIL;
+    }
+
     // Publish: one atomic replace per blob, so every destination is either the
-    // complete old blob or the complete new one.
+    // complete old blob or the complete new one. The journal stays on disk
+    // until the last replace and the deletes have completed.
+    const uint64_t interrupt_after_published = ParsePositiveDecimal(
+        std::getenv("BLACKWALL_SAVE_INTERRUPT_AFTER_PUBLISHED_BLOBS"));
     size_t published = 0;
     for (const auto& staged_blob : staged) {
         const blackwall::AtomicWriteOutcome replaced = blackwall::ReplaceFileWithRetry(
             staged_blob.staging_path.string(), staged_blob.final_path.string());
         if (!replaced.ok) {
-            std::error_code cleanup_ec;
-            for (size_t i = published; i < staged.size(); ++i) {
-                fs::remove(staged[i].staging_path, cleanup_ec);
-            }
+            // Leave the journal and the remaining staged blobs for the next
+            // open to roll forward or refuse.
             return XGR_E_FAIL;
         }
         ++published;
+        if (interrupt_after_published != 0 && published >= interrupt_after_published) {
+            // Simulated interruption for the crash-safety test: the update
+            // stops between two replaces, as a crash does, with the journal
+            // and the remaining staged files left for the next open.
+            return XGR_E_ABORT;
+        }
     }
 
     // Deletes run only once every replacement is in place, so a failure during
@@ -1605,6 +1904,10 @@ XGameResult XGameSaveSubmitUpdate(XGameSaveUpdateHandle updateContext) {
         }
         std::error_code remove_ec;
         fs::remove(dir / SanitizeSaveName(del_name), remove_ec);
+    }
+    if (use_journal) {
+        std::error_code remove_ec;
+        fs::remove(journal_path, remove_ec);
     }
     // Issue #742: every committed blob feeds the save evidence record. Inert
     // while BLACKWALL_SAVE_EVIDENCE_OUT is unset.
@@ -1856,7 +2159,7 @@ XGameResult XGameSaveEnumerateBlobInfo(
     }
     for (const auto& entry : fs::directory_iterator(container->dir_path, ec)) {
         if (!entry.is_regular_file(ec) ||
-            IsSaveStagingName(entry.path().filename().string())) {
+            blackwall::IsSaveMetadataName(entry.path().filename().string())) {
             continue;
         }
         entries.emplace_back(entry.path().filename().string(),
@@ -2515,8 +2818,18 @@ bool XMemVirtualFree(void* address, size_t size, uint32_t freeType) {
 
 namespace {
 
+// Issue #847: the section options the guest XMem allocator builds once from
+// the environment switches (BLACKWALL_XMEM_VEH_WATCH, BLACKWALL_XMEM_FILEBACKED
+// and BLACKWALL_XMEM_SECTION_DIR). The unified manager and every routed guest
+// allocation's range descriptor share these options.
+const blackwall::XMemSectionOptions& GuestXMemSectionOptions() {
+    static const blackwall::XMemSectionOptions options =
+        blackwall::XMemSectionOptionsFromEnvironment();
+    return options;
+}
+
 blackwall::UnifiedMemoryManager& GetUnifiedMem() {
-    static blackwall::UnifiedMemoryManager mgr;
+    static blackwall::UnifiedMemoryManager mgr(GuestXMemSectionOptions());
     return mgr;
 }
 
@@ -2802,15 +3115,22 @@ int32_t XMemAllocatePhysicalPages(
     // The plan the adapter gets is the plan these pages are served under; asking
     // for the shared runtime initializes it once, from DXGI, for both DLLs.
     blackwall::XMemRuntime& xmem_runtime = blackwall::SharedXMemRuntime();
-    // Issue #638: behind the existing open-heap switch, route this guest
-    // allocation's range descriptor through the per-range policy. The shim page
-    // table still serves the allocation; only when the policy takes rung 3 and
-    // the existing-heaps probe accepts the range is it recorded on an opened
-    // heap. With the switch off none of this runs and the path is unchanged.
-    if (blackwall::XMemOpenHeapSwitchIsOn(std::getenv("BLACKWALL_XMEM_OPEN_HEAP"))) {
+    // Issue #638 and #847: when the mapping engine is enabled (or the existing
+    // open-heap switch is), route this guest allocation's range descriptor
+    // through the per-range policy, so rungs 1 and 2 are decided and counted as
+    // well as the heap rung. The shim page table still serves the allocation;
+    // only when the policy takes rung 3 and the existing-heaps probe accepts
+    // the range is it recorded on an opened heap. The heap rung stays behind
+    // BLACKWALL_XMEM_OPEN_HEAP: with it off the router records the rung and
+    // falls through to the shim page table, counted. With neither switch armed
+    // none of this runs and the path is unchanged.
+    const bool xmem_engine_on = blackwall::XMemSwitchIsOn(std::getenv("BLACKWALL_XMEM_MAPPING"));
+    const bool open_heap_on =
+        blackwall::XMemOpenHeapSwitchIsOn(std::getenv("BLACKWALL_XMEM_OPEN_HEAP"));
+    if (xmem_engine_on || open_heap_on) {
         blackwall::XMemGuestAllocationRouter& router = xmem_runtime.GuestAllocations();
         router.SetEnabled(true);
-        if (!router.HasHeapOpener()) {
+        if (open_heap_on && !router.HasHeapOpener()) {
             // Issue #767: the first rung 3 decision builds the live probe from
             // the registered process device; the support answer is cached per
             // device and a refusal leaves the shim path unchanged.
@@ -2818,23 +3138,44 @@ int32_t XMemAllocatePhysicalPages(
         }
         blackwall::XMemRangeDescriptor range = blackwall::MakeXMemGuestAllocationDescriptor(
             static_cast<uint64_t>(first_frame) * (kXMemPageSize / kXMemFramesPerPage), total_bytes,
-            blackwall::XMemRangeClass::R2CpuAndGpu);
+            blackwall::XMemRangeClass::R2CpuAndGpu, GuestXMemSectionOptions());
 #if defined(_WIN32)
         range.committed = section->handle != nullptr;
 #else
         range.committed = !section->fallback_storage.empty();
 #endif
+        // The armed state of the dirty-page watch and file-backed switches is
+        // logged once process-wide, and only when at least one is armed.
+        static std::once_flag guest_options_logged;
+        std::call_once(guest_options_logged, [&range]() {
+            if (!range.dirty_page_watch && !range.file_backed_sections) {
+                return;
+            }
+            char line[192] = {};
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][xmem] guest-allocation options watch=%s backing=%s\n",
+                          range.dirty_page_watch ? "on" : "off",
+                          range.file_backed_sections ? "file-backed" : "pagefile-backed");
+            std::fputs(line, stderr);
+            std::fflush(stderr);
+        });
         const blackwall::XMemGuestAllocationRoute route = router.Route(range);
         if (TraceEnabled()) {
-            char line[256] = {};
+            char line[384] = {};
             std::snprintf(line, sizeof(line),
                           "[Blackwall][xmem] guest-route base=0x%llX bytes=0x%llX rung=%s "
-                          "action=%s probe=%s\n",
+                          "action=%s probe=%s placement=0x%llX+0x%llX heap=%s watch=%s "
+                          "backing=%s\n",
                           static_cast<unsigned long long>(range.base),
                           static_cast<unsigned long long>(range.size),
                           blackwall::XMemRungName(route.served.rung),
                           blackwall::XMemGuestRouteActionName(route.action),
-                          blackwall::XMemProbeOutcomeName(route.probe_outcome));
+                          blackwall::XMemProbeOutcomeName(route.probe_outcome),
+                          static_cast<unsigned long long>(route.placement.base),
+                          static_cast<unsigned long long>(route.placement.size),
+                          route.placement.heap ? "yes" : "no",
+                          range.dirty_page_watch ? "on" : "off",
+                          range.file_backed_sections ? "file-backed" : "pagefile-backed");
             std::fputs(line, stderr);
             std::fflush(stderr);
         }

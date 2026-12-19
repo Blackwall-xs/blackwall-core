@@ -166,8 +166,11 @@ inline constexpr size_t kMaxHotsetUncoveredHashes = 64;
 
 // The report answers the warm-start question the manifest coverage alone cannot:
 // are the states the last run actually drew with backed by valid blobs? Every
-// drawn hash is looked up against the per-state validity `report` already
-// computed. A hash absent from the manifest is uncovered. The schema is
+// drawn state is looked up against the per-state validity `report` already
+// computed, on either identity the hot set line carries: the draw-time state
+// digest and the manifest pipeline key (issue #852). A state matched on
+// neither identity is absent from the manifest, and one whose two keys differ
+// raises the key-mismatch count. The schema is
 // `blackwall.warm-cache-hotset-coverage/1`.
 struct HotsetCoverageReport {
     static constexpr std::string_view kSchema =
@@ -187,6 +190,11 @@ struct HotsetCoverageReport {
     uint64_t absent_drawn_states = 0;
     uint64_t corrupt_drawn_states = 0;
     uint64_t missing_drawn_states = 0;
+    // Issue #852: drawn states whose line carried both a draw-time digest and
+    // a manifest pipeline key and the two differ. The state is still judged on
+    // both identities, so a state the draw-time digest alone would have
+    // reported absent is covered when its manifest pipeline key is a hit.
+    uint64_t key_mismatch_drawn_states = 0;
     // covered_drawn_states / drawn_states as a percentage, zero when no state
     // was drawn.
     double coverage_pct = 0.0;
@@ -195,8 +203,9 @@ struct HotsetCoverageReport {
 };
 
 // Pure: walks `hotset` against the per-state validity in `report` and answers
-// the drawn coverage. The hot set is a record, not a contract: duplicate
-// hashes collapse and a zero hash is ignored.
+// the drawn coverage, matching each drawn state on its draw-time digest or on
+// its manifest pipeline key. The hot set is a record, not a contract:
+// duplicate hashes collapse and a zero hash is ignored.
 HotsetCoverageReport ComputeHotsetCoverage(const WarmCacheCoverageReport& report,
                                            const std::vector<HotsetEntry>& hotset);
 
@@ -243,5 +252,24 @@ uint64_t WarmCacheIdentity();
 // The faulted-pipeline list path inside `directory`, or empty when the
 // directory is empty.
 std::string WarmCacheFaultedListPath(const std::string& directory);
+
+// ---------------------------------------------------------------------------
+// Issue #841 - the synthetic shader blob set the Stage 4 bench drives
+// ---------------------------------------------------------------------------
+//
+// The bench's shader and PSO cache counters are measured over a fixed set of
+// synthetic shader blobs, never a title's bytes and never a binary file: the
+// same four generic blob identities and short contents as the checked-in
+// warm-cache fixture table (tests/fixtures/warm-cache/blobs.txt), carried here
+// so the bench binary does not depend on the test tree. Every blob is a name,
+// a 64-bit identity parsed from that name and a small byte string.
+struct SyntheticShaderBlob {
+    uint64_t key = 0;
+    std::string name;
+    std::string bytes;
+};
+
+// The fixed four-blob set, in ascending key order.
+const std::vector<SyntheticShaderBlob>& SyntheticShaderBlobSet();
 
 }  // namespace blackwall::gpu
