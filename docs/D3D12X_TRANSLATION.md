@@ -372,3 +372,34 @@ refusal, the stencil planes, the stand-in, the debounce decision),
 `test_d3d12x_extended_slots` (the X entry point through the guest COM path).
 Not verified: a retail title's actual view and state mix (ADR 0003), and the
 3D slice selection beyond the documented gap.
+
+## Streamed buffer range pool (issue #685)
+
+`StreamedBufferRangePool` (`include/blackwall/gpu/streamed_buffer_range_pool.h`,
+`src/gpu/streamed_buffer_range_pool.cpp`) is a device-free core for the small
+streamed buffers that would otherwise be backed one host resource each. The
+pool owns no device and calls no host allocation API: slabs arrive and go back
+through the `create_slab` and `destroy_slab` callbacks of
+`StreamedBufferPoolConfig`, and the pool keeps each returned handle as given
+(its resource must be non-null and its size at least `slab_size_bytes`).
+
+Ranges are carved first-fit: `Allocate(size, alignment, out)` rounds the size
+up to the alignment, splits the head and tail free extents when a hole is
+larger, and fails closed on a zero size, a non-power-of-two alignment, an
+alignment overflow, a request larger than a slab or slab exhaustion. A
+`StreamedBufferRange` names its slab id, resource, `gpu_va = slab.gpu_va +
+offset`, offset and rounded size. `Free` checks the slab id, the size and an
+overflow-safe offset plus size against the slab handle size, refuses a double
+free or a never-allocated range, and returns the bytes to the free list at once
+when the completed fence has already reached `fence_value`; above it the range
+is queued as retired. `RetireCompleted(completed_fence)` advances the fence and
+returns every queued range to its slab, coalescing adjacent extents, and
+`Stats()` reports slab, live, free, retired, allocation, reuse and failure
+counts. All public methods are thread-safe under one lock, and the two slab
+callbacks must not re-enter the pool.
+
+The pool is class B and unwired: `src/shims/d3d12_xs_shim.cpp` has no call site
+for it, no switch arms it and no default path changes, so no A/B measurement
+applies. `tests/test_streamed_buffer_range_pool.cpp` (`cpu` label) covers
+alignment, reuse, fence-deferred retirement, the overflow and exhaustion
+refusals and teardown through the callbacks.

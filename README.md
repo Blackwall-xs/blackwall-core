@@ -13,7 +13,7 @@
 
 Blackwall is a runner under construction. The table below counts shims, exports and API items that exist and are covered by tests, not titles that run: **no title runs end to end today**, and the synthetic x86-64 packages built from source in this repository are the only thing CI or a unit test executes.
 
-**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `225/225` targets, `223` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
+**Coverage:** `99.9%` (697 of 698 tracked in-scope shim and API items across Tier 1–3 milestones) · **Exports:** `565` · **Tests:** `226/226` targets, `224` passed, `2` skipped on WARP · **Target:** `Xbox Series X|S (Gen9)`
 
 | Subsystem | Category | Progress | Coverage | Details |
 | :--- | :--- | :---: | :---: | :--- |
@@ -166,8 +166,11 @@ repository is public, so no invitation is needed.
    frame-log probe and baseline comparison of issue #652), `stage4-bench` (display
    name `Stage 4 bench report`, the warm, cold cache and 30 fps tier bench runs
    with their performance gate), `cpu-shader-linux` (the RDNA2 CPU host tests),
-   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and
-   `vulkan-portable-linux` (the portable Vulkan host tests with no display). Two
+   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`),
+   `vulkan-portable-linux` (the portable Vulkan host tests with no display) and
+   `sanitizers-linux` (issue #775: the portable Linux host targets in a
+   separate build tree with the address and undefined sanitizers, non-required
+   until one clean run is recorded). Two
    optional hardware GPU lanes, `live-gpu-windows` and `live-vulkan-linux`, run
    only on manual `workflow_dispatch` on self-hosted runners; their runner
    requirements and evidence artifacts are in [docs/TESTING.md](docs/TESTING.md).
