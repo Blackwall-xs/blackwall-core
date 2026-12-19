@@ -662,6 +662,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRACE_AV", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRIM_DRIVER_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TRIM_SPARE_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_UAV_WRITEBACK", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #564 sets the lift's unsupported-opcode option, which is folded
         // into the lift key, so changing this switch invalidates cached
