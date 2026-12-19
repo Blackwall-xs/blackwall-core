@@ -42,16 +42,23 @@ No title binary, asset, offset or capture is used by either.
   engine refuses to return a relocated address and reports the reservation as
   failed instead. Windows and Linux are the supported hosts.
 - **Map, scatter and unmap.** PFNs are mapped one per 64 KiB page. Scatter
-  accepts a different PFN per address. A PFN may be bound at most once: a
-  frame that is already bound at another address is refused, so one address
-  can never free a frame another address still uses. Unmap preserves the
-  reservation so the range can be mapped again.
+  accepts a different PFN per address. The binding table keys on frame and
+  view with an alias count: one frame may be bound at several addresses, each
+  bind adding a view and one alias, and a write through one exact-path view is
+  visible through every other. Unbinding one view leaves the frame bound at
+  the addresses that remain, and a frame the allocator owns returns to the
+  store only when its last view is dropped. Unmap preserves the reservation so
+  the range can be mapped again.
 - **Metrics.** Per-operation count, total and maximum nanoseconds for reserve,
   commit, decommit, release, map, unmap and scatter. Copied bytes are recorded
   in total and per frame; `BeginFrame`/`EndFrame` roll the per-frame counter.
-  ADR 0004 adds per range class: `ranges_by_rung[rung][class]`,
-  `bytes_copied_by_class[class]`, `refused_ranges` for every refusal and
-  `refused_distinct_ranges` for the ones that got a log line.
+  Frame aliases are carried too: `aliased_frames` (frames bound at two or more
+  addresses right now), `max_frame_aliases` (the most views one frame reached
+  since reset) and `alias_bindings_total` (binds that added a second or later
+  view of a frame already bound). ADR 0004 adds per range class:
+  `ranges_by_rung[rung][class]`, `bytes_copied_by_class[class]`,
+  `refused_ranges` for every refusal and `refused_distinct_ranges` for the ones
+  that got a log line.
 - **Per-adapter-class D3D12 heap plan.** The adapter is classified integrated,
   discrete, software or unknown, and the plan selects a real heap type:
 
@@ -348,10 +355,10 @@ whole reservation that contains the address, whatever its `size` argument says;
 the address is looked up by containment, so any address inside the reservation
 selects it, not only its base.
 
-**Invariant.** A physical frame is in one of three states: bound to an
-address, free in the store, or retained after a platform unbind failed, which
-means allocated, owned by nobody and never reissued. Two properties hold
-everywhere:
+**Invariant.** A physical frame is in one of three states: bound at one or more
+addresses (the frame table holds its alias count, the number of live views),
+free in the store, or retained after a platform unbind failed, which means
+allocated, owned by nobody and never reissued. Two properties hold everywhere:
 
 1. a frame is never bound to an address and free in the store at the same time;
 2. a frame is never free in the store while a platform view of it is still
@@ -359,9 +366,11 @@ everywhere:
 
 The third state is reachable, deliberately, on the rollback path of a failed
 multi-page bind and in a teardown: the frame is already allocated and no address
-can be told to drop its view, so handing the frame back would let a second
-address alias it. A bounded leak is taken over giving one 64 KiB frame to two
-addresses.
+can be told to drop its view, so handing the frame back would let a later bind
+take the same 64 KiB frame while a platform view of it is still mapped. A
+bounded leak is taken over that. A frame with several live views is not in that
+state: its alias count keeps it allocated until the last view drops, and a
+failed unbind retains the frame for every remaining view as well.
 
 The invariant holds on the failing paths too. When a multi-page `Map`,
 `MapScatter` or `Commit` fails part way, the pages it already bound are rolled
@@ -387,16 +396,21 @@ bounded leak, taken over a frame that two addresses would alias.
 
 The decision is a pure function, `blackwall::detail::FramesToFree`. It takes a
 list of per-frame outcomes - whether the allocator owns the frame, whether it was
-bound, and whether its unbind succeeded - and returns the frames to free. It
-calls no platform function, so every combination is covered by a unit test even
-though the platform failures themselves cannot be forced from a test. Every path
-that drops a binding builds that list and uses the same function: the rollback of
-a failed `Commit`, `Unmap`, `Decommit`, `Release` and the destructor. The function
-also decides that a PFN appears in the batch at most once, and decides it
-conservatively: an occurrence that says "keep allocated" keeps the PFN out of the
-batch for every occurrence of it. That is required, not cosmetic, because the
-store rejects a whole batch that repeats a frame and the never-bound frames would
-be lost with it.
+bound, whether its unbind succeeded, and whether the frame must stay allocated
+because another live view still binds it or because its frame table entry is
+retained - and returns the frames to free. It calls no platform function, so
+every combination is covered by a unit test even though the platform failures
+themselves cannot be forced from a test. Every path that drops a binding builds
+that list and uses the same function: the rollback of a failed `Commit`, `Unmap`,
+`Decommit`, `Release` and the destructor. Each batch marks the frames that still
+have a live view or a retained entry after the whole batch ran, never per view,
+so one `Unmap` that drops two views of one owned frame frees the frame once and
+one `Unmap` that drops one of two views keeps it. The function also decides that
+a PFN appears in the batch at most once, and decides it conservatively: an
+occurrence that says "keep allocated" keeps the PFN out of the batch for every
+occurrence of it. That is required, not cosmetic, because the store rejects a
+whole batch that repeats a frame and the never-bound frames would be lost with
+it.
 
 A 2 MiB page needs one whole free 2 MiB cluster. Unlike the store's 64 KiB
 `AllocatePages`, there is no fallback to fragmented frames for `Commit` with
@@ -409,17 +423,17 @@ fails with `OutOfMemory`.
   selection, not AAA title memory behaviour.
 - 2 MiB pages are allocated and tracked as clusters, but the platform view is
   still mapped in 64 KiB placeholders. There is no single 2 MiB view yet.
-- The allocator binds a PFN at most once, so a title cannot map one frame at
-  two game addresses through `Map`/`Commit` in this stage. The page store
-  itself will map one frame at several addresses (`MapPageAtIdentity`), and the
-  dirty-page watch already reports a write through any of those views as a
-  write to the frame, but reference-counted aliases through the allocator - the
-  frame returning to the store only when the last alias is unbound - are not
-  there yet.
+- One frame can be bound at several addresses through the alias count, but
+  `Commit` still allocates fresh frames: a second view of a committed frame is
+  added by `Map` or `MapScatter` naming its PFN, and there is no separate
+  commit-alias form. On the exact path the views share the frame's section
+  pages, so a write through one view is visible through every other.
 - The copy fallback copies through the store on map and unmap, so it has
   snapshot semantics per view rather than the shared memory of the exact
-  Windows path. One PFN cannot be mapped twice, so there is no second view to
-  keep in sync.
+  Windows path. Each view is a private identity page seeded from the store at
+  bind and copied back at unbind: a write through one view of an aliased frame
+  is not visible through another view of the same frame, and when two views
+  unbind the copy that goes back to the store last wins there.
 - **The allocator destructor copies bound fallback pages back to the store.**
   On a host without exact-host-VA the page contents live in a private page at
   the identity address. Before the `XMemVirtualAllocator` destructor drops a
