@@ -59,6 +59,22 @@ constexpr uint64_t kVirtualGamepadId = 1;
 constexpr uint64_t kVirtualKeyboardId = 2;
 constexpr uint64_t kVirtualMouseId = 3;
 
+// Issue #845: the public header's device-not-found code, the first of the
+// 0x838A000x GameInput facility codes the two reading codes follow.
+constexpr int32_t kGAMEINPUT_E_DEVICE_NOT_FOUND = static_cast<int32_t>(0x838A0001u);
+// Exact "1" answers the offline-answerable IGameInput and IGameInputDevice
+// slots from the virtual device model; unset or any other value leaves every
+// one of them on the named counted E_NOTIMPL refusal. Read at each call.
+constexpr const char* kInputDeviceSlotsSwitch = "BLACKWALL_INPUT_DEVICE_SLOTS";
+// The report view a virtual device hands out is bounded like an injected raw
+// HID report and is read only.
+constexpr size_t kDeviceRawReportCapacity = 4096;
+
+bool InputDeviceSlotsEnabled() {
+    const char* value = std::getenv(kInputDeviceSlotsSwitch);
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
 #if defined(_WIN32)
 #define BLACKWALL_GI_CALL __stdcall
 #else
@@ -100,6 +116,7 @@ enum GiCallbackType : uint32_t {
     kGiCallbackDevice = 0,
     kGiCallbackReading = 1,
     kGiCallbackSystemButton = 2,
+    kGiCallbackKeyboardLayout = 3,
 };
 
 struct GiCallbackRecord {
@@ -145,6 +162,14 @@ struct GameInputObject {
     uint64_t next_snapshot_index = 1;
     std::unordered_map<uint64_t, GiCallbackRecord> callbacks;
     uint32_t focus_policy = 0;
+    // Issue #845: the OEM device support a title enabled through
+    // IGameInput::EnableOemDeviceSupport (slot 20), recorded and never applied.
+    bool oem_device_support = false;
+    uint32_t oem_vendor_id = 0;
+    uint32_t oem_product_id = 0;
+    uint32_t oem_interface_num = 0;
+    uint32_t oem_collection_num = 0;
+    uint32_t oem_supported_input = 0;
 
     // State behind the guest-facing readings (IGameInput::GetCurrentReading).
     bool gamepad_injected = false;
@@ -354,6 +379,7 @@ struct GiDeviceProxy {
     const GiComFn* lpVtbl = nullptr;
     std::atomic<uint32_t> ref_count{1};
     std::atomic<bool> input_synchronized{false};
+    uint64_t device_id = 0;
     GiString name{};
     alignas(8) uint8_t info[kDeviceInfoSize] = {};
 };
@@ -389,6 +415,9 @@ struct GiRawReportProxy {
     uint32_t size = 0;
     uint32_t item_count = 0;
     const void* items = nullptr;
+    // Issue #845: a report view a virtual device hands out is a read-only copy,
+    // so a raw data write through it changes nothing.
+    bool read_only = false;
     std::vector<uint8_t> data;
 };
 
@@ -525,6 +554,12 @@ intptr_t BLACKWALL_GI_CALL DevTracedSlot(void*, uintptr_t a1, uintptr_t a2, uint
     return kE_NOTIMPL;
 }
 
+// Issue #845: the device slots answered from the virtual device model once the
+// switch is armed. Defined after the raw report proxy they build.
+intptr_t BLACKWALL_GI_CALL DevCreateRawDeviceReport(void*, uint32_t, uint32_t, uintptr_t);
+intptr_t BLACKWALL_GI_CALL DevGetRawDeviceFeature(void*, uint32_t, uintptr_t);
+intptr_t BLACKWALL_GI_CALL DevSetRawDeviceFeature(void*, uintptr_t);
+
 // The virtual controller advertises no force feedback motors, so a motor is
 // never powered and a gain write has nothing to change.
 intptr_t BLACKWALL_GI_CALL DevIsForceFeedbackMotorPoweredOn(void*, uintptr_t, uintptr_t, uintptr_t) {
@@ -587,6 +622,9 @@ std::array<GiComFn, 22> BuildDeviceVtable() {
     vtbl[11] = &DevSetInputSynchronizationState;
     vtbl[12] = &DevSendInputSynchronizationHint;
     vtbl[13] = &DevPowerOff;
+    vtbl[14] = reinterpret_cast<GiComFn>(&DevCreateRawDeviceReport);
+    vtbl[15] = reinterpret_cast<GiComFn>(&DevGetRawDeviceFeature);
+    vtbl[16] = reinterpret_cast<GiComFn>(&DevSetRawDeviceFeature);
     vtbl[20] = &DevAcquireExclusiveRawDeviceAccess;
     vtbl[21] = &DevReleaseExclusiveRawDeviceAccess;
     return vtbl;
@@ -598,9 +636,11 @@ const auto kGiDeviceVtbl = BuildDeviceVtable();
 // 32-byte device id at +0x20, the supported input kinds at +0x68 and, at
 // +0x130, a pointer to the length-prefixed name this proxy also owns.
 GiDeviceProxy* MakeVirtualDevice(
-    const char* name, const char* id, uint16_t vendor, uint16_t product, uint32_t supported) {
+    const char* name, const char* id, uint16_t vendor, uint16_t product, uint32_t supported,
+    uint64_t device_id) {
     auto* d = new GiDeviceProxy();
     d->lpVtbl = kGiDeviceVtbl.data();
+    d->device_id = device_id;
     const size_t name_len = std::strlen(name);
     d->name.size_in_bytes = static_cast<uint32_t>(name_len);
     d->name.code_point_count = static_cast<uint32_t>(name_len);
@@ -617,7 +657,7 @@ GiDeviceProxy* MakeVirtualDevice(
 GiDeviceProxy& VirtualGamepad() {
     static GiDeviceProxy* const device =
         MakeVirtualDevice("Blackwall Virtual Gamepad", "Blackwall.VirtualGamepad.0", 0x045Eu, 0x0B12u,
-                          kPadSupportedInput);
+                          kPadSupportedInput, kVirtualGamepadId);
     return *device;
 }
 
@@ -626,15 +666,16 @@ GiDeviceProxy& VirtualGamepad() {
 // device. They carry the same vendor and product ids the flat device table
 // reports.
 GiDeviceProxy& VirtualKeyboard() {
-    static GiDeviceProxy* const device = MakeVirtualDevice(
-        "Blackwall Virtual Keyboard", "Blackwall.VirtualKeyboard.0", 0x045Eu, 0x0001u, GAMEINPUT_KIND_KEYBOARD);
+    static GiDeviceProxy* const device =
+        MakeVirtualDevice("Blackwall Virtual Keyboard", "Blackwall.VirtualKeyboard.0", 0x045Eu, 0x0001u,
+                          GAMEINPUT_KIND_KEYBOARD, kVirtualKeyboardId);
     return *device;
 }
 
 GiDeviceProxy& VirtualMouse() {
     static GiDeviceProxy* const device =
         MakeVirtualDevice("Blackwall Virtual Mouse", "Blackwall.VirtualMouse.0", 0x045Eu, 0x0002u,
-                          GAMEINPUT_KIND_MOUSE);
+                          GAMEINPUT_KIND_MOUSE, kVirtualMouseId);
     return *device;
 }
 
@@ -701,6 +742,7 @@ intptr_t BLACKWALL_GI_CALL ReadRawGetRawData(void* self, uintptr_t buffer_size, 
 
 intptr_t BLACKWALL_GI_CALL ReadRawSetRawData(void* self, uintptr_t buffer_size, uintptr_t buffer, uintptr_t) {
     auto* report = static_cast<GiRawReportProxy*>(self);
+    if (report->read_only) return 0;
     if (!buffer || buffer_size != report->data.size()) return 0;
     if (buffer_size > 0) std::memcpy(report->data.data(), reinterpret_cast<const void*>(buffer), buffer_size);
     return 1;
@@ -740,6 +782,83 @@ constexpr std::array<GiComFn, 12> BuildRawReportVtable() {
 }
 
 const std::array<GiComFn, 12> kGiRawReportVtbl = BuildRawReportVtable();
+
+// ---------------------------------------------------------------------------
+// Issue #845: the raw device report and feature slots of IGameInputDevice.
+// The virtual pad keeps the bytes of its last injected raw HID report; the
+// keyboard and mouse carry none. A report handed out for a device is a bounded
+// read-only copy of those bytes, so no caller can write through it.
+// ---------------------------------------------------------------------------
+
+struct PadRawReportStore {
+    std::mutex mu;
+    std::vector<uint8_t> bytes;
+};
+
+PadRawReportStore& PadRawReports() {
+    static PadRawReportStore store;
+    return store;
+}
+
+std::vector<uint8_t> DeviceRawReportBytes(uint64_t device_id) {
+    if (device_id != kVirtualGamepadId) return {};
+    std::lock_guard<std::mutex> lk(PadRawReports().mu);
+    return PadRawReports().bytes;
+}
+
+GiRawReportProxy* MakeDeviceReportView(uint64_t device_id, uint32_t report_id, int32_t kind) {
+    auto* report = new (std::nothrow) GiRawReportProxy();
+    if (!report) return nullptr;
+    report->lpVtbl = kGiRawReportVtbl.data();
+    report->device_id = device_id;
+    report->kind = kind;
+    report->report_id = report_id;
+    report->read_only = true;
+    report->data = DeviceRawReportBytes(device_id);
+    if (report->data.size() > kDeviceRawReportCapacity) report->data.resize(kDeviceRawReportCapacity);
+    report->size = static_cast<uint32_t>(report->data.size());
+    return report;
+}
+
+// The public GameInputRawDeviceReportKind value for a feature report.
+constexpr int32_t kRawFeatureReport = 2;
+
+// CreateRawDeviceReport(reportId, reportKind, report) and
+// GetRawDeviceFeature(reportId, report) answer the same bounded read-only view
+// of the virtual pad's raw report bytes.
+template <int Slot>
+intptr_t MakeDeviceReportSlot(void* self, uint32_t report_id, uintptr_t out_report, int32_t kind) {
+    if (!InputDeviceSlotsEnabled()) return DevTracedSlot<Slot>(self, report_id, out_report, 0);
+    auto** out = reinterpret_cast<void**>(out_report);
+    if (!out) return kE_INVALIDARG;
+    *out = nullptr;
+    GiRawReportProxy* report = MakeDeviceReportView(static_cast<GiDeviceProxy*>(self)->device_id, report_id, kind);
+    if (!report) return kE_OUTOFMEMORY;
+    *out = report;
+    return kS_OK;
+}
+
+intptr_t BLACKWALL_GI_CALL DevCreateRawDeviceReport(void* self, uint32_t report_id, uint32_t report_kind,
+                                                    uintptr_t out_report) {
+    return MakeDeviceReportSlot<14>(self, report_id, out_report, static_cast<int32_t>(report_kind));
+}
+
+intptr_t BLACKWALL_GI_CALL DevGetRawDeviceFeature(void* self, uint32_t report_id, uintptr_t out_report) {
+    return MakeDeviceReportSlot<15>(self, report_id, out_report, kRawFeatureReport);
+}
+
+// SetRawDeviceFeature(report): the view is read only, so a write is accepted
+// and changes nothing.
+intptr_t BLACKWALL_GI_CALL DevSetRawDeviceFeature(void* self, uintptr_t report) {
+    if (!InputDeviceSlotsEnabled()) return DevTracedSlot<16>(self, report, 0, 0);
+    if (report == 0) return kE_INVALIDARG;
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInputDevice::SetRawDeviceFeature (slot 16) accepted on the read-only "
+                     "virtual device view\n";
+    }
+    (void)self;
+    return kS_OK;
+}
 
 intptr_t BLACKWALL_GI_CALL ReadQueryInterface(void* self, uintptr_t riid, uintptr_t ppv, uintptr_t) {
     auto** out = reinterpret_cast<void**>(ppv);
@@ -1913,6 +2032,199 @@ intptr_t BLACKWALL_GI_CALL GiNamedRefusalSlot(void*, uintptr_t a1, uintptr_t a2,
     return kE_NOTIMPL;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #845: the remaining offline-answerable IGameInput slots. Each answers
+// from the virtual device model once BLACKWALL_INPUT_DEVICE_SLOTS is exact
+// "1"; otherwise it keeps the named counted E_NOTIMPL refusal above.
+// ---------------------------------------------------------------------------
+
+template <int Slot>
+intptr_t BLACKWALL_GI_CALL GiNamedRefusalSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3);
+
+void GiveVirtualDevice(GiDeviceProxy* device, uintptr_t out_device) {
+    device->ref_count.fetch_add(1, std::memory_order_relaxed);
+    *reinterpret_cast<void**>(out_device) = device;
+}
+
+const std::array<GiDeviceProxy*, 3>& VirtualDevices() {
+    static const std::array<GiDeviceProxy*, 3> devices = {&VirtualGamepad(), &VirtualKeyboard(), &VirtualMouse()};
+    return devices;
+}
+
+intptr_t GiRefuseUnknownDevice(const char* method, uintptr_t value) {
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::" << method << "(0x" << std::hex << value << std::dec
+                  << ") -> GAMEINPUT_E_DEVICE_NOT_FOUND\n";
+    }
+    return kGAMEINPUT_E_DEVICE_NOT_FOUND;
+}
+
+// GetTemporalReading (vtable[7]): the newest retained reading at or before the
+// timestamp, filtered by device when one is named. A timestamp older than the
+// oldest snapshot the bounded ring still keeps answers REFERENCE_READING_TOO_OLD.
+intptr_t BLACKWALL_GI_CALL GiGetTemporalReading(void* self, uint64_t timestamp, uintptr_t device,
+                                                uintptr_t pp_reading) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<7>(self, timestamp, device, pp_reading);
+    auto* obj = static_cast<GameInputObject*>(self);
+    auto** out = reinterpret_cast<void**>(pp_reading);
+    if (!obj || !out || timestamp == 0) return kE_INVALIDARG;
+    *out = nullptr;
+    const uint64_t device_id = DeviceIdForPointer(device);
+    if (device_id == kUnknownDeviceId) return GiRefuseUnknownDevice("GetTemporalReading", device);
+    GiReadingProxy* answer = nullptr;
+    const GiReadingRingEntry* best = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        for (const auto& entry : obj->reading_ring) {
+            if (device_id != 0 && entry.device_id != device_id) continue;
+            if (entry.timestamp <= timestamp && (!best || entry.timestamp >= best->timestamp)) best = &entry;
+        }
+        if (best) answer = ReadingFromRingEntry(*best);
+    }
+    if (!answer) {
+        if (GameInputTraceEnabled()) {
+            std::cerr << "[Blackwall][GameInput] IGameInput::GetTemporalReading(t=" << timestamp
+                      << ") -> GAMEINPUT_E_REFERENCE_READING_TOO_OLD\n";
+        }
+        return kGAMEINPUT_E_REFERENCE_READING_TOO_OLD;
+    }
+    *out = answer;
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::GetTemporalReading(t=" << timestamp
+                  << ") -> S_OK (seq=" << answer->sequence << ")\n";
+    }
+    return kS_OK;
+}
+
+// RegisterKeyboardLayoutCallback (vtable[11]) registers on the shared callback
+// table like the reading, device and system button callbacks, so StopCallback
+// and UnregisterCallback reach its token. Nothing in the offline model changes
+// the keyboard layout, so it never fires.
+intptr_t BLACKWALL_GI_CALL GiRegisterKeyboardLayoutCallback(
+    void* self, uintptr_t device, uintptr_t context, uintptr_t callback_fn, uintptr_t out_token_ptr) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<11>(self, device, context, callback_fn);
+    auto* obj = static_cast<GameInputObject*>(self);
+    if (!obj || !callback_fn) {
+        if (out_token_ptr) *reinterpret_cast<uint64_t*>(out_token_ptr) = 0;
+        return kE_INVALIDARG;
+    }
+    GiCallbackRecord reg;
+    reg.type = kGiCallbackKeyboardLayout;
+    reg.device = device;
+    reg.context = context;
+    reg.callback = callback_fn;
+    const uint64_t tok = StoreCallback(obj, reg, out_token_ptr);
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::RegisterKeyboardLayoutCallback(tok=" << tok
+                  << ") -> S_OK\n";
+    }
+    return kS_OK;
+}
+
+// FindDeviceFromId (vtable[16]): the 32-byte device id of the device
+// information block at +0x20 names one of the virtual devices.
+intptr_t BLACKWALL_GI_CALL GiFindDeviceFromId(void* self, uintptr_t value, uintptr_t out_device, uintptr_t) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<16>(self, value, out_device, 0);
+    auto** out = reinterpret_cast<void**>(out_device);
+    if (!out || value == 0) return kE_INVALIDARG;
+    *out = nullptr;
+    for (GiDeviceProxy* device : VirtualDevices()) {
+        if (std::memcmp(device->info + kInfoOffDeviceId, reinterpret_cast<const void*>(value), 32) == 0) {
+            GiveVirtualDevice(device, out_device);
+            return kS_OK;
+        }
+    }
+    return GiRefuseUnknownDevice("FindDeviceFromId", value);
+}
+
+// FindDeviceFromObject (vtable[17]): the virtual device COM object itself.
+intptr_t BLACKWALL_GI_CALL GiFindDeviceFromObject(void* self, uintptr_t value, uintptr_t out_device, uintptr_t) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<17>(self, value, out_device, 0);
+    auto** out = reinterpret_cast<void**>(out_device);
+    if (!out || value == 0) return kE_INVALIDARG;
+    *out = nullptr;
+    for (GiDeviceProxy* device : VirtualDevices()) {
+        if (value == reinterpret_cast<uintptr_t>(device)) {
+            GiveVirtualDevice(device, out_device);
+            return kS_OK;
+        }
+    }
+    return GiRefuseUnknownDevice("FindDeviceFromObject", value);
+}
+
+// FindDeviceFromPlatformHandle (vtable[18]): the virtual devices have no host
+// handle, so the null handle names the virtual gamepad and any other handle is
+// refused by name.
+intptr_t BLACKWALL_GI_CALL GiFindDeviceFromPlatformHandle(void* self, uintptr_t handle, uintptr_t out_device,
+                                                          uintptr_t) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<18>(self, handle, out_device, 0);
+    auto** out = reinterpret_cast<void**>(out_device);
+    if (!out) return kE_INVALIDARG;
+    *out = nullptr;
+    if (handle == 0) {
+        GiveVirtualDevice(&VirtualGamepad(), out_device);
+        return kS_OK;
+    }
+    return GiRefuseUnknownDevice("FindDeviceFromPlatformHandle", handle);
+}
+
+bool PlatformStringMatches(const wchar_t* wide, const char* ascii, size_t length) {
+    for (size_t i = 0; i < length; ++i) {
+        if (wide[i] != static_cast<wchar_t>(static_cast<unsigned char>(ascii[i]))) return false;
+    }
+    return wide[length] == L'\0';
+}
+
+// FindDeviceFromPlatformString (vtable[19]): the device's own display name or
+// its 32-byte device id string in UTF-16.
+intptr_t BLACKWALL_GI_CALL GiFindDeviceFromPlatformString(void* self, uintptr_t value, uintptr_t out_device,
+                                                          uintptr_t) {
+    if (!InputDeviceSlotsEnabled()) return GiNamedRefusalSlot<19>(self, value, out_device, 0);
+    auto** out = reinterpret_cast<void**>(out_device);
+    if (!out || value == 0) return kE_INVALIDARG;
+    *out = nullptr;
+    const auto* wide = reinterpret_cast<const wchar_t*>(value);
+    for (GiDeviceProxy* device : VirtualDevices()) {
+        const char* id = reinterpret_cast<const char*>(device->info + kInfoOffDeviceId);
+        size_t id_length = 0;
+        while (id_length < 32 && id[id_length] != '\0') ++id_length;
+        if (PlatformStringMatches(wide, device->name.data, device->name.size_in_bytes) ||
+            PlatformStringMatches(wide, id, id_length)) {
+            GiveVirtualDevice(device, out_device);
+            return kS_OK;
+        }
+    }
+    return GiRefuseUnknownDevice("FindDeviceFromPlatformString", value);
+}
+
+// EnableOemDeviceSupport (vtable[20]): the flag and its description are
+// recorded on the client and no host device is opened.
+intptr_t BLACKWALL_GI_CALL GiEnableOemDeviceSupport(void* self, uint16_t vendor_id, uint16_t product_id,
+                                                    uint8_t interface_num, uint8_t collection_num,
+                                                    uint32_t supported_input) {
+    if (!InputDeviceSlotsEnabled()) {
+        return GiNamedRefusalSlot<20>(self, vendor_id, product_id, (uintptr_t{interface_num} << 8) | collection_num);
+    }
+    auto* obj = static_cast<GameInputObject*>(self);
+    if (!obj) return kE_INVALIDARG;
+    {
+        std::lock_guard<std::mutex> lk(obj->mu);
+        obj->oem_device_support = true;
+        obj->oem_vendor_id = vendor_id;
+        obj->oem_product_id = product_id;
+        obj->oem_interface_num = interface_num;
+        obj->oem_collection_num = collection_num;
+        obj->oem_supported_input = supported_input;
+    }
+    if (GameInputTraceEnabled()) {
+        std::cerr << "[Blackwall][GameInput] IGameInput::EnableOemDeviceSupport(vendor=0x" << std::hex << vendor_id
+                  << ", product=0x" << product_id << std::dec << ", iface=" << static_cast<uint32_t>(interface_num)
+                  << ", collection=" << static_cast<uint32_t>(collection_num) << ", kind=0x" << std::hex
+                  << supported_input << std::dec << ") -> S_OK (recorded)\n";
+    }
+    return kS_OK;
+}
+
 template <size_t... Is>
 constexpr std::array<GiComFn, sizeof...(Is) + 3> MakeGiVtable(std::index_sequence<Is...>) {
     return {
@@ -1929,11 +2241,18 @@ std::array<GiComFn, 22> BuildGiVtable() {
     vtbl[4] = &GiGetCurrentReading;
     vtbl[5] = reinterpret_cast<GiComFn>(&GiGetNextReading);
     vtbl[6] = reinterpret_cast<GiComFn>(&GiGetPreviousReading);
+    vtbl[7] = reinterpret_cast<GiComFn>(&GiGetTemporalReading);
     vtbl[8] = reinterpret_cast<GiComFn>(&GiRegisterReadingCallback);
     vtbl[9] = reinterpret_cast<GiComFn>(&GiRegisterDeviceCallback);
     vtbl[10] = reinterpret_cast<GiComFn>(&GiRegisterSystemButtonCallback);
+    vtbl[11] = reinterpret_cast<GiComFn>(&GiRegisterKeyboardLayoutCallback);
     vtbl[12] = &GiStopCallback;
     vtbl[13] = &GiUnregisterCallback;
+    vtbl[16] = reinterpret_cast<GiComFn>(&GiFindDeviceFromId);
+    vtbl[17] = reinterpret_cast<GiComFn>(&GiFindDeviceFromObject);
+    vtbl[18] = reinterpret_cast<GiComFn>(&GiFindDeviceFromPlatformHandle);
+    vtbl[19] = reinterpret_cast<GiComFn>(&GiFindDeviceFromPlatformString);
+    vtbl[20] = reinterpret_cast<GiComFn>(&GiEnableOemDeviceSupport);
     vtbl[21] = &GiSetFocusPolicy;
     return vtbl;
 }
@@ -2319,6 +2638,10 @@ int32_t GameInputInjectGamepadState(
     obj->injected_gamepad = entry.gamepad;
     obj->gamepad_injected = true;
     obj->injected_raw_report.clear();
+    {
+        std::lock_guard<std::mutex> pad_lk(PadRawReports().mu);
+        PadRawReports().bytes.clear();
+    }
     obj->PushReading(std::move(entry));
     return kS_OK;
 }
@@ -2349,7 +2672,11 @@ int32_t GameInputInjectHidReport(
     std::lock_guard<std::mutex> lk(obj->mu);
     obj->injected_gamepad = decoded;
     obj->gamepad_injected = true;
-    obj->injected_raw_report = std::move(raw);
+    obj->injected_raw_report = raw;
+    {
+        std::lock_guard<std::mutex> pad_lk(PadRawReports().mu);
+        PadRawReports().bytes = std::move(raw);
+    }
     obj->PushReading(std::move(entry));
     return kS_OK;
 }
