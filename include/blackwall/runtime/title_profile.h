@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "blackwall/core/config.h"
 #include "blackwall/core/status.h"
@@ -52,7 +53,45 @@ struct TitleProfile {
     // Issue #588: the safe-mode key. Precedence for the resolved value is
     // explicit CLI override > BLACKWALL_SAFE_MODE > this key > off.
     std::optional<bool> safe_mode;             // BLACKWALL_SAFE_MODE
+    // Issue #750: the console-parity class B switches. Each key is optional,
+    // defaults to off, and publishes to its environment switch only when the
+    // environment does not already set it. Precedence for each is explicit CLI
+    // flag > existing environment value > profile key > off. Safe mode wins
+    // over a key that arms a switch in the safe-mode disabled set: the runner
+    // publishes 0 to that switch after the profile is published.
+    std::optional<bool> d3d12x_translate;      // BLACKWALL_D3D12X_TRANSLATE
+    std::optional<bool> d3d12x_extended_slots; // BLACKWALL_D3D12X_EXTENDED_SLOTS
+    std::optional<bool> d3d12x_format_parity;  // BLACKWALL_D3D12X_FORMAT_PARITY
+    std::optional<bool> descriptor_mirror;     // BLACKWALL_DESCRIPTOR_MIRROR
+    std::optional<bool> gpu_state_shadow;      // BLACKWALL_GPU_STATE_SHADOW
+    std::optional<bool> pso_evict;             // BLACKWALL_PSO_EVICT
+    std::optional<bool> shader_heap_ceiling;   // BLACKWALL_SHADER_HEAP_CEILING
+    std::optional<bool> spill_arena;           // BLACKWALL_SPILL_ARENA
+    std::optional<bool> split_submissions;     // BLACKWALL_SPLIT_SUBMISSIONS
+    std::optional<bool> thread_placement;      // BLACKWALL_THREAD_PLACEMENT
+    std::optional<bool> vram_slabs;            // BLACKWALL_VRAM_SLABS
+    std::optional<bool> xmem_open_heap;        // BLACKWALL_XMEM_OPEN_HEAP
 };
+
+// Issue #750: one console-parity class B profile key beside the environment
+// switch it publishes to. The profile key is the switch name without the
+// BLACKWALL_ prefix, lowercased; the list follows the docs/ENV_SWITCHES.md
+// runner table order.
+struct ClassBProfileKey {
+    const char* profile_key;
+    const char* env_switch;
+};
+
+const std::vector<ClassBProfileKey>& ClassBProfileKeys();
+
+// Issue #750: resolves one class B switch with the documented precedence:
+// explicit CLI override > existing BLACKWALL_* environment value > title
+// profile key > default. The environment spellings are 1/on/true/yes and
+// 0/off/false/no, case-insensitive; an empty or unrecognised value falls
+// through to the next source.
+bool ResolveClassBSwitch(const std::optional<bool>& explicit_value,
+                         const std::optional<bool>& profile_value,
+                         const char* env_name, bool default_value);
 
 // Parses a profile file at `path`. Missing file is not an error (the profile
 // is optional); malformed JSON is. The schema is versioned: the `version` key
@@ -69,7 +108,8 @@ Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out
 // Publishes any profile field that is not already set in the process
 // environment, so CLI flags and existing environment variables keep
 // precedence over profile values. Called before the CLI's own set_env calls
-// so the CLI still wins.
+// so the CLI still wins. A class B key publishes "1" or "0" to its switch
+// (issue #750).
 void PublishProfileEnvironment(const TitleProfile& profile) noexcept;
 
 // Resolves the four boot-mode switches with the documented precedence:
