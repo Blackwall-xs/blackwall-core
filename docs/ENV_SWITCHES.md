@@ -195,8 +195,11 @@ These switches are read only by the test harness or the synthetic test titles un
 | `BLACKWALL_ARENA_LAST_FRAME` | unset (off) | Path where the scarlett_arena synthetic title writes its last-frame dump. | `tests/synthetic_games/scarlett_arena/main.cpp` |
 | `BLACKWALL_ARENA_WAV` | unset (off) | Path where the scarlett_arena synthetic title writes its mixed audio WAV. | `tests/synthetic_games/scarlett_arena/main.cpp` |
 | `BLACKWALL_ARENA_XVD` | `arena_assets.xvd` | Path to the arena XVD asset. | `tests/synthetic_games/scarlett_arena/main.cpp` |
+| `BLACKWALL_CONFORMANCE_ALLOW_NEW` | off | A value starting with `1` keeps a new finding reported in conformance triage mode without failing the run. | `tests/test_rdna2_gpu_conformance.cpp` |
+| `BLACKWALL_CONFORMANCE_BASELINE` | `tests/fixtures/conformance/baseline.json` under the source tree | Path of the checked-in conformance findings baseline that triage mode compares a run against. | `tests/test_rdna2_gpu_conformance.cpp` |
 | `BLACKWALL_CONFORMANCE_DUMP` | unset (off) | Path where the GPU conformance test dumps its findings. | `tests/test_rdna2_gpu_conformance.cpp` |
 | `BLACKWALL_CONFORMANCE_STRICT` | off | Any set value, `0` or empty included, turns conformance findings into a test failure. | `tests/test_rdna2_gpu_conformance.cpp` |
+| `BLACKWALL_CONFORMANCE_TRIAGE` | off | A value starting with `1` turns on triage mode: the run compares its per-adapter outcomes with the baseline, prints one `[blackwall-conformance-triage]` line per known, new, fixed or changed outcome plus the summary line, and fails on a new finding unless `BLACKWALL_CONFORMANCE_ALLOW_NEW` is set. With it unset the strict switch meaning and the exit code are unchanged. | `tests/test_rdna2_gpu_conformance.cpp` |
 | `BLACKWALL_DXR_WARP` | off | A value starting with `1` picks the WARP adapter for the DXR tests. | `tests/test_dxr_gpu_sanitize.cpp`, `tests/test_dxr_rt_cache.cpp` |
 | `BLACKWALL_F70_TORTURE` | off | Exact `1` runs the full torture pass in the F70 harness. | `tests/test_f70_torture_harness.cpp` |
 | `BLACKWALL_GEN9_BUNDLE_SIZE` | required (unset or 0 fails the run) | Uncompressed bundle size expected by the gen9_bringup synthetic title. | `tests/synthetic_games/gen9_bringup/main.cpp` |
