@@ -276,6 +276,13 @@ BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device);
 // one behind unreleased. The reset lets a test start from a known count.
 BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount();
 BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount();
+// Issue #576: the lift cache hit and miss counts of a COM device proxy (the
+// real-title device or a guest device). Returns 0 and writes the counts, or -1
+// for a pointer that is not a device proxy this shim made.
+BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
+    void* xbox_device,
+    uint64_t* out_hits,
+    uint64_t* out_misses);
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateSyntheticDevice(
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params,
     uint64_t* out_device_handle);
@@ -1146,6 +1153,30 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoColdEvictions;
     uint64_t PsoHostResidentGraphics;
     uint64_t PsoCompilerFaults;
+    // Issue #576: the in-run preload of the recorded pipeline book at device
+    // creation. `PsoPreloaded` counts the recorded states whose lift finished
+    // (or was already held by the pool), `PsoPreloadDeferred` counts the ones
+    // the warm-start ceiling left for on-demand loading, and `PsoPreloadRefused`
+    // counts the ones refused (no recorded blob, remembered bad, a blob that
+    // does not match the book, or a failed lift). `PsoPreloadAdmitted`,
+    // `PsoPreloadSubmitted`, `PsoPreloadCancelled`, `PsoPreloadEntries`,
+    // `PsoPreloadUnique`, `PsoPreloadAdmittedBytes` and
+    // `PsoPreloadStopReason` (a PreloadStopReason value) complete the counter
+    // set, and `LiftCacheHits` and `LiftCacheMisses` are the device lift
+    // cache's own counts, so a frame that reuses a preloaded module shows a hit
+    // and no second miss.
+    uint64_t PsoPreloadEntries;
+    uint64_t PsoPreloadUnique;
+    uint64_t PsoPreloadAdmitted;
+    uint64_t PsoPreloadSubmitted;
+    uint64_t PsoPreloaded;
+    uint64_t PsoPreloadDeferred;
+    uint64_t PsoPreloadRefused;
+    uint64_t PsoPreloadCancelled;
+    uint64_t PsoPreloadAdmittedBytes;
+    uint64_t PsoPreloadStopReason;
+    uint64_t LiftCacheHits;
+    uint64_t LiftCacheMisses;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {

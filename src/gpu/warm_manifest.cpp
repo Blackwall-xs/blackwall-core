@@ -610,6 +610,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         // compile; it changes no cached bytes and no cache identity.
         {"BLACKWALL_PIPELINE_STALL_MS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WAIT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #576: the in-run preload reads the recorded book at device creation;
+        // it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_WARMUP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_WORKERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_EVENTS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIX3_TIMING", WarmEnvCacheClass::kRuntimeOnly},

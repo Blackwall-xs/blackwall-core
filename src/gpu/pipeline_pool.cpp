@@ -262,6 +262,11 @@ std::string PipelineBookFromValue(const char* value) {
     return std::string(value);
 }
 
+bool PipelineWarmupFromValue(const char* value) {
+    // Exact spelling only: the switch is off unless the run asked for it with 1.
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
 // ---------------------------------------------------------------------------
 // Issue #753: the faulted-pipeline store
 // ---------------------------------------------------------------------------
@@ -942,15 +947,17 @@ struct PipelineWorkerPool::Impl {
 
 PipelineWorkerPool::PipelineWorkerPool(uint32_t workers, uint32_t wait_ms, uint64_t slow_micros,
                                        uint32_t bad_strikes, const std::string& faulted_directory,
-                                       uint64_t faulted_identity)
+                                       uint64_t faulted_identity, bool faulted_store_enabled)
     : wait_ms_(wait_ms) {
     // Issue #753: the store is armed by the switch and sits beside the warm
     // manifest, in the book directory. The explicit directory a warm-up passes
     // wins over BLACKWALL_PIPELINE_BOOK; with the switch off nothing is read
-    // and nothing is written.
+    // and nothing is written. Issue #576: a pool built with the store disabled
+    // (the preload pool) reads and writes nothing even when the switch is on.
     std::string directory;
     const std::string armed_name(kPipelineFaultedListEnvVar);
-    if (PipelineFaultedListArmedFromValue(std::getenv(armed_name.c_str()))) {
+    if (faulted_store_enabled &&
+        PipelineFaultedListArmedFromValue(std::getenv(armed_name.c_str()))) {
         directory = faulted_directory;
         if (directory.empty()) {
             const std::string book_name(kPipelineBookEnvVar);
@@ -1282,6 +1289,155 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
     }
     report.elapsed_us = MicrosSince(start);
     return report;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #576: the in-run preload of recorded pipeline states
+// ---------------------------------------------------------------------------
+
+PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
+                                        const PipelineWorkerPool& known_bad,
+                                        WarmStartPreloadCeiling* ceiling,
+                                        const std::function<bool()>& cancelled) {
+    PipelinePreloadPlan plan;
+    plan.stats.entries = book.size();
+    std::set<uint64_t> seen;
+    bool stopped_by_ceiling = false;
+    bool stopped_by_cancel = false;
+    for (const PipelineBookEntry& entry : book) {
+        // The same key twice in the book is one state; the second record is not
+        // a second state and costs nothing.
+        if (!seen.insert(entry.key).second) continue;
+        ++plan.stats.unique;
+        if (stopped_by_ceiling) {
+            // The ceiling latched its first refusal: every state left is left
+            // for on-demand loading, as the offline warm-up leaves it.
+            ++plan.stats.deferred;
+            continue;
+        }
+        if (stopped_by_cancel) {
+            ++plan.stats.cancelled;
+            continue;
+        }
+        if (cancelled && cancelled()) {
+            stopped_by_cancel = true;
+            ++plan.stats.cancelled;
+            continue;
+        }
+        // A state the frame pool already remembers as bad is refused before the
+        // compile is ever reached, which is what keeps a state that cannot
+        // build from stalling every boot. The pool is read and never written.
+        if (known_bad.IsBad(entry.key)) {
+            ++plan.stats.refused;
+            continue;
+        }
+        // A lift record with no recorded shader blob is nothing this preload
+        // can translate; it loads on demand like any other unrecorded state.
+        if (entry.vs_blob.empty() && entry.ps_blob.empty()) {
+            ++plan.stats.refused;
+            continue;
+        }
+        if (ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
+            stopped_by_ceiling = true;
+            ++plan.stats.deferred;
+            continue;
+        }
+        plan.stats.admitted_bytes += entry.shader_bytes;
+        ++plan.stats.admitted;
+        plan.admitted.push_back(entry);
+    }
+    if (ceiling != nullptr) plan.stats.stop = ceiling->stop_reason();
+    return plan;
+}
+
+namespace {
+
+// What the workers and the run share, free of the pool the run owns, so a
+// submitted job never keeps the run alive.
+struct PreloadCounters {
+    std::atomic<uint64_t> completed{0};
+    std::atomic<uint64_t> failed{0};
+    std::atomic<bool> cancel_requested{false};
+};
+
+}  // namespace
+
+struct PipelinePreloadRun::Impl {
+    PipelinePreloadStats base;
+    std::shared_ptr<PreloadCounters> counters;
+    // Issue #576: the preload's own pool. It is built with the faulted store
+    // disabled, so nothing the preload does reaches the frame's key space or
+    // the persistent faulted list.
+    std::unique_ptr<PipelineWorkerPool> pool;
+};
+
+std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
+    const std::vector<PipelineBookEntry>& book,
+    const PipelineWorkerPool& known_bad,
+    const std::function<Status(const PipelineBookEntry&)>& compile,
+    WarmStartPreloadCeiling* ceiling,
+    const std::function<bool()>& cancelled,
+    uint32_t workers) {
+    auto impl = std::make_shared<Impl>();
+    impl->counters = std::make_shared<PreloadCounters>();
+    const std::shared_ptr<PreloadCounters> counters = impl->counters;
+    const auto stop_requested = [counters, &cancelled]() {
+        return counters->cancel_requested.load(std::memory_order_relaxed) ||
+               (cancelled && cancelled());
+    };
+    PipelinePreloadPlan plan = PlanPipelinePreload(book, known_bad, ceiling, stop_requested);
+    impl->base = plan.stats;
+    impl->pool = std::make_unique<PipelineWorkerPool>(
+        workers, kDefaultPipelineWaitMs, kDefaultSlowPipelineMicros, kDefaultBadPipelineStrikes,
+        std::string(), 0ull, /*faulted_store_enabled=*/false);
+    for (const PipelineBookEntry& entry : plan.admitted) {
+        const uint64_t key = entry.key;
+        const bool submitted = impl->pool->Submit(key, [counters, compile, entry]() -> Status {
+            const Status status =
+                compile ? compile(entry)
+                        : Status::Error(StatusCode::NotImplemented,
+                                        "no preload compile sink was supplied");
+            if (status.ok()) {
+                counters->completed.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                counters->failed.fetch_add(1, std::memory_order_relaxed);
+            }
+            return status;
+        });
+        if (submitted) {
+            ++impl->base.submitted;
+        } else {
+            // The preload pool refused the key (a duplicate submission in this
+            // run): the plan does not hand out a second compile for it.
+            ++impl->base.refused;
+        }
+    }
+    auto run = std::make_shared<PipelinePreloadRun>();
+    run->impl_ = std::move(impl);
+    return run;
+}
+
+void PipelinePreloadRun::Cancel() {
+    if (impl_ && impl_->counters) {
+        impl_->counters->cancel_requested.store(true, std::memory_order_relaxed);
+    }
+}
+
+bool PipelinePreloadRun::cancelled() const {
+    return impl_ && impl_->counters &&
+           impl_->counters->cancel_requested.load(std::memory_order_relaxed);
+}
+
+PipelinePreloadStats PipelinePreloadRun::Stats() const {
+    if (!impl_) return {};
+    PipelinePreloadStats stats = impl_->base;
+    stats.preloaded += impl_->counters->completed.load(std::memory_order_relaxed);
+    stats.refused += impl_->counters->failed.load(std::memory_order_relaxed);
+    return stats;
+}
+
+void PipelinePreloadRun::Wait() {
+    if (impl_ && impl_->pool) impl_->pool->Drain();
 }
 
 // ---------------------------------------------------------------------------
