@@ -62,7 +62,7 @@ void PrintUsage() {
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
               << "    rendered, naming which toggle changes the failure mode. --safe-mode,\n"
               << "    --profile PATH and --package-drive L reach every configuration's boot.\n"
-              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--safe-mode|--no-safe-mode] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N] [--print-plan]\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--safe-mode|--no-safe-mode] [--report path.json] [--run-dir DIR] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N] [--print-plan]\n"
               << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
               << "      slot-0 redirection and a visible window. Explicit flags override the\n"
               << "      profile; --mode child (or --child-process) selects the child-process path.\n"
@@ -119,6 +119,14 @@ void PrintUsage() {
     << "      --evidence-memory-budget-bytes N states the memory budget the record is\n"
     << "      judged against. Both of those need --evidence-out; with --evidence-out\n"
     << "      unset no record is written.\n"
+    << "    --run-dir DIR arms the run evidence directory emitter (off by default):\n"
+    << "      the boot creates DIR and writes the artifacts it produced under the\n"
+    << "      builder's exact names (run.json, boot-report.json, frame-log.txt,\n"
+    << "      input.json, save.json, memory.json) so blackwall run-evidence DIR is\n"
+    << "      reachable from a real run; av-sync.json is skipped with a named reason\n"
+    << "      when no audio evidence document exists. Documents carry the title id\n"
+    << "      contract only and no path. With --run-dir unset no directory or file\n"
+    << "      is created.\n"
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
@@ -158,8 +166,9 @@ void PrintUsage() {
               << "    missing.\n"
               << "  blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]\n"
               << "    Builds one blackwall.playability.evidence/1 record from a run evidence\n"
-              << "    directory (boot-report.json, frame-log.txt, av-sync.json, input.json,\n"
-              << "    memory.json, run.json) and writes it to PATH; --json also prints the record.\n"
+              << "    directory (boot-report.json, frame-log.txt, av-sync.json when an audio\n"
+              << "    document exists, input.json, save.json, memory.json, run.json) and\n"
+              << "    writes it to PATH; --json also prints the record.\n"
               << "    Exit codes: 0 written, 1 usage, 2 missing or invalid input, 3 the output\n"
               << "    file could not be written.\n"
               << "  blackwall xmem-selftest [--gpu] [--existing-heaps] [--large]\n"
@@ -893,6 +902,18 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 cfg.report_path = report_path;
+            } else if (arg == "--run-dir") {
+                // Issue #836: a missing or empty path fails loudly before the boot.
+                if (i + 1 >= argc) {
+                    std::cerr << "[boot] --run-dir needs a path\n";
+                    return 1;
+                }
+                const std::string run_dir = argv[++i];
+                if (run_dir.empty()) {
+                    std::cerr << "[boot] --run-dir needs a non-empty path\n";
+                    return 1;
+                }
+                cfg.run_dir = run_dir;
             } else if (arg == "--run-report" && i + 1 < argc) {
                 cfg.run_report_path = argv[++i];
             } else if (arg == "--rt-dump" && i + 1 < argc) {
@@ -943,10 +964,10 @@ int main(int argc, char** argv) {
         // Issue #618: the evidence tier and budget only tune the record the
         // evidence writer would write, so without --evidence-out they are
         // refused instead of validated and silently ignored.
-        if (cfg.evidence_out_path.empty() &&
+        if (cfg.evidence_out_path.empty() && cfg.run_dir.empty() &&
             (!cfg.evidence_tier.empty() || !cfg.evidence_memory_budget_bytes.empty())) {
             std::cerr << "[boot] --evidence-tier and --evidence-memory-budget-bytes need "
-                         "--evidence-out\n";
+                         "--evidence-out or --run-dir\n";
             return 1;
         }
         if (cli_vulkan && !print_plan) {
