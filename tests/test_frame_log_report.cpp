@@ -13,6 +13,9 @@
 // title gate; both budget tiers against their documented thresholds; a report
 // with no title id; determinism over two runs; and the built `blackwall_bench`
 // writing the JSON and the readable form with exit codes 0, 1 and 2.
+// Issue #757: a v3 log whose records carry `gpu_us` exposes the optional GPU
+// execution time as a measured field beside the Stage 4 rows, never inside the
+// frame period; a log without it leaves the field unmeasured.
 
 #include <cmath>
 #include <cstdint>
@@ -510,6 +513,67 @@ void TestTruncatedV1AndV2RecomputeStatistics() {
     SX_REQUIRE(v1_json == v2_json);
 }
 
+void TestGpuUsOptionalMeasuredField() {
+    // A v3 log whose records carry gpu_us: the frame period is unchanged and
+    // the GPU time is reported in its own field.
+    std::vector<FrameLogSample> samples;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample sample = Sample(i, 10000, 6667);  // 16667 us period
+        sample.gpu_us = 3000 + i * 10;                   // 3000 .. 3990 us GPU
+        samples.push_back(sample);
+    }
+    std::vector<FrameLogSample> parsed;
+    std::string error;
+    SX_REQUIRE(ParseFrameLogText(LogText("blackwall-frame-log v3", samples), &parsed, &error));
+    TitleMeasurement with_gpu =
+        Stage4ReportFromFrameLog(parsed, "gpu-title", DefaultStage4Targets("gpu-title"), false);
+    const AdapterMeasurement& adapter = with_gpu.adapters[0];
+    SX_REQUIRE(Near(adapter.frame_time.mean_ms, 16.667));
+    SX_REQUIRE(Near(adapter.frame_time.p95_ms, 16.667));
+    SX_REQUIRE(with_gpu.gpu_time.measured);
+    SX_REQUIRE(with_gpu.gpu_time.frames == 100);
+    // Mean of 3000 + 10 * i for i in [0, 99] is 3495 us; p95 nearest rank is
+    // the 95th value 3940 us; max 3990 us.
+    SX_REQUIRE(Near(with_gpu.gpu_time.mean_ms, 3.495));
+    SX_REQUIRE(Near(with_gpu.gpu_time.p95_ms, 3.940));
+    SX_REQUIRE(Near(with_gpu.gpu_time.max_ms, 3.990));
+    // The GPU time is not a Stage 4 metric row: the section 6.1 rows are the
+    // same ten the bridge reports for a log without gpu_us.
+    std::vector<FrameLogSample> no_gpu = parsed;
+    for (FrameLogSample& sample : no_gpu) sample.gpu_us.reset();
+    const TitleMeasurement without_gpu = Stage4ReportFromFrameLog(
+        no_gpu, "gpu-title", DefaultStage4Targets("gpu-title"), false);
+    SX_REQUIRE(!without_gpu.gpu_time.measured);
+    SX_REQUIRE(with_gpu.stage4.metrics.size() == without_gpu.stage4.metrics.size());
+    for (size_t i = 0; i < with_gpu.stage4.metrics.size(); ++i) {
+        SX_REQUIRE(with_gpu.stage4.metrics[i].name == without_gpu.stage4.metrics[i].name);
+        SX_REQUIRE(with_gpu.stage4.metrics[i].value == without_gpu.stage4.metrics[i].value);
+    }
+
+    // The writers carry the field when measured and leave a report without it
+    // byte-identical to before (no gpu_time member or section).
+    std::string with_json;
+    std::string without_json;
+    SX_REQUIRE(WriteTitleJson(with_gpu, with_json).ok());
+    SX_REQUIRE(WriteTitleJson(without_gpu, without_json).ok());
+    SX_REQUIRE(Contains(with_json, "\"gpu_time\": {"));
+    SX_REQUIRE(Contains(with_json, "\"mean_ms\": 3.495"));
+    SX_REQUIRE(!Contains(without_json, "gpu_time"));
+    std::string with_text;
+    std::string without_text;
+    SX_REQUIRE(WriteTitleText(with_gpu, with_text).ok());
+    SX_REQUIRE(WriteTitleText(without_gpu, without_text).ok());
+    SX_REQUIRE(Contains(with_text, "frame-log gpu time (ms)"));
+    SX_REQUIRE(!Contains(without_text, "frame-log gpu time"));
+
+    // An older v2 log carrying no gpu_us leaves the field unmeasured.
+    std::vector<FrameLogSample> v2;
+    SX_REQUIRE(ParseFrameLogText(LogText("blackwall-frame-log v2", no_gpu), &v2, &error));
+    const TitleMeasurement from_v2 =
+        Stage4ReportFromFrameLog(v2, "gpu-title", DefaultStage4Targets("gpu-title"), false);
+    SX_REQUIRE(!from_v2.gpu_time.measured);
+}
+
 void TestMissingMetricsReportUnmeasuredAndFailTheGate() {
     const std::vector<FrameLogSample> samples = SteadyLog(100, 10000);
     const TitleMeasurement measurement =
@@ -737,6 +801,7 @@ int main() {
     TestFrameTimeDetailRowThroughBothWriters();
     TestGapAndDroppedRecordStillCount();
     TestTruncatedV1AndV2RecomputeStatistics();
+    TestGpuUsOptionalMeasuredField();
     TestMissingMetricsReportUnmeasuredAndFailTheGate();
     TestBothTiersCarryDocumentedThresholds();
     TestReportIsDeterministicAndCarriesTheSource();

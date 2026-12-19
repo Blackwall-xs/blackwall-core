@@ -142,7 +142,15 @@ struct BootTraceFixedSnapshot {
     char last_import_route[24] = {};
     char last_call[160] = {};
     char last_shim_file[160] = {};
+    char last_shim_file_origin[32] = {};
     char last_shim_file_status[48] = {};
+    // Issue #774: the millisecond stamps the text block prints, beside the
+    // fields (negative when the field has none), so the crash report's fixed
+    // formatter renders the same block as FormatBootTrace.
+    double last_file_ms = -1.0;
+    double last_import_ms = -1.0;
+    double last_shim_file_ms = -1.0;
+    double last_delay_load_ms = -1.0;
     char last_delay_load[160] = {};
     char last_delay_load_status[16] = {};
 };
