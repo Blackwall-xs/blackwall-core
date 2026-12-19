@@ -166,8 +166,11 @@ repository is public, so no invitation is needed.
    frame-log probe and baseline comparison of issue #652), `stage4-bench` (display
    name `Stage 4 bench report`, the warm, cold cache and 30 fps tier bench runs
    with their performance gate), `cpu-shader-linux` (the RDNA2 CPU host tests),
-   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`) and
-   `vulkan-portable-linux` (the portable Vulkan host tests with no display). Two
+   `xmem-mapping-linux` (the mapping engine target on `ubuntu-latest`),
+   `vulkan-portable-linux` (the portable Vulkan host tests with no display) and
+   `sanitizers-linux` (issue #775: the portable Linux host targets in a
+   separate build tree with the address and undefined sanitizers, non-required
+   until one clean run is recorded). Two
    optional hardware GPU lanes, `live-gpu-windows` and `live-vulkan-linux`, run
    only on manual `workflow_dispatch` on self-hosted runners; their runner
    requirements and evidence artifacts are in [docs/TESTING.md](docs/TESTING.md).
