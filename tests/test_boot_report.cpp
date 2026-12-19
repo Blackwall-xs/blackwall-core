@@ -10,6 +10,7 @@
 
 #include "sx_check.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -62,6 +63,21 @@ std::string ReplaceOnce(std::string text, const std::string& from, const std::st
     const size_t at = text.find(from);
     SX_REQUIRE(at != std::string::npos);
     return text.replace(at, from.size(), to);
+}
+
+// Reads the unsigned decimal value after `field` in `text`. The field must be
+// present and followed by at least one digit.
+uint64_t UnsignedFieldValue(const std::string& text, const char* field) {
+    const size_t at = text.find(field);
+    SX_REQUIRE(at != std::string::npos);
+    const size_t start = at + std::strlen(field);
+    size_t i = start;
+    uint64_t value = 0;
+    for (; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
+        value = value * 10 + static_cast<uint64_t>(text[i] - '0');
+    }
+    SX_REQUIRE(i > start);
+    return value;
 }
 
 BootReport CleanReportFixture() {
@@ -593,7 +609,16 @@ void TestFrameStallWatchdogThroughRunner() {
     SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
     SX_REQUIRE(report.exit_class == BootExitClass::Stall);
     SX_REQUIRE(Contains(text, "\"exit_class\": \"stall\""));
-    SX_REQUIRE(report.frames.presented >= 1);
+    // Issue #794: the watchdog starts before the guest call, so on WARP the
+    // first present can land after the 200 ms stall window; the watchdog then
+    // reports zero frames presented instead of one. The race decides whether
+    // the count is 0 or 1, so do not require at least one. The probe presents
+    // exactly one frame, so neither the watchdog's own block nor the boot
+    // report's frame count can exceed one, and the exit class above is the
+    // field the watchdog owns on every host.
+    const uint64_t block_frames = UnsignedFieldValue(stalled.output, "frames_presented=");
+    SX_REQUIRE(block_frames <= 1);
+    SX_REQUIRE(report.frames.presented <= 1);
     SX_REQUIRE(!report.device_lost);
     SX_REQUIRE(!Contains(text, "stall_probe"));
     SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
