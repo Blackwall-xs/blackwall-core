@@ -260,3 +260,55 @@ class=account-id rule=account-id-field count=1
 `gates` job) holds the class table, rule ids, caps and opt-in default of this
 section equal to the checker constants, runs the fixture through the checker,
 and checks that the redacted output leaves no class behind.
+
+### The support bundle assembler (issue #853)
+
+[`tools/support_bundle.py`](../tools/support_bundle.py) builds the bundle
+described above from a directory of run folders. It is a local tool, standard
+library only, and the exact command is:
+
+```
+python tools/support_bundle.py RUNS_DIR --out BUNDLE_DIR [--include-dump]
+```
+
+`RUNS_DIR` holds one folder per run. The newest three run folders, by the
+newest artifact modification time each holds, become `run-1` (newest) through
+`run-3` (oldest); a `RUNS_DIR` that itself holds the artifacts counts as one
+run. Each run folder (and its `dumps` subfolder) is searched for its artifacts:
+`frame-log.txt`, `boot-report.json`, the `diagnose` report (`diagnose.txt`,
+`diagnose.md` or `diagnose.json`), the crash evidence record
+(`crash-evidence.json` or the newest `blackwall-crash-evidence-*.json`), the
+crash report log (`crash-report.log` or `blackwall-crash-report.log`) and, only
+with the opt-in flag, the newest minidump (`minidump.dmp` or
+`blackwall-minidump-*.dmp`). A missing source file is left out of the bundle and
+the manifest.
+
+Every text member is redacted with the rules of `tools/redaction_check.py` and
+scanned for residuals before anything is written. A residual match refuses the
+whole bundle: the command exits `1`, writes no bundle and leaves the output
+folder absent or empty. A source file longer than its cap is cut at the cap
+with the head kept and the manifest marks it `truncated`; the written redacted
+bytes are capped too. Files are added newest run first in layout order, and a
+file that would push the bundle past the total cap is left out and is absent
+from the manifest's file list. The opt-in `minidump.dmp` is the only binary
+member: it is copied byte for byte under its own cap, is recorded with zero
+`classes_redacted` counts and is excluded unless `--include-dump` is given, so
+a bundle without the flag names no `.dmp` file. The manifest at the bundle root
+is the `blackwall.support-bundle-manifest/1` document above with `schema`
+first; it is deterministic and carries no timestamp.
+
+The command prints one summary line:
+
+```
+support-bundle: rules_version=1 runs=3 files=15 bytes=10234 residual=0 dump=excluded out=BUNDLE_DIR
+```
+
+Exit status is `0` bundle written and residual clean, `1` a residual class
+remained (bundle refused, nothing written) and `2` a usage error, an unreadable
+input or a non-empty output folder. **The assembler never uploads anything.**
+It opens no network connection, the bundle stays on the local disk and a
+contributor attaches it by hand after reading the manifest.
+`tests/test_redaction_check.py` (`TestSupportBundleAssembler`, standard library
+`unittest`) covers the newest three runs, the manifest members and caps,
+truncation, a residual refusal, the opt-in dump default and the bundle total
+cap.
