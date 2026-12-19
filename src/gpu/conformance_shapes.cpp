@@ -481,7 +481,7 @@ void RefI64LoopCarry(uint32_t* out) {
 const std::vector<Shape>& DriverMiscompileShapes() {
     static const std::vector<Shape> shapes = {
         {"driver_fma_contraction", "fma contraction",
-         "f32 mul followed by add whose exact product needs 25 bits", 
+         "f32 mul followed by add whose exact product needs 25 bits",
          "Separately rounded mul and add return zero; a contracted fused FMA returns the "
          "2^-46 remainder.",
          &BuildFmaContraction, &RefFmaContraction},
@@ -496,15 +496,15 @@ const std::vector<Shape>& DriverMiscompileShapes() {
          "value and negative zero.",
          &BuildNanCompare, &RefNanCompare},
         {"driver_i32_signed_div", "i32 signed divide",
-         "signed 32-bit divide and remainder with negative operands", 
+         "signed 32-bit divide and remainder with negative operands",
          "Truncating signed division and the remainder it implies for negative operands.",
          &BuildI32SignedDiv, &RefI32SignedDiv},
         {"driver_i64_unsigned_div", "i64 unsigned divide",
-         "64-bit unsigned divide and remainder with high bits set", 
+         "64-bit unsigned divide and remainder with high bits set",
          "Full-width unsigned 64-bit division and remainder, not a 32-bit lowering.",
          &BuildI64UnsignedDiv, &RefI64UnsignedDiv},
         {"driver_i64_loop_carry", "i64 loop carry",
-         "64-bit loop-carried accumulator in an 8-iteration counted loop", 
+         "64-bit loop-carried accumulator in an 8-iteration counted loop",
          "A loop-carried 64-bit multiply-add with a 64-bit unsigned loop compare.",
          &BuildI64LoopCarry, &RefI64LoopCarry},
     };
