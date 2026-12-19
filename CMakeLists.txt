@@ -1978,6 +1978,14 @@ blackwall_add_test(test_mesh_shader_emulate tests/test_mesh_shader_emulate.cpp)
 blackwall_enable_warnings(test_mesh_shader_emulate)
 blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
+# Issue #854: the synthetic golden frame corpus. Renders one clear and textured
+# raster scene and one compute readback scene on the default software-raster
+# (WARP) adapter, compares each against the committed manifest and PPM
+# fixtures under tests/fixtures/golden, and reports the CTest skip line with
+# exit code 77 on a host with no D3D12 adapter.
+blackwall_add_test(test_golden_frame_corpus tests/test_golden_frame_corpus.cpp)
+target_link_libraries(test_golden_frame_corpus PRIVATE d3d12_xs)
+blackwall_enable_warnings(test_golden_frame_corpus)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 # F37: the XVD container's own integrity surface, off the DirectStorage shim: a
@@ -2160,6 +2168,11 @@ blackwall_enable_warnings(test_rdna2_bdd_wave)
 # and compares the UAV the dispatch leaves against the CPU reference.
 blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+# Issue #857: device-free unit test for the conformance findings baseline,
+# triage and the checked-in finding fixtures. Needs no adapter and no dxil.dll.
+blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
+blackwall_enable_warnings(test_conformance_triage)
+set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
 
 # #346: the software RDNA2 compute reference oracle. The clean-room step
 # executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers
@@ -2233,6 +2246,7 @@ set_tests_properties(
     test_rdna2_gpu_conformance
     test_d3d12_pipeline_library
     test_d3d12_xs_linkage
+    test_golden_frame_corpus
     PROPERTIES SKIP_RETURN_CODE 77
 )
 # F70 (#216): the deterministic seeded fuzzer over the RDNA2 lifter and the

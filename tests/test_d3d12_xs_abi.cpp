@@ -47,6 +47,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi.h>
 #include <d3dcompiler.h>
 #endif
 
@@ -85,6 +86,16 @@ intptr_t CallSlot(void* object, int slot, Args... args) {
 }
 
 constexpr int kRelease = 2;
+// Issue #844: the shared object prefix (slots 3 to 5 private data, 6 SetName),
+// the IDXGI device's interface query and the two creation slots the live
+// checks below drive.
+constexpr int kQueryInterface = 0;
+constexpr int kSlotGetPrivateData = 3;
+constexpr int kSlotSetPrivateData = 4;
+constexpr int kSlotSetPrivateDataInterface = 5;
+constexpr int kSlotSetName = 6;
+constexpr int kDevCreateCommandListX = 73;
+constexpr int kDevCreatePipelineLibrary = 44;
 
 constexpr int kDevCreateCommandQueue = 8;
 constexpr int kDevCreateCommandAllocator = 9;
@@ -174,6 +185,60 @@ int CreateParityDevice(uint32_t version, void** out_device) {
 
 void ReleaseGuest(void* object) {
     if (object) CallSlot(object, kRelease);
+}
+
+// Issue #844: the GUIDs the private-data trio checks store and look up.
+constexpr GUID kAbiPrivateGuid = {
+    0x84a1c0deu, 0x5b6cu, 0x4e7du, {0x81, 0x02, 0x13, 0x24, 0x35, 0x46, 0x57, 0x68}};
+constexpr GUID kAbiPrivateMissingGuid = {
+    0x84a1c0dfu, 0x5b6cu, 0x4e7du, {0x81, 0x03, 0x13, 0x24, 0x35, 0x46, 0x57, 0x68}};
+
+// Drives the private-data trio of one proxy table: a stored payload comes back
+// byte for byte, an unknown GUID is refused without the probe's E_NOTIMPL, and
+// the interface setter stores the pointer it was handed. `dxgi_object` selects
+// IDXGIObject order (SetPrivateData, SetPrivateDataInterface, GetPrivateData at
+// 3 to 5); every other table keeps ID3D12Object order (GetPrivateData,
+// SetPrivateData, SetPrivateDataInterface). `interface_object` is an object
+// whose slots 1 and 2 are AddRef and Release, so the host can hold it.
+int CheckPrivateDataTrio(void* object, void* interface_object, const char* who,
+                         bool dxgi_object) {
+    SX_CHECK(object != nullptr);
+    const int kGet = dxgi_object ? 5 : kSlotGetPrivateData;
+    const int kSet = dxgi_object ? 3 : kSlotSetPrivateData;
+    const int kSetInterface = dxgi_object ? 4 : kSlotSetPrivateDataInterface;
+    uint8_t payload[16];
+    for (uint32_t i = 0; i < 16; ++i) payload[i] = static_cast<uint8_t>(0xC0u + i);
+    SX_CHECK_EQ((CallSlot(object, kSet, &kAbiPrivateGuid, uintptr_t{sizeof(payload)}, payload)),
+                intptr_t{0});
+    uint8_t readback[16] = {};
+    uint32_t size = sizeof(readback);
+    SX_CHECK_EQ((CallSlot(object, kGet, &kAbiPrivateGuid, &size, readback)), intptr_t{0});
+    SX_CHECK_EQ(size, static_cast<uint32_t>(sizeof(payload)));
+    SX_CHECK(std::memcmp(payload, readback, sizeof(payload)) == 0);
+
+    uint32_t missing_size = sizeof(readback);
+    const intptr_t missing_hr =
+        CallSlot(object, kGet, &kAbiPrivateMissingGuid, &missing_size, readback);
+    SX_CHECK(missing_hr != 0);
+    SX_CHECK(missing_hr != kNotImplemented);
+
+    SX_CHECK_EQ((CallSlot(object, kSetInterface, &kAbiPrivateGuid, interface_object,
+                          uintptr_t{0})),
+                intptr_t{0});
+    void* got = nullptr;
+    uint32_t got_size = sizeof(got);
+    SX_CHECK_EQ((CallSlot(object, kGet, &kAbiPrivateGuid, &got_size, &got)), intptr_t{0});
+    SX_CHECK_EQ(got_size, static_cast<uint32_t>(sizeof(void*)));
+    SX_CHECK(got == interface_object);
+    if (got) CallSlot(got, kRelease);
+
+    // Zero bytes removes the entry, releasing the interface pointer the host
+    // held, so the store is clean for the next check.
+    SX_CHECK_EQ((CallSlot(object, kSet, &kAbiPrivateGuid, uintptr_t{0},
+                          static_cast<void*>(nullptr))),
+                intptr_t{0});
+    (void)who;
+    return 0;
 }
 
 D3D12_RESOURCE_DESC BufferDesc(uint64_t bytes, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
@@ -498,6 +563,45 @@ int RunComVtableParity() {
     void* query_heap = nullptr;
     ASSERT_OK((CallSlot(device, kDevCreateQueryHeap, &query_heap_desc,
                                           static_cast<void*>(nullptr), &query_heap)));
+
+    // Issue #844: the IDXGI device, the DMA command list and the pipeline
+    // library answer the private-data trio instead of the not-implemented stub,
+    // and the two tables that declare SetName forward it.
+    void* dxgi_device = nullptr;
+    const IID dxgi_device_iid = __uuidof(IDXGIDevice);
+    ASSERT_OK((CallSlot(device, kQueryInterface, reinterpret_cast<uintptr_t>(&dxgi_device_iid),
+                        reinterpret_cast<uintptr_t>(&dxgi_device))));
+    SX_CHECK(dxgi_device != nullptr);
+    if (CheckPrivateDataTrio(dxgi_device, device, "IDXGIDevice", true) != 0) return 1;
+    ReleaseGuest(dxgi_device);
+
+    void* dma_allocator = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandAllocator,
+                        uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT}, static_cast<void*>(nullptr),
+                        &dma_allocator)));
+    uint32_t dma_desc[8] = {16u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    void* dma_list = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateCommandListX, dma_desc, dma_allocator,
+                        static_cast<void*>(nullptr), static_cast<void*>(nullptr), &dma_list)));
+    SX_CHECK(dma_list != nullptr);
+    if (CheckPrivateDataTrio(dma_list, device, "DMA command list", false) != 0) return 1;
+    static const wchar_t kDmaListName[] = L"blackwall-issue-844-dma";
+    SX_CHECK_EQ((CallSlot(dma_list, kSlotSetName, kDmaListName, uintptr_t{0}, uintptr_t{0})),
+                intptr_t{0});
+    ReleaseGuest(dma_list);
+    ReleaseGuest(dma_allocator);
+
+    void* library = nullptr;
+    const intptr_t library_hr = CallSlot(device, kDevCreatePipelineLibrary, uintptr_t{0},
+                                         uintptr_t{0}, &library);
+    SX_CHECK(library_hr != kNotImplemented);
+    if (library_hr == 0 && library != nullptr) {
+        if (CheckPrivateDataTrio(library, device, "pipeline library", false) != 0) return 1;
+        static const wchar_t kLibraryName[] = L"blackwall-issue-844-library";
+        SX_CHECK_EQ((CallSlot(library, kSlotSetName, kLibraryName, uintptr_t{0}, uintptr_t{0})),
+                    intptr_t{0});
+        ReleaseGuest(library);
+    }
 
     void* buffer = CreateCommittedBuffer(device, D3D12_HEAP_TYPE_DEFAULT, 4096,
                                          D3D12_RESOURCE_STATE_COMMON);

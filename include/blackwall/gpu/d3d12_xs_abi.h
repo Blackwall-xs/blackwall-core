@@ -999,12 +999,15 @@ typedef enum D3D12XBOX_VTABLE_INTERFACE_KIND {
     D3D12XBOX_VTABLE_INTERFACE_DEVICE = 0,
     D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE = 1,
     D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST = 2,
-    D3D12XBOX_VTABLE_INTERFACE_COUNT = 3
+    // Issue #844: the other proxy tables that carry a written slot map.
+    D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST = 3,
+    D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE = 4,
+    D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY = 5,
+    D3D12XBOX_VTABLE_INTERFACE_COUNT = 6
 } D3D12XBOX_VTABLE_INTERFACE_KIND;
 
-// The widest vtable any of the three proxies carries: the device's is 136 and
-// the later command list's is 150, so the telemetry counts a probe on any
-// slot of either.
+// The widest vtable any of the mapped proxies carries: the later command
+// list's is 150, so the telemetry counts a probe on any slot of them.
 #define D3D12XBOX_VTABLE_SLOT_LIMIT 160u
 
 // One slot that was probed and the number of times it was. `LastSequence` is the
@@ -1027,8 +1030,10 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotTelemetry(
 BLACKWALL_D3D12_API int32_t D3D12XboxResetVtableSlotTelemetry(void);
 
 // Issue #635: the written slot map of the device and graphics command-list
-// vtables. Every slot is either wired to a named method or an intentional probe
-// that answers E_NOTIMPL and is counted in the telemetry above.
+// vtables. Issue #844 extends it to the DMA command-list table, the IDXGI
+// device proxy and the pipeline-library proxy. Every slot is either wired to a
+// named method or an intentional probe that answers E_NOTIMPL and is counted in
+// the telemetry above.
 typedef enum D3D12XBOX_VTABLE_SLOT_STATE {
     D3D12XBOX_VTABLE_SLOT_STATE_WIRED = 0,
     D3D12XBOX_VTABLE_SLOT_STATE_PROBE = 1
@@ -1042,12 +1047,13 @@ typedef struct D3D12XBOX_VTABLE_SLOT_MAP_ENTRY {
     char Name[D3D12XBOX_VTABLE_SLOT_NAME_MAX];  // the method name, or "probe"
 } D3D12XBOX_VTABLE_SLOT_MAP_ENTRY;
 
-// Answers the written slot map of `interface_kind` (D3D12XBOX_VTABLE_INTERFACE_DEVICE
-// or D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST) in slot order. `out_count`
-// is the whole table's slot count whether or not every entry fits in `capacity`.
-// A null `out_entries` asks only for the count. Returns -1 when the map and the
-// built table disagree (a slot was added without a name or an explicit probe
-// entry), -2 when the interface kind has no map, and 0 on success.
+// Answers the written slot map of `interface_kind` (device, graphics command
+// list, DMA command list, DXGI device or pipeline library) in slot order.
+// `out_count` is the whole table's slot count whether or not every entry fits in
+// `capacity`. A null `out_entries` asks only for the count. Returns -1 when the
+// map and the built table disagree (a slot was added without a name or an
+// explicit probe entry), -2 when the interface kind has no map, and 0 on
+// success.
 BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotMap(
     uint32_t interface_kind,
     D3D12XBOX_VTABLE_SLOT_MAP_ENTRY* out_entries,

@@ -31,7 +31,7 @@ Title profiles are versioned (issue #588). The optional `version` key accepts `1
 | `BLACKWALL_D3D_DEBUG_ECHO` | off | A value starting with `1` echoes every debug-print message the device-lost trap intercepts to stderr. | `src/runtime/device_lost_trap.cpp` |
 | `BLACKWALL_D3D_LOST_TRAP` | off | A value starting with `1` installs the device-lost debug-print trap at startup; the trap stays for its message echo and removal stack, while the removal latch records the first removal reason and DRED capture into the boot report without it. | `src/runtime/device_lost_trap.cpp` |
 | `BLACKWALL_D3D12_DEBUG` | off | A value starting with `1` forces the D3D12 debug layer on, including in real-title mode. | `src/shims/d3d12_xs_shim.cpp` |
-| `BLACKWALL_D3D12X_EXTENDED_SLOTS` | off | A value starting with `1` turns on the console extended device and command-list slots. | `src/shims/d3d12_xs_shim.cpp` |
+| `BLACKWALL_D3D12X_EXTENDED_SLOTS` | off | A value starting with `1` turns on the console extended device and command-list slots. A safe-mode run writes `0` to this switch before the shim or guest starts. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_D3D12X_FORMAT_PARITY` | off | A value starting with `1` turns on cross-dimension SRV translation, console render-target stand-in formats and derived PSO rebuild. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_D3D12X_TRANSLATE` | off | A value starting with `1` turns on the console-to-PC D3D12.X translation layer. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_DEFERRED_CMD_LISTS` | off | Exact `1` arms the deferred command-list translation pool and its shim recording path: the command-list record proxies hand each draw, indexed draw and dispatch to `DeferredCmdListRecorder`, the pool workers translate the buffered calls, the translated commands apply to the host list in list order at a barrier, a copy, a host state call, Close or the queue ExecuteCommandLists, a saturated per-list queue or a worker failure falls back inline and counts, and the pool counters `defcmd_seen=`, `defcmd_deferred=`, `defcmd_applied=`, `defcmd_refused=`, `defcmd_fallbacks=` and `defcmd_max_depth=` print on the shim `[STATS]` line while the switch is on; read once per process. | `src/gpu/deferred_cmdlist.cpp`, `src/shims/d3d12_xs_shim.cpp` |
@@ -69,7 +69,7 @@ Title profiles are versioned (issue #588). The optional `version` key accepts `1
 | `BLACKWALL_GPU_DUMP` | unset (off) | Debug probe; when set, dumps the first bytes of the BCPack GPU records buffer to stderr, and a value starting with `t` selects the tables buffer. | `src/gpu/bcpack_gpu.cpp` |
 | `BLACKWALL_GPU_PROBE` | unset (off) | When set, runs a one-group probe dispatch in the BCPack GPU path and marks the probe in its parameters. | `src/gpu/bcpack_gpu.cpp` |
 | `BLACKWALL_GPU_SKIP_DISPATCH` | unset (off) | When set and the probe switch is not set, skips the BCPack GPU compute dispatch and logs it. | `src/gpu/bcpack_gpu.cpp` |
-| `BLACKWALL_GPU_STATE_SHADOW` | off | Exact `1` arms the GPU state shadow wiring; read fresh on each consultation. | `src/gpu/state_shadow_wiring.cpp` (name in `include/blackwall/gpu/state_shadow_wiring.h`) |
+| `BLACKWALL_GPU_STATE_SHADOW` | off | Exact `1` arms the GPU state shadow wiring; read fresh on each consultation. A safe-mode run writes `0` to this switch before the shim or guest starts. | `src/gpu/state_shadow_wiring.cpp` (name in `include/blackwall/gpu/state_shadow_wiring.h`) |
 | `BLACKWALL_GPU_UPLOAD` | on | Exact `0` opts out of the GPU_UPLOAD backing; any other value, empty included, leaves it on. | `src/gpu/coherence.cpp` |
 | `BLACKWALL_GPUVA_FAULTS` | off | A value starting with `1` enables GPU virtual-address fault backfill, speculative page preparation and the per-frame fault drain and log. | `src/shims/d3d12_xs_shim.cpp` |
 | `BLACKWALL_GUEST_BP` | unset (off) | Comma-separated guest breakpoint list of `rva` or `rva:handle` entries in hex; a handle entry counts only hits whose first argument equals the handle. | `src/runtime/guest_breakpoints.cpp` |
@@ -197,8 +197,11 @@ These switches are read only by the test harness or the synthetic test titles un
 | `BLACKWALL_ARENA_LAST_FRAME` | unset (off) | Path where the scarlett_arena synthetic title writes its last-frame dump. | `tests/synthetic_games/scarlett_arena/main.cpp` |
 | `BLACKWALL_ARENA_WAV` | unset (off) | Path where the scarlett_arena synthetic title writes its mixed audio WAV. | `tests/synthetic_games/scarlett_arena/main.cpp` |
 | `BLACKWALL_ARENA_XVD` | `arena_assets.xvd` | Path to the arena XVD asset. | `tests/synthetic_games/scarlett_arena/main.cpp` |
+| `BLACKWALL_CONFORMANCE_ALLOW_NEW` | off | A value starting with `1` keeps a new finding reported in conformance triage mode without failing the run. | `tests/test_rdna2_gpu_conformance.cpp` |
+| `BLACKWALL_CONFORMANCE_BASELINE` | `tests/fixtures/conformance/baseline.json` under the source tree | Path of the checked-in conformance findings baseline that triage mode compares a run against. | `tests/test_rdna2_gpu_conformance.cpp` |
 | `BLACKWALL_CONFORMANCE_DUMP` | unset (off) | Path where the GPU conformance test dumps its findings. | `tests/test_rdna2_gpu_conformance.cpp` |
 | `BLACKWALL_CONFORMANCE_STRICT` | off | Any set value, `0` or empty included, turns conformance findings into a test failure. | `tests/test_rdna2_gpu_conformance.cpp` |
+| `BLACKWALL_CONFORMANCE_TRIAGE` | off | A value starting with `1` turns on triage mode: the run compares its per-adapter outcomes with the baseline, prints one `[blackwall-conformance-triage]` line per known, new, fixed or changed outcome plus the summary line, and fails on a new finding unless `BLACKWALL_CONFORMANCE_ALLOW_NEW` is set. With it unset the strict switch meaning and the exit code are unchanged. | `tests/test_rdna2_gpu_conformance.cpp` |
 | `BLACKWALL_DXR_WARP` | off | A value starting with `1` picks the WARP adapter for the DXR tests. | `tests/test_dxr_gpu_sanitize.cpp`, `tests/test_dxr_rt_cache.cpp` |
 | `BLACKWALL_F70_TORTURE` | off | Exact `1` runs the full torture pass in the F70 harness. | `tests/test_f70_torture_harness.cpp` |
 | `BLACKWALL_GEN9_BUNDLE_SIZE` | required (unset or 0 fails the run) | Uncompressed bundle size expected by the gen9_bringup synthetic title. | `tests/synthetic_games/gen9_bringup/main.cpp` |
@@ -269,10 +272,12 @@ safe mode on, before the guest starts.
 
 - `BLACKWALL_COMMIT_VALVE`
 - `BLACKWALL_CONSOLE_RESERVATION`
+- `BLACKWALL_D3D12X_EXTENDED_SLOTS`
 - `BLACKWALL_D3D12X_FORMAT_PARITY`
 - `BLACKWALL_D3D12X_TRANSLATE`
 - `BLACKWALL_DESCRIPTOR_MIRROR`
 - `BLACKWALL_GPU_DIFF`
+- `BLACKWALL_GPU_STATE_SHADOW`
 - `BLACKWALL_GPU_UPLOAD`
 - `BLACKWALL_GPUVA_FAULTS`
 - `BLACKWALL_PSO_BLOB_CACHE`
