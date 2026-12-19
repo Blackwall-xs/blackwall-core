@@ -83,6 +83,17 @@ struct ModuleDescription {
 };
 bool DescribeModule(const void* address, ModuleDescription* out);
 
+// Issue #774: the same description copied into fixed buffers, for the
+// allocation-free crash path. Takes the registry lock without waiting: a thread
+// that faulted while holding it gets false instead of a deadlock.
+struct FixedModuleDescription {
+    void* base = nullptr;
+    uint32_t size = 0;
+    char path[260] = {};
+    bool is_exe = false;
+};
+bool DescribeModuleFixed(const void* address, FixedModuleDescription* out);
+
 // Replacement for a host import the guest (or a host CRT acting for it) must not
 // call directly. `target_dll_lower` is the resolved host DLL name in lower case.
 void* LookupImportOverride(const std::string& target_dll_lower, const std::string& symbol);

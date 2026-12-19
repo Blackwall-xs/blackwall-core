@@ -14,6 +14,9 @@
 //   * an older log without the verdict record still parses and is judged from
 //     its records;
 //   * a malformed verdict record makes the tool exit 2 as a read error.
+// Issue #757: the tool prints the GPU duration beside the frame period, the
+// frame period and its delta do not move when gpu_us changes, and a malformed
+// gpu_us makes the tool exit 2.
 
 #include <cstdint>
 #include <cstdio>
@@ -227,10 +230,86 @@ void TestVerdictInComparison() {
     std::remove(candidate_path.c_str());
 }
 
+void TestGpuDurationInComparison() {
+    const std::string baseline_path = TempPath("test_frame_log_compare_gpu_baseline.txt");
+    const std::string candidate_path = TempPath("test_frame_log_compare_gpu_candidate.txt");
+    std::vector<FrameLogSample> baseline;
+    std::vector<FrameLogSample> candidate;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample base = MakeSample(i, 10000, 6667);  // 16667 us period
+        FrameLogSample cand = MakeSample(i, 10000, 6667);  // same period, same cpu_us
+        base.gpu_us = 3000;
+        cand.gpu_us = 5000;  // a GPU-bound regression, the period unchanged
+        baseline.push_back(base);
+        candidate.push_back(cand);
+    }
+    WriteFile(baseline_path, LogText(baseline));
+    WriteFile(candidate_path, LogText(candidate));
+
+    std::string output;
+    const int rc = RunToolCapture(
+        ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path}, &output);
+    CHECK(rc == 0);
+    // The frame period block and its delta are exactly what a log without
+    // gpu_us reports: the GPU time never redefines the period.
+    CHECK(output.find("baseline period: 100 frames, mean 16667 us, p95 16667 us, p99 16667 us, "
+                      "1% low 16667 us, max 16667 us, hitches 0 (threshold 50000 us)") !=
+          std::string::npos);
+    CHECK(output.find("candidate period: 100 frames, mean 16667 us, p95 16667 us, p99 16667 us, "
+                      "1% low 16667 us, max 16667 us, hitches 0 (threshold 50000 us)") !=
+          std::string::npos);
+    CHECK(output.find("period delta: p95 0 us, 1% low 0 us, hitches 0") != std::string::npos);
+    CHECK(output.find("delta: median 0 us, p95 0 us, p99 0 us") != std::string::npos);
+    // The GPU duration is reported on its own lines and its own delta.
+    CHECK(output.find("baseline gpu: 100 frames, mean 3000 us, p95 3000 us, max 3000 us") !=
+          std::string::npos);
+    CHECK(output.find("candidate gpu: 100 frames, mean 5000 us, p95 5000 us, max 5000 us") !=
+          std::string::npos);
+    CHECK(output.find("gpu delta: mean 2000 us, p95 2000 us") != std::string::npos);
+
+    // JSON: the optional GPU block rides inside the period object only for the
+    // log that measured it.
+    std::string json;
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path,
+                                      "--json", "-"}, &json) == 0);
+    CHECK(json.find("\"baseline_period\": {\"frames\": 100, \"mean_us\": 16667, "
+                    "\"p95_us\": 16667, \"p99_us\": 16667, \"low1_us\": 16667, "
+                    "\"max_us\": 16667, \"hitches\": 0, \"hitch_threshold_us\": 50000, "
+                    "\"gpu_frames\": 100, \"gpu_mean_us\": 3000, \"gpu_p95_us\": 3000, "
+                    "\"gpu_max_us\": 3000}") != std::string::npos);
+    CHECK(json.find("\"gpu_mean_us\": 5000") != std::string::npos);
+
+    // A baseline without gpu_us reports the GPU duration as not measured and no
+    // GPU delta; the period block is still the same.
+    std::vector<FrameLogSample> plain = baseline;
+    for (FrameLogSample& sample : plain) sample.gpu_us.reset();
+    WriteFile(baseline_path, LogText(plain));
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path},
+                         &output) == 0);
+    CHECK(output.find("baseline gpu: not measured (no gpu_us records)") != std::string::npos);
+    CHECK(output.find("candidate gpu: 100 frames, mean 5000 us") != std::string::npos);
+    CHECK(output.find("gpu delta:") == std::string::npos);
+    CHECK(output.find("period delta: p95 0 us, 1% low 0 us, hitches 0") != std::string::npos);
+
+    // A malformed gpu_us is a read error: exit 2, no report.
+    std::string bad = LogText(candidate);
+    bad.replace(bad.find("gpu_us=5000"), 11, "gpu_us=abc");
+    WriteFile(candidate_path, bad);
+    output.clear();
+    CHECK(RunToolCapture(ToolPath(), {"--baseline", baseline_path, "--candidate", candidate_path},
+                         &output) == 2);
+    CHECK(output.find("frame log comparison") == std::string::npos);
+
+    std::remove(baseline_path.c_str());
+    std::remove(candidate_path.c_str());
+}
+
 }  // namespace
 
 int main() {
     TestVerdictInComparison();
+    TestGpuDurationInComparison();
     if (g_failures == 0) {
         std::printf("[frame-log-compare] all checks passed\n");
         return 0;

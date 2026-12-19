@@ -28,6 +28,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
+
+#include "blackwall/gpu/pass_profiler.h"
 
 namespace blackwall::gpu {
 
@@ -110,6 +113,11 @@ public:
     // gone or refuses to wait, which is not fatal: the frame is paced by the
     // timer from then on.
     using VblankFn = std::function<bool()>;
+    // Issue #757: one GPU timestamp reading and its queue frequency, injected
+    // the way the clock is. Answers false when no tick is available, and the
+    // frame carries no `gpu_us`. The present path reads no tick with the
+    // BLACKWALL_FRAME_LOG_GPU_US switch off.
+    using GpuTickFn = std::function<bool(passes::FrameGpuTicks* tick)>;
 
     PresentPacer();
 
@@ -122,6 +130,9 @@ public:
     void SetTimerWait(WaitFn wait);
     void SetSpinWait(WaitFn wait);
     void SetVblankWait(VblankFn wait);
+    // Installs the per-frame GPU tick source. With no source, or with
+    // BLACKWALL_FRAME_LOG_GPU_US off, `EndFrame` records no `gpu_us`.
+    void SetGpuTicks(GpuTickFn ticks);
 
     // Blocks until this frame's slot. Answers the path the frame took.
     PacingPath BeginFrame();
@@ -153,12 +164,19 @@ private:
     uint32_t PercentileSampleUs(uint32_t pct) const;
     int64_t ChooseIntervalUs(int64_t asked_us);
     double ClampWanted(double want, double asked_us) const;
+    // Issue #757: opens the frame's GPU timestamp pair on the begin tick and
+    // resolves it on the end tick. Both are no-ops with the switch off or no
+    // injected tick source.
+    void SampleGpuBegin();
+    std::optional<uint64_t> SampleGpuEnd();
 
     PacingConfig config_{};
     ClockFn clock_;
     WaitFn timer_wait_;
     WaitFn spin_wait_;
     VblankFn vblank_wait_;
+    GpuTickFn gpu_ticks_;
+    passes::FrameGpuTimestampPair gpu_pair_;
     // A target that refused WaitForVBlank once is not asked again: a lost output
     // does not turn every later frame into a failed call.
     bool vblank_available_ = false;

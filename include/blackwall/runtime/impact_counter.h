@@ -100,6 +100,12 @@ public:
     // text is a single note line instead of a summary. Used only by the
     // crash-report path; tests and the exit path use FormatSummary.
     std::string FormatSummaryNonBlocking(size_t max_rows = kDefaultSummaryRows) const;
+    // Issue #774: the same text written into a fixed buffer with no heap
+    // allocation, for the crash report's fixed formatting path. Never waits for
+    // the table lock: when it is held the single note line stands in. Bounded
+    // per name to 95 characters, writes nothing and returns 0 when nothing was
+    // recorded, and is not reentrant (static scratch).
+    size_t FormatSummaryNonBlockingFixed(size_t max_rows, char* out, size_t capacity) const;
 
     void Reset();
     uint64_t TotalCalls() const;
@@ -165,6 +171,11 @@ std::string FormatGlobalImpactSummary(size_t max_rows = ImpactCounter::kDefaultS
 // note line saying the summary is unavailable.
 std::string FormatGlobalImpactSummaryNonBlocking(
     size_t max_rows = ImpactCounter::kDefaultSummaryRows);
+
+// Issue #774: the allocation-free form of FormatGlobalImpactSummaryNonBlocking,
+// for the crash report's fixed path. Returns the bytes written (NUL-terminated).
+size_t FormatGlobalImpactSummaryNonBlockingFixed(char* out, size_t capacity,
+                                                 size_t max_rows);
 
 // Writes the global summary to stderr when it is not empty.
 void EmitGlobalImpactSummary();
