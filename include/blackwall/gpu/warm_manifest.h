@@ -48,7 +48,7 @@ uint64_t WarmManifestBodyDigest(std::string_view body);
 // shader blob, a per-state driver blob or a lifted DXIL entry.
 bool IsBlackwallWarmArtifactName(std::string_view name);
 // True for an artifact name or one of Blackwall's own cache bookkeeping files
-// (the book, the journal and the manifest).
+// (the book, the journal, the faulted-pipeline list and the manifest).
 bool IsBlackwallWarmFileName(std::string_view name);
 
 struct WarmManifestBuildResult {
@@ -228,5 +228,20 @@ struct WarmEnvSwitchClass {
 // switches. tests/test_i532_warm_manifest keeps it in sync with that table.
 const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications();
 bool IsCacheAffectingEnvSwitch(std::string_view name);
+
+// ---------------------------------------------------------------------------
+// Issue #753 - the warm cache identity and the faulted-pipeline list beside it
+// ---------------------------------------------------------------------------
+//
+// The warm cache identity is one digest over the fixed identity format string
+// and the name and current environment value of every cache-affecting switch
+// in WarmEnvSwitchClassifications, in table order. A run whose cache-affecting
+// switches read the same values has the same digest; any change produces
+// another digest. The faulted-pipeline list lives beside the warm manifest and
+// the pipeline book and is dropped when its recorded identity differs.
+uint64_t WarmCacheIdentity();
+// The faulted-pipeline list path inside `directory`, or empty when the
+// directory is empty.
+std::string WarmCacheFaultedListPath(const std::string& directory);
 
 }  // namespace blackwall::gpu
