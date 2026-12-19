@@ -6,10 +6,14 @@
 // on the snapshot, and the device vtable's remaining public methods answer or
 // refuse by name rather than falling through a silent stub.
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <thread>
 #include <vector>
 
 #include "blackwall/input/gameinput_abi.h"
@@ -63,6 +67,9 @@ intptr_t Call(void* object, int slot, Args... args) {
 }
 
 constexpr int kGiGetCurrentReading = 4;
+constexpr int kGiRegisterReadingCallback = 8;
+constexpr int kGiStopCallback = 12;
+constexpr int kReadGetSequenceNumber = 4;
 constexpr int kRawRelease = 2;
 constexpr int kRawGetDevice = 3;
 constexpr int kRawGetRawDataSize = 5;
@@ -406,6 +413,8 @@ void TestComReadingHistory() {
     uint64_t gi = 0;
     CHECK_EQ(GameInputCreate(&gi), 0);
     void* input = reinterpret_cast<void*>(gi);
+    GAMEINPUT_GAMEPAD_STATE neutral{};
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &neutral), 0);
     void* r0 = nullptr;
     CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
                   static_cast<void*>(nullptr), &r0),
@@ -458,12 +467,155 @@ void TestComReadingHistory() {
     CHECK_EQ(GameInputDestroy(gi), 0);
 }
 
+struct PollSharedEvents {
+    std::atomic<int> count{0};
+    std::atomic<uint32_t> buttons{0};
+    std::atomic<uint64_t> sequence{0};
+    std::atomic<uint64_t> thread_token{0};
+    std::atomic<uint64_t> main_token{0};
+};
+
+void GI_CALL OnPollSharedReading(uint64_t, void* context, void* reading, bool) {
+    auto* events = static_cast<PollSharedEvents*>(context);
+    events->thread_token.store(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    if (reading) {
+        GAMEINPUT_GAMEPAD_STATE state{};
+        if ((Call(reading, kReadGetGamepadState, &state) & 0xFF) != 0) {
+            events->buttons.store(state.Buttons);
+        }
+        events->sequence.store(
+            static_cast<uint64_t>(Call(reading, kReadGetSequenceNumber, uintptr_t{GAMEINPUT_KIND_GAMEPAD})));
+    }
+    ++events->count;
+}
+
+void SetPollSharedCadence(const char* value) {
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_INPUT_POLL_MS", value);
+#else
+    if (value && value[0] != '\0') {
+        setenv("BLACKWALL_INPUT_POLL_MS", value, 1);
+    } else {
+        unsetenv("BLACKWALL_INPUT_POLL_MS");
+    }
+#endif
+}
+
+void WaitPollSharedCount(const std::atomic<int>& counter, int expected, int timeout_ms) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (counter.load() < expected && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+// Issue #850: the poll thread and the synchronous GetCurrentReading call share
+// one reading ring and one callback dispatch path; a zero cadence keeps the
+// synchronous path alone.
+void TestPollPumpSharedRing() {
+    const uint64_t main_token = std::hash<std::thread::id>{}(std::this_thread::get_id());
+    SetPollSharedCadence("5");
+    uint64_t gi = 0;
+    CHECK_EQ(GameInputCreate(&gi), 0);
+    void* input = reinterpret_cast<void*>(gi);
+    void* r0 = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &r0),
+             0);
+    CHECK(r0 != nullptr);
+    const intptr_t seq0 = Call(r0, kReadGetSequenceNumber, uintptr_t{GAMEINPUT_KIND_GAMEPAD});
+
+    PollSharedEvents events;
+    events.main_token.store(main_token);
+    uint64_t token = 0;
+    CHECK_EQ(Call(input, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                  uintptr_t{GAMEINPUT_KIND_GAMEPAD}, 0.0f, static_cast<void*>(&events),
+                  &OnPollSharedReading, &token),
+             0);
+    CHECK(token != 0);
+    GAMEINPUT_GAMEPAD_STATE step{};
+    step.Buttons = GAMEINPUT_GAMEPAD_A;
+    step.LeftThumbstickX = 0.25f;
+    CHECK_EQ(GameInputInjectGamepadState(gi, 0, &step), 0);
+    WaitPollSharedCount(events.count, 1, 2000);
+    CHECK_EQ(events.count.load(), 1);
+    CHECK_EQ(events.buttons.load(), static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    CHECK_EQ(events.sequence.load(), static_cast<uint64_t>(seq0 + 1));
+    CHECK(events.thread_token.load() != main_token);
+
+    // The synchronous call sees the same snapshot and sequence the poll thread
+    // recorded, appends no second ring entry and fires no duplicate callback.
+    void* r1 = nullptr;
+    CHECK_EQ(Call(input, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &r1),
+             0);
+    CHECK(r1 != nullptr);
+    CHECK_EQ(Call(r1, kReadGetSequenceNumber, uintptr_t{GAMEINPUT_KIND_GAMEPAD}), seq0 + 1);
+    GAMEINPUT_GAMEPAD_STATE got{};
+    CHECK_EQ(Call(r1, kReadGetGamepadState, &got) & 0xFF, intptr_t{1});
+    CHECK_EQ(got.Buttons, static_cast<uint32_t>(GAMEINPUT_GAMEPAD_A));
+    CHECK_NEAR(got.LeftThumbstickX, 0.25f);
+    CHECK_EQ(events.count.load(), 1);
+    void* next = nullptr;
+    CHECK_EQ(Call(input, kGiGetNextReading, r0, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &next),
+             0);
+    CHECK(next != nullptr);
+    CHECK_EQ(Call(next, kReadGetSequenceNumber, uintptr_t{GAMEINPUT_KIND_GAMEPAD}), seq0 + 1);
+    void* extra = nullptr;
+    CHECK_EQ(Call(input, kGiGetNextReading, r1, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &extra),
+             kReadingNotFound);
+    CHECK(extra == nullptr);
+    Call(next, 2);
+    Call(r0, 2);
+    Call(r1, 2);
+    CHECK_EQ(GameInputDestroy(gi), 0);
+
+    SetPollSharedCadence("0");
+    uint64_t gi_zero = 0;
+    CHECK_EQ(GameInputCreate(&gi_zero), 0);
+    void* input_zero = reinterpret_cast<void*>(gi_zero);
+    GAMEINPUT_GAMEPAD_STATE zero_neutral{};
+    CHECK_EQ(GameInputInjectGamepadState(gi_zero, 0, &zero_neutral), 0);
+    void* z0 = nullptr;
+    CHECK_EQ(Call(input_zero, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &z0),
+             0);
+    CHECK(z0 != nullptr);
+    PollSharedEvents zero_events;
+    zero_events.main_token.store(main_token);
+    uint64_t zero_token = 0;
+    CHECK_EQ(Call(input_zero, kGiRegisterReadingCallback, static_cast<void*>(nullptr),
+                  uintptr_t{GAMEINPUT_KIND_GAMEPAD}, 0.0f, static_cast<void*>(&zero_events),
+                  &OnPollSharedReading, &zero_token),
+             0);
+    CHECK(zero_token != 0);
+    GAMEINPUT_GAMEPAD_STATE zero_step{};
+    zero_step.Buttons = GAMEINPUT_GAMEPAD_B;
+    CHECK_EQ(GameInputInjectGamepadState(gi_zero, 0, &zero_step), 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK_EQ(zero_events.count.load(), 0);
+    void* z1 = nullptr;
+    CHECK_EQ(Call(input_zero, kGiGetCurrentReading, uintptr_t{GAMEINPUT_KIND_GAMEPAD},
+                  static_cast<void*>(nullptr), &z1),
+             0);
+    CHECK(z1 != nullptr);
+    CHECK_EQ(zero_events.count.load(), 1);
+    CHECK_EQ(zero_events.thread_token.load(), main_token);
+    CHECK_EQ(zero_events.buttons.load(), static_cast<uint32_t>(GAMEINPUT_GAMEPAD_B));
+    Call(z0, 2);
+    Call(z1, 2);
+    CHECK_EQ(GameInputDestroy(gi_zero), 0);
+    SetPollSharedCadence("");
+}
+
 }  // namespace
 
 int main() {
     TestSyntheticDualShock4Reading();
     TestDeviceSlotSweep();
     TestComReadingHistory();
+    TestPollPumpSharedRing();
     if (g_failures != 0) {
         std::cerr << "[test_gameinput_readings] " << g_failures << " check(s) failed\n";
         return 1;
