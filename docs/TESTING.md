@@ -123,13 +123,18 @@ to reason for the shared Windows runner:
 | :--- | :--- |
 | `test_bcpack_gpu` | `software adapter (WARP)` |
 | `test_d3d12_pipeline_library` | `32-lane wave` |
+| `test_rdna2_gpu_conformance` | `no adapter ran a live dispatch` |
 
 An expected reason matches when its normalised text is a substring of the
 reported reason. The tool exits non-zero on an unexpected skip (naming the
 test and reason), a missing known skip, a changed skip reason, or a malformed
 or empty log, and `--report` writes a small JSON skip report. Changing the
 expected list is a deliberate edit to `EXPECTED_SKIPS` and this table in the
-same pull request.
+same pull request. The shared runner skips these three targets because its WARP
+adapter answers a four-lane wave; the bring-up host with a hardware adapter
+runs the live half of `test_rdna2_gpu_conformance` and skips only the first two.
+The tool's `--partial` option reports a missing known skip without failing for
+such a host, or for the one-label-set repeat sweep.
 
 The `build-and-test` job runs both CTest calls with `--output-junit` and saves
 each run's `LastTest.log` as `ctest-cpu.log` and `ctest-gpu.log`. The skip
@@ -147,8 +152,8 @@ recorded under `regressions`; it does not fail the skip budget.
 The repeat-run sweep is opt-in with the `ctest_repeat_sweep` manual dispatch
 input (default `false`). When it is set, the `build-and-test` job reruns the
 `cpu` label set five times after the normal run, writes a JUnit XML and log
-for each repeat, checks each repeat with `--partial` (so the two gpu-lane
-skips are allowed to be absent) and compares its durations against
+for each repeat, checks each repeat with `--partial` (so the three
+shared-runner skips are allowed to be absent) and compares its durations against
 `ctest-durations.json` from the main run; any failing repeat fails the job. On
 a push or pull request the repeat step is skipped.
 

@@ -412,6 +412,13 @@ class TestCtestSkipBudget(unittest.TestCase):
             "state creation needs a 32-lane wave this device does not answer",
             8.0,
         ),
+        (
+            "test_rdna2_gpu_conformance",
+            "[blackwall-skip-summary] test=test_rdna2_gpu_conformance ran=0 skipped=22\n"
+            "[blackwall-skip] test=test_rdna2_gpu_conformance reason=no adapter ran a "
+            "live dispatch: the lift half is all this host could conformance-check",
+            5.0,
+        ),
         ("test_pass", "[test_pass] ok", 0.5),
     )
 
@@ -454,9 +461,11 @@ class TestCtestSkipBudget(unittest.TestCase):
         self.assertEqual(report["failures"], [])
         self.assertEqual(
             [entry["test"] for entry in report["skips"]],
-            ["test_bcpack_gpu", "test_d3d12_pipeline_library"],
+            ["test_bcpack_gpu", "test_d3d12_pipeline_library",
+             "test_rdna2_gpu_conformance"],
         )
-        self.assertEqual(summary["count"], 3)
+        self.assertEqual(len(report["summaries"]), 1)
+        self.assertEqual(summary["count"], 4)
         self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
         with tempfile.TemporaryDirectory() as directory:
             log = make_file(directory, "ctest.log", self._log(self.MATCHING))
@@ -471,7 +480,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             with open(report_path, "r", encoding="utf-8") as handle:
                 written = json.load(handle)
         self.assertEqual(written["verdict"], "pass")
-        self.assertEqual(len(written["skips"]), 2)
+        self.assertEqual(len(written["skips"]), 3)
 
     def test_unexpected_skip_fails_with_test_name_and_reason(self):
         blocks = self.MATCHING + (
@@ -489,7 +498,10 @@ class TestCtestSkipBudget(unittest.TestCase):
         self.assertIn("no adapter arrived", failure)
 
     def test_removed_known_skip_fails(self):
-        blocks = self.MATCHING[:1] + self.MATCHING[2:]
+        blocks = tuple(
+            block for block in self.MATCHING
+            if block[0] != "test_d3d12_pipeline_library"
+        )
         report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
         self.assertEqual(report["verdict"], "fail")
         self.assertEqual(
@@ -542,7 +554,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             [("cpu.log", self._log(cpu_only))], partial=True
         )
         self.assertEqual(partial["verdict"], "pass")
-        self.assertEqual(len(partial["missing"]), 2)
+        self.assertEqual(len(partial["missing"]), 3)
         unexpected = cpu_only + (
             ("test_extra",
              "[blackwall-skip] test=test_extra reason=unexpected on cpu", 1.0),
@@ -614,6 +626,7 @@ class TestCtestSkipBudget(unittest.TestCase):
             "ctest_repeat_sweep",
             "software adapter (WARP)",
             "32-lane wave",
+            "no adapter ran a live dispatch",
         ):
             self.assertIn(needle, testing)
 

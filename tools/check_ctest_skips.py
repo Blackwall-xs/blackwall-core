@@ -40,12 +40,15 @@ import sys
 sys.dont_write_bytecode = True
 
 # The shared Windows runner runs the default BLACKWALL_PREFER_WARP=1 suite: the
-# two live-GPU targets below skip there, and no other target may skip. The value
-# is the reason fragment the skip line must carry. docs/TESTING.md states the
-# same list and the rule for changing it.
+# three live-GPU targets below skip there, and no other target may skip. The
+# value is the reason fragment the skip line must carry. On the bring-up host
+# with a hardware adapter test_rdna2_gpu_conformance runs its live half and does
+# not skip, so it is absent there. docs/TESTING.md states the same list and the
+# rule for changing it.
 EXPECTED_SKIPS = {
     "test_bcpack_gpu": "software adapter (WARP)",
     "test_d3d12_pipeline_library": "32-lane wave",
+    "test_rdna2_gpu_conformance": "no adapter ran a live dispatch",
 }
 
 SKIP_REPORT_SCHEMA = "blackwall.ctest-skip-report/1"
@@ -275,7 +278,8 @@ def main(argv=None):
                         help="minimum seconds over baseline before a flag (default %.1f)"
                         % DURATION_MIN_SECONDS)
     parser.add_argument("--partial", action="store_true",
-                        help="one label set only; report missing known skips "
+                        help="one label set or a host where a live-GPU target "
+                        "ran instead of skipping; report missing known skips "
                         "without failing on them")
     args = parser.parse_args(argv)
 
