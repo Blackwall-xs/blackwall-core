@@ -1537,6 +1537,45 @@ FrameLogComparison CompareFrameLogs(const std::vector<FrameLogSample>& baseline,
         result.violations.push_back("hitch delta " + std::to_string(hitch_delta) + " exceeds " +
                                     std::to_string(options.max_hitch_delta));
     }
+    // Issue #855: the GPU duration rows exist only when both logs carry gpu_us
+    // records. Either log without them names the reason and raises no GPU
+    // violation, so the GPU budget can never pass a log that measured no GPU
+    // time silently.
+    const bool baseline_gpu = result.baseline_period.gpu_frames > 0;
+    const bool candidate_gpu = result.candidate_period.gpu_frames > 0;
+    result.gpu_compared = baseline_gpu && candidate_gpu;
+    if (!result.gpu_compared) {
+        if (!baseline_gpu && !candidate_gpu) {
+            result.gpu_not_compared_reason =
+                "baseline and candidate logs carry no gpu_us records";
+        } else if (!baseline_gpu) {
+            result.gpu_not_compared_reason = "baseline log carries no gpu_us records";
+        } else {
+            result.gpu_not_compared_reason = "candidate log carries no gpu_us records";
+        }
+    }
+    if (options.gpu_hitch_threshold_us.has_value()) {
+        const uint64_t gpu_threshold = *options.gpu_hitch_threshold_us;
+        for (const FrameLogSample& sample : baseline) {
+            if (sample.gpu_us.has_value() && *sample.gpu_us > gpu_threshold) {
+                ++result.baseline_gpu_hitches;
+            }
+        }
+        for (const FrameLogSample& sample : candidate) {
+            if (sample.gpu_us.has_value() && *sample.gpu_us > gpu_threshold) {
+                ++result.candidate_gpu_hitches;
+            }
+        }
+    }
+    const int64_t gpu_p95_delta =
+        static_cast<int64_t>(result.candidate_period.gpu_p95_us) -
+        static_cast<int64_t>(result.baseline_period.gpu_p95_us);
+    if (options.check_gpu_p95 && result.gpu_compared &&
+        gpu_p95_delta > options.max_gpu_p95_delta_us) {
+        result.violations.push_back("gpu p95 delta " + std::to_string(gpu_p95_delta) +
+                                    " us exceeds " +
+                                    std::to_string(options.max_gpu_p95_delta_us) + " us");
+    }
     return result;
 }
 
@@ -1564,7 +1603,8 @@ std::string FormatFrameLogComparison(const FrameLogComparison& comparison,
     };
     period_line("baseline period", comparison.baseline_period);
     period_line("candidate period", comparison.candidate_period);
-    const auto gpu_line = [&out](const char* name, const FramePeriodStatistics& p) {
+    const auto gpu_line = [&out, &options](const char* name, const FramePeriodStatistics& p,
+                                           size_t hitches) {
         out += name;
         out += ": ";
         if (p.gpu_frames == 0) {
@@ -1572,10 +1612,15 @@ std::string FormatFrameLogComparison(const FrameLogComparison& comparison,
             return;
         }
         out += Unsigned(p.gpu_frames) + " frames, mean " + Unsigned(p.gpu_mean_us) + " us, p95 " +
-               Unsigned(p.gpu_p95_us) + " us, max " + Unsigned(p.gpu_max_us) + " us\n";
+               Unsigned(p.gpu_p95_us) + " us, max " + Unsigned(p.gpu_max_us) + " us";
+        if (options.gpu_hitch_threshold_us.has_value()) {
+            out += ", hitches " + Unsigned(hitches) + " (threshold " +
+                   Unsigned(*options.gpu_hitch_threshold_us) + " us)";
+        }
+        out += "\n";
     };
-    gpu_line("baseline gpu", comparison.baseline_period);
-    gpu_line("candidate gpu", comparison.candidate_period);
+    gpu_line("baseline gpu", comparison.baseline_period, comparison.baseline_gpu_hitches);
+    gpu_line("candidate gpu", comparison.candidate_period, comparison.candidate_gpu_hitches);
     const auto verdict_block = [&out](const char* name, const BottleneckVerdict& v) {
         out += name;
         if (!v.present) {
@@ -1639,6 +1684,23 @@ std::string FormatFrameLogComparison(const FrameLogComparison& comparison,
         out += "gpu delta: mean " + std::to_string(gpu_mean_delta) + " us, p95 " +
                std::to_string(gpu_p95_delta) + " us\n";
     }
+    // Issue #855: the GPU p95 budget row names the metric and the delta when
+    // both logs measured GPU time, and names why it was not compared when
+    // either log carried no gpu_us record instead of leaving the row out.
+    if (options.check_gpu_p95) {
+        if (comparison.gpu_compared) {
+            const int64_t gpu_p95_delta =
+                static_cast<int64_t>(comparison.candidate_period.gpu_p95_us) -
+                static_cast<int64_t>(comparison.baseline_period.gpu_p95_us);
+            out += "gpu p95: delta " + std::to_string(gpu_p95_delta) + " us, budget " +
+                   std::to_string(options.max_gpu_p95_delta_us) + " us\n";
+        } else {
+            out += "gpu p95: not compared (" + comparison.gpu_not_compared_reason + ")\n";
+        }
+    }
+    if (options.gpu_hitch_threshold_us.has_value() && !comparison.gpu_compared) {
+        out += "gpu hitches: not compared (" + comparison.gpu_not_compared_reason + ")\n";
+    }
     out += "timing windows: " + std::to_string(comparison.windows.size()) + "\n";
     for (const FrameTimingWindow& window : comparison.windows) {
         out += "  frames " + Unsigned(window.first_frame) + "-" + Unsigned(window.last_frame) + " (" +
@@ -1693,6 +1755,37 @@ std::string FormatFrameLogComparisonJson(const FrameLogComparison& comparison,
            std::to_string(static_cast<int64_t>(comparison.candidate_period.hitches) -
                           static_cast<int64_t>(comparison.baseline_period.hitches)) +
            ",\n";
+    // Issue #855: the GPU rows are additive and appear only when a GPU option
+    // is requested, so a report with no GPU option keeps the exact shape it
+    // had before. When either log carries no gpu_us record the report says
+    // not compared with the named reason instead of reporting a delta.
+    const bool gpu_hitch_requested = options.gpu_hitch_threshold_us.has_value();
+    if (options.check_gpu_p95 || gpu_hitch_requested) {
+        out += std::string("  \"gpu_compared\": ") +
+               (comparison.gpu_compared ? "true" : "false") + ",\n";
+        if (!comparison.gpu_compared) {
+            out += "  \"gpu_not_compared_reason\": \"" +
+                   JsonEscape(comparison.gpu_not_compared_reason) + "\",\n";
+        } else {
+            out += "  \"gpu_delta_us\": {\"mean\": " +
+                   std::to_string(static_cast<int64_t>(comparison.candidate_period.gpu_mean_us) -
+                                  static_cast<int64_t>(comparison.baseline_period.gpu_mean_us)) +
+                   ", \"p95\": " +
+                   std::to_string(static_cast<int64_t>(comparison.candidate_period.gpu_p95_us) -
+                                  static_cast<int64_t>(comparison.baseline_period.gpu_p95_us)) +
+                   "},\n";
+        }
+        if (options.check_gpu_p95) {
+            out += "  \"gpu_p95_budget_us\": " +
+                   std::to_string(options.max_gpu_p95_delta_us) + ",\n";
+        }
+        if (gpu_hitch_requested && comparison.gpu_compared) {
+            out += "  \"gpu_hitches\": {\"baseline\": " +
+                   Unsigned(comparison.baseline_gpu_hitches) + ", \"candidate\": " +
+                   Unsigned(comparison.candidate_gpu_hitches) + ", \"threshold_us\": " +
+                   Unsigned(*options.gpu_hitch_threshold_us) + "},\n";
+        }
+    }
     out += "  \"windows\": [";
     for (size_t i = 0; i < comparison.windows.size(); ++i) {
         const FrameTimingWindow& w = comparison.windows[i];
