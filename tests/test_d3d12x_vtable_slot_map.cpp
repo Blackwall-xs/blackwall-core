@@ -1,0 +1,294 @@
+// Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Issue #635: the written slot map of the d3d12_xs device and graphics
+// command-list proxy vtables. Device-free: no host device is created here.
+//
+// The map header lists every slot of both tables, either wired to a named
+// method or in an explicit probe range. This test proves three things:
+//
+//  * the map is complete and agrees with the map the shim exports, including
+//    the exact slot counts and the wired and probe totals;
+//  * the shipped tables route each slot according to the map: probe entries
+//    land on the counted probe handler template, wired entries do not, and no
+//    wired handler is the probe handler of any slot;
+//  * the newly filled slots answer through their proxy dispatch before any
+//    host object exists: called with a null self the private-data trio and the
+//    shared-handle trio refuse with E_INVALIDARG instead of the probe's
+//    E_NOTIMPL, and no counted probe is recorded for them. A slot the map marks
+//    as a probe still answers E_NOTIMPL and is counted, so the counted probes
+//    that are intentional stay in place.
+
+#if defined(_MSC_VER)
+// The shared ABI header carries anonymous structs and unions, which MSVC /W4
+// reports as C4201; the test turns the warning off for that include only.
+#pragma warning(push)
+#pragma warning(disable : 4201)
+#endif
+#include "blackwall/gpu/d3d12_xs_abi.h"
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+#include "blackwall/gpu/d3d12_xs_vtable_map.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <vector>
+
+#define SX_CHECK(cond)                                                                  \
+    do {                                                                                \
+        if (!(cond)) {                                                                  \
+            std::cerr << "[test_d3d12x_vtable_slot_map] FAILED: " #cond " at line "     \
+                      << __LINE__ << "\n";                                              \
+            return 1;                                                                   \
+        }                                                                               \
+    } while (0)
+
+#define SX_CHECK_EQ(a, b)                                                               \
+    do {                                                                                \
+        const auto _a = (a);                                                            \
+        const auto _b = (b);                                                            \
+        if (!(_a == _b)) {                                                              \
+            std::cerr << "[test_d3d12x_vtable_slot_map] FAILED: " #a " == " #b          \
+                      << " (" << _a << " != " << _b << ") at line " << __LINE__         \
+                      << "\n";                                                          \
+            return 1;                                                                   \
+        }                                                                               \
+    } while (0)
+
+namespace {
+
+using namespace blackwall::gpu::d3d12x;
+
+constexpr intptr_t kInvalidArg = static_cast<intptr_t>(static_cast<int32_t>(0x80070057u));
+constexpr intptr_t kNotImplemented = static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+
+// A virtual dispatched through the map's own type to prove the routing of the
+// slots this issue filled, with the host object absent.
+using SlotFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+using CreateSharedHandleFn =
+    intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+
+struct MapCounts {
+    uint32_t wired = 0;
+    uint32_t probe = 0;
+};
+
+int CheckTableMap(uint32_t interface_kind, const VtableSlotInfo* header_map, size_t header_count,
+                  const char* who, MapCounts* out_counts) {
+    uint32_t exported_count = 0;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotMap(interface_kind, nullptr, 0, &exported_count), 0);
+    SX_CHECK_EQ(static_cast<size_t>(exported_count), header_count);
+
+    std::vector<D3D12XBOX_VTABLE_SLOT_MAP_ENTRY> entries(exported_count);
+    uint32_t filled_count = 0;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotMap(interface_kind, entries.data(), exported_count,
+                                          &filled_count),
+                0);
+    SX_CHECK_EQ(filled_count, exported_count);
+
+    // A capacity smaller than the table is honoured and still reports the whole
+    // count, the way the telemetry query does.
+    std::vector<D3D12XBOX_VTABLE_SLOT_MAP_ENTRY> partial(3);
+    uint32_t partial_count = 0;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotMap(interface_kind, partial.data(), 3, &partial_count), 0);
+    SX_CHECK_EQ(partial_count, exported_count);
+    for (uint32_t i = 0; i < 3; ++i) {
+        SX_CHECK_EQ(partial[i].Slot, entries[i].Slot);
+        SX_CHECK(std::strcmp(partial[i].Name, entries[i].Name) == 0);
+    }
+
+    MapCounts counts;
+    std::vector<void*> probe_handlers;
+    std::vector<void*> wired_handlers;
+    for (uint32_t slot = 0; slot < exported_count; ++slot) {
+        const D3D12XBOX_VTABLE_SLOT_MAP_ENTRY& entry = entries[slot];
+        SX_CHECK_EQ(entry.Slot, slot);
+        SX_CHECK(entry.Name[0] != '\0');
+        // The DLL's map is the header's map.
+        SX_CHECK_EQ(entry.Slot, static_cast<uint32_t>(header_map[slot].slot));
+        SX_CHECK_EQ(std::string(entry.Name), std::string(header_map[slot].name));
+        const uint32_t expected_state = header_map[slot].probe
+                                            ? D3D12XBOX_VTABLE_SLOT_STATE_PROBE
+                                            : D3D12XBOX_VTABLE_SLOT_STATE_WIRED;
+        SX_CHECK_EQ(entry.State, expected_state);
+        if (entry.State == D3D12XBOX_VTABLE_SLOT_STATE_PROBE) {
+            counts.probe += 1;
+            SX_CHECK(std::strcmp(entry.Name, "probe") == 0);
+        } else {
+            SX_CHECK_EQ(entry.State, D3D12XBOX_VTABLE_SLOT_STATE_WIRED);
+            counts.wired += 1;
+            SX_CHECK(std::strcmp(entry.Name, "probe") != 0);
+        }
+
+        void* handler = nullptr;
+        SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(interface_kind, slot, &handler), 0);
+        SX_CHECK(handler != nullptr);
+        if (entry.State == D3D12XBOX_VTABLE_SLOT_STATE_PROBE) {
+            probe_handlers.push_back(handler);
+        } else {
+            wired_handlers.push_back(handler);
+        }
+    }
+    // Slot routing: a wired slot never lands on a handler that any probe slot
+    // uses, so no named slot is silently answered by the probe stub.
+    for (size_t i = 0; i < wired_handlers.size(); ++i) {
+        for (size_t j = 0; j < probe_handlers.size(); ++j) {
+            SX_CHECK(wired_handlers[i] != probe_handlers[j]);
+        }
+    }
+    // A slot past the end and a null out pointer are dispatched as errors, not
+    // read past the table.
+    void* handler = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(interface_kind, exported_count, &handler), -1);
+    SX_CHECK(handler == nullptr);
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(interface_kind, 0, nullptr), -1);
+
+    std::cout << "[test_d3d12x_vtable_slot_map] " << who << ": " << exported_count
+              << " slots, " << counts.wired << " wired, " << counts.probe << " probes\n";
+    if (out_counts) *out_counts = counts;
+    return 0;
+}
+
+int CheckFilledSlotsThroughDispatch(uint32_t interface_kind, const char* who) {
+    // The private-data trio: called with a null self the proxy refuses with
+    // E_INVALIDARG because the host object is absent, which only a wired
+    // private-data handler does. The counted probe would answer E_NOTIMPL.
+    for (uint32_t slot = 3; slot <= 5; ++slot) {
+        void* handler = nullptr;
+        SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(interface_kind, slot, &handler), 0);
+        SX_CHECK(handler != nullptr);
+        const intptr_t hr = reinterpret_cast<SlotFn>(handler)(nullptr, 0, 0, 0);
+        SX_CHECK_EQ(hr, kInvalidArg);
+    }
+    // The device's shared-handle trio is wired at the host-order positions 31
+    // to 33. Slot 31 takes five arguments after self, so it is dispatched
+    // through its own full signature; slots 32 and 33 take three.
+    if (interface_kind == D3D12XBOX_VTABLE_INTERFACE_DEVICE) {
+        void* create_handler = nullptr;
+        SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(interface_kind, 31, &create_handler), 0);
+        SX_CHECK(create_handler != nullptr);
+        const intptr_t create_hr = reinterpret_cast<CreateSharedHandleFn>(create_handler)(
+            nullptr, 0, 0, 0, 0, 0);
+        SX_CHECK_EQ(create_hr, kInvalidArg);
+        for (uint32_t slot = 32; slot <= 33; ++slot) {
+            void* handler = nullptr;
+            SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(interface_kind, slot, &handler), 0);
+            SX_CHECK(handler != nullptr);
+            const intptr_t hr = reinterpret_cast<SlotFn>(handler)(nullptr, 0, 0, 0);
+            SX_CHECK_EQ(hr, kInvalidArg);
+        }
+    }
+    (void)who;
+    return 0;
+}
+
+int CheckProbesStayedCounted() {
+    SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
+
+    // Every slot this issue filled answers as wired with a null self and none
+    // of them is counted as a probe.
+    if (CheckFilledSlotsThroughDispatch(D3D12XBOX_VTABLE_INTERFACE_DEVICE, "device") != 0) return 1;
+    if (CheckFilledSlotsThroughDispatch(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST,
+                                        "command list") != 0) {
+        return 1;
+    }
+    uint32_t probes = 0;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotTelemetry(nullptr, 0, &probes), 0);
+    SX_CHECK_EQ(probes, uint32_t{0});
+
+    // An intentional probe slot still answers E_NOTIMPL and is counted with its
+    // slot and interface. Device slot 46 is one the map marks as a probe.
+    void* probe_handler = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotHandler(D3D12XBOX_VTABLE_INTERFACE_DEVICE, 46,
+                                              &probe_handler),
+                0);
+    SX_CHECK(probe_handler != nullptr);
+    SX_CHECK_EQ(reinterpret_cast<SlotFn>(probe_handler)(nullptr, 0, 0, 0), kNotImplemented);
+
+    D3D12XBOX_VTABLE_SLOT_TELEMETRY_ENTRY entries[8] = {};
+    uint32_t count = 0;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotTelemetry(entries, 8, &count), 0);
+    SX_CHECK_EQ(count, uint32_t{1});
+    SX_CHECK_EQ(entries[0].InterfaceKind, uint32_t{D3D12XBOX_VTABLE_INTERFACE_DEVICE});
+    SX_CHECK_EQ(entries[0].Slot, uint32_t{46});
+    SX_CHECK_EQ(entries[0].CallCount, uint64_t{1});
+    SX_CHECK_EQ(D3D12XboxResetVtableSlotTelemetry(), 0);
+    return 0;
+}
+
+}  // namespace
+
+int main() {
+    // The header's own map is complete before the DLL is asked anything.
+    static_assert(kDeviceVtableSlotMap.size() == kDeviceVtableSlotCount);
+    static_assert(kCmdListVtableSlotMap.size() == kCmdListVtableSlotCount);
+    for (size_t i = 0; i < kDeviceVtableSlotMap.size(); ++i) {
+        SX_CHECK_EQ(kDeviceVtableSlotMap[i].slot, static_cast<uint16_t>(i));
+        SX_CHECK(kDeviceVtableSlotMap[i].name != nullptr);
+        SX_CHECK(kDeviceVtableSlotMap[i].name[0] != '\0');
+    }
+    for (size_t i = 0; i < kCmdListVtableSlotMap.size(); ++i) {
+        SX_CHECK_EQ(kCmdListVtableSlotMap[i].slot, static_cast<uint16_t>(i));
+        SX_CHECK(kCmdListVtableSlotMap[i].name != nullptr);
+        SX_CHECK(kCmdListVtableSlotMap[i].name[0] != '\0');
+    }
+
+    MapCounts device_counts;
+    MapCounts list_counts;
+    if (CheckTableMap(D3D12XBOX_VTABLE_INTERFACE_DEVICE, kDeviceVtableSlotMap.data(),
+                      kDeviceVtableSlotMap.size(), "device", &device_counts) != 0) {
+        return 1;
+    }
+    if (CheckTableMap(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST,
+                      kCmdListVtableSlotMap.data(), kCmdListVtableSlotMap.size(), "command list",
+                      &list_counts) != 0) {
+        return 1;
+    }
+    // The issue's counts after the private-data and shared-handle holes were
+    // filled: 136 device slots with 75 wired and 61 probes, 150 command-list
+    // slots with 79 wired and 71 probes.
+    SX_CHECK_EQ(device_counts.wired, uint32_t{75});
+    SX_CHECK_EQ(device_counts.probe, uint32_t{61});
+    SX_CHECK_EQ(list_counts.wired, uint32_t{79});
+    SX_CHECK_EQ(list_counts.probe, uint32_t{71});
+
+    // The newly filled slots are named in both maps.
+    SX_CHECK(std::strcmp(kDeviceVtableSlotMap[3].name, "GetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kDeviceVtableSlotMap[4].name, "SetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kDeviceVtableSlotMap[5].name, "SetPrivateDataInterface") == 0);
+    SX_CHECK(std::strcmp(kDeviceVtableSlotMap[31].name, "CreateSharedHandle") == 0);
+    SX_CHECK(std::strcmp(kDeviceVtableSlotMap[32].name, "OpenSharedHandle") == 0);
+    SX_CHECK(std::strcmp(kDeviceVtableSlotMap[33].name, "OpenSharedHandleByName") == 0);
+    SX_CHECK(std::strcmp(kCmdListVtableSlotMap[3].name, "GetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kCmdListVtableSlotMap[4].name, "SetPrivateData") == 0);
+    SX_CHECK(std::strcmp(kCmdListVtableSlotMap[5].name, "SetPrivateDataInterface") == 0);
+
+    // An interface kind without a map and a null out pointer are dispatched as
+    // errors.
+    uint32_t count = 0;
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotMap(D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE, nullptr, 0,
+                                          &count),
+                -2);
+    SX_CHECK_EQ(D3D12XboxGetVtableSlotMap(99, nullptr, 0, &count), -2);
+
+    if (CheckProbesStayedCounted() != 0) return 1;
+
+    // The shared-handle stats surface starts at zero after a reset (the
+    // null-self dispatch of the shared-handle trio above counted refusals) and
+    // answers a null out pointer with an error.
+    SX_CHECK_EQ(D3D12XboxResetSharedHandleStats(), 0);
+    D3D12XBOX_SHARED_HANDLE_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetSharedHandleStats(&stats), 0);
+    SX_CHECK_EQ(stats.Created, uint32_t{0});
+    SX_CHECK_EQ(stats.Opened, uint32_t{0});
+    SX_CHECK_EQ(stats.NamedOpened, uint32_t{0});
+    SX_CHECK_EQ(stats.Refusals, uint32_t{0});
+    SX_CHECK_EQ(D3D12XboxGetSharedHandleStats(nullptr), -1);
+
+    std::cout << "test_d3d12x_vtable_slot_map: all checks passed\n";
+    return 0;
+}
