@@ -69,16 +69,20 @@ jobs:
       # The two label sets are complementary by the G6 label contract: cpu is
       # the audited no-GPU set and gpu is every remaining target. Issue #858:
       # each call writes JUnit XML, and its LastTest.log is kept for the skip
-      # budget and duration evidence. Both sets run even when the first fails;
-      # the step still fails with the first non-zero status.
+      # budget and duration evidence. CTest places a relative --output-junit
+      # file in the build directory, so each XML is copied to the workspace
+      # root where the evidence upload looks for it. Both sets run even when
+      # the first fails; the step still fails with the first non-zero status.
       - name: Run CTest
         id: ctest
         shell: bash
         run: |
           status=0
           ctest --test-dir build -L cpu --output-on-failure --output-junit ctest-cpu.xml || status=$?
+          cp build/ctest-cpu.xml ctest-cpu.xml
           test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-cpu.log
           ctest --test-dir build -L gpu --output-on-failure --output-junit ctest-gpu.xml || status=$?
+          cp build/ctest-gpu.xml ctest-gpu.xml
           test ! -f build/Testing/Temporary/LastTest.log || cp build/Testing/Temporary/LastTest.log ctest-gpu.log
           exit "$status"
 
@@ -105,6 +109,7 @@ jobs:
           for run in 1 2 3 4 5; do
             ctest --test-dir build -L cpu --output-on-failure \
               --output-junit "ctest-cpu-repeat-${run}.xml"
+            cp "build/ctest-cpu-repeat-${run}.xml" "ctest-cpu-repeat-${run}.xml"
             cp build/Testing/Temporary/LastTest.log "ctest-cpu-repeat-${run}.log"
             python tools/check_ctest_skips.py --partial \
               --log "ctest-cpu-repeat-${run}.log" \

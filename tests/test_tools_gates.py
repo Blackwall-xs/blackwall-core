@@ -6,9 +6,11 @@
 Standard library only: unittest + tempfile. No tracked files are mutated.
 """
 
+import fnmatch
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shutil
 import subprocess
@@ -582,6 +584,122 @@ class TestCtestSkipBudget(unittest.TestCase):
         text = check_ctest_skips.format_report(report, summary)
         self.assertIn("duration flag: test_d3d12_pipeline_library", text)
         self.assertIn("slowest", text)
+
+    @staticmethod
+    def _logical_commands(script):
+        commands = []
+        current = []
+        for raw in script.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("\\"):
+                current.append(line[:-1].strip())
+            else:
+                current.append(line)
+                commands.append(" ".join(current))
+                current = []
+        if current:
+            commands.append(" ".join(current))
+        return commands
+
+    @classmethod
+    def _upload_paths(cls, block):
+        lines = block.splitlines()
+        name_index = next(
+            (index for index, line in enumerate(lines)
+             if line.strip() == "name: windows-ctest-evidence"),
+            None,
+        )
+        if name_index is None:
+            return []
+        path_indent = None
+        paths = []
+        for line in lines[name_index + 1:]:
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip(" "))
+            if path_indent is None:
+                if stripped == "path: |":
+                    path_indent = indent
+                continue
+            if not stripped:
+                continue
+            if indent <= path_indent:
+                break
+            paths.append(stripped)
+        return paths
+
+    @classmethod
+    def _produced_evidence_paths(cls, block):
+        commands = cls._logical_commands(block)
+        copies = {}
+        for command in commands:
+            match = re.search(
+                r"(?:^|\s)cp\s+(\"[^\"]+\"|'[^']+'|\S+)\s+"
+                r"(\"[^\"]+\"|'[^']+'|\S+)",
+                command,
+            )
+            if match:
+                copies[match.group(1).strip("\"'")] = match.group(2).strip("\"'")
+        produced = []
+        for command in commands:
+            if not re.search(r"(?:^|[\s;&|])ctest\s", command):
+                continue
+            target_match = re.search(
+                r"--output-junit\s+(\"[^\"]+\"|'[^']+'|\S+)", command
+            )
+            if not target_match:
+                continue
+            target = target_match.group(1).strip("\"'")
+            testdir_match = re.search(
+                r"--test-dir\s+(\"[^\"]+\"|'[^']+'|\S+)", command
+            )
+            testdir = testdir_match.group(1).strip("\"'") if testdir_match else "."
+            if (target.startswith("/") or re.match(r"^[A-Za-z]:", target)
+                    or target.startswith("$")):
+                resolved = target
+            else:
+                resolved = posixpath.normpath(posixpath.join(testdir, target))
+            produced.append(copies.get(resolved, resolved))
+        return produced
+
+    def test_workflow_junit_evidence_resolves_to_uploaded_paths(self):
+        block = self._workflow_block("build-and-test")
+        uploads = self._upload_paths(block)
+        produced = [path for path in self._produced_evidence_paths(block)
+                    if path.endswith(".xml")]
+        self.assertIn("ctest-cpu.xml", produced)
+        self.assertIn("ctest-gpu.xml", produced)
+        self.assertIn("ctest-cpu-repeat-${run}.xml", produced)
+        for path in produced:
+            self.assertTrue(
+                any(fnmatch.fnmatchcase(path, glob) for glob in uploads),
+                "produced JUnit XML %r is not matched by the upload paths %r"
+                % (path, uploads),
+            )
+
+    def test_workflow_check_flags_junit_left_under_build(self):
+        # The pre-fix layout: a relative --output-junit resolves into build/
+        # and the uploader only looks at the workspace root. The resolver must
+        # report the mismatch instead of letting a substring check pass.
+        broken = (
+            "      - name: Run CTest\n"
+            "        run: |\n"
+            "          ctest --test-dir build -L cpu --output-on-failure "
+            "--output-junit ctest-cpu.xml\n"
+            "      - name: Keep the CTest evidence\n"
+            "        with:\n"
+            "          name: windows-ctest-evidence\n"
+            "          path: |\n"
+            "            ctest-cpu.xml\n"
+        )
+        uploads = self._upload_paths(broken)
+        produced = self._produced_evidence_paths(broken)
+        self.assertEqual(produced, ["build/ctest-cpu.xml"])
+        self.assertFalse(
+            any(fnmatch.fnmatchcase(path, glob)
+                for path in produced for glob in uploads)
+        )
 
     def test_live_tree_registers_the_expected_skips_and_ci_keeps_evidence(self):
         with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r",

@@ -137,11 +137,13 @@ The tool's `--partial` option reports a missing known skip without failing for
 such a host, or for the one-label-set repeat sweep.
 
 The `build-and-test` job runs both CTest calls with `--output-junit` and saves
-each run's `LastTest.log` as `ctest-cpu.log` and `ctest-gpu.log`. The skip
-budget step runs after both sets even when they fail, and the
-`windows-ctest-evidence` artifact is uploaded with `if: always()` carrying
-`ctest-cpu.xml`, `ctest-gpu.xml`, both logs, `ctest-skip-report.json` and
-`ctest-durations.json`.
+each run's `LastTest.log` as `ctest-cpu.log` and `ctest-gpu.log`. CTest places
+a relative `--output-junit` file in the build directory (`--test-dir build`),
+so the step copies `build/ctest-cpu.xml` and `build/ctest-gpu.xml` to the
+workspace root before upload. The skip budget step runs after both sets even
+when they fail, and the `windows-ctest-evidence` artifact is uploaded with
+`if: always()` carrying the workspace-root `ctest-cpu.xml` and `ctest-gpu.xml`,
+both logs, `ctest-skip-report.json` and `ctest-durations.json`.
 
 The duration summary records each test's elapsed time from the CTest log's
 `Test time = <seconds> sec` line, prints the ten slowest tests, and with
@@ -152,7 +154,8 @@ recorded under `regressions`; it does not fail the skip budget.
 The repeat-run sweep is opt-in with the `ctest_repeat_sweep` manual dispatch
 input (default `false`). When it is set, the `build-and-test` job reruns the
 `cpu` label set five times after the normal run, writes a JUnit XML and log
-for each repeat, checks each repeat with `--partial` (so the three
+for each repeat (copying the XML out of `build/` to the workspace root like the
+main run), checks each repeat with `--partial` (so the three
 shared-runner skips are allowed to be absent) and compares its durations against
 `ctest-durations.json` from the main run; any failing repeat fails the job. On
 a push or pull request the repeat step is skipped.
