@@ -332,6 +332,125 @@ const char* RunEvidenceCliUsage() {
 }  // namespace
 
 // ---------------------------------------------------------------------------
+// Issue #836: the run evidence directory emitter behind `--run-dir DIR`
+// ---------------------------------------------------------------------------
+
+bool PrepareRunEvidenceDirectory(const std::string& directory, std::string* error) {
+    if (error != nullptr) error->clear();
+    if (directory.empty()) {
+        if (error != nullptr) *error = "run evidence directory path is empty";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(directory), ec);
+    if (ec || !std::filesystem::is_directory(directory, ec) || ec) {
+        if (error != nullptr) {
+            *error = "cannot create the run evidence directory" +
+                     (ec ? ": " + ec.message() : std::string());
+        }
+        return false;
+    }
+    return true;
+}
+
+std::string RunEvidenceDirectoryPath(const std::string& directory, const char* file) {
+    return (std::filesystem::path(directory) / file).string();
+}
+
+std::string RunEvidenceRunManifestJson(const std::string& title_id, std::string* error) {
+    if (error != nullptr) error->clear();
+    if (IsPathLike(title_id)) {
+        if (error != nullptr) {
+            *error = "title_id is empty or carries a path or whitespace";
+        }
+        return {};
+    }
+    return std::string("{\"schema\":\"") + kRunEvidenceDirectorySchema +
+           "\",\"title_id\":" + Quote(title_id) + "}";
+}
+
+namespace {
+
+bool WriteRunEvidenceTextFile(const std::string& directory, const char* file,
+                              const std::string& text, std::string* error) {
+    if (error != nullptr) error->clear();
+    const std::filesystem::path path = std::filesystem::path(directory) / file;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (error != nullptr) *error = std::string("cannot write ") + file;
+        return false;
+    }
+    out << text;
+    out.put('\n');
+    out.flush();
+    if (!out) {
+        if (error != nullptr) *error = std::string("error writing ") + file;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool WriteRunEvidenceRunManifest(const std::string& directory, const std::string& title_id,
+                                 std::string* error) {
+    const std::string json = RunEvidenceRunManifestJson(title_id, error);
+    if (json.empty()) return false;
+    return WriteRunEvidenceTextFile(directory, kRunEvidenceRunFile, json, error);
+}
+
+std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t budget_bytes,
+                                  uint64_t dedicated_video_memory_bytes) {
+    const uint64_t peak_commit =
+        telemetry.peak_commit_bytes > 0 ? telemetry.peak_commit_bytes : telemetry.commit_bytes;
+    const uint64_t peak_rss =
+        telemetry.peak_rss_bytes > 0 ? telemetry.peak_rss_bytes : telemetry.rss_bytes;
+    const bool measured = peak_commit > 0 || peak_rss > 0 || telemetry.commit_bytes > 0 ||
+                          telemetry.rss_bytes > 0;
+    std::string out = std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+                      "\",\"measured\":" + (measured ? "true" : "false");
+    if (!measured) {
+        out += "}";
+        return out;
+    }
+    // A budget the caller stated wins; otherwise the generic VRAM-band policy
+    // of issue #582 states the commit ceiling for the adapter band. Never zero.
+    const uint64_t budget =
+        budget_bytes > 0
+            ? budget_bytes
+            : gpu::MemoryBudgetPolicyForDevice(dedicated_video_memory_bytes).limits.commit_bytes;
+    out += ",\"peak_commit_bytes\":" + std::to_string(peak_commit);
+    out += ",\"budget_bytes\":" + std::to_string(budget);
+    if (telemetry.rss_bytes > 0) {
+        out += ",\"rss_bytes\":" + std::to_string(telemetry.rss_bytes);
+    }
+    if (peak_rss > 0) {
+        out += ",\"peak_rss_bytes\":" + std::to_string(peak_rss);
+    }
+    if (telemetry.commit_bytes > 0) {
+        out += ",\"commit_bytes\":" + std::to_string(telemetry.commit_bytes);
+    }
+    if (telemetry.tracked_gpu_bytes > 0) {
+        out += ",\"tracked_gpu_bytes\":" + std::to_string(telemetry.tracked_gpu_bytes);
+        out += ",\"peak_tracked_gpu_bytes\":" + std::to_string(telemetry.tracked_gpu_bytes);
+    }
+    if (dedicated_video_memory_bytes > 0) {
+        out += ",\"dedicated_video_memory_bytes\":" +
+               std::to_string(dedicated_video_memory_bytes);
+    }
+    out += "}";
+    return out;
+}
+
+bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
+                                uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
+                                std::string* error) {
+    const std::string json =
+        RunEvidenceMemoryJson(telemetry, budget_bytes, dedicated_video_memory_bytes);
+    return WriteRunEvidenceTextFile(directory, kRunEvidenceMemoryFile, json, error);
+}
+
+// ---------------------------------------------------------------------------
 // The record document
 // ---------------------------------------------------------------------------
 
@@ -1134,20 +1253,30 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     }
 
     // 4. av-sync.json: the audio and video sync evidence (audio_present),
-    //    passed through whole as the record's audio member.
-    if (!LoadArtifact(root, kRunEvidenceAvSyncFile, "audio_present", &text, &refused)) {
-        return refused;
+    //    passed through whole as the record's audio member. Issue #836: no boot
+    //    producer writes an audio evidence document yet, so the emitter skips
+    //    this artifact with a named reason and the builder accepts its absence:
+    //    the record's audio member states present false and the verifier fails
+    //    audio_present naming audio absence. A present but malformed file is
+    //    still refused.
+    {
+        const std::filesystem::path av_path = root / kRunEvidenceAvSyncFile;
+        if (std::filesystem::exists(av_path, ec) && !ec) {
+            if (!LoadArtifact(root, kRunEvidenceAvSyncFile, "audio_present", &text, &refused)) {
+                return refused;
+            }
+            Json av_doc;
+            if (!ParseTaggedObject(kRunEvidenceAvSyncFile, text, kRunEvidenceAvSyncSchema, &av_doc,
+                                   &refused)) {
+                return refused;
+            }
+            if (!BoolMember(&av_doc, "present", &record.audio_present)) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceAvSyncFile +
+                              ": audio.present is missing or not a boolean");
+            }
+            record.audio_json = av_doc.Dump();
+        }
     }
-    Json av_doc;
-    if (!ParseTaggedObject(kRunEvidenceAvSyncFile, text, kRunEvidenceAvSyncSchema, &av_doc,
-                           &refused)) {
-        return refused;
-    }
-    if (!BoolMember(&av_doc, "present", &record.audio_present)) {
-        return Refuse(std::string("invalid artifact ") + kRunEvidenceAvSyncFile +
-                      ": audio.present is missing or not a boolean");
-    }
-    record.audio_json = av_doc.Dump();
 
     // 5. input.json: the input evidence (input_present), passed through whole
     //    as the record's input member.

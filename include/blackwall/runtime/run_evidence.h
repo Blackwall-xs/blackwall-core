@@ -96,6 +96,39 @@ inline constexpr char kRunEvidenceInputFile[] = "input.json";
 inline constexpr char kRunEvidenceMemoryFile[] = "memory.json";
 inline constexpr char kRunEvidenceSaveFile[] = "save.json";
 
+// Issue #836: the opt-in run evidence directory emitter behind `blackwall boot
+// --run-dir DIR`. One boot writes the artifacts it produced under the builder's
+// exact names above, so `blackwall run-evidence <dir>` is reachable from a real
+// run. With no audio evidence document produced by the boot, av-sync.json is
+// skipped and the named reason below is logged; the builder then accepts the
+// directory with audio evidence absent and the verifier names audio_present.
+inline constexpr char kRunEvidenceAudioAbsentReason[] = "no-audio-evidence-document";
+
+// Creates the run evidence directory (and parents) when a boot asked for one.
+// Answers false with an error naming the failure when it cannot be created.
+bool PrepareRunEvidenceDirectory(const std::string& directory, std::string* error);
+// The path of one artifact inside the run evidence directory. The path is only
+// handed to the boot's own artifact producers, never written into a document.
+std::string RunEvidenceDirectoryPath(const std::string& directory, const char* file);
+// The run manifest (`run.json`) carrying only the schema and the title id.
+// Refuses an empty or path-like title id: the document carries no path and no
+// title name beyond the title id contract. Empty on refusal, error set.
+std::string RunEvidenceRunManifestJson(const std::string& title_id, std::string* error);
+// Writes `run.json` into the run evidence directory. Answers whether it wrote.
+bool WriteRunEvidenceRunManifest(const std::string& directory, const std::string& title_id,
+                                 std::string* error);
+// The memory measurement document (`memory.json`, `blackwall.run-memory/1`).
+// Measured only when host telemetry answered a process figure; a run that
+// measured nothing emits `measured: false` and invents no peak or budget. A
+// zero `budget_bytes` takes the generic VRAM-band commit ceiling for
+// `dedicated_video_memory_bytes` (issue #582).
+std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t budget_bytes,
+                                  uint64_t dedicated_video_memory_bytes);
+// Writes `memory.json` into the run evidence directory.
+bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
+                                uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
+                                std::string* error);
+
 // The exit classes the record's `boot_report.exit_class` states. The verifier
 // (`src/bench/playability.cpp`) accepts any non-empty class for `boot` and
 // passes `no_fatal_fault` only when the class is exactly `clean` with
@@ -444,9 +477,12 @@ struct RunEvidenceBuildResult {
 };
 
 // Reads the run evidence directory at `directory` and builds the record the
-// verifier reads at `tier`. Every artifact is required; the boot report, the
-// audio document, the input document, the memory measurement and the run
-// manifest are field-checked and never invented.
+// verifier reads at `tier`. Every artifact is field-checked and never invented.
+// Issue #836: `av-sync.json` is optional because no boot audio evidence
+// producer exists yet: when it is absent the record's audio member states
+// `present: false`, the verifier fails `audio_present` naming audio absence,
+// and a present but malformed file is still refused naming the artifact and
+// criterion.
 RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& directory,
                                                            bench::PlayabilityTier tier);
 

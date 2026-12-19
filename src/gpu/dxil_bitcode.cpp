@@ -487,6 +487,16 @@ std::optional<Term> BitcodeModule::Terminator(size_t block) const {
     return blocks_[block].term;
 }
 
+void BitcodeModule::MoveBody(size_t from, size_t to) {
+    if (from >= blocks_.size() || to >= blocks_.size() || from == to) return;
+    BlockDef& source = blocks_[from];
+    BlockDef& target = blocks_[to];
+    target.body.insert(target.body.end(), source.body.begin(), source.body.end());
+    target.term = source.term;
+    source.body.clear();
+    source.term.reset();
+}
+
 Md BitcodeModule::MdStr(const std::string& s) {
     const uint32_t id = static_cast<uint32_t>(mds_.size());
     MdDef d{};

@@ -94,6 +94,12 @@ bool DxilLiftedDumpSink::Write(uint32_t record_index, uint32_t block_index,
 
 bool LoopCapReportSink::Record(uint64_t program_hash,
                                const std::vector<uint32_t>& loop_indices) {
+    return Record(program_hash, loop_indices, 0u);
+}
+
+bool LoopCapReportSink::Record(uint64_t program_hash,
+                               const std::vector<uint32_t>& loop_indices,
+                               uint32_t exempt_loops) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (programs_.find(program_hash) != programs_.end()) return false;
     if (programs_.size() >= kMaxPrograms) {
@@ -104,7 +110,9 @@ bool LoopCapReportSink::Record(uint64_t program_hash,
     std::sort(sorted.begin(), sorted.end());
     sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
     entries_ += static_cast<uint32_t>(sorted.size());
+    exempt_entries_ += exempt_loops;
     programs_.emplace(program_hash, std::move(sorted));
+    exempt_.emplace(program_hash, exempt_loops);
     return true;
 }
 
@@ -116,6 +124,11 @@ uint32_t LoopCapReportSink::programs() const noexcept {
 uint32_t LoopCapReportSink::entries() const noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     return entries_;
+}
+
+uint32_t LoopCapReportSink::exempt_entries() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return exempt_entries_;
 }
 
 uint32_t LoopCapReportSink::refused() const noexcept {
@@ -135,6 +148,13 @@ std::vector<uint32_t> LoopCapReportSink::LoopsOf(uint64_t program_hash) const {
     return it->second;
 }
 
+uint32_t LoopCapReportSink::ExemptOf(uint64_t program_hash) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = exempt_.find(program_hash);
+    if (it == exempt_.end()) return 0u;
+    return it->second;
+}
+
 std::string FormatLoopCapReportLine(uint64_t program_hash,
                                     const std::vector<uint32_t>& loop_indices) {
     char head[64] = {};
@@ -150,6 +170,16 @@ std::string FormatLoopCapReportLine(uint64_t program_hash,
         std::snprintf(part, sizeof(part), "%s%u", i == 0 ? " " : ",", loop_indices[i]);
         line += part;
     }
+    return line;
+}
+
+std::string FormatLoopCapReportLine(uint64_t program_hash,
+                                    const std::vector<uint32_t>& loop_indices,
+                                    uint32_t exempt_loops) {
+    std::string line = FormatLoopCapReportLine(program_hash, loop_indices);
+    char tail[32] = {};
+    std::snprintf(tail, sizeof(tail), " exempt %u", exempt_loops);
+    line += tail;
     return line;
 }
 
