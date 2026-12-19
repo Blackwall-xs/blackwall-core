@@ -209,14 +209,18 @@ void TestFourPoolsWithFakeClockAndUsage() {
     // The probes read each pool's spare bytes fresh, as one tick's caller does.
     auto make_probes = [&]() {
         return std::vector<SpareHeapPoolProbe>{
-            {SpareHeapPool::kVramSlabs, slabs.GetStats().committed_bytes,
-             [&slabs]() { return slabs.Trim(); }},
-            {SpareHeapPool::kTextureBlocks, textures.IdleBlockBytes(),
-             [&textures]() { return textures.Trim().bytes_released; }},
-            {SpareHeapPool::kShadowSlabs, shadows.GetStats().kept_bytes,
-             [&shadows]() { return shadows.Trim(); }},
-            {SpareHeapPool::kConstantBuffers, buffers.cached_bytes(),
-             [&buffers]() { return buffers.Trim(); }}};
+            {.pool = SpareHeapPool::kVramSlabs,
+             .spare_bytes = slabs.GetStats().committed_bytes,
+             .trim = [&slabs]() { return slabs.Trim(); }},
+            {.pool = SpareHeapPool::kTextureBlocks,
+             .spare_bytes = textures.IdleBlockBytes(),
+             .trim = [&textures]() { return textures.Trim().bytes_released; }},
+            {.pool = SpareHeapPool::kShadowSlabs,
+             .spare_bytes = shadows.GetStats().kept_bytes,
+             .trim = [&shadows]() { return shadows.Trim(); }},
+            {.pool = SpareHeapPool::kConstantBuffers,
+             .spare_bytes = buffers.cached_bytes(),
+             .trim = [&buffers]() { return buffers.Trim(); }}};
     };
     std::vector<SpareHeapPoolProbe> probes = make_probes();
 
@@ -286,8 +290,9 @@ void TestPoolWithBlocksInFlightKeepsItsSlabs() {
     // The idle slab goes back and the slab with a block in flight stays.
     SpareHeapTrimmer trimmer(ArmedConfig(1000));
     std::vector<SpareHeapPoolProbe> probes{
-        {SpareHeapPool::kVramSlabs, slabs.GetStats().committed_bytes,
-         [&slabs]() { return slabs.Trim(); }}};
+        {.pool = SpareHeapPool::kVramSlabs,
+         .spare_bytes = slabs.GetStats().committed_bytes,
+         .trim = [&slabs]() { return slabs.Trim(); }}};
     const SpareHeapTrimResult result = trimmer.Tick(10000, 1000, probes);
     SX_REQUIRE(result.gate == SpareHeapTrimGate::kRan);
     SX_REQUIRE(result.bytes_returned[At(SpareHeapPool::kVramSlabs)] == kVramSlabBytes);
