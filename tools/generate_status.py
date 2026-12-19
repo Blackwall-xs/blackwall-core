@@ -24,10 +24,13 @@ Outputs:
   - README.md         (auto-updated status section between BLACKWALL_STATUS markers)
   - the shared baseline header block in docs/AAA_READINESS.md, docs/HANDOFF.md
     and docs/TIER3_PROGRESS.md (issue #670)
+  - the per-issue note regions of those documents and docs/FRAME_LOG.md, from
+    docs/notes/issue-<n>.md (tools/generate_doc_notes.py)
 
-Run with `--check` to verify the three artifacts and the shared baseline header
-blocks are exactly what a fresh render produces (`python tools/check_gates.py`
-runs that check as gate G4) without writing anything.
+Run with `--check` to verify the three artifacts, the shared baseline header
+blocks and the per-issue note regions are exactly what a fresh render produces
+(`python tools/check_gates.py` runs that check as gate G4) without writing
+anything.
 """
 
 from __future__ import annotations
@@ -46,6 +49,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import check_test_labels  # noqa: E402  (the label contract the baseline block counts)
+import generate_doc_notes  # noqa: E402  (the per-issue note regions of the living docs)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TRACKER_PATH = ROOT / "docs/TIER3_PROGRESS.md"
@@ -1744,6 +1748,7 @@ def check_artifacts() -> int:
         if committed != rendered:
             problems.append(str(path.relative_to(ROOT)))
     problems.extend(check_baseline_docs())
+    problems.extend(generate_doc_notes.check_docs())
     if problems:
         print(
             "[generate_status] stale: "
@@ -1752,8 +1757,8 @@ def check_artifacts() -> int:
         )
         return 1
     print(
-        "[generate_status] up to date: docs/status.svg, docs/status.html, the README status block "
-        "and the shared baseline header blocks match the tracker "
+        "[generate_status] up to date: docs/status.svg, docs/status.html, the README status block, "
+        "the shared baseline header blocks and the per-issue note regions match the tracker "
         f"(opcodes={TIER3_OPCODE_FIGURE}, exports={exports}, tests: {tests_text})"
     )
     return 0
@@ -1787,12 +1792,14 @@ def main() -> None:
     README_PATH.write_text(readme, encoding="utf-8")
     baseline_counts = read_cmake_baseline()
     write_baseline_docs(render_baseline_block(baseline_counts))
+    note_docs = generate_doc_notes.write_docs()
     print(
         f"[generate_status] Wrote {STATUS_SVG_PATH.relative_to(ROOT)}, "
         f"{STATUS_HTML_PATH.relative_to(ROOT)}, and updated README.md "
         f"(exports={total_exports}, tests: {tests_text}); shared baseline header: "
         f"{baseline_counts['registered']} Windows CTest targets, "
-        f"{baseline_counts['targets']} managed"
+        f"{baseline_counts['targets']} managed; per-issue note regions refreshed in "
+        f"{len(note_docs)} of {len(generate_doc_notes.DOCS)} document(s)"
     )
 
 
