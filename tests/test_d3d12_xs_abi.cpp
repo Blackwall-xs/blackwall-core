@@ -945,8 +945,6 @@ int main() {
     HANDLE frame_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     SX_CHECK(frame_ev != nullptr);
     SX_CHECK_EQ(D3D12XboxScheduleFrameEventX(dev, D3D12XBOX_FRAME_EVENT_ORIGIN, 0, frame_ev), 0);
-    SX_CHECK_EQ(WaitForSingleObject(frame_ev, 1000), WAIT_OBJECT_0);
-    CloseHandle(frame_ev);
 
     ID3D12Device* native_dev = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(dev, reinterpret_cast<void**>(&native_dev)), 0);
@@ -962,6 +960,12 @@ int main() {
     D3D12XBOX_FRAME_PIPELINE_TOKEN tok1 = 0;
     SX_CHECK_EQ(D3D12XboxWaitFrameEventXEx(dev, D3D12XBOX_FRAME_EVENT_ORIGIN, 100, &tok1), 0);
     SX_CHECK_EQ(tok1, 1ull);
+#if defined(_WIN32)
+    // Issue #762: the scheduled frame event is signaled from the pacer when the
+    // frame origin slot opens, not before the wait.
+    SX_CHECK_EQ(WaitForSingleObject(frame_ev, 1000), WAIT_OBJECT_0);
+    CloseHandle(frame_ev);
+#endif
 
     D3D12XBOX_PRESENT_PLANE_PARAMETERS plane{};
     plane.Token = tok1;
@@ -985,6 +989,25 @@ int main() {
     SX_CHECK_EQ(stats.LastIssuedToken, 1ull);
     SX_CHECK_EQ(stats.IntervalHz, 120u);
     SX_CHECK_EQ(stats.Suspended, 0u);
+
+    // Issue #762: a wait whose timeout is shorter than the frame slot returns
+    // the documented timeout result and leaves the token and last issued token
+    // untouched. A 200 ms interval gives the 1 ms wait a slot far ahead of it.
+    SX_CHECK_EQ(D3D12XboxSetFrameIntervalX(dev, 200000u, 0x5u), 0);
+    D3D12XBOX_FRAME_PIPELINE_TOKEN anchor_tok = 0;
+    SX_CHECK_EQ(D3D12XboxWaitFrameEventXEx(dev, D3D12XBOX_FRAME_EVENT_ORIGIN, 1000, &anchor_tok), 0);
+    SX_CHECK_EQ(anchor_tok, 2ull);
+    plane.Token = anchor_tok;
+    present_params.Token = anchor_tok;
+    SX_CHECK_EQ(D3D12XboxPresentXParams(dev, &present_params), 0);
+    D3D12XBOX_FRAME_PIPELINE_TOKEN timeout_tok = 0xDEADBEEFull;
+    SX_CHECK_EQ(D3D12XboxWaitFrameEventXEx(dev, D3D12XBOX_FRAME_EVENT_ORIGIN, 1, &timeout_tok),
+                static_cast<int32_t>(0x80070102u));
+    SX_CHECK_EQ(timeout_tok, 0xDEADBEEFull);
+    D3D12XBOX_FRAME_STATISTICS timeout_stats{};
+    SX_CHECK_EQ(D3D12XboxGetFrameStatisticsX(dev, &timeout_stats), 0);
+    SX_CHECK_EQ(timeout_stats.LastIssuedToken, 2ull);
+    SX_CHECK_EQ(D3D12XboxSetFrameIntervalX(dev, 4u, 0u), 0);
 
     // Suspend rejects PresentX until resumed
     SX_CHECK_EQ(D3D12XboxSuspendX(dev, 0), 0);

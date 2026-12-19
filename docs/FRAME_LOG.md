@@ -533,4 +533,17 @@ and the report unchanged. It is not a Stage 4 metric row and does not enter any
 gate.
 <!-- BLACKWALL_NOTES_END frame-log/stage4-report -->
 <!-- BLACKWALL_NOTES_START frame-log/entries -->
+
+## Redaction before sharing a log (issue #780)
+
+A frame log names no title, yet a log a contributor pastes or attaches can
+still carry a user folder path, a token or an account id from the surrounding
+run. [`CRASH_EVIDENCE.md`](CRASH_EVIDENCE.md#log-redaction-rules-and-the-local-support-bundle-issue-780)
+defines the redaction classes, the local support bundle layout and its caps,
+and the optional offline checker
+[`tools/redaction_check.py`](../tools/redaction_check.py) applies those rules to
+one local file and names every rule it used, with a fixture under
+`tests/fixtures/redaction/`. The session metadata comment line above is written
+to need no redaction, and redaction still runs over a bundle before it leaves
+the machine. Nothing uploads a log automatically.
 <!-- BLACKWALL_NOTES_END frame-log/entries -->
