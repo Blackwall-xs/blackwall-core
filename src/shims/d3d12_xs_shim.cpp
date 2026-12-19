@@ -637,6 +637,7 @@ DredSettingsApplied EnableDredSettings() {
             __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
             reinterpret_cast<void**>(&settings))) ||
         !settings) {
+        blackwall::gpu::PublishDredCaptureState(blackwall::gpu::DredCaptureState{});
         return applied;
     }
     applied.settings = 1;
@@ -656,6 +657,17 @@ DredSettingsApplied EnableDredSettings() {
         settings1->Release();
     }
     settings->Release();
+    // Issue #766: publish what this device creation applied so the runner's
+    // crash evidence record carries the DRED capture state beside the AV trace
+    // ring. The record is written in the runner's module on a fault.
+    blackwall::gpu::DredCaptureState state;
+    state.capture_requested = applied.settings != 0;
+    state.settings = applied.settings != 0;
+    state.settings1 = applied.settings1 != 0;
+    state.auto_breadcrumbs = applied.auto_breadcrumbs != 0;
+    state.page_fault = applied.page_fault != 0;
+    state.breadcrumb_context = applied.breadcrumb_context != 0;
+    blackwall::gpu::PublishDredCaptureState(state);
     return applied;
 }
 

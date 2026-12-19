@@ -16,6 +16,7 @@
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "sx_check.h"
 
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -895,6 +896,164 @@ void TestCrashClassificationInDiagnose() {
     }
 }
 
+// Issue #766: the additive `av_trace` and `dred` objects of the crash evidence
+// record fold into the diagnose report with a Markdown line each, bounded to
+// 16 entries, and a malformed member or an older record folds nothing.
+void TestCrashEvidenceAvTraceAndDred() {
+    DiagnoseOptions options;
+    options.package = "bundle";
+    BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(0xC0000005u);
+    ArtifactSummary artifacts;
+    artifacts.minidumps = 1;
+    std::string record =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":20,\"count\":20,"
+        "\"entries\":[";
+    for (int i = 0; i < 20; ++i) {
+        char detail[32] = {};
+        char result[32] = {};
+        std::snprintf(detail, sizeof(detail), "size=0x%x", i);
+        std::snprintf(result, sizeof(result), "0x%x", 0x1000 + i);
+        if (i != 0) record += ",";
+        record += "{\"seq\":" + std::to_string(i + 1) + ",\"api\":\"XMemAlloc\"," +
+                  "\"detail\":\"" + detail + "\",\"result\":\"" + result + "\"}";
+    }
+    record +=
+        "]},\"dred\":{\"armed\":true,\"capture_requested\":true,\"readable\":true,"
+        "\"settings\":true,\"settings1\":true,\"auto_breadcrumbs\":true,"
+        "\"page_fault\":true,\"breadcrumb_context\":true}}";
+    artifacts.crash_evidence = record;
+    const DiagnoseReport report = BuildDiagnoseReport("", options, outcome, artifacts);
+    SX_REQUIRE(report.crash_evidence.present);
+    SX_REQUIRE(report.crash_evidence.av_trace.present);
+    SX_REQUIRE(report.crash_evidence.av_trace.enabled);
+    SX_REQUIRE(report.crash_evidence.av_trace.readable);
+    SX_REQUIRE(report.crash_evidence.av_trace.recorded == 20u);
+    // Bounded: the record carried 20 entries, the report keeps 16.
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.size() == 16u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.front().seq == 1u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().seq == 16u);
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().api == "XMemAlloc");
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().detail == "size=0xf");
+    SX_REQUIRE(report.crash_evidence.av_trace.entries.back().result == "0x100f");
+    SX_REQUIRE(report.crash_evidence.dred.present);
+    SX_REQUIRE(report.crash_evidence.dred.armed);
+    SX_REQUIRE(report.crash_evidence.dred.capture_requested);
+    SX_REQUIRE(report.crash_evidence.dred.readable);
+    SX_REQUIRE(report.crash_evidence.dred.settings);
+    SX_REQUIRE(report.crash_evidence.dred.settings1);
+    SX_REQUIRE(report.crash_evidence.dred.auto_breadcrumbs);
+    SX_REQUIRE(report.crash_evidence.dred.page_fault);
+    SX_REQUIRE(report.crash_evidence.dred.breadcrumb_context);
+    const std::string json = FormatDiagnoseJson(report);
+    SX_REQUIRE(json.find("\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":20") !=
+               std::string::npos);
+    SX_REQUIRE(json.find("\"dred\":{\"armed\":true,\"capture_requested\":true") !=
+               std::string::npos);
+    const std::string markdown = FormatDiagnoseMarkdown(report);
+    // One line each, with the newest kept entry named on the AV trace line.
+    SX_REQUIRE(markdown.find("- AV trace: 16 entries of 20 recorded, newest `XMemAlloc` -> "
+                             "`0x100f` (size=0xf)") != std::string::npos);
+    SX_REQUIRE(markdown.find("- DRED: armed, capture requested (settings present, Settings1 "
+                             "present, breadcrumb context on)") != std::string::npos);
+
+    // Unreadable sections: a held lock keeps the fields false and the Markdown
+    // says so on one line each.
+    ArtifactSummary locked;
+    locked.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":false,\"recorded\":0,\"count\":0,"
+        "\"entries\":[]},"
+        "\"dred\":{\"armed\":false,\"capture_requested\":false,\"readable\":false}}";
+    const DiagnoseReport locked_report = BuildDiagnoseReport("", options, outcome, locked);
+    SX_REQUIRE(locked_report.crash_evidence.av_trace.present);
+    SX_REQUIRE(!locked_report.crash_evidence.av_trace.readable);
+    SX_REQUIRE(locked_report.crash_evidence.dred.present);
+    SX_REQUIRE(!locked_report.crash_evidence.dred.readable);
+    const std::string locked_markdown = FormatDiagnoseMarkdown(locked_report);
+    SX_REQUIRE(locked_markdown.find("- AV trace: unreadable (ring lock held)") !=
+               std::string::npos);
+    SX_REQUIRE(locked_markdown.find("- DRED: unreadable (state lock held)") !=
+               std::string::npos);
+
+    // The trace off and no capture requested still print one line each.
+    ArtifactSummary idle;
+    idle.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"av_trace\":{\"enabled\":false,\"readable\":true,\"recorded\":0,\"count\":0,"
+        "\"entries\":[]},"
+        "\"dred\":{\"armed\":false,\"capture_requested\":false,\"readable\":true}}";
+    const std::string idle_markdown =
+        FormatDiagnoseMarkdown(BuildDiagnoseReport("", options, outcome, idle));
+    SX_REQUIRE(idle_markdown.find("- AV trace: not armed") != std::string::npos);
+    SX_REQUIRE(idle_markdown.find("- DRED: not armed, no capture requested") !=
+               std::string::npos);
+
+    // Malformed members fold nothing: a wrong type for either object leaves the
+    // JSON without the member and the Markdown without the line, and a junk
+    // entry inside a valid object is skipped without failing the record.
+    ArtifactSummary wrong_type;
+    wrong_type.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":\"not-an-object\",\"dred\":[1,2,3]}";
+    const DiagnoseReport wrong = BuildDiagnoseReport("", options, outcome, wrong_type);
+    SX_REQUIRE(wrong.crash_evidence.present);
+    SX_REQUIRE(!wrong.crash_evidence.av_trace.present);
+    SX_REQUIRE(!wrong.crash_evidence.dred.present);
+    const std::string wrong_json = FormatDiagnoseJson(wrong);
+    SX_REQUIRE(wrong_json.find("\"av_trace\"") == std::string::npos);
+    SX_REQUIRE(wrong_json.find("\"dred\"") == std::string::npos);
+    const std::string wrong_markdown = FormatDiagnoseMarkdown(wrong);
+    SX_REQUIRE(wrong_markdown.find("- AV trace:") == std::string::npos);
+    SX_REQUIRE(wrong_markdown.find("- DRED:") == std::string::npos);
+
+    ArtifactSummary junk_entries;
+    junk_entries.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":3,\"count\":3,"
+        "\"entries\":[7,\"junk\",{\"seq\":\"x\",\"api\":1,\"detail\":[],\"result\":null}]},"
+        "\"dred\":{\"armed\":\"yes\",\"capture_requested\":true}}";
+    const DiagnoseReport junk = BuildDiagnoseReport("", options, outcome, junk_entries);
+    SX_REQUIRE(junk.crash_evidence.av_trace.present);
+    SX_REQUIRE(junk.crash_evidence.av_trace.entries.size() == 1u);
+    SX_REQUIRE(junk.crash_evidence.av_trace.entries[0].api.empty());
+    SX_REQUIRE(junk.crash_evidence.dred.present);
+    // A member of another type falls back to its default rather than refusing.
+    SX_REQUIRE(!junk.crash_evidence.dred.armed);
+    SX_REQUIRE(junk.crash_evidence.dred.capture_requested);
+
+    // A crafted newline or backtick in the newest entry cannot break the
+    // Markdown line: the fields are folded to plain single-line text.
+    ArtifactSummary crafted;
+    crafted.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"guest\","
+        "\"av_trace\":{\"enabled\":true,\"readable\":true,\"recorded\":1,\"count\":1,"
+        "\"entries\":[{\"seq\":1,\"api\":\"evil`tick\\nline\","
+        "\"detail\":\"de`tail\\nmore\",\"result\":\"0x1\"}]}}";
+    const std::string crafted_markdown =
+        FormatDiagnoseMarkdown(BuildDiagnoseReport("", options, outcome, crafted));
+    SX_REQUIRE(crafted_markdown.find("- AV trace: 1 entries of 1 recorded, newest `evil'tick line` "
+                                    "-> `0x1` (de'tail more)") != std::string::npos);
+
+    // An older record without the two objects keeps the pre-#766 JSON shape.
+    ArtifactSummary older;
+    older.crash_evidence =
+        "{\"schema\":\"blackwall.crash-evidence/1\",\"phase\":\"unhandled\","
+        "\"dump_written\":false,\"switches\":[]}";
+    const DiagnoseReport older_report = BuildDiagnoseReport("", options, outcome, older);
+    SX_REQUIRE(older_report.crash_evidence.present);
+    SX_REQUIRE(!older_report.crash_evidence.av_trace.present);
+    SX_REQUIRE(!older_report.crash_evidence.dred.present);
+    const std::string older_json = FormatDiagnoseJson(older_report);
+    SX_REQUIRE(older_json.find("av_trace") == std::string::npos);
+    SX_REQUIRE(older_json.find("dred") == std::string::npos);
+    const std::string older_markdown = FormatDiagnoseMarkdown(older_report);
+    SX_REQUIRE(older_markdown.find("- AV trace:") == std::string::npos);
+    SX_REQUIRE(older_markdown.find("- DRED:") == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -904,6 +1063,7 @@ int main() {
     TestValidatorCallReasonHexPrefix();
     TestVerdictTimedOutWithFault();
     TestCrashEvidenceFolded();
+    TestCrashEvidenceAvTraceAndDred();
     TestStalledCompileLines();
     TestFrameStallExitCodeClassified();
     TestCrashClassificationRuleTable();

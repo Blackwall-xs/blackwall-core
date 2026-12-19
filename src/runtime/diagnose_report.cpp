@@ -789,6 +789,14 @@ std::string JsonStringMember(const blackwall::diag::Json& object, const char* ke
     return member->text;
 }
 
+bool JsonBoolMember(const blackwall::diag::Json& object, const char* key, bool fallback) {
+    const blackwall::diag::Json* member = object.Find(key);
+    if (member == nullptr || member->type != blackwall::diag::Json::Type::kBool) {
+        return fallback;
+    }
+    return member->boolean;
+}
+
 // Folds one `blackwall.crash-evidence/1` document into the report. A record
 // that is missing, malformed or tagged with another schema folds nothing.
 CrashEvidenceInfo ParseCrashEvidence(const std::string& text) {
@@ -832,6 +840,49 @@ CrashEvidenceInfo ParseCrashEvidence(const std::string& text) {
                 info.switches.push_back(name.text);
             }
         }
+    }
+    // Issue #766: the additive `av_trace` object (bounded ring tail) and `dred`
+    // object (capture state). A member of another type folds nothing, and an
+    // entry of another shape is skipped rather than failing the record.
+    const blackwall::diag::Json* av_trace = document.Find("av_trace");
+    if (av_trace != nullptr && av_trace->type == blackwall::diag::Json::Type::kObject) {
+        info.av_trace.present = true;
+        info.av_trace.enabled = JsonBoolMember(*av_trace, "enabled", false);
+        info.av_trace.readable = JsonBoolMember(*av_trace, "readable", true);
+        const blackwall::diag::Json* recorded = av_trace->Find("recorded");
+        if (recorded != nullptr && recorded->type == blackwall::diag::Json::Type::kNumber &&
+            recorded->number >= 0.0) {
+            info.av_trace.recorded = static_cast<uint64_t>(recorded->number);
+        }
+        const blackwall::diag::Json* entries = av_trace->Find("entries");
+        if (entries != nullptr && entries->type == blackwall::diag::Json::Type::kArray) {
+            for (const blackwall::diag::Json& item : entries->array) {
+                if (info.av_trace.entries.size() >= kCrashEvidenceAvTraceMax) break;
+                if (item.type != blackwall::diag::Json::Type::kObject) continue;
+                AvTraceEvidenceEntry entry;
+                const blackwall::diag::Json* seq = item.Find("seq");
+                if (seq != nullptr && seq->type == blackwall::diag::Json::Type::kNumber &&
+                    seq->number >= 0.0) {
+                    entry.seq = static_cast<uint64_t>(seq->number);
+                }
+                entry.api = JsonStringMember(item, "api");
+                entry.detail = JsonStringMember(item, "detail");
+                entry.result = JsonStringMember(item, "result");
+                info.av_trace.entries.push_back(std::move(entry));
+            }
+        }
+    }
+    const blackwall::diag::Json* dred = document.Find("dred");
+    if (dred != nullptr && dred->type == blackwall::diag::Json::Type::kObject) {
+        info.dred.present = true;
+        info.dred.armed = JsonBoolMember(*dred, "armed", false);
+        info.dred.capture_requested = JsonBoolMember(*dred, "capture_requested", false);
+        info.dred.readable = JsonBoolMember(*dred, "readable", true);
+        info.dred.settings = JsonBoolMember(*dred, "settings", false);
+        info.dred.settings1 = JsonBoolMember(*dred, "settings1", false);
+        info.dred.auto_breadcrumbs = JsonBoolMember(*dred, "auto_breadcrumbs", false);
+        info.dred.page_fault = JsonBoolMember(*dred, "page_fault", false);
+        info.dred.breadcrumb_context = JsonBoolMember(*dred, "breadcrumb_context", false);
     }
     return info;
 }
@@ -1082,6 +1133,39 @@ std::string FormatDiagnoseJson(const DiagnoseReport& report) {
         evidence_switches.Push(Json::MakeString(name));
     }
     evidence.Set("switches", std::move(evidence_switches));
+    // Issue #766: the additive objects are emitted only when the record carried
+    // them, so an older or malformed record keeps the pre-#766 JSON shape.
+    if (report.crash_evidence.av_trace.present) {
+        const AvTraceEvidence& av = report.crash_evidence.av_trace;
+        Json av_json = Json::MakeObject();
+        av_json.Set("enabled", Json::MakeBool(av.enabled));
+        av_json.Set("readable", Json::MakeBool(av.readable));
+        av_json.Set("recorded", Json::MakeNumber(static_cast<double>(av.recorded)));
+        Json av_entries = Json::MakeArray();
+        for (const AvTraceEvidenceEntry& entry : av.entries) {
+            Json row = Json::MakeObject();
+            row.Set("seq", Json::MakeNumber(static_cast<double>(entry.seq)));
+            row.Set("api", Json::MakeString(entry.api));
+            row.Set("detail", Json::MakeString(entry.detail));
+            row.Set("result", Json::MakeString(entry.result));
+            av_entries.Push(std::move(row));
+        }
+        av_json.Set("entries", std::move(av_entries));
+        evidence.Set("av_trace", std::move(av_json));
+    }
+    if (report.crash_evidence.dred.present) {
+        const DredEvidence& dred = report.crash_evidence.dred;
+        Json dred_json = Json::MakeObject();
+        dred_json.Set("armed", Json::MakeBool(dred.armed));
+        dred_json.Set("capture_requested", Json::MakeBool(dred.capture_requested));
+        dred_json.Set("readable", Json::MakeBool(dred.readable));
+        dred_json.Set("settings", Json::MakeBool(dred.settings));
+        dred_json.Set("settings1", Json::MakeBool(dred.settings1));
+        dred_json.Set("auto_breadcrumbs", Json::MakeBool(dred.auto_breadcrumbs));
+        dred_json.Set("page_fault", Json::MakeBool(dred.page_fault));
+        dred_json.Set("breadcrumb_context", Json::MakeBool(dred.breadcrumb_context));
+        evidence.Set("dred", std::move(dred_json));
+    }
     root.Set("crash_evidence", std::move(evidence));
 
     // Issue #758: the first-match crash classification, emitted only when a
@@ -1263,6 +1347,43 @@ std::string FormatDiagnoseMarkdown(const DiagnoseReport& report) {
                 out << " `" << CodeText(name) << "`";
             }
             out << "\n";
+        }
+        // Issue #766: one line each for the AV trace ring tail and the DRED
+        // capture state, printed only when the record carried the object.
+        if (report.crash_evidence.av_trace.present) {
+            const AvTraceEvidence& av = report.crash_evidence.av_trace;
+            out << "- AV trace: ";
+            if (!av.enabled) {
+                out << "not armed\n";
+            } else if (!av.readable) {
+                out << "unreadable (ring lock held)\n";
+            } else if (av.entries.empty()) {
+                out << "armed, no entries of " << av.recorded << " recorded\n";
+            } else {
+                const AvTraceEvidenceEntry& newest = av.entries.back();
+                out << av.entries.size() << " entries of " << av.recorded << " recorded";
+                if (!newest.api.empty()) out << ", newest `" << CodeText(newest.api) << "`";
+                if (!newest.result.empty()) out << " -> `" << CodeText(newest.result) << "`";
+                if (!newest.detail.empty()) out << " (" << CodeText(newest.detail) << ")";
+                out << "\n";
+            }
+        }
+        if (report.crash_evidence.dred.present) {
+            const DredEvidence& dred = report.crash_evidence.dred;
+            out << "- DRED: ";
+            if (!dred.readable) {
+                out << "unreadable (state lock held)\n";
+            } else {
+                out << (dred.armed ? "armed" : "not armed") << ", "
+                    << (dred.capture_requested ? "capture requested" : "no capture requested");
+                if (dred.capture_requested) {
+                    out << " (settings " << (dred.settings ? "present" : "absent")
+                        << ", Settings1 " << (dred.settings1 ? "present" : "absent")
+                        << ", breadcrumb context " << (dred.breadcrumb_context ? "on" : "off")
+                        << ")";
+                }
+                out << "\n";
+            }
         }
     }
 
