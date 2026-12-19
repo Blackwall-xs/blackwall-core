@@ -26,6 +26,7 @@
 #include "blackwall/runtime/seh_call.h"
 #include "blackwall/runtime/device_lost_trap.h"
 #include "blackwall/runtime/driver_cache_trim.h"
+#include "blackwall/runtime/spare_heap_trim.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/timer_resolution.h"
 #include "blackwall/runtime/virtual_drive.h"
@@ -692,6 +693,24 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         if (blackwall::runtime::StartDriverCacheTrimmer()) {
             std::cout << "[Blackwall][cache-trim] worker armed period_ms="
                       << blackwall::runtime::kDriverCacheTrimPeriodMs << std::endl;
+        }
+    }
+    // Issue #752: the periodic spare-heap trimmer, opt-in by environment. The
+    // card target is the warn threshold of the tracked GPU ceiling of the
+    // selected adapter's VRAM band, and a run with the switch unset arms
+    // nothing and trims nothing.
+    struct SpareHeapTrimGuard {
+        ~SpareHeapTrimGuard() { blackwall::runtime::StopSpareHeapTrimmer(); }
+    } spare_heap_trim_guard;
+    (void)spare_heap_trim_guard;
+    if (blackwall::runtime::SpareHeapTrimEnabled()) {
+        const XMemAdapterMemoryInfo trim_adapter =
+            config_.prefer_warp ? XMemAdapterMemoryInfo{} : QueryXMemAdapterMemoryInfo();
+        if (blackwall::runtime::StartSpareHeapTrimmer(
+                blackwall::gpu::SpareHeapTrimCardTargetBytes(
+                    trim_adapter.dedicated_video_memory))) {
+            std::cout << "[Blackwall][spare-trim] worker armed period_ms="
+                      << blackwall::gpu::kSpareHeapTrimTickMs << std::endl;
         }
     }
     prepare_stage.Stop();

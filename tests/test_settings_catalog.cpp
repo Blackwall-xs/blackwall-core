@@ -446,6 +446,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_TRACE", "bool"},
     {"BLACKWALL_TRACE_AV", "bool"},
     {"BLACKWALL_TRIM_DRIVER_CACHE", "bool"},
+    {"BLACKWALL_TRIM_SPARE_HEAP", "bool"},
     {"BLACKWALL_UAV_WRITEBACK", "bool"},
     {"BLACKWALL_UNCLEAN_END_DIR", "path"},
     {"BLACKWALL_UNSUPPORTED_OPCODE_POLICY", "enum"},

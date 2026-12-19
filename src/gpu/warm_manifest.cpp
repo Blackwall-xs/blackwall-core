@@ -665,6 +665,7 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRACE_AV", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_TRIM_DRIVER_CACHE", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_TRIM_SPARE_HEAP", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_UAV_WRITEBACK", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #759: the marker directory is a boot-lifecycle path only; it
         // changes no cached bytes and no cache identity.
