@@ -145,6 +145,7 @@ add_library(blackwall_core STATIC
     src/gpu/vulkan_present.cpp
     src/gpu/frame_capture.cpp
     src/gpu/frame_replay.cpp
+    src/gpu/live_frame_capture.cpp
     src/gpu/rt_bvh.cpp
     src/gpu/rdna2_isa.cpp
     src/gpu/rdna2_native.cpp
@@ -1960,6 +1961,11 @@ blackwall_add_test(test_mesh_shader_emulate tests/test_mesh_shader_emulate.cpp)
 blackwall_enable_warnings(test_mesh_shader_emulate)
 blackwall_add_test(test_frame_capture tests/test_frame_capture.cpp)
 blackwall_enable_warnings(test_frame_capture)
+# Issue #628: the live frame capture of the D3D12.X shim. The byte cap and the
+# switch need no device; the live half drives two indexed triangles through the
+# guest COM path on WARP and replays the capture against a reference frame.
+blackwall_add_test(test_live_frame_capture tests/test_live_frame_capture.cpp)
+target_link_libraries(test_live_frame_capture PRIVATE d3d12_xs)
 blackwall_add_test(test_dstorage_xvd tests/test_dstorage_xvd.cpp)
 target_link_libraries(test_dstorage_xvd PRIVATE dstorage)
 # F37: the XVD container's own integrity surface, off the DirectStorage shim: a
