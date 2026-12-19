@@ -297,18 +297,19 @@ sampler instead:
   | :--- | :--- | :--- | :--- |
   | `words[1]`, `words[2]` | magnification, minification filter | `Filter` bits 2 and 4 | 1 or 3 is linear, 0 or 2 is point; 2 or 3 on either axis makes the sampler anisotropic |
   | `words[3]` | mip filter | `Filter` bit 0 (or the anisotropic mip bit) | 2 is linear mip, any other value is point mip |
-  | `words[5]` | reduction mode | `Filter` bit 7, `ComparisonFunc` | 1 is minimum, 2 is maximum, any other value compares when `words[16]` is 2 to 7 and is plain otherwise |
+  | `words[5]` | reduction mode | `Filter` bits 7-8 (mask `0x180`), `ComparisonFunc` | 1 is minimum (`0x100`), 2 is maximum (`0x180`), any other value compares (`0x80`) when `words[16]` is 2 to 7 and is plain otherwise |
   | `words[6]`, `words[7]`, `words[8]` | address U, V, W | `AddressU`, `AddressV`, `AddressW` | 1 to 5 kept as the host mode, 0 or any other value becomes 3 (clamp) |
   | `words[9]` | min LOD | `MinLOD` | float; a NaN becomes 0, an infinity is clamped to the finite float range |
   | `words[10]` | max LOD | `MaxLOD` | float; a NaN becomes the min LOD, clamped up to at least the min LOD, and without a mip filter the max LOD is the min LOD |
   | `words[11]` | mip LOD bias | `MipLODBias` | float; a NaN becomes 0, clamped to plus or minus 15.99609375 |
   | `words[13]` | max anisotropy | `MaxAnisotropy` | anisotropic: clamped to 1 to 16; otherwise 1 |
-  | `words[16]` | comparison function | `ComparisonFunc` | when the sampler compares, the console value; otherwise 8 (never) |
+  | `words[16]` | comparison function | `ComparisonFunc` | when the sampler compares, the console value; otherwise 8 (the host ignores `ComparisonFunc` without the comparison bit) |
   | `words[17]` to `words[20]` | border colour RGBA | `BorderColor[0..3]` | float bits taken as written |
 
-  The host filter word is `(reduction << 7)` over the four filter bits; this
-  slot takes the anisotropic filter with linear mips (0x55), since its fourth
-  argument is not interpreted.
+  The reduction type occupies `Filter` bits 7-8 (mask `0x180`: comparison
+  `0x80`, minimum `0x100`, maximum `0x180`), so the host filter word is
+  `(reduction << 7)` over the four filter bits; this slot takes the anisotropic
+  filter with linear mips (0x55), since its fourth argument is not interpreted.
 - **Runtime-coverage static samplers.** An extended root signature's appended
   runtime-coverage static samplers keep their linear-wrap stand-in unless the
   switch is armed and a console sampler description has been decoded (by this
@@ -317,6 +318,11 @@ sampler instead:
   enum nearest its border colour (`StaticBorderColorOfHostSampler`: opaque
   white when all three colour channels are at least 0.5, transparent black
   when the alpha is below 0.5, opaque black otherwise).
+  `tests/test_d3d12_xs_abi.cpp` checks the appended samplers through the
+  serialized twin: with the switch armed after a decoded description the
+  sampler carries the remembered filter, address modes, anisotropy, comparison
+  function, border colour enum, LOD bias and LOD clamps, and with the switch
+  off or nothing decoded it is the stand-in.
 - **The switch-off path.** With the switch unset or any value other than `1`,
   the slot stages the linear-wrap stand-in, moves no counter, adds no `[STATS]`
   field and the coverage samplers keep their stand-in. A record no registered
@@ -325,8 +331,10 @@ sampler instead:
   carries, not a measurement of a title binary; the slot's fourth argument is
   not interpreted; the coverage samplers share one most recently decoded
   description because the console's sampler block is not carried in a
-  serialized root signature; and no retail title was run. The mapping and the
-  guard are covered device free and through the live COM device proxy in
+  serialized root signature; a negative min LOD word is passed through
+  unclamped (the decoder only maps NaN to zero and clamps the magnitude to the
+  finite float range); and no retail title was run. The mapping and the guard
+  are covered device free and through the live COM device proxy in
   `tests/test_d3d12_xs_abi.cpp`.
 
 ## 2. The pipeline worker pool

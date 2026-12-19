@@ -276,6 +276,138 @@ int RunComSamplerSlotDecodeLive(void* device) {
     return 0;
 }
 
+// Issue #833: an empty guest root signature (no parameters, no static
+// samplers), so the runtime-coverage twin appends its coverage samplers from
+// register 0 space 0. Returns null when the host serializer refuses it.
+ID3DBlob* SerializeEmptyGuestRootSignature() {
+    D3D12_ROOT_SIGNATURE_DESC desc{};
+    desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    ID3DBlob* blob = nullptr;
+    ID3DBlob* errors = nullptr;
+    const int32_t hr = D3D12XsSerializeRootSignature(
+        &desc, D3D_ROOT_SIGNATURE_VERSION_1_0, reinterpret_cast<void**>(&blob),
+        reinterpret_cast<void**>(&errors));
+    if (errors != nullptr) errors->Release();
+    if (hr < 0 || blob == nullptr) {
+        if (blob != nullptr) blob->Release();
+        return nullptr;
+    }
+    return blob;
+}
+
+// The static sampler the runtime coverage carries when the switch is off or no
+// console sampler description has been decoded: the linear-wrap stand-in.
+int ExpectCoverageStandIn(const D3D12XBOX_RUNTIME_COVERAGE_SAMPLER& s) {
+    SX_CHECK_EQ(s.Filter, uint32_t{0x15});  // MIN_MAG_MIP_LINEAR
+    SX_CHECK_EQ(s.AddressU, uint32_t{1});   // WRAP
+    SX_CHECK_EQ(s.AddressV, uint32_t{1});
+    SX_CHECK_EQ(s.AddressW, uint32_t{1});
+    SX_CHECK_EQ(s.MaxAnisotropy, uint32_t{1});
+    SX_CHECK_EQ(s.ComparisonFunc, uint32_t{1});  // NEVER
+    SX_CHECK_EQ(s.BorderColor, uint32_t{1});     // OPAQUE_BLACK
+    SX_CHECK_EQ(s.MinLod, 0.0f);
+    SX_CHECK(s.MaxLod > 3.0e+38f);
+    SX_CHECK_EQ(s.ShaderRegister, uint32_t{0});
+    SX_CHECK_EQ(s.RegisterSpace, uint32_t{0});
+    SX_CHECK_EQ(s.ShaderVisibility, uint32_t{0});  // ALL
+    return 0;
+}
+
+// Issue #833: before anything decodes, the runtime-coverage static samplers are
+// the linear-wrap stand-in with the switch off and with it armed but no
+// remembered description.
+int RunConsoleSamplerCoverageStandIn() {
+    ID3DBlob* blob = SerializeEmptyGuestRootSignature();
+    SX_CHECK(blob != nullptr);
+    const char* previous = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
+    const std::string saved = previous ? previous : "";
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER samplers[4] = {};
+    // The switch off: the stand-in.
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "0"), 0);
+    int32_t count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(count > 0);
+    if (ExpectCoverageStandIn(samplers[0]) != 0) return 1;
+    // The switch armed with nothing decoded yet: still the stand-in.
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "1"), 0);
+    count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(count > 0);
+    if (ExpectCoverageStandIn(samplers[0]) != 0) return 1;
+    _putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", saved.c_str());
+    blob->Release();
+    return 0;
+}
+
+// Issue #833: the runtime-coverage static samplers carry the remembered
+// console sampler description while the switch is armed and the stand-in when
+// it is off. A distinctive block is decoded through the live sampler-create
+// slot so the remembered description comes through the decoder.
+int RunConsoleSamplerCoverageLive(void* device) {
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+    heap_desc.NumDescriptors = 2;
+    void* sampler_heap = nullptr;
+    ASSERT_OK((CallSlot(device, kDevCreateDescriptorHeap, &heap_desc,
+                        static_cast<void*>(nullptr), &sampler_heap)));
+    SX_CHECK(sampler_heap != nullptr);
+    const uintptr_t record = static_cast<uintptr_t>(CallSlot(sampler_heap, 9));
+    SX_CHECK(record != 0);
+    uint32_t words[27] = {};
+    words[1] = 2u;  // anisotropic magnification
+    words[2] = 2u;  // anisotropic minification
+    words[3] = 2u;  // linear mips
+    words[5] = 0u;  // plain reduction word, comparing via words[16]
+    words[6] = 1u;  // wrap
+    words[7] = 3u;  // clamp
+    words[8] = 4u;  // border
+    words[9] = ConsoleFloatBits(0.25f);   // min LOD
+    words[10] = ConsoleFloatBits(8.0f);   // max LOD
+    words[11] = ConsoleFloatBits(-2.0f);  // mip LOD bias
+    words[13] = 32u;                      // clamped to 16
+    words[16] = 4u;                       // less-or-equal comparison
+    words[17] = ConsoleFloatBits(0.75f);
+    words[18] = ConsoleFloatBits(0.625f);
+    words[19] = ConsoleFloatBits(0.875f);
+    words[20] = ConsoleFloatBits(1.0f);
+    ID3DBlob* blob = SerializeEmptyGuestRootSignature();
+    SX_CHECK(blob != nullptr);
+    const char* previous = std::getenv("BLACKWALL_CONSOLE_SAMPLER_DECODE");
+    const std::string saved = previous ? previous : "";
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "1"), 0);
+    SX_CHECK_EQ(CallSlot(device, kDevCreateSamplerX, reinterpret_cast<uintptr_t>(words), record,
+                         uintptr_t{0}),
+                intptr_t{0});
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER samplers[4] = {};
+    const int32_t count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(count > 0);
+    const D3D12XBOX_RUNTIME_COVERAGE_SAMPLER& decoded = samplers[0];
+    SX_CHECK_EQ(decoded.Filter, uint32_t{0xD5});  // anisotropic, comparison reduction
+    SX_CHECK_EQ(decoded.AddressU, uint32_t{1});
+    SX_CHECK_EQ(decoded.AddressV, uint32_t{3});
+    SX_CHECK_EQ(decoded.AddressW, uint32_t{4});
+    SX_CHECK(std::fabs(decoded.MipLodBias - (-2.0f)) < 1e-6f);
+    SX_CHECK_EQ(decoded.MaxAnisotropy, uint32_t{16});
+    SX_CHECK_EQ(decoded.ComparisonFunc, uint32_t{4});
+    SX_CHECK_EQ(decoded.BorderColor, uint32_t{2});  // OPAQUE_WHITE
+    SX_CHECK(std::fabs(decoded.MinLod - 0.25f) < 1e-6f);
+    SX_CHECK(std::fabs(decoded.MaxLod - 8.0f) < 1e-6f);
+    SX_CHECK_EQ(decoded.ShaderRegister, uint32_t{0});
+    SX_CHECK_EQ(decoded.RegisterSpace, uint32_t{0});
+    // With the switch off the stand-in returns even though a description was
+    // remembered.
+    SX_CHECK_EQ(_putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", "0"), 0);
+    const int32_t off_count = BlackwallGetRuntimeCoverageStaticSamplers(
+        blob->GetBufferPointer(), blob->GetBufferSize(), samplers, 4u);
+    SX_CHECK(off_count > 0);
+    if (ExpectCoverageStandIn(samplers[0]) != 0) return 1;
+    _putenv_s("BLACKWALL_CONSOLE_SAMPLER_DECODE", saved.c_str());
+    blob->Release();
+    ReleaseGuest(sampler_heap);
+    return 0;
+}
+
 int RunComVtableParity() {
     // The console's own COM proxies are only handed to a run that says it is a
     // title; this section is the run that says so.
@@ -297,6 +429,7 @@ int RunComVtableParity() {
     SX_CHECK(CallSlot(device, kDevCreateSamplerX, static_cast<void*>(nullptr),
                       static_cast<void*>(nullptr), static_cast<void*>(nullptr)) != kNotImplemented);
     if (RunComSamplerSlotDecodeLive(device) != 0) return 1;
+    if (RunConsoleSamplerCoverageLive(device) != 0) return 1;
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS as_inputs{};
     as_inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL;
     as_inputs.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE;
@@ -977,7 +1110,9 @@ int RunConsoleSamplerSlotDecodeDeviceFree() {
     ConsoleSamplerSlotPlan plan = plan_of(words, sizeof(words));
     SX_CHECK(plan.decoded);
     SX_CHECK_EQ(plan.desc.filter, uint32_t{0});
+    SX_CHECK_EQ(plan.desc.address_u, uint32_t{3});
     SX_CHECK_EQ(plan.desc.address_v, uint32_t{3});
+    SX_CHECK_EQ(plan.desc.address_w, uint32_t{3});
     SX_CHECK_EQ(plan.desc.max_anisotropy, uint32_t{1});
 
     // Anisotropy above one with LOD clamps, bias and three address modes.
@@ -993,11 +1128,21 @@ int RunConsoleSamplerSlotDecodeDeviceFree() {
     plan = plan_of(aniso, sizeof(aniso));
     SX_CHECK(plan.decoded);
     SX_CHECK_EQ(plan.desc.filter, uint32_t{0x55});  // anisotropic, linear mips
+    SX_CHECK_EQ(plan.desc.address_u, uint32_t{1});
+    SX_CHECK_EQ(plan.desc.address_v, uint32_t{3});
     SX_CHECK_EQ(plan.desc.address_w, uint32_t{4});
     SX_CHECK_EQ(plan.desc.max_anisotropy, uint32_t{8});
     SX_CHECK(std::fabs(plan.desc.min_lod - 0.5f) < 1e-6f);
     SX_CHECK(std::fabs(plan.desc.max_lod - 12.0f) < 1e-6f);
     SX_CHECK(std::fabs(plan.desc.mip_lod_bias - (-1.25f)) < 1e-6f);
+
+    // Max anisotropy clamps to the host's 1..16 range.
+    uint32_t aniso_clamp[27] = {};
+    std::memcpy(aniso_clamp, aniso, sizeof(aniso_clamp));
+    aniso_clamp[13] = 64u;
+    plan = plan_of(aniso_clamp, sizeof(aniso_clamp));
+    SX_CHECK(plan.decoded);
+    SX_CHECK_EQ(plan.desc.max_anisotropy, uint32_t{16});
 
     // Comparison sampler: the reduction bits carry the comparison function.
     uint32_t compare[27] = {};
@@ -1005,13 +1150,32 @@ int RunConsoleSamplerSlotDecodeDeviceFree() {
     compare[3] = 2u;               // linear mip
     compare[16] = 4u;              // less-or-equal
     compare[17] = ConsoleFloatBits(0.25f);
+    compare[18] = ConsoleFloatBits(0.5f);
+    compare[19] = ConsoleFloatBits(0.75f);
     compare[20] = ConsoleFloatBits(1.0f);
     plan = plan_of(compare, sizeof(compare));
     SX_CHECK(plan.decoded);
     SX_CHECK_EQ(plan.desc.filter & 0x80u, 0x80u);
     SX_CHECK_EQ(plan.desc.filter & 0x7Fu, 0x15u);
     SX_CHECK_EQ(plan.desc.comparison_func, uint32_t{4});
+    SX_CHECK(std::fabs(plan.desc.border_color[0] - 0.25f) < 1e-6f);
+    SX_CHECK(std::fabs(plan.desc.border_color[1] - 0.5f) < 1e-6f);
+    SX_CHECK(std::fabs(plan.desc.border_color[2] - 0.75f) < 1e-6f);
     SX_CHECK(std::fabs(plan.desc.border_color[3] - 1.0f) < 1e-6f);
+
+    // A NaN LOD or bias falls to zero, and without a mip filter the max LOD
+    // follows the min LOD.
+    uint32_t nan_lod[27] = {};
+    nan_lod[1] = nan_lod[2] = 2u;  // anisotropic
+    nan_lod[3] = 0u;               // point mips: max LOD follows min LOD
+    nan_lod[9] = 0x7FC00000u;      // quiet NaN min LOD
+    nan_lod[11] = 0x7FC00000u;     // quiet NaN bias
+    nan_lod[13] = 2u;
+    plan = plan_of(nan_lod, sizeof(nan_lod));
+    SX_CHECK(plan.decoded);
+    SX_CHECK_EQ(plan.desc.min_lod, 0.0f);
+    SX_CHECK_EQ(plan.desc.max_lod, 0.0f);
+    SX_CHECK_EQ(plan.desc.mip_lod_bias, 0.0f);
 
     // A short block (under the 108 bytes of 27 dwords) and a null block fall
     // back to the linear-wrap stand-in; exactly 108 bytes decodes.
@@ -1389,6 +1553,7 @@ int main() {
     }
 
 #if defined(_WIN32)
+    if (RunConsoleSamplerCoverageStandIn() != 0) return 1;
     if (RunComVtableParity() != 0) return 1;
 
     // F43: the out-of-line command-list header, first as a contract and then on
