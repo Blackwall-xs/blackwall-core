@@ -189,6 +189,30 @@ bool ResolveModeFlag(const std::optional<bool>& explicit_value, bool default_val
     return default_value;
 }
 
+// Issue #750: the console-parity class B profile keys, in the runner table
+// order of docs/ENV_SWITCHES.md. One table feeds the parser, the publisher and
+// the public key list, so the three cannot drift apart.
+struct ClassBProfileBinding {
+    const char* profile_key;
+    const char* env_switch;
+    std::optional<bool> TitleProfile::*member;
+};
+
+constexpr ClassBProfileBinding kClassBProfileBindings[] = {
+    {"d3d12x_extended_slots", "BLACKWALL_D3D12X_EXTENDED_SLOTS", &TitleProfile::d3d12x_extended_slots},
+    {"d3d12x_format_parity", "BLACKWALL_D3D12X_FORMAT_PARITY", &TitleProfile::d3d12x_format_parity},
+    {"d3d12x_translate", "BLACKWALL_D3D12X_TRANSLATE", &TitleProfile::d3d12x_translate},
+    {"descriptor_mirror", "BLACKWALL_DESCRIPTOR_MIRROR", &TitleProfile::descriptor_mirror},
+    {"gpu_state_shadow", "BLACKWALL_GPU_STATE_SHADOW", &TitleProfile::gpu_state_shadow},
+    {"pso_evict", "BLACKWALL_PSO_EVICT", &TitleProfile::pso_evict},
+    {"shader_heap_ceiling", "BLACKWALL_SHADER_HEAP_CEILING", &TitleProfile::shader_heap_ceiling},
+    {"spill_arena", "BLACKWALL_SPILL_ARENA", &TitleProfile::spill_arena},
+    {"split_submissions", "BLACKWALL_SPLIT_SUBMISSIONS", &TitleProfile::split_submissions},
+    {"thread_placement", "BLACKWALL_THREAD_PLACEMENT", &TitleProfile::thread_placement},
+    {"vram_slabs", "BLACKWALL_VRAM_SLABS", &TitleProfile::vram_slabs},
+    {"xmem_open_heap", "BLACKWALL_XMEM_OPEN_HEAP", &TitleProfile::xmem_open_heap},
+};
+
 // Applies one key of the version 1 schema. An unknown key is refused by name;
 // a value of the wrong shape is refused by key.
 Status ApplyField(const std::string& key, const std::string& value, TitleProfile& profile) {
@@ -273,6 +297,14 @@ Status ApplyField(const std::string& key, const std::string& value, TitleProfile
         if (!ParseBool(value, parsed)) return invalid();
         profile.safe_mode = parsed;
         return Status::Ok();
+    }
+    for (const ClassBProfileBinding& binding : kClassBProfileBindings) {
+        if (key == binding.profile_key) {
+            bool parsed = false;
+            if (!ParseBool(value, parsed)) return invalid();
+            profile.*(binding.member) = parsed;
+            return Status::Ok();
+        }
     }
     return Status::Error(StatusCode::ParseError, "unknown title profile key '" + key + "'");
 }
@@ -384,6 +416,24 @@ Status ParseProfileObject(std::string_view json, TitleProfile& profile) {
 
 }  // namespace
 
+const std::vector<ClassBProfileKey>& ClassBProfileKeys() {
+    static const std::vector<ClassBProfileKey> kKeys = [] {
+        std::vector<ClassBProfileKey> keys;
+        keys.reserve(sizeof(kClassBProfileBindings) / sizeof(kClassBProfileBindings[0]));
+        for (const ClassBProfileBinding& binding : kClassBProfileBindings) {
+            keys.push_back({binding.profile_key, binding.env_switch});
+        }
+        return keys;
+    }();
+    return kKeys;
+}
+
+bool ResolveClassBSwitch(const std::optional<bool>& explicit_value,
+                         const std::optional<bool>& profile_value,
+                         const char* env_name, bool default_value) {
+    return ResolveModeFlag(explicit_value, default_value, profile_value, env_name);
+}
+
 Status LoadTitleProfile(const std::string& path, TitleProfile& out) {
     std::ifstream file(path, std::ios::binary);
     if (!file) return Status::Ok();  // optional: missing file is not an error
@@ -466,6 +516,13 @@ void PublishProfileEnvironment(const TitleProfile& profile) noexcept {
     if (profile.safe_mode.has_value()) {
         set_if_absent("BLACKWALL_SAFE_MODE",
                       std::optional<std::string>(*profile.safe_mode ? "1" : "0"));
+    }
+    for (const ClassBProfileBinding& binding : kClassBProfileBindings) {
+        const std::optional<bool>& value = profile.*(binding.member);
+        if (value.has_value()) {
+            set_if_absent(binding.env_switch,
+                          std::optional<std::string>(*value ? "1" : "0"));
+        }
     }
 }
 

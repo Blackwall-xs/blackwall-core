@@ -65,6 +65,16 @@ char PickPackageDriveLetter(char preferred, uint32_t unavailable_mask) noexcept;
 // Accepts "G", "g" or "G:" and returns 'G'. Returns 0 for anything else.
 char ParsePackageDriveLetter(std::string_view text) noexcept;
 
+// The package content root a mount answers for the running package, made from
+// the two values a boot publishes: BLACKWALL_PACKAGE_DRIVE (the mapped drive
+// letter) and BLACKWALL_PACKAGE_ROOT (the absolute package folder). A mapped
+// drive wins and answers its drive root, for example "G:\"; without a mapped
+// drive the published package root is the answer with any trailing separator
+// trimmed (a drive root such as "C:\" is kept); with neither published the
+// result is empty.
+std::string ResolvePackageContentRoot(std::string_view published_drive,
+                                      std::string_view package_root);
+
 // One named line for a mapping result, for example
 // "[Blackwall][vfs] package drive G: mapped to <target> status=mapped" or
 // "[Blackwall][vfs] package drive G: not mapped status=letter-busy-foreign-volume (another volume already uses the letter)".
