@@ -465,7 +465,17 @@ handler, an API layer) and the historical `blackwall/runtime/emulator.h`
 module path are not product labels. The same gate checks that every runner
 switch row in [`docs/ENV_SWITCHES.md`](docs/ENV_SWITCHES.md) names reader-site
 paths that exist in the tree, so a renamed file leaves no stale reader row.
-The unit tests are in `tests/test_tools_gates.py`.
+It also checks the reverse direction (issue #859): every `BLACKWALL_*` switch
+name read by a string literal in `src/` or `include/` must carry a row in the
+runner switch table of [`docs/ENV_SWITCHES.md`](docs/ENV_SWITCHES.md), a row in
+the settings catalog (`src/runtime/settings_catalog.cpp`) and a classification
+in `WarmEnvSwitchClassifications` (`src/gpu/warm_manifest.cpp`), and a miss
+names the switch, the file and line that reads it and the missing record. A
+name that appears only in the test switch table of `docs/ENV_SWITCHES.md` is
+excluded, and `REVERSE_SWITCH_ALLOWLIST` in `tools/check_gates.py` names the
+test-only hooks read from `src/` with a one-line reason each; add a name there
+only for a test-only hook that is not a runner switch. The unit tests are in
+`tests/test_tools_gates.py`.
 
 ### Linux host targets
 
