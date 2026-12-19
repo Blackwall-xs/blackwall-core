@@ -39,8 +39,9 @@ not hold is reported as damaged and no entry in it is trusted.
 The manifest is created only from what Blackwall itself wrote. A file in the
 cache directory is covered only when its name is one of the runner's own
 cache names: `shader-<16 hex>.bin`, `psoblob-<16 hex>.bin` or
-`<16 hex>.dxilcache`. The book, journal and manifest names are Blackwall's
-too, but they are bookkeeping and are not listed as artifacts.
+`<16 hex>.dxilcache`. The book, journal, faulted-pipeline list (`pipeline-faulted.txt`)
+and manifest names are Blackwall's too, but they are bookkeeping and are not
+listed as artifacts.
 
 Any other file in the directory is ignored, never listed, never hashed into
 an entry and never removed. A book record that names a blob outside the
@@ -294,3 +295,59 @@ Verified in `tests/test_i585_translator_cache_retirement.cpp` (translator
 identity change, a core version change moving the key, the stale disk sweep,
 device binding and teardown, the backend owner path, and concurrent lookups
 and lifts beside a teardown). There is no environment switch for this stage.
+
+## Warm cache identity and the faulted-pipeline list
+
+Issue #753. `WarmCacheIdentity` (`include/blackwall/gpu/warm_manifest.h`,
+`src/gpu/warm_manifest.cpp`) is one 64-bit FNV-1a digest over the fixed format
+string `blackwall.warm.identity/1` and the name and current environment value
+of every cache-affecting switch in `WarmEnvSwitchClassifications`, in table
+order. Runtime-only switches leave it unchanged, and unset reads the same as
+an empty value. `WarmCacheFaultedListPath` names `pipeline-faulted.txt` beside
+the manifest and the pipeline book.
+
+The faulted-pipeline store is a fixed-size list of pipeline keys, at most 256
+by default, in insertion order (oldest first), stamped with the warm cache
+identity digest. Its file is a versioned text document:
+
+```
+# Blackwall faulted pipeline list v1
+identity 0000000000000000
+entries 2 34
+0000000000000001
+0000000000000002
+checksum 0000000000000000
+```
+
+The header names the format, `identity` repeats the warm cache identity digest,
+`entries` states the key count and the total key-line bytes, each key is
+sixteen lower-case hex digits, and `checksum` is the FNV-1a digest over the
+lines between the header and the checksum line. A load validates the header,
+the checksum, the key count, the key byte length, the cap and the identity; a
+torn, truncated, checksum-failed, over-cap or other-identity file is refused,
+counted as `skipped`, and nothing in it is loaded. A changed warm identity
+therefore drops the list. `FaultedPipelineStore::Add` appends a new key,
+evicts the oldest when the list is at the cap, and replaces the file atomically
+(a temporary beside the target, moved over it with the shared retry policy),
+counting `written`; the file never holds more than the cap.
+
+`PipelineWorkerPool` (`include/blackwall/gpu/pipeline_pool.h`,
+`src/gpu/pipeline_pool.cpp`) loads the list at construction into its bad set
+when the class B switch `BLACKWALL_PIPELINE_FAULTED_LIST` is exact `1` and a
+warm cache directory is known: the book directory a warm-up passes, otherwise
+the `BLACKWALL_PIPELINE_BOOK` directory. A loaded key is answered bad at
+`Await` without a compile, refused by `Submit`, and refused by `CompileNow`.
+Every key that becomes bad afterwards (a failed compile contained by the pool,
+or an explicit `MarkBad`) is appended and written; a clean compile is never
+added. The pool exposes the `loaded`, `skipped` and `written` counters through
+`FaultedListStats` and the same three on `PipelinePoolStats`. With the switch
+unset the pool reads no list and writes none.
+
+The store is verified in `tests/test_i753_pipeline_faulted_list.cpp`: the
+switch parsing and classification, the warm identity moving with a
+cache-affecting switch and not with a runtime-only one, the file round trip,
+the cap and oldest eviction, torn, truncated, bad-checksum and over-cap files
+refused and counted, a changed identity dropping the list, the pool answering
+a faulted key bad at `Await` with zero compile calls on the next run instance,
+a clean pipeline never added, and the loaded, skipped and written counters
+across the scripted sequence.
