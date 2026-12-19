@@ -12,6 +12,7 @@
 
 #include "sx_check.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -131,6 +132,7 @@ void TestCleanReportRoundTrip() {
     SX_REQUIRE(Contains(json, "\"frames_refused\": 0"));
     SX_REQUIRE(Contains(json, "\"frames_missed\": 0"));
     SX_REQUIRE(Contains(json, "\"frames_late\": 0"));
+    SX_REQUIRE(!Contains(json, "max_frames_stops"));
     SX_REQUIRE(Contains(json, "\"fault_class\": \"none\""));
     SX_REQUIRE(Contains(json, "\"fault\": null"));
     SX_REQUIRE(Contains(json, "\"fault_code\": null"));
@@ -195,6 +197,21 @@ void TestCleanReportRoundTrip() {
     SX_REQUIRE(parsed.switches.max_frames == 4);
     SX_REQUIRE(parsed.switches.cores == "0-7");
     SX_REQUIRE(parsed.switches.guest_cpu_topology == "smt-off");
+    SX_REQUIRE(parsed.max_frames_stops == 0);
+
+    // Issue #834: the additive maximum-frames stop counter is emitted only when
+    // non-zero and reads back whole and refuses a wrong type.
+    BootReport capped = report;
+    capped.max_frames_stops = 1;
+    const std::string capped_json = blackwall::runtime::FormatBootReportJson(capped);
+    SX_REQUIRE(Contains(capped_json, "\"max_frames_stops\": 1"));
+    BootReport capped_parsed;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(capped_json, &capped_parsed, &error));
+    SX_REQUIRE(capped_parsed.max_frames_stops == 1);
+    const std::string wrong_stop = ReplaceOnce(
+        capped_json, "\"max_frames_stops\": 1", "\"max_frames_stops\": true");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_stop, &capped_parsed, &error));
+    SX_REQUIRE(Contains(error, "max_frames_stops"));
 
     // The writer refuses an empty path and an unwritable destination loudly.
     SX_REQUIRE(!blackwall::runtime::WriteBootReportJson("", report).ok());
@@ -914,6 +931,173 @@ void TestChildRunStatePageThroughRunner() {
         if (finding.kind == "stall") saw_stall = true;
     }
     SX_REQUIRE(saw_stall);
+    std::remove(report_path.c_str());
+    std::remove(log_path.c_str());
+}
+
+// Issue #834: the published maximum-frames cap is enforced by the d3d12_xs
+// present path. An unbounded synthetic title that ignores BLACKWALL_MAX_FRAMES
+// exits cleanly after exactly three presented frames in-process, as a child
+// process and under a bounded diagnose boot, with the boot report carrying
+// three frames, the clean exit class and the max-frames stop counter; a title
+// that still reads the cap works unchanged, and with the switch unset the
+// document carries no stop counter.
+void TestFrameCapThroughRunner() {
+    const std::string report_path = TempPath("blackwall_boot_report_frame_cap.json");
+    const std::string log_path = TempPath("blackwall_boot_report_frame_cap.log");
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+
+    // In-process: the clean wind-down raises through the guest call and the
+    // runner classifies the run Clean with three presented frames.
+    std::remove(report_path.c_str());
+    const ProcessResult inproc = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--headless", "--warp", "--report",
+         report_path, "--frames", "3"},
+        log_path);
+    SX_REQUIRE(inproc.started);
+    if (inproc.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap in-process output:\n%s\n",
+                     inproc.output.c_str());
+    }
+    SX_REQUIRE(inproc.exit_code == 0);
+    SX_REQUIRE(inproc.leaked_letters.empty());
+    SX_REQUIRE(Contains(inproc.output, "[Blackwall][frame-cap] stop_requested"));
+    SX_REQUIRE(Contains(inproc.output, "max_frames=3 frames_presented=3"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        SX_REQUIRE(Contains(text, "\"max_frames_stops\": 1"));
+        SX_REQUIRE(!report.device_lost);
+        SX_REQUIRE(report.fault_class == "none");
+        SX_REQUIRE(!Contains(text, "unbounded_probe"));
+        SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+    }
+    std::remove(report_path.c_str());
+
+    // Child process: the shim's clean exit code 0 and the run-state page carry
+    // the same three frames and one cap stop.
+    const ProcessResult child = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path, "--frames", "3"},
+        log_path);
+    SX_REQUIRE(child.started);
+    if (child.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap child output:\n%s\n",
+                     child.output.c_str());
+    }
+    SX_REQUIRE(child.exit_code == 0);
+    SX_REQUIRE(child.leaked_letters.empty());
+    SX_REQUIRE(Contains(child.output, "[Blackwall][child-run-state] present=yes"));
+    SX_REQUIRE(Contains(child.output, "frames_presented=3"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        SX_REQUIRE(!report.device_lost);
+        SX_REQUIRE(report.fault_class == "none");
+    }
+    std::remove(report_path.c_str());
+
+    // A diagnose bounded boot on the unbounded title completes well inside its
+    // timeout and folds the clean capped boot report into the diagnose output.
+    const std::string diag_dir = TempPath("blackwall_boot_report_frame_cap_diag");
+    std::error_code ec;
+    std::filesystem::remove_all(diag_dir, ec);
+    const auto diag_start = std::chrono::steady_clock::now();
+    const ProcessResult diagnosed = RunProcess(
+        RunnerExe(),
+        {"diagnose", PackagePath("unbounded_probe"), "--frames", "3", "--timeout", "60",
+         "--warp", "--out", diag_dir},
+        log_path);
+    const auto diag_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - diag_start)
+                                  .count();
+    SX_REQUIRE(diagnosed.started);
+    if (diagnosed.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap diagnose output:\n%s\n",
+                     diagnosed.output.c_str());
+    }
+    SX_REQUIRE(diagnosed.exit_code == 0);
+    SX_REQUIRE(diag_elapsed < 30000);
+    {
+        BootReport report;
+        std::string error;
+        const std::string boot_text =
+            ReadText((std::filesystem::path(diag_dir) / "boot-report.json").string());
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(boot_text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        const std::string diag_text =
+            ReadText((std::filesystem::path(diag_dir) / "diagnose.json").string());
+        blackwall::diag::Json doc;
+        SX_REQUIRE(blackwall::diag::Json::Parse(diag_text, &doc, &error));
+        const blackwall::diag::Json* boot_report = doc.Find("boot_report");
+        SX_REQUIRE(boot_report != nullptr);
+        const blackwall::diag::Json* exit_class = boot_report->Find("exit_class");
+        SX_REQUIRE(exit_class != nullptr && exit_class->text == "clean");
+        const blackwall::diag::Json* frames = boot_report->Find("frames_presented");
+        SX_REQUIRE(frames != nullptr && frames->number == 3.0);
+        const blackwall::diag::Json* stops = boot_report->Find("max_frames_stops");
+        SX_REQUIRE(stops != nullptr && stops->number == 1.0);
+    }
+    std::filesystem::remove_all(diag_dir, ec);
+
+    // A synthetic title that reads the cap itself still exits cleanly at three
+    // frames; the runner reports the same clean class and frame count.
+    std::remove(report_path.c_str());
+    const ProcessResult reader = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--report",
+         report_path, "--frames", "3"},
+        log_path);
+    SX_REQUIRE(reader.started);
+    if (reader.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap synthetic reader output:\n%s\n",
+                     reader.output.c_str());
+    }
+    SX_REQUIRE(reader.exit_code == 0);
+    SX_REQUIRE(Contains(reader.output, "Guest exited cleanly"));
+    {
+        BootReport report;
+        std::string error;
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(ReadText(report_path), &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+    }
+    std::remove(report_path.c_str());
+
+    // With the switch unset the probe presents its own single frame and the
+    // boot report carries no stop counter member at all.
+    const ProcessResult uncapped = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--report",
+         report_path},
+        log_path);
+    SX_REQUIRE(uncapped.started);
+    SX_REQUIRE(uncapped.exit_code == 0);
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented >= 1);
+        SX_REQUIRE(report.max_frames_stops == 0);
+        SX_REQUIRE(!Contains(text, "max_frames_stops"));
+    }
     std::remove(report_path.c_str());
     std::remove(log_path.c_str());
 }
@@ -1794,6 +1978,7 @@ int main() {
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();
     TestChildRunStatePageThroughRunner();
+    TestFrameCapThroughRunner();
     TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
     TestRunEvidenceDirectoryThroughRunner();

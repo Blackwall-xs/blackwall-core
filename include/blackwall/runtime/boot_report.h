@@ -165,6 +165,10 @@ struct BootReport {
     std::string runner_version;  // blackwall::kVersionString
     BootExitClass exit_class = BootExitClass::BootError;
     BootFrameCounts frames;
+    // Issue #834: how many times the published maximum-frames cap stopped the
+    // run cleanly in the shim present path. Emitted as `max_frames_stops` only
+    // when non-zero, so an uncapped run keeps the same document.
+    uint64_t max_frames_stops = 0;
     std::string fault_class = "none";  // BootFaultClassName
     // The first fault line, empty when no fault was recorded (written as null).
     std::string fault;

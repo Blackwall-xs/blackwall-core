@@ -86,6 +86,22 @@ runtime::BootFrameCounts QueryShimFrameCounts() {
     counts.late = stats.LateFrames;
     return counts;
 }
+
+// Issue #834: the maximum-frames cap counters the shim present path holds.
+// The shim is a DLL with its own copy of the counters, so the runner asks the
+// loaded module through its exported query. No module (the child path, or a
+// guest that never loaded the shim) leaves the counters zero.
+uint64_t QueryShimFrameCapStops() {
+    HMODULE shim = GetModuleHandleA("d3d12_xs.dll");
+    if (shim == nullptr) return 0;
+    using QueryFrameCapFn = int32_t (*)(D3D12XBOX_FRAME_CAP_STATS*);
+    const QueryFrameCapFn query = reinterpret_cast<QueryFrameCapFn>(
+        GetProcAddress(shim, "D3D12XboxGetFrameCapStats"));
+    if (query == nullptr) return 0;
+    D3D12XBOX_FRAME_CAP_STATS stats{};
+    if (query(&stats) != 0) return 0;
+    return stats.MaxFramesStops;
+}
 #endif
 
 #if defined(_WIN32)
@@ -1193,6 +1209,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         // Issue #569: the frame counts the shim's present schedule holds and
         // any device removal the trap heard during the run.
         last_boot_report_.frames = QueryShimFrameCounts();
+        // Issue #834: the maximum-frames cap stop the shim's present path
+        // requested; the clean-stop wind-down returns exit code 0 so the boot
+        // report classifies the run Clean with the presented frame count.
+        last_boot_report_.max_frames_stops = QueryShimFrameCapStops();
         if (g_device_lost_observed.load(std::memory_order_acquire)) {
             last_boot_report_.device_lost = true;
             last_boot_report_.device_lost_reason = "removed";
@@ -1363,6 +1383,7 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     if (child_run_state.present) {
         last_boot_report_.frames.presented = child_run_state.frames_presented;
         last_boot_report_.frames.refused = child_run_state.frames_refused;
+        last_boot_report_.max_frames_stops = child_run_state.max_frames_stops;
         std::cout << "[Blackwall][child-run-state] present=yes frames_presented="
                   << child_run_state.frames_presented
                   << " frames_refused=" << child_run_state.frames_refused << std::endl;

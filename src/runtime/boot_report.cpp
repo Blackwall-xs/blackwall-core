@@ -290,6 +290,11 @@ std::string FormatBootReportJson(const BootReport& report) {
     out += "  \"frames_refused\": " + JsonCount(report.frames.refused) + ",\n";
     out += "  \"frames_missed\": " + JsonCount(report.frames.missed) + ",\n";
     out += "  \"frames_late\": " + JsonCount(report.frames.late) + ",\n";
+    // Issue #834: additive member written only when the frame cap stopped the
+    // run, so a run with the switch unset keeps the earlier document.
+    if (report.max_frames_stops != 0) {
+        out += "  \"max_frames_stops\": " + JsonCount(report.max_frames_stops) + ",\n";
+    }
     out += "  \"fault_class\": " + JsonEscape(report.fault_class) + ",\n";
     out += "  \"fault\": " + JsonStringOrNull(report.fault) + ",\n";
     out += "  \"fault_code\": " + JsonStringOrNull(report.fault_code) + ",\n";
@@ -480,6 +485,8 @@ bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* 
     if (!read_count(&doc, "frames_refused", &report.frames.refused)) return false;
     if (!read_count(&doc, "frames_missed", &report.frames.missed)) return false;
     if (!read_count(&doc, "frames_late", &report.frames.late)) return false;
+    // Issue #834: optional additive member; an older document reads zero.
+    if (!read_count(&doc, "max_frames_stops", &report.max_frames_stops)) return false;
     if (!read_string(&doc, "fault_class", &report.fault_class)) return false;
     if (!read_string(&doc, "fault", &report.fault)) return false;
     if (!read_string(&doc, "fault_code", &report.fault_code)) return false;
