@@ -434,6 +434,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_SHADER_OVERRIDE_DIR", "path"},
     {"BLACKWALL_SHADOW_BUFFERS", "bool"},
     {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", "bool"},
+    {"BLACKWALL_SHARED_MEMORY_SPILL_GUARD", "bool"},
     {"BLACKWALL_SKIP_BINK", "bool"},
     {"BLACKWALL_SMART_ADAPTER", "bool"},
     {"BLACKWALL_SPILL_ARENA", "bool"},
