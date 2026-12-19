@@ -596,6 +596,18 @@ void BuildFindings(DiagnoseReport* report) {
                          " (exit class stall)";
         findings.push_back(std::move(finding));
     }
+    // Issue #768: a run whose XAudio2 mastering voice fell back to the silent
+    // null output engine looks healthy while every sample was discarded, so
+    // the fallback is its own ranked finding naming it.
+    if (report->silent_audio_fallbacks > 0) {
+        Finding finding;
+        finding.kind = "audio";
+        finding.score = 95;
+        finding.title = "silent XAudio2 output fallback: no host audio device";
+        finding.detail = std::to_string(report->silent_audio_fallbacks) +
+                         " silent output engine(s) created; every sample was discarded";
+        findings.push_back(std::move(finding));
+    }
     for (const RefusalClass& refusal : report->refusals) {
         Finding finding;
         finding.kind = "refusal";
@@ -950,6 +962,10 @@ DiagnoseReport BuildDiagnoseReport(const std::string& log_text,
         // Issue #616: one line per host compile the stall bound refused.
         if (Contains(line, "[Blackwall][pipeline] compile_stalled ")) {
             ++report.stalled_compiles;
+        }
+        // Issue #768: one line per silent null engine the run fell back to.
+        if (Contains(line, "[Blackwall][xaudio2_9] silent output fallback:")) {
+            ++report.silent_audio_fallbacks;
         }
         // Issue #758: the commit classes the runner's own lines name. The
         // commit valve at or over its ceiling is the commit limit; the F57

@@ -23,6 +23,7 @@
 #include <system_error>
 #include <vector>
 
+#include "blackwall/audio/xaudio2_abi.h"
 #include "blackwall/core/config.h"
 #include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/boot_report.h"
@@ -1397,6 +1398,67 @@ void TestBootPrintPlanThroughRunner() {
 }
 #endif  // _WIN32
 
+// Issue #768: the silent XAudio2 output fallback is an additive boot-report
+// member. Absent when no fallback occurred (the document is unchanged), read
+// back when present, and emitted from the shim's process-wide fact when the
+// device-free hook drives a mastering voice onto the silent engine.
+void TestBootReportAudioSilentFallback() {
+    BootReport clean = CleanReportFixture();
+    const std::string clean_json = blackwall::runtime::FormatBootReportJson(clean);
+    SX_REQUIRE(!Contains(clean_json, "audio_silent_fallback"));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(clean_json, &parsed, &error));
+    SX_REQUIRE(!parsed.audio_silent_fallback.occurred);
+    SX_REQUIRE(parsed.audio_silent_fallback.count == 0);
+
+    // A report that carries the fact formats and reads back; the member sits
+    // before warm_cache.
+    BootReport fact = CleanReportFixture();
+    fact.audio_silent_fallback.occurred = true;
+    fact.audio_silent_fallback.count = 2;
+    const std::string fact_json = blackwall::runtime::FormatBootReportJson(fact);
+    SX_REQUIRE(Contains(fact_json, "\"audio_silent_fallback\": {"));
+    SX_REQUIRE(Contains(fact_json, "\"occurred\": true"));
+    SX_REQUIRE(Contains(fact_json, "\"count\": 2"));
+    SX_REQUIRE(fact_json.find("audio_silent_fallback") < fact_json.find("warm_cache"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(fact_json, &parsed, &error));
+    SX_REQUIRE(parsed.audio_silent_fallback.occurred);
+    SX_REQUIRE(parsed.audio_silent_fallback.count == 2);
+
+    // A wrong-typed member is refused like every other known member.
+    const std::string wrong_type = ReplaceOnce(
+        clean_json, "\"device_lost\": false",
+        "\"device_lost\": false,\n  \"audio_silent_fallback\": true");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "audio_silent_fallback"));
+
+#if defined(_WIN32)
+    // The live path: the formatter reads the process-wide fact the xaudio2_9
+    // shim exports after the device-free hook forces the silent fallback.
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK", "1");
+    void* guest_engine = nullptr;
+    SX_REQUIRE(XAudio2Create(&guest_engine, 0, 0) == 0);
+    SX_REQUIRE(guest_engine != nullptr);
+    void** vtable = *reinterpret_cast<void***>(guest_engine);
+    using CreateMasteringFn = int32_t (WINAPI*)(void*, void**, uint32_t, uint32_t, uint32_t,
+                                                const wchar_t*, const void*, uint32_t);
+    using ReleaseFn = uint32_t (WINAPI*)(void*);
+    void* mastering = nullptr;
+    SX_REQUIRE(reinterpret_cast<CreateMasteringFn>(vtable[7])(guest_engine, &mastering, 2u, 48000u,
+                                                              0u, nullptr, nullptr, 6u) == 0);
+    SX_REQUIRE(mastering != nullptr);
+    const std::string live_json = blackwall::runtime::FormatBootReportJson(clean);
+    SX_REQUIRE(Contains(live_json, "\"audio_silent_fallback\": {"));
+    SX_REQUIRE(Contains(live_json, "\"occurred\": true"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(live_json, &parsed, &error));
+    SX_REQUIRE(parsed.audio_silent_fallback.occurred);
+    SX_REQUIRE(parsed.audio_silent_fallback.count >= 1);
+    reinterpret_cast<ReleaseFn>(vtable[2])(guest_engine);
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK", "0");
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1415,6 +1477,7 @@ int main() {
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
 #endif
+    TestBootReportAudioSilentFallback();
     std::printf("[test_boot_report] PASSED\n");
     return 0;
 }

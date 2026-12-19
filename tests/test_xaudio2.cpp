@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <iostream>
@@ -10,6 +11,10 @@
 #include <vector>
 
 #include "blackwall/audio/xaudio2_abi.h"
+
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -73,6 +78,41 @@ struct PcmCase {
             return 1;                                                           \
         }                                                                       \
     } while (0)
+
+// Issue #768: the silent XAudio2 output fallback is exported as a process-wide
+// flag and counter. The device-free hook makes the host mastering-voice create
+// report a device failure, so the real fallback branch runs with no device.
+int RunSilentFallbackStats() {
+    XAUDIO2_SILENT_OUTPUT_STATS before{};
+    SX_CHECK_EQ(BlackwallXAudio2SilentOutputStats(&before), 0);
+    SX_CHECK_EQ(BlackwallXAudio2SilentOutputStats(nullptr), kE_INVALIDARG);
+#if defined(_WIN32)
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK", "1");
+    void* guest_engine = nullptr;
+    SX_CHECK_EQ(XAudio2Create(&guest_engine, 0, 0), 0);
+    SX_CHECK(guest_engine != nullptr);
+    void** vtable = *reinterpret_cast<void***>(guest_engine);
+    using CreateMasteringFn = int32_t (WINAPI*)(void*, void**, uint32_t, uint32_t, uint32_t,
+                                                const wchar_t*, const void*, uint32_t);
+    using ReleaseFn = uint32_t (WINAPI*)(void*);
+    void* mastering = nullptr;
+    SX_CHECK_EQ(reinterpret_cast<CreateMasteringFn>(vtable[7])(guest_engine, &mastering, 2u, 48000u,
+                                                              0u, nullptr, nullptr, 6u),
+                0);
+    SX_CHECK(mastering != nullptr);
+    XAUDIO2_SILENT_OUTPUT_STATS after{};
+    SX_CHECK_EQ(BlackwallXAudio2SilentOutputStats(&after), 0);
+    SX_CHECK_EQ(after.SilentFallback, 1u);
+    SX_CHECK_EQ(after.SilentFallbacks, before.SilentFallbacks + 1u);
+    SX_CHECK_EQ(after.Reserved, 0u);
+    reinterpret_cast<ReleaseFn>(vtable[2])(guest_engine);
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK", "0");
+#else
+    SX_CHECK_EQ(before.SilentFallback, 0u);
+    SX_CHECK_EQ(before.SilentFallbacks, 0u);
+#endif
+    return 0;
+}
 
 int main() {
     uint64_t engine = 0;
@@ -398,6 +438,9 @@ int main() {
     SX_CHECK_EQ(XAudio2DestroyVoice(submix), 0);
     SX_CHECK_EQ(XAudio2DestroyVoice(master), 0);
     SX_CHECK_EQ(XAudio2DestroyEngine(engine), 0);
+
+    // 8. Issue #768: the silent output fallback flag and counter.
+    if (RunSilentFallbackStats() != 0) return 1;
 
     std::cout << "[test_xaudio2] All XAudio2 + XMA2 HLE checks passed.\n";
     return 0;
