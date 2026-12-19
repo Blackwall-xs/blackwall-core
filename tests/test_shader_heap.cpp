@@ -402,6 +402,136 @@ void GraphicsPipelineBytesAreHeldThenGivenBack() {
     SX_REQUIRE(heap.Counters().peak_bytes == pipeline_bytes);
 }
 
+// The twin retry path, in the order the graphics shim gives it: an admitted
+// compile that built nothing is retried once, and the ceiling's reservation
+// follows the state that exists afterwards.
+void TwinRetryFollowsTheGraphicsOrder() {
+    // 1. A driver compile that builds a state never reaches the retry.
+    {
+        ShaderHeap heap(RunCeiling());
+        SyntheticShaderHeap driver(1024 * kMib);
+        int compile_calls = 0;
+        int retry_calls = 0;
+        const Status built = CompileShaderWithRetry(
+            heap, 4 * kMib,
+            [&](std::uint64_t bytes) {
+                ++compile_calls;
+                return driver.Build(bytes);
+            },
+            [&]() {
+                ++retry_calls;
+                return true;
+            });
+        SX_REQUIRE(built.ok());
+        SX_REQUIRE(compile_calls == 1);
+        SX_REQUIRE(retry_calls == 0);
+        SX_REQUIRE(heap.Counters().bytes_in_use == 4 * kMib);
+    }
+
+    // 2. A driver compile that fails is retried once. A retry that builds a
+    //    state keeps the bytes held against the ceiling: a later compile that
+    //    would cross the ceiling is refused, so the retry cannot leave the
+    //    budget undercounted.
+    {
+        ShaderHeap heap(RunCeiling());
+        const std::uint64_t bytes = 20 * kMib;
+        int compile_calls = 0;
+        int retry_calls = 0;
+        const Status retried = CompileShaderWithRetry(
+            heap, bytes,
+            [&](std::uint64_t) {
+                ++compile_calls;
+                return Status::Error(StatusCode::DeviceError,
+                                     "driver refused the plain signature");
+            },
+            [&]() {
+                ++retry_calls;
+                return true;
+            });
+        SX_REQUIRE(retried.ok());
+        SX_REQUIRE(compile_calls == 1);
+        SX_REQUIRE(retry_calls == 1);
+        const ShaderHeapCounters held = heap.Counters();
+        SX_REQUIRE(held.bytes_built == bytes);
+        SX_REQUIRE(held.bytes_freed == 0);
+        SX_REQUIRE(held.bytes_in_use == bytes);
+        SX_REQUIRE(held.peak_bytes == bytes);
+        SX_REQUIRE(held.refusals == 0);
+        SX_REQUIRE(heap.RefusalLog().empty());
+
+        // 20 MiB is the largest shader so far, so the ceiling is 32 + 2.5 MiB;
+        // 20 MiB more would cross it, and a refused compile offers no retry.
+        int refused_retry_calls = 0;
+        const Status refused = CompileShaderWithRetry(
+            heap, 20 * kMib, [&](std::uint64_t) { return Status::Ok(); },
+            [&]() {
+                ++refused_retry_calls;
+                return true;
+            });
+        SX_REQUIRE(!refused.ok());
+        SX_REQUIRE(refused.code == StatusCode::ShaderError);
+        SX_REQUIRE(refused.message.find(kShaderHeapRefusalName) == 0);
+        SX_REQUIRE(refused_retry_calls == 0);
+        SX_REQUIRE(heap.Counters().refusals == 1);
+    }
+
+    // 3. A retry that builds nothing either gives the reservation back and
+    //    leaves the driver's own failure as the answer, not a refusal.
+    {
+        ShaderHeap heap(RunCeiling());
+        const std::uint64_t bytes = 6 * kMib;
+        int compile_calls = 0;
+        int retry_calls = 0;
+        const Status failed = CompileShaderWithRetry(
+            heap, bytes,
+            [&](std::uint64_t) {
+                ++compile_calls;
+                return Status::Error(StatusCode::DeviceError, "driver failure");
+            },
+            [&]() {
+                ++retry_calls;
+                return false;
+            });
+        SX_REQUIRE(!failed.ok());
+        SX_REQUIRE(failed.code == StatusCode::DeviceError);
+        SX_REQUIRE(failed.message == "driver failure");
+        SX_REQUIRE(compile_calls == 1);
+        SX_REQUIRE(retry_calls == 1);
+        const ShaderHeapCounters refunded = heap.Counters();
+        SX_REQUIRE(refunded.bytes_in_use == 0);
+        SX_REQUIRE(refunded.bytes_freed == bytes);
+        SX_REQUIRE(refunded.refusals == 0);
+        SX_REQUIRE(heap.RefusalLog().empty());
+    }
+
+    // 4. A ceiling refusal never reaches the driver compile or the retry, so
+    //    no second attempt can build a state the ceiling did not admit.
+    {
+        ShaderHeap heap(RunCeiling());
+        int compile_calls = 0;
+        int retry_calls = 0;
+        const Status refused = CompileShaderWithRetry(
+            heap, 40 * kMib,
+            [&](std::uint64_t) {
+                ++compile_calls;
+                return Status::Ok();
+            },
+            [&]() {
+                ++retry_calls;
+                return true;
+            });
+        SX_REQUIRE(!refused.ok());
+        SX_REQUIRE(refused.code == StatusCode::ShaderError);
+        SX_REQUIRE(refused.message.find(kShaderHeapRefusalName) == 0);
+        SX_REQUIRE(compile_calls == 0);
+        SX_REQUIRE(retry_calls == 0);
+        SX_REQUIRE(heap.Counters().bytes_in_use == 0);
+        SX_REQUIRE(heap.Counters().refusals == 1);
+        std::cout << "[test_shader_heap] twin retry: refused before driver and retry, line="
+                  << refused.message << "\n";
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -414,6 +544,7 @@ int main() {
     TheSwitchIsOffByDefault();
     PublishedSwitchIsTheOneTheShimReads();
     GraphicsPipelineBytesAreHeldThenGivenBack();
+    TwinRetryFollowsTheGraphicsOrder();
     std::cout << "[test_shader_heap] all checks passed\n";
     return 0;
 }
