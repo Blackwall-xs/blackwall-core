@@ -9406,8 +9406,13 @@ Status LiftRdna2ToDxil(
                             }
                         }
                     } else if (flat->dst.has_value()) {
-                        record_binding(4u, 11u, kGlobalSlot);  // SRV
-                        const dxil::V h = make_handle(cur, 0, kGlobalSlot, nullptr, nullptr);
+                        // The console's global memory is one raw buffer at
+                        // register 0 of the UAV class, the same resource the
+                        // global stores and atomics write: a load through the
+                        // read-only view would miss a store or atomic the
+                        // same program made (issue #572).
+                        record_binding(7u, 11u, kGlobalSlot);  // UAV
+                        const dxil::V h = make_handle(cur, 1, kGlobalSlot, nullptr, nullptr);
                         const dxil::V at = address();
                         uint32_t count = 1;
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;

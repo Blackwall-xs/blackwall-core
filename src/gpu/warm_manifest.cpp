@@ -693,6 +693,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_RESERVED_CORES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RESIDENCY_HEARTBEAT_MS", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #578: the residency priority policy assigns and demotes host
+        // resource priorities; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_RESIDENCY_PRIORITY_POLICY", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_ROOT_BINDING_PROMOTION", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_RT_DUMP", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #751: the unbuilt-structure policy drops unbuilt ray work and
