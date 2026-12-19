@@ -17,11 +17,15 @@
 #if defined(_WIN32)
 #include <io.h>
 #include <process.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
 
+#include "blackwall/core/config.h"
 #include "blackwall/gdk/xgameruntime_abi.h"
+#include "blackwall/runtime/emulator.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #define CHECK(cond)                                                            \
   do {                                                                         \
@@ -1248,32 +1252,153 @@ int main() {
 
     // Mount, the three mount shapes and the mount path (slots 24 to 28, 32),
     // then the write stats (slot 33).
-    uint64_t mount = 0;
-    CHECK(TableSlot<FnMount>(earlier, 24)(earlier, package_id, &mount) == XGR_S_OK &&
-          mount != 0ull);
-    size_t path_size = 0;
-    CHECK(TableSlot<FnPathSize>(earlier, 28)(earlier, mount, &path_size) == XGR_S_OK &&
-          path_size > 1u);
-    std::string mount_path(path_size, '\0');
-    size_t path_used = 0;
-    CHECK(TableSlot<FnPath>(earlier, 32)(earlier, mount, mount_path.size(), mount_path.data(),
-                                         &path_used) == XGR_S_OK);
-    CHECK(path_used == path_size && mount_path.back() == '\0');
-    char short_path[2] = {};
-    CHECK(TableSlot<FnPath>(earlier, 32)(earlier, mount, sizeof(short_path), short_path, nullptr) ==
-          kTooSmall);
-    CHECK(TableSlot<FnCloseMount>(earlier, 27)(earlier, mount));
-    CHECK(!TableSlot<FnCloseMount>(earlier, 27)(earlier, mount));
-    CHECK(TableSlot<FnPathSize>(earlier, 28)(earlier, mount, &path_size) == XGR_E_HANDLE);
+    auto get_env = [](const char *name) -> std::string {
+      const char *value = std::getenv(name);
+      return value != nullptr ? value : "";
+    };
+    auto set_env = [](const char *name, const std::string &value) {
+#if defined(_WIN32)
+      _putenv_s(name, value.c_str());
+#else
+      if (value.empty()) {
+        unsetenv(name);
+      } else {
+        setenv(name, value.c_str(), 1);
+      }
+#endif
+    };
+    const std::string saved_package_root = get_env("BLACKWALL_PACKAGE_ROOT");
+    const std::string saved_package_drive = get_env("BLACKWALL_PACKAGE_DRIVE");
+    auto read_mount_path = [&](void *table, int size_slot, int path_slot, uint64_t handle,
+                               std::string *out) -> bool {
+      size_t needed = 0;
+      if (TableSlot<FnPathSize>(table, size_slot)(table, handle, &needed) != XGR_S_OK ||
+          needed < 2u) {
+        return false;
+      }
+      std::string buffer(needed, '\0');
+      size_t used = 0;
+      if (TableSlot<FnPath>(table, path_slot)(table, handle, buffer.size(), buffer.data(),
+                                               &used) != XGR_S_OK) {
+        return false;
+      }
+      if (used != needed || buffer.back() != '\0') {
+        return false;
+      }
+      buffer.pop_back();
+      *out = buffer;
+      return true;
+    };
 
+    // Issue #745: the running package mounts at the mapped content root: the
+    // published package root when no drive was published, the published drive
+    // letter's root when one was. Both XPackage tables answer the same path
+    // through PackageMount and PackageGetMountPath, GetMountPathSize is the
+    // path length plus one, and a short buffer is refused.
+    constexpr XGameResult kMountNotInstalled = static_cast<XGameResult>(0x89245208u);
+    const char *unknown_package = "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe";
+    const std::string expected_root = "Z:/blackwall_package_content";
+    uint64_t mount = 0;
+    for (int table_index = 0; table_index < 2; ++table_index) {
+      void *table = table_index == 0 ? earlier : latest;
+      const int mount_slot = table_index == 0 ? 24 : 23;
+      const int close_slot = table_index == 0 ? 27 : 26;
+      const int size_slot = table_index == 0 ? 28 : 27;
+      const int path_slot = table_index == 0 ? 32 : 31;
+      set_env("BLACKWALL_PACKAGE_DRIVE", "");
+      set_env("BLACKWALL_PACKAGE_ROOT", "Z:/blackwall_package_content/");
+      uint64_t handle = 0;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, package_id, &handle) == XGR_S_OK &&
+            handle != 0ull);
+      std::string path;
+      CHECK(read_mount_path(table, size_slot, path_slot, handle, &path));
+      CHECK(path == expected_root);
+      size_t needed = 0;
+      CHECK(TableSlot<FnPathSize>(table, size_slot)(table, handle, &needed) == XGR_S_OK);
+      CHECK(needed == expected_root.size() + 1u);
+      char short_path[2] = {};
+      CHECK(TableSlot<FnPath>(table, path_slot)(table, handle, sizeof(short_path), short_path,
+                                               nullptr) == kTooSmall);
+
+      // The mapped drive letter wins over the package root, and a lower-case
+      // letter with a colon is accepted the way the boot publishes it.
+      set_env("BLACKWALL_PACKAGE_DRIVE", "q:");
+      uint64_t drive_handle = 0;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, package_id, &drive_handle) ==
+            XGR_S_OK && drive_handle != 0ull);
+      std::string drive_path;
+      CHECK(read_mount_path(table, size_slot, path_slot, drive_handle, &drive_path));
+      CHECK(drive_path == "Q:\\");
+      CHECK(TableSlot<FnPathSize>(table, size_slot)(table, drive_handle, &needed) == XGR_S_OK);
+      CHECK(needed == drive_path.size() + 1u);
+      CHECK(TableSlot<FnCloseMount>(table, close_slot)(table, drive_handle));
+
+      // With neither published, a call outside a boot, the synthetic
+      // packages/<identifier> directory stands in.
+      set_env("BLACKWALL_PACKAGE_DRIVE", "");
+      set_env("BLACKWALL_PACKAGE_ROOT", "");
+      uint64_t fallback_handle = 0;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, package_id, &fallback_handle) ==
+            XGR_S_OK && fallback_handle != 0ull);
+      std::string fallback_path;
+      CHECK(read_mount_path(table, size_slot, path_slot, fallback_handle, &fallback_path));
+      CHECK(fallback_path.find("packages") != std::string::npos);
+      const size_t id_length = std::strlen(package_id);
+      CHECK(fallback_path.size() > id_length &&
+            fallback_path.compare(fallback_path.size() - id_length, id_length, package_id) == 0);
+      CHECK(TableSlot<FnCloseMount>(table, close_slot)(table, fallback_handle));
+
+      CHECK(TableSlot<FnCloseMount>(table, close_slot)(table, handle));
+      CHECK(!TableSlot<FnCloseMount>(table, close_slot)(table, handle));
+      CHECK(TableSlot<FnPathSize>(table, size_slot)(table, handle, &needed) == XGR_E_HANDLE);
+
+      // An unknown identifier is refused with the documented not-installed
+      // code and hands back no mount handle; a null identifier is invalid
+      // arguments. Enumeration still reports no packages at all, the running
+      // main package included.
+      uint64_t missing_mount = 7ull;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, unknown_package, &missing_mount) ==
+            kMountNotInstalled);
+      CHECK(missing_mount == 0ull);
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, nullptr, &missing_mount) ==
+            XGR_E_INVALIDARG);
+    }
+
+    set_env("BLACKWALL_PACKAGE_DRIVE", "");
+    set_env("BLACKWALL_PACKAGE_ROOT", "Z:/blackwall_package_content/");
     XAsyncBlock mount_async{};
     uint64_t async_mount = 0;
     CHECK(TableSlot<FnMountAsync>(earlier, 25)(earlier, package_id, &mount_async) == XGR_S_OK);
     CHECK(XAsyncGetStatus(&mount_async, true) == XGR_S_OK);
     CHECK(TableSlot<FnMountResult>(earlier, 26)(earlier, &mount_async, &async_mount) == XGR_S_OK);
     CHECK(async_mount != 0ull);
+    std::string async_path;
+    CHECK(read_mount_path(earlier, 28, 32, async_mount, &async_path));
+    CHECK(async_path == expected_root);
     CHECK(TableSlot<FnCloseMount>(earlier, 27)(earlier, async_mount));
+
+    XAsyncBlock missing_async{};
+    uint64_t missing_async_mount = 7ull;
+    CHECK(TableSlot<FnMountAsync>(earlier, 25)(earlier, unknown_package, &missing_async) ==
+          XGR_S_OK);
+    CHECK(XAsyncGetStatus(&missing_async, true) == kMountNotInstalled);
+    CHECK(TableSlot<FnMountResult>(earlier, 26)(earlier, &missing_async, &missing_async_mount) ==
+          kMountNotInstalled);
+    CHECK(missing_async_mount == 0ull);
     CHECK(TableSlot<FnMount>(earlier, 24)(earlier, nullptr, &mount) == XGR_E_INVALIDARG);
+
+    // The content-root resolver: drive root from a published letter, package
+    // root with a trailing separator trimmed, drive letter wins, empty when
+    // neither was published.
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("Q", "Z:/pkg") == "Q:\\");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("g:", "Z:/pkg") == "G:\\");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("", "Z:/pkg/") == "Z:/pkg");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("", "C:\\") == "C:\\");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("", "").empty());
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("not-a-letter", "Z:/pkg") == "Z:/pkg");
+
+    set_env("BLACKWALL_PACKAGE_ROOT", saved_package_root);
+    set_env("BLACKWALL_PACKAGE_DRIVE", saved_package_drive);
 
     XPackageWriteStats write_stats{};
     write_stats.bytesWritten = 7ull;
@@ -1472,6 +1597,80 @@ int main() {
     const uint32_t latest_refs = TableSlot<FnAddRef>(latest, 1)(latest);
     CHECK(TableSlot<FnRelease>(latest, 2)(latest) == latest_refs - 1u);
   }
+
+#if defined(_WIN32)
+  // Issue #745: a synthetic boot whose preferred package drive letter is
+  // occupied (C: is always present on the host) falls back to another letter,
+  // publishes the chosen letter in BLACKWALL_PACKAGE_DRIVE, and the shim
+  // answers that letter's drive root for the running package.
+  {
+    auto get_env = [](const char *name) -> std::string {
+      const char *value = std::getenv(name);
+      return value != nullptr ? value : "";
+    };
+    auto set_env = [](const char *name, const std::string &value) {
+      _putenv_s(name, value.c_str());
+    };
+    const std::string saved_root = get_env("BLACKWALL_PACKAGE_ROOT");
+    const std::string saved_drive = get_env("BLACKWALL_PACKAGE_DRIVE");
+    char saved_cwd[MAX_PATH] = {};
+    const DWORD saved_cwd_len = GetCurrentDirectoryA(MAX_PATH, saved_cwd);
+    const std::filesystem::path package_dir =
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "packages" / "default_boot_probe";
+    CHECK(std::filesystem::exists(package_dir / "MicrosoftGame.Config"));
+    blackwall::EmulatorConfig config;
+    config.package_drive = 'C';  // occupied by the host system volume
+    blackwall::Emulator emulator(config);
+    const blackwall::Status boot_status = emulator.BootPackage(package_dir.string());
+    const blackwall::PackageDriveBootRecord record = emulator.LastBootPackageDrive();
+    if (saved_cwd_len > 0 && saved_cwd_len < MAX_PATH) {
+      SetCurrentDirectoryA(saved_cwd);
+    }
+    CHECK(boot_status.ok());
+    CHECK(record.mapped);
+    CHECK(record.collision);
+    CHECK(record.requested == 'C');
+    CHECK(record.chosen != 0 && record.chosen != 'C');
+    CHECK(record.published == record.chosen);
+
+    set_env("BLACKWALL_PACKAGE_DRIVE", std::string(1, record.published));
+    struct BootGuid {
+      uint32_t d1;
+      uint16_t d2;
+      uint16_t d3;
+      uint8_t d4[8];
+    };
+    constexpr BootGuid kApiPackage = {
+        0xAF406016u, 0xE850u, 0x4AA8u, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E}};
+    constexpr BootGuid kIidPackageLater = {
+        0xF92D8712u, 0x2B27u, 0x4D8Au, {0xBF, 0x01, 0x11, 0xA6, 0xF8, 0xE3, 0xEB, 0x42}};
+    void *table = nullptr;
+    CHECK(QueryApiImpl(&kApiPackage, &kIidPackageLater, &table) == XGR_S_OK && table != nullptr);
+    using FnMount = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint64_t *);
+    using FnCloseMount = bool(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t);
+    using FnPathSize = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t *);
+    using FnPath = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t, char *,
+                                                         size_t *);
+    const char kCurrentId[] = "Blackwall.Title_1.0.0.0_x64__8wekyb3d8bbwe";
+    const std::string expected = std::string(1, record.chosen) + ":\\";
+    uint64_t handle = 0;
+    CHECK(TableSlot<FnMount>(table, 23)(table, kCurrentId, &handle) == XGR_S_OK &&
+          handle != 0ull);
+    size_t size = 0;
+    CHECK(TableSlot<FnPathSize>(table, 27)(table, handle, &size) == XGR_S_OK);
+    CHECK(size == expected.size() + 1u);
+    std::string path(size, '\0');
+    size_t used = 0;
+    CHECK(TableSlot<FnPath>(table, 31)(table, handle, path.size(), path.data(), &used) ==
+          XGR_S_OK);
+    CHECK(used == size);
+    path.pop_back();
+    CHECK(path == expected);
+    CHECK(TableSlot<FnCloseMount>(table, 26)(table, handle));
+    set_env("BLACKWALL_PACKAGE_ROOT", saved_root);
+    set_env("BLACKWALL_PACKAGE_DRIVE", saved_drive);
+  }
+#endif
 
   // Cleanup
   XUserCloseHandle(user);

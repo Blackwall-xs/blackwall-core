@@ -347,6 +347,76 @@ void MixIntoWithMatrix(float* dst, uint32_t dst_ch, const float* src, uint32_t s
     }
 }
 
+// ---- PCM buffer conversion ---------------------------------------------------
+
+// PCM container widths the buffer submit path converts. 8-bit PCM is unsigned
+// with a 128 midpoint; 16, 24 and 32-bit PCM are signed little-endian two's
+// complement. Any other container width is refused when the voice is created.
+constexpr uint16_t kPcm8Bit = 8;
+constexpr uint16_t kPcm16Bit = 16;
+constexpr uint16_t kPcm24Bit = 24;
+constexpr uint16_t kPcm32Bit = 32;
+
+bool IsSupportedPcmWidth(uint16_t bits) {
+    return bits == kPcm8Bit || bits == kPcm16Bit || bits == kPcm24Bit || bits == kPcm32Bit;
+}
+
+// Normalises one PCM sample to the float range [-1, 1). The 24-bit sample is
+// read byte by byte so the read does not depend on host alignment.
+float ReadPcmSample(const uint8_t* data, uint16_t bits) {
+    switch (bits) {
+        case kPcm8Bit:
+            return (static_cast<int32_t>(data[0]) - 128) / 128.0f;
+        case kPcm16Bit: {
+            int16_t s = 0;
+            std::memcpy(&s, data, sizeof(s));
+            return static_cast<float>(s) / 32768.0f;
+        }
+        case kPcm24Bit: {
+            int32_t s = static_cast<int32_t>(data[0]) | (static_cast<int32_t>(data[1]) << 8) |
+                        (static_cast<int32_t>(data[2]) << 16);
+            if ((s & 0x00800000) != 0) s |= static_cast<int32_t>(0xFF000000u);
+            return static_cast<float>(s) / 8388608.0f;
+        }
+        case kPcm32Bit: {
+            int32_t s = 0;
+            std::memcpy(&s, data, sizeof(s));
+            return static_cast<float>(s) / 2147483648.0f;
+        }
+        default:
+            return 0.0f;
+    }
+}
+
+// Converts a PCM buffer into the float queue. BlockAlign is the byte stride of
+// one frame, so frame `f` starts at `f * BlockAlign` and its channel samples
+// sit at `channel * (BitsPerSample / 8)` inside the frame. A buffer whose byte
+// count is not a whole number of frames keeps the whole frames only.
+int32_t ConvertPcmBuffer(const XAUDIO2_WAVE_FORMAT& format,
+                         const XAUDIO2_BUFFER* buffer,
+                         QueuedAudioBuffer& out) {
+    if (!IsSupportedPcmWidth(format.BitsPerSample)) return kE_NOTIMPL;
+    const uint32_t channels = format.Channels;
+    if (channels == 0) return kE_INVALIDARG;
+    const uint32_t sample_bytes = format.BitsPerSample / 8u;
+    const uint32_t tight_align = channels * sample_bytes;
+    const uint32_t block_align = format.BlockAlign == 0 ? tight_align : format.BlockAlign;
+    if (block_align < tight_align) return kE_INVALIDARG;
+
+    out.channels = channels;
+    out.frame_count = buffer->AudioBytes / block_align;
+    out.samples.resize(static_cast<size_t>(out.frame_count) * channels);
+    const uint8_t* data = buffer->AudioData;
+    for (uint32_t f = 0; f < out.frame_count; ++f) {
+        const uint8_t* frame = data + static_cast<size_t>(f) * block_align;
+        for (uint32_t c = 0; c < channels; ++c) {
+            out.samples[static_cast<size_t>(f) * channels + c] =
+                ReadPcmSample(frame + static_cast<size_t>(c) * sample_bytes, format.BitsPerSample);
+        }
+    }
+    return kS_OK;
+}
+
 }  // namespace
 
 extern "C" {
@@ -535,8 +605,8 @@ FormatRead ReadWaveFormat(const XAUDIO2_WAVE_FORMAT* format, XAUDIO2_WAVE_FORMAT
         return FormatRead::kUnresolvable;
     }
     // An IEEE float sample is 32 bits wide. PCM keeps its container width:
-    // the existing per-tag path accepts the voice and plays the 16-bit form,
-    // like the non-extensible PCM voice it resolves to.
+    // the per-tag path plays 8, 16, 24 and 32-bit containers, and any other
+    // PCM container width is refused at voice creation with E_NOTIMPL.
     if (resolved_tag == BLACKWALL_WAVE_FORMAT_IEEE_FLOAT && ext->BitsPerSample != 32) {
         return FormatRead::kMalformed;
     }
@@ -567,6 +637,20 @@ int32_t XAudio2CreateSourceVoice(
         resolved.FormatTag != BLACKWALL_WAVE_FORMAT_IEEE_FLOAT &&
         resolved.FormatTag != BLACKWALL_WAVE_FORMAT_XMA2) {
         return kE_NOTIMPL;
+    }
+    if (resolved.FormatTag == BLACKWALL_WAVE_FORMAT_PCM) {
+        // A PCM container width the submit path does not convert is refused
+        // here with E_NOTIMPL, so a created voice can always play its width.
+        if (!IsSupportedPcmWidth(resolved.BitsPerSample)) return kE_NOTIMPL;
+        const uint32_t tight_align =
+            static_cast<uint32_t>(resolved.Channels) * (resolved.BitsPerSample / 8u);
+        if (tight_align > 0xFFFFu) return kE_INVALIDARG;
+        if (resolved.BlockAlign == 0) {
+            resolved.BlockAlign = static_cast<uint16_t>(tight_align);
+        } else if (resolved.BlockAlign < tight_align) {
+            // A block align below one packed frame cannot hold its channels.
+            return kE_INVALIDARG;
+        }
     }
 
     std::lock_guard<std::mutex> lk(State().mu);
@@ -648,14 +732,9 @@ int32_t XAudio2VoiceSubmitSourceBuffer(uint64_t voice, const XAUDIO2_BUFFER* buf
         qbuf.frame_count = sample_count / v.format.Channels;
         qbuf.samples.resize(qbuf.frame_count * v.format.Channels);
         std::memcpy(qbuf.samples.data(), buffer->AudioData, qbuf.samples.size() * sizeof(float));
-    } else if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_PCM && v.format.BitsPerSample == 16) {
-        const uint32_t sample_count = buffer->AudioBytes / sizeof(int16_t);
-        qbuf.frame_count = sample_count / v.format.Channels;
-        qbuf.samples.resize(qbuf.frame_count * v.format.Channels);
-        const int16_t* pcm16 = reinterpret_cast<const int16_t*>(buffer->AudioData);
-        for (size_t i = 0; i < qbuf.samples.size(); ++i) {
-            qbuf.samples[i] = static_cast<float>(pcm16[i]) / 32768.0f;
-        }
+    } else if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_PCM) {
+        const int32_t hr = ConvertPcmBuffer(v.format, buffer, qbuf);
+        if (hr < 0) return hr;
     } else if (v.format.FormatTag == BLACKWALL_WAVE_FORMAT_XMA2) {
         uint16_t decoded_ch = 0;
         int32_t hr = DecodeXma2Internal(
