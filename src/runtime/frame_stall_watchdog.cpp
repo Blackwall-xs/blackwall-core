@@ -17,6 +17,7 @@
 
 #include "blackwall/runtime/av_trace.h"
 #include "blackwall/runtime/thread_dump.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -582,6 +583,10 @@ FrameStallWatchdog::Step FrameStallWatchdog::Poll() {
 }
 
 void FrameStallDefaultExit(int code) {
+    // The stall exit kills this process without running the scope guard, the
+    // atexit handler or the exception filter, so release the package drive
+    // mapping here before the process disappears.
+    vfs::UnmapPackageDrive();
 #if defined(_WIN32)
     // TerminateProcess, not ExitProcess: a stall exits while the guest and its
     // threads are still live, and a DLL detach handler that faults during
