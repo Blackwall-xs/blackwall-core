@@ -5,7 +5,23 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 #include <numeric>
+#include <string>
+#include <utility>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace blackwall {
 
@@ -334,6 +350,447 @@ std::vector<RtTriangle> BuildDefaultRtTestScene() {
     tris.push_back({b2, b3, apex, {0.85f, 0.25f, 0.85f}, 0.30f});
     tris.push_back({b3, b0, apex, {0.95f, 0.42f, 0.18f}, 0.30f});
     return tris;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #751 - the ray tracing unbuilt-structure policy
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The build generation record holds this many structure addresses. A table
+// that fills evicts its oldest build generation for the new address: an
+// evicted structure reads as unbuilt, the direction the policy treats as
+// unsafe (it drops rather than forwarding).
+constexpr size_t kRtRecordSlots = 1024;
+constexpr size_t kRtRecordMask = kRtRecordSlots - 1;
+constexpr uint64_t kRtRecordEmpty = 0;                // a slot nothing has used
+constexpr uint64_t kRtRecordTombstone = ~uint64_t{0}; // a slot a forget emptied
+
+struct RtRecordSlot {
+    uint64_t address = 0;
+    uint64_t build_frame = 0;
+    uint32_t generation = 0;
+    uint32_t reserved = 0;
+};
+
+struct RtRecordData {
+    uint64_t frame = 0;
+    uint64_t builds_seen = 0;
+    uint64_t drops = 0;
+    uint64_t clears = 0;
+    uint64_t first_drop_logged = 0;
+    uint64_t evictions = 0;
+    RtRecordSlot slots[kRtRecordSlots];
+};
+
+size_t RtRecordSlotFor(uint64_t address) noexcept {
+    uint64_t mixed = address + 0x9E3779B97F4A7C15ull;
+    mixed = (mixed ^ (mixed >> 30)) * 0xBF58476D1CE4E5B9ull;
+    mixed = (mixed ^ (mixed >> 27)) * 0x94D049BB133111EBull;
+    mixed ^= mixed >> 31;
+    return static_cast<size_t>(mixed) & kRtRecordMask;
+}
+
+bool IsRecordableRtAddress(uint64_t address) noexcept {
+    return address != kRtRecordEmpty && address != kRtRecordTombstone;
+}
+
+#if defined(_WIN32)
+
+// One page mapped by every module of the process, holding the build
+// generation record. blackwall_core is a static library linked into the shim
+// DLLs, so a module-local table would hide the builder shim's builds from the
+// ray entry points. The name carries the process id, so the page belongs to
+// this process alone.
+struct RtRecordSharedPage {
+    volatile LONG lock;
+    RtRecordData data;
+};
+
+RtRecordSharedPage* SharedRecordPage() noexcept {
+    static RtRecordSharedPage* page = []() -> RtRecordSharedPage* {
+        const std::wstring name = std::wstring(L"Local\\BlackwallRtBuildRecord-") +
+                                  std::to_wstring(GetCurrentProcessId());
+        RtRecordSharedPage* mapped = nullptr;
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(RtRecordSharedPage), name.c_str());
+        if (mapping != nullptr) {
+            void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0,
+                                       sizeof(RtRecordSharedPage));
+            if (view != nullptr) {
+                mapped = static_cast<RtRecordSharedPage*>(view);
+            }
+            // The handle stays open for the life of the process: the page has
+            // to outlive every other module that maps it.
+        }
+        if (mapped != nullptr) {
+            return mapped;
+        }
+        // A host that refused the mapping keeps a module-local page, so the
+        // record stays consistent inside this module.
+        static RtRecordSharedPage local{};
+        return &local;
+    }();
+    return page;
+}
+
+#else
+
+RtRecordData& ModuleRecordData() noexcept {
+    static RtRecordData data{};
+    return data;
+}
+
+std::mutex& ModuleRecordMutex() noexcept {
+    static std::mutex mutex;
+    return mutex;
+}
+
+#endif
+
+// Holds the record's lock for one operation. On Windows the lock is a spin on
+// the shared page; elsewhere a module-local mutex, since the host executable
+// carries the record alone.
+class RtRecordScope {
+public:
+    RtRecordScope() {
+#if defined(_WIN32)
+        page_ = SharedRecordPage();
+        while (InterlockedCompareExchange(&page_->lock, 1, 0) != 0) {
+            SwitchToThread();
+        }
+        data_ = &page_->data;
+#else
+        mutex_ = &ModuleRecordMutex();
+        mutex_->lock();
+        data_ = &ModuleRecordData();
+#endif
+    }
+    ~RtRecordScope() {
+#if defined(_WIN32)
+        InterlockedExchange(&page_->lock, 0);
+#else
+        mutex_->unlock();
+#endif
+    }
+    RtRecordScope(const RtRecordScope&) = delete;
+    RtRecordScope& operator=(const RtRecordScope&) = delete;
+
+    RtRecordData& data() noexcept { return *data_; }
+
+private:
+#if defined(_WIN32)
+    RtRecordSharedPage* page_ = nullptr;
+#else
+    std::mutex* mutex_ = nullptr;
+#endif
+    RtRecordData* data_ = nullptr;
+};
+
+bool LookupRecordLocked(const RtRecordData& data, uint64_t address, uint32_t* out_generation,
+                        uint32_t* out_frames_since_build) noexcept {
+    if (!IsRecordableRtAddress(address)) {
+        return false;
+    }
+    const size_t start = RtRecordSlotFor(address);
+    for (size_t n = 0; n < kRtRecordSlots; ++n) {
+        const RtRecordSlot& slot = data.slots[(start + n) & kRtRecordMask];
+        if (slot.address == kRtRecordEmpty) {
+            return false;
+        }
+        if (slot.address == address) {
+            if (out_generation != nullptr) {
+                *out_generation = slot.generation;
+            }
+            if (out_frames_since_build != nullptr) {
+                const uint64_t elapsed =
+                    data.frame >= slot.build_frame ? data.frame - slot.build_frame : 0;
+                *out_frames_since_build =
+                    elapsed > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(elapsed);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+uint32_t RecordBuildLocked(RtRecordData& data, uint64_t address) noexcept {
+    if (!IsRecordableRtAddress(address)) {
+        return 0;
+    }
+    const size_t start = RtRecordSlotFor(address);
+    size_t tombstone = kRtRecordSlots;
+    for (size_t n = 0; n < kRtRecordSlots; ++n) {
+        const size_t index = (start + n) & kRtRecordMask;
+        RtRecordSlot& slot = data.slots[index];
+        if (slot.address == address) {
+            ++slot.generation;
+            slot.build_frame = data.frame;
+            ++data.builds_seen;
+            return slot.generation;
+        }
+        if (slot.address == kRtRecordTombstone) {
+            if (tombstone == kRtRecordSlots) {
+                tombstone = index;
+            }
+            continue;
+        }
+        if (slot.address == kRtRecordEmpty) {
+            RtRecordSlot& target = tombstone == kRtRecordSlots ? slot : data.slots[tombstone];
+            target = RtRecordSlot{};
+            target.address = address;
+            target.generation = 1;
+            target.build_frame = data.frame;
+            ++data.builds_seen;
+            return 1;
+        }
+    }
+    // No free slot: the oldest build generation makes room for the new one.
+    size_t oldest = start;
+    for (size_t n = 1; n < kRtRecordSlots; ++n) {
+        const size_t index = (start + n) & kRtRecordMask;
+        if (data.slots[index].build_frame < data.slots[oldest].build_frame) {
+            oldest = index;
+        }
+    }
+    RtRecordSlot& evicted = data.slots[oldest];
+    evicted = RtRecordSlot{};
+    evicted.address = address;
+    evicted.generation = 1;
+    evicted.build_frame = data.frame;
+    ++data.evictions;
+    ++data.builds_seen;
+    return 1;
+}
+
+bool ForgetLocked(RtRecordData& data, uint64_t address) noexcept {
+    if (!IsRecordableRtAddress(address)) {
+        return false;
+    }
+    const size_t start = RtRecordSlotFor(address);
+    for (size_t n = 0; n < kRtRecordSlots; ++n) {
+        RtRecordSlot& slot = data.slots[(start + n) & kRtRecordMask];
+        if (slot.address == kRtRecordEmpty) {
+            return false;
+        }
+        if (slot.address == address) {
+            slot = RtRecordSlot{};
+            slot.address = kRtRecordTombstone;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool EqualsIgnoreCase(const char* value, const char* word) noexcept {
+    if (value == nullptr || word == nullptr) {
+        return false;
+    }
+    size_t i = 0;
+    for (; value[i] != '\0' && word[i] != '\0'; ++i) {
+        char a = value[i];
+        char b = word[i];
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        if (a != b) {
+            return false;
+        }
+    }
+    return value[i] == '\0' && word[i] == '\0';
+}
+
+std::mutex& LogSinkMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::function<void(const std::string&)>& LogSink() {
+    static std::function<void(const std::string&)> sink;
+    return sink;
+}
+
+void EmitLogLine(const std::string& line) {
+    std::function<void(const std::string&)> sink;
+    {
+        std::lock_guard<std::mutex> lock(LogSinkMutex());
+        sink = LogSink();
+    }
+    if (sink) {
+        sink(line);
+        return;
+    }
+    std::fputs(line.c_str(), stderr);
+    std::fputc('\n', stderr);
+}
+
+}  // namespace
+
+RtUnbuiltPolicyMode ResolveRtUnbuiltPolicyMode(const char* env_value) noexcept {
+    if (env_value == nullptr || env_value[0] == '\0') {
+        return RtUnbuiltPolicyMode::kForward;
+    }
+    if (EqualsIgnoreCase(env_value, "1") || EqualsIgnoreCase(env_value, "on") ||
+        EqualsIgnoreCase(env_value, "true") || EqualsIgnoreCase(env_value, "yes") ||
+        EqualsIgnoreCase(env_value, "drop")) {
+        return RtUnbuiltPolicyMode::kDrop;
+    }
+    return RtUnbuiltPolicyMode::kForward;
+}
+
+const char* RtUnbuiltPolicyModeName(RtUnbuiltPolicyMode mode) noexcept {
+    return mode == RtUnbuiltPolicyMode::kDrop ? "drop" : "forward";
+}
+
+RtUnbuiltPolicy ResolveRtUnbuiltPolicy(const char* env_value) noexcept {
+    RtUnbuiltPolicy policy;
+    policy.mode = ResolveRtUnbuiltPolicyMode(env_value);
+    policy.hold_frames = kRtUnbuiltDefaultHoldFrames;
+    if (policy.mode == RtUnbuiltPolicyMode::kDrop) {
+        policy.drop_unbuilt_builds = true;
+        policy.drop_unbuilt_dispatches = true;
+        policy.clear_written_outputs = true;
+    }
+    return policy;
+}
+
+RtUnbuiltPolicy ResolveRtUnbuiltPolicyFromEnvironment() noexcept {
+    return ResolveRtUnbuiltPolicy(std::getenv(kRtUnbuiltPolicyEnv));
+}
+
+RtAabb EmptyRtRootBounds() noexcept {
+    // The default RtAabb is the empty box: min +1e30, max -1e30 on every axis.
+    return RtAabb{};
+}
+
+RtUnbuiltDecision EvaluateRtUnbuiltStructure(const RtUnbuiltPolicy& policy, bool is_build,
+                                             uint32_t generation,
+                                             uint32_t frames_since_build) noexcept {
+    RtUnbuiltDecision decision;
+    decision.generation = generation;
+    decision.frames_since_build = generation == 0 ? 0 : frames_since_build;
+    decision.empty_root = EmptyRtRootBounds();
+    // The facts about the structure are answered with either mode; only the
+    // drop and the clear are the switch's to decide.
+    decision.unbuilt = generation == 0;
+    decision.held = !decision.unbuilt && decision.frames_since_build < policy.hold_frames;
+    if (policy.mode == RtUnbuiltPolicyMode::kDrop) {
+        const bool drop_half = is_build ? policy.drop_unbuilt_builds : policy.drop_unbuilt_dispatches;
+        decision.drop = drop_half && (decision.unbuilt || decision.held);
+        decision.clear_outputs = decision.drop && policy.clear_written_outputs;
+    }
+    return decision;
+}
+
+std::string FormatRtUnbuiltDropLine(const char* entry_point, uint64_t structure_address,
+                                    bool is_build, const RtUnbuiltPolicy& policy,
+                                    const RtUnbuiltDecision& decision,
+                                    const RtUnbuiltCounters& counters) {
+    char line[384];
+    std::snprintf(line, sizeof(line),
+                  "[Blackwall][rt-unbuilt] drop entry=%s structure=0x%llx kind=%s reason=%s "
+                  "generation=%u frames_since_build=%u policy=%s hold_frames=%u "
+                  "drops=%llu clears=%llu builds_seen=%llu",
+                  entry_point != nullptr ? entry_point : "unknown",
+                  static_cast<unsigned long long>(structure_address), is_build ? "build" : "dispatch",
+                  decision.unbuilt ? "unbuilt" : (decision.held ? "held" : "built"),
+                  decision.generation, decision.frames_since_build,
+                  RtUnbuiltPolicyModeName(policy.mode), policy.hold_frames,
+                  static_cast<unsigned long long>(counters.drops),
+                  static_cast<unsigned long long>(counters.clears),
+                  static_cast<unsigned long long>(counters.builds_seen));
+    return std::string(line);
+}
+
+uint32_t RecordRtBuildGeneration(uint64_t structure_address) noexcept {
+    RtRecordScope scope;
+    return RecordBuildLocked(scope.data(), structure_address);
+}
+
+bool ForgetRtBuildGeneration(uint64_t structure_address) noexcept {
+    RtRecordScope scope;
+    return ForgetLocked(scope.data(), structure_address);
+}
+
+uint32_t RtBuildGeneration(uint64_t structure_address) noexcept {
+    RtRecordScope scope;
+    uint32_t generation = 0;
+    LookupRecordLocked(scope.data(), structure_address, &generation, nullptr);
+    return generation;
+}
+
+uint32_t RtBuildFramesSinceBuild(uint64_t structure_address) noexcept {
+    RtRecordScope scope;
+    uint32_t frames = 0;
+    LookupRecordLocked(scope.data(), structure_address, nullptr, &frames);
+    return frames;
+}
+
+void AdvanceRtBuildFrame() noexcept {
+    RtRecordScope scope;
+    ++scope.data().frame;
+}
+
+uint64_t RtBuildFrame() noexcept {
+    RtRecordScope scope;
+    return scope.data().frame;
+}
+
+RtUnbuiltDecision ConsultRtUnbuiltPolicy(uint64_t structure_address, bool is_build,
+                                         const RtUnbuiltPolicy& policy,
+                                         const char* entry_point) {
+    RtUnbuiltDecision decision;
+    bool first_drop = false;
+    RtUnbuiltCounters counters;
+    {
+        RtRecordScope scope;
+        RtRecordData& data = scope.data();
+        uint32_t generation = 0;
+        uint32_t frames = 0;
+        if (!LookupRecordLocked(data, structure_address, &generation, &frames)) {
+            generation = 0;
+            frames = 0;
+        }
+        decision = EvaluateRtUnbuiltStructure(policy, is_build, generation, frames);
+        if (decision.drop) {
+            ++data.drops;
+            if (decision.clear_outputs) {
+                ++data.clears;
+            }
+            if (data.first_drop_logged == 0) {
+                data.first_drop_logged = 1;
+                first_drop = true;
+            }
+        }
+        counters.drops = data.drops;
+        counters.clears = data.clears;
+        counters.builds_seen = data.builds_seen;
+    }
+    if (first_drop) {
+        EmitLogLine(FormatRtUnbuiltDropLine(entry_point, structure_address, is_build, policy,
+                                            decision, counters));
+    }
+    return decision;
+}
+
+RtUnbuiltCounters RtUnbuiltPolicyCounters() noexcept {
+    RtRecordScope scope;
+    const RtRecordData& data = scope.data();
+    RtUnbuiltCounters counters;
+    counters.drops = data.drops;
+    counters.clears = data.clears;
+    counters.builds_seen = data.builds_seen;
+    return counters;
+}
+
+void ResetRtUnbuiltPolicyState() noexcept {
+    RtRecordScope scope;
+    scope.data() = RtRecordData{};
+}
+
+void SetRtUnbuiltLogSink(std::function<void(const std::string& line)> sink) {
+    std::lock_guard<std::mutex> lock(LogSinkMutex());
+    LogSink() = std::move(sink);
 }
 
 }  // namespace blackwall

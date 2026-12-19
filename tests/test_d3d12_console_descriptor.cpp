@@ -13,12 +13,14 @@
 // `src/shims/d3d12_xs_shim.cpp`, and the cases below are run against a real
 // host device (WARP when no adapter is present).
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <d3d12.h>
@@ -72,6 +74,19 @@ void BuildConsoleDescriptor(uint8_t* raw, size_t bytes, uint32_t kind,
     std::memcpy(raw + 0, &w0, 4);
     std::memcpy(raw + 8, &address, 8);
     std::memcpy(raw + 16, &size, 8);
+}
+
+// The console address-view record (issue #748): format at +0x00, dimension at
+// +0x04 (0 typed, 1 structured, 2 raw), stride at +0x08, reserved at +0x0c,
+// byte size at +0x10 and the console address at +0x28.
+void BuildAddressViewRecord(uint8_t* raw, uint32_t format, uint32_t dimension,
+                            uint32_t stride, uint64_t size, uint64_t address) {
+    std::memset(raw, 0, blackwall::gpu::kConsoleAddressViewBytes);
+    std::memcpy(raw + 0x00, &format, 4);
+    std::memcpy(raw + 0x04, &dimension, 4);
+    std::memcpy(raw + 0x08, &stride, 4);
+    std::memcpy(raw + 0x10, &size, 8);
+    std::memcpy(raw + 0x28, &address, 8);
 }
 
 ConsoleDescriptor DecodeOrDie(const uint8_t* raw, size_t bytes) {
@@ -749,6 +764,167 @@ int TestBufferSrvPlan() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #748: the console address-view planner
+// ---------------------------------------------------------------------------
+//
+// The console's address-view creation names a console address instead of a
+// resource object. `PlanConsoleAddressSrv` resolves the address against the
+// ranges the runner backs and derives the host SRV shape from the 64-byte view
+// record, with no device involved.
+int TestAddressSrvPlan() {
+    using blackwall::gpu::ConsoleAddressRange;
+    using blackwall::gpu::ConsoleAddressSrvOutcome;
+    using blackwall::gpu::HostAddressSrvPlan;
+    constexpr uint64_t kBase = 0x40000000ull;
+    constexpr uint64_t kSize = 0x10000ull;
+    const ConsoleAddressRange ranges[2] = {
+        {kBase, kSize, true},
+        {0x50000000ull, 0x4000ull, false},  // a page pool with no host resource
+    };
+    uint8_t record[blackwall::gpu::kConsoleAddressViewBytes] = {};
+
+    // Resolve: a typed buffer view over a host-backed range. The record's own
+    // format and dimension name the host SRV; the offset into the range is
+    // stated in 32-bit elements.
+    {
+        BuildAddressViewRecord(record, 42u /* DXGI_FORMAT_R32_UINT */, 0u, 0u, 1024u,
+                               kBase + 512u);
+        HostAddressSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kCreated);
+        SX_CHECK_EQ(plan.range_index, size_t{0});
+        SX_CHECK_EQ(plan.address, kBase + 512u);
+        SX_CHECK_EQ(plan.range_offset, 512ull);
+        SX_CHECK_EQ(plan.size_in_bytes, 1024ull);
+        SX_CHECK_EQ(plan.format, 42u);
+        SX_CHECK_EQ(plan.view_dimension, 0u);
+        SX_CHECK_EQ(plan.structure_stride, 0u);
+        SX_CHECK_EQ(plan.first_element, 128u);
+        SX_CHECK_EQ(plan.num_elements, 256u);
+        SX_CHECK(!plan.raw);
+    }
+
+    // Resolve: a structured buffer view keeps its stride and uses no format.
+    {
+        BuildAddressViewRecord(record, 0u, 1u, 16u, 4096u, kBase + 256u);
+        HostAddressSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kCreated);
+        SX_CHECK_EQ(plan.format, 0u);
+        SX_CHECK_EQ(plan.structure_stride, 16u);
+        SX_CHECK_EQ(plan.first_element, 16u);
+        SX_CHECK_EQ(plan.num_elements, 256u);
+    }
+
+    // Resolve: a raw buffer view is R32_TYPELESS with no stride, and a zero
+    // size covers the rest of the backing range.
+    {
+        BuildAddressViewRecord(record, 0u, 2u, 0u, 0u, kBase + 0x1000u);
+        HostAddressSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kCreated);
+        SX_CHECK(plan.raw);
+        SX_CHECK_EQ(plan.format, blackwall::gpu::kConsoleAddressSrvFormatR32Typeless);
+        SX_CHECK_EQ(plan.size_in_bytes, kSize - 0x1000u);
+        SX_CHECK_EQ(plan.first_element, 0x1000u / 4u);
+        SX_CHECK_EQ(plan.num_elements, static_cast<uint32_t>((kSize - 0x1000u) / 4u));
+    }
+
+    // A size past the range end is clamped to the range, never past it.
+    {
+        BuildAddressViewRecord(record, 42u, 0u, 0u, 0x40000ull, kBase + kSize - 64u);
+        HostAddressSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kCreated);
+        SX_CHECK_EQ(plan.size_in_bytes, 64ull);
+        SX_CHECK_EQ(plan.num_elements, 16u);
+    }
+
+    // The smallest host-backed range holding the address wins over a covering
+    // parent range; an unbacked page pool does not shadow a host-backed range.
+    {
+        const ConsoleAddressRange carved[3] = {
+            {kBase, kSize, true},
+            {kBase + 0x1000u, 0x1000u, true},
+            {kBase + 0x1000u, 0x100u, false},
+        };
+        BuildAddressViewRecord(record, 42u, 0u, 0u, 256u, kBase + 0x1100u);
+        HostAddressSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), carved, 3, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kCreated);
+        SX_CHECK_EQ(plan.range_index, size_t{1});
+        SX_CHECK_EQ(plan.range_offset, 0x100ull);
+        SX_CHECK_EQ(plan.first_element, 0x100u / 4u);
+    }
+
+    // No-resolve: an address outside every range, an address only a page pool
+    // holds, and address zero all stay unbacked instead of naming a range.
+    {
+        BuildAddressViewRecord(record, 42u, 0u, 0u, 256u, 0x70000000ull);
+        HostAddressSrvPlan plan{};
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kUnbacked);
+        SX_CHECK_EQ(plan.range_index, blackwall::gpu::kNoConsoleAddressRange);
+
+        BuildAddressViewRecord(record, 42u, 0u, 0u, 256u, 0x50000010ull);
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kUnbacked);
+
+        BuildAddressViewRecord(record, 42u, 0u, 0u, 256u, 0ull);
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        SX_CHECK(plan.outcome == ConsoleAddressSrvOutcome::kUnbacked);
+
+        HostAddressSrvPlan empty{};
+        SX_CHECK(blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), nullptr, 0, empty)
+                     .ok());
+        SX_CHECK(empty.outcome == ConsoleAddressSrvOutcome::kUnbacked);
+    }
+
+    // Refusals: a descriptor size other than the record's 64 bytes, a null
+    // record, an unknown dimension, a reserved word that is not zero, a typed
+    // view with no format and a structured stride the host cannot take.
+    {
+        HostAddressSrvPlan plan{};
+        BuildAddressViewRecord(record, 42u, 0u, 0u, 256u, kBase);
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, 0u, ranges, 2, plan).ok());
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, 32u, ranges, 2, plan).ok());
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, 65u, ranges, 2, plan).ok());
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(nullptr, sizeof(record), ranges, 2, plan)
+                     .ok());
+
+        BuildAddressViewRecord(record, 42u, 3u, 0u, 256u, kBase);
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+
+        BuildAddressViewRecord(record, 42u, 0u, 0u, 256u, kBase);
+        const uint32_t reserved = 1u;
+        std::memcpy(record + 0x0C, &reserved, 4);
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+
+        BuildAddressViewRecord(record, 0u, 0u, 0u, 256u, kBase);
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+
+        BuildAddressViewRecord(record, 0u, 1u, 0u, 256u, kBase);
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+        BuildAddressViewRecord(record, 0u, 1u, 6u, 256u, kBase);
+        SX_CHECK(!blackwall::gpu::PlanConsoleAddressSrv(record, sizeof(record), ranges, 2, plan)
+                     .ok());
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
 // F27: the COM descriptor heap proxy
 // ---------------------------------------------------------------------------
 //
@@ -1098,6 +1274,410 @@ int TestOversizedBufferSrvIsSanitized() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #748: the console address-view slot live on WARP
+// ---------------------------------------------------------------------------
+//
+// The console's address-view creation (device slot 70) is driven through the
+// guest COM device a title uses. A view record over a registered resource
+// range becomes a real host SRV and a compute shader reads the upload buffer's
+// values through it; a record over an unbacked address still writes the null
+// view and the same shader reads zeros; a destination record no live heap owns
+// writes nothing. The output is read back through the host device's own copy
+// queue, after the guest queue's fence says the dispatch finished.
+#if defined(_WIN32)
+namespace {
+
+bool NativeCopyAndRead(ID3D12Device* native_device, ID3D12Resource* src,
+                       D3D12_RESOURCE_STATES before_state, uint32_t bytes, void* out) {
+    D3D12_HEAP_PROPERTIES rb_hp{};
+    rb_hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rb_desc{};
+    rb_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rb_desc.Width = bytes;
+    rb_desc.Height = 1;
+    rb_desc.DepthOrArraySize = 1;
+    rb_desc.MipLevels = 1;
+    rb_desc.Format = DXGI_FORMAT_UNKNOWN;
+    rb_desc.SampleDesc.Count = 1;
+    rb_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* readback = nullptr;
+    if (FAILED(native_device->CreateCommittedResource(
+            &rb_hp, D3D12_HEAP_FLAG_NONE, &rb_desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(&readback))) ||
+        readback == nullptr) {
+        return false;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ID3D12CommandQueue* queue = nullptr;
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12GraphicsCommandList* list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    bool ok = false;
+    do {
+        if (FAILED(native_device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) || !queue) break;
+        if (FAILED(native_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                         IID_PPV_ARGS(&alloc))) ||
+            !alloc)
+            break;
+        if (FAILED(native_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc,
+                                                    nullptr, IID_PPV_ARGS(&list))) ||
+            !list)
+            break;
+        if (FAILED(native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+            !fence)
+            break;
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = src;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = before_state;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        list->ResourceBarrier(1, &barrier);
+        list->CopyBufferRegion(readback, 0, src, 0, bytes);
+        if (FAILED(list->Close())) break;
+        ID3D12CommandList* lists[1] = {list};
+        queue->ExecuteCommandLists(1, lists);
+        if (FAILED(queue->Signal(fence, 1))) break;
+        bool done = false;
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+            if (fence->GetCompletedValue() >= 1) {
+                done = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!done) break;
+        void* mapped = nullptr;
+        const D3D12_RANGE read_range{0, bytes};
+        if (FAILED(readback->Map(0, &read_range, &mapped)) || !mapped) break;
+        std::memcpy(out, mapped, bytes);
+        readback->Unmap(0, nullptr);
+        ok = true;
+    } while (false);
+    if (fence) fence->Release();
+    if (list) list->Release();
+    if (alloc) alloc->Release();
+    if (queue) queue->Release();
+    readback->Release();
+    return ok;
+}
+
+}  // namespace
+#endif
+
+int TestAddressSrvLiveOnWarp() {
+#if !defined(_WIN32)
+    return 0;
+#else
+    constexpr int kGuestDevCreateCommandQueue = 8;
+    constexpr int kGuestDevCreateCommandAllocator = 9;
+    constexpr int kGuestDevCreateComputePipelineState = 11;
+    constexpr int kGuestDevCreateCommandList = 12;
+    constexpr int kGuestDevCreateRootSignature = 16;
+    constexpr int kGuestDevCreateFence = 36;
+    constexpr int kQueueExecuteCommandLists = 10;
+    constexpr int kQueueSignal = 16;
+    constexpr int kAllocReset = 8;
+    constexpr int kListClose = 9;
+    constexpr int kListReset = 10;
+    constexpr int kListDispatch = 14;
+    constexpr int kListSetPipelineState = 25;
+    constexpr int kListSetDescriptorHeaps = 32;
+    constexpr int kListSetComputeRootSignature = 33;
+    constexpr int kListSetComputeRootDescriptorTable = 35;
+    constexpr int kListSetComputeRootUav = 45;
+    constexpr int kFenceGetCompletedValue = 8;
+    constexpr int kHeapSlotGetGPUStart = 10;
+    constexpr int kDeviceSlotCreateSrvAtAddressX = 70;
+    constexpr uint64_t kConsoleAddress = 0x60000000ull;
+
+    uint64_t device = 0;
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = 1;
+    params.PreferWarp = 1;
+    SX_CHECK_EQ(D3D12XboxCreateSyntheticDevice(&params, &device), 0);
+    SX_CHECK(device != 0);
+    void* native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native), 0);
+    SX_CHECK(native != nullptr);
+    auto* native_device = static_cast<ID3D12Device*>(native);
+
+    void* guest_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(device, &guest_device), 0);
+    SX_CHECK(guest_device != nullptr);
+
+    // The input the shader reads through the address view: an upload buffer
+    // whose console range is registered under a console address.
+    const uint32_t values[4] = {11u, 23u, 37u, 53u};
+    D3D12_HEAP_PROPERTIES upload_hp{};
+    upload_hp.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC upload_desc{};
+    upload_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    upload_desc.Width = 256;
+    upload_desc.Height = 1;
+    upload_desc.DepthOrArraySize = 1;
+    upload_desc.MipLevels = 1;
+    upload_desc.Format = DXGI_FORMAT_UNKNOWN;
+    upload_desc.SampleDesc.Count = 1;
+    upload_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource* input = nullptr;
+    SX_CHECK_EQ(native_device->CreateCommittedResource(
+                    &upload_hp, D3D12_HEAP_FLAG_NONE, &upload_desc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&input)),
+                S_OK);
+    uint8_t* mapped = nullptr;
+    const D3D12_RANGE no_read{0, 0};
+    SX_CHECK_EQ(input->Map(0, &no_read, reinterpret_cast<void**>(&mapped)), S_OK);
+    std::memcpy(mapped, values, sizeof(values));
+    const D3D12_RANGE wrote{0, sizeof(values)};
+    input->Unmap(0, &wrote);
+    SX_CHECK_EQ(D3D12XboxRegisterResourceRange(device, input, kConsoleAddress, upload_desc.Width),
+                0);
+
+    // Two outputs: the backed view's dispatch writes the first, the unbacked
+    // view's second dispatch writes the second (which must stay zero).
+    D3D12_HEAP_PROPERTIES default_hp{};
+    default_hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC out_desc = upload_desc;
+    out_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ID3D12Resource* output = nullptr;
+    ID3D12Resource* output_unbacked = nullptr;
+    SX_CHECK_EQ(native_device->CreateCommittedResource(
+                    &default_hp, D3D12_HEAP_FLAG_NONE, &out_desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&output)),
+                S_OK);
+    SX_CHECK_EQ(native_device->CreateCommittedResource(
+                    &default_hp, D3D12_HEAP_FLAG_NONE, &out_desc,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                    IID_PPV_ARGS(&output_unbacked)),
+                S_OK);
+    const uint64_t output_va = output->GetGPUVirtualAddress();
+    const uint64_t output_unbacked_va = output_unbacked->GetGPUVirtualAddress();
+    SX_CHECK(output_va != 0 && output_unbacked_va != 0);
+
+    // A guest COM descriptor heap below the published pool limit: its handles
+    // are the host heap's own and the guest device knows the slots.
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{};
+    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heap_desc.NumDescriptors = 4;
+    heap_desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    void* heap = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateDescriptorHeap,
+                            reinterpret_cast<uintptr_t>(&heap_desc), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&heap)),
+                0);
+    SX_CHECK(heap != nullptr);
+    const uintptr_t cpu_start = static_cast<uintptr_t>(CallComSlot(heap, kHeapSlotGetCPUStart));
+    const uintptr_t gpu_start = static_cast<uintptr_t>(CallComSlot(heap, kHeapSlotGetGPUStart));
+    const uintptr_t increment = static_cast<uintptr_t>(CallComSlot(
+        guest_device, kDeviceSlotGetDescriptorIncrement,
+        static_cast<uintptr_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)));
+    SX_CHECK(cpu_start != 0 && gpu_start != 0 && increment != 0);
+
+    // Slot 70: a backed address fills slot 0 with a real SRV, an unbacked
+    // address fills slot 1 with the null view, and a destination outside every
+    // live heap is refused without writing anywhere.
+    uint8_t record[blackwall::gpu::kConsoleAddressViewBytes] = {};
+    BuildAddressViewRecord(record, 42u /* DXGI_FORMAT_R32_UINT */, 0u, 0u, sizeof(values),
+                           kConsoleAddress);
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateSrvAtAddressX, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(record), cpu_start),
+                0);
+    BuildAddressViewRecord(record, 42u, 0u, 0u, sizeof(values), 0x70000000ull);
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateSrvAtAddressX, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(record), cpu_start + increment),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateSrvAtAddressX, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(record), uintptr_t{0x12345678u}),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotCreateSrvAtAddressX, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(record), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotGetDeviceRemovedReason),
+                static_cast<intptr_t>(0));
+
+    // A root signature of one SRV table (t0) and one root UAV (u0), built from
+    // a serialized blob through the guest device, as a title does.
+    D3D12_DESCRIPTOR_RANGE srv_range{};
+    srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    srv_range.NumDescriptors = 1;
+    srv_range.BaseShaderRegister = 0;
+    srv_range.RegisterSpace = 0;
+    srv_range.OffsetInDescriptorsFromTableStart = 0;
+    D3D12_ROOT_PARAMETER root_params[2]{};
+    root_params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    root_params[0].DescriptorTable.NumDescriptorRanges = 1;
+    root_params[0].DescriptorTable.pDescriptorRanges = &srv_range;
+    root_params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    root_params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    root_params[1].Descriptor.ShaderRegister = 0;
+    root_params[1].Descriptor.RegisterSpace = 0;
+    root_params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rs_desc{};
+    rs_desc.NumParameters = 2;
+    rs_desc.pParameters = root_params;
+    rs_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    void* blob = nullptr;
+    void* err = nullptr;
+    SX_CHECK(D3D12XsSerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob,
+                                           &err) >= 0);
+    SX_CHECK(blob != nullptr);
+    auto* blob_obj = static_cast<ID3DBlob*>(blob);
+    void* root_sig = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateRootSignature, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(blob_obj->GetBufferPointer()),
+                            static_cast<uintptr_t>(blob_obj->GetBufferSize()), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&root_sig)),
+                0);
+    blob_obj->Release();
+    if (err) static_cast<ID3DBlob*>(err)->Release();
+    SX_CHECK(root_sig != nullptr);
+
+    const std::string cs_src = R"(
+        Buffer<uint> Data : register(t0);
+        RWByteAddressBuffer Out : register(u0);
+        [numthreads(4, 1, 1)]
+        void main(uint3 tid : SV_DispatchThreadID) {
+            uint v = Data[tid.x];
+            Out.Store(tid.x * 4u, v);
+        }
+    )";
+    std::vector<uint8_t> cs_dxbc;
+    SX_CHECK(blackwall::CompileHlslToDxbc(cs_src, "main", "cs_5_1", cs_dxbc).ok());
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
+    pso_desc.pRootSignature = static_cast<ID3D12RootSignature*>(root_sig);
+    pso_desc.CS.pShaderBytecode = cs_dxbc.data();
+    pso_desc.CS.BytecodeLength = cs_dxbc.size();
+    void* pso = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateComputePipelineState,
+                            reinterpret_cast<uintptr_t>(&pso_desc), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&pso)),
+                0);
+    SX_CHECK(pso != nullptr);
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    void* queue = nullptr;
+    void* allocator = nullptr;
+    void* list = nullptr;
+    void* fence = nullptr;
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateCommandQueue,
+                            reinterpret_cast<uintptr_t>(&qd), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&queue)),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateCommandAllocator,
+                            static_cast<uintptr_t>(D3D12_COMMAND_LIST_TYPE_DIRECT), uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&allocator)),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateCommandList, uintptr_t{0},
+                            static_cast<uintptr_t>(D3D12_COMMAND_LIST_TYPE_DIRECT),
+                            reinterpret_cast<uintptr_t>(allocator), uintptr_t{0}, uintptr_t{0},
+                            reinterpret_cast<uintptr_t>(&list)),
+                0);
+    SX_CHECK_EQ(CallComSlot(guest_device, kGuestDevCreateFence, uintptr_t{0}, uintptr_t{0},
+                            uintptr_t{0}, reinterpret_cast<uintptr_t>(&fence)),
+                0);
+    SX_CHECK(queue != nullptr && allocator != nullptr && list != nullptr && fence != nullptr);
+
+    const auto wait_fence = [&](uint64_t value) {
+        const auto start = std::chrono::steady_clock::now();
+        while (std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+            if (CallComSlot(fence, kFenceGetCompletedValue) >= static_cast<intptr_t>(value))
+                return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    // Backed address: dispatch reading slot 0 and writing the first output.
+    SX_CHECK_EQ(CallComSlot(list, kListSetDescriptorHeaps, uintptr_t{1},
+                            reinterpret_cast<uintptr_t>(&heap), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetComputeRootSignature,
+                            reinterpret_cast<uintptr_t>(root_sig), uintptr_t{0}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetPipelineState, reinterpret_cast<uintptr_t>(pso)), 0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetComputeRootDescriptorTable, uintptr_t{0},
+                            static_cast<uintptr_t>(gpu_start), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetComputeRootUav, uintptr_t{1},
+                            static_cast<uintptr_t>(output_va), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListDispatch, uintptr_t{1}, uintptr_t{1}, uintptr_t{1}), 0);
+    SX_CHECK_EQ(CallComSlot(list, kListClose), 0);
+    void* lists[1] = {list};
+    SX_CHECK_EQ(CallComSlot(queue, kQueueExecuteCommandLists, uintptr_t{1},
+                            reinterpret_cast<uintptr_t>(lists), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(queue, kQueueSignal, reinterpret_cast<uintptr_t>(fence), uintptr_t{1},
+                            uintptr_t{0}),
+                0);
+    SX_CHECK(wait_fence(1));
+    uint32_t got[4] = {};
+    SX_CHECK(NativeCopyAndRead(native_device, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               sizeof(got), got));
+    for (uint32_t i = 0; i < 4u; ++i) {
+        SX_CHECK_EQ(got[i], values[i]);
+    }
+
+    // Unbacked address: the same shader through slot 1 reads zeros.
+    SX_CHECK_EQ(CallComSlot(allocator, kAllocReset, uintptr_t{0}, uintptr_t{0}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListReset, reinterpret_cast<uintptr_t>(allocator),
+                            uintptr_t{0}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetDescriptorHeaps, uintptr_t{1},
+                            reinterpret_cast<uintptr_t>(&heap), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetComputeRootSignature,
+                            reinterpret_cast<uintptr_t>(root_sig), uintptr_t{0}, uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetPipelineState, reinterpret_cast<uintptr_t>(pso)), 0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetComputeRootDescriptorTable, uintptr_t{0},
+                            static_cast<uintptr_t>(gpu_start + increment), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListSetComputeRootUav, uintptr_t{1},
+                            static_cast<uintptr_t>(output_unbacked_va), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(list, kListDispatch, uintptr_t{1}, uintptr_t{1}, uintptr_t{1}), 0);
+    SX_CHECK_EQ(CallComSlot(list, kListClose), 0);
+    SX_CHECK_EQ(CallComSlot(queue, kQueueExecuteCommandLists, uintptr_t{1},
+                            reinterpret_cast<uintptr_t>(lists), uintptr_t{0}),
+                0);
+    SX_CHECK_EQ(CallComSlot(queue, kQueueSignal, reinterpret_cast<uintptr_t>(fence), uintptr_t{2},
+                            uintptr_t{0}),
+                0);
+    SX_CHECK(wait_fence(2));
+    uint32_t zeros[4] = {0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu, 0xAAAAAAAAu};
+    SX_CHECK(NativeCopyAndRead(native_device, output_unbacked,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS, sizeof(zeros), zeros));
+    for (uint32_t i = 0; i < 4u; ++i) {
+        SX_CHECK_EQ(zeros[i], 0u);
+    }
+    SX_CHECK_EQ(CallComSlot(guest_device, kDeviceSlotGetDeviceRemovedReason),
+                static_cast<intptr_t>(0));
+
+    SX_CHECK_EQ(D3D12XboxUnregisterResourceRange(device, input), 0);
+    input->Release();
+    output->Release();
+    output_unbacked->Release();
+    CallComSlot(fence, kComSlotRelease);
+    CallComSlot(pso, kComSlotRelease);
+    CallComSlot(root_sig, kComSlotRelease);
+    CallComSlot(list, kComSlotRelease);
+    CallComSlot(allocator, kComSlotRelease);
+    CallComSlot(queue, kComSlotRelease);
+    CallComSlot(heap, kComSlotRelease);
+    CallComSlot(guest_device, kComSlotRelease);
+    native_device->Release();
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+    return 0;
+#endif
+}
+
+// ---------------------------------------------------------------------------
 // Issue #583: the per-slot kind side table and the typed null bank, live on
 // WARP, with the host debug layer requested through the shim device path.
 // ---------------------------------------------------------------------------
@@ -1371,10 +1951,12 @@ int main() {
     if (TestInspectDescriptor() != 0) return 1;
     if (TestInspectSampler() != 0) return 1;
     if (TestBufferSrvPlan() != 0) return 1;
+    if (TestAddressSrvPlan() != 0) return 1;
     if (TestLiveHeapWrites() != 0) return 1;
     if (TestMirroredComDescriptorHeap() != 0) return 1;
     if (TestBulkDescriptorCopyThroughMirror() != 0) return 1;
     if (TestOversizedBufferSrvIsSanitized() != 0) return 1;
+    if (TestAddressSrvLiveOnWarp() != 0) return 1;
     if (TestTypedNullBankAndSideTable() != 0) return 1;
 
     std::cout << "[PASS] test_d3d12_console_descriptor\n";
