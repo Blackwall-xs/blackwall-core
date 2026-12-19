@@ -10,6 +10,7 @@
 #include "blackwall/gdk/xgameruntime_abi.h"
 #include "blackwall/kernel/xruntime.h"
 #include "blackwall/runtime/save_roots.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #include <array>
 #include <atomic>
@@ -891,14 +892,39 @@ std::atomic<uint64_t> g_next_package_mount{0x5041434B00000001ull};
 std::atomic<uint64_t> g_next_package_monitor{1};
 std::atomic<uint64_t> g_package_progress_tokens{0};
 
-// The directory a mount answers with: a runner-owned tree beside the working
+// The environment value a name carries, or an empty string when it is unset.
+std::string EnvironmentValue(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr ? value : "";
+}
+
+// The synthetic directory a mount falls back to when no package drive or
+// package root was published: a runner-owned tree beside the working
 // directory, named after the package. Nothing is read from it, and no retail
 // path is derived, so the answer is the same on every host.
-std::string MountPathFor(const std::string& identifier) {
+std::string SyntheticMountDirectory(const std::string& identifier) {
     std::error_code ec;
     const fs::path root = fs::path("packages") / identifier;
     const fs::path absolute = fs::absolute(root, ec);
     return (ec ? root : absolute).string();
+}
+
+// The directory a mount answers with. The running package mounts at the
+// content root the boot published: the mapped package drive's root when a
+// drive was mapped (BLACKWALL_PACKAGE_DRIVE), else the absolute package
+// folder (BLACKWALL_PACKAGE_ROOT). With neither published, a shim call
+// outside a boot, the synthetic packages/<identifier> directory stands in.
+// Any other identifier is not an installed package: OpenMount refuses it
+// with the not-installed code before this is called, and a direct call keeps
+// the synthetic directory answer.
+std::string MountPathFor(const std::string& identifier) {
+    if (IsCurrentPackage(identifier.c_str())) {
+        const std::string content_root = vfs::ResolvePackageContentRoot(
+            EnvironmentValue("BLACKWALL_PACKAGE_DRIVE"),
+            EnvironmentValue("BLACKWALL_PACKAGE_ROOT"));
+        if (!content_root.empty()) return content_root;
+    }
+    return SyntheticMountDirectory(identifier);
 }
 
 // Slot 3. The runner always acts as a packaged process: it has an installation
@@ -1122,11 +1148,14 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageInstallChunksResult(void* /*self*/, XA
 
 // Slots 23 to 27 and 31: mount. Mounting an installation that is already on
 // the disk is a lookup, so both the deprecated synchronous mount and the async
-// one return a handle the first time they are asked.
+// one return a handle the first time they are asked. The running package is
+// the only installation in the offline model: any other identifier is refused
+// with the documented not-installed code and hands back no handle.
 XGameResult OpenMount(const char* identifier, uint64_t* mount) {
     if (!mount) return XGR_E_POINTER;
     *mount = 0;
     if (!identifier || !*identifier) return XGR_E_INVALIDARG;
+    if (!IsCurrentPackage(identifier)) return XGR_E_GAMEPACKAGE_NO_PACKAGE_IDENTIFIER;
     PackageMountRecord record;
     record.identifier = identifier;
     record.path = MountPathFor(record.identifier);
@@ -1268,8 +1297,10 @@ XGameResult BLACKWALL_GDK_CALLBACK PackageGetUserLocale(void* /*self*/, size_t s
     return hr;
 }
 
-// Only the running package is installed, and it is not reported: a title
-// enumerates to find its add-on content, and there is none.
+// Decision for the offline package model: enumeration reports no packages at
+// all, the running main package included. A title enumerates to find add-on
+// content, there is none here, and a title that wants its own package reads
+// the identifier slot instead.
 XGameResult BLACKWALL_GDK_CALLBACK PackageEnumeratePackages(void* /*self*/, uint32_t kind, uint32_t scope,
                                                             void* /*context*/, void* callback) {
     if (Trace()) {
