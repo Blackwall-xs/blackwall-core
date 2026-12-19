@@ -1030,13 +1030,18 @@ int main(int argc, char** argv) {
             if (session->observed()) {
                 // Issue #744: pass the device-lost state and the fault line the
                 // boot observed into Finish, so a live record states them.
+                // Issue #837: a device loss the removal latch recorded states
+                // the device_lost class, never a clean one.
                 const blackwall::runtime::BootReport& boot_report = emu.LastBootReport();
                 std::string fault_line = boot_report.fault;
                 if (fault_line.empty() && boot_report.device_lost) {
                     fault_line = "device lost: " + boot_report.device_lost_reason;
                 }
-                session->Finish(blackwall::RunEvidenceExitClassForBootStatus(st),
-                                boot_report.device_lost, fault_line);
+                const char* exit_class =
+                    boot_report.device_lost
+                        ? blackwall::kRunEvidenceExitDeviceLost
+                        : blackwall::RunEvidenceExitClassForBootStatus(st);
+                session->Finish(exit_class, boot_report.device_lost, fault_line);
             }
         }
         if (!st.ok()) {
