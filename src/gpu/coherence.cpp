@@ -568,6 +568,177 @@ ShadowResidencyDecision DecideShadowResidency(
 }
 
 // ---------------------------------------------------------------------------
+// The opt-in shared-memory spill guard (issue #754)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+uint64_t SpillGuardEffectiveTrigger(const SharedMemorySpillGuardConfig& config) noexcept {
+    if (config.card_budget_bytes == 0) {
+        return 0;
+    }
+    if (config.hold_trigger_bytes == 0 ||
+        config.hold_trigger_bytes > config.card_budget_bytes) {
+        return config.card_budget_bytes;
+    }
+    return config.hold_trigger_bytes;
+}
+
+uint64_t SpillGuardEffectiveRelease(const SharedMemorySpillGuardConfig& config) noexcept {
+    const uint64_t trigger = SpillGuardEffectiveTrigger(config);
+    if (trigger == 0) {
+        return 0;
+    }
+    if (config.release_mark_bytes == 0) {
+        const uint64_t scaled =
+            (trigger / 1000ull) * kSharedMemorySpillReleasePermille +
+            ((trigger % 1000ull) * kSharedMemorySpillReleasePermille) / 1000ull;
+        return std::min(trigger, std::max<uint64_t>(1, scaled));
+    }
+    return std::min(config.release_mark_bytes, trigger);
+}
+
+}  // namespace
+
+const char* SharedMemorySpillDecisionName(SharedMemorySpillDecision decision) noexcept {
+    switch (decision) {
+        case SharedMemorySpillDecision::kAllow: return "allow";
+        case SharedMemorySpillDecision::kHold: return "hold";
+        case SharedMemorySpillDecision::kRefuse: return "refuse";
+    }
+    return "refuse";
+}
+
+bool SharedMemorySpillGuardSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+SharedMemorySpillGuard::SharedMemorySpillGuard(SharedMemorySpillGuardConfig config)
+    : config_(config) {}
+
+void SharedMemorySpillGuard::Configure(const SharedMemorySpillGuardConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_ = config;
+    if (!config_.enabled) {
+        holding_ = false;
+        held_bytes_ = 0;
+        return;
+    }
+    (void)MaybeReleaseLocked();
+}
+
+SharedMemorySpillGuardConfig SharedMemorySpillGuard::GetConfig() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+bool SharedMemorySpillGuard::MaybeReleaseLocked() {
+    if (!holding_) {
+        return false;
+    }
+    if (local_usage_bytes_ >= SpillGuardEffectiveRelease(config_)) {
+        return false;
+    }
+    holding_ = false;
+    held_bytes_ = 0;
+    stats_.releases += 1;
+    return true;
+}
+
+void SharedMemorySpillGuard::SetLocalUsage(uint64_t usage_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    local_usage_bytes_ = usage_bytes;
+    if (config_.enabled) {
+        (void)MaybeReleaseLocked();
+    }
+}
+
+uint64_t SharedMemorySpillGuard::LocalUsage() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return local_usage_bytes_;
+}
+
+SharedMemorySpillDecision SharedMemorySpillGuard::ConsultNewCommit(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.enabled) {
+        return SharedMemorySpillDecision::kAllow;
+    }
+    if (config_.card_budget_bytes == 0 || bytes == 0) {
+        stats_.refusals += 1;
+        return SharedMemorySpillDecision::kRefuse;
+    }
+    if (holding_) {
+        if (MaybeReleaseLocked()) {
+            // The held allocation has been released; this new allocation is
+            // judged on its own reading now.
+        } else {
+            stats_.refusals += 1;
+            return SharedMemorySpillDecision::kRefuse;
+        }
+    }
+    const uint64_t trigger = SpillGuardEffectiveTrigger(config_);
+    if (local_usage_bytes_ >= trigger) {
+        holding_ = true;
+        held_bytes_ = bytes;
+        stats_.holds += 1;
+        const uint64_t max = std::numeric_limits<uint64_t>::max();
+        stats_.bytes_held = bytes > max - stats_.bytes_held ? max : stats_.bytes_held + bytes;
+        return SharedMemorySpillDecision::kHold;
+    }
+    return SharedMemorySpillDecision::kAllow;
+}
+
+bool SharedMemorySpillGuard::ReleaseIfBelowMark() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.enabled) {
+        return false;
+    }
+    return MaybeReleaseLocked();
+}
+
+bool SharedMemorySpillGuard::Holding() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return holding_;
+}
+
+uint64_t SharedMemorySpillGuard::HeldBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return holding_ ? held_bytes_ : 0;
+}
+
+uint64_t SharedMemorySpillGuard::EffectiveHoldTriggerBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SpillGuardEffectiveTrigger(config_);
+}
+
+uint64_t SharedMemorySpillGuard::EffectiveReleaseMarkBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SpillGuardEffectiveRelease(config_);
+}
+
+SharedMemorySpillGuardStats SharedMemorySpillGuard::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void SharedMemorySpillGuard::ResetCounters() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_ = SharedMemorySpillGuardStats{};
+}
+
+std::string FormatSharedMemorySpillGuardStats(const SharedMemorySpillGuardStats& stats) {
+    char line[224] = {};
+    std::snprintf(line, sizeof(line),
+                  "spillguard_holds=%llu spillguard_refusals=%llu "
+                  "spillguard_bytes_held=%llu spillguard_releases=%llu",
+                  static_cast<unsigned long long>(stats.holds),
+                  static_cast<unsigned long long>(stats.refusals),
+                  static_cast<unsigned long long>(stats.bytes_held),
+                  static_cast<unsigned long long>(stats.releases));
+    return std::string(line);
+}
+
+// ---------------------------------------------------------------------------
 // Pooled VRAM slabs (stage F38)
 // ---------------------------------------------------------------------------
 
@@ -668,6 +839,22 @@ Status VramSlabPool::Allocate(uint64_t bytes, VramSlabBlock& out) {
             stats_.refusals += 1;
             return Status::Error(StatusCode::OutOfMemory,
                                  "vram slab: the pool's byte budget is spent");
+        }
+        if (spill_guard_ != nullptr) {
+            const SharedMemorySpillDecision decision =
+                spill_guard_->ConsultNewCommit(slab_bytes);
+            if (decision == SharedMemorySpillDecision::kHold) {
+                stats_.refusals += 1;
+                return Status::Error(
+                    StatusCode::OutOfMemory,
+                    "vram slab: the shared-memory spill guard holds the new committed slab");
+            }
+            if (decision == SharedMemorySpillDecision::kRefuse) {
+                stats_.refusals += 1;
+                return Status::Error(
+                    StatusCode::OutOfMemory,
+                    "vram slab: the shared-memory spill guard refused the new committed slab");
+            }
         }
         NewSlab(size_class);
     }
@@ -793,6 +980,16 @@ void VramSlabPool::set_max_bytes(uint64_t max_bytes) {
 VramSlabPoolStats VramSlabPool::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+void VramSlabPool::SetSpillGuard(SharedMemorySpillGuard* guard) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    spill_guard_ = guard;
+}
+
+SharedMemorySpillGuard* VramSlabPool::GetSpillGuard() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return spill_guard_;
 }
 
 size_t VramSlabPool::SlabSlots() const {
@@ -1730,6 +1927,8 @@ const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept {
         case TexturePoolOutcome::Invalid: return "invalid";
         case TexturePoolOutcome::OutOfMemory: return "out-of-memory";
         case TexturePoolOutcome::DuplicateId: return "duplicate-id";
+        case TexturePoolOutcome::Held: return "held";
+        case TexturePoolOutcome::GuardRefused: return "guard-refused";
     }
     return "invalid";
 }
@@ -2282,6 +2481,17 @@ TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest
         return TexturePoolOutcome::OutOfMemory;
     }
 
+    if (spill_guard_ != nullptr) {
+        const SharedMemorySpillDecision decision =
+            spill_guard_->ConsultNewCommit(block_bytes);
+        if (decision == SharedMemorySpillDecision::kHold) {
+            return TexturePoolOutcome::Held;
+        }
+        if (decision == SharedMemorySpillDecision::kRefuse) {
+            return TexturePoolOutcome::GuardRefused;
+        }
+    }
+
     Block fresh;
     fresh.bytes = block_bytes;
     Extent whole;
@@ -2506,6 +2716,16 @@ uint64_t TexturePoolAllocator::BlockBytes() const {
 TexturePoolAllocator::Stats TexturePoolAllocator::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+void TexturePoolAllocator::SetSpillGuard(SharedMemorySpillGuard* guard) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    spill_guard_ = guard;
+}
+
+SharedMemorySpillGuard* TexturePoolAllocator::GetSpillGuard() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return spill_guard_;
 }
 
 bool UavDiffVectorizedPathAvailable() noexcept {

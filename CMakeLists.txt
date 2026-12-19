@@ -1716,6 +1716,12 @@ set_tests_properties(test_i752_spare_heap_trim PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_memory_budget tests/test_memory_budget.cpp)
 blackwall_enable_warnings(test_memory_budget)
 set_tests_properties(test_memory_budget PROPERTIES LABELS "win32;cpu")
+# Issue #754: the opt-in shared-memory spill guard consulted before a new
+# committed block in the texture pool and a new slab in the VRAM slab pool,
+# with the hold, refusal, release and stats-line paths. Device-free.
+blackwall_add_test(test_i754_memory_shared_spill_guard tests/test_i754_memory_shared_spill_guard.cpp)
+blackwall_enable_warnings(test_i754_memory_shared_spill_guard)
+set_tests_properties(test_i754_memory_shared_spill_guard PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_d3d12x_translate tests/test_d3d12x_translate.cpp)
 # F71: the retained pipeline descriptor store and the derived-state plan,
 # proven without a device.

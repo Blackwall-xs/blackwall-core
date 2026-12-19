@@ -1011,6 +1011,14 @@ uint64_t g_next_handle = 0x12000001ull;
 std::unordered_map<uint64_t, std::unique_ptr<D3D12XsDeviceState>> g_devices;
 std::atomic<uint32_t> g_process_debug_flags{0};
 
+// Issue #754: the process-wide shared-memory spill guard consulted by the VRAM
+// slab pool and reported on the memory [STATS] line while the switch is on.
+blackwall::gpu::SharedMemorySpillGuard& SharedSpillGuard() {
+    static blackwall::gpu::SharedMemorySpillGuard* guard =
+        new blackwall::gpu::SharedMemorySpillGuard();
+    return *guard;
+}
+
 // ---------------------------------------------------------------------------
 // F49: the learned pixel-shader fallback
 //
@@ -7701,7 +7709,11 @@ struct VramSlabArena {
 // would run. Releasing it then is a use of a destroyed device, which the debug
 // layer reports as the run ending in a fail-fast rather than as a leak.
 VramSlabArena& SharedVramSlabs() {
-    static VramSlabArena* arena = new VramSlabArena();
+    static VramSlabArena* arena = [] {
+        auto* made = new VramSlabArena();
+        made->pool.SetSpillGuard(&SharedSpillGuard());
+        return made;
+    }();
     return *arena;
 }
 
@@ -8706,6 +8718,10 @@ bool EnsureShadowStaging(GuestBufferShadow* shadow, ID3D12Device* device) {
     // resource per buffer.
     if (VramSlabsEnabled() && staging <= blackwall::gpu::kVramSlabMaxBlockBytes) {
         std::lock_guard<std::mutex> lock(SharedVramSlabs().mutex);
+        if (blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
+                std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar))) {
+            SharedSpillGuard().SetLocalUsage(blackwall::SampleTrackedGpuAllocationBytes());
+        }
         blackwall::gpu::VramSlabBlock block;
         if (SharedVramSlabs().pool.Allocate(staging, block).ok() &&
             EnsureVramSlabLocked(device, block.slab)) {
@@ -11362,6 +11378,20 @@ void MaybePrintStats(uint64_t frame) {
                               g_streamed_range_slab_bytes.load(std::memory_order_relaxed)));
         }
 #endif
+        // Issue #754: the shared-memory spill guard counters, printed only while
+        // BLACKWALL_SHARED_MEMORY_SPILL_GUARD arms the guard, so the line with
+        // the switch off is the one it was.
+        char spill_guard_fields[224] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
+                std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar))) {
+            const blackwall::gpu::SharedMemorySpillGuardStats spill_guard =
+                SharedSpillGuard().GetStats();
+            std::snprintf(spill_guard_fields, sizeof(spill_guard_fields), "%s ",
+                          blackwall::gpu::FormatSharedMemorySpillGuardStats(spill_guard)
+                              .c_str());
+        }
+#endif
         // Issue #763: the deferred command-list pool counters, printed only
         // while BLACKWALL_DEFERRED_CMD_LISTS arms the recording path, so the
         // line with the switch off is the one it was.
@@ -11387,7 +11417,7 @@ void MaybePrintStats(uint64_t frame) {
                      "gdt/f=%.1f copytex/f=%.1f submit/f=%.1f flush/f=%.2f "
                      "flush_ms/f=%.2f uploadMB/f=%.2f wback_ms/f=%.3f wbackKB/f=%.1f "
                      "elided/f=%.2f diff/f=%.2f dedup/f=%.2f unsup=%llu unsup_refused=%llu "
-                     "structural=%llu structural_refused=%llu %s%s%s%s%s\n",
+                     "structural=%llu structural_refused=%llu %s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -11401,6 +11431,7 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(structural.diagnosed),
                      static_cast<unsigned long long>(structural.refused), stall_fields,
                      mip_residency_fields, shadow_slab_fields, deferred_cmd_fields,
+                     spill_guard_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -23969,6 +24000,29 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     // Issue #531: the same early view-heap probe the COM device path takes, so
     // the effective limit is recorded and logged before the first translation.
     (void)blackwall::gpu::ProbedDescriptorViewHeapLimit();
+    // Issue #754: with the shared-memory spill guard switch on, arm the
+    // process-wide guard with the device's local card budget (the DXGI local
+    // segment budget, falling back to the adapter's dedicated video memory when
+    // DXGI answers none). With the switch off the guard stays disabled.
+    {
+        blackwall::gpu::SharedMemorySpillGuardConfig guard_config;
+        guard_config.enabled = blackwall::gpu::SharedMemorySpillGuardSwitchIsOn(
+            std::getenv(blackwall::gpu::kSharedMemorySpillGuardEnvVar));
+        if (guard_config.enabled) {
+            uint64_t budget = 0;
+#if defined(_WIN32)
+            if (state->backend && state->backend->NativeDevice()) {
+                budget = QueryShadowBudgetBytes(
+                    static_cast<ID3D12Device*>(state->backend->NativeDevice()));
+            }
+#endif
+            if (budget == 0 && state->backend) {
+                budget = state->backend->AdapterInfo().dedicated_video_memory;
+            }
+            guard_config.card_budget_bytes = budget;
+        }
+        SharedSpillGuard().Configure(guard_config);
+    }
 
     std::lock_guard<std::mutex> lock(g_mutex);
     const uint64_t handle = g_next_handle++;
