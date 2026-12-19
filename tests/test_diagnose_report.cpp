@@ -1359,6 +1359,39 @@ void TestBootReportInput() {
                        "fault code `none`, device lost yes (removed)") != std::string::npos);
     }
 
+    // Issue #834: a clean capped boot report carries its presented frame count
+    // and maximum-frames stop counter into the diagnose object and Markdown.
+    {
+        const char* const kBootReportCappedClean =
+            "{\"schema\":\"blackwall.boot-report/1\",\"runner_version\":\"0.1.0\","
+            "\"exit_class\":\"clean\",\"frames_presented\":3,\"frames_refused\":0,"
+            "\"frames_missed\":0,\"frames_late\":0,\"max_frames_stops\":1,"
+            "\"fault_class\":\"none\",\"fault\":null,\"fault_code\":null,"
+            "\"device_lost\":false,\"device_lost_reason\":\"none\"}";
+        BootOutcome outcome;
+        outcome.ran = true;
+        outcome.exit_code = 0;
+        outcome.wall_ms = 800;
+        ArtifactSummary artifacts;
+        artifacts.boot_report = kBootReportCappedClean;
+        const DiagnoseReport report =
+            BuildDiagnoseReport("", with_report, outcome, artifacts);
+        SX_REQUIRE(report.boot_report.present);
+        SX_REQUIRE(report.boot_report.exit_class == "clean");
+        SX_REQUIRE(report.boot_report.has_frames_presented);
+        SX_REQUIRE(report.boot_report.frames_presented == 3u);
+        SX_REQUIRE(report.boot_report.has_max_frames_stops);
+        SX_REQUIRE(report.boot_report.max_frames_stops == 1u);
+        SX_REQUIRE(!report.crash_classification.matched);
+        const std::string json = FormatDiagnoseJson(report);
+        SX_REQUIRE(json.find("\"boot_report\":{\"state\":\"parsed\","
+                             "\"exit_class\":\"clean\",\"frames_presented\":3,"
+                             "\"max_frames_stops\":1,") != std::string::npos);
+        const std::string markdown = FormatDiagnoseMarkdown(report);
+        SX_REQUIRE(markdown.find("- Boot report: parsed, exit class `clean`, frames 3, "
+                                 "max frames stops 1, fault class `none`") != std::string::npos);
+    }
+
     // A requested report that was not written is named as a missing finding.
     {
         BootOutcome outcome;

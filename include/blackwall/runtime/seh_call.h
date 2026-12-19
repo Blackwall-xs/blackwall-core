@@ -23,12 +23,23 @@
 
 namespace blackwall {
 
+// Issue #834: the application-defined exception the d3d12_xs shim raises when
+// the published maximum-frames cap stops a title on its Nth presented frame.
+// SehCallGuest handles it as the clean wind-down a synthetic title's return 0
+// takes (exit code 0), and the crash tracer ignores it, so the runner still
+// writes the boot report as a Clean exit with the presented frame count. The
+// value is in the application-defined range (bit 29 set) and names no NTSTATUS,
+// DXGI or C++ exception code.
+inline constexpr uint32_t kGuestCleanStopExceptionCode = 0xE0B4A001u;
+
 // Calls `fn(ctx)` under an SEH guard. On a clean return, `*out_exit_code`
 // carries the call's own int result and the answer is 0. On a fault the
 // wrapper does not return at all: its filter notes the ring once and answers
 // EXCEPTION_CONTINUE_SEARCH, so the search goes on to the crash report's
-// unhandled filter and any handler further out. A caller that must survive a
-// fault wraps this call in its own handler; the unit test shows the shape.
+// unhandled filter and any handler further out. The one exception it handles
+// is kGuestCleanStopExceptionCode (issue #834): the call returns 0 and
+// `*out_exit_code` is set to 0. A caller that must survive a fault wraps this
+// call in its own handler; the unit test shows the shape.
 uint32_t SehCallGuest(uint64_t (*fn)(void*), void* ctx, int* out_exit_code);
 
 }  // namespace blackwall
