@@ -71,11 +71,16 @@
 #include <vector>
 
 #include "blackwall/gpu/conformance_findings.h"
+#include "blackwall/gpu/conformance_shapes.h"
 #include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/rdna2_cfg.h"
+#include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/rdna2_wave.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "rdna2_soft_oracle.h"
 
 #if defined(_WIN32)
 
@@ -157,7 +162,6 @@ constexpr uint32_t kExec = 126u;
 constexpr uint32_t kVcc = 106u;
 
 // SOPP.
-constexpr uint32_t kSoppBranch = 0x002u;
 constexpr uint32_t kSoppCbranchScc0 = 0x004u;
 constexpr uint32_t kSoppCbranchScc1 = 0x005u;
 constexpr uint32_t kSoppCbranchExecz = 0x008u;
@@ -578,15 +582,34 @@ std::vector<uint8_t> BpermuteProgram() {
     return a.code;
 }
 
-// Writes the branch delta a `sopp` placeholder left behind, the way the BDD
-// test's `bind` does: word counts from the instruction after the branch.
-void BindBranch(Asm& a, size_t at, size_t target) {
+// A branch site a `sopp` placeholder left behind: the branch's own opcode and
+// where its word sits. The placeholder has to keep the opcode, because the
+// word that binds the target is opcode in bits 16..22 plus the signed dword
+// delta in bits 0..15; a binder that writes only the delta zeroes the opcode
+// field and the instruction decodes as SOPP opcode 0 (`s_nop`), so the loop or
+// the guarded region the program meant never exists in the IR at all. Issue
+// #573: that is what hid the whole-wave reduction loop and the saveexec
+// predicate from the two conformance programs below.
+struct BranchSite {
+    size_t at = 0;
+    uint32_t op = 0;
+};
+
+BranchSite Branch(Asm& a, uint32_t op) {
+    BranchSite site{a.pc(), op};
+    a.sopp(op);
+    return site;
+}
+
+// Writes the branch delta into the placeholder word, the way the BDD test's
+// `bind` does: word counts from the instruction after the branch.
+void BindBranch(Asm& a, const BranchSite& site, size_t target) {
     const int64_t delta =
-        (static_cast<int64_t>(target) - static_cast<int64_t>(at) - 4) / 4;
-    const uint32_t w =
-        (0x17Fu << 23) | (static_cast<uint32_t>(delta) & 0xFFFFu);
+        (static_cast<int64_t>(target) - static_cast<int64_t>(site.at) - 4) / 4;
+    const uint32_t w = (0x17Fu << 23) | ((site.op & 0x7Fu) << 16) |
+                       (static_cast<uint32_t>(delta) & 0xFFFFu);
     for (int i = 0; i < 4; ++i) {
-        a.code[at + static_cast<size_t>(i)] =
+        a.code[site.at + static_cast<size_t>(i)] =
             static_cast<uint8_t>((w >> (8 * i)) & 0xFFu);
     }
 }
@@ -603,15 +626,13 @@ std::vector<uint8_t> WaveReduceProgram() {
     a.vop2(kVop2AddNcU32, 0u, Vgpr(2u), Vgpr(4u));  // v0 = lane + 1
     const size_t header = a.pc();
     a.sopc(kSopcCmpLtU32, Sgpr(0u), Sgpr(1u));
-    const size_t leave_at = a.pc();
-    a.sopp(kSoppCbranchScc0);
+    const BranchSite leave_at = Branch(a, kSoppCbranchScc0);
     a.readlane(5u, Vgpr(0u), Sgpr(0u));     // s5 = v0 of lane s0
     a.vop1(kVop1MovB32, 1u, Sgpr(5u));      // v1 = s5
     a.vop2(kVop2AddNcU32, 0u, Vgpr(0u), Vgpr(1u));  // v0 = v0 + v1
     a.sop2(kSop2AddI32, 0u, Sgpr(0u), Inline(1u));  // s0 += 1
     a.sopc(kSopcCmpLtU32, Sgpr(0u), Sgpr(1u));
-    const size_t repeat_at = a.pc();
-    a.sopp(kSoppCbranchScc1);
+    const BranchSite repeat_at = Branch(a, kSoppCbranchScc1);
     const size_t exit = a.pc();
     LaneByteOffset(a, 3u, 2u);              // v3 = lane * 4
     a.global(kGlobalStoreDword, 0u, 0u, 3u, 0u);    // uav[lane] = the reduction
@@ -621,38 +642,47 @@ std::vector<uint8_t> WaveReduceProgram() {
     return a.code;
 }
 
-// cfg_divergence: two EXEC-guarded regions over one compare, converging at
-// the join. Lanes below the threshold store one marker, the rest the other.
-constexpr uint32_t kDivergenceThreshold = 16u;
+// cfg_divergence: two EXEC-masked regions over one compare. The first region
+// runs with EXEC = vcc (the lanes below the threshold) and stores the low
+// marker; the second runs with EXEC = saved & ~vcc (the rest of the wave) and
+// stores the high marker. Each region opens with `s_cbranch_execz`, the ISA's
+// guard for a region that has no active lane. Lanes below the threshold store
+// one marker, the rest the other, and every lane is written exactly once.
+//
+// The threshold is the constant buffer's first word (kCbv[0] = 7): the program
+// loads it with `s_load_dword` and the reference reads the same word, so the
+// two cannot disagree. Issue #573 fixed three things in this case: the
+// placeholder branch word lost its opcode and decoded as `s_nop`; the
+// reference used a separate constant of 16 while the program loaded 7; and an
+// unconditional `s_branch` after the first region jumped over the second, so
+// the second region was reachable only when the first region's EXEC was empty
+// and the wave's other lanes were never written. Seven also splits the wave
+// inside a quad (lanes 4 to 7), which is the split a per-quad bug would show.
+constexpr uint32_t kDivergenceThresholdWord = 0u;
 constexpr uint32_t kMarkerLow = 0x00C0FFEEu;
 constexpr uint32_t kMarkerHigh = 0x00F00D00u;
 
 std::vector<uint8_t> CfgDivergenceProgram() {
     Asm a;
     a.lane_id(1u);                          // v1 = lane
-    a.smem(kSmemLoadDword, 4u, 0u, 0u);     // s4 = the threshold
+    a.smem(kSmemLoadDword, 4u, 0u, kDivergenceThresholdWord * 4u);  // s4 = threshold
     a.vop1(kVop1MovB32, 5u, Sgpr(4u));      // v5 = the threshold
     a.vopc(kVopcCmpLtU32, Vgpr(1u), Vgpr(5u));    // vcc = lane < threshold
     a.sop1(kSop1AndSaveexecB32, 6u, Sgpr(kVcc));  // exec = vcc, s6 = the wave
-    const size_t else1_at = a.pc();
-    a.sopp(kSoppCbranchExecz);
+    const BranchSite skip_low_at = Branch(a, kSoppCbranchExecz);
     LaneByteOffset(a, 2u, 1u);
     MoveLiteral(a, 3u, kMarkerLow);
     a.global(kGlobalStoreDword, 0u, 3u, 2u, 0u);  // uav[lane] = the low marker
-    const size_t join1 = a.pc();
-    a.sopp(kSoppBranch);
-    const size_t else1 = a.pc();
+    const size_t second_region = a.pc();
     a.sop2(kSop2Andn2B32, kExec, Sgpr(6u), Sgpr(kVcc));  // exec = wave & ~vcc
-    const size_t else2_at = a.pc();
-    a.sopp(kSoppCbranchExecz);
+    const BranchSite skip_high_at = Branch(a, kSoppCbranchExecz);
     LaneByteOffset(a, 2u, 1u);
     MoveLiteral(a, 3u, kMarkerHigh);
     a.global(kGlobalStoreDword, 0u, 3u, 2u, 0u);  // uav[lane] = the high marker
-    const size_t join2 = a.pc();
+    const size_t done = a.pc();
     a.stop();
-    BindBranch(a, else1_at, else1);
-    BindBranch(a, join1, join2);
-    BindBranch(a, else2_at, join2);
+    BindBranch(a, skip_low_at, second_region);
+    BindBranch(a, skip_high_at, done);
     return a.code;
 }
 
@@ -837,9 +867,11 @@ void RefWaveReduce(const uint32_t*, const uint32_t*, uint32_t* expected) {
     for (uint32_t lane = 0; lane < kLanes; ++lane) expected[lane] = sum;
 }
 
-void RefCfgDivergence(const uint32_t*, const uint32_t*, uint32_t* expected) {
+void RefCfgDivergence(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
+    // The threshold is the word the program's own `s_load_dword` reads.
+    const uint32_t threshold = cbv[kDivergenceThresholdWord];
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
-        expected[lane] = lane < kDivergenceThreshold ? kMarkerLow : kMarkerHigh;
+        expected[lane] = lane < threshold ? kMarkerLow : kMarkerHigh;
     }
 }
 
@@ -1473,7 +1505,8 @@ struct Adapter {
 // conformance-check anything and is named here, before any adapter is asked
 // for a dispatch.
 Outcome LiftCase(const Case& info, std::vector<uint8_t>& out_dxbc, bool& validator_available,
-                 bool& validator_warned, uint32_t& out_reductions) {
+                 bool& validator_warned, uint32_t& out_reductions,
+                 uint32_t& out_reduction_back_edges) {
     NativeProgram prog = MakeProgram(info.program(), info.lds_bytes);
     if (info.metadata) FillDescriptorTableMetadata(prog);
     LiftReport report{};
@@ -1502,6 +1535,7 @@ Outcome LiftCase(const Case& info, std::vector<uint8_t>& out_dxbc, bool& validat
         return Outcome::kFail;
     }
     out_reductions += report.wave_reductions;
+    out_reduction_back_edges += report.wave_reduction_back_edges_elided;
     const blackwall::dxil::DxilValidationResult vr =
         blackwall::dxil::ValidateDxbcContainer(out_dxbc);
     if (!vr.available) {
@@ -1563,6 +1597,154 @@ Outcome CheckCapabilities(Adapter& adapter, const Case& info,
     return Outcome::kPass;
 }
 
+// Issue #573: the device-free rules behind the two cases this fix is about,
+// pinned against hand-computed answers with no adapter in the loop.
+//
+//   * wave_reduce_u32 is the console's whole-wave reduction loop at the wave
+//     width this runner dispatches (one 32-lane wave per group): the recovery
+//     names one whole-wave unsigned sum on V0, its carried value is the header
+//     phi's entering value (lane + 1) and its result is the exit phi's, and the
+//     lift collapses the loop onto dx.op.waveActiveOp with the latch back edge
+//     elided. The sum of lane + 1 over lanes 0..31 is 528 (0x210), which the
+//     CPU reference RefWaveReduce pins too.
+//   * cfg_divergence is two s_and_saveexec_b32 regions over a runtime compare.
+//     The threshold is the constant buffer's first word (kCbv[0] = 7), so the
+//     first region's active-lane mask is lanes 0..6 = 0x0000007F and the
+//     second region's (saved EXEC & ~vcc) is lanes 7..31 = 0xFFFFFF80. The
+//     mask table has to leave every region symbolic and prove no branch: issue
+//     #573 was a mask walk that recorded a compare's VCC as a saved copy of
+//     EXEC and so proved the exec-zero branch away. The software reference
+//     oracle runs the same program over the same constants and must leave the
+//     hand-computed markers in the buffer.
+bool PinLiftRules() {
+    using blackwall::rdna2::AnalyzeControlFlow;
+    using blackwall::rdna2::BuildSsaIr;
+    using blackwall::rdna2::ControlFlow;
+    using blackwall::rdna2::IrProgram;
+    using blackwall::rdna2::MaskState;
+    using blackwall::rdna2::MaskStructurisation;
+    using blackwall::rdna2::RecoverWaveReductions;
+    using blackwall::rdna2::StructuriseMasks;
+    using blackwall::rdna2::WaveReductionKind;
+    using blackwall::rdna2::WaveReductionReport;
+    using blackwall::rdna2::WaveReductionShape;
+
+    {
+        const std::vector<uint8_t> code = WaveReduceProgram();
+        IrProgram ir;
+        ControlFlow flow;
+        MaskStructurisation masks;
+        WaveReductionReport reductions;
+        if (!BuildSsaIr(code.data(), code.size(), false, 32, ir).ok() ||
+            !AnalyzeControlFlow(ir, flow).ok() || !StructuriseMasks(ir, flow, masks).ok() ||
+            !RecoverWaveReductions(ir, flow, masks, reductions).ok()) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: wave_reduce_u32 analysis"
+                      << " did not run\n";
+            return false;
+        }
+        if (reductions.reductions.size() != 1u) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: wave_reduce_u32 names "
+                      << reductions.reductions.size() << " reductions, expected 1\n";
+            return false;
+        }
+        const blackwall::rdna2::WaveReduction& reduction = reductions.reductions[0];
+        const bool carried_is_phi = [&]() {
+            for (const auto& phi : ir.blocks[reduction.header].phis) {
+                if (phi.reg == reduction.accumulator && phi.value == reduction.carried) return true;
+            }
+            return false;
+        }();
+        const bool result_is_phi = [&]() {
+            for (const auto& phi : ir.blocks[reduction.exit].phis) {
+                if (phi.reg == reduction.accumulator && phi.value == reduction.result) return true;
+            }
+            return false;
+        }();
+        if (reduction.kind != WaveReductionKind::kSum ||
+            reduction.shape != WaveReductionShape::kWholeWave || reduction.is_float ||
+            reduction.is_signed || reduction.accumulator.kind != blackwall::rdna2::Reg::Kind::V ||
+            reduction.accumulator.index != 0u || !carried_is_phi || !result_is_phi) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: wave_reduce_u32 is not the"
+                      << " whole-wave unsigned sum of V0 carried out of the exit phi\n";
+            return false;
+        }
+        // Hand-computed: sum of lane + 1 over lanes 0..31 = 528 = 0x210.
+        uint32_t reference[kUavDwords] = {};
+        RefWaveReduce(nullptr, nullptr, reference);
+        if (reference[0] != 0x210u) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: the wave_reduce_u32 reference"
+                      << " is not 528 (0x210)\n";
+            return false;
+        }
+    }
+
+    {
+        const std::vector<uint8_t> code = CfgDivergenceProgram();
+        IrProgram ir;
+        ControlFlow flow;
+        MaskStructurisation masks;
+        if (!BuildSsaIr(code.data(), code.size(), false, 32, ir).ok() ||
+            !AnalyzeControlFlow(ir, flow).ok() || !StructuriseMasks(ir, flow, masks).ok()) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: cfg_divergence analysis did"
+                      << " not run\n";
+            return false;
+        }
+        if (masks.StateOf(0) != MaskState::kFull || !masks.branches.empty()) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: cfg_divergence proved "
+                      << masks.branches.size() << " branches; the runtime compare decides"
+                      << " none of them\n";
+            return false;
+        }
+        for (size_t b = 1; b < ir.blocks.size(); ++b) {
+            if (masks.StateOf(b) != MaskState::kSymbolic) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: cfg_divergence block " << b
+                          << " is not symbolic\n";
+                return false;
+            }
+        }
+        // Hand-computed active-lane masks for threshold kCbv[0] = 7: the first
+        // region holds lanes 0..6 (0x0000007F), the second holds the rest
+        // (0xFFFFFF80).
+        constexpr uint32_t threshold = kCbv[kDivergenceThresholdWord];
+        constexpr uint32_t low_mask = (1u << threshold) - 1u;
+        constexpr uint32_t high_mask = ~low_mask;
+        static_assert(low_mask == 0x0000007Fu && high_mask == 0xFFFFFF80u,
+                      "the hand-computed saveexec masks are 0x7F and 0xFFFFFF80");
+        blackwall::test::SoftOracleMemory memory;
+        memory.constants.assign(kCbv, kCbv + 16);
+        memory.global.assign(kLanes, 0u);
+        const blackwall::test::SoftOracleResult ran =
+            blackwall::test::RunSoftDispatch(MakeProgram(code), memory);
+        if (!ran.ok) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: the software oracle refused"
+                      << " cfg_divergence: " << ran.error << "\n";
+            return false;
+        }
+        uint32_t low_lanes = 0u;
+        uint32_t high_lanes = 0u;
+        for (uint32_t lane = 0; lane < kLanes; ++lane) {
+            if (memory.global[lane] == kMarkerLow) {
+                low_lanes |= (1u << lane);
+            } else if (memory.global[lane] == kMarkerHigh) {
+                high_lanes |= (1u << lane);
+            } else {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: the software oracle left"
+                          << " lane " << lane << " unwritten (0x" << std::hex
+                          << memory.global[lane] << std::dec << ")\n";
+                return false;
+            }
+        }
+        if (low_lanes != low_mask || high_lanes != high_mask) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: the software oracle's active"
+                      << " masks are 0x" << std::hex << low_lanes << " / 0x" << high_lanes
+                      << ", expected 0x" << low_mask << " / 0x" << high_mask << std::dec
+                      << "\n";
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1579,16 +1761,89 @@ int main() {
     bool validator_available = false;
     bool validator_warned = false;
     uint32_t lift_reductions = 0;
+    uint32_t lift_reduction_back_edges = 0;
     for (const Case& info : kCases) {
         std::vector<uint8_t> dxbc;
-        if (LiftCase(info, dxbc, validator_available, validator_warned, lift_reductions) !=
-            Outcome::kPass) {
+        if (LiftCase(info, dxbc, validator_available, validator_warned, lift_reductions,
+                     lift_reduction_back_edges) != Outcome::kPass) {
             return 1;
         }
     }
     if (validator_available) {
         std::cout << "[test_rdna2_gpu_conformance] lift half: " << kCaseCount
                   << " cases lifted and validated\n";
+    }
+    // Issue #573: the lift half is device-free and it pins the whole-wave
+    // reduction rule at the wave width this runner dispatches (one 32-lane
+    // wave per group): exactly one case, wave_reduce_u32, is a whole-wave
+    // reduction loop and is reported collapsed onto dx.op.waveActiveOp. A lift
+    // that loses the loop's branch to a binder, or a recovery that stops
+    // recognising the loop, drops this count to zero, and a collapse that
+    // leaves the loop running reports the reduction but not the elided back
+    // edge, so both counts are pinned.
+    if (lift_reductions != 1u) {
+        std::cerr << "[test_rdna2_gpu_conformance] FAILED: the lift half collapsed "
+                  << lift_reductions
+                  << " whole-wave reductions, expected 1 (wave_reduce_u32)\n";
+        return 1;
+    }
+    if (lift_reduction_back_edges != 1u) {
+        std::cerr << "[test_rdna2_gpu_conformance] FAILED: the lift half elided "
+                  << lift_reduction_back_edges
+                  << " whole-wave reduction back edges, expected 1\n";
+        return 1;
+    }
+    // Issue #573: the device-free rules behind the two cases, pinned against
+    // hand-computed answers before any adapter is asked for a dispatch.
+    if (!PinLiftRules()) return 1;
+
+    // Issue #592: the six hand-built driver-miscompile shapes take the same
+    // lift half, with no device: each container is built, inspected and
+    // judged by dxil.dll when the host has it, before any adapter is asked to
+    // dispatch it.
+    const std::vector<conf::Shape>& shapes = conf::DriverMiscompileShapes();
+    std::vector<std::vector<uint8_t>> shape_containers;
+    std::vector<std::vector<uint32_t>> shape_expected;
+    uint32_t shapes_lifted = 0;
+    for (const conf::Shape& shape : shapes) {
+        std::vector<uint8_t> dxbc = conf::BuildShapeContainer(shape);
+        blackwall::ShaderModuleInfo module{};
+        if (dxbc.empty() || !blackwall::InspectShaderContainer(dxbc, module).ok() ||
+            module.shader_model_major != 6u || module.shader_model_minor != 6u) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: shape " << shape.name
+                      << " container is not a readable SM 6.6 DXIL module\n";
+            return 1;
+        }
+        const blackwall::dxil::DxilValidationResult vr =
+            blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (!vr.available) {
+            if (!validator_warned) {
+                ReportSkippedPart(kTestName, "lift half",
+                                  "dxil.dll not found (" + vr.error +
+                                      "): the lift half is checked by inspection only");
+                validator_warned = true;
+            }
+            validator_available = false;
+        } else {
+            validator_available = true;
+            if (!vr.passed) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: dxil.dll refused shape "
+                          << shape.name << ": " << vr.error << "\n";
+                return 1;
+            }
+        }
+        std::vector<uint32_t> expected(conf::kShapeDwords, 0u);
+        shape.reference(expected.data());
+        shape_containers.push_back(std::move(dxbc));
+        shape_expected.push_back(std::move(expected));
+        ++shapes_lifted;
+    }
+    if (validator_available) {
+        std::cout << "[test_rdna2_gpu_conformance] lift half: " << shapes_lifted
+                  << " driver-miscompile shapes built and validated\n";
+    } else {
+        std::cout << "[test_rdna2_gpu_conformance] lift half: " << shapes_lifted
+                  << " driver-miscompile shapes built (dxil.dll unavailable)\n";
     }
 
     // 2. The live half: every case dispatches on the discrete adapter and on
@@ -1601,6 +1856,8 @@ int main() {
     uint32_t skips = 0;
     uint32_t findings = 0;
     uint32_t failures = 0;
+    const bool attribution_mode = EnvStartsOne("BLACKWALL_CONFORMANCE_ATTRIBUTE");
+    conf::AttributionTally attribution{};
     conf::FindingsSummary summary;
     for (const bool warp : {false, true}) {
         Adapter adapter;
@@ -1621,8 +1878,8 @@ int main() {
         record.driver_version_class = conf::DriverVersionClass(adapter.driver_version);
         for (const Case& info : kCases) {
             std::vector<uint8_t> dxbc;
-            const Outcome lifted =
-                LiftCase(info, dxbc, validator_available, validator_warned, lift_reductions);
+            const Outcome lifted = LiftCase(info, dxbc, validator_available, validator_warned,
+                                            lift_reductions, lift_reduction_back_edges);
             if (lifted != Outcome::kPass) {
                 std::cerr << "[test_rdna2_gpu_conformance] FAILED: case " << info.name
                           << " did not lift on the live pass\n";
@@ -1669,12 +1926,74 @@ int main() {
                 ++failures;
             }
         }
+        // Issue #592: the six driver-miscompile shapes run on every adapter
+        // that came up, through the same default root signature and the same
+        // dword-for-dword comparison as the lifted cases. Their outcomes join
+        // the findings summary, and with BLACKWALL_CONFORMANCE_ATTRIBUTE=1
+        // each result also prints an attribution line naming the shape and
+        // whether the CPU reference matched.
+        for (size_t si = 0; si < shapes.size(); ++si) {
+            const conf::Shape& shape = shapes[si];
+            const Case shape_case{shape.name, shape.family, shape.pattern,
+                                  false, false, nullptr, nullptr, 0u, true};
+            blackwall::ShaderModuleInfo shape_module{};
+            if (!blackwall::InspectShaderContainer(shape_containers[si], shape_module).ok()) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: shape " << shape.name
+                          << " container unreadable on the live pass\n";
+                record.cases.push_back({shape.name, conf::CaseOutcome::kFail});
+                ++failures;
+                ++attribution.shapes;
+                ++attribution.failed;
+                if (attribution_mode) {
+                    std::cout << conf::AttributionLine(adapter.description, shape.name, "fail",
+                                                       conf::CpuReferenceLabel("fail"))
+                              << "\n";
+                }
+                continue;
+            }
+            Outcome outcome = CheckCapabilities(adapter, shape_case, shape_module);
+            if (outcome == Outcome::kPass) {
+                adapter.ClearDebugMessages();
+                outcome = adapter.DispatchAndCompare(shape_containers[si], false,
+                                                     shape_expected[si].data(), shape_case);
+            }
+            record.cases.push_back({shape.name, RecordOutcome(outcome)});
+            const char* result_name = "fail";
+            if (outcome == Outcome::kPass) {
+                ++runs;
+                result_name = "pass";
+                std::cout << "[pass] adapter=\"" << adapter.description << "\" case="
+                          << shape.name << "\n";
+            } else if (outcome == Outcome::kSkip) {
+                ++skips;
+                result_name = "skip";
+            } else if (outcome == Outcome::kFinding) {
+                ++findings;
+                result_name = "finding";
+            } else {
+                ++failures;
+            }
+            ++attribution.shapes;
+            if (outcome == Outcome::kPass) ++attribution.matched;
+            else if (outcome == Outcome::kFinding) ++attribution.mismatched;
+            else if (outcome == Outcome::kSkip) ++attribution.skipped;
+            else ++attribution.failed;
+            if (attribution_mode) {
+                std::cout << conf::AttributionLine(adapter.description, shape.name, result_name,
+                                                   conf::CpuReferenceLabel(result_name))
+                          << "\n";
+            }
+        }
+        ++attribution.adapters;
         summary.adapters.push_back(std::move(record));
     }
 
     std::cout << "[test_rdna2_gpu_conformance] live half: " << runs << " ran, " << skips
               << " skipped, " << findings << " findings, " << failures << " failed\n";
     ReportSkipSummary(kTestName, runs, skips);
+    if (attribution_mode) {
+        std::cout << conf::AttributionSummaryLine(attribution) << "\n";
+    }
     // Issue #857: the machine-readable findings summary, one JSON line beside
     // the human log, carrying the adapter class and the per-case outcome.
     std::cout << "[blackwall-conformance-findings] " << conf::FindingsSummaryJson(summary) << "\n";

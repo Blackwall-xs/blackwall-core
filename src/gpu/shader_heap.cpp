@@ -172,19 +172,35 @@ std::vector<std::string> ShaderHeap::RefusalLog() const {
 
 Status CompileShader(ShaderHeap& heap, std::uint64_t bytecode_bytes,
                      const ShaderDriverCompile& compile) {
+    // No retry: a compile the driver failed simply gives its bytes back.
+    return CompileShaderWithRetry(heap, bytecode_bytes, compile, []() { return false; });
+}
+
+Status CompileShaderWithRetry(ShaderHeap& heap, std::uint64_t bytecode_bytes,
+                              const ShaderDriverCompile& compile,
+                              const ShaderDriverRetry& retry) {
     const ShaderHeapAdmission admission = heap.Admit(bytecode_bytes);
     if (admission.refused()) {
         // The driver is not called: a refused compile starts nothing, and the
-        // refusal is the whole answer.
+        // refusal is the whole answer. The retry is not offered either, so no
+        // second attempt can build a state the ceiling did not admit.
         return Status::Error(StatusCode::ShaderError, admission.log_line);
     }
 
     const Status status = compile(bytecode_bytes);
-    if (!status.ok()) {
-        // The driver built nothing, so the reservation goes back: the budget
-        // tracks shaders that exist, not compiles that were attempted.
-        heap.Release(bytecode_bytes);
+    if (status.ok()) {
+        return status;
     }
+    // The ceiling admitted the compile and the driver built nothing. The
+    // reservation stays held across the retry: a state the retry builds is a
+    // state that exists, and its bytes are the reservation this compile took.
+    if (retry()) {
+        return Status::Ok();
+    }
+    // Neither the compile nor the retry built anything, so the reservation
+    // goes back: the budget tracks shaders that exist, not compiles that were
+    // attempted. The driver's own failure stays the answer.
+    heap.Release(bytecode_bytes);
     return status;
 }
 

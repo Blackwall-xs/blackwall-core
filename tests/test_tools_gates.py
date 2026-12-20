@@ -2242,15 +2242,28 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             ("0x1002", "RDNA 2", "32.0"),
         )
         outcomes = {case["case"]: case["outcome"] for case in adapter["cases"]}
+        # Issue #572 fixed lds_atomics and global_atomic, and issue #573 fixed
+        # cfg_divergence and wave_reduce_u32 on the discrete adapter, so the
+        # baseline records them as passes. Issue #592 added the six
+        # driver-miscompile shapes, with driver_signed_zero and
+        # driver_nan_compare as findings on this host; trig_preop_f64 is the
+        # one lifted finding still open.
         self.assertEqual(
             sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
             [
-                "cfg_divergence",
+                "driver_nan_compare",
+                "driver_signed_zero",
                 "trig_preop_f64",
-                "wave_reduce_u32",
             ],
         )
+        self.assertEqual(outcomes["cfg_divergence"], "pass")
+        self.assertEqual(outcomes["wave_reduce_u32"], "pass")
         self.assertEqual(outcomes["descriptor_table"], "skip")
+        self.assertEqual(outcomes["driver_fma_contraction"], "pass")
+        self.assertEqual(outcomes["driver_i32_signed_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_unsigned_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_loop_carry"], "pass")
+        self.assertEqual(len(adapter["cases"]), 17)
         self.assertNotIn("fail", outcomes.values())
         warp = doc["adapters"][1]
         self.assertEqual(
@@ -2260,6 +2273,41 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
         self.assertEqual(
             sorted({case["outcome"] for case in warp["cases"]}), ["skip"]
         )
+
+
+class TestWerLocalDumpsRunbook(unittest.TestCase):
+    """Issue #862: docs/CRASH_EVIDENCE.md documents tools/wer_localdumps.ps1 and its three modes."""
+
+    DOC = os.path.join(REPO_ROOT, "docs", "CRASH_EVIDENCE.md")
+    SCRIPT = os.path.join(REPO_ROOT, "tools", "wer_localdumps.ps1")
+
+    @staticmethod
+    def _read(path):
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def _header_usage(self):
+        usage = []
+        for line in self._read(self.SCRIPT).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") and "tools/wer_localdumps.ps1" in stripped:
+                usage.append(re.sub(r"\s+", " ", stripped.lstrip("#").strip()))
+        return usage
+
+    def test_runbook_names_the_script_path(self):
+        text = self._read(self.DOC)
+        self.assertIn("tools/wer_localdumps.ps1", text)
+
+    def test_runbook_carries_the_enable_disable_and_check_modes(self):
+        text = self._read(self.DOC)
+        doc = re.sub(r"\s+", " ", text)
+        usage = self._header_usage()
+        self.assertEqual(len(usage), 3, usage)
+        self.assertIn("tools/wer_localdumps.ps1 # enable", usage)
+        for line in usage:
+            self.assertIn(line, doc)
+        self.assertIn("-Disable", text)
+        self.assertIn("-Check", text)
 
 
 if __name__ == "__main__":

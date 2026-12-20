@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -5419,6 +5420,33 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
     return static_cast<HRESULT>(guarded);
 }
 
+// N7: the one shader-heap ceiling decision, shared by the graphics and the
+// compute pipeline builds on both device entries. `bytecode_bytes` is what the
+// state charges against the ceiling: every stage a graphics description names,
+// or the compute shader alone. `compile` is the guarded driver call the ceiling
+// stands in front of, and `retry` is the runtime-coverage twin attempt; both
+// update the caller's `hr` and output, and each answers that a state exists
+// only when one does. The order is the graphics path's: the ceiling is checked
+// before the driver, a compile that built nothing gets the twin retry, and only
+// a state still missing after the retry answers E_OUTOFMEMORY (the ceiling
+// refused) or the driver's own failure. Returns S_OK when a state exists, else
+// the code to return to the title.
+HRESULT CompilePipelineUnderShaderHeapCeiling(std::uint64_t bytecode_bytes,
+                                              const blackwall::gpu::ShaderDriverCompile& compile,
+                                              const blackwall::gpu::ShaderDriverRetry& retry,
+                                              HRESULT* hr) {
+    const blackwall::Status compiled =
+        blackwall::gpu::CompileShaderWithRetry(ShimShaderHeap(), bytecode_bytes, compile, retry);
+    if (compiled.ok()) {
+        return S_OK;
+    }
+    std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
+    if (compiled.code == blackwall::StatusCode::ShaderError) {
+        return E_OUTOFMEMORY;
+    }
+    return *hr;
+}
+
 // Whether `bytes` behind `p` sit in committed, readable memory.  Defined
 // beside the pipeline-cache slot's own bounds checks; declared here for the
 // key that must never read a description field blind.
@@ -10443,43 +10471,159 @@ void ReleaseXmemBacking(XboxD3D12ResourceProxy* obj) {
 }
 #endif
 
+// Destroys one resource proxy whose reference count has reached zero. This is
+// the teardown both the immediate release path and the deferred release path
+// (issue #581, below) run.
+void DestroyResourceProxy(XboxD3D12ResourceProxy* obj) {
+#if defined(_WIN32)
+    ReleaseBufferShadow(obj);
+    ReleaseGuestTextureMemory(obj);
+    ReleaseTiledResource(obj);
+    // i451: the texture's update guard state and any live stream page go
+    // with the resource, so a later texture never inherits them.
+    SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
+    // Issue #764: a released texture's resident mip chain goes with it.
+    SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
+    // Issue #578: the released proxy leaves the residency priority table.
+    UnregisterResidencyPolicyObject(obj);
+    // F8: the address this resource carried is no longer one the runner can
+    // resolve, so a bottom-of-pipe write to it is refused from here on.
+    ForgetBottomOfPipeRange(obj);
+    // I295: the CBV range registry and the address pool must not resolve a
+    // view against a resource that is being released here.
+    ForgetCbvBufferRange(obj);
+    ForgetAddressPoolOwner(obj);
+    // i443: the views made from this resource stop naming it, so a later
+    // clear cannot reach a tracker this resource left behind.
+    if (blackwall::gpu::state::StateShadowWiringEnabled()) {
+        ForgetViewResourceSerial(obj->state_shadow_serial);
+    }
+    // Issue #647: a mirrored slot that still views this resource is marked
+    // stale, so the next execute-time sync copies it again.
+    MarkMirroredResourceStale(reinterpret_cast<uint64_t>(obj));
+    if (obj->pc_res) obj->pc_res->Release();
+    // The backing goes back to the title's allocator once the host resource
+    // is gone, so nothing under it is touched again.
+    ReleaseXmemBacking(obj);
+#endif
+    if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
+    delete obj;
+}
+
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// Issue #581: the deferred release of retired resource proxies
+// ---------------------------------------------------------------------------
+// A resource the title releases to zero may still be named by GPU work that
+// is in flight, and destroying it on the calling thread destroys it under
+// whatever lock that thread or the submission path holds. With
+// BLACKWALL_DEFERRED_RELEASE_QUEUE on (exact `1`, off by default, read fresh on
+// every retirement) the proxy is retired into the process-wide
+// DeferredReleaseWiring instead: its id goes to the queue with the sequence of
+// the last submission and the submissions still in flight, and the proxy is
+// destroyed only once the completed fence has run past that sequence, the
+// flights and the fixed margin, in retirement order, from a poll site that
+// holds no shim lock. The last device going drains what is still held.
+
+blackwall::gpu::DeferredReleaseWiring& SharedDeferredRelease() {
+    static blackwall::gpu::DeferredReleaseWiring* wiring =
+        new blackwall::gpu::DeferredReleaseWiring();
+    return *wiring;
+}
+
+// One queue submission on the process-wide sequence the deferred queue counts
+// in. The fence is held by one reference for as long as the record lives, so a
+// queue proxy released before its submission completed cannot take the fence
+// out from under the completion check.
+struct DeferredSubmission {
+    uint64_t sequence = 0;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_value = 0;
+};
+
+std::mutex g_deferred_submissions_mutex;
+std::deque<DeferredSubmission> g_deferred_submissions;  // oldest first
+std::atomic<uint64_t> g_deferred_submission_sequence{0};
+std::atomic<uint64_t> g_deferred_completed_sequence{0};
+
+// Records one queue submission with the fence value it signaled.
+void RecordDeferredSubmission(ID3D12Fence* fence, uint64_t fence_value) {
+    if (!fence || fence_value == 0) return;
+    const uint64_t sequence =
+        g_deferred_submission_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    fence->AddRef();
+    std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+    g_deferred_submissions.push_back(DeferredSubmission{sequence, fence, fence_value});
+}
+
+// Drops the oldest submissions whose fences have completed and hands their
+// fence references back. Answers the highest sequence in the completed prefix:
+// a later submission whose fence already completed waits for every submission
+// ahead of it, which keeps the value monotonic across several queues.
+uint64_t AdvanceDeferredCompletedSequence() {
+    uint64_t completed = g_deferred_completed_sequence.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+    while (!g_deferred_submissions.empty()) {
+        const DeferredSubmission& front = g_deferred_submissions.front();
+        if (!front.fence || front.fence->GetCompletedValue() < front.fence_value) break;
+        completed = front.sequence;
+        front.fence->Release();
+        g_deferred_submissions.pop_front();
+    }
+    g_deferred_completed_sequence.store(completed, std::memory_order_relaxed);
+    return completed;
+}
+
+// Retires one resource proxy under the current submission sequence, with the
+// recorded submissions still in flight passed as the flights.
+void RetireDeferredResource(XboxD3D12ResourceProxy* obj) {
+    const uint64_t current = g_deferred_submission_sequence.load(std::memory_order_relaxed);
+    uint64_t flights = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+        flights = static_cast<uint64_t>(g_deferred_submissions.size());
+    }
+    SharedDeferredRelease().Retire([obj]() { DestroyResourceProxy(obj); }, current, flights);
+}
+
+// Runs the destroy actions of the retirements whose fence has passed. Called at
+// the top of a submission, before the submission path takes any shim lock, so
+// a destroy never lands inside the submission path's locked section.
+void PollDeferredRelease() {
+    if (!blackwall::gpu::DeferredReleaseQueueEnabled()) return;
+    const uint64_t completed = AdvanceDeferredCompletedSequence();
+    SharedDeferredRelease().Poll(completed, /*under_submission_lock=*/false);
+}
+
+// Runs every destroy action still held when the last device goes: no fence
+// will pass any more, and the submissions the resources were retired under are
+// forgotten with their fence references.
+void DrainDeferredRelease() {
+    {
+        std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+        for (DeferredSubmission& submission : g_deferred_submissions) {
+            if (submission.fence) submission.fence->Release();
+        }
+        g_deferred_submissions.clear();
+    }
+    SharedDeferredRelease().DrainAll(/*under_submission_lock=*/false);
+}
+#endif  // _WIN32
+
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
-        ReleaseBufferShadow(obj);
-        ReleaseGuestTextureMemory(obj);
-        ReleaseTiledResource(obj);
-        // i451: the texture's update guard state and any live stream page go
-        // with the resource, so a later texture never inherits them.
-        SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
-        // Issue #764: a released texture's resident mip chain goes with it.
-        SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
-        // Issue #578: the released proxy leaves the residency priority table.
-        UnregisterResidencyPolicyObject(obj);
-        // F8: the address this resource carried is no longer one the runner can
-        // resolve, so a bottom-of-pipe write to it is refused from here on.
-        ForgetBottomOfPipeRange(obj);
-        // I295: the CBV range registry and the address pool must not resolve a
-        // view against a resource that is being released here.
-        ForgetCbvBufferRange(obj);
-        ForgetAddressPoolOwner(obj);
-        // i443: the views made from this resource stop naming it, so a later
-        // clear cannot reach a tracker this resource left behind.
-        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
-            ForgetViewResourceSerial(obj->state_shadow_serial);
+        // Issue #581: with the deferred release switch on, the proxy is
+        // destroyed after its fence, outside the submission lock, instead of
+        // on the thread that dropped the last reference.
+        if (blackwall::gpu::DeferredReleaseQueueEnabled()) {
+            RetireDeferredResource(obj);
+            return static_cast<intptr_t>(rem);
         }
-        // Issue #647: a mirrored slot that still views this resource is marked
-        // stale, so the next execute-time sync copies it again.
-        MarkMirroredResourceStale(reinterpret_cast<uint64_t>(obj));
-        if (obj->pc_res) obj->pc_res->Release();
-        // The backing goes back to the title's allocator once the host resource
-        // is gone, so nothing under it is touched again.
-        ReleaseXmemBacking(obj);
 #endif
-        if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
-        delete obj;
+        DestroyResourceProxy(obj);
     }
     return static_cast<intptr_t>(rem);
 }
@@ -12704,6 +12848,18 @@ void MaybePrintStats(uint64_t frame) {
                               .c_str());
         }
 #endif
+        // Issue #581: the deferred release wiring counters, printed only while
+        // BLACKWALL_DEFERRED_RELEASE_QUEUE arms the wiring, so the line with
+        // the switch off is the one it was.
+        char deferred_release_fields[192] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::DeferredReleaseQueueEnabled()) {
+            const blackwall::gpu::DeferredReleaseStats deferred_release =
+                SharedDeferredRelease().GetStats();
+            std::snprintf(deferred_release_fields, sizeof(deferred_release_fields), "%s ",
+                          blackwall::gpu::FormatDeferredReleaseStats(deferred_release).c_str());
+        }
+#endif
         // Issue #763: the deferred command-list pool counters, printed only
         // while BLACKWALL_DEFERRED_CMD_LISTS arms the recording path, so the
         // line with the switch off is the one it was.
@@ -12804,7 +12960,7 @@ void MaybePrintStats(uint64_t frame) {
                      command_allocator_fields, host_exception_fields, stall_fields,
                      frame_gate_fields, mip_residency_fields, residency_policy_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
-                     hazard_gate_fields, sampler_slot_fields,
+                     deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -15733,6 +15889,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         }
     }
     if (!obj->pc_queue || !ppLists || num == 0) return 0;
+    // Issue #581: the retire-actions whose fence has passed are destroyed here,
+    // at the top of the submission and before the submission path takes any
+    // shim lock, so the destruction never lands under the submission lock.
+    PollDeferredRelease();
     // Stage CORE-E3: a submission that would reach a removed device is dropped
     // and recorded where the removal is read. The commands it carried stay in the
     // ring, which is the record of what the device was last asked to run.
@@ -15993,6 +16153,12 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
             }
         }
         obj->pc_queue->Signal(obj->fence, obj->submission_fence_value);
+    }
+    // Issue #581: this submission joins the process-wide deferred release
+    // sequence, so a resource retired from here on is held until the fence has
+    // run past this submission, the flights in flight and the fixed margin.
+    if (obj->fence && blackwall::gpu::DeferredReleaseQueueEnabled()) {
+        RecordDeferredSubmission(obj->fence, obj->submission_fence_value);
     }
     // Advance the device's completion point for delayed slot recycling.
     if (obj->fence) {
@@ -20118,10 +20284,10 @@ intptr_t CreateGraphicsPipelineStateBody(
         }
     }
     // N7: with the switch off this is one driver call and nothing else, exactly
-    // as before. With it on, the ceiling is checked first: CompileShader refuses
-    // before the driver is reached, and the refusal is reported to the title as
-    // E_OUTOFMEMORY with the ceiling's line on stderr, rather than as a device
-    // that stopped answering.
+    // as before. With it on, the ceiling is checked first: the shared decision
+    // helper refuses before the driver is reached, and the refusal is reported to
+    // the title as E_OUTOFMEMORY with the ceiling's line on stderr, rather than
+    // as a device that stopped answering.
     std::uint64_t shader_bytes = 0;
     if (answered_by_library || compiled_by_pool) {
         // Nothing to compile and nothing to hold against the ceiling: the
@@ -20129,27 +20295,25 @@ intptr_t CreateGraphicsPipelineStateBody(
         // state, or produced the failure the tail below returns.
     } else if (ShaderHeapCeilingArmed()) {
         shader_bytes = GraphicsShaderBytecodeBytes(desc);
-        const blackwall::Status compiled = blackwall::gpu::CompileShader(
-            ShimShaderHeap(), shader_bytes,
+        const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+            shader_bytes,
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
                 hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
                 if (FAILED(hr) || !pc_pso) {
-                    // The driver built nothing, so the ceiling takes the
-                    // reservation back inside CompileShader and this answers with
-                    // the driver's own failure, not with a refusal.
+                    // The driver built nothing: the ceiling gives the reservation
+                    // back and this answers with the driver's own failure, not
+                    // with a refusal.
                     return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                     "CreateGraphicsPipelineState failed");
                 }
                 return blackwall::Status::Ok();
-            });
-        if (!compiled.ok()) {
-            std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-            retry_under_twin();
-            if (FAILED(hr) || !pc_pso) {
-                return static_cast<intptr_t>(
-                    compiled.code == blackwall::StatusCode::ShaderError ? E_OUTOFMEMORY : hr);
-            }
-        }
+            },
+            [&]() {
+                retry_under_twin();
+                return SUCCEEDED(hr) && pc_pso != nullptr;
+            },
+            &hr);
+        if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
     } else {
         hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
     }
@@ -20583,6 +20747,9 @@ intptr_t CreateComputePipelineStateBody(
         desc.CS.BytecodeLength = cs_tr.pc_bytecode.size();
     }
     ID3D12PipelineState* pc_pso = nullptr;
+    // N7: the translated compute shader bytes this state holds against the
+    // ceiling. 0 while the switch is off and 0 when the library answered it.
+    std::uint64_t shader_bytes = 0;
     // F22: the library the device carries answers first, exactly as it does for a
     // graphics state.
     LibraryReference library;
@@ -20618,13 +20785,57 @@ intptr_t CreateComputePipelineStateBody(
     // Issue #575: the compute shape recorded beside a contained fault.
     const uint32_t compute_shape =
         ComputeShapeFrom(cs_tr.uses_spill_arena, root_sig_uses_table);
-    HRESULT hr =
-        pc_pso != nullptr
-            ? S_OK
-            : GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
-                                           cs_tr.translated_hash, compute_shape,
-                                           &obj->pso_refused);
-    if (pc_pso != nullptr && !answered_by_library && cached_blob.empty() &&
+    HRESULT hr = E_FAIL;
+    // i311: true when the armed ceiling branch built the state under the twin.
+    // Such a state stays out of the library and the disk blob, which both name
+    // the state without the signature the twin added.
+    bool twin_built = false;
+    if (pc_pso != nullptr) {
+        // The library answered the state: nothing was compiled, so there are no
+        // bytes to hold against the ceiling.
+        hr = S_OK;
+    } else if (ShaderHeapCeilingArmed()) {
+        // N7: the compute build goes through the same ceiling decision as the
+        // graphics build, charging the compute shader bytecode only.
+        shader_bytes = static_cast<std::uint64_t>(cs_tr.pc_bytecode.size());
+        const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+            shader_bytes,
+            [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+                hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                                  cs_tr.translated_hash, compute_shape,
+                                                  &obj->pso_refused);
+                if (FAILED(hr) || !pc_pso) {
+                    return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                    "CreateComputePipelineState failed");
+                }
+                return blackwall::Status::Ok();
+            },
+            [&]() {
+                // i311: the same retry-under-the-twin the graphics state gets,
+                // in the graphics path's order: after the compile, before the
+                // store and the blob.
+                if (hr != E_INVALIDARG || pc_pso != nullptr || state_rs_proxy == nullptr) {
+                    return false;
+                }
+                EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
+                if (state_rs_proxy->pc_obj_extended == nullptr) return false;
+                desc.pRootSignature = state_rs_proxy->pc_obj_extended;
+                desc.CachedPSO.pCachedBlob = nullptr;
+                desc.CachedPSO.CachedBlobSizeInBytes = 0;
+                hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                                  cs_tr.translated_hash, compute_shape,
+                                                  &obj->pso_refused);
+                twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
+                return twin_built;
+            },
+            &hr);
+        if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
+    } else {
+        hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                          cs_tr.translated_hash, compute_shape,
+                                          &obj->pso_refused);
+    }
+    if (pc_pso != nullptr && !twin_built && !answered_by_library && cached_blob.empty() &&
         obj->owner_device_handle != 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = g_devices.find(obj->owner_device_handle);
@@ -20632,7 +20843,7 @@ intptr_t CreateComputePipelineStateBody(
             PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
         }
     }
-    if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
+    if (pc_pso != nullptr && !twin_built && !answered_by_library && library.library != nullptr &&
         library.library->native != nullptr) {
         library.library->native->StorePipeline(library_name.c_str(), pc_pso);
     }
@@ -20643,7 +20854,9 @@ intptr_t CreateComputePipelineStateBody(
             static_cast<uint32_t>(hr));
     }
     // i311: the same retry-under-the-twin the graphics state gets, for the
-    // compute pairing the console refuses the same way.
+    // compute pairing the console refuses the same way. The armed ceiling
+    // branch already ran the retry above (a state it left missing returned),
+    // so with the switch on this block only sees a state that exists.
     if (hr == E_INVALIDARG && pc_pso == nullptr && state_rs_proxy != nullptr) {
         EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
         if (state_rs_proxy->pc_obj_extended != nullptr) {
@@ -20678,6 +20891,10 @@ intptr_t CreateComputePipelineStateBody(
     proxy->pso_cache_digest = state_digest;
     proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
+    // N7: the bytes this compute state holds against the ceiling. 0 while the
+    // switch is off, 0 when the library answered it, and 0 while the switch is
+    // on and no compute shader was translated.
+    proxy->shader_heap_bytes = shader_bytes;
     *out = proxy;
     return 0;
 #else
@@ -26838,6 +27055,14 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     if (it == g_devices.end()) {
         return -2;
     }
+#if defined(_WIN32)
+    // Issue #581: with the last device going no fence will pass again, so the
+    // retirements the deferred release wiring still holds are destroyed now,
+    // in retirement order, before the device state they were made on goes.
+    if (g_devices.size() == 1) {
+        DrainDeferredRelease();
+    }
+#endif
     // Issue #576: a preload worker may still hold the device's lift cache, so
     // this device's preload run is waited on before the device state (and its
     // cache) goes away. With no preload started this is the teardown it was.
@@ -28256,6 +28481,22 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
         g_streamed_range_slab_creates.load(std::memory_order_relaxed);
     out_stats->StreamedRangeSlabReleases =
         g_streamed_range_slab_releases.load(std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #581: the deferred release wiring counters.
+int32_t D3D12XboxGetDeferredReleaseStats(D3D12XBOX_DEFERRED_RELEASE_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    std::memset(out_stats, 0, sizeof(*out_stats));
+#if defined(_WIN32)
+    const blackwall::gpu::DeferredReleaseStats stats = SharedDeferredRelease().GetStats();
+    out_stats->Queued = stats.retired;
+    out_stats->Released = stats.released;
+    out_stats->PendingPeak = static_cast<uint64_t>(stats.pending_peak);
+    out_stats->Pending = static_cast<uint64_t>(SharedDeferredRelease().PendingCount());
+#endif
     return 0;
 }
 
@@ -31024,17 +31265,16 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         } else if (ShaderHeapCeilingArmed()) {
             const std::uint64_t shader_bytes =
                 static_cast<std::uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
-            const blackwall::Status compiled =
-                blackwall::gpu::CompileShader(ShimShaderHeap(), shader_bytes, build);
-            if (!compiled.ok()) {
-                std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-                retry_under_twin();
-                if (FAILED(hr) || !entry->native) {
-                    entry->native = nullptr;
-                    return compiled.code == blackwall::StatusCode::ShaderError
-                               ? static_cast<int32_t>(E_OUTOFMEMORY)
-                               : static_cast<int32_t>(hr);
-                }
+            const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+                shader_bytes, build,
+                [&]() {
+                    retry_under_twin();
+                    return entry->native != nullptr;
+                },
+                &hr);
+            if (FAILED(ceiling_hr) || !entry->native) {
+                entry->native = nullptr;
+                return static_cast<int32_t>(ceiling_hr);
             }
         } else {
             const blackwall::Status built = build(0);
@@ -31227,9 +31467,7 @@ static int32_t CreateComputePipelineStateHandleBody(
             pso_desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
         }
         if (!entry->native) {
-            HRESULT hr = GuardedCreateComputePipeline(
-                native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
-                compute_shape, &dev.pso_refused);
+            HRESULT hr = E_FAIL;
             // i311: the refusal the console pairing's under-bind gets is answered
             // with one retry under the runtime-coverage twin. A state the twin
             // built is flagged and kept out of the library and the disk blob
@@ -31239,8 +31477,9 @@ static int32_t CreateComputePipelineStateHandleBody(
             // dispatch binds the plain signature the twin's state does not
             // match.
             bool twin_built = false;
-            if (hr == E_INVALIDARG && entry->native == nullptr &&
-                SUCCEEDED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) {
+            const auto retry_under_twin = [&]() {
+                if (hr != E_INVALIDARG || entry->native != nullptr) return;
+                if (FAILED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) return;
                 pso_desc.pRootSignature = rs_it->second->native_extended;
                 pso_desc.CachedPSO.pCachedBlob = nullptr;
                 pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
@@ -31248,9 +31487,45 @@ static int32_t CreateComputePipelineStateHandleBody(
                     native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
                     compute_shape, &dev.pso_refused);
                 twin_built = SUCCEEDED(hr) && entry->native != nullptr;
-            }
-            if (FAILED(hr) || !entry->native) {
-                return static_cast<int32_t>(hr);
+            };
+            if (ShaderHeapCeilingArmed()) {
+                // N7: the handle compute build goes through the same ceiling
+                // decision as the handle graphics build, in the same order and
+                // charging the compute shader bytecode only. The state this
+                // builds is cached for the device's life, so the bytes are held
+                // rather than handed back, as the graphics handle path holds
+                // them.
+                const std::uint64_t shader_bytes =
+                    static_cast<std::uint64_t>(cs_tr.pc_bytecode.size());
+                const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+                    hr = GuardedCreateComputePipeline(
+                        native_dev, pso_desc, &entry->native, library_digest,
+                        cs_tr.translated_hash, compute_shape, &dev.pso_refused);
+                    if (FAILED(hr) || !entry->native) {
+                        return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                        "CreateComputePipelineState failed");
+                    }
+                    return blackwall::Status::Ok();
+                };
+                const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+                    shader_bytes, build,
+                    [&]() {
+                        retry_under_twin();
+                        return entry->native != nullptr;
+                    },
+                    &hr);
+                if (FAILED(ceiling_hr) || !entry->native) {
+                    entry->native = nullptr;
+                    return static_cast<int32_t>(ceiling_hr);
+                }
+            } else {
+                hr = GuardedCreateComputePipeline(
+                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
+                    compute_shape, &dev.pso_refused);
+                retry_under_twin();
+                if (FAILED(hr) || !entry->native) {
+                    return static_cast<int32_t>(hr);
+                }
             }
             if (!twin_built && dev.active_library && dev.active_library->native) {
                 if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),

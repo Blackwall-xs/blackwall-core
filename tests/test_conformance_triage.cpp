@@ -91,11 +91,14 @@ void CheckClassFields() {
 void CheckKnownFindingSuppressed(const FindingsSummary& baseline) {
     const FindingsSummary recorded = LoadFixture("run-known.json");
     const TriageReport report = Triage(baseline, recorded);
-    SX_REQUIRE(report.known == 3u);
+    // run-known.json carries the eleven lifted cases; wave_reduce_u32 and
+    // cfg_divergence pass since issue #573, so trig_preop_f64 is the one known
+    // finding the merged 17-case baseline still records.
+    SX_REQUIRE(report.known == 1u);
     SX_REQUIRE(report.new_findings == 0u);
     SX_REQUIRE(report.fixed == 0u);
     SX_REQUIRE(report.changed == 0u);
-    SX_REQUIRE(report.entries.size() == 3u);
+    SX_REQUIRE(report.entries.size() == 1u);
     const TriageEntry* known = FindEntry(report, "trig_preop_f64", TriageKind::kKnown);
     SX_REQUIRE(known != nullptr);
     SX_REQUIRE(known->recorded == CaseOutcome::kFinding);
@@ -103,7 +106,7 @@ void CheckKnownFindingSuppressed(const FindingsSummary& baseline) {
     SX_REQUIRE(std::string(TriageKindName(known->kind)) == "known");
     SX_REQUIRE(TriageLine(*known).find("kind=known") != std::string::npos);
     SX_REQUIRE(TriageSummaryLine(report) ==
-               "[blackwall-conformance-triage-summary] known=3 new=0 fixed=0 changed=0");
+               "[blackwall-conformance-triage-summary] known=1 new=0 fixed=0 changed=0");
     SX_REQUIRE(!TriageFails(report, false));
 }
 
@@ -111,7 +114,7 @@ void CheckNewFindingFails(const FindingsSummary& baseline) {
     const FindingsSummary recorded = LoadFixture("run-new-finding.json");
     const TriageReport report = Triage(baseline, recorded);
     SX_REQUIRE(report.new_findings == 1u);
-    SX_REQUIRE(report.known == 3u);
+    SX_REQUIRE(report.known == 1u);
     SX_REQUIRE(report.fixed == 0u);
     const TriageEntry* fresh = FindEntry(report, "alu_i32", TriageKind::kNew);
     SX_REQUIRE(fresh != nullptr);
@@ -126,7 +129,7 @@ void CheckNewFindingFails(const FindingsSummary& baseline) {
 void CheckFixedAndChangedReported(const FindingsSummary& baseline) {
     const FindingsSummary recorded = LoadFixture("run-fixed.json");
     const TriageReport report = Triage(baseline, recorded);
-    SX_REQUIRE(report.known == 2u);
+    SX_REQUIRE(report.known == 0u);
     SX_REQUIRE(report.new_findings == 0u);
     SX_REQUIRE(report.fixed == 1u);
     SX_REQUIRE(report.changed == 1u);
@@ -181,7 +184,9 @@ void CheckDocumentRoundTrip(const FindingsSummary& baseline) {
             SX_REQUIRE(b.cases[i].outcome == a.cases[i].outcome);
         }
     }
-    // The baseline compared with itself is all known and never fails.
+    // The baseline compared with itself is all known and never fails: with
+    // issue #573 fixed, the three findings left are trig_preop_f64,
+    // driver_signed_zero and driver_nan_compare.
     const TriageReport self = Triage(baseline, baseline);
     SX_REQUIRE(self.known == 3u);
     SX_REQUIRE(self.new_findings == 0u);
@@ -207,13 +212,26 @@ int main() {
     SX_REQUIRE(baseline.adapters[0].vendor == "0x1002");
     SX_REQUIRE(baseline.adapters[0].device_family_class == "RDNA 2");
     SX_REQUIRE(baseline.adapters[0].driver_version_class == "32.0");
-    SX_REQUIRE(baseline.adapters[0].cases.size() == 11u);
+    SX_REQUIRE(baseline.adapters[0].cases.size() == 17u);
     SX_REQUIRE(baseline.adapters[1].vendor == "0x1414");
     SX_REQUIRE(baseline.adapters[1].device_family_class == "warp");
     SX_REQUIRE(baseline.adapters[1].driver_version_class == "10.0");
-    SX_REQUIRE(baseline.adapters[1].cases.size() == 11u);
+    SX_REQUIRE(baseline.adapters[1].cases.size() == 17u);
     for (const CaseRecord& warp_case : baseline.adapters[1].cases) {
         SX_REQUIRE(warp_case.outcome == CaseOutcome::kSkip);
+    }
+    // Issue #592: the six driver-miscompile shapes are recorded beside the
+    // lifted cases; two of them are known findings on the RDNA 2 class.
+    const char* shape_names[6] = {
+        "driver_fma_contraction", "driver_signed_zero", "driver_nan_compare",
+        "driver_i32_signed_div", "driver_i64_unsigned_div", "driver_i64_loop_carry",
+    };
+    for (const char* name : shape_names) {
+        bool found = false;
+        for (const CaseRecord& record : baseline.adapters[0].cases) {
+            if (record.case_name == name) found = true;
+        }
+        SX_REQUIRE(found);
     }
     CheckClassFields();
     CheckKnownFindingSuppressed(baseline);
