@@ -2149,13 +2149,15 @@ void TestBootReportAudioSilentFallback() {
 }
 
 // Issue #836: one synthetic boot with --run-dir leaves the run-evidence
-// directory the offline builder accepts. Every emitted artifact parses, keeps
-// the title id contract only (no user or directory path), and lacks
-// av-sync.json because no audio evidence document exists; the emitter logs the
-// named skip reason, and blackwall run-evidence turns the directory into a
-// record that fails only the criteria the synthetic run did not satisfy,
-// naming audio absence. With the flag absent no directory or file is created.
+// directory the offline builder accepts. Issue #923: the same boot arms the
+// live AV-sync producer into av-sync.json, so the directory carries all seven
+// artifacts, the document parses as blackwall.av-sync.evidence/1 with present
+// true, the builder passes audio_present, an explicit caller path still wins
+// and leaves the directory's named skip line, a boot with neither a frame nor
+// an audio pass keeps the skip line, and with the flag absent no directory or
+// file is created.
 void TestRunEvidenceDirectoryThroughRunner() {
+    ScopedEnvVar av_sync_env("BLACKWALL_AV_SYNC_EVIDENCE");
     const std::string run_dir =
         (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_run").string();
     const std::string record_path = TempPath("blackwall_boot_report_run_evidence_record.json");
@@ -2177,14 +2179,15 @@ void TestRunEvidenceDirectoryThroughRunner() {
     SX_REQUIRE(boot.exit_code == 0);
     SX_REQUIRE(boot.leaked_letters.empty());
     SX_REQUIRE(Contains(boot.output, "[Blackwall][run-evidence-dir]"));
-    SX_REQUIRE(Contains(boot.output, "skipped av-sync.json"));
-    SX_REQUIRE(Contains(boot.output, blackwall::kRunEvidenceAudioAbsentReason));
-    SX_REQUIRE(Contains(boot.output, "artifacts=6/7"));
+    SX_REQUIRE(!Contains(boot.output, "skipped av-sync.json"));
+    SX_REQUIRE(Contains(boot.output, "av-sync.json present"));
+    SX_REQUIRE(Contains(boot.output, "artifacts=7/7"));
 
     const char* required[] = {
         blackwall::kRunEvidenceRunFile,        blackwall::kRunEvidenceBootReportFile,
         blackwall::kRunEvidenceFrameLogFile,   blackwall::kRunEvidenceInputFile,
         blackwall::kRunEvidenceSaveFile,       blackwall::kRunEvidenceMemoryFile,
+        blackwall::kRunEvidenceAvSyncFile,
     };
     for (const char* file : required) {
         const std::filesystem::path path = std::filesystem::path(run_dir) / file;
@@ -2197,10 +2200,9 @@ void TestRunEvidenceDirectoryThroughRunner() {
         SX_REQUIRE(!Contains(text, "Users"));
         SX_REQUIRE(text.find('\\') == std::string::npos);
     }
-    SX_REQUIRE(!std::filesystem::exists(std::filesystem::path(run_dir) /
-                                        blackwall::kRunEvidenceAvSyncFile));
 
-    // Every emitted JSON document parses.
+    // Every emitted JSON document parses and the live audio document carries
+    // the AV-sync schema with present true.
     blackwall::diag::Json doc;
     std::string parse_error;
     for (const char* file : {blackwall::kRunEvidenceRunFile,
@@ -2211,6 +2213,30 @@ void TestRunEvidenceDirectoryThroughRunner() {
         const std::string text =
             ReadText((std::filesystem::path(run_dir) / file).string());
         SX_REQUIRE(blackwall::diag::Json::Parse(text, &doc, &parse_error));
+    }
+    {
+        const std::string text =
+            ReadText((std::filesystem::path(run_dir) / blackwall::kRunEvidenceAvSyncFile)
+                         .string());
+        SX_REQUIRE(blackwall::diag::Json::Parse(text, &doc, &parse_error));
+        const blackwall::diag::Json* schema = doc.Find("schema");
+        const blackwall::diag::Json* present = doc.Find("present");
+        const blackwall::diag::Json* within_budget = doc.Find("within_budget");
+        const blackwall::diag::Json* failure_count = doc.Find("failure_count");
+        const blackwall::diag::Json* audio_callbacks = doc.Find("audio_callbacks");
+        SX_REQUIRE(schema != nullptr && schema->text == blackwall::kRunEvidenceAvSyncSchema);
+        SX_REQUIRE(present != nullptr && present->type == blackwall::diag::Json::Type::kBool &&
+                   present->boolean);
+        // The synthetic probe presents two frames and feeds no audio pass, so
+        // no audio device ever started: the live producer keeps the document
+        // within its sync budget with no failure instead of measuring drift
+        // against an audio timeline that never ran, and audio_present judges
+        // those quality fields and passes.
+        SX_REQUIRE(audio_callbacks != nullptr && audio_callbacks->number == 0);
+        SX_REQUIRE(within_budget != nullptr &&
+                   within_budget->type == blackwall::diag::Json::Type::kBool &&
+                   within_budget->boolean);
+        SX_REQUIRE(failure_count != nullptr && failure_count->number == 0);
     }
     BootReport parsed_report;
     SX_REQUIRE(blackwall::runtime::ParseBootReportJson(
@@ -2224,7 +2250,8 @@ void TestRunEvidenceDirectoryThroughRunner() {
                                     .string()),
                         blackwall::kFrameLogHeaderPrefix));
 
-    // The run-evidence verb accepts the directory and writes one record.
+    // The run-evidence verb accepts the directory and writes one record with
+    // the live audio document folded whole into its audio member.
     const ProcessResult verb = RunProcess(
         RunnerExe(),
         {"run-evidence", run_dir, "--tier", "30fps", "--out", record_path, "--json"},
@@ -2234,6 +2261,18 @@ void TestRunEvidenceDirectoryThroughRunner() {
     SX_REQUIRE(Contains(verb.output, "[run-evidence] wrote "));
     const std::string record = ReadText(record_path);
     SX_REQUIRE(!Contains(record, run_dir));
+    blackwall::diag::Json record_doc;
+    SX_REQUIRE(blackwall::diag::Json::Parse(record, &record_doc, &parse_error));
+    const blackwall::diag::Json* audio_member = record_doc.Find("audio");
+    SX_REQUIRE(audio_member != nullptr &&
+               audio_member->type == blackwall::diag::Json::Type::kObject);
+    const blackwall::diag::Json* audio_schema = audio_member->Find("schema");
+    const blackwall::diag::Json* audio_present = audio_member->Find("present");
+    SX_REQUIRE(audio_schema != nullptr &&
+               audio_schema->text == blackwall::kRunEvidenceAvSyncSchema);
+    SX_REQUIRE(audio_present != nullptr &&
+               audio_present->type == blackwall::diag::Json::Type::kBool &&
+               audio_present->boolean);
     const blackwall::bench::PlayabilityVerdict verdict =
         blackwall::bench::VerifyPlayabilityEvidence(record);
     SX_REQUIRE(verdict.status == blackwall::bench::PlayabilityStatus::kCriteriaFailed);
@@ -2246,49 +2285,85 @@ void TestRunEvidenceDirectoryThroughRunner() {
     SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::NoFatalFault));
     SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::MemoryHeadroom));
     SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::AudioPresent));
+    const auto* audio_row = verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(audio_row != nullptr && Contains(audio_row->detail, "within its sync budget"));
     // The synthetic probe presents two frames and never reads input or writes a
-    // save; those criteria fail from the run's own evidence, and audio fails
-    // naming the absent audio evidence document.
+    // save; those criteria fail from the run's own evidence.
     SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::SustainedFrameRate));
     SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::InputPresent));
     SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::SavePresent));
-    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::AudioPresent));
-    const auto* audio_row = verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
-    SX_REQUIRE(audio_row != nullptr && Contains(audio_row->detail, "no audio"));
-    SX_REQUIRE(Contains(record, "\"audio\":{\"present\":false}"));
 
-    // When an audio evidence document exists in the directory the emitter
-    // keeps it, reports the directory complete and the builder passes audio
-    // evidence through whole.
+    // An explicit caller value for the AV-sync switch wins: that path receives
+    // the document and the run directory keeps the named skip line.
     {
-        std::ofstream av_doc(std::filesystem::path(run_dir) /
-                                 blackwall::kRunEvidenceAvSyncFile,
-                             std::ios::binary | std::ios::trunc);
-        SX_REQUIRE(static_cast<bool>(av_doc));
-        av_doc << "{\"schema\":\"blackwall.av-sync.evidence/1\",\"present\":true}";
-        av_doc.flush();
-        SX_REQUIRE(static_cast<bool>(av_doc));
+        ScopedEnvValue explicit_av_sync("BLACKWALL_AV_SYNC_EVIDENCE");
+        const std::string caller_path =
+            TempPath("blackwall_boot_report_av_sync_caller.json");
+        std::remove(caller_path.c_str());
+        explicit_av_sync.Set(caller_path);
+        const std::string caller_dir =
+            (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_caller")
+                .string();
+        std::filesystem::remove_all(caller_dir, ec);
+        const ProcessResult caller = RunProcess(
+            RunnerExe(),
+            {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--run-dir",
+             caller_dir, "--frames", "2"},
+            log_path);
+        SX_REQUIRE(caller.started);
+        if (caller.exit_code != 0) {
+            std::fprintf(stderr, "[test_boot_report] caller AV-sync boot output:\n%s\n",
+                         caller.output.c_str());
+        }
+        SX_REQUIRE(caller.exit_code == 0);
+        SX_REQUIRE(caller.leaked_letters.empty());
+        SX_REQUIRE(Contains(caller.output, "skipped av-sync.json"));
+        SX_REQUIRE(Contains(caller.output, blackwall::kRunEvidenceAudioAbsentReason));
+        SX_REQUIRE(Contains(caller.output, "artifacts=6/7"));
+        SX_REQUIRE(!Contains(caller.output, "av-sync.json present"));
+        SX_REQUIRE(!std::filesystem::exists(
+            std::filesystem::path(caller_dir) / blackwall::kRunEvidenceAvSyncFile));
+        SX_REQUIRE(std::filesystem::exists(caller_path));
+        blackwall::diag::Json caller_doc;
+        SX_REQUIRE(blackwall::diag::Json::Parse(ReadText(caller_path), &caller_doc, &parse_error));
+        const blackwall::diag::Json* caller_schema = caller_doc.Find("schema");
+        const blackwall::diag::Json* caller_present = caller_doc.Find("present");
+        SX_REQUIRE(caller_schema != nullptr &&
+                   caller_schema->text == blackwall::kRunEvidenceAvSyncSchema);
+        SX_REQUIRE(caller_present != nullptr &&
+                   caller_present->type == blackwall::diag::Json::Type::kBool &&
+                   caller_present->boolean);
+        explicit_av_sync.Clear();
+        std::filesystem::remove_all(caller_dir, ec);
+        std::remove(caller_path.c_str());
     }
-    const ProcessResult with_audio = RunProcess(
-        RunnerExe(),
-        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--run-dir",
-         run_dir, "--frames", "2"},
-        log_path);
-    SX_REQUIRE(with_audio.started);
-    SX_REQUIRE(with_audio.exit_code == 0);
-    SX_REQUIRE(Contains(with_audio.output, "av-sync.json present"));
-    SX_REQUIRE(Contains(with_audio.output, "artifacts=7/7"));
-    const ProcessResult audio_verb = RunProcess(
-        RunnerExe(),
-        {"run-evidence", run_dir, "--tier", "30fps", "--out", record_path, "--json"},
-        log_path);
-    SX_REQUIRE(audio_verb.started);
-    SX_REQUIRE(audio_verb.exit_code == 0);
-    SX_REQUIRE(Contains(ReadText(record_path),
-                        "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\","
-                        "\"present\":true}"));
-    std::filesystem::remove(std::filesystem::path(run_dir) /
-                            blackwall::kRunEvidenceAvSyncFile, ec);
+
+    // A boot with neither a presented frame nor an audio pass leaves the
+    // document absent and keeps the named skip line.
+    {
+        const std::string silent_dir =
+            (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_silent")
+                .string();
+        std::filesystem::remove_all(silent_dir, ec);
+        const ProcessResult silent = RunProcess(
+            RunnerExe(),
+            {"boot", PackagePath("silent_probe"), "--headless", "--warp", "--run-dir",
+             silent_dir},
+            log_path);
+        SX_REQUIRE(silent.started);
+        if (silent.exit_code != 0) {
+            std::fprintf(stderr, "[test_boot_report] silent run-dir boot output:\n%s\n",
+                         silent.output.c_str());
+        }
+        SX_REQUIRE(silent.exit_code == 0);
+        SX_REQUIRE(silent.leaked_letters.empty());
+        SX_REQUIRE(Contains(silent.output, "skipped av-sync.json"));
+        SX_REQUIRE(Contains(silent.output, blackwall::kRunEvidenceAudioAbsentReason));
+        SX_REQUIRE(!std::filesystem::exists(
+            std::filesystem::path(silent_dir) / blackwall::kRunEvidenceAvSyncFile));
+        std::filesystem::remove_all(silent_dir, ec);
+    }
 
     // With the flag absent no run-directory line is printed and no directory
     // is created.
@@ -2315,6 +2390,54 @@ void TestRunEvidenceDirectoryThroughRunner() {
     std::filesystem::remove_all(absent_dir, ec);
     std::remove(record_path.c_str());
     std::remove(log_path.c_str());
+}
+
+// Issue #923: the run directory's AV-sync switch is snapshotted by the
+// boot-mode environment guard and restored when the boot returns, so a second
+// boot in the same process never inherits the first boot's path and a caller
+// value comes back unchanged.
+void TestRunEvidenceAvSyncSwitchRestoredBetweenBoots() {
+    ScopedEnvVar av_sync_env("BLACKWALL_AV_SYNC_EVIDENCE");
+    const std::string run_dir =
+        (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_av_sync_restore")
+            .string();
+    std::error_code ec;
+    std::filesystem::remove_all(run_dir, ec);
+
+    blackwall::EmulatorConfig config;
+    config.run_dir = run_dir;
+    config.headless = true;
+    config.prefer_warp = true;
+    blackwall::Emulator first(config);
+    const blackwall::Status first_status =
+        first.BootPackage(PackagePath("default_boot_probe"));
+    if (!first_status.ok()) {
+        std::fprintf(stderr, "[test_boot_report] first restore boot failed: %s\n",
+                     first_status.message.c_str());
+    }
+    SX_REQUIRE(first_status.ok());
+    const char* after_first = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(after_first == nullptr || after_first[0] == '\0');
+
+    // A caller value is put back unchanged after a run-dir boot as well.
+    const std::string caller_path =
+        TempPath("blackwall_boot_report_av_sync_restore_caller.json");
+    std::remove(caller_path.c_str());
+    ScopedEnvValue caller_value("BLACKWALL_AV_SYNC_EVIDENCE");
+    caller_value.Set(caller_path);
+    blackwall::Emulator second(config);
+    const blackwall::Status second_status =
+        second.BootPackage(PackagePath("default_boot_probe"));
+    if (!second_status.ok()) {
+        std::fprintf(stderr, "[test_boot_report] second restore boot failed: %s\n",
+                     second_status.message.c_str());
+    }
+    SX_REQUIRE(second_status.ok());
+    const char* restored = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(restored != nullptr && caller_path == restored);
+    caller_value.Clear();
+    std::remove(caller_path.c_str());
+    std::filesystem::remove_all(run_dir, ec);
 }
 
 void TestDeviceRemovalProbeThroughRunner() {
@@ -2373,6 +2496,7 @@ int main() {
     TestDeviceRemovalBootReportFields();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();
+    TestRunEvidenceAvSyncSwitchRestoredBetweenBoots();
     TestBootErrorReportCarriesRequestedSwitches();
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();

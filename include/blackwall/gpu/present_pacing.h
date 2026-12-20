@@ -147,6 +147,13 @@ struct PacingTelemetry {
 // The average present latency, or 0 when nothing was presented.
 uint64_t AveragePresentLatencyUs(const PacingTelemetry& telemetry);
 
+// Issue #757: the class B switch BLACKWALL_FRAME_LOG_GPU_US arms the per-frame
+// GPU tick path. Exact `1` arms it and anything else, absent or empty, leaves
+// the pacer reading no tick and writing no gpu_us. Read once per process; the
+// shim consults this same answer before it installs its live tick source, so
+// the pacer and the source agree and an unarmed run allocates no query heap.
+bool FrameGpuUsCaptureArmed();
+
 class PresentPacer {
 public:
     // Microseconds on a monotonic clock.

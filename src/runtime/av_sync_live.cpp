@@ -225,6 +225,16 @@ void FeedFrameLocked(LiveAvSyncState& state, int64_t timestamp_us, uint64_t fram
         state.next_frame_index = frame_index + 1;
         return;
     }
+    // Drift is measured against the audio device's played position, which only
+    // exists once an audio pass has started the device (ConsumeTo advances
+    // nothing before that). A frame-only run has no audio timeline to be out of
+    // budget against, so it records no drift failure; a run with any audio pass
+    // is judged exactly as before.
+    if (state.device_started == 0) {
+        ++state.frames_presented;
+        state.next_frame_index = frame_index + 1;
+        return;
+    }
     const uint64_t expected =
         ExpectedSamplesForFrame(frame_index, state.sample_rate, state.video_hz);
     const int64_t drift = static_cast<int64_t>(state.samples_played) - static_cast<int64_t>(expected);

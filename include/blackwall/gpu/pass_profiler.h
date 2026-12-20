@@ -191,6 +191,63 @@ private:
     FrameGpuTicks begin_{};
 };
 
+// Issue #922: the live frame GPU timestamp tick adapter. The present pacer
+// samples its tick source twice per frame, at the frame origin and when the
+// frame closes. A D3D12 queue cannot answer a timestamp pair in the frame that
+// recorded it without making the present path wait on the GPU, so the adapter
+// answers the pair the previous frame recorded, once that submission's fence
+// has passed: one frame of lag, no stall. FrameGpuTimestampPair owns the
+// frequency, disjoint and span-over-ceiling refusals; a refused or unavailable
+// pair answers false, leaves the frame with no gpu_us and is counted.
+//
+// The queue half is a port. The shim implements one bounded two-slot D3D12
+// timestamp query heap, its readback buffer, a fence and the timestamp command
+// lists behind it, and a device-free test injects its own query results.
+struct FrameGpuQueryResult {
+    bool available = false;
+    FrameGpuTicks begin{};
+    FrameGpuTicks end{};
+};
+
+class FrameGpuQueryPort {
+public:
+    virtual ~FrameGpuQueryPort() = default;
+    // Polls the previous frame's submission without blocking. Answers true and
+    // fills `out` when its fence passed and the readback answered both values;
+    // answers false and leaves the pair pending while the GPU has not finished,
+    // and answers false with the pair cleared when no pair exists.
+    virtual bool TryReadPrevious(FrameGpuQueryResult* out) = 0;
+    // Records the frame's begin timestamp at the head of its submissions; false
+    // when no pair can be recorded (no timestamp support, a previous pair still
+    // in flight, or a host refusal).
+    virtual bool RecordBegin() = 0;
+    // Records the frame's end timestamp after the frame's submissions and
+    // closes the pair. A no-op when RecordBegin did not start a pair.
+    virtual void RecordEnd() = 0;
+};
+
+class FrameGpuTickAdapter {
+public:
+    // The frame origin sample: polls the previous pair, records the new frame's
+    // begin timestamp and answers the previous pair's begin tick when it is
+    // complete and accepted by the bounded pair.
+    bool SampleBegin(FrameGpuQueryPort* port, FrameGpuTicks* out);
+    // The frame close sample: records the new frame's end timestamp and answers
+    // the pending pair's end tick.
+    bool SampleEnd(FrameGpuQueryPort* port, FrameGpuTicks* out);
+    uint64_t resolved_total() const { return resolved_total_; }
+    uint64_t refused_total() const { return refused_total_; }
+    bool pending() const { return has_pending_; }
+
+private:
+    FrameGpuTimestampPair pair_;
+    FrameGpuTicks begin_{};
+    FrameGpuTicks end_{};
+    bool has_pending_ = false;
+    uint64_t resolved_total_ = 0;
+    uint64_t refused_total_ = 0;
+};
+
 // The run's totals, per queue and per pass name, from the resolved passes.
 struct QueueAggregate {
     QueueKind queue = QueueKind::Unknown;

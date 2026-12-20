@@ -94,7 +94,7 @@ behind one class B switch, off by default:
 
 | Switch | Value | Effect |
 | :--- | :--- | :--- |
-| `BLACKWALL_AV_SYNC_EVIDENCE` | a non-empty path | Arms the shared live accumulator; periodic checkpoints and the run-end write put one `blackwall.av-sync.evidence/1` document at that path. Unset or empty opens no file and changes nothing. |
+| `BLACKWALL_AV_SYNC_EVIDENCE` | a non-empty path | Arms the shared live accumulator; periodic checkpoints and the run-end write put one `blackwall.av-sync.evidence/1` document at that path. Unset or empty opens no file and changes nothing. A boot armed with `--run-dir DIR` publishes this switch to `DIR/av-sync.json` for that boot when it is unset or empty; an explicit caller value wins. |
 
 `LiveAvSyncFeed` accumulates the harness fields (frames presented, audio
 callbacks, samples produced, played, dropped and missing, underrun and overrun
@@ -122,6 +122,25 @@ the pacer writes a periodic checkpoint every second of frame timestamps. The
 emitted document is the same `AvSyncEvidenceJson` shape, with `present: true`,
 so it drops into a playability record's `audio` member unchanged and passes
 `VerifyPlayabilityEvidence`'s `audio_present` criterion.
+
+**Run evidence directory (`--run-dir`, issue #923).** When a boot is armed with
+`--run-dir DIR` and `BLACKWALL_AV_SYNC_EVIDENCE` is unset or empty, the runner
+publishes the switch to `DIR/av-sync.json` before the guest and the shim
+modules start. The boot-mode environment guard snapshots the switch first and
+restores the caller's value when the boot returns, so a second boot in the same
+process never inherits the first boot's path. An explicit caller value is left
+untouched and wins: that path receives the document and the run directory logs
+the named skip line for `av-sync.json`. At run end the audio document is
+finished before the run-directory guard counts artifacts, so an in-process boot
+that presented at least one frame or fed at least one audio pass writes
+`av-sync.json` with schema `blackwall.av-sync.evidence/1` and `present: true`,
+the emitter logs `artifacts=7/7`, and `blackwall run-evidence DIR` passes
+`audio_present` from that document. A boot with neither a frame nor an audio
+pass leaves the file absent and keeps the skip line
+`skipped av-sync.json reason=no-audio-evidence-document (criterion:
+audio_present)`. In child-process mode the child shim inherits the path and its
+periodic checkpoints to `DIR/av-sync.json` are the evidence, because the parent
+process observed no events of its own.
 
 ## What the tests cover
 
@@ -170,9 +189,14 @@ so it drops into a playability record's `audio` member unchanged and passes
 - **Live feed switch**: in an unarmed child process the recorder is null, the
   switch off opens no file, `Finish` answers false and the pacer takes the same
   number of injected clock calls as a run with no recorder. In an armed child
-  process (90 frames through the process-wide recorder and the emulator's
-  finish hook) the switch writes a valid document whose `audio` member passes
-  the playability verifier.
+  process (90 frames through the process-wide recorder and the runner finish
+  hook) the switch writes a valid document whose `audio` member passes the
+  playability verifier.
+- **Run-directory arming and skip**: `PublishRunEvidenceAvSyncPath` publishes
+  `DIR/av-sync.json` when the switch is unset or empty, leaves an explicit
+  caller path untouched, leaves the switch alone for an empty directory, and an
+  armed child process with neither a frame nor an audio pass answers false from
+  the finish and leaves no document.
 
 ## Honest gaps
 

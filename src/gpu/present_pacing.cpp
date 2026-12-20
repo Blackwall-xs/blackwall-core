@@ -29,18 +29,6 @@ constexpr uint64_t kMaxCountedSlotSkips = 1000000;
 // Frame durations kept in the rolling window are capped at one second.
 constexpr uint32_t kMaxSampleUs = 1000000;
 
-// Issue #757: the frame log's optional `gpu_us` field is class B: exact `1`
-// arms the bounded per-frame GPU timestamp pair, anything else leaves the
-// present path reading no tick and writing no gpu_us. Read once per process,
-// like the frame log switches it belongs to.
-bool FrameGpuUsCaptureArmed() {
-    static const bool armed = [] {
-        const char* value = std::getenv(kFrameLogGpuUsSwitchName);
-        return value != nullptr && std::strcmp(value, "1") == 0;
-    }();
-    return armed;
-}
-
 int64_t SteadyClockUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -53,6 +41,19 @@ uint64_t AveragePresentLatencyUs(const PacingTelemetry& telemetry) {
     const uint64_t frames = telemetry.frames_presented + telemetry.frames_refused;
     if (frames == 0) return 0;
     return telemetry.present_latency_us_total / frames;
+}
+
+// Issue #757: the frame log's optional `gpu_us` field is class B: exact `1`
+// arms the bounded per-frame GPU timestamp pair, anything else leaves the
+// present path reading no tick and writing no gpu_us. Read once per process,
+// like the frame log switches it belongs to, and shared with the shim's live
+// tick source (issue #922) so one answer arms both.
+bool FrameGpuUsCaptureArmed() {
+    static const bool armed = [] {
+        const char* value = std::getenv(kFrameLogGpuUsSwitchName);
+        return value != nullptr && std::strcmp(value, "1") == 0;
+    }();
+    return armed;
 }
 
 // Issue #851: one pacer-owned timer thread that signals the scheduled frame

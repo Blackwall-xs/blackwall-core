@@ -353,6 +353,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // (after the input and save evidence guards have written their documents),
     // writes the boot report into the run directory when an explicit --report
     // path took the boot report guard, and logs the named audio skip reason.
+    // Issue #923: constructed before the AV-sync guard below, so the AV-sync
+    // guard's destructor writes the audio document before this guard runs and
+    // counts the artifacts.
     struct RunEvidenceDirectoryGuard {
         bool armed = false;
         std::string directory;
@@ -660,6 +663,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             saved.push_back({blackwall::kFrameLogSessionEnvName, false, {}});
             saved.push_back({blackwall::input::kInputEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::save_evidence::kSaveEvidenceSwitchName, false, {}});
+            // Issue #923: the run directory arms the live AV-sync producer
+            // into av-sync.json for one boot and restores the caller's value.
+            saved.push_back({blackwall::audio::kAvSyncEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeRetryEnvSwitchName, false, {}});
             for (const char* name : blackwall::SafeModeDisabledSwitches()) {
@@ -707,6 +713,9 @@ Status Emulator::BootPackage(const std::string& package_dir) {
         set_env(blackwall::save_evidence::kSaveEvidenceSwitchName, save_path.c_str());
         set_env(blackwall::kFrameLogSwitchName, "1");
         set_env(blackwall::kFrameLogPathName, frame_log_path.c_str());
+        // Issue #923: arm the live AV-sync producer into the directory unless
+        // the caller named its own path, which wins and is left untouched.
+        (void)blackwall::PublishRunEvidenceAvSyncPath(config_.run_dir);
     }
 
     // Issue #759: arm the one-time safe-mode retry before the safe-mode state
@@ -1033,7 +1042,11 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // writes the blackwall.av-sync.evidence/1 document there at run end; unset
     // opens no file and changes nothing. The feed records only when at least
     // one frame or audio pass was observed, so a child-process boot whose
-    // shims ran in the guest process writes no document here.
+    // shims ran in the guest process writes no document here. Issue #923: this
+    // guard is constructed after the run-directory guard and the boot-mode
+    // environment guard, so its destructor finishes the audio document while
+    // the armed switch is still set and before the directory guard counts the
+    // artifacts.
     struct AvSyncEvidenceGuard {
         ~AvSyncEvidenceGuard() {
             (void)blackwall::audio::FinishAvSyncEvidenceFromEnvironment();

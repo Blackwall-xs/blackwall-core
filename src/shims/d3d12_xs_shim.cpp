@@ -1495,6 +1495,340 @@ PresentPacingState& PresentPacing() {
     return state;
 }
 
+#if defined(_WIN32)
+// Issue #922: the live GPU timestamp tick source behind the frame log's
+// `gpu_us`. One bounded two-slot D3D12 timestamp query heap pair on the shim
+// device, a readback buffer, a fence and two short command lists that bracket
+// the frame in submission order: the begin list records slot 0 at the head of
+// the frame's work, the end list records slot 1 after the frame's submissions,
+// resolves both slots into the readback buffer and signals the fence. The next
+// frame polls that fence and maps the readback only after the GPU has finished,
+// so the present path never waits on the GPU. The pair answered on frame N is
+// the pair frame N-1 recorded. Any refusal (no timestamp frequency, a heap,
+// resource, allocator, list or fence that did not come up, or a pair still in
+// flight) answers no reading and releases what it made.
+class LiveFrameGpuSource final : public blackwall::gpu::passes::FrameGpuQueryPort {
+public:
+    std::mutex mutex;
+    blackwall::gpu::passes::FrameGpuTickAdapter adapter;
+    bool expect_begin = true;
+    ID3D12Device* device = nullptr;
+    ID3D12CommandQueue* queue = nullptr;
+    bool owns_queue = false;
+    ID3D12QueryHeap* heap = nullptr;
+    ID3D12Resource* readback = nullptr;
+    ID3D12CommandAllocator* begin_alloc = nullptr;
+    ID3D12GraphicsCommandList* begin_list = nullptr;
+    ID3D12CommandAllocator* end_alloc = nullptr;
+    ID3D12GraphicsCommandList* end_list = nullptr;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_value = 0;
+    uint64_t pending_fence = 0;
+    uint64_t pending_begin_frequency = 0;
+    uint64_t pending_end_frequency = 0;
+    bool begin_recorded = false;
+    bool pending = false;
+    bool attempted = false;
+    bool unavailable = false;
+
+    void ReleasePairResources() {
+        if (begin_list) {
+            begin_list->Release();
+            begin_list = nullptr;
+        }
+        if (begin_alloc) {
+            begin_alloc->Release();
+            begin_alloc = nullptr;
+        }
+        if (end_list) {
+            end_list->Release();
+            end_list = nullptr;
+        }
+        if (end_alloc) {
+            end_alloc->Release();
+            end_alloc = nullptr;
+        }
+        if (readback) {
+            readback->Release();
+            readback = nullptr;
+        }
+        if (heap) {
+            heap->Release();
+            heap = nullptr;
+        }
+        if (fence) {
+            fence->Release();
+            fence = nullptr;
+        }
+        begin_recorded = false;
+        pending = false;
+    }
+
+    void ReleaseQueue() {
+        if (queue) {
+            queue->Release();
+            queue = nullptr;
+        }
+        owns_queue = false;
+    }
+
+    void Unbind() {
+        ReleasePairResources();
+        ReleaseQueue();
+        if (device) {
+            device->Release();
+            device = nullptr;
+        }
+        fence_value = 0;
+        pending_fence = 0;
+        pending_begin_frequency = 0;
+        pending_end_frequency = 0;
+        attempted = false;
+        unavailable = false;
+        expect_begin = true;
+        adapter = blackwall::gpu::passes::FrameGpuTickAdapter{};
+    }
+
+    void Bind(ID3D12Device* native_device, ID3D12CommandQueue* frame_queue) {
+        if (native_device == nullptr) return;
+        if (device == native_device && (frame_queue == nullptr || queue == frame_queue)) return;
+        if (device != nullptr) Unbind();
+        device = native_device;
+        device->AddRef();
+        if (frame_queue != nullptr) {
+            queue = frame_queue;
+            queue->AddRef();
+            owns_queue = false;
+        }
+    }
+
+    bool EnsureCreated() {
+        if (attempted) return !unavailable;
+        attempted = true;
+        if (device == nullptr) {
+            unavailable = true;
+            return false;
+        }
+        if (queue == nullptr) {
+            D3D12_COMMAND_QUEUE_DESC queue_desc{};
+            queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+            queue_desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            queue_desc.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+            ID3D12CommandQueue* made = nullptr;
+            if (FAILED(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&made))) || made == nullptr) {
+                unavailable = true;
+                return false;
+            }
+            queue = made;
+            owns_queue = true;
+        }
+        UINT64 frequency = 0;
+        if (FAILED(queue->GetTimestampFrequency(&frequency)) || frequency == 0) {
+            unavailable = true;
+            ReleaseQueue();
+            return false;
+        }
+        const auto fail = [this]() {
+            unavailable = true;
+            ReleasePairResources();
+            if (owns_queue) ReleaseQueue();
+            return false;
+        };
+        D3D12_QUERY_HEAP_DESC heap_desc{};
+        heap_desc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        heap_desc.Count = blackwall::gpu::passes::kFrameGpuQueryCapacity;
+        heap_desc.NodeMask = 0;
+        if (FAILED(device->CreateQueryHeap(&heap_desc, IID_PPV_ARGS(&heap))) || heap == nullptr) {
+            heap = nullptr;
+            return fail();
+        }
+        D3D12_HEAP_PROPERTIES readback_heap{};
+        readback_heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC readback_desc{};
+        readback_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        readback_desc.Width =
+            static_cast<uint64_t>(blackwall::gpu::passes::kFrameGpuQueryCapacity) * sizeof(uint64_t);
+        readback_desc.Height = 1;
+        readback_desc.DepthOrArraySize = 1;
+        readback_desc.MipLevels = 1;
+        readback_desc.SampleDesc.Count = 1;
+        readback_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device->CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE,
+                                                   &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                   nullptr, IID_PPV_ARGS(&readback))) ||
+            readback == nullptr) {
+            readback = nullptr;
+            return fail();
+        }
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&begin_alloc))) ||
+            begin_alloc == nullptr ||
+            FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, begin_alloc,
+                                             nullptr, IID_PPV_ARGS(&begin_list))) ||
+            begin_list == nullptr) {
+            return fail();
+        }
+        begin_list->Close();
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                  IID_PPV_ARGS(&end_alloc))) ||
+            end_alloc == nullptr ||
+            FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, end_alloc,
+                                             nullptr, IID_PPV_ARGS(&end_list))) ||
+            end_list == nullptr) {
+            return fail();
+        }
+        end_list->Close();
+        if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))) ||
+            fence == nullptr) {
+            fence = nullptr;
+            return fail();
+        }
+        return true;
+    }
+
+    bool RecordBegin() override {
+        if (!EnsureCreated()) return false;
+        if (pending || begin_recorded) return false;
+        UINT64 frequency = 0;
+        if (FAILED(queue->GetTimestampFrequency(&frequency)) || frequency == 0) return false;
+        if (FAILED(begin_alloc->Reset())) return false;
+        if (FAILED(begin_list->Reset(begin_alloc, nullptr))) return false;
+        begin_list->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+        if (FAILED(begin_list->Close())) return false;
+        ID3D12CommandList* lists[] = {begin_list};
+        queue->ExecuteCommandLists(1, lists);
+        pending_begin_frequency = frequency;
+        begin_recorded = true;
+        return true;
+    }
+
+    void RecordEnd() override {
+        if (!begin_recorded || pending) return;
+        if (!EnsureCreated()) {
+            begin_recorded = false;
+            return;
+        }
+        UINT64 frequency = 0;
+        if (FAILED(queue->GetTimestampFrequency(&frequency)) || frequency == 0) {
+            begin_recorded = false;
+            return;
+        }
+        if (FAILED(end_alloc->Reset())) {
+            begin_recorded = false;
+            return;
+        }
+        if (FAILED(end_list->Reset(end_alloc, nullptr))) {
+            begin_recorded = false;
+            return;
+        }
+        end_list->EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+        end_list->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0,
+                                   blackwall::gpu::passes::kFrameGpuQueryCapacity, readback, 0);
+        if (FAILED(end_list->Close())) {
+            begin_recorded = false;
+            return;
+        }
+        ID3D12CommandList* lists[] = {end_list};
+        queue->ExecuteCommandLists(1, lists);
+        ++fence_value;
+        if (FAILED(queue->Signal(fence, fence_value))) {
+            begin_recorded = false;
+            return;
+        }
+        pending_fence = fence_value;
+        pending_end_frequency = frequency;
+        pending = true;
+        begin_recorded = false;
+    }
+
+    bool TryReadPrevious(blackwall::gpu::passes::FrameGpuQueryResult* out) override {
+        if (out != nullptr) *out = blackwall::gpu::passes::FrameGpuQueryResult{};
+        if (!EnsureCreated() || !pending) return false;
+        // Poll once, never wait: a pair the GPU has not finished stays pending
+        // and no new pair is recorded over its slots this frame.
+        if (fence->GetCompletedValue() < pending_fence) return false;
+        uint64_t values[blackwall::gpu::passes::kFrameGpuQueryCapacity] = {};
+        D3D12_RANGE range{0, sizeof(values)};
+        void* data = nullptr;
+        const HRESULT hr = readback->Map(0, &range, &data);
+        if (FAILED(hr) || data == nullptr) {
+            pending = false;
+            return false;
+        }
+        std::memcpy(values, data, sizeof(values));
+        D3D12_RANGE no_write{0, 0};
+        readback->Unmap(0, &no_write);
+        pending = false;
+        if (out == nullptr) return true;
+        out->available = true;
+        out->begin.ticks = values[0];
+        out->begin.frequency_hz = pending_begin_frequency;
+        out->end.ticks = values[1];
+        out->end.frequency_hz = pending_end_frequency;
+        return true;
+    }
+};
+
+LiveFrameGpuSource& SharedFrameGpuSource() {
+    static LiveFrameGpuSource* source = new LiveFrameGpuSource();
+    return *source;
+}
+
+// The present pacer's GPU tick callback: the begin tick at the frame origin and
+// the end tick at frame close.
+bool ShimFrameGpuTickSample(blackwall::gpu::passes::FrameGpuTicks* tick) {
+    LiveFrameGpuSource& source = SharedFrameGpuSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    if (source.expect_begin) {
+        source.expect_begin = false;
+        return source.adapter.SampleBegin(&source, tick);
+    }
+    source.expect_begin = true;
+    return source.adapter.SampleEnd(&source, tick);
+}
+
+void PresentPacingInstallFrameGpuTicks() {
+    PresentPacingState& state = PresentPacing();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.pacer.SetGpuTicks(&ShimFrameGpuTickSample);
+}
+
+// Arms and binds the live tick source on the present pacer when the class B
+// frame-log GPU-time switch is on; with the switch off no pair is made.
+void ArmLiveFrameGpuTicks(void* native_device, void* frame_queue) {
+    if (!blackwall::gpu::FrameGpuUsCaptureArmed()) return;
+    static std::atomic<bool> installed{false};
+    if (!installed.exchange(true, std::memory_order_acq_rel)) PresentPacingInstallFrameGpuTicks();
+    LiveFrameGpuSource& source = SharedFrameGpuSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    source.Bind(static_cast<ID3D12Device*>(native_device),
+                static_cast<ID3D12CommandQueue*>(frame_queue));
+}
+
+void ArmLiveFrameGpuTicksForHandleDevice(uint64_t device_handle, void* frame_queue) {
+    if (!blackwall::gpu::FrameGpuUsCaptureArmed()) return;
+    ID3D12Device* native = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        auto it = g_devices.find(device_handle);
+        if (it != g_devices.end() && it->second->backend) {
+            native = static_cast<ID3D12Device*>(it->second->backend->NativeDevice());
+        }
+    }
+    if (native == nullptr) return;
+    native->AddRef();
+    ArmLiveFrameGpuTicks(native, frame_queue);
+    native->Release();
+}
+
+void ReleaseLiveFrameGpuTicks(void* native_device) {
+    LiveFrameGpuSource& source = SharedFrameGpuSource();
+    std::lock_guard<std::mutex> lock(source.mutex);
+    if (source.device != nullptr && source.device != native_device) return;
+    source.Unbind();
+}
+#endif
+
 // `--fcap N` (the `BLACKWALL_FCAP` the runner publishes) states a frame rate to
 // hold instead of the title's own: a positive N is that rate, `0` turns pacing
 // off, and the runner's default `-1` leaves the title's interval alone.
@@ -12887,6 +13221,21 @@ void MaybePrintStats(uint64_t frame) {
             command_allocator_fields, sizeof(command_allocator_fields),
             g_command_allocator_null_device.load(std::memory_order_relaxed),
             g_command_allocator_host_refused.load(std::memory_order_relaxed));
+        // Issue #922: the live GPU timestamp tick source outcomes, always on the
+        // line so a stats run states whether the source answered or refused;
+        // both stay zero with the switch off, when no pair is ever made.
+        char frame_gpu_fields[96] = {};
+#if defined(_WIN32)
+        {
+            LiveFrameGpuSource& source = SharedFrameGpuSource();
+            std::lock_guard<std::mutex> lock(source.mutex);
+            FormatFrameGpuTickStatsFields(frame_gpu_fields, sizeof(frame_gpu_fields),
+                                          source.adapter.resolved_total(),
+                                          source.adapter.refused_total());
+        }
+#else
+        FormatFrameGpuTickStatsFields(frame_gpu_fields, sizeof(frame_gpu_fields), 0, 0);
+#endif
         // Issue #830: the host exceptions contained at the guest-call boundary,
         // also present when the count is still zero, so a stats run always says
         // whether the boundary held.
@@ -12939,7 +13288,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -12957,7 +13306,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_bad_handle),
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
-                     command_allocator_fields, host_exception_fields, stall_fields,
+                     frame_gpu_fields, command_allocator_fields, host_exception_fields,
+                     stall_fields,
                      frame_gate_fields, mip_residency_fields, residency_policy_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
                      deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
@@ -17214,6 +17564,14 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
 #if defined(_WIN32)
     // Issue #580: the commit-headroom valve is consulted at the frame boundary.
     ServiceCommitValve();
+    // Issue #922: bind the live GPU timestamp pair to this queue when the
+    // frame-log GPU-time switch is armed, so the frame bracket is submitted on
+    // the queue the frame runs on.
+    if (auto* queue_obj = static_cast<XboxD3D12CommandQueueProxy*>(self)) {
+        if (queue_obj->pc_device != nullptr) {
+            ArmLiveFrameGpuTicks(queue_obj->pc_device, queue_obj->pc_queue);
+        }
+    }
 #endif
     // F21: the frame's slot. A title that waited for the frame origin through
     // WaitFrameEventX already took it there; a title that presents straight from
@@ -19071,6 +19429,10 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyRelease(void* self, uintptr_t, uintptr_t, u
             if (obj->owner_device_handle == 0) {
                 blackwall::XMemClearProcessDevice(obj->pc_device);
             }
+            // Issue #922: the live GPU timestamp pair holds a reference to the
+            // device and the present queue, so it lets them go before the proxy
+            // releases the device.
+            ReleaseLiveFrameGpuTicks(obj->pc_device);
             obj->pc_device->Release();
         }
         if (obj->pc_adapter) obj->pc_adapter->Release();
@@ -23488,8 +23850,19 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetResidencyPriority(
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
-    void* /*self*/, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
+    void* self, uintptr_t eventType, uintptr_t timeoutMs, uintptr_t pEvent,
     uintptr_t flags, uintptr_t pToken) {
+#if defined(_WIN32)
+    // Issue #922: the origin belongs to the same frame bracket as the present,
+    // so the live GPU timestamp pair is armed before the slot opens.
+    if (auto* device_obj = static_cast<XboxD3D12DeviceProxy*>(self)) {
+        if (device_obj->pc_device != nullptr) {
+            ArmLiveFrameGpuTicks(device_obj->pc_device, nullptr);
+        }
+    }
+#else
+    (void)self;
+#endif
     if (FrameEventPacingEnabled()) {
         const uint32_t timeout_ms = timeoutMs > 0xFFFFFFFFu
                                         ? 0xFFFFFFFFu
@@ -27095,6 +27468,14 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     for (const auto& entry : it->second->accel_structs) {
         blackwall::ForgetRtBuildGeneration(entry.first);
     }
+#if defined(_WIN32)
+    // Issue #922: the live GPU timestamp pair holds a reference to the device
+    // and the queue it made or borrowed, so it lets them go before the device
+    // state is destroyed.
+    if (it->second->backend) {
+        ReleaseLiveFrameGpuTicks(it->second->backend->NativeDevice());
+    }
+#endif
     g_devices.erase(it);
     return 0;
 }
@@ -27382,6 +27763,11 @@ int32_t D3D12XboxWaitFrameEventXEx(uint64_t device_handle,
             return -2;
         }
     }
+#if defined(_WIN32)
+    // Issue #922: the origin belongs to the same frame bracket as the present,
+    // so the live GPU timestamp pair is armed before the slot opens.
+    ArmLiveFrameGpuTicksForHandleDevice(device_handle, nullptr);
+#endif
     if (FrameEventPacingEnabled()) {
         // Issue #762: the wait takes the frame origin slot on the pacer and
         // honors the timeout. A timeout leaves *out_frame_token and the device's
@@ -27443,6 +27829,12 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
         return -1;
     }
     bool pacing_timed_out = false;
+#if defined(_WIN32)
+    // Issue #922: the live GPU timestamp pair binds to the presenting queue, or
+    // to the device's own queue when the handle path names none, when the
+    // frame-log GPU-time switch is armed. A no-op with the switch off.
+    ArmLiveFrameGpuTicksForHandleDevice(device_handle, params->CommandQueue);
+#endif
     // F21: the slot is taken before the device table's lock, because holding that
     // lock across a vblank wait would stop every other call on every device. A
     // title that waited for the frame origin already took it.
