@@ -133,14 +133,39 @@ duration. Both samples happen only when `BLACKWALL_FRAME_LOG_GPU_US=1`; with the
 switch off, or with no tick source installed, the pacer reads no GPU tick and
 writes no `gpu_us`.
 
+**The live tick source (issue #922).** With the switch armed the shim installs
+a live GPU tick source on the present pacer. On the first armed frame it makes
+one bounded pair: a two-slot `D3D12_QUERY_HEAP_TYPE_TIMESTAMP` query heap, its
+16-byte readback buffer, a fence and two short direct command lists on the
+queue the frame presents on (the handle-based present path, which names no
+queue, has the shim make one on the device). The begin list records slot 0 at
+the frame origin, the end list records slot 1 after the frame's submissions,
+resolves both slots into the readback buffer and signals the fence. The next
+frame polls that fence once, never waits, and maps the readback only after it
+has passed, so the pair answered on frame N is the pair frame N-1 recorded:
+`gpu_us` carries one frame of lag and the present path never stalls on the GPU.
+`FrameGpuTickAdapter` (`include/blackwall/gpu/pass_profiler.h`,
+`src/gpu/pass_profiler.cpp`) is the device-free half: the queue sits behind
+`FrameGpuQueryPort`, a refused or unavailable pair answers false, writes no
+`gpu_us` and is counted, and `FrameGpuTimestampPair` answers the frequency,
+disjoint and span-over-ceiling refusals. An adapter with no timestamp support,
+or a heap, resource, list or fence that did not come up, releases what it made,
+creates no pair and leaks no query heap. The shim `[STATS]` line carries
+`framegpu_ok=` and `framegpu_refused=` through `FormatFrameGpuTickStatsFields`
+(`include/blackwall/gpu/d3d12_xs_abi.h`); both are zero with the switch off,
+because no pair is made.
+
 **Hardware limits.** A GPU timestamp is a reading of the queue's timestamp
 clock, so the duration is only as good as the queue the ticks come from and a
 frame that overlaps the next one in the GPU pipeline is measured to the
-resolution the pair resolves. This change does not record into a live D3D12
-query heap: the tick source is injected, so a run with the switch on and no
-injected source writes a v3 log whose records carry no `gpu_us`, exactly like a
-v2 log. No retail title was measured with the field, and the figures below are
-made up.
+resolution the pair resolves. The live bracket on the queue present path starts
+when the frame origin takes its slot and closes after the present copy, so it
+measures the GPU span between those two submissions, not a title's whole render
+work; a title that submits after the present starts is outside the bracket. The
+pair is one frame in flight and one frame behind, so a pair whose fence has not
+passed by the next frame is refused rather than waited on. A device without
+timestamp support answers no reading and counts a refusal per frame. No retail
+title was measured with the field, and the figures below are made up.
 
 **The session summary block.** When at least one record carried `gpu_us`, the
 v3 session summary line carries the GPU series on its own keys after
@@ -535,6 +560,20 @@ run records `gpu_us`. No live GPU tick
 source is wired into the present path yet, so the probe log carries the v3
 header and no `gpu_us` records. `tests/test_tools_gates.py` pins the boot
 switch and the GPU budget on the workflow step.
+
+## Live GPU tick source in the probe boot (issue #922)
+
+With the switch armed, the shim now installs a live D3D12 timestamp tick
+source on the present pacer, so the same probe boot records GPU time: a local
+WARP run of 120 frames wrote 119 `gpu_us` records (frame 0 has no previous
+pair) and the session summary carried `gpu_frames=119 gpu_mean_us=45
+gpu_p95_us=63 gpu_max_us=514`. The checked-in baseline
+`tests/fixtures/frame-log-baseline.log` is still a v2 log without `gpu_us`, so
+on CI the GPU p95 row still reports not compared against that baseline; the
+compare tool reports the GPU rows as compared as soon as both logs carry
+`gpu_us` (`gpu_compared: true`), and fails an over-budget delta. Refreshing the
+baseline to a v3 log remains a separate change; the workflow step and its
+budgets are unchanged by this issue.
 <!-- BLACKWALL_NOTES_END frame-log/continuous-integration -->
 
 ## Tests
@@ -679,4 +718,38 @@ the frame log is produced even when the gpu CTest or the benchmark failed.
 The performance gate runs with `--report-only` until a hardware
 host-class baseline is recorded, and its log states so
 (`stage4-perf-gate: REPORT-ONLY`).
+
+## Live GPU timestamp tick source (issue #922)
+
+The present pacer's GPU tick source is no longer injected only: with
+`BLACKWALL_FRAME_LOG_GPU_US=1` the shim installs a live D3D12 source on the
+shared pacer. `FrameGpuTickAdapter` (`include/blackwall/gpu/pass_profiler.h`,
+`src/gpu/pass_profiler.cpp`) is the device-free half over the `FrameGpuQueryPort`
+interface: it polls the previous frame's pair, records the new frame's begin
+timestamp, answers the previous pair's begin and end ticks and counts a refused
+or unavailable frame, reusing `FrameGpuTimestampPair` for the frequency,
+disjoint and span-over-ceiling refusals. `LiveFrameGpuSource` in
+`src/shims/d3d12_xs_shim.cpp` backs the port with one bounded two-slot
+timestamp query heap, a 16-byte readback buffer, a fence and two short direct
+command lists on the presenting queue (the handle present path creates its own
+direct queue), records slot 0 at the frame origin and slot 1 after the frame's
+submissions, resolves both into the readback and signals the fence; the next
+frame polls that fence without waiting and maps only after it passed, so frame
+N carries the pair frame N-1 recorded. A missing timestamp frequency or a failed
+heap, resource, allocator, list or fence releases what it made and leaves no
+query heap or readback behind. The `[STATS]` line carries `framegpu_ok=` and
+`framegpu_refused=` through `FormatFrameGpuTickStatsFields`
+(`include/blackwall/gpu/d3d12_xs_abi.h`); both stay zero with the switch off.
+
+`tests/test_frame_log.cpp` covers the adapter device-free over injected query
+results: a normal pair, a disjoint answer, a frequency change, a span at and
+below the 10 second ceiling, an unsupported adapter and a null port; the
+adapter through the real pacer with the frame log armed in a child process
+(`gpu_us` 2500 us and 2000 us on two records, the session
+`gpu_frames=2 gpu_mean_us=2250 gpu_p95_us=2500 gpu_max_us=2500`); and an
+unsupported adapter writing no `gpu_us` record and no GPU session block.
+`tests/test_d3d12_present_pacing.cpp` checks the `[STATS]` field text and a
+fresh WARP child where 11 of 12 records carry `gpu_us` and the session block
+matches. A 120-frame WARP probe boot with the switch armed wrote 119 `gpu_us`
+records and that session block; the same boot with the switch off wrote none.
 <!-- BLACKWALL_NOTES_END frame-log/entries -->

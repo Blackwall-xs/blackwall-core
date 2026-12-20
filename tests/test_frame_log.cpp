@@ -106,6 +106,9 @@ using blackwall::SessionBuildId;
 using blackwall::SessionStartUtc;
 using blackwall::SummarizeFrameLog;
 using blackwall::SummarizeFramePeriods;
+using blackwall::gpu::passes::FrameGpuQueryResult;
+using blackwall::gpu::passes::FrameGpuQueryPort;
+using blackwall::gpu::passes::FrameGpuTickAdapter;
 using blackwall::gpu::passes::FrameGpuTicks;
 using blackwall::gpu::passes::FrameGpuTimestampPair;
 using blackwall::gpu::passes::kFrameGpuMaxUs;
@@ -1492,6 +1495,158 @@ void TestFrameGpuTimestampPair() {
     CHECK(pair.Begin(begin) && pair.End(FrameGpuTicks{2000, 1000000}).value() == 1000);
 }
 
+// Issue #922: a device-free queue port over injected query results. One
+// queued result answers each frame's TryReadPrevious, and RecordBegin can
+// refuse the way an adapter without timestamp support answers.
+class FakeFrameGpuQueryPort final : public FrameGpuQueryPort {
+public:
+    std::vector<FrameGpuQueryResult> results;
+    size_t next = 0;
+    bool record_supported = true;
+    int begin_calls = 0;
+    int end_calls = 0;
+    bool TryReadPrevious(FrameGpuQueryResult* out) override {
+        if (out == nullptr) return false;
+        if (next >= results.size()) {
+            *out = FrameGpuQueryResult{};
+            return false;
+        }
+        *out = results[next++];
+        return out->available;
+    }
+    bool RecordBegin() override {
+        ++begin_calls;
+        return record_supported;
+    }
+    void RecordEnd() override { ++end_calls; }
+};
+
+// Issue #922: the device-free tick adapter over injected query results: a
+// normal pair, a disjoint answer, a frequency change, a span over the ceiling,
+// a pair below the ceiling and an adapter with no timestamp support.
+void TestFrameGpuTickAdapter() {
+    FrameGpuTickAdapter adapter;
+    FakeFrameGpuQueryPort port;
+    FrameGpuTicks tick{};
+    // No previous pair yet: the begin sample refuses (counted) and records the
+    // new frame's begin; the end sample answers nothing.
+    CHECK(!adapter.SampleBegin(&port, &tick));
+    CHECK(!adapter.SampleEnd(&port, &tick));
+    CHECK(adapter.refused_total() == 1 && adapter.resolved_total() == 0 && !adapter.pending());
+    CHECK(port.begin_calls == 1 && port.end_calls == 1);
+
+    FrameGpuQueryResult normal;
+    normal.available = true;
+    normal.begin = FrameGpuTicks{1000, 1000000};
+    normal.end = FrameGpuTicks{3500, 1000000};
+    port.results.push_back(normal);
+    CHECK(adapter.SampleBegin(&port, &tick));
+    CHECK(tick.ticks == 1000 && tick.frequency_hz == 1000000);
+    CHECK(adapter.pending() && adapter.resolved_total() == 1 && adapter.refused_total() == 1);
+    FrameGpuTicks end{};
+    CHECK(adapter.SampleEnd(&port, &end));
+    CHECK(end.ticks == 3500 && end.frequency_hz == 1000000);
+    CHECK(!adapter.pending());
+    const std::optional<uint64_t> us = ResolveFrameGpuUs(1000, 3500, 1000000);
+    CHECK(us.has_value() && *us == 2500);
+
+    // Disjoint: the end tick does not advance past the begin tick.
+    FrameGpuQueryResult disjoint = normal;
+    disjoint.begin.ticks = 4000;
+    disjoint.end.ticks = 2000;
+    port.results.push_back(disjoint);
+    CHECK(!adapter.SampleBegin(&port, &tick));
+    CHECK(!adapter.SampleEnd(&port, &tick));
+    CHECK(adapter.refused_total() == 2 && adapter.resolved_total() == 1);
+
+    // A frequency change between the two edges is refused.
+    FrameGpuQueryResult changed = normal;
+    changed.end.frequency_hz = 2000000;
+    port.results.push_back(changed);
+    CHECK(!adapter.SampleBegin(&port, &tick));
+    CHECK(!adapter.SampleEnd(&port, &tick));
+    CHECK(adapter.refused_total() == 3 && adapter.resolved_total() == 1);
+
+    // A span at or over the 10 s ceiling is refused; one below is accepted.
+    FrameGpuQueryResult over = normal;
+    over.begin.ticks = 0;
+    over.end.ticks = kFrameGpuMaxUs;
+    port.results.push_back(over);
+    CHECK(!adapter.SampleBegin(&port, &tick));
+    CHECK(!adapter.SampleEnd(&port, &tick));
+    CHECK(adapter.refused_total() == 4 && adapter.resolved_total() == 1);
+    FrameGpuQueryResult under = normal;
+    under.begin.ticks = 0;
+    under.end.ticks = kFrameGpuMaxUs - 1;
+    port.results.push_back(under);
+    CHECK(adapter.SampleBegin(&port, &tick));
+    CHECK(adapter.SampleEnd(&port, &tick));
+    CHECK(adapter.resolved_total() == 2 && adapter.refused_total() == 4);
+
+    // An adapter with no timestamp support records nothing and refuses each
+    // frame; a null port is refused, never dereferenced.
+    FakeFrameGpuQueryPort unsupported;
+    unsupported.record_supported = false;
+    FrameGpuTickAdapter bare;
+    for (int frame = 0; frame < 3; ++frame) {
+        CHECK(!bare.SampleBegin(&unsupported, &tick));
+        CHECK(!bare.SampleEnd(&unsupported, &tick));
+    }
+    CHECK(bare.resolved_total() == 0 && bare.refused_total() == 3);
+    CHECK(unsupported.begin_calls == 3 && unsupported.end_calls == 3);
+    CHECK(!bare.SampleBegin(nullptr, &tick));
+    CHECK(!bare.SampleEnd(nullptr, &tick));
+}
+
+// Issue #922: the tick adapter through the present pacer and the frame log. A
+// fresh child process arms the switch, drives six frames over injected query
+// results (one unavailable, two normal, then disjoint, a frequency change and
+// a span over the ceiling) and the parent reads the records the pacer wrote.
+void TestFrameGpuTickAdapterThroughPacer() {
+    const std::string path = TempPath("test_frame_log_gpu_adapter.txt");
+    std::remove(path.c_str());
+    const int rc = RunTool(g_self_exe, {"--gpu-tick-adapter-child", path});
+    CHECK(rc == 0);
+    std::vector<FrameLogSample> samples;
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &error));
+    CHECK(samples.size() == 6);
+    if (samples.size() == 6) {
+        CHECK(!samples[0].gpu_us.has_value());
+        CHECK(samples[1].gpu_us.has_value() && *samples[1].gpu_us == 2500);
+        CHECK(samples[2].gpu_us.has_value() && *samples[2].gpu_us == 2000);
+        CHECK(!samples[3].gpu_us.has_value());
+        CHECK(!samples[4].gpu_us.has_value());
+        CHECK(!samples[5].gpu_us.has_value());
+    }
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.find("gpu_frames=2 gpu_mean_us=2250 gpu_p95_us=2500 gpu_max_us=2500") !=
+          std::string::npos);
+    std::remove(path.c_str());
+}
+
+// Issue #922: an adapter with no timestamp support writes no gpu_us record and
+// no GPU session block, and counts one refusal per frame.
+void TestFrameGpuTickAdapterUnsupported() {
+    const std::string path = TempPath("test_frame_log_gpu_adapter_unsupported.txt");
+    std::remove(path.c_str());
+    const int rc = RunTool(g_self_exe, {"--gpu-tick-adapter-unsupported-child", path});
+    CHECK(rc == 0);
+    std::vector<FrameLogSample> samples;
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &error));
+    CHECK(samples.size() == 3);
+    for (const FrameLogSample& sample : samples) CHECK(!sample.gpu_us.has_value());
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.find("gpu_us=") == std::string::npos);
+    CHECK(text.find("gpu_frames=") == std::string::npos);
+    std::remove(path.c_str());
+}
+
 // The pacer appends a record per closed frame when the switch is armed.
 void TestPacerEmission() {
     using blackwall::gpu::PacingConfig;
@@ -2416,6 +2571,108 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (argc >= 3 && std::strcmp(argv[1], "--gpu-tick-adapter-child") == 0) {
+        // Issue #922: fresh process with the frame-log and GPU-time switches
+        // armed; six frames over injected query results drive the adapter
+        // through the real present pacer.
+        using blackwall::gpu::PacingConfig;
+        using blackwall::gpu::PacingMode;
+        using blackwall::gpu::PresentPacer;
+        if (!SetEnv("BLACKWALL_FRAME_LOG", "1")) return 1;
+        if (!SetEnv("BLACKWALL_FRAME_LOG_PATH", argv[2])) return 1;
+        if (!SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "1")) return 1;
+        FakeFrameGpuQueryPort port;
+        FrameGpuQueryResult unavailable;
+        port.results.push_back(unavailable);
+        auto add = [&port](uint64_t begin, uint64_t end, uint64_t end_hz) {
+            FrameGpuQueryResult result;
+            result.available = true;
+            result.begin = FrameGpuTicks{begin, 1000000};
+            result.end = FrameGpuTicks{end, end_hz};
+            port.results.push_back(result);
+        };
+        add(1000, 3500, 1000000);          // 2500 us
+        add(1000, 3000, 1000000);          // 2000 us
+        add(4000, 2000, 1000000);          // disjoint
+        add(1000, 3000, 2000000);          // frequency change
+        add(0, kFrameGpuMaxUs, 1000000);   // span over the ceiling
+        FrameGpuTickAdapter adapter;
+        bool expect_begin = true;
+        int64_t now_us = 0;
+        PresentPacer pacer;
+        pacer.SetClock([&now_us] { return now_us; });
+        pacer.SetTimerWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetSpinWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetGpuTicks([&adapter, &port, &expect_begin](FrameGpuTicks* tick) {
+            if (expect_begin) {
+                expect_begin = false;
+                return adapter.SampleBegin(&port, tick);
+            }
+            expect_begin = true;
+            return adapter.SampleEnd(&port, tick);
+        });
+        PacingConfig config{};
+        config.interval_us = 16667;
+        config.mode = PacingMode::Even;
+        pacer.Configure(config);
+        for (int frame = 0; frame < 6; ++frame) {
+            pacer.BeginFrame();
+            now_us += 100;
+            pacer.EndFrame(true);
+        }
+        if (adapter.resolved_total() != 2 || adapter.refused_total() != 4) return 3;
+        if (adapter.pending()) return 4;
+        return 0;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--gpu-tick-adapter-unsupported-child") == 0) {
+        // Issue #922: fresh process with the switch armed and a port that has
+        // no timestamp support: no record carries gpu_us and every frame is a
+        // counted refusal.
+        using blackwall::gpu::PacingConfig;
+        using blackwall::gpu::PacingMode;
+        using blackwall::gpu::PresentPacer;
+        if (!SetEnv("BLACKWALL_FRAME_LOG", "1")) return 1;
+        if (!SetEnv("BLACKWALL_FRAME_LOG_PATH", argv[2])) return 1;
+        if (!SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "1")) return 1;
+        FakeFrameGpuQueryPort port;
+        port.record_supported = false;
+        FrameGpuTickAdapter adapter;
+        bool expect_begin = true;
+        int64_t now_us = 0;
+        PresentPacer pacer;
+        pacer.SetClock([&now_us] { return now_us; });
+        pacer.SetTimerWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetSpinWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetGpuTicks([&adapter, &port, &expect_begin](FrameGpuTicks* tick) {
+            if (expect_begin) {
+                expect_begin = false;
+                return adapter.SampleBegin(&port, tick);
+            }
+            expect_begin = true;
+            return adapter.SampleEnd(&port, tick);
+        });
+        PacingConfig config{};
+        config.interval_us = 16667;
+        config.mode = PacingMode::Even;
+        pacer.Configure(config);
+        for (int frame = 0; frame < 3; ++frame) {
+            pacer.BeginFrame();
+            now_us += 100;
+            pacer.EndFrame(true);
+        }
+        if (adapter.resolved_total() != 0 || adapter.refused_total() != 3) return 3;
+        if (port.begin_calls != 3 || port.end_calls != 3) return 4;
+        return 0;
+    }
+
     g_self_exe = argv[0];
 
     // Arm the log before anything in this process asks for the writer: its
@@ -2442,6 +2699,9 @@ int main(int argc, char** argv) {
     TestCompareExits3OnMismatch();
     TestGpuUsRecordAndSummary();
     TestFrameGpuTimestampPair();
+    TestFrameGpuTickAdapter();
+    TestFrameGpuTickAdapterThroughPacer();
+    TestFrameGpuTickAdapterUnsupported();
     TestSessionMetadata();
     TestSummary();
     TestFramePeriodStatistics();
