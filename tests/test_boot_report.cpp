@@ -2221,9 +2221,22 @@ void TestRunEvidenceDirectoryThroughRunner() {
         SX_REQUIRE(blackwall::diag::Json::Parse(text, &doc, &parse_error));
         const blackwall::diag::Json* schema = doc.Find("schema");
         const blackwall::diag::Json* present = doc.Find("present");
+        const blackwall::diag::Json* within_budget = doc.Find("within_budget");
+        const blackwall::diag::Json* failure_count = doc.Find("failure_count");
+        const blackwall::diag::Json* audio_callbacks = doc.Find("audio_callbacks");
         SX_REQUIRE(schema != nullptr && schema->text == blackwall::kRunEvidenceAvSyncSchema);
         SX_REQUIRE(present != nullptr && present->type == blackwall::diag::Json::Type::kBool &&
                    present->boolean);
+        // The synthetic probe presents two frames and feeds no audio pass, so
+        // no audio device ever started: the live producer keeps the document
+        // within its sync budget with no failure instead of measuring drift
+        // against an audio timeline that never ran, and audio_present judges
+        // those quality fields and passes.
+        SX_REQUIRE(audio_callbacks != nullptr && audio_callbacks->number == 0);
+        SX_REQUIRE(within_budget != nullptr &&
+                   within_budget->type == blackwall::diag::Json::Type::kBool &&
+                   within_budget->boolean);
+        SX_REQUIRE(failure_count != nullptr && failure_count->number == 0);
     }
     BootReport parsed_report;
     SX_REQUIRE(blackwall::runtime::ParseBootReportJson(
@@ -2273,6 +2286,8 @@ void TestRunEvidenceDirectoryThroughRunner() {
     SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::MemoryHeadroom));
     SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::EvidenceCompleteness));
     SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::AudioPresent));
+    const auto* audio_row = verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(audio_row != nullptr && Contains(audio_row->detail, "within its sync budget"));
     // The synthetic probe presents two frames and never reads input or writes a
     // save; those criteria fail from the run's own evidence.
     SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::SustainedFrameRate));

@@ -59,7 +59,8 @@ public:
     void NoteAudioFormat(uint32_t sample_rate, uint32_t frames_per_audio_block);
     // One frame the present pacer closed: its index and timestamp on the
     // shared clock. A refused present consumes time but is not counted as a
-    // presented frame and checks no drift.
+    // presented frame and checks no drift. Drift is judged only after an audio
+    // pass has started the audio device; a frame-only run records no drift.
     void RecordFrame(int64_t timestamp_us, uint64_t frame_index, bool presented);
     // One null-output pass: the device consumes up to timestamp_us, the
     // callback was asked for requested_samples and produced produced_samples.
