@@ -166,7 +166,8 @@ void WriteRunEvidenceFixture(const TempDirectory& temp, const std::string& memor
     WriteFile(temp.file(blackwall::kRunEvidenceAvSyncFile),
               std::string("{\"schema\":\"") + blackwall::kRunEvidenceAvSyncSchema +
                   "\",\"present\":true,\"within_budget\":true,\"frames_presented\":3700," +
-                  "\"underruns\":0,\"overruns\":0,\"worst_drift_samples\":1}");
+                  "\"underrun_events\":0,\"overrun_events\":0,\"failure_count\":0,"
+                  "\"worst_drift_samples\":1}");
     WriteFile(temp.file(blackwall::kRunEvidenceInputFile),
               std::string("{\"schema\":\"") + blackwall::kRunEvidenceInputSchema +
                   "\",\"present\":true}");
