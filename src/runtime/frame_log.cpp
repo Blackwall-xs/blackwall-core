@@ -20,12 +20,15 @@ constexpr char kFlagsNone[] = "none";
 
 std::string Unsigned(uint64_t value) { return std::to_string(value); }
 
-// Session values are a no-space charset: no white space or control characters,
-// because the session line is a comment whose tokens are split on single
-// spaces. Rejecting them here keeps a written line unambiguous.
+// Session values are a no-space ASCII charset: no white space, control
+// character or non-ASCII byte, because the session line is a comment whose
+// tokens are split on single spaces. Rejecting them here keeps a written line
+// unambiguous and keeps the comparison tool comparing the same encoded values
+// the builder produces.
 bool IsValidSessionValue(const std::string& value) {
     for (const char c : value) {
-        if (c == ' ' || c < 0x20 || c == 0x7f) return false;
+        const unsigned char byte = static_cast<unsigned char>(c);
+        if (byte <= 0x20 || byte == 0x7f || byte >= 0x80) return false;
     }
     return true;
 }
@@ -1352,21 +1355,15 @@ FrameLogWriter* FrameLogWriter::FromEnvironment() {
         if (!FrameLogSwitchOn(std::getenv(kFrameLogSwitchName))) return nullptr;
         const char* path = std::getenv(kFrameLogPathName);
         if (!path || !path[0]) return nullptr;
-        // One-time metadata handed in at boot: it lands before the header, so
-        // the writer consumes it here and never sees it again.
+        // One-time metadata handed in at boot: the writer consumes it here
+        // and writes it right after the version header, before frame 0, and
+        // never sees it again.
         FrameLogSessionMetadata metadata = TakePendingSessionMetadata();
         auto opened = std::make_unique<FrameLogWriter>(path, metadata);
         if (!opened->ok()) return nullptr;
         return opened;
     }();
     return writer.get();
-}
-
-void FrameLogWriter::ResetFromEnvironmentForTests() {
-    static_cast<void>(FromEnvironment());
-    // Reset the cached writer so a test can re-arm FromEnvironment with a new
-    // path or metadata. The static local cannot be reassigned directly; recreate
-    // it by resetting the unique_ptr through a helper indirection.
 }
 
 FrameLogStatistics SummarizeFrameLog(const std::vector<FrameLogSample>& samples) {

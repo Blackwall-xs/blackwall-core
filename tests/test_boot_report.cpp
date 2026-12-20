@@ -1823,7 +1823,8 @@ void TestBootPrintPlanThroughRunner() {
          "--headless", "--in-process", "--import-routing", "--tls-slot0-redirect",
          "--safe-mode", "--gpu", "--vulkan", "--package-drive", letter, "--thread-placement",
          "--cores", "0-3", "--reserved-cores", "1", "--cpu-topology", "8c16t", "--fcap", "60",
-         "--frames", "12", "--xmem-mapping", "--readiness-gate", "--shader-heap-ceiling",
+         "--frames", "12", "--xmem-mapping", "--readiness-gate", "--frame-log-session",
+         "--shader-heap-ceiling",
          "--trace", "--boot-trace", "--stats", "--force-relocate"},
         log_path);
     SX_REQUIRE(ok.started);
@@ -1868,6 +1869,7 @@ void TestBootPrintPlanThroughRunner() {
     SX_REQUIRE(Contains(ok.output, "\"force_relocate\": true"));
     SX_REQUIRE(Contains(ok.output, "\"xmem_mapping\": true"));
     SX_REQUIRE(Contains(ok.output, "\"readiness_gate\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"frame_log_session\": true"));
     SX_REQUIRE(Contains(ok.output, "\"shader_heap_ceiling\": true"));
     SX_REQUIRE(Contains(ok.output, "\"thread_placement\": true"));
     SX_REQUIRE(Contains(ok.output, "\"cores\": \"0-3\""));

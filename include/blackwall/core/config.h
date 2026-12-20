@@ -76,8 +76,9 @@ struct EmulatorConfig {
     // input is never held or refused, and nothing is logged.
     bool enable_readiness_gate = false;
     // Issue #649: hand the frame-log session metadata line to the writer once
-    // at boot, before the header is written. Off by default: no session line is
-    // handed in and every run is unchanged until a caller opts in.
+    // at boot, right after the version header and before frame 0. Off by
+    // default: no session line is handed in and every run is unchanged until a
+    // caller opts in.
     bool enable_frame_log_session = false;
     uint32_t render_width = 320;
     uint32_t render_height = 240;

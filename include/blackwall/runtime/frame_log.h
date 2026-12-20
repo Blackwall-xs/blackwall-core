@@ -261,9 +261,9 @@ std::string FrameLogSessionHeaderLine(const FrameLogSessionMetadata& metadata);
 // Parses one session metadata comment line. Returns false (leaving *out
 // unchanged) when the line is not a session metadata line, carries an unknown
 // key, a future schema, or a value that breaks the value encoding (any white
-// space or control character). Values are a no-space charset: keys and values
-// are `key=value` tokens split on single spaces, so a value may not contain a
-// space.
+// space, control character or non-ASCII byte). Values are a no-space charset:
+// keys and values are `key=value` tokens split on single spaces, so a value
+// may not contain a space.
 bool ParseFrameLogSessionMetadata(const std::string& line,
                                   FrameLogSessionMetadata* out);
 // One record line, without its newline.
@@ -349,10 +349,6 @@ public:
     // The process-wide writer opened from the environment, or nullptr when the
     // switch is off (or names no writable file). The answer is cached.
     static FrameLogWriter* FromEnvironment();
-
-    // Test-only: resets the cached FromEnvironment writer so a test can
-    // re-arm it with a different path or metadata. Not for production use.
-    static void ResetFromEnvironmentForTests();
 
 private:
     void Fail();

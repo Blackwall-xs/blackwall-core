@@ -558,48 +558,6 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_BOOT_TRACE", config_.boot_trace ? "1" : "0");
     set_env("BLACKWALL_STATS", config_.stats ? "1" : "0");
     set_env("BLACKWALL_FCAP", std::to_string(config_.fps_cap).c_str());
-    // Issue #649: hand the frame-log session metadata to the writer once, at
-    // boot, before the first frame asks for it and before the header is
-    // written. The adapter and resolution come from the device probe and the
-    // requested render size; the pacing interval (target fps) comes from the
-    // effective config; the switches are the ones in effect at boot; the
-    // session start is the system clock as ISO-8601 UTC. Malformed values fail
-    // closed to empty metadata instead of an ambiguous line.
-    if (config_.enable_frame_log_session) {
-        const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
-        const std::string adapter =
-            adapter_info.description.empty() ? "unknown" : adapter_info.description;
-        // Resolution comes from the runner's configured render size
-        // (config_.render_width / render_height, set from CLI/title profile;
-        // defaults to the synthetic 320x240 when no real render target exists).
-        const std::string resolution =
-            std::to_string(config_.render_width) + "x" + std::to_string(config_.render_height);
-        // Effective pacing interval: BLACKWALL_FCAP is published from
-        // config_.fps_cap (CLI --fcap, or title profile frame_rate) earlier in
-        // this boot, so reading config_.fps_cap here is the effective value;
-        // 0 / -1 (title's own rate / uncapped) is reported as target_fps 0
-        // (unpaced).
-        const uint32_t target_fps = config_.fps_cap > 0 ? static_cast<uint32_t>(config_.fps_cap) : 0;
-        // `BLACKWALL_FRAME_LOG` plus every cache-affecting switch in effect,
-        // joined with the documented no-space separator ','. BLACKWALL_FRAME_LOG
-        // is read once per process by FrameLogWriter::FromEnvironment; here we
-        // record whether it is armed as part of the documented switch string.
-        std::string switches = std::string(kFrameLogSwitchName) + "=0";
-        for (const blackwall::gpu::WarmEnvSwitchClass& entry :
-             blackwall::gpu::WarmEnvSwitchClassifications()) {
-            if (entry.cache_class != blackwall::gpu::WarmEnvCacheClass::kCacheAffecting) continue;
-            const char* value = std::getenv(entry.name);
-            if (value != nullptr && value[0] != '\0') {
-                switches += ",";
-                switches += entry.name;
-                switches += "=";
-                switches += value;
-            }
-        }
-        blackwall::SetSessionMetadata(blackwall::BuildSessionMetadata(
-            blackwall::SessionBuildId(), adapter, resolution, target_fps, switches,
-            blackwall::SessionStartUtc()));
-    }
     if (!report.config.title_id.empty()) {
         set_env("BLACKWALL_TITLE_ID", report.config.title_id.c_str());
     }
@@ -803,6 +761,47 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     set_env("BLACKWALL_IN_PROCESS", in_process ? "1" : "0");
     set_env("BLACKWALL_IMPORT_ROUTING", import_routing ? "1" : "0");
     set_env("BLACKWALL_TLS_SLOT0_REDIRECT", tls_slot0_redirect ? "1" : "0");
+
+    // Issue #649: hand the frame-log session metadata to the writer once, at
+    // boot, after every switch the profile, safe mode and boot mode publish
+    // and before the guest can close frame 0 (FrameLogWriter::FromEnvironment
+    // consumes the pending metadata on the first present). The line is written
+    // right after the version header, before frame 0.
+    //   * build_id: kVersionBanner sanitized to the session charset.
+    //   * adapter: the device probe description, or "unknown" when the probe
+    //     names none. The description is the adapter, not a title or a path.
+    //   * resolution: the runner holds no render target size at boot; the guest
+    //     creates its swap chain later and config_.render_width/render_height
+    //     are set by no flag or profile key. Unset is recorded as "unknown"
+    //     rather than guessing a size the run does not use.
+    //   * target_fps: the effective BLACKWALL_FCAP value this boot published,
+    //     the same value the present pacer reads; 0 when no fixed rate.
+    //   * switches: BLACKWALL_FRAME_LOG with its effective value (1 when the
+    //     run is armed, directly or through --run-dir) followed by every
+    //     cache-affecting warm-manifest switch in effect, joined with ','.
+    //   * session_start_utc: the system clock as ISO-8601 UTC.
+    // The gate is off by default. With the switch off no probe and no scan run
+    // and nothing is handed in, so the boot is byte-identical to one without
+    // the session line.
+    blackwall::FrameLogSessionBootInput session_input;
+    if (config_.enable_frame_log_session) {
+        const XMemAdapterMemoryInfo adapter_info = QueryXMemAdapterMemoryInfo();
+        const char* frame_cap = std::getenv("BLACKWALL_FCAP");
+        const char* frame_log_switch = std::getenv(blackwall::kFrameLogSwitchName);
+        session_input.build_id = blackwall::SessionBuildId();
+        session_input.adapter = adapter_info.description;
+        session_input.frame_cap = frame_cap != nullptr ? frame_cap : "";
+        session_input.frame_log_switch = frame_log_switch != nullptr ? frame_log_switch : "";
+        for (const blackwall::gpu::WarmEnvSwitchClass& entry :
+             blackwall::gpu::WarmEnvSwitchClassifications()) {
+            if (entry.cache_class != blackwall::gpu::WarmEnvCacheClass::kCacheAffecting) continue;
+            const char* value = std::getenv(entry.name);
+            if (value == nullptr || value[0] == '\0') continue;
+            session_input.cache_affecting_switches.push_back(std::string(entry.name) + "=" + value);
+        }
+        session_input.session_start_utc = blackwall::SessionStartUtc();
+    }
+    blackwall::PublishBootSessionMetadata(config_.enable_frame_log_session, session_input);
 
     // Issue #646: a child-process run reserves nothing in the parent. When the
     // entry step could not see the resolved mode (for example a title profile

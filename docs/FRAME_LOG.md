@@ -190,7 +190,7 @@ Logs written by a runner that records session metadata carry one comment line
 immediately after the version header and before the first record:
 
 ```
-blackwall-frame-log v1
+blackwall-frame-log v3
 # blackwall-frame-log session schema=1 build_id=cl-1234 adapter=Gen9 resolution=1920x1080 target_fps=60 switches=BLACKWALL_FRAME_LOG=1 session_start_utc=2026-12-17T12:00:00Z
 frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 flags=none
 ```
@@ -199,10 +199,10 @@ frame=0 cpu_us=500 gpu_wait_us=0 present_mode=software pacing_target_us=16667 fl
 | :--- | :--- |
 | `schema` | Session metadata schema version, currently `1`. |
 | `build_id` | The build the log came from (changelist, content hash, or the like). |
-| `adapter` | The adapter the run used. |
-| `resolution` | The render resolution, e.g. `1920x1080`. |
-| `target_fps` | The fixed frame rate the run was paced to, or `0` when unpaced. |
-| `switches` | The title/run switches that shaped the log. Cache-affecting switches in effect are joined with `,` (a no-space separator), e.g. `BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64`. |
+| `adapter` | The adapter the device probe named (the adapter description), or `unknown` when the probe named none. |
+| `resolution` | The render resolution, e.g. `1920x1080`, when the runner knows it. The guest creates its swap chain after boot and the runner holds no render target size at boot, so a line written at boot records `unknown`. |
+| `target_fps` | The fixed frame rate the run was paced to, from the effective `BLACKWALL_FCAP` value the present pacer reads: a positive rate in frames per second, or `0` when the run has no fixed target (`-1`, `0` or unset). |
+| `switches` | `BLACKWALL_FRAME_LOG` with its effective value (`1` when the run is armed, directly or through `--run-dir`, otherwise `0`), followed by the cache-affecting warm-manifest switches in effect, joined with `,` (a no-space separator), e.g. `BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64`. |
 | `session_start_utc` | ISO-8601 UTC when the session started, e.g. `2026-12-17T12:00:00Z`. |
 
 The line is a comment, so older readers that do not understand it skip it and
@@ -211,11 +211,23 @@ frame logs that lack metadata. `ReadFrameLogFile(path, &samples, &metadata, &err
 the line when present and leaves `metadata` unchanged otherwise. None of the
 fields name a title, a package, a capture or a user path.
 
+The runner writes the line at boot when the class B switch `--frame-log-session`
+is on (off by default, also reported as `switches.frame_log_session` in the boot
+report and the boot plan). The metadata is built once, after the title profile,
+safe mode and boot mode have published their switches and before the guest can
+close frame 0: `build_id` is the sanitized version banner, `adapter` comes from
+the device probe, `target_fps` and `switches` are read from the published
+environment (`BLACKWALL_FCAP`, `BLACKWALL_FRAME_LOG` and the cache-affecting
+warm-manifest entries), and `session_start_utc` is the system clock. With the
+switch off no probe runs, no metadata is handed in and the log is byte-identical
+to one written without it.
+
 The session line is one comment line whose tokens are `key=value` pairs split
 on single spaces. Values use a no-space charset: a value may not contain a
 space, a tab, or any control character, and may not contain a non-ASCII byte
-(>= 0x80). Invalid bytes are replaced with `_` and runs of `_` are collapsed,
-so a value keeps its identity while staying encodable. `FrameLogSessionHeaderLine` refuses to
+(>= 0x80). Spaces and tabs at both ends are trimmed; an invalid byte inside the
+value is replaced with `_` and a run of invalid bytes collapses to one `_`, so a
+value keeps its identity while staying encodable. `FrameLogSessionHeaderLine` refuses to
 format a line whose values break that encoding, or whose `schema` is not `1`,
 so the writer never emits an ambiguous session line; `FrameLogWriter` fails
 when it is asked to write metadata it cannot encode. A malformed session line,
