@@ -2242,16 +2242,22 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             ("0x1002", "RDNA 2", "32.0"),
         )
         outcomes = {case["case"]: case["outcome"] for case in adapter["cases"]}
+        # Issue #572 fixed lds_atomics and global_atomic, and issue #573 fixed
+        # cfg_divergence and wave_reduce_u32 on the discrete adapter, so the
+        # baseline records them as passes. Issue #592 added the six
+        # driver-miscompile shapes, with driver_signed_zero and
+        # driver_nan_compare as findings on this host; trig_preop_f64 is the
+        # one lifted finding still open.
         self.assertEqual(
             sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
             [
-                "cfg_divergence",
                 "driver_nan_compare",
                 "driver_signed_zero",
                 "trig_preop_f64",
-                "wave_reduce_u32",
             ],
         )
+        self.assertEqual(outcomes["cfg_divergence"], "pass")
+        self.assertEqual(outcomes["wave_reduce_u32"], "pass")
         self.assertEqual(outcomes["descriptor_table"], "skip")
         self.assertEqual(outcomes["driver_fma_contraction"], "pass")
         self.assertEqual(outcomes["driver_i32_signed_div"], "pass")
