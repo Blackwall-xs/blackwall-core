@@ -904,6 +904,33 @@ typedef struct D3D12XBOX_BARRIER_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetBarrierStats(
     D3D12XBOX_BARRIER_STATS* out_stats);
 
+// Issue #578: the card-memory residency priority policy counters. With the
+// class B switch BLACKWALL_RESIDENCY_PRIORITY_POLICY off every field stays
+// zero. Applied counts every priority application the policy recorded
+// (creation, a title SetResidencyPriority request and a frame boundary);
+// Demotions counts the budget-pressure demotions and DemotedBytes the bytes
+// those resources cover; Refused counts requests refused as invalid input and
+// HostFailures the host SetResidencyPriority calls that failed.
+typedef struct D3D12XBOX_RESIDENCY_PRIORITY_STATS {
+    uint64_t Requests;
+    uint64_t Applied;
+    uint64_t Demotions;
+    uint64_t Restorations;
+    uint64_t Refused;
+    uint64_t HostFailures;
+    uint64_t PressureFrames;
+    uint64_t DemotedBytes;
+    uint64_t AppliedRenderTarget;
+    uint64_t AppliedDepthStencil;
+    uint64_t AppliedFrameConstant;
+    uint64_t AppliedStreaming;
+    uint64_t AppliedOther;
+} D3D12XBOX_RESIDENCY_PRIORITY_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetResidencyPriorityStats(
+    D3D12XBOX_RESIDENCY_PRIORITY_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetResidencyPriorityStats(void);
+
 // Issue #144 (stage F27): what a mirrored COM descriptor heap did. A console
 // heap larger than the host's view limit is made at the limit and its console
 // slots are placed in that pool by `DescriptorMirror`; these are the counters that
@@ -1313,6 +1340,22 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoPreloadStopReason;
     uint64_t LiftCacheHits;
     uint64_t LiftCacheMisses;
+    // Issue #577: the per-state blob cache's asynchronous writer and read-ahead
+    // prefetch. `PsoBlobPending` and `PsoBlobPendingBytes` are the stores queued
+    // for the writer or being written at this moment, `PsoBlobDropped` the
+    // stores the pending-bytes cap refused; `PsoPrefetchHits` and
+    // `PsoPrefetchMisses` are the loads the read-ahead buffer answered and the
+    // loads it did not hold while it was armed, `PsoPrefetchedBytes` the blob
+    // payload bytes it read ahead and validated, and `PsoPrefetchRefused` the
+    // recorded entries refused by their size, digest or header version check.
+    // All zero while the two switches are off.
+    uint64_t PsoBlobPending;
+    uint64_t PsoBlobPendingBytes;
+    uint64_t PsoBlobDropped;
+    uint64_t PsoPrefetchHits;
+    uint64_t PsoPrefetchMisses;
+    uint64_t PsoPrefetchedBytes;
+    uint64_t PsoPrefetchRefused;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -1426,6 +1469,19 @@ BLACKWALL_D3D12_API int32_t D3D12XboxInspectConsoleSampler(
     int32_t aniso_point_mip,
     D3D12XBOX_CONSOLE_SAMPLER_INFO* out_info);
 
+// Issue #833: what the device sampler-create slot did with console sampler
+// blocks while BLACKWALL_CONSOLE_SAMPLER_DECODE is armed: blocks decoded into
+// a host sampler and blocks refused by the readable-length or domain guard
+// and staged as the linear-wrap stand-in. Both stay zero while the switch is
+// off. Process wide, cumulative since process start.
+typedef struct D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS {
+    uint64_t Decoded;
+    uint64_t Fallback;
+} D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetConsoleSamplerSlotStats(
+    D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS* out_stats);
+
 // Writes the view a console descriptor names into `heap_handle` at
 // `descriptor_index`. `dxgi_format` is the host format the caller resolved
 // for the resource the descriptor names (0 for a buffer view that is
@@ -1448,6 +1504,35 @@ BLACKWALL_D3D12_API int32_t D3D12XboxWriteConsoleSampler(
     uint32_t descriptor_index,
     const uint32_t words[27],
     int32_t aniso_point_mip);
+
+// Issue #833 test harness probe (NOT retail Xbox ABI): the static samplers of
+// the runtime-coverage twin built for a guest root-signature blob under the
+// live BLACKWALL_CONSOLE_SAMPLER_DECODE state and the remembered console sampler
+// description. It serializes the twin exactly as the twin builder does and
+// reads the samplers back out of the serialized form, so a test can assert the
+// appended static samplers device free. Writes up to `capacity` samplers
+// starting at the first one and answers the twin's total static sampler count,
+// or -1 on a host without D3D12 or a blob the twin refuses.
+typedef struct D3D12XBOX_RUNTIME_COVERAGE_SAMPLER {
+    uint32_t Filter;
+    uint32_t AddressU;
+    uint32_t AddressV;
+    uint32_t AddressW;
+    float MipLodBias;
+    uint32_t MaxAnisotropy;
+    uint32_t ComparisonFunc;
+    uint32_t BorderColor;  // D3D12_STATIC_BORDER_COLOR
+    float MinLod;
+    float MaxLod;
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t ShaderVisibility;
+} D3D12XBOX_RUNTIME_COVERAGE_SAMPLER;
+BLACKWALL_D3D12_API int32_t BlackwallGetRuntimeCoverageStaticSamplers(
+    const void* guest_blob,
+    size_t guest_bytes,
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER* out_samplers,
+    uint32_t capacity);
 
 // ---------------------------------------------------------------------------
 // Bindless descriptor tables and root signature remapping (stage C2)

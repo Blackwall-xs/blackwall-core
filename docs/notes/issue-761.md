@@ -13,7 +13,7 @@ BLACKWALL_TEXT
 title = Issue #761 compute pipeline creation under the shader-heap ceiling
 doc = docs/HANDOFF.md
 section = handoff/milestones
-order = 922
+order = 936
 text <<BLACKWALL_TEXT
 * **Issue #761 (`n/compute-shader-heap-ceiling`):** `CompileShaderWithRetry` (`include/blackwall/gpu/shader_heap.h`, `src/gpu/shader_heap.cpp`) and the shared `CompilePipelineUnderShaderHeapCeiling` helper (`src/shims/d3d12_xs_shim.cpp`) apply the `BLACKWALL_SHADER_HEAP_CEILING` shader-heap ceiling to compute pipeline creation on both device entries (`CreateComputePipelineState` on the device proxy and `D3D12XboxCreateComputePipelineState`), charging the translated compute shader bytecode only and keeping the graphics twin-retry order. Over the budget a compute creation returns `E_OUTOFMEMORY`, prints the named `shader-heap-exhausted` line and returns no state; a twin-built state keeps its reservation held and stays out of the library and disk blob; with the switch off the call path is unchanged (Class B). `docs/ENV_SWITCHES.md` and the `src/runtime/settings_catalog.cpp` row now name graphics and compute creation. Verified in `test_shader_heap` (`TwinRetryFollowsTheGraphicsOrder`: retry only when the compile built nothing, bytes held after a twin-built state, refund when both fail, no driver or retry call on a ceiling refusal) with `test_settings_catalog` and `test_d3d12_pipeline_library` passing locally; no CTest target added, so the merged tree carries 231/231 Windows targets and 239 managed targets. No retail title was run.
 BLACKWALL_TEXT

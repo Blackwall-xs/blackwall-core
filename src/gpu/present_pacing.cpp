@@ -15,6 +15,7 @@
 #include <thread>
 #include <utility>
 
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
 #include "blackwall/runtime/run_evidence.h"
@@ -236,6 +237,7 @@ void PresentPacer::SwapState(PresentPacer& other) noexcept {
     swap(gpu_pair_, other.gpu_pair_);
     swap(frame_event_signal_, other.frame_event_signal_);
     swap(frame_event_, other.frame_event_);
+    swap(live_av_sync_recorder_, other.live_av_sync_recorder_);
     swap(vblank_available_, other.vblank_available_);
     swap(started_, other.started_);
     swap(origin_us_, other.origin_us_);
@@ -326,6 +328,10 @@ void PresentPacer::SetGpuTicks(GpuTickFn ticks) { gpu_ticks_ = std::move(ticks);
 
 void PresentPacer::SetFrameEventSignal(FrameEventSignalFn signal) {
     frame_event_signal_ = std::move(signal);
+}
+
+void PresentPacer::SetLiveAvSyncRecorder(audio::AvSyncLiveRecorder* recorder) {
+    live_av_sync_recorder_ = recorder;
 }
 
 void PresentPacer::ScheduleFrameEvent(uint32_t event_kind, uint64_t offset_us,
@@ -670,6 +676,15 @@ void PresentPacer::EndFrame(bool presented, bool timed_out) {
     }
     const int64_t now = NowUs();
     const uint64_t latency = now > slot_us_ ? static_cast<uint64_t>(now - slot_us_) : 0;
+    // Issue #619: feed the live audio and video sync recorder this closed
+    // frame with its timestamp on the same clock. With the switch off this is
+    // one cached null pointer check and reads no extra clock.
+    audio::AvSyncLiveRecorder* av_sync_recorder =
+        live_av_sync_recorder_ != nullptr ? live_av_sync_recorder_
+                                          : audio::AvSyncLiveRecorder::FromEnvironment();
+    if (av_sync_recorder != nullptr) {
+        av_sync_recorder->RecordFrame(now, closed_frames_, presented);
+    }
     if (FrameLogWriter* log = FrameLogWriter::FromEnvironment()) {
         // `latency` is the frame after its slot opened; the wait between the
         // previous present's end and this slot is the rest of the period. The
