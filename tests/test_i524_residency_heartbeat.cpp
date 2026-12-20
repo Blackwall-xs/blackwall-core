@@ -47,6 +47,7 @@ struct FakeFence {
     int32_t removed_reason = 0;
     uint32_t remove_after_slices = 0;
     uint32_t reason_polls = 0;
+    gpu::FenceCompletedState completed = gpu::FenceCompletedState::Pending;
 };
 
 blackwall::gpu::FenceSliceResult WaitSlice(void* context, uint32_t slice_ms) {
@@ -56,6 +57,11 @@ blackwall::gpu::FenceSliceResult WaitSlice(void* context, uint32_t slice_ms) {
                    fence->slice_requests.size() >= fence->signal_on_slice
                ? blackwall::gpu::FenceSliceResult::Signalled
                : blackwall::gpu::FenceSliceResult::Timeout;
+}
+
+gpu::FenceCompletedState CompletedState(void* context) {
+    auto* fence = static_cast<FakeFence*>(context);
+    return fence->completed;
 }
 
 int32_t RemovedReason(void* context) {
@@ -183,6 +189,70 @@ void TestDeviceRemovalBetweenHeartbeats() {
         SX_REQUIRE(report.outcome == gpu::FenceWaitOutcome::DeviceRemoved);
         SX_REQUIRE(report.slices == 0);
         SX_REQUIRE(fence.slice_requests.empty());
+    }
+    SetEnv(gpu::kResidencyHeartbeatEnvVar, nullptr);
+    SetEnv(gpu::kResidencyHeartbeatMsEnvVar, nullptr);
+}
+
+void TestHeartbeatInvalidValueOutcome() {
+    // Switch off: the heartbeat form delegates to the plain sliced wait, and
+    // the all-ones completed value still answers InvalidValue at once.
+    SetEnv(gpu::kResidencyHeartbeatEnvVar, nullptr);
+    gpu::ResetFenceWaitInvalidValueCount();
+    {
+        FakeFence fence;
+        fence.completed = gpu::FenceCompletedState::Invalid;
+        const gpu::FenceWaitReport report = gpu::WaitResidencyHeartbeat(
+            &fence, &WaitSlice, &RemovedReason, 1000, &CompletedState);
+        SX_REQUIRE(report.outcome == gpu::FenceWaitOutcome::InvalidValue);
+        SX_REQUIRE(report.slices == 0);
+        SX_REQUIRE(report.waited_ms == 0);
+        SX_REQUIRE(fence.slice_requests.empty());
+        SX_REQUIRE(fence.reason_polls == 0);
+    }
+
+    // Switch on: the all-ones value is the named InvalidValue, not a
+    // heartbeat timeout, and nothing is waited; a completed value returns
+    // Signalled with nothing waited; a pending value still slices by
+    // heartbeat.
+    SetEnv(gpu::kResidencyHeartbeatEnvVar, "1");
+    SetEnv(gpu::kResidencyHeartbeatMsEnvVar, "50");
+    {
+        FakeFence fence;
+        fence.completed = gpu::FenceCompletedState::Invalid;
+        const gpu::FenceWaitReport report = gpu::WaitResidencyHeartbeat(
+            &fence, &WaitSlice, &RemovedReason, 120, &CompletedState);
+        SX_REQUIRE(report.outcome == gpu::FenceWaitOutcome::InvalidValue);
+        SX_REQUIRE(report.slices == 0);
+        SX_REQUIRE(report.waited_ms == 0);
+        SX_REQUIRE(fence.slice_requests.empty());
+        SX_REQUIRE(fence.reason_polls == 0);
+        SX_REQUIRE(gpu::FenceWaitInvalidValueCount() == 2);
+        const std::string line = gpu::FenceWaitInvalidValueReportLine(report, 120);
+        SX_REQUIRE(line.find("outcome=invalid_value") != std::string::npos);
+        SX_REQUIRE(line.find("invalid_value_count=2") != std::string::npos);
+    }
+    {
+        FakeFence fence;
+        fence.completed = gpu::FenceCompletedState::Reached;
+        const gpu::FenceWaitReport report = gpu::WaitResidencyHeartbeat(
+            &fence, &WaitSlice, &RemovedReason, 120, &CompletedState);
+        SX_REQUIRE(report.outcome == gpu::FenceWaitOutcome::Signalled);
+        SX_REQUIRE(report.slices == 0);
+        SX_REQUIRE(report.waited_ms == 0);
+        SX_REQUIRE(fence.slice_requests.empty());
+    }
+    {
+        FakeFence fence;
+        fence.signal_on_slice = 2;
+        const gpu::FenceWaitReport report = gpu::WaitResidencyHeartbeat(
+            &fence, &WaitSlice, &RemovedReason, 500, &CompletedState);
+        SX_REQUIRE(report.outcome == gpu::FenceWaitOutcome::Signalled);
+        SX_REQUIRE(report.slices == 2);
+        SX_REQUIRE(report.waited_ms == 100);
+        SX_REQUIRE(fence.slice_requests.size() == 2);
+        SX_REQUIRE(fence.slice_requests[0] == 50);
+        SX_REQUIRE(fence.slice_requests[1] == 50);
     }
     SetEnv(gpu::kResidencyHeartbeatEnvVar, nullptr);
     SetEnv(gpu::kResidencyHeartbeatMsEnvVar, nullptr);
@@ -342,6 +412,7 @@ int main() {
     TestSwitchAndParsing();
     TestHeartbeatSlicingAndNamedTimeout();
     TestDeviceRemovalBetweenHeartbeats();
+    TestHeartbeatInvalidValueOutcome();
     TestTimeToShedAndIdleCaps();
     TestSheddingOutsideTheLock();
     return 0;
