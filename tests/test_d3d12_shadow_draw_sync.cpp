@@ -32,6 +32,12 @@
 // and readback still see every dirty byte, and destroying the device releases
 // every slab exactly once. The live cases before it run with the switch off and
 // the slab counters are asserted untouched.
+//
+// Issue #581 adds one live case after it: the same synthetic compute frame
+// runs twice, with BLACKWALL_DEFERRED_RELEASE_QUEUE off and on, and the output
+// bytes are byte-identical; with the switch on the retired buffer proxies are
+// queued and the last-device drain releases them with nothing left pending,
+// and with it off the deferred counters do not move.
 
 #include <cstdint>
 #include <cstdlib>
@@ -1138,6 +1144,94 @@ int TestLiveShadowSlabWiring() {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #581: resource retirement through the deferred release queue behind
+// BLACKWALL_DEFERRED_RELEASE_QUEUE
+// ---------------------------------------------------------------------------
+
+// One synthetic compute frame on WARP through the guest COM path: the CPU
+// writes four words into the input buffer's second page, one submission runs
+// the dispatch that reads them, and the CPU reads the four outputs back. The
+// buffers are released with the device the way a title tears its frame down.
+int RunSyntheticDeferredFrame(std::vector<uint32_t>& values) {
+    Live live;
+    SX_REQUIRE(CreateLive(live));
+
+    const uint32_t written[4] = {1u, 2u, 3u, 4u};
+    void* mapped = nullptr;
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResMap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          &mapped),
+                0);
+    SX_CHECK(mapped != nullptr);
+    std::memcpy(static_cast<uint8_t*>(mapped) + kInputOffset, written, sizeof(written));
+    SX_CHECK_EQ(CallGuest(live.input, kGuestResUnmap, uintptr_t{0}, static_cast<void*>(nullptr),
+                          uintptr_t{0}),
+                0);
+
+    SX_CHECK(BeginDispatch(live, /*reset=*/false));
+    SX_CHECK(RecordAndSubmit(live));
+
+    values.assign(4, 0u);
+    SX_CHECK_EQ(D3D12XboxReadBackShadow(live.output_va, 0, values.size() * sizeof(uint32_t),
+                                       values.data()),
+                0);
+
+    const DebugMessages debug = CountDebugMessages(live.handle);
+    if (debug.available) {
+        SX_CHECK_EQ(debug.corruptions, uint32_t{0});
+        SX_CHECK_EQ(debug.errors, uint32_t{0});
+    }
+
+    // DestroyLive releases the two buffer proxies, then the queue, the guest
+    // device and the device handle. With the switch on the two proxies are
+    // retired instead of destroyed and the last device drains them.
+    DestroyLive(live);
+    return 0;
+}
+
+int TestLiveDeferredReleaseQueue() {
+    ScopedEnvVar env("BLACKWALL_DEFERRED_RELEASE_QUEUE");
+
+    // Switch off: the path is the one it always was, the proxies are destroyed
+    // inline and no deferred counter moves.
+    env.Set(nullptr);
+    SX_CHECK(!blackwall::gpu::DeferredReleaseQueueEnabled());
+    D3D12XBOX_DEFERRED_RELEASE_STATS before_off{};
+    SX_CHECK_EQ(D3D12XboxGetDeferredReleaseStats(&before_off), 0);
+    SX_CHECK_EQ(before_off.Pending, uint64_t{0});
+    std::vector<uint32_t> off_values;
+    SX_CHECK_EQ(RunSyntheticDeferredFrame(off_values), 0);
+    D3D12XBOX_DEFERRED_RELEASE_STATS after_off{};
+    SX_CHECK_EQ(D3D12XboxGetDeferredReleaseStats(&after_off), 0);
+    SX_CHECK_EQ(after_off.Queued, before_off.Queued);
+    SX_CHECK_EQ(after_off.Released, before_off.Released);
+    SX_CHECK_EQ(after_off.PendingPeak, before_off.PendingPeak);
+    SX_CHECK_EQ(after_off.Pending, uint64_t{0});
+    SX_CHECK_EQ(off_values.size(), size_t{4});
+    for (uint32_t i = 0; i < 4; ++i) {
+        SX_CHECK_EQ(off_values[i], (i + 1u) * 3u + 7u);
+    }
+
+    // Switch on: the same frame produces byte-identical output, and the two
+    // retired buffer proxies were queued and then released by the last-device
+    // drain, in retirement order, with nothing left pending.
+    env.Set("1");
+    SX_CHECK(blackwall::gpu::DeferredReleaseQueueEnabled());
+    std::vector<uint32_t> on_values;
+    SX_CHECK_EQ(RunSyntheticDeferredFrame(on_values), 0);
+    SX_CHECK_EQ(on_values.size(), off_values.size());
+    SX_CHECK(std::memcmp(on_values.data(), off_values.data(),
+                         off_values.size() * sizeof(uint32_t)) == 0);
+    D3D12XBOX_DEFERRED_RELEASE_STATS after_on{};
+    SX_CHECK_EQ(D3D12XboxGetDeferredReleaseStats(&after_on), 0);
+    SX_CHECK(after_on.Queued - after_off.Queued >= uint64_t{2});
+    SX_CHECK_EQ(after_on.Released - after_off.Released, after_on.Queued - after_off.Queued);
+    SX_CHECK_EQ(after_on.Pending, uint64_t{0});
+    SX_CHECK(after_on.PendingPeak - after_off.PendingPeak >= uint64_t{2});
+    SX_CHECK(after_on.PendingPeak <= after_on.Queued);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1148,9 +1242,11 @@ int main() {
     result = TestDxilStage();
     if (result != 0) return result;
 #if defined(_WIN32)
-    // The live cases below start with the shadow slab switch off, so the first
-    // three pin the unchanged per-buffer path before Issue #765 arms the lane.
+    // The live cases below start with the shadow slab and deferred release
+    // switches off, so the first three pin the unchanged per-buffer path before
+    // Issue #765 arms the slab lane and Issue #581 arms the deferred release.
     _putenv_s("BLACKWALL_SHADOW_SLAB_ALLOCATOR", "");
+    _putenv_s("BLACKWALL_DEFERRED_RELEASE_QUEUE", "");
     result = TestLiveShadowSync();
     if (result != 0) return result;
     result = TestLiveNonUavDefaultBufferMap();
@@ -1158,6 +1254,9 @@ int main() {
     result = TestLivePlacedAliasing();
     if (result != 0) return result;
     result = TestLiveShadowSlabWiring();
+    if (result != 0) return result;
+    _putenv_s("BLACKWALL_SHADOW_SLAB_ALLOCATOR", "");
+    result = TestLiveDeferredReleaseQueue();
     if (result != 0) return result;
 #else
     std::cout << "[test_d3d12_shadow_draw_sync] the live half needs D3D12 and Windows\n";

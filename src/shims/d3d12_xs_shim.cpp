@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -10393,43 +10394,159 @@ void ReleaseXmemBacking(XboxD3D12ResourceProxy* obj) {
 }
 #endif
 
+// Destroys one resource proxy whose reference count has reached zero. This is
+// the teardown both the immediate release path and the deferred release path
+// (issue #581, below) run.
+void DestroyResourceProxy(XboxD3D12ResourceProxy* obj) {
+#if defined(_WIN32)
+    ReleaseBufferShadow(obj);
+    ReleaseGuestTextureMemory(obj);
+    ReleaseTiledResource(obj);
+    // i451: the texture's update guard state and any live stream page go
+    // with the resource, so a later texture never inherits them.
+    SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
+    // Issue #764: a released texture's resident mip chain goes with it.
+    SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
+    // Issue #578: the released proxy leaves the residency priority table.
+    UnregisterResidencyPolicyObject(obj);
+    // F8: the address this resource carried is no longer one the runner can
+    // resolve, so a bottom-of-pipe write to it is refused from here on.
+    ForgetBottomOfPipeRange(obj);
+    // I295: the CBV range registry and the address pool must not resolve a
+    // view against a resource that is being released here.
+    ForgetCbvBufferRange(obj);
+    ForgetAddressPoolOwner(obj);
+    // i443: the views made from this resource stop naming it, so a later
+    // clear cannot reach a tracker this resource left behind.
+    if (blackwall::gpu::state::StateShadowWiringEnabled()) {
+        ForgetViewResourceSerial(obj->state_shadow_serial);
+    }
+    // Issue #647: a mirrored slot that still views this resource is marked
+    // stale, so the next execute-time sync copies it again.
+    MarkMirroredResourceStale(reinterpret_cast<uint64_t>(obj));
+    if (obj->pc_res) obj->pc_res->Release();
+    // The backing goes back to the title's allocator once the host resource
+    // is gone, so nothing under it is touched again.
+    ReleaseXmemBacking(obj);
+#endif
+    if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
+    delete obj;
+}
+
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// Issue #581: the deferred release of retired resource proxies
+// ---------------------------------------------------------------------------
+// A resource the title releases to zero may still be named by GPU work that
+// is in flight, and destroying it on the calling thread destroys it under
+// whatever lock that thread or the submission path holds. With
+// BLACKWALL_DEFERRED_RELEASE_QUEUE on (exact `1`, off by default, read fresh on
+// every retirement) the proxy is retired into the process-wide
+// DeferredReleaseWiring instead: its id goes to the queue with the sequence of
+// the last submission and the submissions still in flight, and the proxy is
+// destroyed only once the completed fence has run past that sequence, the
+// flights and the fixed margin, in retirement order, from a poll site that
+// holds no shim lock. The last device going drains what is still held.
+
+blackwall::gpu::DeferredReleaseWiring& SharedDeferredRelease() {
+    static blackwall::gpu::DeferredReleaseWiring* wiring =
+        new blackwall::gpu::DeferredReleaseWiring();
+    return *wiring;
+}
+
+// One queue submission on the process-wide sequence the deferred queue counts
+// in. The fence is held by one reference for as long as the record lives, so a
+// queue proxy released before its submission completed cannot take the fence
+// out from under the completion check.
+struct DeferredSubmission {
+    uint64_t sequence = 0;
+    ID3D12Fence* fence = nullptr;
+    uint64_t fence_value = 0;
+};
+
+std::mutex g_deferred_submissions_mutex;
+std::deque<DeferredSubmission> g_deferred_submissions;  // oldest first
+std::atomic<uint64_t> g_deferred_submission_sequence{0};
+std::atomic<uint64_t> g_deferred_completed_sequence{0};
+
+// Records one queue submission with the fence value it signaled.
+void RecordDeferredSubmission(ID3D12Fence* fence, uint64_t fence_value) {
+    if (!fence || fence_value == 0) return;
+    const uint64_t sequence =
+        g_deferred_submission_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    fence->AddRef();
+    std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+    g_deferred_submissions.push_back(DeferredSubmission{sequence, fence, fence_value});
+}
+
+// Drops the oldest submissions whose fences have completed and hands their
+// fence references back. Answers the highest sequence in the completed prefix:
+// a later submission whose fence already completed waits for every submission
+// ahead of it, which keeps the value monotonic across several queues.
+uint64_t AdvanceDeferredCompletedSequence() {
+    uint64_t completed = g_deferred_completed_sequence.load(std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+    while (!g_deferred_submissions.empty()) {
+        const DeferredSubmission& front = g_deferred_submissions.front();
+        if (!front.fence || front.fence->GetCompletedValue() < front.fence_value) break;
+        completed = front.sequence;
+        front.fence->Release();
+        g_deferred_submissions.pop_front();
+    }
+    g_deferred_completed_sequence.store(completed, std::memory_order_relaxed);
+    return completed;
+}
+
+// Retires one resource proxy under the current submission sequence, with the
+// recorded submissions still in flight passed as the flights.
+void RetireDeferredResource(XboxD3D12ResourceProxy* obj) {
+    const uint64_t current = g_deferred_submission_sequence.load(std::memory_order_relaxed);
+    uint64_t flights = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+        flights = static_cast<uint64_t>(g_deferred_submissions.size());
+    }
+    SharedDeferredRelease().Retire([obj]() { DestroyResourceProxy(obj); }, current, flights);
+}
+
+// Runs the destroy actions of the retirements whose fence has passed. Called at
+// the top of a submission, before the submission path takes any shim lock, so
+// a destroy never lands inside the submission path's locked section.
+void PollDeferredRelease() {
+    if (!blackwall::gpu::DeferredReleaseQueueEnabled()) return;
+    const uint64_t completed = AdvanceDeferredCompletedSequence();
+    SharedDeferredRelease().Poll(completed, /*under_submission_lock=*/false);
+}
+
+// Runs every destroy action still held when the last device goes: no fence
+// will pass any more, and the submissions the resources were retired under are
+// forgotten with their fence references.
+void DrainDeferredRelease() {
+    {
+        std::lock_guard<std::mutex> lock(g_deferred_submissions_mutex);
+        for (DeferredSubmission& submission : g_deferred_submissions) {
+            if (submission.fence) submission.fence->Release();
+        }
+        g_deferred_submissions.clear();
+    }
+    SharedDeferredRelease().DrainAll(/*under_submission_lock=*/false);
+}
+#endif  // _WIN32
+
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t, uintptr_t) {
     auto* obj = static_cast<XboxD3D12ResourceProxy*>(self);
     const uint32_t rem = obj->ref_count.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (rem == 0) {
 #if defined(_WIN32)
-        ReleaseBufferShadow(obj);
-        ReleaseGuestTextureMemory(obj);
-        ReleaseTiledResource(obj);
-        // i451: the texture's update guard state and any live stream page go
-        // with the resource, so a later texture never inherits them.
-        SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
-        // Issue #764: a released texture's resident mip chain goes with it.
-        SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
-        // Issue #578: the released proxy leaves the residency priority table.
-        UnregisterResidencyPolicyObject(obj);
-        // F8: the address this resource carried is no longer one the runner can
-        // resolve, so a bottom-of-pipe write to it is refused from here on.
-        ForgetBottomOfPipeRange(obj);
-        // I295: the CBV range registry and the address pool must not resolve a
-        // view against a resource that is being released here.
-        ForgetCbvBufferRange(obj);
-        ForgetAddressPoolOwner(obj);
-        // i443: the views made from this resource stop naming it, so a later
-        // clear cannot reach a tracker this resource left behind.
-        if (blackwall::gpu::state::StateShadowWiringEnabled()) {
-            ForgetViewResourceSerial(obj->state_shadow_serial);
+        // Issue #581: with the deferred release switch on, the proxy is
+        // destroyed after its fence, outside the submission lock, instead of
+        // on the thread that dropped the last reference.
+        if (blackwall::gpu::DeferredReleaseQueueEnabled()) {
+            RetireDeferredResource(obj);
+            return static_cast<intptr_t>(rem);
         }
-        // Issue #647: a mirrored slot that still views this resource is marked
-        // stale, so the next execute-time sync copies it again.
-        MarkMirroredResourceStale(reinterpret_cast<uint64_t>(obj));
-        if (obj->pc_res) obj->pc_res->Release();
-        // The backing goes back to the title's allocator once the host resource
-        // is gone, so nothing under it is touched again.
-        ReleaseXmemBacking(obj);
 #endif
-        if (obj->device) (*static_cast<const ComVtableFn* const*>(obj->device))[2](obj->device, 0, 0, 0);
-        delete obj;
+        DestroyResourceProxy(obj);
     }
     return static_cast<intptr_t>(rem);
 }
@@ -12636,6 +12753,18 @@ void MaybePrintStats(uint64_t frame) {
                               .c_str());
         }
 #endif
+        // Issue #581: the deferred release wiring counters, printed only while
+        // BLACKWALL_DEFERRED_RELEASE_QUEUE arms the wiring, so the line with
+        // the switch off is the one it was.
+        char deferred_release_fields[192] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::DeferredReleaseQueueEnabled()) {
+            const blackwall::gpu::DeferredReleaseStats deferred_release =
+                SharedDeferredRelease().GetStats();
+            std::snprintf(deferred_release_fields, sizeof(deferred_release_fields), "%s ",
+                          blackwall::gpu::FormatDeferredReleaseStats(deferred_release).c_str());
+        }
+#endif
         // Issue #763: the deferred command-list pool counters, printed only
         // while BLACKWALL_DEFERRED_CMD_LISTS arms the recording path, so the
         // line with the switch off is the one it was.
@@ -12715,7 +12844,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -12735,8 +12864,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      command_allocator_fields, host_exception_fields, stall_fields,
                      mip_residency_fields, residency_policy_fields, shadow_slab_fields,
-                     deferred_cmd_fields, spill_guard_fields, hazard_gate_fields,
-                     sampler_slot_fields,
+                     deferred_cmd_fields, spill_guard_fields, deferred_release_fields,
+                     hazard_gate_fields, sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -15665,6 +15794,10 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
         }
     }
     if (!obj->pc_queue || !ppLists || num == 0) return 0;
+    // Issue #581: the retire-actions whose fence has passed are destroyed here,
+    // at the top of the submission and before the submission path takes any
+    // shim lock, so the destruction never lands under the submission lock.
+    PollDeferredRelease();
     // Stage CORE-E3: a submission that would reach a removed device is dropped
     // and recorded where the removal is read. The commands it carried stay in the
     // ring, which is the record of what the device was last asked to run.
@@ -15925,6 +16058,12 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyExecuteCommandLists(
             }
         }
         obj->pc_queue->Signal(obj->fence, obj->submission_fence_value);
+    }
+    // Issue #581: this submission joins the process-wide deferred release
+    // sequence, so a resource retired from here on is held until the fence has
+    // run past this submission, the flights in flight and the fixed margin.
+    if (obj->fence && blackwall::gpu::DeferredReleaseQueueEnabled()) {
+        RecordDeferredSubmission(obj->fence, obj->submission_fence_value);
     }
     // Advance the device's completion point for delayed slot recycling.
     if (obj->fence) {
@@ -26819,6 +26958,14 @@ int32_t D3D12XboxDestroyDevice(uint64_t device_handle) {
     if (it == g_devices.end()) {
         return -2;
     }
+#if defined(_WIN32)
+    // Issue #581: with the last device going no fence will pass again, so the
+    // retirements the deferred release wiring still holds are destroyed now,
+    // in retirement order, before the device state they were made on goes.
+    if (g_devices.size() == 1) {
+        DrainDeferredRelease();
+    }
+#endif
     // Issue #576: a preload worker may still hold the device's lift cache, so
     // this device's preload run is waited on before the device state (and its
     // cache) goes away. With no preload started this is the teardown it was.
@@ -28237,6 +28384,22 @@ int32_t D3D12XboxGetShadowSyncStats(D3D12XBOX_SHADOW_SYNC_STATS* out_stats) {
         g_streamed_range_slab_creates.load(std::memory_order_relaxed);
     out_stats->StreamedRangeSlabReleases =
         g_streamed_range_slab_releases.load(std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #581: the deferred release wiring counters.
+int32_t D3D12XboxGetDeferredReleaseStats(D3D12XBOX_DEFERRED_RELEASE_STATS* out_stats) {
+    if (!out_stats) {
+        return -1;
+    }
+    std::memset(out_stats, 0, sizeof(*out_stats));
+#if defined(_WIN32)
+    const blackwall::gpu::DeferredReleaseStats stats = SharedDeferredRelease().GetStats();
+    out_stats->Queued = stats.retired;
+    out_stats->Released = stats.released;
+    out_stats->PendingPeak = static_cast<uint64_t>(stats.pending_peak);
+    out_stats->Pending = static_cast<uint64_t>(SharedDeferredRelease().PendingCount());
+#endif
     return 0;
 }
 
