@@ -545,6 +545,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_AV_SYNC_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AV_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #945: the switch changes the mask walk term order and caps and is
+        // folded into the lift key, so it can change the translated module bytes.
+        {"BLACKWALL_BDD_NEWEST_AT_ROOT", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #628: the live frame capture observes the boundary calls only;
@@ -648,6 +651,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_KEPT_MIPS_MB", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LDS_WAVE_FENCES", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_LEARNED_FALLBACK", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #930: the in-memory byte cap of the lift cache drops resident
+        // copies only and reads them back from the unchanged disk entry; it
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_LIFT_CACHE_MAX_BYTES", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOCALE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_LOOP_COUNTER_CAP", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_LOOP_PHI_WIRING", WarmEnvCacheClass::kCacheAffecting},

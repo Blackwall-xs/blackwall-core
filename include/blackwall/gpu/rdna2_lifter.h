@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -219,6 +220,19 @@ bool LoopShapeEnabled() noexcept;
 inline constexpr const char* kShaderModeTrapsEnvVar = "BLACKWALL_SHADER_MODE_TRAPS";
 bool ShaderModeTrapsEnabled() noexcept;
 
+/// Issue #945 switch: build the mask decision diagram in bounded mode with the
+/// newest term at the root.  Opt-in, exact "1" only, and read fresh on every
+/// lift so a test can flip it in process.  With the switch off the mask walk is
+/// the unbounded oldest-term-at-root walk the tree ran before.  With it on, the
+/// mask structurisation numbers its terms in reverse so the newest term sits at
+/// the root, runs the table under node, apply-step and cache-entry caps, and
+/// re-runs the same walk in the historical order when a cap is reached; the
+/// lift report carries the table's node count and the fallback count.  The
+/// switch is folded into the lift key because it changes what a lift runs and
+/// reports, even though both orders must decide the same masks.
+inline constexpr const char* kMaskBddNewestAtRootEnvVar = "BLACKWALL_BDD_NEWEST_AT_ROOT";
+bool MaskBddNewestAtRootEnabled() noexcept;
+
 // Issue #564: the prefix the refusal message carries when a lift runs under
 // `LiftOptions::UnsupportedOpcode::kReject` and the program uses forms the
 // lifter has no DXIL lowering for. The sorted, deduplicated form names follow
@@ -275,6 +289,12 @@ struct LiftReport {
     // Both are facts about the program's own statements, not about a device.
     uint32_t mask_branches_proven = 0;
     uint32_t mask_writes_elided = 0;
+    // Issue #945: how many nodes the mask decision diagram table held and how
+    // many times a bounded newest-at-root build reached one of its caps and was
+    // re-run in the historical order.  The fallback count is zero with the
+    // switch off and for a build that stayed inside its caps.
+    uint32_t mask_bdd_nodes = 0;
+    uint32_t mask_bdd_fallbacks = 0;
     // How many `s_barrier` instructions sat in a loop whose lanes are independent
     // of each other and were therefore not emitted: a wave64 program emulated as
     // two 32-lane host waves orders nothing with them, and a loop that touches
@@ -799,6 +819,12 @@ LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
 // cache directory by an identity sweep (warm-up, reload or an explicit sweep).
 // `retired_disk_entries` counts the disk part alone, and the two event counters
 // say why the retirements ran.
+//
+// Issue #930 adds the memory accounting of the in-memory table: `memory_bytes`
+// is the total payload size of the entries resident now, `evictions` counts the
+// entries the byte cap evicted (least recently used first), and `disk_reloads`
+// counts the lookups answered from a disk entry after a memory miss, which is
+// how an evicted entry is served again.
 struct LiftCacheStats {
     uint64_t hits = 0;
     uint64_t misses = 0;
@@ -808,7 +834,19 @@ struct LiftCacheStats {
     uint64_t retired_disk_entries = 0;
     uint64_t identity_retirements = 0;
     uint64_t device_teardowns = 0;
+    uint64_t memory_bytes = 0;
+    uint64_t evictions = 0;
+    uint64_t disk_reloads = 0;
 };
+
+// Issue #930: the class B runtime-only switch that caps the bytes of the
+// in-memory lifted-module table.  It is off by default: a plain positive
+// decimal is the cap in bytes, and absent, empty, zero, signed, padded,
+// non-decimal or out-of-range text answers 0, which leaves the cache unbounded
+// as before.  The disk entry format and the translation metadata lookup are
+// unchanged.
+inline constexpr const char* kLiftCacheMemoryCapEnvVar = "BLACKWALL_LIFT_CACHE_MAX_BYTES";
+uint64_t LiftCacheMemoryCapFromValue(const char* value);
 
 // The lifted-DXIL cache of one directory: an in-memory table in front of a
 // directory of entry files.  Thread safe.  A cache with no directory keeps its
@@ -913,6 +951,14 @@ public:
     // Drops every memory entry.  The directory is left alone.
     void Clear();
 
+    // Issue #930: the byte cap on the in-memory table.  `SetMemoryCapBytes`
+    // replaces the cap (0 turns it off) and enforces it at once; the
+    // constructors read `BLACKWALL_LIFT_CACHE_MAX_BYTES` as the initial cap.
+    // An entry is only evicted when the cache can re-read it from its directory,
+    // so a cache with no directory refuses to evict and keeps every entry.
+    void SetMemoryCapBytes(uint64_t bytes);
+    uint64_t MemoryCapBytes() const;
+
 private:
     // Reads one entry file and validates all of it.  `expected` is null for a
     // warm-up read, where the key comes from the file itself, and the key to
@@ -928,6 +974,29 @@ private:
     // translator digest differs from `identity_.digest`.  Caller holds mutex_.
     uint64_t SweepStaleDiskEntriesLocked();
 
+    // Issue #930: the in-memory table as an LRU list.  `memory_` maps a key to
+    // its bytes and its node in `lru_`, which holds the most recently used key
+    // at the front and the least recently used at the back.  `memory_bytes_`
+    // is the sum of the resident payload sizes.  Caller holds mutex_.
+    struct MemoryEntry {
+        std::vector<uint8_t> bytes;
+        std::list<uint64_t>::iterator lru_position;
+    };
+    // Inserts or updates one entry, moves it to the front of the LRU list and
+    // enforces the byte cap.
+    void StoreMemoryEntryLocked(uint64_t combined_key, const std::vector<uint8_t>& bytes);
+    // Copies the entry into `out_dxbc` and moves it to the front of the LRU
+    // list; false on a memory miss.
+    bool TakeMemoryEntryLocked(uint64_t combined_key, std::vector<uint8_t>& out_dxbc);
+    // Evicts least-recently-used entries until the table fits the cap or no
+    // remaining entry can be re-read from disk.  No-op while the cap is 0.
+    void EnforceMemoryCapLocked();
+    // True when the entry file exists in the cache directory, so an eviction
+    // loses nothing: the next lookup reads the bytes back from disk.
+    bool MemoryEntryCanBeRereadLocked(uint64_t combined_key) const;
+    // Drops every resident entry and resets the byte count.  Caller holds mutex_.
+    void ClearMemoryLocked();
+
     // One lift in flight, keyed by LiftKey::combined: waiters block on its
     // condition variable until the leader sets `done`.
     struct InFlightLift {
@@ -941,7 +1010,10 @@ private:
 
     mutable std::mutex mutex_;
     std::string directory_;
-    std::unordered_map<uint64_t, std::vector<uint8_t>> memory_;
+    std::unordered_map<uint64_t, MemoryEntry> memory_;
+    std::list<uint64_t> lru_;
+    uint64_t memory_bytes_ = 0;
+    uint64_t memory_cap_bytes_ = 0;
     std::unordered_map<uint64_t, std::shared_ptr<InFlightLift>> in_flight_;
     LiftCacheStats stats_;
     gpu::TranslatorIdentity identity_;
