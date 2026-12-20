@@ -183,7 +183,7 @@ void CheckDocumentRoundTrip(const FindingsSummary& baseline) {
     }
     // The baseline compared with itself is all known and never fails.
     const TriageReport self = Triage(baseline, baseline);
-    SX_REQUIRE(self.known == 3u);
+    SX_REQUIRE(self.known == 5u);
     SX_REQUIRE(self.new_findings == 0u);
     SX_REQUIRE(self.fixed == 0u);
     SX_REQUIRE(self.changed == 0u);
@@ -207,13 +207,26 @@ int main() {
     SX_REQUIRE(baseline.adapters[0].vendor == "0x1002");
     SX_REQUIRE(baseline.adapters[0].device_family_class == "RDNA 2");
     SX_REQUIRE(baseline.adapters[0].driver_version_class == "32.0");
-    SX_REQUIRE(baseline.adapters[0].cases.size() == 11u);
+    SX_REQUIRE(baseline.adapters[0].cases.size() == 17u);
     SX_REQUIRE(baseline.adapters[1].vendor == "0x1414");
     SX_REQUIRE(baseline.adapters[1].device_family_class == "warp");
     SX_REQUIRE(baseline.adapters[1].driver_version_class == "10.0");
-    SX_REQUIRE(baseline.adapters[1].cases.size() == 11u);
+    SX_REQUIRE(baseline.adapters[1].cases.size() == 17u);
     for (const CaseRecord& warp_case : baseline.adapters[1].cases) {
         SX_REQUIRE(warp_case.outcome == CaseOutcome::kSkip);
+    }
+    // Issue #592: the six driver-miscompile shapes are recorded beside the
+    // lifted cases; two of them are known findings on the RDNA 2 class.
+    const char* shape_names[6] = {
+        "driver_fma_contraction", "driver_signed_zero", "driver_nan_compare",
+        "driver_i32_signed_div", "driver_i64_unsigned_div", "driver_i64_loop_carry",
+    };
+    for (const char* name : shape_names) {
+        bool found = false;
+        for (const CaseRecord& record : baseline.adapters[0].cases) {
+            if (record.case_name == name) found = true;
+        }
+        SX_REQUIRE(found);
     }
     CheckClassFields();
     CheckKnownFindingSuppressed(baseline);
