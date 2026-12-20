@@ -219,6 +219,19 @@ bool LoopShapeEnabled() noexcept;
 inline constexpr const char* kShaderModeTrapsEnvVar = "BLACKWALL_SHADER_MODE_TRAPS";
 bool ShaderModeTrapsEnabled() noexcept;
 
+/// Issue #945 switch: build the mask decision diagram in bounded mode with the
+/// newest term at the root.  Opt-in, exact "1" only, and read fresh on every
+/// lift so a test can flip it in process.  With the switch off the mask walk is
+/// the unbounded oldest-term-at-root walk the tree ran before.  With it on, the
+/// mask structurisation numbers its terms in reverse so the newest term sits at
+/// the root, runs the table under node, apply-step and cache-entry caps, and
+/// re-runs the same walk in the historical order when a cap is reached; the
+/// lift report carries the table's node count and the fallback count.  The
+/// switch is folded into the lift key because it changes what a lift runs and
+/// reports, even though both orders must decide the same masks.
+inline constexpr const char* kMaskBddNewestAtRootEnvVar = "BLACKWALL_BDD_NEWEST_AT_ROOT";
+bool MaskBddNewestAtRootEnabled() noexcept;
+
 // Issue #564: the prefix the refusal message carries when a lift runs under
 // `LiftOptions::UnsupportedOpcode::kReject` and the program uses forms the
 // lifter has no DXIL lowering for. The sorted, deduplicated form names follow
@@ -275,6 +288,12 @@ struct LiftReport {
     // Both are facts about the program's own statements, not about a device.
     uint32_t mask_branches_proven = 0;
     uint32_t mask_writes_elided = 0;
+    // Issue #945: how many nodes the mask decision diagram table held and how
+    // many times a bounded newest-at-root build reached one of its caps and was
+    // re-run in the historical order.  The fallback count is zero with the
+    // switch off and for a build that stayed inside its caps.
+    uint32_t mask_bdd_nodes = 0;
+    uint32_t mask_bdd_fallbacks = 0;
     // How many `s_barrier` instructions sat in a loop whose lanes are independent
     // of each other and were therefore not emitted: a wave64 program emulated as
     // two 32-lane host waves orders nothing with them, and a loop that touches

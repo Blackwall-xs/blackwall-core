@@ -1530,6 +1530,10 @@ bool LoopShapeEnabled() noexcept { return ExactOneEnv(kLoopShapeEnvVar); }
 
 bool ShaderModeTrapsEnabled() noexcept { return ExactOneEnv(kShaderModeTrapsEnvVar); }
 
+bool MaskBddNewestAtRootEnabled() noexcept {
+    return ExactOneEnv(kMaskBddNewestAtRootEnvVar);
+}
+
 bool HazardCountTestFoldEnabled(const LiftOptions& options) noexcept {
     // Issue #644: the repeated-count test fold is an AMD-class gate. The gate
     // bit must be set and the device class tag must carry the AMD vendor bit,
@@ -1746,7 +1750,18 @@ Status LiftRdna2ToDxil(
     // lowered for; whether a recovery is applied does, and that is decided where
     // the loop's header is emitted.
     MaskStructurisation masks;
-    st = StructuriseMasks(ir, control_flow, masks);
+    // Issue #945: the class B switch arms the bounded newest-at-root mask walk
+    // with the historical-order fallback.  With the switch off the walk is the
+    // unbounded historical-order one it always was.
+    MaskStructurisationOptions mask_options;
+    if (MaskBddNewestAtRootEnabled()) {
+        mask_options.term_order = MaskTermOrder::kNewestAtRoot;
+        mask_options.limits.max_nodes = kMaskBddNodeCap;
+        mask_options.limits.max_apply_steps = kMaskBddApplyStepCap;
+        mask_options.limits.max_cache_entries = kMaskBddCacheEntryCap;
+        mask_options.fallback_on_overflow = true;
+    }
+    st = StructuriseMasks(ir, control_flow, masks, mask_options);
     if (!st.ok()) return st;
     WaveReductionReport wave_reductions;
     st = RecoverWaveReductions(ir, control_flow, masks, wave_reductions);
@@ -3072,6 +3087,11 @@ Status LiftRdna2ToDxil(
     // its loops, counted as it emits them.
     uint32_t mask_branches_proven = 0;
     uint32_t mask_writes_elided = static_cast<uint32_t>(masks.writes_elided);
+    // Issue #945: the mask table's node count and the bounded build's fallback
+    // count, reported so a caller can see what the walk cost and whether it
+    // fell back to the historical order.
+    const uint32_t mask_bdd_nodes = static_cast<uint32_t>(masks.mask_functions);
+    const uint32_t mask_bdd_fallbacks = static_cast<uint32_t>(masks.fallbacks);
     uint32_t barriers_elided = 0;
     uint32_t wave_reductions_applied = 0;
     // Issue #573: how many recovered whole-wave reductions had their latch back
@@ -13289,6 +13309,8 @@ Status LiftRdna2ToDxil(
         // the whole-wave reductions lowered onto DXIL's own intrinsic.
         report->mask_branches_proven = mask_branches_proven;
         report->mask_writes_elided = mask_writes_elided;
+        report->mask_bdd_nodes = mask_bdd_nodes;
+        report->mask_bdd_fallbacks = mask_bdd_fallbacks;
         report->barriers_elided = barriers_elided;
         report->wave_reductions = wave_reductions_applied;
         report->wave_reduction_back_edges_elided = wave_reduction_back_edges_elided;
@@ -13517,6 +13539,9 @@ uint64_t LiftOptionsDigest(
     // what a lift emits and what it refuses, so a run with the switch flipped
     // never reuses an entry made under the other state.
     h = Fold(h, ShaderModeTrapsEnabled() ? 1u : 0u);
+    // Issue #945: the bounded newest-at-root mask walk changes what the lift
+    // runs and reports, so a run with the switch flipped is its own entry.
+    h = Fold(h, MaskBddNewestAtRootEnabled() ? 1u : 0u);
     // Issue #531: the probed host view-heap limit decides the null slot a
     // computed view index is clamped to, so a run under another limit never
     // reuses an entry made under this one.
