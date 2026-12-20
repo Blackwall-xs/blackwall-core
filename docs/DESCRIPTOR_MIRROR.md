@@ -374,6 +374,41 @@ The pool is not combined with the N7 shader-heap ceiling: a compile that may be
 refused has to be the caller's own, so a run that arms the ceiling keeps the
 synchronous path.
 
+**Shader-family pre-request (issue #642).** `BLACKWALL_PIPELINE_FAMILY_PREFETCH`
+(exact `1`, off by default, class B) adds a family index to the pool,
+`PipelineFamilyIndex` (`include/blackwall/gpu/pipeline_pool.h`), keyed by a
+shader identity: the vertex shader's console digest for a graphics state, the
+same value the pipeline book records as `vs_digest`. The index files every
+pipeline key seen in the recorded pipeline book (`ReadPipelineBook`) and in the
+live pipeline record (the shim's graphics creation paths record their manifest
+pipeline key under that identity). A family holds at most 64 keys: a 65th key
+is counted as `family_cap_spilled` and dropped from the index and the lookup.
+`PipelineWorkerPool::SubmitWithFamily` behaves as `Submit` and, on the first
+accepted submission of a shader family, looks up the recorded siblings other
+than the submitted key and queues each one still needed on the same worker
+pool through the caller's family compile factory. The shim's factory lifts a
+sibling's recorded shader blobs from the book directory into that device's
+lift cache, so the state's own later creation answers its stage lifts from the
+cache instead of lifting them on the title thread; a lift that is refused is
+logged and answered Ok, so a prefetch never marks the state bad in the frame
+pool. A sibling already queued, finished, remembered bad or excluded by device
+loss is not queued and is counted as `family_queue_refused`; `family_hits` and
+`family_queued` count first submissions that found siblings and siblings
+queued. The family is marked looked at on its first accepted submission, so the
+same siblings are never queued twice. Each queued sibling lift job is tracked
+under a salted job key of its own, so the sibling's own later pool submission
+under its manifest key is accepted and compiled by a worker. No wait is added
+or changed: a sibling is an ordinary job on the same workers and the title's
+own bounded wait is the one it was. `PipelinePoolStats` exposes `family_hits`, `family_queued`,
+`family_queue_refused` and `family_cap_spilled`. With the switch off the pool
+never reads the index, queues no sibling and moves no family counter. A run
+with no book still records its live states, but the sibling compiler has no
+recorded blobs to lift, so nothing is queued from a family that has only live
+states. The book snapshot is read once per run, so a sibling recorded live
+after that snapshot is selected, refused by the factory for having no recorded
+blobs, and counted in `family_queue_refused` instead of queued. The switch is
+classified runtime-only: it changes no cached bytes and no cache identity.
+
 ## 3. The pipeline book and the offline warm-up
 
 With `BLACKWALL_PIPELINE_BOOK=<dir>` a run appends one line per pipeline state it
