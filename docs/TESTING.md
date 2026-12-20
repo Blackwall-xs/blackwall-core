@@ -115,6 +115,56 @@ manifest and fixtures; on a host with no D3D12 adapter it reports the skip line
 and exits 77. The corpus, the comparator and the regeneration command are in
 [FRAME_CAPTURE_REPLAY.md](FRAME_CAPTURE_REPLAY.md) section 8.
 
+### The CTest skip budget and evidence (issue #858)
+
+`tools/check_ctest_skips.py` parses the `Testing/Temporary/LastTest.log`
+files of the two Windows CTest calls (`-L cpu` and `-L gpu`), collects the
+`[blackwall-skip] test=<name> reason=<reason>` whole-test skip lines and the
+`[blackwall-skip-summary] test=<name> ran=N skipped=M` partial-skip lines, and
+compares the skip set with `EXPECTED_SKIPS`, the documented map of test name
+to reason for the shared Windows runner:
+
+| Test | Expected reason fragment |
+| :--- | :--- |
+| `test_bcpack_gpu` | `software adapter (WARP)` |
+| `test_d3d12_pipeline_library` | `32-lane wave` |
+| `test_rdna2_gpu_conformance` | `no adapter ran a live dispatch` |
+
+An expected reason matches when its normalised text is a substring of the
+reported reason. The tool exits non-zero on an unexpected skip (naming the
+test and reason), a missing known skip, a changed skip reason, or a malformed
+or empty log, and `--report` writes a small JSON skip report. Changing the
+expected list is a deliberate edit to `EXPECTED_SKIPS` and this table in the
+same pull request. The shared runner skips these three targets because its WARP
+adapter answers a four-lane wave; the bring-up host with a hardware adapter
+runs the live half of `test_rdna2_gpu_conformance` and skips only the first two.
+The tool's `--partial` option reports a missing known skip without failing for
+such a host, or for the one-label-set repeat sweep.
+
+The `build-and-test` job runs both CTest calls with `--output-junit` and saves
+each run's `LastTest.log` as `ctest-cpu.log` and `ctest-gpu.log`. CTest places
+a relative `--output-junit` file in the build directory (`--test-dir build`),
+so the step copies `build/ctest-cpu.xml` and `build/ctest-gpu.xml` to the
+workspace root before upload. The skip budget step runs after both sets even
+when they fail, and the `windows-ctest-evidence` artifact is uploaded with
+`if: always()` carrying the workspace-root `ctest-cpu.xml` and `ctest-gpu.xml`,
+both logs, `ctest-skip-report.json` and `ctest-durations.json`.
+
+The duration summary records each test's elapsed time from the CTest log's
+`Test time = <seconds> sec` line, prints the ten slowest tests, and with
+`--duration-baseline` flags a test whose duration is more than 3.0 times its
+baseline and at least 5.0 seconds longer. A flagged duration is printed and
+recorded under `regressions`; it does not fail the skip budget.
+
+The repeat-run sweep is opt-in with the `ctest_repeat_sweep` manual dispatch
+input (default `false`). When it is set, the `build-and-test` job reruns the
+`cpu` label set five times after the normal run, writes a JUnit XML and log
+for each repeat (copying the XML out of `build/` to the workspace root like the
+main run), checks each repeat with `--partial` (so the three
+shared-runner skips are allowed to be absent) and compares its durations against
+`ctest-durations.json` from the main run; any failing repeat fails the job. On
+a push or pull request the repeat step is skipped.
+
 ## 2. Running each label set locally
 
 ### Windows (the full suite family)
@@ -201,7 +251,7 @@ pull request:
 | Job | Runner | What it runs |
 | :--- | :--- | :--- |
 | `gates` (display name `Gates G1-G4`) | `ubuntu-latest` | `python3 tools/check_gates.py` (G1 to G7, including the G4 registered-target count, the label audit and the G7 wording and switch reader-site check) and the Python unit tests, including `tests/test_test_labels.py` and the golden corpus comparator test `tests/test_frame_diff.py`. |
-| `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu`. |
+| `build-and-test` | `windows-latest` | Release configure and build with warnings as errors, then `ctest -L cpu` followed by `ctest -L gpu` with JUnit XML, the `tools/check_ctest_skips.py` skip budget and duration summary uploaded as `windows-ctest-evidence` even on failure, and the opt-in `ctest_repeat_sweep` repeat of the `cpu` set (issue #858). |
 | `stage4-bench` (display name `Stage 4 bench report`) | `windows-latest` | The Stage 4 benchmark harness and its performance regression gate. |
 | `cpu-shader-linux` | `ubuntu-latest` | The RDNA2 CPU host tests on Linux, plus the placed shadow slab allocator host test run directly (not a CTest target). |
 | `xmem-mapping-linux` | `ubuntu-latest` | `test_xmem_mapping_host` on Linux. |
@@ -281,12 +331,31 @@ run on a push or a pull request. Trigger one by hand with
 
 | Job | Runner requirements | What it runs | Evidence artifact |
 | :--- | :--- | :--- | :--- |
-| `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and build, `blackwall --doctor --json`, then `ctest -L gpu --output-on-failure`. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`. |
+| `live-gpu-windows` (display name `Live GPU lane (Windows D3D12, manual)`) | A self-hosted Windows x64 runner with a D3D12-capable hardware adapter and the labels `self-hosted`, `windows`, `x64`, `gpu`. | Release configure and build of `blackwall`, `blackwall_bench` and `default_boot_probe`, `blackwall --doctor --json`, `ctest -L gpu --output-on-failure`, then the Stage 4 benchmark on the hardware adapter (issue #743), the armed frame log probe boot and the report-only performance gate. | `live-gpu-windows-evidence`: `live-gpu-adapter.json`, `live-gpu-ctest.xml`, `live-gpu-ctest.log`, `stage4-hw-30fps.json`, `stage4-hw-bench.log`, `stage4-hw-frame-log.log`, `stage4-hw-gate.log`, `stage4-hw-gate-summary.json`. |
 | `live-vulkan-linux` (display name `Live Vulkan lane (Linux, manual)`) | A self-hosted Linux x64 runner with a Vulkan device and loader (`libvulkan.so.1`) and the labels `self-hosted`, `linux`, `x64`, `vulkan`. | Configure, build the four portable Vulkan host targets, then `ctest -L vulkan -R '_host$' --output-on-failure --verbose`. | `live-vulkan-linux-evidence`: `live-vulkan-ctest.log`, `live-vulkan-ctest.xml`. |
 
 No runner with those labels is registered today, so a manual dispatch waits in
 the queue until one exists. The evidence artifacts are uploaded with
 `if: always()`, so a failed hardware run still leaves its log and JUnit report
-for diagnosis. On the Linux Vulkan lane a device turns the bridge skip into the
+for diagnosis.
+
+On the Windows lane (issue #743) the Stage 4 benchmark runs on the hardware
+adapter with `blackwall_bench.exe --present-swapchain --budget-tier 30fps
+--require-targets --json stage4-hw-30fps.json`, after the build step
+`cmake --build build --target blackwall blackwall_bench default_boot_probe`.
+The frame log is armed on the probe boot on the hardware adapter
+(`blackwall.exe boot ./build/packages/default_boot_probe --gpu --frames 120`
+with `BLACKWALL_FRAME_LOG=1` and `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`),
+because the frame log writer lives in the runner's present path. The
+performance gate then runs `python tools/stage4_perf_gate.py --report
+stage4-hw-30fps.json --baseline tools/stage4_baseline.json
+--expect-budget-tier 30fps --report-only --json-summary
+stage4-hw-gate-summary.json`. Until a hardware host-class baseline row is
+recorded the threshold step is report-only (docs/BENCHMARKS.md section 6.6):
+the gate logs the `REPORT-ONLY` banner and exits 0 even when a threshold fails
+or the adapter matches no baseline host class, while a malformed report still
+exits 1. The lane never uses the WARP ceiling to fail a hardware run. The
+lane's full verification needs a self-hosted Windows runner with a GPU; the
+workflow and artifact wiring is the worker-verifiable half. On the Linux Vulkan lane a device turns the bridge skip into the
 live half, whose log line is `[PASS] translated frame: 256 dispatch elements
 and ... drawn texels verified on the device`.

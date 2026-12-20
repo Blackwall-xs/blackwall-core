@@ -341,7 +341,7 @@ tiers:
 | `input_present` | Input evidence is present. | `input.present` |
 | `audio_present` | Audio evidence is present. | `audio.present` |
 | `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed. | `save.present`, `save.readback_ok`, `save.restart_ok` |
-| `memory_headroom` | Measured peak commit stayed inside the run's memory budget. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes` |
+| `memory_headroom` | Measured peak commit stayed inside the run's memory budget, the VRAM band `budget_status` is not `fail`, and a `memory.growth` report at or above 3 samples does not flag growth; a run longer than 300 s must carry `memory.growth` with `samples` and `growth_detected`. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes`, `memory.budget_status`, `sustained.seconds`, and on runs longer than 300 s `memory.growth.samples`, `memory.growth.growth_detected` |
 | `evidence_completeness` | Every required field is present and has the right type. | the whole record |
 
 The `audio` object may be the `blackwall.av-sync.evidence/1` document of
@@ -475,12 +475,15 @@ One JSON object per title run, on one host:
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
 | `audio` | object | `present`: whether audio evidence was recorded; may be the `blackwall.av-sync.evidence/1` document above |
 | `save` | object | The `blackwall.save-evidence/1` document of the save evidence producer: generated redacted `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok` and `restart_ok` (the restart round-trip verdict). Older records without the member still parse and fail `save_present` naming those fields |
-| `memory` | object | `measured`, `peak_commit_bytes` and `budget_bytes` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the per-metric statuses (`rss_status`, `commit_status`, `gpu_status`, each emitted only when its metric has a reading) and the overall `budget_status` (the worst emitted status); and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; `memory_headroom` keeps reading `peak_commit_bytes` against `budget_bytes` |
+| `memory` | object | `measured`, `peak_commit_bytes`, `budget_bytes` and `budget_status` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the per-metric statuses (`rss_status`, `commit_status`, `gpu_status`, each emitted only when its metric has a reading) and the overall `budget_status` (the worst emitted status); and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5. `memory_headroom` reads `peak_commit_bytes` against `budget_bytes`, requires `budget_status` (`pass` and `warn` pass, `fail` fails, and a missing or unknown status fails naming `memory.budget_status`), fails when `growth.growth_detected` is true at `growth.samples` of at least 3, and requires `growth.samples` and `growth.growth_detected` when `sustained.seconds` is longer than 300 s; a shorter run may omit `growth`. An older record without `budget_status` still parses and fails `memory_headroom` naming `memory.budget_status` |
 
-The passing fixture is an example record; it holds generic values only. Unknown
-members are ignored, so a newer writer still opens on an older tool. A field of
-the wrong type is reported as a missing or invalid field and fails its
-criterion.
+The passing fixture is an example record; it holds generic values only. It
+carries `memory.budget_status: "pass"`, `memory.band: "10to16gib"` and no
+`memory.growth` object because its sustained window is 60 s, below the 300 s
+long-run threshold. Unknown members are ignored, so a newer writer still opens
+on an older tool. A field of the wrong type is reported as a missing or invalid
+field and fails its criterion. The `frame_pacing` criterion slice of issue #741
+landed before this `memory_headroom` growth slice in `src/bench/playability.cpp`.
 
 ### 10.2 Running it and exit codes
 
@@ -588,7 +591,7 @@ zero-filled or invented:
 | `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`; optional since issue #836 because no boot audio evidence producer exists yet, and absent means audio absence) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
 | `save.json` | `blackwall.save-evidence/1` (`key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`, optional `restart_scope`, optional `ledger_ignored`) | `save_present` (passed through whole as `save`) |
-| `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5 |
+| `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; the builder does not emit `memory.growth`, so a directory record longer than 300 s fails `memory_headroom` naming the missing growth fields |
 
 **The save evidence producer.** With `BLACKWALL_SAVE_EVIDENCE_OUT` set to a
 path, the save shim (`src/shims/xgameruntime_shim.cpp`) counts every committed
@@ -715,7 +718,11 @@ creating nothing).
 
 **Honest gaps.** The evidence is produced, not yet a playable run: no
 commercial title has written an evidence record, so the passing fixtures and
-the synthetic 60 s accumulator run are the only records judged so far. The live
+the synthetic 60 s accumulator run are the only records judged so far. The
+offline directory builder reads one memory document and has no growth tracker,
+so a directory record whose sustained window is longer than 300 s fails
+`memory_headroom` naming `memory.growth`; only an accumulator record with at
+least two memory samples carries the growth object. The live
 session fills `boot_report` with the fields the runner states: the exit class
 comes from the runner as above, so a non-zero guest exit is recorded
 `guest_exit_nonzero` and fails `no_fatal_fault`, until the boot report of issue

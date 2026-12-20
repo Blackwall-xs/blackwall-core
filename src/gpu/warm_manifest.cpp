@@ -659,6 +659,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_PIPELINE_COMPILE_JOBS", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #753: the faulted-pipeline list is bookkeeping beside the warm
         // manifest; arming it changes no cached bytes and no cache identity.
+        // Issue #642: the shader-family pre-request only queues work on the
+        // pool; it changes no cached bytes and no cache identity.
+        {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_PIPELINE_FAULTED_LIST", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #616: the stall bound decides when a caller stops waiting for a
         // compile; it changes no cached bytes and no cache identity.
@@ -724,6 +727,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADER_HEAP_CEILING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADER_HEAP_LIMIT_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #639: the mode-register rule and the mid-block trap lowering are
+        // folded into the lift key, so flipping the switch invalidates cached
+        // translations.
+        {"BLACKWALL_SHADER_MODE_TRAPS", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADER_OVERRIDE_DIR", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADOW_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", WarmEnvCacheClass::kRuntimeOnly},
