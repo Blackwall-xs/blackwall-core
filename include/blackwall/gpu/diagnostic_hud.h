@@ -57,10 +57,19 @@ struct HudStats {
     uint32_t pso_warmup_done = 0;
     uint32_t pso_warmup_total = 0;
 
+    // Pipeline states the runner created since process start (issue #625).
+    // Additive: zero leaves the line off the overlay, so a caller that does not
+    // count states keeps the lines it had.
+    uint32_t pso_created = 0;
+
     // PSO refusals and fallbacks this frame: states the runner would not build
     // or had to lift a different way.
     uint32_t pso_refusals = 0;
     uint32_t pso_fallbacks = 0;
+
+    // Shader translations that named an unlowered RDNA2 form since process
+    // start (issue #625). Additive: zero leaves the line off the overlay.
+    uint32_t unsupported_opcodes = 0;
 
     // Where the runner's own threads landed (see blackwall/core/thread_placement.h).
     uint32_t threads_placed = 0;
