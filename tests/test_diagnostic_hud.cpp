@@ -111,6 +111,20 @@ void TestLines() {
     const std::vector<std::string> two = blackwall::DiagnosticHud::FormatLines(zeroed);
     CHECK_EQ(two.size(), 2u);
     CHECK(Contains(two[1], "PRESENTS 1"));
+
+    // Issue #625: the added created-PSO and unsupported-opcode fields print
+    // only when a caller measured them, so the previous snapshots keep the
+    // lines they had.
+    blackwall::HudStats created;
+    created.pso_created = 2;
+    created.pso_refusals = 1;
+    created.unsupported_opcodes = 3;
+    const std::vector<std::string> three = blackwall::DiagnosticHud::FormatLines(created);
+    CHECK_EQ(three.size(), 4u);
+    CHECK(Contains(three[1], "UNSUPPORTED OPCODES 3"));
+    CHECK(Contains(three[2], "PSO CREATED 2"));
+    CHECK(Contains(three[3], "PSO REFUSED 1 FALLBACKS 0"));
+    CHECK_EQ(blackwall::DiagnosticHud::FormatLines(blackwall::HudStats{}).size(), 1u);
 }
 
 void TestRenderGeometry() {
