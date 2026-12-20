@@ -45,6 +45,7 @@
     } while (0)
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -1174,8 +1175,198 @@ int main() {
         SX_CHECK(refused_status.code == StatusCode::UnsupportedFormat);
     }
 
+    // 16. Issue #639: the mode register's effect on the float operations after
+    //     a write, behind BLACKWALL_SHADER_MODE_TRAPS.  Off, the lift is the one
+    //     it was.  On, a write that changes the rounding or denormal field with
+    //     a float operation after it is recorded in the lift report and named in
+    //     the unsupported list (so kReject refuses it), while a write of the
+    //     reset value, or one no float operation can follow, is left alone.
+    {
+        using blackwall::rdna2::kShaderModeTrapsEnvVar;
+        const auto set_switch = [](const char* value) {
+#if defined(_WIN32)
+            _putenv_s(kShaderModeTrapsEnvVar, value == nullptr ? "" : value);
+#else
+            if (value == nullptr) {
+                unsetenv(kShaderModeTrapsEnvVar);
+            } else {
+                setenv(kShaderModeTrapsEnvVar, value, 1);
+            }
+#endif
+        };
+
+        // A mode write with a float add after it.
+        std::vector<uint8_t> round_then_add;
+        PushSopp(round_then_add, 0x024u, 0u);          // s_round_mode 0 (not the reset 2)
+        PushVop2(round_then_add, 0x003u, 1u, 0u, 0u);  // v_add_f32 v1, v0, v0
+        PushScratchSink(round_then_add, 1u, 4u);
+
+        // Switch off: the module is the one before the stage, nothing reported.
+        set_switch(nullptr);
+        std::vector<uint8_t> off_dxbc;
+        LiftReport off_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(round_then_add), off_dxbc,
+                                                  LiftOptions{}, &off_report)
+                     .ok());
+        SX_CHECK(off_report.unsupported_opcodes.empty());
+        SX_CHECK(off_report.float_mode_writes == 0u);
+        SX_CHECK(Validates(off_dxbc, "s_round_mode then v_add_f32, switch off"));
+
+        // Switch on: the write is counted and named, kReject refuses the
+        // program, and the diagnose module is still valid and unchanged.
+        set_switch("1");
+        std::vector<uint8_t> on_dxbc;
+        LiftReport on_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(round_then_add), on_dxbc,
+                                                  LiftOptions{}, &on_report)
+                     .ok());
+        SX_CHECK(on_report.float_mode_writes == 1u);
+        SX_CHECK(on_report.unsupported_opcodes.size() == 1u &&
+                 on_report.unsupported_opcodes[0] == "s_round_mode");
+        SX_CHECK(Validates(on_dxbc, "s_round_mode then v_add_f32, switch on"));
+        SX_CHECK(on_dxbc == off_dxbc);
+        LiftOptions strict{};
+        strict.unsupported_opcode = LiftOptions::UnsupportedOpcode::kReject;
+        std::vector<uint8_t> refused_dxbc;
+        const blackwall::Status strict_status = blackwall::rdna2::LiftRdna2ToDxil(
+            MakeCompute(round_then_add), refused_dxbc, strict);
+        SX_CHECK(!strict_status.ok());
+        SX_CHECK(strict_status.code == StatusCode::UnsupportedFormat);
+        SX_CHECK(strict_status.message.find("s_round_mode") != std::string::npos);
+
+        // Controls: the same float add without the write, and a write of the
+        // mode register's reset rounding value 2 (round to nearest even).
+        std::vector<uint8_t> add_only;
+        PushVop2(add_only, 0x003u, 1u, 0u, 0u);
+        PushScratchSink(add_only, 1u, 4u);
+        LiftReport add_report{};
+        std::vector<uint8_t> add_dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(add_only), add_dxbc,
+                                                  LiftOptions{}, &add_report)
+                     .ok());
+        SX_CHECK(add_report.unsupported_opcodes.empty());
+        SX_CHECK(add_report.float_mode_writes == 0u);
+        SX_CHECK(Validates(add_dxbc, "v_add_f32 alone, switch on"));
+
+        std::vector<uint8_t> reset_then_add;
+        PushSopp(reset_then_add, 0x024u, 2u);
+        PushVop2(reset_then_add, 0x003u, 1u, 0u, 0u);
+        PushScratchSink(reset_then_add, 1u, 4u);
+        LiftReport reset_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(reset_then_add), on_dxbc,
+                                                  LiftOptions{}, &reset_report)
+                     .ok());
+        SX_CHECK(reset_report.unsupported_opcodes.empty());
+        SX_CHECK(reset_report.float_mode_writes == 0u);
+
+        // A denormal write that flushes changes the float fields; one at the
+        // reset value does not.
+        std::vector<uint8_t> flush_then_add;
+        PushSopp(flush_then_add, 0x025u, 1u);  // s_denorm_mode 1
+        PushVop2(flush_then_add, 0x003u, 1u, 0u, 0u);
+        PushScratchSink(flush_then_add, 1u, 4u);
+        LiftReport flush_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(flush_then_add), on_dxbc,
+                                                  LiftOptions{}, &flush_report)
+                     .ok());
+        SX_CHECK(flush_report.float_mode_writes == 1u);
+        SX_CHECK(flush_report.unsupported_opcodes.size() == 1u &&
+                 flush_report.unsupported_opcodes[0] == "s_denorm_mode");
+        SX_CHECK(Validates(on_dxbc, "s_denorm_mode then v_add_f32, switch on"));
+
+        // A mode write no float operation can follow is not flagged.
+        std::vector<uint8_t> write_only;
+        PushSopp(write_only, 0x024u, 0u);
+        PushScratchSink(write_only, 0u, 0u);
+        LiftReport write_only_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(write_only), on_dxbc,
+                                                  LiftOptions{}, &write_only_report)
+                     .ok());
+        SX_CHECK(write_only_report.unsupported_opcodes.empty());
+        SX_CHECK(write_only_report.float_mode_writes == 0u);
+
+        // The register-file write forms into the mode register's rounding field
+        // take the same rule: a literal that changes the field from the reset
+        // state is flagged, a literal that leaves it is not, and a run-time
+        // source register counts as a possible change.
+        const uint16_t mode_rounding_field =
+            static_cast<uint16_t>((0u << 10u) | (0u << 4u) | 1u);  // hwreg(1, 0, 1)
+        std::vector<uint8_t> setreg_literal_change;
+        PushSopkImm32(setreg_literal_change, 0x015u, 0u, mode_rounding_field, 0x1u);
+        PushVop2(setreg_literal_change, 0x003u, 1u, 0u, 0u);
+        PushScratchSink(setreg_literal_change, 1u, 4u);
+        LiftReport setreg_change_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(setreg_literal_change), on_dxbc,
+                                                  LiftOptions{}, &setreg_change_report)
+                     .ok());
+        SX_CHECK(setreg_change_report.float_mode_writes == 1u);
+        SX_CHECK(setreg_change_report.unsupported_opcodes.size() == 1u &&
+                 setreg_change_report.unsupported_opcodes[0] == "s_setreg_imm32_b32");
+        SX_CHECK(Validates(on_dxbc, "s_setreg_imm32_b32 then v_add_f32, switch on"));
+
+        std::vector<uint8_t> setreg_literal_reset;
+        PushSopkImm32(setreg_literal_reset, 0x015u, 0u, mode_rounding_field, 0x0u);
+        PushVop2(setreg_literal_reset, 0x003u, 1u, 0u, 0u);
+        PushScratchSink(setreg_literal_reset, 1u, 4u);
+        LiftReport setreg_reset_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(setreg_literal_reset), on_dxbc,
+                                                  LiftOptions{}, &setreg_reset_report)
+                     .ok());
+        SX_CHECK(setreg_reset_report.float_mode_writes == 0u);
+        SX_CHECK(setreg_reset_report.unsupported_opcodes.empty());
+
+        std::vector<uint8_t> setreg_dynamic;
+        PushSopk(setreg_dynamic, 0x013u, 6u, mode_rounding_field);  // s_setreg_b32 ..., s6
+        PushVop2(setreg_dynamic, 0x003u, 1u, 0u, 0u);
+        PushScratchSink(setreg_dynamic, 1u, 4u);
+        LiftReport setreg_dynamic_report{};
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(setreg_dynamic), on_dxbc,
+                                                  LiftOptions{}, &setreg_dynamic_report)
+                     .ok());
+        SX_CHECK(setreg_dynamic_report.float_mode_writes == 1u);
+        SX_CHECK(setreg_dynamic_report.unsupported_opcodes.size() == 1u &&
+                 setreg_dynamic_report.unsupported_opcodes[0] == "s_setreg_b32");
+
+        // The mid-block wave-ending forms under the switch: each lifts and
+        // validates, reports nothing unsupported, and is counted once.
+        struct TrapForm {
+            const char* name;
+            uint32_t opcode;
+            uint16_t imm;
+        };
+        const TrapForm trap_forms[] = {
+            {"s_sethalt", 0x00Du, 0u},
+            {"s_setkill", 0x00Bu, 0u},
+            {"s_trap", 0x012u, 0u},
+            {"s_sendmsghalt", 0x011u, 0x0004u},
+        };
+        for (const TrapForm& form : trap_forms) {
+            std::vector<uint8_t> code;
+            PushSopp(code, form.opcode, form.imm);
+            PushScratchSink(code, 0u, 0u);  // after the trap, so it sits mid-block
+            LiftReport trap_report{};
+            std::vector<uint8_t> trap_dxbc;
+            SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(code), trap_dxbc,
+                                                      LiftOptions{}, &trap_report)
+                         .ok());
+            SX_CHECK(trap_report.unsupported_opcodes.empty());
+            SX_CHECK(trap_report.mid_block_traps == 1u);
+            SX_CHECK(Validates(trap_dxbc, form.name));
+        }
+
+        // The switch is read fresh: turning it off again restores the module.
+        set_switch(nullptr);
+        std::vector<uint8_t> restored_dxbc;
+        SX_CHECK(blackwall::rdna2::LiftRdna2ToDxil(MakeCompute(round_then_add), restored_dxbc,
+                                                  LiftOptions{})
+                     .ok());
+        SX_CHECK(restored_dxbc == off_dxbc);
+    }
+
     std::cout << "[PASS] test_rdna2_alu_parity (the remaining ALU forms, the shared-memory "
-                 "read-modify-writes, the unsupported-opcode report, and stage F39's "
-                 "wave-mode, relative-index and register-file forms, dxil.dll validated)\n";
+                 "read-modify-writes, the unsupported-opcode report, stage F39's "
+                 "wave-mode, relative-index and register-file forms, and issue #639's "
+                 "mode-register rule and mid-block trap forms behind their switch, "
+                 "dxil.dll validated)\n";
     return 0;
 }
