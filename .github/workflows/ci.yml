@@ -92,7 +92,8 @@ jobs:
               range="${base}..${GITHUB_SHA}"
             fi
             if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              changed="$(git diff --name-only "$range")"
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
               if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
                 docs_only=true
               fi
@@ -308,7 +309,8 @@ jobs:
               range="${base}..${GITHUB_SHA}"
             fi
             if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              changed="$(git diff --name-only "$range")"
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
               if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
                 docs_only=true
               fi
@@ -476,7 +478,8 @@ jobs:
               range="${base}..${GITHUB_SHA}"
             fi
             if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              changed="$(git diff --name-only "$range")"
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
               if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
                 docs_only=true
               fi
@@ -537,7 +540,8 @@ jobs:
               range="${base}..${GITHUB_SHA}"
             fi
             if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              changed="$(git diff --name-only "$range")"
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
               if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
                 docs_only=true
               fi
@@ -601,7 +605,8 @@ jobs:
               range="${base}..${GITHUB_SHA}"
             fi
             if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              changed="$(git diff --name-only "$range")"
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
               if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
                 docs_only=true
               fi
@@ -683,7 +688,8 @@ jobs:
               range="${base}..${GITHUB_SHA}"
             fi
             if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
-              changed="$(git diff --name-only "$range")"
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
               if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
                 docs_only=true
               fi
