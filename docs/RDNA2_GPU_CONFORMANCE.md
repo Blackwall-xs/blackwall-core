@@ -378,7 +378,12 @@ the mip forms pass their level the way their `_pck` siblings do. The 16-bit
 derivative sample forms lower through the same path as their dword-gradient
 siblings. The record's absent list is now empty: issue #461
 modelled the four DS BVH stack forms, which this copy does not list at all and
-the record now carries as unlisted. See
+the record now carries as unlisted. Issue #640 completes the two behaviours
+that stage deferred: the short stack wraps at the size the instruction's
+OFFSET field carries (`OFFSET0[4:0]` entries on the RDNA4 forms, `OFFSET1[5:4]`
+on the RDNA3 form), and the RDNA4 address is rewritten with the
+`valid_entries`, `entries_to_tlas`, `has_tlas_in_stack`, `has_overflowed` and
+`blas_to_tlas_pop` status fields beside the rolling slot. See
 [`reports/i417-absent-instructions-report-2026-12-15.md`](../reports/i417-absent-instructions-report-2026-12-15.md).
 
 ## Honest limits

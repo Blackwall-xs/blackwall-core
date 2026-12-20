@@ -623,6 +623,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_HDR10", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HEADLESS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_HOST_WAVE", WarmEnvCacheClass::kCacheAffecting},
+        // Issue #625: the diagnostic HUD observes the present path only; it
+        // changes no cached bytes and no cache identity.
+        {"BLACKWALL_HUD", WarmEnvCacheClass::kRuntimeOnly},
+        {"BLACKWALL_HUD_IMAGE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPACT_STATS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_IMPORT_ROUTING", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #845: the device-slot answers change no cached bytes or cache
@@ -723,6 +727,10 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_SAVE_ROOT", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADER_HEAP_CEILING", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADER_HEAP_LIMIT_BYTES", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #639: the mode-register rule and the mid-block trap lowering are
+        // folded into the lift key, so flipping the switch invalidates cached
+        // translations.
+        {"BLACKWALL_SHADER_MODE_TRAPS", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADER_OVERRIDE_DIR", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_SHADOW_BUFFERS", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", WarmEnvCacheClass::kRuntimeOnly},

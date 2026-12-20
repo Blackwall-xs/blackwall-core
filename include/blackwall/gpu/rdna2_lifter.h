@@ -200,6 +200,23 @@ inline constexpr const char* kLoopShapeEnvVar = "BLACKWALL_LOOP_SHAPE";
 bool LoopReportEnabled() noexcept;
 bool LoopShapeEnabled() noexcept;
 
+/// Issue #639 switch: the mode register's effect on the float operations after
+/// a write, and the mid-block wave-ending trap forms.  Opt-in, exact "1" only,
+/// and read fresh on every lift so a test can flip it in process.  With the
+/// switch off the lift emits the bytes it emitted before the stage existed:
+/// a mode write only changes what a later register read answers, and a trap in
+/// the middle of a block is left whole.  With it on, a write of the mode
+/// register's rounding or denormal field to a value other than the reset state
+/// is recorded in the lift report and named in `LiftReport::unsupported_opcodes`
+/// when a float operation can follow it, so `kReject` refuses the program
+/// instead of emitting a numeric path with the wrong rounding; and a trap form
+/// ends its block on a branch to a shared trap exit whether or not it is the
+/// last instruction, with the dead successor edges dropped from the successors'
+/// phis.  The switch is folded into the lift key because it changes the emitted
+/// module.
+inline constexpr const char* kShaderModeTrapsEnvVar = "BLACKWALL_SHADER_MODE_TRAPS";
+bool ShaderModeTrapsEnabled() noexcept;
+
 // Issue #564: the prefix the refusal message carries when a lift runs under
 // `LiftOptions::UnsupportedOpcode::kReject` and the program uses forms the
 // lifter has no DXIL lowering for. The sorted, deduplicated form names follow
@@ -327,6 +344,18 @@ struct LiftReport {
     // counter only: a lift cache hit reports 0, because the counter is not
     // stored in the cached module.
     uint32_t view_index_clamps = 0;
+    // Issue #639: the mid-block wave-ending forms (`s_sethalt`, `s_setkill`,
+    // `s_trap`, and the halt variant of `s_sendmsg`) that ended their block
+    // before the block's last instruction because `BLACKWALL_SHADER_MODE_TRAPS`
+    // was armed.  Zero with the switch off or for a program with no such form.
+    uint32_t mid_block_traps = 0;
+    // Issue #639: how many writes of the mode register's rounding or denormal
+    // field were flagged because a float operation can follow the write and the
+    // written value differs from the register's reset state (or is run-time
+    // unknown).  Each flagged write's form name is also in
+    // `unsupported_opcodes`, so `kReject` refuses the program and `kDiagnose`
+    // reports it while keeping the old module.  Zero with the switch off.
+    uint32_t float_mode_writes = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative
