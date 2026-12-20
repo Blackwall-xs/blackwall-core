@@ -312,6 +312,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_AV_SYNC_EVIDENCE", "path"},
     {"BLACKWALL_AV_TRACE", "bool"},
     {"BLACKWALL_BCPACK_CACHE_DIR", "path"},
+    {"BLACKWALL_BDD_NEWEST_AT_ROOT", "bool"},
     {"BLACKWALL_BOOT_TRACE", "bool"},
     {"BLACKWALL_CACHE_DUMP_DIR", "path"},
     {"BLACKWALL_CAPTURE_FRAMES", "uint"},

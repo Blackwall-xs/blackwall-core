@@ -545,6 +545,9 @@ const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {
         {"BLACKWALL_AV_SYNC_EVIDENCE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_AV_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_BCPACK_CACHE_DIR", WarmEnvCacheClass::kRuntimeOnly},
+        // Issue #945: the switch changes the mask walk term order and caps and is
+        // folded into the lift key, so it can change the translated module bytes.
+        {"BLACKWALL_BDD_NEWEST_AT_ROOT", WarmEnvCacheClass::kCacheAffecting},
         {"BLACKWALL_BOOT_TRACE", WarmEnvCacheClass::kRuntimeOnly},
         {"BLACKWALL_CACHE_DUMP_DIR", WarmEnvCacheClass::kRuntimeOnly},
         // Issue #628: the live frame capture observes the boundary calls only;
