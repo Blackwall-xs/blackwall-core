@@ -26,9 +26,10 @@
 //                    `TrigPreopF64Bits` (the reference the f64 soft-op test
 //                    pins to hand-computed answers)
 //   lds_atomics      the group-shared RMW family (`ds_add_rtn_u32`,
-//                    `ds_cmpst_rtn_b32`, `ds_write_b32`, `ds_read_b32`)
+//                    `ds_cmpst_rtn_b32`, `ds_write_b32`, `ds_read_b32`) on a
+//                    slot each lane initializes, swaps and reads back
 //   global_atomic    a device atomic (`global_atomic_add`) read back after a
-//                    barrier
+//                    barrier through the one global UAV, four dwords per lane
 //   quad_swizzle     `ds_swizzle_b32` in quad-broadcast mode, the quad op the
 //                    console's derivative-free forms use
 //   crosslane_bpermute  `ds_bpermute_b32`, the cross-lane register permute
@@ -59,13 +60,17 @@
 #include "sx_check.h"
 #include "skip_report.h"
 
+#include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/conformance_findings.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -81,7 +86,9 @@
 
 namespace {
 
+using blackwall::rdna2::GlobalAtomicCounter;
 using blackwall::rdna2::HwStage;
+using blackwall::rdna2::LdsAtomicsLaneDwords;
 using blackwall::rdna2::LiftOptions;
 using blackwall::rdna2::LiftReport;
 using blackwall::rdna2::NativeProgram;
@@ -92,6 +99,35 @@ using blackwall::test::ReportSkippedPart;
 using blackwall::test::ReportSkipSummary;
 
 constexpr const char* kTestName = "test_rdna2_gpu_conformance";
+
+namespace conf = blackwall::gpu::conformance;
+
+// Issue #857: the switches read by the findings baseline and triage mode. The
+// strict and dump switches keep their existing presence-based meaning.
+bool EnvStartsOne(const char* name) {
+    char* value = nullptr;
+    size_t length = 0;
+    bool on = false;
+    if (_dupenv_s(&value, &length, name) == 0 && value != nullptr) {
+        on = value[0] == '1';
+        free(value);
+    }
+    return on;
+}
+
+std::string BaselinePath() {
+    char* value = nullptr;
+    size_t length = 0;
+    std::string path;
+    if (_dupenv_s(&value, &length, "BLACKWALL_CONFORMANCE_BASELINE") == 0 && value != nullptr) {
+        if (value[0] != '\0') path = value;
+        free(value);
+    }
+    if (path.empty()) {
+        path = std::string(BLACKWALL_SOURCE_DIR) + "/tests/fixtures/conformance/baseline.json";
+    }
+    return path;
+}
 
 // The adapter name an identity line and a skip record both use.
 std::string AdapterPart(const std::string& description) {
@@ -275,8 +311,8 @@ struct Asm {
 
     // A GLOBAL-family access: segment 2, so the address is the byte offset the
     // VGPR holds plus the 12-bit constant offset at the instruction's low
-    // bits, over the SRV (load) or UAV (store, atomic) the lift puts at
-    // register 0. `saddr` names no high half here.
+    // bits, over the one raw UAV the lift puts at register 0 for loads, stores
+    // and atomics alike. `saddr` names no high half here.
     void global(uint32_t op, uint32_t vdst, uint32_t vdata, uint32_t vaddr,
                 uint32_t byte_offset) {
         word((0x37u << 26) | (2u << 14) | (op << 18) | (byte_offset & 0xFFFu));
@@ -461,28 +497,39 @@ std::vector<uint8_t> TrigPreopProgram() {
 }
 
 // lds_atomics: the group-shared RMW family, every lane on its own slot so no
-// answer depends on the order the lanes ran in.
+// answer depends on the order the lanes ran in. Shared memory is not
+// zero-initialized between dispatches, so each lane writes its own number into
+// its slot first; the returning add and compare-exchange then see a known
+// value, and two read-backs (after the swap and after the write) plus the two
+// old values fill the lane's own four-dword slot.
 std::vector<uint8_t> LdsAtomicsProgram() {
     Asm a;
     a.lane_id(1u);                                       // v1 = lane
     LaneByteOffset(a, 2u, 1u);                           // v2 = lane * 4
+    a.ds(kDsWriteB32, 0u, 2u, 1u, 0u, 0u);               // lds[lane] = lane (initialize)
     MoveLiteral(a, 4u, 1u);                              // v4 = 1
     a.ds(kDsAddRtnU32, 3u, 2u, 4u, 0u, 0u);              // old = lds[lane]; lds[lane] += 1
+    a.vop2(kVop2AddNcU32, 9u, Vgpr(1u), Vgpr(4u));       // v9 = lane + 1
     MoveLiteral(a, 5u, 9u);                              // v5 = 9
-    a.ds(kDsCmpstRtnB32, 6u, 2u, 4u, 5u, 0u);            // lds[lane] == 1: swap in 9, old out
+    a.ds(kDsCmpstRtnB32, 6u, 2u, 9u, 5u, 0u);            // lds[lane] == lane + 1: swap in 9
+    a.ds(kDsReadB32, 7u, 2u, 0u, 0u, 0u);                // v7 = lds[lane] (9)
     a.ds(kDsWriteB32, 0u, 2u, 1u, 0u, 0u);               // lds[lane] = lane
-    a.ds(kDsReadB32, 7u, 2u, 0u, 0u, 0u);                // v7 = lds[lane]
-    a.vop2(kVop2LshlrevB32, 8u, Inline(4u), Vgpr(1u));   // v8 = lane * 16
-    a.global(kGlobalStoreDword, 0u, 3u, 8u, 0u);         // uav[+0] = the add's old
-    a.global(kGlobalStoreDword, 0u, 6u, 8u, 4u);         // uav[+1] = the compare-exchange's old
-    a.global(kGlobalStoreDword, 0u, 7u, 8u, 8u);         // uav[+2] = the read-back
+    a.ds(kDsReadB32, 10u, 2u, 0u, 0u, 0u);               // v10 = lds[lane] (lane)
+    a.vop2(kVop2LshlrevB32, 11u, Inline(4u), Vgpr(1u));  // v11 = lane * 16
+    a.global(kGlobalStoreDword, 0u, 3u, 11u, 0u);        // uav[+0] = the add's old
+    a.global(kGlobalStoreDword, 0u, 6u, 11u, 4u);        // uav[+1] = the compare-exchange's old
+    a.global(kGlobalStoreDword, 0u, 7u, 11u, 8u);        // uav[+2] = the read-back after the swap
+    a.global(kGlobalStoreDword, 0u, 10u, 11u, 12u);      // uav[+3] = the read-back after the write
     a.stop();
     return a.code;
 }
 
 // global_atomic: one device atomic per lane onto the same counter, with the
 // per-lane value lane + 1 so no two lanes issue the same atomic, a barrier,
-// and the counter read back by every lane.
+// the counter read back by every lane, and a second barrier before each lane
+// writes its own copy into all four dwords of its lane slot. The read-back
+// goes through the same global UAV the atomic wrote, and the second barrier
+// keeps lane 0's slot store from racing another lane's read of the counter.
 std::vector<uint8_t> GlobalAtomicProgram() {
     Asm a;
     a.lane_id(1u);                            // v1 = lane
@@ -492,8 +539,12 @@ std::vector<uint8_t> GlobalAtomicProgram() {
     a.global(kGlobalAtomicAdd, 0u, 2u, 3u, 0u);          // uav[0] += lane + 1
     a.barrier();
     a.global(kGlobalLoadDword, 5u, 0u, 3u, 0u);          // v5 = uav[0]
-    LaneByteOffset(a, 6u, 1u);                           // v6 = lane * 4
-    a.global(kGlobalStoreDword, 0u, 5u, 6u, 0u);         // uav[lane] = the counter
+    a.barrier();                                         // every lane has read the counter
+    a.vop2(kVop2LshlrevB32, 6u, Inline(4u), Vgpr(1u));   // v6 = lane * 16
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 0u);         // uav[lane*4+0] = the counter
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 4u);         // uav[lane*4+1] = the counter
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 8u);         // uav[lane*4+2] = the counter
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 12u);        // uav[lane*4+3] = the counter
     a.stop();
     return a.code;
 }
@@ -681,8 +732,12 @@ void FillSrvWords(uint32_t* out) {
 //
 // Each reference fills the whole UAV the dispatch occupies (kUavDwords dwords,
 // zero where the program stores nothing) from the same constants the program
-// reads. Nothing here calls the lifter or the ISA helper the lowering shares,
-// except the one case the note below explains.
+// reads. Nothing here calls the lifter. Two sets of references call the rule
+// of record the ISA header declares: `TrigPreopF64Bits` for the 2/pi reduction
+// (pinned by `test_rdna2_f64_softops`), and `LdsAtomicsLaneDwords` and
+// `GlobalAtomicCounter` for the two atomics cases (pinned by
+// `test_rdna2_atomics_ref`), so each reference stands between the lowering and
+// the driver rather than being copied a second time.
 
 void RefAluI32(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     expected[0] = cbv[0] + cbv[4];                       // 7 + 9
@@ -735,10 +790,10 @@ void RefI64(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     expected[3] = static_cast<uint32_t>(mad >> 32);
 }
 
-// The one reference that calls an ISA helper: `TrigPreopF64Bits` is the CPU
-// reference of record for the 2/pi reduction, and `test_rdna2_f64_softops`
-// pins it to hand-computed answers, so it stands between the lowering and the
-// driver here rather than being copied a second time.
+// `TrigPreopF64Bits` is the CPU reference of record for the 2/pi reduction,
+// and `test_rdna2_f64_softops` pins it to hand-computed answers, so it stands
+// between the lowering and the driver here rather than being copied a second
+// time.
 void RefTrigPreop(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     const uint64_t angle = (static_cast<uint64_t>(cbv[17]) << 32) | cbv[16];
     const uint64_t answer = TrigPreopF64Bits(angle, cbv[18]);
@@ -746,20 +801,24 @@ void RefTrigPreop(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     expected[1] = static_cast<uint32_t>(answer >> 32);
 }
 
+// The atomics reference rules are `LdsAtomicsLaneDwords` and
+// `GlobalAtomicCounter` in `rdna2_isa.h`, pinned to hand-computed answers by
+// `test_rdna2_atomics_ref`: every lane owns its four-dword slot, so one wrong
+// lane cannot hide behind another's answer.
 void RefLdsAtomics(const uint32_t*, const uint32_t*, uint32_t* expected) {
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
+        const std::array<uint32_t, kDwordsPerLane> dwords = LdsAtomicsLaneDwords(lane);
         uint32_t* slot = expected + lane * kDwordsPerLane;
-        slot[0] = 0u;      // the add's old value: the slot started at zero
-        slot[1] = 1u;      // the compare-exchange's old value: the add left 1
-        slot[2] = lane;    // the read-back: the write put the lane in
-        slot[3] = 0u;
+        for (uint32_t k = 0; k < kDwordsPerLane; ++k) slot[k] = dwords[k];
     }
 }
 
 void RefGlobalAtomic(const uint32_t*, const uint32_t*, uint32_t* expected) {
-    uint32_t sum = 0;
-    for (uint32_t lane = 0; lane < kLanes; ++lane) sum += lane + 1u;
-    for (uint32_t lane = 0; lane < kLanes; ++lane) expected[lane] = sum;
+    const uint32_t counter = GlobalAtomicCounter(kLanes);
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+        uint32_t* slot = expected + lane * kDwordsPerLane;
+        for (uint32_t k = 0; k < kDwordsPerLane; ++k) slot[k] = counter;
+    }
 }
 
 void RefQuadSwizzle(const uint32_t*, const uint32_t*, uint32_t* expected) {
@@ -816,8 +875,8 @@ const Case kCases[] = {
      TrigPreopProgram, RefTrigPreop, 0u, true},
     {"lds_atomics", "LDS atomics", "ds_add_rtn_u32/ds_cmpst_rtn_b32/ds_write_b32/ds_read_b32",
      false, false, LdsAtomicsProgram, RefLdsAtomics, 1024u, true},
-    {"global_atomic", "LDS atomics", "global_atomic_add", false, false,
-     GlobalAtomicProgram, RefGlobalAtomic, 0u, true},
+    {"global_atomic", "LDS atomics", "global_atomic_add/global_load_dword/global_store_dword",
+     false, false, GlobalAtomicProgram, RefGlobalAtomic, 0u, true},
     {"quad_swizzle", "quad ops", "ds_swizzle_b32 (quad broadcast)", false, false,
      QuadSwizzleProgram, RefQuadSwizzle, 0u, true},
     {"crosslane_bpermute", "quad ops", "ds_bpermute_b32", false, false,
@@ -848,6 +907,16 @@ void SafeRelease(T*& object) {
 }
 
 enum class Outcome { kPass, kSkip, kFinding, kFail };
+
+conf::CaseOutcome RecordOutcome(Outcome outcome) {
+    switch (outcome) {
+        case Outcome::kPass: return conf::CaseOutcome::kPass;
+        case Outcome::kSkip: return conf::CaseOutcome::kSkip;
+        case Outcome::kFinding: return conf::CaseOutcome::kFinding;
+        case Outcome::kFail: return conf::CaseOutcome::kFail;
+    }
+    return conf::CaseOutcome::kFail;
+}
 
 std::string BlobText(ID3DBlob* blob) {
     if (blob == nullptr) return {};
@@ -1532,6 +1601,7 @@ int main() {
     uint32_t skips = 0;
     uint32_t findings = 0;
     uint32_t failures = 0;
+    conf::FindingsSummary summary;
     for (const bool warp : {false, true}) {
         Adapter adapter;
         adapter.debug_layer = debug_layer;
@@ -1544,6 +1614,11 @@ int main() {
             ReportSkippedPart(kTestName, AdapterPart(adapter.description),
                               "no debug layer on the device, the runs report the outputs only");
         }
+        conf::AdapterRecord record;
+        record.vendor = conf::VendorIdText(adapter.vendor_id);
+        record.device_family_class =
+            conf::DeviceFamilyClass(adapter.is_warp, adapter.vendor_id, adapter.device_id);
+        record.driver_version_class = conf::DriverVersionClass(adapter.driver_version);
         for (const Case& info : kCases) {
             std::vector<uint8_t> dxbc;
             const Outcome lifted =
@@ -1551,6 +1626,7 @@ int main() {
             if (lifted != Outcome::kPass) {
                 std::cerr << "[test_rdna2_gpu_conformance] FAILED: case " << info.name
                           << " did not lift on the live pass\n";
+                record.cases.push_back({info.name, conf::CaseOutcome::kFail});
                 ++failures;
                 continue;
             }
@@ -1558,6 +1634,7 @@ int main() {
             if (!blackwall::InspectShaderContainer(dxbc, module).ok()) {
                 std::cerr << "[test_rdna2_gpu_conformance] FAILED: case " << info.name
                           << " container unreadable\n";
+                record.cases.push_back({info.name, conf::CaseOutcome::kFail});
                 ++failures;
                 continue;
             }
@@ -1565,11 +1642,13 @@ int main() {
                 ReportSkippedPart(kTestName, CasePart(adapter.description, info.name),
                                   "the live dispatch of this case faults the process inside "
                                   "this host's driver; the lift half covers it");
+                record.cases.push_back({info.name, conf::CaseOutcome::kSkip});
                 ++skips;
                 continue;
             }
             const Outcome capable = CheckCapabilities(adapter, info, module);
             if (capable != Outcome::kPass) {
+                record.cases.push_back({info.name, conf::CaseOutcome::kSkip});
                 ++skips;
                 continue;
             }
@@ -1577,6 +1656,7 @@ int main() {
             info.reference(cbv, srv, expected);
             adapter.ClearDebugMessages();
             const Outcome outcome = adapter.DispatchAndCompare(dxbc, info.metadata, expected, info);
+            record.cases.push_back({info.name, RecordOutcome(outcome)});
             if (outcome == Outcome::kPass) {
                 ++runs;
                 std::cout << "[pass] adapter=\"" << adapter.description << "\" case="
@@ -1589,11 +1669,15 @@ int main() {
                 ++failures;
             }
         }
+        summary.adapters.push_back(std::move(record));
     }
 
     std::cout << "[test_rdna2_gpu_conformance] live half: " << runs << " ran, " << skips
               << " skipped, " << findings << " findings, " << failures << " failed\n";
     ReportSkipSummary(kTestName, runs, skips);
+    // Issue #857: the machine-readable findings summary, one JSON line beside
+    // the human log, carrying the adapter class and the per-case outcome.
+    std::cout << "[blackwall-conformance-findings] " << conf::FindingsSummaryJson(summary) << "\n";
     // A live mismatch is a finding the run reports in full (the adapter, the
     // case, the pattern and every differing dword), not a silent pass and not
     // a skipped case. The exit stays 0 so the suite keeps measuring every
@@ -1609,6 +1693,35 @@ int main() {
         free(strict_env);
     }
     if (failures != 0u || (strict && findings != 0u)) return 1;
+    // Issue #857: triage mode compares the recorded outcomes with the
+    // checked-in baseline and fails on a new finding unless the allow-new
+    // switch is set. With the triage switch unset nothing below runs and the
+    // strict switch above keeps its meaning.
+    bool triage_failed = false;
+    if (EnvStartsOne("BLACKWALL_CONFORMANCE_TRIAGE")) {
+        std::ifstream file(BaselinePath(), std::ios::binary);
+        std::ostringstream text;
+        if (file) text << file.rdbuf();
+        conf::FindingsSummary baseline;
+        std::string error;
+        if (!file) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: conformance baseline cannot be "
+                         "opened\n";
+            return 1;
+        }
+        if (!conf::ParseFindingsSummary(text.str(), &baseline, &error)) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: conformance baseline: " << error
+                      << "\n";
+            return 1;
+        }
+        const conf::TriageReport report = conf::Triage(baseline, summary);
+        for (const conf::TriageEntry& entry : report.entries) {
+            std::cout << conf::TriageLine(entry) << "\n";
+        }
+        std::cout << conf::TriageSummaryLine(report) << "\n";
+        triage_failed = conf::TriageFails(report, EnvStartsOne("BLACKWALL_CONFORMANCE_ALLOW_NEW"));
+    }
+    if (triage_failed) return 1;
     if (!validator_available) {
         return blackwall::test::ReportSkip(
             kTestName, "dxil.dll not found: the lifted modules were not validated");

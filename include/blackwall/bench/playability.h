@@ -28,7 +28,14 @@
 //   save_present          save evidence is present and both the read-back and
 //                         restart round-trip checks passed (`save.present`,
 //                         `save.readback_ok` and `save.restart_ok` true)
-//   memory_headroom       measured peak commit stayed inside the run's budget
+//   memory_headroom       measured peak commit stayed inside the run's budget,
+//                         the VRAM band `budget_status` is not `fail`, a
+//                         `memory.growth` report at or above
+//                         kPlayabilityMemoryGrowthMinSamples does not flag
+//                         growth, and a run longer than
+//                         kPlayabilityMemoryGrowthRequiredSeconds carries that
+//                         `memory.growth` object with `samples` and
+//                         `growth_detected`
 //   evidence_completeness every required field of the record is present
 //
 // The criteria are stated in docs/TITLE_BRINGUP.md and docs/plan/PLAN.md. The
@@ -69,6 +76,18 @@ inline constexpr double kPlayabilitySustainedWindowSeconds = 60.0;
 // frames (1 percent, rounded down by integer division). A hitch is a frame
 // period above the frame log's hitch threshold (50 ms by default).
 inline constexpr uint64_t kPlayabilityHitchBudgetDenominator = 100;
+
+// A run whose sustained window is longer than this many seconds must carry a
+// `memory.growth` object with `samples` and `growth_detected` in its memory
+// evidence. Shorter runs may omit the object. The frame-pacing criterion slice
+// of issue #741 landed before this memory criterion slice in the same source.
+inline constexpr double kPlayabilityMemoryGrowthRequiredSeconds = 300.0;
+
+// The fewest memory samples a growth report needs before its `growth_detected`
+// flag can fail memory_headroom. It matches `kMemoryGrowthMinSamples` in
+// runtime/memory_telemetry.h; a flag below this sample count is not a valid
+// long-run growth report.
+inline constexpr uint64_t kPlayabilityMemoryGrowthMinSamples = 3;
 
 // The two generic Stage 4 performance budget tiers of issue #567
 // (`Stage4BudgetTier` in targets.h). A tier has a nominal rate in its id; its

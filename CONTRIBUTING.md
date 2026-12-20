@@ -370,6 +370,7 @@ python -m unittest tests/test_tools_gates.py
 python -m unittest tests/test_doc_notes.py
 python -m unittest tests/test_gates_asset_policy.py
 python -m unittest tests/test_test_labels.py
+python -m unittest tests/test_frame_diff.py
 ```
 
 `tools/check_gates.py` prints one line per gate, G1 hygiene, G2 docs links, G3
