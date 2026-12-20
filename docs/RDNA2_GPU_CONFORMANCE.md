@@ -50,6 +50,87 @@ read back all four dwords of every lane's own slot, so one wrong lane cannot
 hide. The metadata half of each case builds the same program as a
 root-constant demotion and checks both accepted.
 
+## Driver-miscompile shapes (issue #592)
+
+Six small SM 6.6 compute modules exercise known driver compiler miscompile
+patterns directly, without going through the RDNA2 lifter. Each one writes a
+32-lane tile of 128 dwords to a raw UAV at `u0` space 0, with dword index
+`lane * 4 + word`, and has an independent CPU reference over the same tile.
+The containers are hand-built from `blackwall::dxil::BitcodeModule` and
+`BuildDxbcContainer` in `include/blackwall/gpu/conformance_shapes.h` and
+`src/gpu/conformance_shapes.cpp`, and are validated by `dxil.dll` when the host
+has it. The device-free check is the `test_conformance_shapes` CTest target
+(`win32;cpu`):
+
+```
+build\test_conformance_shapes.exe
+[test_conformance_shapes] dxil.dll validated 6 of 6 shapes
+[test_conformance_shapes] 6 shapes and their CPU references pass
+```
+
+When `dxil.dll` is absent the check inspects the containers and prints that the
+validator was not found; it never counts an unvalidated shape as validated.
+
+| Shape | Family | What it computes | Miscompile it detects |
+|---|---|---|---|
+| `driver_fma_contraction` | f32 contraction | `a * a + c` with `a = 1 + m * 2^-23` (`0x3F800000 + m`) and `c = -(round(a * a))` (`0xBF800000 + 2m`); separately rounded multiply and add give `+0.0` on every lane, while a fused multiply-add gives `m^2 * 2^-46` (lane 0 is `0x28800000`) | a compiler that contracts the multiply and add into an FMA |
+| `driver_signed_zero` | signed zero | `0.0 - x` and `x + 0.0` over `+0.0`, `-0.0` and ordinary normals (`0x3F800000 + lane` for lanes 2 to 31); the reference keeps IEEE signed zero: both zero lanes give `+0.0` and a normal lane gives `-x` and `x` bit for bit | a fold that rewrites `0.0 - x` to `-x` or `x + 0.0` to `x` and loses the sign of zero |
+| `driver_nan_compare` | NaN compare | compares a lane-selected value (`qNaN 0x7FC00000`, `+inf 0x7F800000`, `-1.0 0xBF800000` or `-0.0 0x80000000`) against `+0.0` with ordered-less, unordered, ordered-equal and ordered-not-equal predicates packed into mask bits 0 to 3; the expected masks are `{2, 8, 9, 4}` | a compare lowering that drops the ordered check (for example computing ordered-not-equal as `!oeq`, which sets bit 3 on NaN and turns the mask into `0xA`) |
+| `driver_i32_signed_div` | i32 signed divide | `x = lane * 0x9E3779B1 + 0x80000001`, `d = +/-(lane & 7) + 2`, quotient `x / d` and remainder `x - q * d` (lane 0: `q = 0xC0000001`, `r = 0xFFFFFFFF`) | signed division and remainder sign or truncation errors |
+| `driver_i64_unsigned_div` | i64 unsigned divide | `x = ((0x80000000 + lane) << 32) | (0xF0000001 + 7 * lane)` and `d = ((lane + 1) << 33) | (0x12345 + lane)`, storing the low dwords of the 64-bit quotient and remainder (lane 0: `0x3FFFDB97` and `0xD96D2B4E`) | 64-bit unsigned division or remainder code generation errors |
+| `driver_i64_loop_carry` | i64 loop carry | starts `acc = (lane + 1) + K` with `K = 0x9E3779B97F4A7C15`, runs eight counted iterations of `acc = acc * K + lane` with 64-bit loop-carried phis and an unsigned 64-bit compare, then stores the low and high dwords (lane 0: `0xB7D3F456` and `0x15E57FCB`) | loop-carried 64-bit phi, carry or loop-counter bugs |
+
+The shapes run in both halves of the runner. The lift half builds, inspects and
+validates all six before any adapter is used. The live half dispatches each
+shape on every adapter that came up, through the same default root signature
+and dword-for-dword comparison as the lifted cases, and records its outcome in
+the findings summary beside the eleven lifted cases. The shapes add no new
+flag to the default run: the strict and triage switches keep their meaning,
+and the checked-in baseline records the six shape outcomes.
+
+### Attribution mode
+
+Set `BLACKWALL_CONFORMANCE_ATTRIBUTE=1` to turn on attribution reporting. It
+is additive: every shape still runs and its outcome still reaches the findings
+summary, and the runner also prints one line per shape run and one summary
+line:
+
+```
+[blackwall-conformance-attribution] adapter="<adapter name>" shape=<shape> result=pass|finding|skip|fail cpu_ref=matched|mismatched|n/a
+[blackwall-conformance-attribution-summary] adapters=<n> shapes=<n> matched=<n> mismatched=<n> skipped=<n> failed=<n>
+```
+
+Read the per-shape fields as follows:
+
+- `adapter` is the adapter description the `[adapter]` line names (the
+  discrete adapter's name or the WARP description).
+- `shape` is one of the six names in the table above.
+- `result=pass` means the adapter's 128-dword tile equalled the CPU reference.
+- `result=finding` means the tile differed from the CPU reference; the
+  `MISMATCH` line on stderr carries the family, the pattern and the first
+  differing dwords with their lane and word indexes. This is the shape that
+  attributed a driver miscompile on that adapter.
+- `result=skip` means the adapter could not run the shape (capability gate or
+  pipeline refusal); the skip line names the reason and HRESULT.
+- `result=fail` means the container, dispatch, readback or debug layer failed.
+- `cpu_ref` is `matched` for a pass, `mismatched` for a finding and `n/a` for
+  a skip or a failure.
+
+The summary counts every shape run over every adapter that created a device:
+`shapes = adapters * 6`, and `matched + mismatched + skipped + failed = shapes`.
+With the switch unset the attribution lines are not printed and the default
+output and exit rules are unchanged.
+
+On the development host (`AMD Radeon RX 6750 XT` and WARP) the attribution run
+reports `adapters=2 shapes=12 matched=4 mismatched=2 skipped=6 failed=0`:
+`driver_fma_contraction`, `driver_i32_signed_div`, `driver_i64_unsigned_div`
+and `driver_i64_loop_carry` match the CPU reference on the discrete adapter;
+`driver_signed_zero` (the driver returns `-0.0` for `0.0 - +0.0` and for
+`-0.0 + 0.0`) and `driver_nan_compare` (the driver sets the ordered-not-equal
+bit on a NaN comparison, giving mask `0xA` where `0x2` is expected) are
+findings; WARP refuses every shape pipeline with `0x80070057`, the same clean
+skip the lifted cases take on this host.
+
 ## Running it
 
 ```
@@ -70,6 +151,10 @@ or directly: `build\test_rdna2_gpu_conformance.exe`. Environment variables:
   (default `tests/fixtures/conformance/baseline.json` under the source tree).
 - `BLACKWALL_CONFORMANCE_ALLOW_NEW=1` - keep a new finding reported in triage
   mode without failing the run.
+- `BLACKWALL_CONFORMANCE_ATTRIBUTE=1` - attribution mode: print one
+  `[blackwall-conformance-attribution]` line per shape run and the
+  `[blackwall-conformance-attribution-summary]` totals; the shapes still run
+  and still record their outcomes when this switch is unset.
 
 ## Findings on the development host
 
@@ -83,7 +168,11 @@ Host: AMD Radeon RX 6750 XT (vendor 0x1002, device 0x73df), driver
 cross-lane permutation, the whole-wave reduction loop and the exec-guarded
 regions end to end through real hardware.
 
-**Findings (reported, not fixed):**
+**Findings (reported, not fixed):** in addition to the five lifted findings
+below, attribution mode records two shape findings on this host:
+`driver_signed_zero` and `driver_nan_compare` (see the shape section above).
+The remaining four shapes match their CPU references.
+
 
 1. `trig_preop_f64` - lowering fixed (issue #574). The final scale in the
    `v_trig_preop_f64` lowering double-counted the 1023 exponent bias
@@ -166,12 +255,16 @@ EXEC-guarded regions: `s_and_saveexec_b32 s6, vcc`, the low-marker region for
 lanes 0..6, then `s_andn2_b32 exec, s6, vcc` and the high-marker region for
 lanes 7..31. Seven splits the wave inside a quad (lanes 4 to 7).
 
-**Merged state.** On the merged tree over `main` at 35b1f27c the issue #572
-fixes are in, so the discrete adapter records nine passes, the one remaining
-finding `trig_preop_f64` and the `descriptor_table` skip, with the WARP class
-all skips; the checked-in baseline and the recorded-run fixtures carry those
-outcomes and triage reports `known=1 new=0 fixed=0 changed=0`. The runner's job
-is to make the mismatches visible and reproducible per adapter.
+**Merged state.** On the merged tree over `main` at 01ec4096 the issue #572
+and issue #592 changes are in, so the discrete adapter records thirteen passes,
+three findings (`trig_preop_f64`, `driver_signed_zero` and `driver_nan_compare`)
+and the `descriptor_table` skip over the 17 cases, with the WARP class all
+skips; the checked-in baseline pins those outcomes and the three recorded-run
+fixtures carry the eleven lifted cases with `wave_reduce_u32` and
+`cfg_divergence` as passes. Triage over the eleven lifted cases reports
+`known=1 new=0 fixed=0 changed=0` and the baseline against itself reports three
+known findings. The runner's job is to make the mismatches visible and
+reproducible per adapter.
 
 **Dated evidence:**
 
@@ -241,18 +334,24 @@ no title data and no user path; [SCHEMAS.md](SCHEMAS.md) section 11 is the
 member contract. The checked-in baseline,
 [`tests/fixtures/conformance/baseline.json`](../tests/fixtures/conformance/baseline.json),
 is the same document recorded from the development host: the discrete adapter
-class (vendor `0x1002`, `RDNA 2`, driver version class `32.0`: nine passes,
-one finding and the `descriptor_table` skip) and the WARP class (vendor
-`0x1414`, `warp`, driver version class `10.0`, every case skipped). The
-`lds_atomics` and `global_atomic` outcomes changed from finding to pass with
-issue #572, and `wave_reduce_u32` and `cfg_divergence` changed from finding to
-pass with issue #573, leaving `trig_preop_f64` as the one remaining finding.
-On this revision the recorded run still reports `trig_preop_f64` as a finding
-on the discrete adapter, so the baseline records that outcome; the lowering
-fix named in issue #574 is pinned separately by `test_rdna2_f64_softops`. The
-three recorded-run fixtures under `tests/fixtures/conformance/` carry the same
-outcomes and the counts in `tests/test_conformance_triage.cpp` match (one
-baseline finding).
+class (vendor `0x1002`, `RDNA 2`, driver version class `32.0`: thirteen passes,
+three findings and the `descriptor_table` skip over the eleven lifted cases and
+the six driver-miscompile shapes) and the WARP class (vendor `0x1414`, `warp`,
+driver version class `10.0`, every case skipped). The `lds_atomics` and
+`global_atomic` outcomes changed from finding to pass with issue #572, and
+`wave_reduce_u32` and `cfg_divergence` changed from finding to pass with issue
+#573, leaving `trig_preop_f64` as the one remaining lifted finding. On this
+revision the recorded run still reports `trig_preop_f64` as a finding on the
+discrete adapter, so the baseline records that outcome; the lowering fix named
+in issue #574 is pinned separately by `test_rdna2_f64_softops`. The six shape
+outcomes record `driver_signed_zero` and `driver_nan_compare` as findings on
+the discrete adapter and the other four shapes as passes, so the baseline
+records three findings in total (`trig_preop_f64`, `driver_signed_zero` and
+`driver_nan_compare`); a shape outcome changes through the same baseline update
+rule below. The three recorded-run fixtures under `tests/fixtures/conformance/`
+carry the eleven lifted cases with `wave_reduce_u32` and `cfg_divergence` as
+passes, and the counts in `tests/test_conformance_triage.cpp` match (`known=1`
+for the recorded lifted run and `known=3` for the baseline against itself).
 
 Triage mode is off by default. With `BLACKWALL_CONFORMANCE_TRIAGE=1` the run
 compares its recorded outcomes with the baseline, per adapter class:
@@ -370,13 +469,15 @@ on the RDNA3 form), and the RDNA4 address is rewritten with the
 
 ## Honest limits
 
-- `trig_preop_f64` is the one remaining recorded finding on the development
-  host: the issue #574 lowering fix is on this tree and pinned by
+- `trig_preop_f64` is the one remaining recorded lifted finding on the
+  development host: the issue #574 lowering fix is on this tree and pinned by
   `test_rdna2_f64_softops`, but the recorded run still reports the case as a
   finding, so the attribution stays open. `lds_atomics` and `global_atomic`
   pass after issue #572, and `wave_reduce_u32` and `cfg_divergence` pass after
-  issue #573; the discrete adapter records nine passes, one finding and the
-  `descriptor_table` skip.
+  issue #573; the six driver-miscompile shapes added with issue #592 record
+  `driver_signed_zero` and `driver_nan_compare` as findings and the other four
+  as passes; the discrete adapter records thirteen passes, three findings and
+  the `descriptor_table` skip.
 - WARP refuses every lifted container on this host with `0x80070057`; its
   outcomes are skips, not passes.
 - The findings baseline is a recorded observation of one adapter class, not a

@@ -197,15 +197,36 @@ private:
 // a test keeps a synthetic allocator.
 using ShaderDriverCompile = std::function<Status(std::uint64_t bytecode_bytes)>;
 
-// The compile entry point. Both graphics pipeline entry points of the runner's
-// D3D12 shim go through here - `CreateGraphicsPipelineState` on the device proxy
-// and the exported `D3D12XboxCreateGraphicsPipelineState` on a cache miss - so
-// there is one place the ceiling is checked and one place a refusal becomes a
-// `Status`. Compute pipeline creation is not wired to the ceiling yet.
+// The retry one admitted compile that built nothing gets: the runtime-coverage
+// twin the shim builds when the plain root signature was refused. It answers
+// true only when the retry built a state. A compile the ceiling refused never
+// reaches the retry, because no driver call was started for it.
+using ShaderDriverRetry = std::function<bool()>;
+
+// The compile entry point. Both graphics pipeline entry points and both compute
+// pipeline entry points of the runner's D3D12 shim go through here -
+// `CreateGraphicsPipelineState` and `CreateComputePipelineState` on the device
+// proxy, and the exported `D3D12XboxCreateGraphicsPipelineState` and
+// `D3D12XboxCreateComputePipelineState` on a cache miss - so there is one place
+// the ceiling is checked and one place a refusal becomes a `Status`.
 //
 // A refusal returns StatusCode::ShaderError whose message is the refusal line,
 // and `compile` is not called at all: a refused compile starts nothing.
 Status CompileShader(ShaderHeap& heap, std::uint64_t bytecode_bytes,
                      const ShaderDriverCompile& compile);
+
+// The compile entry point with the twin retry, shared by the graphics and the
+// compute pipeline builds. It keeps the order the graphics path established:
+//   1. The ceiling is asked first. On a refusal neither `compile` nor `retry`
+//      is called and the refusal is the whole answer.
+//   2. An admitted compile holds its reservation while the driver builds, and a
+//      state the driver built is the answer with its bytes held.
+//   3. When the driver built nothing, `retry` runs. A state the retry builds
+//      keeps the reservation held against the ceiling, and a retry that built
+//      nothing gives the reservation back and leaves the driver's own failure
+//      as the answer.
+Status CompileShaderWithRetry(ShaderHeap& heap, std::uint64_t bytecode_bytes,
+                              const ShaderDriverCompile& compile,
+                              const ShaderDriverRetry& retry);
 
 }  // namespace blackwall::gpu

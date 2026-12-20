@@ -16,7 +16,13 @@
         {"case": "crosslane_bpermute", "outcome": "pass"},
         {"case": "wave_reduce_u32", "outcome": "pass"},
         {"case": "cfg_divergence", "outcome": "pass"},
-        {"case": "descriptor_table", "outcome": "skip"}
+        {"case": "descriptor_table", "outcome": "skip"},
+        {"case": "driver_fma_contraction", "outcome": "pass"},
+        {"case": "driver_signed_zero", "outcome": "finding"},
+        {"case": "driver_nan_compare", "outcome": "finding"},
+        {"case": "driver_i32_signed_div", "outcome": "pass"},
+        {"case": "driver_i64_unsigned_div", "outcome": "pass"},
+        {"case": "driver_i64_loop_carry", "outcome": "pass"}
       ]
     },
     {
@@ -34,7 +40,13 @@
         {"case": "crosslane_bpermute", "outcome": "skip"},
         {"case": "wave_reduce_u32", "outcome": "skip"},
         {"case": "cfg_divergence", "outcome": "skip"},
-        {"case": "descriptor_table", "outcome": "skip"}
+        {"case": "descriptor_table", "outcome": "skip"},
+        {"case": "driver_fma_contraction", "outcome": "skip"},
+        {"case": "driver_signed_zero", "outcome": "skip"},
+        {"case": "driver_nan_compare", "outcome": "skip"},
+        {"case": "driver_i32_signed_div", "outcome": "skip"},
+        {"case": "driver_i64_unsigned_div", "outcome": "skip"},
+        {"case": "driver_i64_loop_carry", "outcome": "skip"}
       ]
     }
   ]

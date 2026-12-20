@@ -162,6 +162,7 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_batch.cpp
     src/gpu/structural_validators.cpp
     src/gpu/dxil_lifted_dump.cpp
+    src/gpu/conformance_shapes.cpp
     src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
@@ -236,6 +237,7 @@ add_library(blackwall_core STATIC
     src/runtime/save_journal.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
+    src/gpu/diagnostic_hud_feed.cpp
     src/runtime/preflight_doctor.cpp
     src/runtime/settings_catalog.cpp
     src/runtime/memory_telemetry.cpp
@@ -1994,6 +1996,11 @@ blackwall_enable_warnings(test_frame_capture)
 # guest COM path on WARP and replays the capture against a reference frame.
 blackwall_add_test(test_live_frame_capture tests/test_live_frame_capture.cpp)
 target_link_libraries(test_live_frame_capture PRIVATE d3d12_xs)
+# Issue #625: the diagnostic HUD feed of the D3D12.X present path. The switch,
+# cadence and coverage image cases need no device; the shim half presents three
+# frames on a WARP synthetic device and reads the HUD state and stderr.
+blackwall_add_test(test_diagnostic_hud_feed tests/test_diagnostic_hud_feed.cpp)
+target_link_libraries(test_diagnostic_hud_feed PRIVATE d3d12_xs)
 # Issue #854: the synthetic golden frame corpus. Renders one clear and textured
 # raster scene and one compute readback scene on the default software-raster
 # (WARP) adapter, compares each against the committed manifest and PPM
@@ -2193,6 +2200,11 @@ blackwall_enable_warnings(test_rdna2_gpu_conformance)
 blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
 blackwall_enable_warnings(test_conformance_triage)
 set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
+# Issue #592: device-free check of the six driver-miscompile DXIL shapes and
+# their CPU references. dxil.dll validates each shape when the host has it.
+blackwall_add_test(test_conformance_shapes tests/test_conformance_shapes.cpp)
+blackwall_enable_warnings(test_conformance_shapes)
+set_tests_properties(test_conformance_shapes PROPERTIES LABELS "win32;cpu")
 # Issue #572: device-free test for the two atomics conformance reference rules
 # and the single global UAV binding both lowered kernels carry. It pins the
 # rules to hand-computed answers, lifts both programs, checks one binding each,
