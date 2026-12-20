@@ -6020,6 +6020,18 @@ struct DeferredGraphicsPipeline {
     }
 };
 
+// Issue #932: the deferred graphics builds, keyed by pipeline key. A state the
+// frame wait budget deferred has its build with the worker pool and its holder
+// kept here until a later frame answers ready from it; the retry adopts the
+// holder instead of compiling the state inline on the calling thread. The
+// store is bounded (kDefaultDeferredBuildsCap): past the cap the oldest holder
+// is dropped and a later retry falls back to the compile-inline path it had
+// before. One per process.
+blackwall::gpu::PipelineDeferredBuilds& ShimDeferredGraphicsBuilds() {
+    static blackwall::gpu::PipelineDeferredBuilds builds;
+    return builds;
+}
+
 // The pool's answer to one graphics compile: the state it built when the wait
 // covered it, and the calling thread's own compile when it did not. A failed
 // compile leaves `*out` null and returns the driver's error.
@@ -6030,31 +6042,19 @@ HRESULT CompileGraphicsPipelineWithPool(
     uint64_t family_key = 0) {
     if (!native_dev || !out) return E_INVALIDARG;
     *out = nullptr;
-    const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
-        if (bytecode.pShaderBytecode == nullptr || bytecode.BytecodeLength == 0) {
-            return std::vector<uint8_t>();
-        }
-        const auto* first = static_cast<const uint8_t*>(bytecode.pShaderBytecode);
-        return std::vector<uint8_t>(first, first + bytecode.BytecodeLength);
-    };
-    auto deferred = std::make_shared<DeferredGraphicsPipeline>();
-    deferred->desc = desc;
-    deferred->vs = stage(desc.VS);
-    deferred->ps = stage(desc.PS);
-    deferred->desc.VS = {deferred->vs.data(), deferred->vs.size()};
-    deferred->desc.PS = {deferred->ps.data(), deferred->ps.size()};
-    // The worker may run after the caller's own element storage is gone, so
-    // the deferred description owns what its input layout names.
-    CopyInputLayout(desc, deferred->desc, deferred->input_elements, deferred->input_names);
-    std::shared_ptr<ID3D12RootSignature> root_ref;
-    if (desc.pRootSignature) {
-        desc.pRootSignature->AddRef();
-        root_ref = std::shared_ptr<ID3D12RootSignature>(
-            desc.pRootSignature,
-            [](ID3D12RootSignature* root) {
-                if (root) root->Release();
-            });
-    }
+    // Issue #932: a state the frame budget deferred keeps its holder under its
+    // pipeline key, so a retry of the same state adopts that holder and waits
+    // on the key's own worker build. The retry submits nothing and never
+    // compiles the state inline on the calling thread: while the worker still
+    // runs it answers pending again, and the frame that finds the key done
+    // answers ready from it. A key with no kept holder is the call it was.
+    auto deferred = std::static_pointer_cast<DeferredGraphicsPipeline>(
+        ShimDeferredGraphicsBuilds().Find(key));
+    const bool deferred_retry = deferred != nullptr;
+    // Issue #932: true when this call's own fresh background compile was
+    // accepted by the pool. A refused submission (the key still carries an
+    // earlier job) leaves this false, so its fresh holder is never kept.
+    bool submitted = false;
     // Issue #838: the device-removal query the pool asks only when this compile
     // fails. `GetDeviceRemovedReason()` is safe at any point and answers S_OK
     // until the device is gone, so a failure while it names a removal is
@@ -6066,9 +6066,10 @@ HRESULT CompileGraphicsPipelineWithPool(
     // reserve switch names a reserve. A compile at or above the size class while
     // free memory is below the reserve is refused before anything is queued,
     // counted on the gate and named on one capped line. With the switch off the
-    // gate is never asked and nothing is logged.
+    // gate is never asked and nothing is logged. Issue #932: a deferred retry is
+    // not asked again, because the compile it adopts was already admitted.
     blackwall::gpu::PipelineFrameGate& frame_gate = ShimPipelineFrameGate();
-    if (frame_gate.memory_gate_armed()) {
+    if (!deferred_retry && frame_gate.memory_gate_armed()) {
         const uint64_t compile_bytes = GraphicsShaderBytecodeBytes(desc);
         const uint64_t free_bytes = blackwall::gpu::QueryHostPipelineFreeMemoryBytes();
         const blackwall::gpu::CompileGateReason reason =
@@ -6079,78 +6080,145 @@ HRESULT CompileGraphicsPipelineWithPool(
             return E_OUTOFMEMORY;
         }
     }
-    const auto background_compile =
-        [native_dev, deferred, root_ref, key]() -> blackwall::Status {
-        ID3D12PipelineState* built = nullptr;
-        // F29: the worker's compile is guarded like the caller's, because a driver
-        // compiler fault on a worker thread ends the process just as surely.
-        const HRESULT hr = GuardedCreateGraphicsPipeline(native_dev, deferred->desc, &built, key, 0);
-        {
-            std::lock_guard<std::mutex> lock(deferred->mutex);
-            deferred->hr = hr;
-            deferred->result = built;
+    if (!deferred_retry) {
+        const auto stage = [](const D3D12_SHADER_BYTECODE& bytecode) {
+            if (bytecode.pShaderBytecode == nullptr || bytecode.BytecodeLength == 0) {
+                return std::vector<uint8_t>();
+            }
+            const auto* first = static_cast<const uint8_t*>(bytecode.pShaderBytecode);
+            return std::vector<uint8_t>(first, first + bytecode.BytecodeLength);
+        };
+        deferred = std::make_shared<DeferredGraphicsPipeline>();
+        deferred->desc = desc;
+        deferred->vs = stage(desc.VS);
+        deferred->ps = stage(desc.PS);
+        deferred->desc.VS = {deferred->vs.data(), deferred->vs.size()};
+        deferred->desc.PS = {deferred->ps.data(), deferred->ps.size()};
+        // The worker may run after the caller's own element storage is gone, so
+        // the deferred description owns what its input layout names.
+        CopyInputLayout(desc, deferred->desc, deferred->input_elements, deferred->input_names);
+        std::shared_ptr<ID3D12RootSignature> root_ref;
+        if (desc.pRootSignature) {
+            desc.pRootSignature->AddRef();
+            root_ref = std::shared_ptr<ID3D12RootSignature>(
+                desc.pRootSignature,
+                [](ID3D12RootSignature* root) {
+                    if (root) root->Release();
+                });
         }
-        if (FAILED(hr) || built == nullptr) {
-            return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
-                                            "background CreateGraphicsPipelineState failed");
+        const auto background_compile =
+            [native_dev, deferred, root_ref, key]() -> blackwall::Status {
+            ID3D12PipelineState* built = nullptr;
+            // F29: the worker's compile is guarded like the caller's, because a
+            // driver compiler fault on a worker thread ends the process just as
+            // surely.
+            const HRESULT hr =
+                GuardedCreateGraphicsPipeline(native_dev, deferred->desc, &built, key, 0);
+            {
+                std::lock_guard<std::mutex> lock(deferred->mutex);
+                deferred->hr = hr;
+                deferred->result = built;
+            }
+            if (FAILED(hr) || built == nullptr) {
+                return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                "background CreateGraphicsPipelineState failed");
+            }
+            return blackwall::Status::Ok();
+        };
+        // Issue #642: a non-empty family factory takes the family submission
+        // path, which queues the recorded shader siblings on this pool with the
+        // same bounded wait. An empty factory leaves the call the one it was.
+        if (family_compile) {
+            submitted = ShimPipelinePool().SubmitWithFamily(key, background_compile,
+                                                            family_compile, device_gone, family_key);
+        } else {
+            submitted = ShimPipelinePool().Submit(key, background_compile, device_gone);
         }
-        return blackwall::Status::Ok();
-    };
-    // Issue #642: a non-empty family factory takes the family submission path,
-    // which queues the recorded shader siblings on this pool with the same
-    // bounded wait. An empty factory leaves the call the one it was.
-    if (family_compile) {
-        ShimPipelinePool().SubmitWithFamily(key, background_compile, family_compile, device_gone,
-                                            family_key);
-    } else {
-        ShimPipelinePool().Submit(key, background_compile, device_gone);
     }
     // Issue #839: the same device-removal query wakes this wait as soon as the
     // device is gone, instead of holding the title's thread out to the pool's
     // wait bound before it compiles the state on a dead device. Issue #593: the
     // wait is also bounded by the frame's remaining compile wait budget; with
-    // the budget switch off it is the Await it was.
+    // the budget switch off it is the Await it was. Issue #932: a deferred
+    // retry awaits the same key here, the adopted holder being the one the
+    // key's worker compile writes its result into.
     const blackwall::gpu::PipelineAwaitResult awaited =
         ShimPipelinePool().AwaitInFrame(key, frame_gate, device_gone);
+    bool result_ready = false;
     {
         std::lock_guard<std::mutex> lock(deferred->mutex);
         // A ready answer only belongs to this call when this call's compile is
         // the one that produced it. A key the pool already held answers ready
         // with nothing here, and that build is not this call's to take.
-        if (awaited.outcome == blackwall::gpu::PipelineWait::kReady &&
-            deferred->result != nullptr) {
-            *out = deferred->result;
-            deferred->result = nullptr;
-            return deferred->hr;
-        }
+        result_ready = awaited.outcome == blackwall::gpu::PipelineWait::kReady &&
+                       deferred->result != nullptr;
     }
-    if (awaited.outcome == blackwall::gpu::PipelineWait::kBad) {
-        // i378: the worker's compile already ran and failed, so the caller is
-        // handed the driver's own HRESULT rather than a rewritten E_FAIL. The
-        // caller's refusal handling names E_INVALIDARG (the runtime-coverage
-        // twin retry), and a state skipped as bad by the journal carries the
-        // E_FAIL the deferred result started with, which is what the caller
-        // saw before this path existed.
-        std::lock_guard<std::mutex> lock(deferred->mutex);
-        return deferred->hr;
-    }
-    if (awaited.outcome == blackwall::gpu::PipelineWait::kDeviceLost) {
-        // Issue #839: the device was removed while this call waited, so the
-        // wait woke with the device-removed status. Answer the device's own
-        // removal reason, or the DXGI device-removed code when the query saw
-        // no reason, rather than compiling the state on a removed device.
-        const HRESULT reason = native_dev->GetDeviceRemovedReason();
-        return reason != S_OK ? reason : static_cast<HRESULT>(0x887A0005u);
-    }
+    // Issue #932: the adopt/keep policy lives in DecideDeferredBuild so it is
+    // testable without a device. Only a fresh holder this call submitted is
+    // kept: a refused submission leaves nothing kept, and a later retry falls
+    // back to the inline compile below.
+    const blackwall::gpu::DeferredBuildAction action = blackwall::gpu::DecideDeferredBuild(
+        awaited.outcome, result_ready, deferred_retry, submitted);
     if (awaited.outcome == blackwall::gpu::PipelineWait::kDeferred) {
-        // Issue #593: the frame's wait budget is spent and the compile is still
-        // running on its worker. The state is deferred to a later frame: the
-        // wait is not paid now, the worker finishes the compile in the
-        // background, and the title is answered the pending code so it can ask
-        // again next frame instead of the frame stalling here.
         LogPipelineGateEvent("deferred", key, 0, blackwall::gpu::CompileGateReason::kWaitBudget,
                              0, 0);
-        return E_PENDING;
+    }
+    switch (action) {
+        case blackwall::gpu::DeferredBuildAction::kTakeReady: {
+            std::lock_guard<std::mutex> lock(deferred->mutex);
+            if (deferred->result == nullptr) {
+                // A concurrent retry of the same key took the result after this
+                // call saw it ready: answer pending, as an adopted retry does.
+                return E_PENDING;
+            }
+            *out = deferred->result;
+            deferred->result = nullptr;
+            ShimDeferredGraphicsBuilds().Take(key);
+            return deferred->hr;
+        }
+        case blackwall::gpu::DeferredBuildAction::kFailBad: {
+            // i378: the worker's compile already ran and failed, so the caller
+            // is handed the driver's own HRESULT rather than a rewritten
+            // E_FAIL. The caller's refusal handling names E_INVALIDARG (the
+            // runtime-coverage twin retry), and a state skipped as bad by the
+            // journal carries the E_FAIL the deferred result started with,
+            // which is what the caller saw before this path existed.
+            std::lock_guard<std::mutex> lock(deferred->mutex);
+            const HRESULT failed_hr = deferred->hr;
+            ShimDeferredGraphicsBuilds().Forget(key);
+            return failed_hr;
+        }
+        case blackwall::gpu::DeferredBuildAction::kFailDeviceLost: {
+            // Issue #839: the device was removed while this call waited, so the
+            // wait woke with the device-removed status. Answer the device's own
+            // removal reason, or the DXGI device-removed code when the query
+            // saw no reason, rather than compiling the state on a removed
+            // device.
+            const HRESULT reason = native_dev->GetDeviceRemovedReason();
+            ShimDeferredGraphicsBuilds().Forget(key);
+            return reason != S_OK ? reason : static_cast<HRESULT>(0x887A0005u);
+        }
+        case blackwall::gpu::DeferredBuildAction::kKeepAndPending:
+            // Issue #593: the frame's wait budget is spent and the compile is
+            // still running on its worker. The state is deferred to a later
+            // frame: the wait is not paid now, the worker finishes the compile
+            // in the background, and the title is answered the pending code so
+            // it can ask again next frame instead of the frame stalling here.
+            // Issue #932: the holder stays kept under the key, so the next
+            // call adopts it and waits on this same worker compile.
+            ShimDeferredGraphicsBuilds().Keep(key, deferred);
+            return E_PENDING;
+        case blackwall::gpu::DeferredBuildAction::kPending:
+            // Issue #932: an adopted retry never falls back to compiling
+            // inline. The build is still with the pool (its own wait bound
+            // ended this wait, or the key's one wait is spent), so the retry
+            // answers pending again and a later frame waits on the key until
+            // the worker finished. A fresh holder the pool refused was not
+            // kept, so the next retry re-tries the key and can fall through to
+            // the inline compile below once the earlier job is done.
+            return E_PENDING;
+        case blackwall::gpu::DeferredBuildAction::kCompileInline:
+            break;
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.

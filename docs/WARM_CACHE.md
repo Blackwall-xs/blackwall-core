@@ -174,7 +174,7 @@ teardown waits on its run before releasing the cache.
 One line is logged at device creation:
 
 ```
-[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom>
+[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom|memory-reserve>
 ```
 
 `D3D12XboxGetPipelineCacheStats` reports this device's own run in the
@@ -194,6 +194,30 @@ wave is narrower than the lifted module's wave refuses the driver compile of
 that state, as the Gen9 bring-up harness records. The book-to-device identity
 check is the recorded blob digest and the root signature contract digest; the
 book carries no adapter or driver identity.
+
+## Compile gate on the warm-up and the preload
+
+Issue #932. The offline warm-up and the in-run preload read the same three
+class B switches as the frame path, all off by default:
+`BLACKWALL_PIPELINE_FRAME_BUDGET_MS`, `BLACKWALL_PIPELINE_MEMORY_RESERVE_MB` and
+`BLACKWALL_PIPELINE_LARGE_COMPILE_KB`. With the reserve switch unset the gate is
+inert and both paths are the calls they were. With it armed, `WarmPipelineBook`
+and `StartPipelineBookPreload` build a `PipelineFrameGate` whose free-memory
+query is the host's free physical memory, and every candidate state is put
+through the gate's free-memory admission (`AdmitCompile`, the same decision
+`SubmitInFrame` makes) with its recorded `shader_bytes` before the warm-start
+preload ceiling charges it or anything is submitted. A state at or above the
+large-compile class while free memory is below the reserve is refused: it is
+counted in `WarmupReport::refused_by_memory_gate` or in
+`PipelinePreloadStats::refused_by_memory_gate` (inside the refused total), it is
+left for on-demand loading rather than counted as a failure, and the preload's
+named stop becomes `memory-reserve` (`PreloadStopReason::kMemoryReserve`,
+printed as `stop=memory-reserve` on the preload line and as
+`preload_stop=memory-reserve` on the `[warmup]` line) unless the ceiling had
+already stopped the preload with its own reason. A state the gate refuses never
+spends the ceiling's room, so the states behind it still fit. The `[warmup]`
+summary line adds `memory_refused=N`, and `WarmPipelineBook` logs one
+`[Blackwall][warmup] compile gate: ...` line when the memory gate is armed.
 
 ## Shader-family pre-request on first submission
 

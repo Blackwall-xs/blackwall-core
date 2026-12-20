@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Issue #593: the per-frame compile wait budget and the free-memory gate for
-// large compiles.
+// large compiles. Issue #932: the same gate on the offline warm-up and in-run
+// preload paths, the named memory-reserve preload stop, and the deferred retry
+// answering from the key's worker build instead of compiling inline.
 //
 // Device-free: a fake compile sink stands in for the driver compile and every
 // wait runs through the real pipeline worker pool, so the budget expiry, the
@@ -19,6 +21,7 @@
 #include <cstdint>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -407,6 +410,478 @@ void TheDisabledGatePreservesTheCurrentBehaviour() {
     }
 }
 
+// Issue #932: a preload compile over the memory reserve is refused under the
+// named stop reason, one under the reserve passes, and the refusal counters
+// match the gate calls. A state the gate refuses is refused before the preload
+// ceiling charges its bytes, so the states that follow still fit.
+void ThePreloadIsGatedByTheMemoryReserve() {
+    constexpr uint64_t mib = 1024ull * 1024ull;
+    constexpr uint64_t gib = 1024ull * mib;
+    SX_REQUIRE(std::string(PreloadStopReasonName(PreloadStopReason::kMemoryReserve)) ==
+               "memory-reserve");
+
+    auto make_entry = [](uint64_t key, uint64_t bytes) {
+        PipelineBookEntry entry;
+        entry.key = key;
+        entry.kind = "graphics";
+        entry.shader_bytes = bytes;
+        entry.vs_blob = PipelineBookShaderBlobName(key ^ 0x932ull);
+        return entry;
+    };
+    auto make_gate = [](uint64_t free_bytes) {
+        PipelineFrameGateLimits limits;
+        limits.memory_reserve_bytes = 2ull * gib;
+        limits.large_compile_bytes = mib;
+        return PipelineFrameGate(limits, [free_bytes]() { return free_bytes; });
+    };
+    PipelineWorkerPool known_bad(1, 100);
+    std::vector<PipelineBookEntry> large_book;
+    for (uint32_t i = 0; i < 3; ++i) {
+        large_book.push_back(make_entry(0x9320ull + i, 2ull * mib));
+    }
+
+    // Over the reserve: all three large states are refused by the free-memory
+    // admission, nothing is submitted or compiled, and the named stop is
+    // memory-reserve. Every refusal is one gate call and one refused state.
+    {
+        std::atomic<uint32_t> compiled{0};
+        PipelineFrameGate gate = make_gate(1ull * gib);
+        auto run = PipelinePreloadRun::Start(
+            large_book, known_bad,
+            [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            },
+            nullptr, {}, 1, &gate);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.unique == 3u);
+        SX_REQUIRE(stats.admitted == 0u);
+        SX_REQUIRE(stats.submitted == 0u);
+        SX_REQUIRE(stats.preloaded == 0u);
+        SX_REQUIRE(stats.refused == 3u);
+        SX_REQUIRE(stats.refused_by_memory_gate == 3u);
+        SX_REQUIRE(stats.stop == PreloadStopReason::kMemoryReserve);
+        SX_REQUIRE(compiled.load() == 0u);
+        const PipelineFrameGateStats gate_stats = gate.Stats();
+        SX_REQUIRE(gate_stats.gate_checks == 3u);
+        SX_REQUIRE(gate_stats.gate_refusals == stats.refused_by_memory_gate);
+        SX_REQUIRE(gate_stats.gate_passes == 0u);
+    }
+
+    // Under the reserve: the same three large states all pass the gate and are
+    // submitted and preloaded; no refusal is counted and the stop stays none.
+    {
+        std::atomic<uint32_t> compiled{0};
+        PipelineFrameGate gate = make_gate(4ull * gib);
+        auto run = PipelinePreloadRun::Start(
+            large_book, known_bad,
+            [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            },
+            nullptr, {}, 1, &gate);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 3u);
+        SX_REQUIRE(stats.submitted == 3u);
+        SX_REQUIRE(stats.preloaded == 3u);
+        SX_REQUIRE(stats.refused == 0u);
+        SX_REQUIRE(stats.refused_by_memory_gate == 0u);
+        SX_REQUIRE(stats.stop == PreloadStopReason::kNone);
+        SX_REQUIRE(compiled.load() == 3u);
+        const PipelineFrameGateStats gate_stats = gate.Stats();
+        SX_REQUIRE(gate_stats.gate_checks == 3u);
+        SX_REQUIRE(gate_stats.gate_passes == 3u);
+        SX_REQUIRE(gate_stats.gate_refusals == 0u);
+    }
+
+    // Mixed book: the large state is refused by the gate before the preload
+    // ceiling charges it, so the two small states behind it still fit the 8192
+    // bytes of room above the RAM floor and are preloaded. Had the refused
+    // state been charged first, the ceiling would have latched and deferred
+    // them. One refused state and two passes make one refusal over three calls.
+    {
+        std::vector<PipelineBookEntry> mixed;
+        mixed.push_back(make_entry(0x9330ull, 2ull * mib));
+        mixed.push_back(make_entry(0x9331ull, 4096ull));
+        mixed.push_back(make_entry(0x9332ull, 4096ull));
+        PreloadMemoryFacts facts;
+        facts.free_physical_ram_bytes = 2ull * gib + 8192ull;
+        WarmStartPreloadCeiling ceiling(PreloadCeilingLimits{}, facts);
+        PipelineFrameGate gate = make_gate(1ull * gib);
+        std::atomic<uint32_t> compiled{0};
+        auto run = PipelinePreloadRun::Start(
+            mixed, known_bad,
+            [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            },
+            &ceiling, {}, 1, &gate);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.unique == 3u);
+        SX_REQUIRE(stats.admitted == 2u);
+        SX_REQUIRE(stats.submitted == 2u);
+        SX_REQUIRE(stats.preloaded == 2u);
+        SX_REQUIRE(stats.deferred == 0u);
+        SX_REQUIRE(stats.refused == 1u);
+        SX_REQUIRE(stats.refused_by_memory_gate == 1u);
+        SX_REQUIRE(stats.admitted_bytes == 8192u);
+        SX_REQUIRE(stats.stop == PreloadStopReason::kMemoryReserve);
+        SX_REQUIRE(compiled.load() == 2u);
+        SX_REQUIRE(ceiling.admitted_bytes() == 8192u);
+        SX_REQUIRE(ceiling.deferred_count() == 0u);
+        SX_REQUIRE(ceiling.stop_reason() == PreloadStopReason::kNone);
+        const PipelineFrameGateStats gate_stats = gate.Stats();
+        SX_REQUIRE(gate_stats.gate_checks == 3u);
+        SX_REQUIRE(gate_stats.gate_passes == 2u);
+        SX_REQUIRE(gate_stats.gate_refusals == stats.refused_by_memory_gate);
+    }
+
+    // With the gate off the preload is the plan it was: every state admitted,
+    // the gate never asked and no memory refusal or stop counted.
+    {
+        std::vector<PipelineBookEntry> small;
+        small.push_back(make_entry(0x9333ull, 4ull * mib));
+        small.push_back(make_entry(0x9334ull, 4ull * mib));
+        PipelineFrameGate off;
+        SX_REQUIRE(!off.memory_gate_armed());
+        std::atomic<uint32_t> compiled{0};
+        auto run = PipelinePreloadRun::Start(
+            small, known_bad,
+            [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            },
+            nullptr, {}, 1, &off);
+        run->Wait();
+        const PipelinePreloadStats stats = run->Stats();
+        SX_REQUIRE(stats.admitted == 2u);
+        SX_REQUIRE(stats.submitted == 2u);
+        SX_REQUIRE(stats.preloaded == 2u);
+        SX_REQUIRE(stats.refused == 0u);
+        SX_REQUIRE(stats.refused_by_memory_gate == 0u);
+        SX_REQUIRE(stats.stop == PreloadStopReason::kNone);
+        SX_REQUIRE(compiled.load() == 2u);
+        const PipelineFrameGateStats gate_stats = off.Stats();
+        SX_REQUIRE(gate_stats.gate_checks == 0u);
+        SX_REQUIRE(gate_stats.gate_refusals == 0u);
+    }
+}
+
+// Issue #932: the offline warm-up submission path goes through the same
+// free-memory admission. Over the reserve its large states are refused under
+// the named stop and left for on-demand loading without being counted as
+// failures; under the reserve they are warmed; with the gate off the warm-up
+// is the call it was.
+void TheWarmupIsGatedByTheMemoryReserve() {
+    constexpr uint64_t mib = 1024ull * 1024ull;
+    constexpr uint64_t gib = 1024ull * mib;
+    std::vector<PipelineBookEntry> shard;
+    for (uint32_t i = 0; i < 3; ++i) {
+        PipelineBookEntry entry;
+        entry.key = 0x9340ull + i;
+        entry.kind = "graphics";
+        entry.shader_bytes = 2ull * mib;
+        shard.push_back(entry);
+    }
+    auto make_gate = [](uint64_t free_bytes) {
+        PipelineFrameGateLimits limits;
+        limits.memory_reserve_bytes = 2ull * gib;
+        limits.large_compile_bytes = mib;
+        return PipelineFrameGate(limits, [free_bytes]() { return free_bytes; });
+    };
+
+    // Over the reserve: every state is refused before anything is submitted.
+    {
+        PipelineWorkerPool pool(1, 100);
+        PipelineFrameGate gate = make_gate(1ull * gib);
+        std::atomic<uint32_t> compiled{0};
+        const WarmupReport report = WarmPipelineShard(
+            shard, pool,
+            [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            },
+            nullptr, &gate);
+        SX_REQUIRE(report.unique == 3u);
+        SX_REQUIRE(report.warmed == 0u);
+        SX_REQUIRE(report.failed == 0u);
+        SX_REQUIRE(report.refused_by_memory_gate == 3u);
+        SX_REQUIRE(report.preload_stop == PreloadStopReason::kMemoryReserve);
+        SX_REQUIRE(compiled.load() == 0u);
+        SX_REQUIRE(pool.Stats().submitted == 0u);
+        const PipelineFrameGateStats gate_stats = gate.Stats();
+        SX_REQUIRE(gate_stats.gate_checks == 3u);
+        SX_REQUIRE(gate_stats.gate_refusals == report.refused_by_memory_gate);
+        SX_REQUIRE(gate_stats.gate_passes == 0u);
+    }
+
+    // Under the reserve: the same states all warm.
+    {
+        PipelineWorkerPool pool(1, 100);
+        PipelineFrameGate gate = make_gate(4ull * gib);
+        std::atomic<uint32_t> compiled{0};
+        const WarmupReport report = WarmPipelineShard(
+            shard, pool,
+            [&compiled](const PipelineBookEntry&) {
+                compiled.fetch_add(1, std::memory_order_relaxed);
+                return Status::Ok();
+            },
+            nullptr, &gate);
+        SX_REQUIRE(report.unique == 3u);
+        SX_REQUIRE(report.warmed == 3u);
+        SX_REQUIRE(report.failed == 0u);
+        SX_REQUIRE(report.refused_by_memory_gate == 0u);
+        SX_REQUIRE(report.preload_stop == PreloadStopReason::kNone);
+        SX_REQUIRE(compiled.load() == 3u);
+        const PipelineFrameGateStats gate_stats = gate.Stats();
+        SX_REQUIRE(gate_stats.gate_checks == 3u);
+        SX_REQUIRE(gate_stats.gate_passes == 3u);
+        SX_REQUIRE(gate_stats.gate_refusals == 0u);
+    }
+
+    // With the gate off the warm-up is the call it was and the gate is never
+    // asked, whether the gate object is passed inert or omitted.
+    {
+        PipelineWorkerPool pool(1, 100);
+        PipelineFrameGate off;
+        const WarmupReport report = WarmPipelineShard(
+            shard, pool, [](const PipelineBookEntry&) { return Status::Ok(); }, nullptr, &off);
+        SX_REQUIRE(report.warmed == 3u);
+        SX_REQUIRE(report.failed == 0u);
+        SX_REQUIRE(report.refused_by_memory_gate == 0u);
+        SX_REQUIRE(report.preload_stop == PreloadStopReason::kNone);
+        SX_REQUIRE(off.Stats().gate_checks == 0u);
+    }
+    {
+        PipelineWorkerPool pool(1, 100);
+        const WarmupReport report =
+            WarmPipelineShard(shard, pool, [](const PipelineBookEntry&) { return Status::Ok(); });
+        SX_REQUIRE(report.warmed == 3u);
+        SX_REQUIRE(report.refused_by_memory_gate == 0u);
+        SX_REQUIRE(report.preload_stop == PreloadStopReason::kNone);
+    }
+}
+
+// Issue #932: the bounded deferred-build store a deferred retry adopts its
+// holder from. It keeps one holder per key, replaces and forgets one, takes it
+// back out once and evicts the oldest key past its cap.
+void TheDeferredBuildStoreIsBounded() {
+    PipelineDeferredBuilds builds(2);
+    SX_REQUIRE(builds.cap() == 2u);
+    SX_REQUIRE(builds.size() == 0u);
+    auto a = std::make_shared<int>(1);
+    auto b = std::make_shared<int>(2);
+    auto c = std::make_shared<int>(3);
+    builds.Keep(0x101ull, nullptr);  // a null holder is not kept
+    SX_REQUIRE(builds.size() == 0u);
+    builds.Keep(0x101ull, a);
+    builds.Keep(0x102ull, b);
+    SX_REQUIRE(builds.size() == 2u);
+    SX_REQUIRE(builds.Find(0x101ull) == a);
+    // Replacing a kept holder does not evict anything and keeps the key's place
+    // in the eviction order; the replaced holder is released.
+    auto a2 = std::make_shared<int>(4);
+    builds.Keep(0x101ull, a2);
+    SX_REQUIRE(builds.size() == 2u);
+    SX_REQUIRE(builds.evicted() == 0u);
+    SX_REQUIRE(builds.Find(0x101ull) == a2);
+    SX_REQUIRE(a.use_count() == 1);
+    // A third key at the cap evicts the oldest kept key, 0x101.
+    builds.Keep(0x103ull, c);
+    SX_REQUIRE(builds.size() == 2u);
+    SX_REQUIRE(builds.evicted() == 1u);
+    SX_REQUIRE(builds.Find(0x101ull) == nullptr);
+    SX_REQUIRE(builds.Find(0x102ull) == b);
+    SX_REQUIRE(builds.Find(0x103ull) == c);
+    // Taking removes and returns the holder once; forgetting drops it; a null
+    // cap falls back to the default cap.
+    SX_REQUIRE(builds.Take(0x102ull) == b);
+    SX_REQUIRE(builds.Take(0x102ull) == nullptr);
+    SX_REQUIRE(builds.taken() == 1u);
+    builds.Forget(0x103ull);
+    SX_REQUIRE(builds.size() == 0u);
+    SX_REQUIRE(builds.kept() == 4u);
+    PipelineDeferredBuilds defaults;
+    SX_REQUIRE(defaults.cap() == kDefaultDeferredBuildsCap);
+}
+
+// Issue #932: a deferred state is built on a worker thread, the retry adopts
+// the holder kept under the key without submitting a second build, and the
+// next frame's wait answers ready from the key. The compile runs once, on a
+// worker thread, never on the calling thread.
+void TheDeferredRetryAnswersFromTheKeyOnTheWorker() {
+    BlockingSink sink;
+    PipelineWorkerPool pool(1, 5000, kDefaultSlowPipelineMicros);
+    PipelineFrameGateLimits limits;
+    limits.frame_budget_ms = 25;
+    PipelineFrameGate gate(limits);
+    gate.BeginFrame();
+    PipelineDeferredBuilds builds;
+    const uint64_t key = 0x9351ull;
+    auto holder = std::make_shared<std::atomic<int>>(0);
+    const std::thread::id caller = std::this_thread::get_id();
+    std::atomic<bool> built_on_worker{false};
+    std::atomic<bool> built_on_caller{false};
+    std::atomic<uint32_t> calls{0};
+    auto compile = [&sink, holder, &calls, caller, &built_on_worker, &built_on_caller]() {
+        calls.fetch_add(1, std::memory_order_relaxed);
+        if (OnPipelineWorkerThread()) built_on_worker.store(true, std::memory_order_relaxed);
+        if (std::this_thread::get_id() == caller) {
+            built_on_caller.store(true, std::memory_order_relaxed);
+        }
+        const Status status = sink.Run();
+        if (status.ok()) holder->store(7, std::memory_order_relaxed);
+        return status;
+    };
+    SX_REQUIRE(pool.SubmitInFrame(key, 4096ull, compile, gate));
+
+    // Frame 1: the budget defers the still-compiling state and its holder is
+    // kept under the key.
+    const PipelineAwaitResult first = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(first.outcome == PipelineWait::kDeferred);
+    builds.Keep(key, holder);
+    SX_REQUIRE(builds.size() == 1u);
+    SX_REQUIRE(builds.Find(key) == holder);
+    SX_REQUIRE(pool.Stats().deferred == 1u);
+
+    // Frame 2: the retry finds the kept holder and awaits the same key without
+    // submitting anything. The worker is still parked, so it defers again.
+    gate.BeginFrame();
+    auto adopted = std::static_pointer_cast<std::atomic<int>>(builds.Find(key));
+    SX_REQUIRE(adopted == holder);
+    const PipelineAwaitResult second = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(second.outcome == PipelineWait::kDeferred);
+    SX_REQUIRE(builds.Find(key) == holder);
+    SX_REQUIRE(calls.load() == 1u);
+
+    // The worker finishes; the next frame answers ready from the key and takes
+    // the holder back out of the store.
+    sink.Release();
+    pool.Drain();
+    gate.BeginFrame();
+    const PipelineAwaitResult third = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(third.outcome == PipelineWait::kReady);
+    SX_REQUIRE(adopted->load() == 7);
+    SX_REQUIRE(builds.Take(key) == holder);
+    SX_REQUIRE(builds.size() == 0u);
+    SX_REQUIRE(builds.taken() == 1u);
+    // Built once, on a worker thread, never on the calling thread, and no pool
+    // timeout was counted.
+    SX_REQUIRE(calls.load() == 1u);
+    SX_REQUIRE(built_on_worker.load());
+    SX_REQUIRE(!built_on_caller.load());
+    SX_REQUIRE(pool.Stats().timeouts == 0u);
+    SX_REQUIRE(pool.Stats().compiled == 1u);
+}
+
+// Issue #932 B1: a retry of a key whose kept holder the cap evicted makes a
+// fresh holder, but the pool still carries the key, so the retry's submission
+// is refused and nothing is kept. The retry answers pending without keeping
+// the holder; once the earlier job is done, the next retry finds no holder and
+// falls through to the inline compile, instead of adopting a holder no worker
+// ever fills and answering pending forever.
+void TheEvictedDeferredHolderRetryFallsBackToTheInlineCompile() {
+    // The adopt/keep decision: a fresh holder is kept only when its own
+    // submission was accepted by the pool.
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeferred, false, false, false) ==
+               DeferredBuildAction::kPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeferred, false, false, true) ==
+               DeferredBuildAction::kKeepAndPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeferred, false, true, false) ==
+               DeferredBuildAction::kPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, true, false, true) ==
+               DeferredBuildAction::kTakeReady);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, true, true, false) ==
+               DeferredBuildAction::kTakeReady);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, false, false, false) ==
+               DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, false, true, false) ==
+               DeferredBuildAction::kPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kBad, false, false, true) ==
+               DeferredBuildAction::kFailBad);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kBad, false, true, false) ==
+               DeferredBuildAction::kFailBad);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeviceLost, false, false, true) ==
+               DeferredBuildAction::kFailDeviceLost);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kTimedOut, false, false, true) ==
+               DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kSkipped, false, false, true) ==
+               DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kTimedOut, false, true, false) ==
+               DeferredBuildAction::kPending);
+
+    // The evicted-holder retry over the real pool and store, cap 1.
+    BlockingSink sink;
+    PipelineWorkerPool pool(1, 5000, kDefaultSlowPipelineMicros);
+    PipelineFrameGateLimits limits;
+    limits.frame_budget_ms = 25;
+    PipelineFrameGate gate(limits);
+    PipelineDeferredBuilds builds(1);
+    const uint64_t key = 0x9321ull;
+    const uint64_t other = 0x9322ull;
+    auto holder = std::make_shared<std::atomic<int>>(0);
+    SX_REQUIRE(pool.SubmitInFrame(key, 4096ull, [&sink]() { return sink.Run(); }, gate));
+
+    // Frame 1: the budget defers the first compile. Its holder was submitted
+    // by this call, so the decision keeps it under the key.
+    gate.BeginFrame();
+    const PipelineAwaitResult first = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(first.outcome == PipelineWait::kDeferred);
+    SX_REQUIRE(DecideDeferredBuild(first.outcome, false, false, true) ==
+               DeferredBuildAction::kKeepAndPending);
+    builds.Keep(key, holder);
+    SX_REQUIRE(builds.Find(key) == holder);
+
+    // One more key at cap 1 evicts the holder of `key` while its job still
+    // runs. The worker writes into the evicted holder, nobody else.
+    builds.Keep(other, std::make_shared<std::atomic<int>>(0));
+    SX_REQUIRE(builds.evicted() == 1u);
+    SX_REQUIRE(builds.Find(key) == nullptr);
+
+    // Frame 2: the retry finds no kept holder, makes a fresh one, and the pool
+    // refuses its submission because the key still carries the first job. The
+    // budget defers it again: the fresh holder is not kept, and the key stays
+    // without a holder while the job runs.
+    gate.BeginFrame();
+    auto fresh = std::static_pointer_cast<std::atomic<int>>(builds.Find(key));
+    SX_REQUIRE(fresh == nullptr);
+    fresh = std::make_shared<std::atomic<int>>(0);
+    const bool submitted = pool.SubmitInFrame(key, 4096ull, [&sink]() { return sink.Run(); }, gate);
+    SX_REQUIRE(!submitted);
+    const PipelineAwaitResult second = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(second.outcome == PipelineWait::kDeferred);
+    const DeferredBuildAction second_action =
+        DecideDeferredBuild(second.outcome, fresh->load() != 0, false, submitted);
+    SX_REQUIRE(second_action == DeferredBuildAction::kPending);
+    SX_REQUIRE(builds.Find(key) == nullptr);
+    SX_REQUIRE(builds.size() == 1u);
+    // The refused submission queued nothing: one worker compile in all.
+    SX_REQUIRE(sink.calls.load() == 1u);
+
+    // The first job finishes. The next retry again has nothing kept and is
+    // refused by a key the pool already built; its await answers ready with no
+    // result its fresh holder can own, so the decision compiles inline instead
+    // of answering pending forever.
+    sink.Release();
+    pool.Drain();
+    gate.BeginFrame();
+    SX_REQUIRE(builds.Find(key) == nullptr);
+    const bool resubmitted =
+        pool.SubmitInFrame(key, 4096ull, [&sink]() { return sink.Run(); }, gate);
+    SX_REQUIRE(!resubmitted);
+    const PipelineAwaitResult third = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(third.outcome == PipelineWait::kReady);
+    const DeferredBuildAction third_action =
+        DecideDeferredBuild(third.outcome, fresh->load() != 0, false, resubmitted);
+    SX_REQUIRE(third_action == DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(builds.Find(key) == nullptr);
+    SX_REQUIRE(sink.calls.load() == 1u);
+    SX_REQUIRE(pool.Stats().compiled == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -417,6 +892,11 @@ int main() {
     TheBudgetDefersAStillCompilingState();
     TheBudgetDefersInOrderAndSpentBudgetDoesNotWait();
     TheDisabledGatePreservesTheCurrentBehaviour();
+    ThePreloadIsGatedByTheMemoryReserve();
+    TheWarmupIsGatedByTheMemoryReserve();
+    TheDeferredBuildStoreIsBounded();
+    TheDeferredRetryAnswersFromTheKeyOnTheWorker();
+    TheEvictedDeferredHolderRetryFallsBackToTheInlineCompile();
     std::cout << "[test_i593_pipeline_frame_gate] all checks passed\n";
     return 0;
 }
