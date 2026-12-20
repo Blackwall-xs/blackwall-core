@@ -569,6 +569,100 @@ private:
     PipelineFrameGateStats stats_;
 };
 
+// ---------------------------------------------------------------------------
+// Issue #932: the deferred builds of a pooled compile
+// ---------------------------------------------------------------------------
+//
+// A state the frame wait budget deferred is answered pending, and its build
+// stays with the worker pool. The submitter's holder of the result is kept
+// here under the pipeline key until the frame that answers ready takes it
+// back, so a retry waits on the key's own worker build instead of compiling
+// the state inline on the calling thread. The store is bounded: past `cap`
+// keys the oldest key is dropped (its holder is released) and a later retry
+// falls back to the compile-inline path it had before. Thread-safe.
+
+inline constexpr uint32_t kDefaultDeferredBuildsCap = 32;
+
+class PipelineDeferredBuilds {
+public:
+    explicit PipelineDeferredBuilds(uint32_t cap = kDefaultDeferredBuildsCap);
+    PipelineDeferredBuilds(const PipelineDeferredBuilds&) = delete;
+    PipelineDeferredBuilds& operator=(const PipelineDeferredBuilds&) = delete;
+
+    // The holder kept for `key`, or an empty pointer when none is kept. Does
+    // not remove it.
+    std::shared_ptr<void> Find(uint64_t key) const;
+    // Keeps `holder` under `key`, replacing a previous holder of that key. A
+    // new key at the cap evicts the oldest kept key first.
+    void Keep(uint64_t key, std::shared_ptr<void> holder);
+    // Removes and returns the holder kept for `key`; empty when none is kept.
+    std::shared_ptr<void> Take(uint64_t key);
+    // Drops the holder kept for `key`, if any.
+    void Forget(uint64_t key);
+
+    uint32_t cap() const noexcept { return cap_; }
+    uint32_t size() const;
+    uint64_t kept() const;
+    uint64_t taken() const;
+    uint64_t evicted() const;
+
+private:
+    uint32_t cap_;
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, std::shared_ptr<void>> holders_;
+    std::deque<uint64_t> order_;
+    uint64_t kept_ = 0;
+    uint64_t taken_ = 0;
+    uint64_t evicted_ = 0;
+};
+
+// Issue #932: what one pooled graphics compile does with its deferred-build
+// holder once the frame-budget await has answered. The shim's compile path
+// decides through `DecideDeferredBuild` and acts on the verdict, so the
+// adopt/keep policy is testable without a device.
+enum class DeferredBuildAction : uint8_t {
+    // The holder carries the state the worker built: hand it to the caller and
+    // take the holder out of the store.
+    kTakeReady,
+    // The holder's worker compile failed: forget the holder and report its hr.
+    kFailBad,
+    // The device was removed while waiting: forget the holder and report it.
+    kFailDeviceLost,
+    // This call's fresh holder was accepted by the pool: keep it and answer
+    // pending, so the next retry adopts it.
+    kKeepAndPending,
+    // Keep nothing and answer pending: an adopted retry whose worker still runs,
+    // or a fresh holder the pool refused (the key still belongs to an earlier
+    // job, whose result lands in a holder the cap already evicted).
+    kPending,
+    // Nothing this call can take: compile on the calling thread.
+    kCompileInline,
+};
+
+// Issue #932: the adopt/keep verdict for one awaited compile. `result_ready`
+// names a holder whose worker compile already delivered its state,
+// `deferred_retry` names a call that adopted a kept holder, and `submitted`
+// names a call whose own fresh background compile the pool accepted. Only a
+// fresh holder this call submitted is ever kept. Keeping a holder the pool
+// refused would leave the key adopting a holder no worker fills, answering
+// pending forever; a retry of such a key falls through to the inline compile.
+inline DeferredBuildAction DecideDeferredBuild(PipelineWait outcome, bool result_ready,
+                                               bool deferred_retry, bool submitted) {
+    if (outcome == PipelineWait::kReady && result_ready) {
+        return DeferredBuildAction::kTakeReady;
+    }
+    if (outcome == PipelineWait::kBad) return DeferredBuildAction::kFailBad;
+    if (outcome == PipelineWait::kDeviceLost) return DeferredBuildAction::kFailDeviceLost;
+    if (outcome == PipelineWait::kDeferred) {
+        if (!deferred_retry && submitted) return DeferredBuildAction::kKeepAndPending;
+        return DeferredBuildAction::kPending;
+    }
+    // A ready answer with no result this call can own, a spent key's pending
+    // answer, a skip or a timeout: an adopted retry waits on the key again and
+    // a fresh call compiles inline, the documented fallback.
+    return deferred_retry ? DeferredBuildAction::kPending : DeferredBuildAction::kCompileInline;
+}
+
 struct PipelinePoolStats {
     uint64_t submitted = 0;
     uint64_t compiled = 0;   // finished on a worker
@@ -885,9 +979,14 @@ enum class PreloadStopReason : uint8_t {
     kCardBudget = 1,
     kRamHeadroom = 2,
     kCommitHeadroom = 3,
+    // Issue #932: the compile gate's free-memory admission refused a preload
+    // compile at or above the large-compile class while free memory was below
+    // the reserve. The refused state loads on demand.
+    kMemoryReserve = 4,
 };
 
-// "none", "card-budget", "ram-headroom" or "commit-headroom".
+// "none", "card-budget", "ram-headroom", "commit-headroom" or
+// "memory-reserve".
 const char* PreloadStopReasonName(PreloadStopReason reason) noexcept;
 
 struct PreloadCeilingLimits {
@@ -956,6 +1055,10 @@ struct WarmupReport {
     // Issue #525: entries the preload ceiling left for on-demand loading.
     uint64_t deferred_by_ceiling = 0;
     uint64_t deferred_bytes = 0;
+    // Issue #932: entries the compile gate's free-memory admission refused
+    // before the ceiling charged them or anything was submitted. They load on
+    // demand and are not failures; the named stop is `memory-reserve`.
+    uint64_t refused_by_memory_gate = 0;
     PreloadStopReason preload_stop = PreloadStopReason::kNone;
 };
 
@@ -964,11 +1067,17 @@ struct WarmupReport {
 // and the report says what happened. `compile` is nil in a dry run, where the
 // report is the plan alone. With a non-null `ceiling`, each entry is admitted
 // against it first; the first refusal stops the preload and the remaining
-// entries count as deferred to on-demand loading.
+// entries count as deferred to on-demand loading. Issue #932: with a non-null
+// `frame_gate` whose memory gate is armed, each entry is admitted through the
+// gate's free-memory admission (`AdmitCompile`) before the ceiling charges it;
+// a refused entry is counted in `refused_by_memory_gate` and left for on-demand
+// loading, and the report's stop is `memory-reserve` when the ceiling stopped
+// nothing. With the gate off this is the call it was.
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
-                               WarmStartPreloadCeiling* ceiling = nullptr);
+                               WarmStartPreloadCeiling* ceiling = nullptr,
+                               PipelineFrameGate* frame_gate = nullptr);
 
 // ---------------------------------------------------------------------------
 // Issue #576: the in-run preload of recorded pipeline states at device creation
@@ -1018,6 +1127,9 @@ struct PipelinePreloadStats {
     uint64_t refused = 0;
     uint64_t cancelled = 0;
     uint64_t admitted_bytes = 0;
+    // Issue #932: states the plan refused because the compile gate's
+    // free-memory admission refused their compile size; included in `refused`.
+    uint64_t refused_by_memory_gate = 0;
     PreloadStopReason stop = PreloadStopReason::kNone;
 };
 
@@ -1035,11 +1147,18 @@ struct PipelinePreloadPlan {
 // remaining state is admitted through `ceiling`, where the first refusal
 // defers that state and every later one to on-demand loading. No state is
 // skipped because another pool or another device already built it: every
-// device lifts into its own cache.
+// device lifts into its own cache. Issue #932: with a non-null `frame_gate`
+// whose memory gate is armed, each remaining state is first admitted through
+// the gate's free-memory admission (`AdmitCompile`) with its recorded
+// `shader_bytes`; a refused state is counted in `refused` and
+// `refused_by_memory_gate` and left for on-demand loading, and the plan's stop
+// is `memory-reserve` when the ceiling stopped nothing. With the gate off the
+// plan is the call it was.
 PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
                                         const PipelineWorkerPool& known_bad,
                                         WarmStartPreloadCeiling* ceiling,
-                                        const std::function<bool()>& cancelled = {});
+                                        const std::function<bool()>& cancelled = {},
+                                        PipelineFrameGate* frame_gate = nullptr);
 
 // One in-run preload: the plan, the submission of its admitted states to the
 // pool's workers, and the live counters. `Start` never waits for a worker, so
@@ -1063,7 +1182,8 @@ public:
         const std::function<Status(const PipelineBookEntry&)>& compile,
         WarmStartPreloadCeiling* ceiling = nullptr,
         const std::function<bool()>& cancelled = {},
-        uint32_t workers = kDefaultPipelineWorkers);
+        uint32_t workers = kDefaultPipelineWorkers,
+        PipelineFrameGate* frame_gate = nullptr);
 
     // Stops the plan at the next state it has not admitted yet; the plan is
     // built synchronously inside Start, so after Start returns this latches the
