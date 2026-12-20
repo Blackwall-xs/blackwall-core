@@ -35,7 +35,7 @@ constexpr RemovalReasonName kRemovalReasons[] = {
 const char* const kCommandKindNames[] = {
     "set-pipeline-state", "set-graphics-root-signature", "set-compute-root-signature",
     "draw-instanced",     "draw-indexed-instanced",       "dispatch",
-    "execute-indirect",   "submit",
+    "execute-indirect",   "submit",                       "create-command-allocator-refused",
 };
 
 std::string Hex32(uint32_t value) {
@@ -94,10 +94,18 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
         << " (last at sequence " << diagnostics.LastSubmitSequence << ")\n";
     out << "  breadcrumbs recorded: " << diagnostics.BreadcrumbsRecorded << ", held in the ring: "
         << diagnostics.BreadcrumbRingCount << "\n";
-    out << "  last command: " << CommandKindName(diagnostics.LastCommandKind) << " at sequence "
-        << diagnostics.LastCommandSequence << ", list " << diagnostics.LastCommandListId
-        << ", pso " << Hex64(diagnostics.LastPipelineStateHandle) << ", root signature "
-        << Hex64(diagnostics.LastRootSignatureHandle) << "\n";
+    if (diagnostics.LastCommandKind == D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED) {
+        // Issue #846: a refused allocator creation recorded in the ring carries
+        // the host failure code in its reserved word.
+        out << "  last command: " << CommandKindName(diagnostics.LastCommandKind)
+            << " at sequence " << diagnostics.LastCommandSequence << ", code "
+            << Hex32(diagnostics.LastCommandReserved) << "\n";
+    } else {
+        out << "  last command: " << CommandKindName(diagnostics.LastCommandKind) << " at sequence "
+            << diagnostics.LastCommandSequence << ", list " << diagnostics.LastCommandListId
+            << ", pso " << Hex64(diagnostics.LastPipelineStateHandle) << ", root signature "
+            << Hex64(diagnostics.LastRootSignatureHandle) << "\n";
+    }
     const uint32_t count =
         breadcrumbs == nullptr
             ? 0u
@@ -107,6 +115,14 @@ std::string FormatTdrSnapshot(const D3D12XBOX_TDR_DIAGNOSTICS& diagnostics,
     out << "  ring (" << count << " of " << diagnostics.BreadcrumbRingCount << ", oldest first):\n";
     for (uint32_t i = 0; i < count; ++i) {
         const D3D12XBOX_COMMAND_BREADCRUMB& crumb = breadcrumbs[i];
+        if (crumb.Kind == D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED) {
+            // Issue #846: the command-allocator refusal's list type is the
+            // argument word and the host failure code is the reserved word.
+            out << "    [" << i << "] sequence " << crumb.Sequence << " "
+                << CommandKindName(crumb.Kind) << " list type " << crumb.ArgumentCount
+                << " code " << Hex32(crumb.Reserved) << "\n";
+            continue;
+        }
         out << "    [" << i << "] sequence " << crumb.Sequence << " "
             << CommandKindName(crumb.Kind) << " list " << crumb.CommandListId << " pso "
             << Hex64(crumb.PipelineStateHandle) << " rootsig "

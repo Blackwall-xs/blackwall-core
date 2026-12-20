@@ -83,6 +83,8 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/gpu/vulkan_present.h"
 #include "blackwall/gpu/live_frame_capture.h"
+#include "blackwall/gpu/diagnostic_hud_feed.h"
+#include "blackwall/audio/av_sync_live.h"
 #include "blackwall/core/memory_hotspots.h"
 #include "blackwall/core/sharded_counter.h"
 #include "blackwall/kernel/xmem_mapping.h"
@@ -761,7 +763,7 @@ struct TdrTracker {
     // Appends a command to the ring, keeping the newest
     // `D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY` entries.
     void Record(uint32_t kind, uint32_t command_list_id, uint64_t pso, uint64_t root_sig,
-                uint32_t argument_count) {
+                uint32_t argument_count, uint32_t reserved = 0) {
         std::lock_guard<std::mutex> lock(mutex);
         CommandBreadcrumbRecord& slot = ring[ring_write];
         slot.sequence = next_sequence++;
@@ -770,9 +772,18 @@ struct TdrTracker {
         slot.pipeline_state_handle = pso;
         slot.root_signature_handle = root_sig;
         slot.argument_count = argument_count;
-        slot.reserved = 0;
+        slot.reserved = reserved;
         ring_write = (ring_write + 1) % ring.size();
         ++recorded;
+    }
+
+    // Issue #846: appends a host command-allocator refusal to the same ring a
+    // command takes. The list type the title asked for rides the argument-count
+    // word and the HRESULT the host answered rides the reserved word, so both
+    // the breadcrumb export and the formatted block carry the code.
+    void RecordAllocatorRefusal(uint32_t list_type, int32_t failure_code) {
+        Record(D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED, 0, 0, 0, list_type,
+               static_cast<uint32_t>(failure_code));
     }
 
     // A submission is the point after which the ring is what a removed device was
@@ -1828,6 +1839,10 @@ void PresentPacingPresentBegin() {
     state.slot_open = true;
 }
 
+// Issue #625: the diagnostic HUD feed at frame end, defined below where the
+// shim's counters are in scope.
+void NoteDiagnosticHudFrame();
+
 // Closes the frame's slot and records the frame against it.
 void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     // Issue #617: the present path feeds the shared frame-stall counter. With
@@ -1842,6 +1857,9 @@ void PresentPacingEndFrame(bool presented, bool timed_out = false) {
     if (!state.slot_open) return;
     state.pacer.EndFrame(presented, timed_out);
     state.slot_open = false;
+    // Issue #625: the diagnostic HUD is fed at frame end from the counters the
+    // shim already keeps. With BLACKWALL_HUD unset this is one cached branch.
+    if (presented) NoteDiagnosticHudFrame();
 }
 
 // ---------------------------------------------------------------------------
@@ -12450,6 +12468,15 @@ std::atomic<uint64_t> g_flushed_epoch{~0ull};
 std::atomic<uint64_t> g_address_srv_created{0};
 std::atomic<uint64_t> g_address_srv_unbacked{0};
 std::atomic<uint64_t> g_address_srv_bad_handle{0};
+// Issue #846: the title-facing command-allocator creation outcomes, cumulative
+// since process start: allocators the host made, inert allocators handed to a
+// device with no host adapter (the null-device case), and creations a present
+// host device refused. The last two are printed on the [STATS] line as
+// cmdalloc_null_device= and cmdalloc_host_refused=.
+std::atomic<uint64_t> g_command_allocator_created{0};
+std::atomic<uint64_t> g_command_allocator_null_device{0};
+std::atomic<uint64_t> g_command_allocator_host_refused{0};
+std::atomic<int32_t> g_command_allocator_last_refusal{0};
 // Issue #831: the pipeline-cache records whose fixed-function block decoded at
 // least one host-valid field, and the ones that kept the documented defaults
 // (no block, a refused block, or a block stating no field), plus the field
@@ -12628,6 +12655,14 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(deferred.max_queue_depth));
         }
 #endif
+        // Issue #846: the two command-allocator outcome counts, always present
+        // so a stats run states both the null-device fallback and the host
+        // refusal paths even when neither happened.
+        char command_allocator_fields[96] = {};
+        FormatCommandAllocatorStatsFields(
+            command_allocator_fields, sizeof(command_allocator_fields),
+            g_command_allocator_null_device.load(std::memory_order_relaxed),
+            g_command_allocator_host_refused.load(std::memory_order_relaxed));
         // Issue #830: the host exceptions contained at the guest-call boundary,
         // also present when the count is still zero, so a stats run always says
         // whether the boundary held.
@@ -12680,7 +12715,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -12698,9 +12733,10 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(srv_addr_bad_handle),
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
-                     host_exception_fields, stall_fields, mip_residency_fields,
-                     residency_policy_fields, shadow_slab_fields, deferred_cmd_fields,
-                     spill_guard_fields, hazard_gate_fields, sampler_slot_fields,
+                     command_allocator_fields, host_exception_fields, stall_fields,
+                     mip_residency_fields, residency_policy_fields, shadow_slab_fields,
+                     deferred_cmd_fields, spill_guard_fields, hazard_gate_fields,
+                     sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -12733,6 +12769,65 @@ void MaybePrintStats(uint64_t frame) {
     last_elided = g_writeback_elided.load();
     last_diff = g_gpu_diff_passes.load();
     last_dedup_hits = g_mip_dedup_hits.load();
+}
+
+// ---------------------------------------------------------------------------
+// Issue #625: the diagnostic HUD feed at frame end.
+//
+// The present path notes one presented frame here while BLACKWALL_HUD arms the
+// HUD; with the switch unset NoteDiagnosticHudFrame returns after one cached
+// branch and samples nothing. While armed it samples the counters the shim
+// already keeps (draws from the draw counters, PSO states created and refused
+// from the process-wide counters the pipeline-state creation boundaries move,
+// unsupported opcode translations from the shader counters, the tracked GPU
+// bytes and local budget from memory_telemetry.h, and the audio buffer health
+// from the live sync page) and the frame period is the interval between two
+// presented frames. The work runs inside the feed, which times itself in its
+// microsecond counters.
+// ---------------------------------------------------------------------------
+std::atomic<uint64_t> g_hud_pso_created{0};
+std::atomic<uint64_t> g_hud_pso_refused{0};
+std::atomic<uint64_t> g_hud_vram_budget_bytes{0};
+
+// One pipeline-state creation outcome at the handle or guest COM boundary: a
+// created state counts in the HUD's created counter, a refusal in its refused
+// counter.
+void NoteHudPsoOutcome(bool created) {
+    if (created) {
+        g_hud_pso_created.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        g_hud_pso_refused.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void NoteDiagnosticHudFrame() {
+    blackwall::gpu::DiagnosticHudFeed& feed = blackwall::gpu::DiagnosticHudFeed::Process();
+    if (!feed.armed()) return;
+    static std::atomic<uint64_t> last_ns{0};
+    const uint64_t now_ns = SteadyNowNs();
+    const uint64_t previous_ns = last_ns.exchange(now_ns, std::memory_order_relaxed);
+    const uint64_t period_us =
+        (previous_ns != 0 && now_ns > previous_ns) ? (now_ns - previous_ns) / 1000ull : 0ull;
+    blackwall::gpu::DiagnosticHudFrameCounters counters;
+    counters.draws = g_draw_instanced_count.load(std::memory_order_relaxed) +
+                     g_draw_indexed_count.load(std::memory_order_relaxed);
+    counters.pso_created = g_hud_pso_created.load(std::memory_order_relaxed);
+    counters.pso_refused = g_hud_pso_refused.load(std::memory_order_relaxed);
+    const blackwall::ShaderUnsupportedOpcodeCounters unsupported =
+        blackwall::GetShaderUnsupportedOpcodeCounters();
+    counters.shader_fallbacks = unsupported.diagnosed;
+    counters.unsupported_opcodes = unsupported.diagnosed + unsupported.refused;
+    const blackwall::MemoryTelemetry memory = blackwall::SampleMemoryTelemetry();
+    counters.vram_used_bytes = memory.tracked_gpu_bytes;
+    counters.vram_budget_bytes = g_hud_vram_budget_bytes.load(std::memory_order_relaxed);
+    if (counters.vram_budget_bytes != 0) {
+        const uint64_t percent =
+            (counters.vram_used_bytes * 100ull) / counters.vram_budget_bytes;
+        counters.vram_pressure_percent =
+            static_cast<uint32_t>(percent > 100ull ? 100ull : percent);
+    }
+    counters.audio_buffer_health_percent = blackwall::audio::LiveAudioBufferHealthPercent();
+    feed.NoteFrame(period_us, counters);
 }
 
 #if defined(_WIN32)
@@ -19260,38 +19355,74 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommandAllocator(
         type != D3D12_COMMAND_LIST_TYPE_COPY) {
         type = D3D12_COMMAND_LIST_TYPE_DIRECT;
     }
-    ID3D12CommandAllocator* pc_alloc = nullptr;
-    HRESULT hr = E_FAIL;
-    if (obj->pc_device) {
-        hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
+    if (obj->pc_device == nullptr) {
+        // Issue #846: this proxy carries no host device at all (the null-device
+        // case). A synthetic device that was never bound to an adapter still has
+        // to answer its title, so it keeps the inert proxy allocator and success.
+        // The failure stays in the trace instead of faulting on a null vtable;
+        // the stub answers S_OK-shaped calls and refuses the rest. This path is
+        // counted apart from a host refusal and is unchanged from before.
+        auto* stub = new XboxD3D12CommandAllocatorProxy();
+        stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
+        stub->pc_alloc = nullptr;
+        *out = stub;
+        g_command_allocator_null_device.fetch_add(1, std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] CreateCommandAllocator FALLBACK stub (hr=0x%08x, pc_device=%p)\n",
+                     static_cast<unsigned>(E_FAIL), static_cast<void*>(nullptr));
+        std::fflush(stderr);
+        return 0;
     }
+    ID3D12CommandAllocator* pc_alloc = nullptr;
+    const HRESULT hr = obj->pc_device->CreateCommandAllocator(type, IID_PPV_ARGS(&pc_alloc));
     if (TraceEnabled()) {
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateCommandAllocator(type="
                   << static_cast<uint32_t>(type_raw) << ") -> 0x"
                   << std::hex << static_cast<uint32_t>(hr) << ", pc_alloc=" << pc_alloc;
-        if (obj->pc_device && FAILED(hr)) {
+        if (FAILED(hr)) {
             std::cerr << ", removed_reason=0x"
                       << static_cast<uint32_t>(obj->pc_device->GetDeviceRemovedReason());
         }
         std::cerr << std::dec << "\n";
     }
     if (FAILED(hr) || !pc_alloc) {
-        // The host refused the allocator (device-removed or an unsupported list
-        // type), or this proxy carries no host device at all - the null-device
-        // case leaves `hr` at E_FAIL on purpose, because a synthetic device that
-        // was never bound to an adapter still has to answer its title. Either
-        // way the title gets an inert proxy allocator, so initialization runs on
-        // and the failure stays in the trace instead of faulting on a null
-        // vtable. The stub answers S_OK-shaped calls and refuses the rest.
-        auto* stub = new XboxD3D12CommandAllocatorProxy();
-        stub->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
-        stub->pc_alloc = nullptr;
-        *out = stub;
-        std::fprintf(stderr, "[Blackwall][d3d12_xs] CreateCommandAllocator FALLBACK stub (hr=0x%08x, pc_device=%p)\n",
-                     static_cast<unsigned>(hr), obj->pc_device ? (void*)obj->pc_device : nullptr);
+        // Issue #846: a host device is present and refused the allocator
+        // (device removed, or a list type it will not create). The title gets
+        // the host failure code with a null out pointer, so the device-removed
+        // reason reaches it instead of a success that hides the refusal. The
+        // failure is recorded with its code on the device's removal-diagnostic
+        // ring (the handle-based device's tracker when this proxy fronts one,
+        // which is the one the TDR diagnostics export reads), in the shim result
+        // ring, and on the run evidence device-lost flag when it names a loss.
+        const HRESULT refusal = FAILED(hr) ? hr : E_FAIL;
+        const uint32_t refusal_code = static_cast<uint32_t>(refusal);
+        g_command_allocator_host_refused.fetch_add(1, std::memory_order_relaxed);
+        g_command_allocator_last_refusal.store(static_cast<int32_t>(refusal),
+                                               std::memory_order_relaxed);
+        TdrTracker* tracker = &obj->tdr;
+        if (obj->owner_device_handle != 0) {
+            if (TdrTracker* owner = TdrOfDeviceHandle(obj->owner_device_handle)) {
+                tracker = owner;
+            }
+        }
+        tracker->RecordAllocatorRefusal(static_cast<uint32_t>(type), static_cast<int32_t>(refusal));
+        if (blackwall::runtime::BootCodeNamesDeviceLost(refusal_code)) {
+            tracker->MarkRemoved(static_cast<int32_t>(refusal));
+            char fault_line[96];
+            std::snprintf(fault_line, sizeof(fault_line),
+                          "device lost: CreateCommandAllocator returned 0x%08X",
+                          static_cast<unsigned>(refusal_code));
+            blackwall::NoteRunEvidenceDeviceLost(fault_line);
+        }
+        blackwall::AvTraceRecord("CreateCommandAllocator", "host refused",
+                                 static_cast<uint64_t>(refusal_code));
+        std::fprintf(stderr,
+                     "[Blackwall][d3d12_xs] CreateCommandAllocator REFUSED (hr=0x%08x, type=%u)\n",
+                     static_cast<unsigned>(refusal_code), static_cast<unsigned>(type_raw));
         std::fflush(stderr);
-        return 0;
+        return static_cast<intptr_t>(refusal);
     }
+    g_command_allocator_created.fetch_add(1, std::memory_order_relaxed);
     auto* proxy = new XboxD3D12CommandAllocatorProxy();
     proxy->lpVtbl = kXboxCommandAllocatorProxyVtbl.data();
     proxy->pc_alloc = pc_alloc;
@@ -20028,7 +20159,10 @@ intptr_t CreateGraphicsPipelineStateBody(
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
     return RunShimGuestCallBoundary("CreateGraphicsPipelineState", [&]() -> intptr_t {
-        return CreateGraphicsPipelineStateBody(self, pDesc, riid, ppPso);
+        const intptr_t result = CreateGraphicsPipelineStateBody(self, pDesc, riid, ppPso);
+        // Issue #625: the HUD counts every creation and refusal at the boundary.
+        NoteHudPsoOutcome(result == 0);
+        return result;
     });
 }
 
@@ -20537,7 +20671,9 @@ intptr_t CreateComputePipelineStateBody(
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
     return RunShimGuestCallBoundary("CreateComputePipelineState", [&]() -> intptr_t {
-        return CreateComputePipelineStateBody(self, pDesc, riid, ppPso);
+        const intptr_t result = CreateComputePipelineStateBody(self, pDesc, riid, ppPso);
+        NoteHudPsoOutcome(result == 0);
+        return result;
     });
 }
 
@@ -26058,10 +26194,14 @@ int32_t BLACKWALL_GDK_CALLBACK D3D12XboxCreateDevice(
             // band reflects it (no-op while the evidence writer is off).
             blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
                 static_cast<uint64_t>(chosen.DedicatedVideoMemory));
+            // Issue #625: the local VRAM budget the diagnostic HUD reports.
+            g_hud_vram_budget_bytes.store(static_cast<uint64_t>(chosen.DedicatedVideoMemory),
+                                          std::memory_order_relaxed);
         } else {
             std::fprintf(stderr, "[Blackwall][d3d12] Adapter: none\n");
             std::fflush(stderr);
             blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(0u);
+            g_hud_vram_budget_bytes.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -26614,6 +26754,22 @@ int32_t D3D12XboxCreateSyntheticDevice(const D3D12XBOX_CREATE_DEVICE_PARAMETERS*
     // no-op while the evidence writer is off.
     blackwall::PublishRunEvidenceDedicatedVideoMemoryBytes(
         state->backend ? state->backend->AdapterInfo().dedicated_video_memory : 0u);
+    // Issue #625: the local VRAM budget the diagnostic HUD reports, from DXGI's
+    // local segment budget where the host answers one and the adapter's
+    // dedicated memory otherwise.
+    {
+        uint64_t hud_budget = 0;
+#if defined(_WIN32)
+        if (state->backend && state->backend->NativeDevice()) {
+            hud_budget = QueryShadowBudgetBytes(
+                static_cast<ID3D12Device*>(state->backend->NativeDevice()));
+        }
+#endif
+        if (hud_budget == 0 && state->backend) {
+            hud_budget = state->backend->AdapterInfo().dedicated_video_memory;
+        }
+        g_hud_vram_budget_bytes.store(hud_budget, std::memory_order_relaxed);
+    }
     // Issue #531: the same early view-heap probe the COM device path takes, so
     // the effective limit is recorded and logged before the first translation.
     (void)blackwall::gpu::ProbedDescriptorViewHeapLimit();
@@ -27181,6 +27337,49 @@ void BlackwallResetFrameCapForTest(void) {
     g_frame_cap_stops.store(0, std::memory_order_relaxed);
     g_frame_cap_stop_requested.store(false, std::memory_order_release);
     g_frame_cap_guest_thread.store(0, std::memory_order_release);
+}
+
+// Issue #625: the in-process synchronisation point of the diagnostic HUD. A
+// test reads the HUD state for a given frame here after its present returns.
+int32_t BlackwallGetDiagnosticHudStats(D3D12XBOX_DIAGNOSTIC_HUD_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    const blackwall::gpu::DiagnosticHudSnapshot snapshot =
+        blackwall::gpu::DiagnosticHudFeed::Process().Snapshot();
+    out_stats->Armed = snapshot.armed ? 1u : 0u;
+    out_stats->EveryFrames = snapshot.every_frames;
+    out_stats->FramesSeen = snapshot.frames_seen;
+    out_stats->FramesLogged = snapshot.frames_logged;
+    out_stats->ImagesWritten = snapshot.images_written;
+    out_stats->LastFrameIndex = snapshot.last_frame_index;
+    out_stats->LastLineCount = static_cast<uint32_t>(snapshot.last_lines.size());
+    out_stats->LastCostUs = snapshot.last_cost_us;
+    out_stats->MaxCostUs = snapshot.max_cost_us;
+    out_stats->TotalCostUs = snapshot.total_cost_us;
+    out_stats->LastPsoCreated = snapshot.last_pso_created;
+    out_stats->LastPsoRefused = snapshot.last_pso_refused;
+    return 0;
+}
+
+int32_t BlackwallGetDiagnosticHudLines(char* buffer, uint32_t capacity) {
+    if (buffer == nullptr || capacity == 0) return -1;
+    buffer[0] = '\0';
+    const blackwall::gpu::DiagnosticHudSnapshot snapshot =
+        blackwall::gpu::DiagnosticHudFeed::Process().Snapshot();
+    uint32_t written = 0;
+    for (size_t i = 0; i < snapshot.last_lines.size(); ++i) {
+        if (i != 0 && written + 1 < capacity) buffer[written++] = '\n';
+        for (char c : snapshot.last_lines[i]) {
+            if (written + 1 >= capacity) break;
+            buffer[written++] = c;
+        }
+    }
+    buffer[written] = '\0';
+    return static_cast<int32_t>(written);
+}
+
+void BlackwallResetDiagnosticHudForTest(void) {
+    blackwall::gpu::DiagnosticHudFeed::Process().ResetForTest();
 }
 
 int32_t D3D12XboxGetFrameStatisticsX(uint64_t device_handle,
@@ -29669,6 +29868,28 @@ int32_t D3D12XboxCreateGuestDevice(uint64_t device_handle, void** out_guest_devi
 #endif
 }
 
+int32_t D3D12XboxCreateNullHostGuestDevice(void** out_guest_device) {
+    if (!out_guest_device) {
+        return -1;
+    }
+    *out_guest_device = nullptr;
+#if defined(_WIN32)
+    // Issue #846: a title-facing device proxy that carries no host adapter, so a
+    // harness can drive the null-device command-allocator fallback. Only the
+    // proxy object and its vtable are set up; no host device exists behind it.
+    auto* proxy = new XboxD3D12DeviceProxy();
+    proxy->lpVtbl = kXboxDeviceProxyVtbl.data();
+    proxy->sdk_version = 0x20004u;
+    proxy->pc_device = nullptr;
+    proxy->pc_adapter = nullptr;
+    proxy->owner_device_handle = 0;
+    *out_guest_device = proxy;
+    return 0;
+#else
+    return -3;
+#endif
+}
+
 int32_t D3D12XboxGetGuestDescriptorHeapMirrorStats(
     void* guest_heap,
     D3D12XBOX_DESCRIPTOR_MIRROR_STATS* out_stats) {
@@ -30523,7 +30744,7 @@ int32_t D3D12XboxWriteConsoleSampler(
 #endif
 }
 
-int32_t D3D12XboxCreateGraphicsPipelineState(
+static int32_t CreateGraphicsPipelineStateHandleBody(
     uint64_t device_handle,
     const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
@@ -30861,7 +31082,17 @@ int32_t D3D12XboxCreateGraphicsPipelineState(
     return 0;
 }
 
-int32_t D3D12XboxCreateComputePipelineState(
+int32_t D3D12XboxCreateGraphicsPipelineState(
+    uint64_t device_handle,
+    const D3D12XBOX_GRAPHICS_PSO_DESC* desc,
+    uint64_t* out_pso_handle) {
+    const int32_t result =
+        CreateGraphicsPipelineStateHandleBody(device_handle, desc, out_pso_handle);
+    NoteHudPsoOutcome(result == 0);
+    return result;
+}
+
+static int32_t CreateComputePipelineStateHandleBody(
     uint64_t device_handle,
     const D3D12XBOX_COMPUTE_PSO_DESC* desc,
     uint64_t* out_pso_handle) {
@@ -31064,6 +31295,16 @@ int32_t D3D12XboxCreateComputePipelineState(
     dev.psos[handle] = std::move(entry);
     *out_pso_handle = handle;
     return 0;
+}
+
+int32_t D3D12XboxCreateComputePipelineState(
+    uint64_t device_handle,
+    const D3D12XBOX_COMPUTE_PSO_DESC* desc,
+    uint64_t* out_pso_handle) {
+    const int32_t result =
+        CreateComputePipelineStateHandleBody(device_handle, desc, out_pso_handle);
+    NoteHudPsoOutcome(result == 0);
+    return result;
 }
 
 int32_t D3D12XboxDestroyPipelineState(uint64_t device_handle, uint64_t pso_handle) {
@@ -32591,6 +32832,27 @@ int32_t D3D12XboxResetSharedHandleStats(void) {
     return 0;
 }
 
+// Issue #846: the command-allocator creation counters, cumulative since process
+// start and shared by every device proxy this shim makes.
+int32_t D3D12XboxGetCommandAllocatorStats(D3D12XBOX_COMMAND_ALLOCATOR_STATS* out_stats) {
+    if (!out_stats) return -1;
+    *out_stats = D3D12XBOX_COMMAND_ALLOCATOR_STATS{};
+    out_stats->Created = g_command_allocator_created.load(std::memory_order_relaxed);
+    out_stats->NullDeviceFallbacks =
+        g_command_allocator_null_device.load(std::memory_order_relaxed);
+    out_stats->HostRefusals = g_command_allocator_host_refused.load(std::memory_order_relaxed);
+    out_stats->LastRefusalCode = g_command_allocator_last_refusal.load(std::memory_order_relaxed);
+    return 0;
+}
+
+int32_t D3D12XboxResetCommandAllocatorStats(void) {
+    g_command_allocator_created.store(0, std::memory_order_relaxed);
+    g_command_allocator_null_device.store(0, std::memory_order_relaxed);
+    g_command_allocator_host_refused.store(0, std::memory_order_relaxed);
+    g_command_allocator_last_refusal.store(0, std::memory_order_relaxed);
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Stage CORE-E3: the vtable slot telemetry and the TDR diagnostics exports
 // ---------------------------------------------------------------------------
@@ -32662,6 +32924,9 @@ void FillTdrCounters(TdrTracker& tdr, D3D12XBOX_TDR_DIAGNOSTICS* out) {
         out->LastCommandListId = record.command_list_id;
         out->LastPipelineStateHandle = record.pipeline_state_handle;
         out->LastRootSignatureHandle = record.root_signature_handle;
+        // Issue #846: the reserved word of the newest entry, which holds the
+        // host failure code when that entry is a refused allocator creation.
+        out->LastCommandReserved = record.reserved;
     }
 }
 

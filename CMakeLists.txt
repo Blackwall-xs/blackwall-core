@@ -236,6 +236,7 @@ add_library(blackwall_core STATIC
     src/runtime/save_journal.cpp
     src/seh_call.cpp
     src/gpu/diagnostic_hud.cpp
+    src/gpu/diagnostic_hud_feed.cpp
     src/runtime/preflight_doctor.cpp
     src/runtime/settings_catalog.cpp
     src/runtime/memory_telemetry.cpp
@@ -1994,6 +1995,11 @@ blackwall_enable_warnings(test_frame_capture)
 # guest COM path on WARP and replays the capture against a reference frame.
 blackwall_add_test(test_live_frame_capture tests/test_live_frame_capture.cpp)
 target_link_libraries(test_live_frame_capture PRIVATE d3d12_xs)
+# Issue #625: the diagnostic HUD feed of the D3D12.X present path. The switch,
+# cadence and coverage image cases need no device; the shim half presents three
+# frames on a WARP synthetic device and reads the HUD state and stderr.
+blackwall_add_test(test_diagnostic_hud_feed tests/test_diagnostic_hud_feed.cpp)
+target_link_libraries(test_diagnostic_hud_feed PRIVATE d3d12_xs)
 # Issue #854: the synthetic golden frame corpus. Renders one clear and textured
 # raster scene and one compute readback scene on the default software-raster
 # (WARP) adapter, compares each against the committed manifest and PPM
