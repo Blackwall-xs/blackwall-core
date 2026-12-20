@@ -1912,6 +1912,13 @@ blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_add_test(test_i753_pipeline_faulted_list tests/test_i753_pipeline_faulted_list.cpp)
 blackwall_enable_warnings(test_i753_pipeline_faulted_list)
 set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cpu")
+# Issue #593: the per-frame compile wait budget and the free-memory gate for
+# large compiles - the switch parsers, the pure memory gate, a budget expiry
+# that defers a still-compiling state with the key's wait kept for the next
+# frame, the deferral order, and the disabled default over a fake blocking sink.
+blackwall_add_test(test_i593_pipeline_frame_gate tests/test_i593_pipeline_frame_gate.cpp)
+blackwall_enable_warnings(test_i593_pipeline_frame_gate)
+set_tests_properties(test_i593_pipeline_frame_gate PROPERTIES LABELS "win32;cpu")
 # Issue #576: the recorded pipeline book is preloaded at device creation and the
 # synthetic frame on WARP reuses the preloaded state with no duplicate lift and
 # no second driver compile.

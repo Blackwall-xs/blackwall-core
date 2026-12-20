@@ -4575,6 +4575,54 @@ blackwall::gpu::PipelineWorkerPool& ShimPipelinePool() {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #593: the per-frame compile wait budget and the free-memory gate
+// ---------------------------------------------------------------------------
+//
+// The switches are class B and off by default: unset, empty, zero or an
+// unparsable value leaves both limits at zero, the gate answers as if it were
+// absent, and every wait and compile is the call it was. A presented frame or a
+// headless frame boundary starts a new frame in the gate, which refreshes the
+// wait budget and clears the deferral list.
+
+blackwall::gpu::PipelineFrameGate& ShimPipelineFrameGate() {
+    static blackwall::gpu::PipelineFrameGate gate([]() {
+        blackwall::gpu::PipelineFrameGateLimits limits;
+        const std::string budget_name(blackwall::gpu::kPipelineFrameBudgetEnvVar);
+        const std::string reserve_name(blackwall::gpu::kPipelineMemoryReserveEnvVar);
+        const std::string large_name(blackwall::gpu::kPipelineLargeCompileEnvVar);
+        limits.frame_budget_ms =
+            blackwall::gpu::PipelineFrameBudgetMsFromValue(std::getenv(budget_name.c_str()));
+        limits.memory_reserve_bytes =
+            static_cast<uint64_t>(blackwall::gpu::PipelineMemoryReserveMbFromValue(
+                std::getenv(reserve_name.c_str()))) *
+            1024ull * 1024ull;
+        limits.large_compile_bytes = blackwall::gpu::PipelineLargeCompileBytesFromValue(
+            std::getenv(large_name.c_str()));
+        return limits;
+    }());
+    return gate;
+}
+
+// One capped line per gate event (16 of them per run), naming the state, the
+// compile's size, the free and reserve figures and the gate's own reason.
+void LogPipelineGateEvent(const char* event, uint64_t state, uint64_t compile_bytes,
+                          blackwall::gpu::CompileGateReason reason, uint64_t free_bytes,
+                          uint64_t reserve_bytes) {
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) >= 16) return;
+    char hex[24] = {};
+    std::snprintf(hex, sizeof(hex), "%016llx", static_cast<unsigned long long>(state));
+    std::fprintf(stderr,
+                 "[Blackwall][pipeline] compile_gate event=%s state=%s bytes=%llu free_mb=%llu "
+                 "reserve_mb=%llu reason=%s\n",
+                 event, hex, static_cast<unsigned long long>(compile_bytes),
+                 static_cast<unsigned long long>(free_bytes / (1024ull * 1024ull)),
+                 static_cast<unsigned long long>(reserve_bytes / (1024ull * 1024ull)),
+                 blackwall::gpu::CompileGateReasonName(reason));
+    std::fflush(stderr);
+}
+
+// ---------------------------------------------------------------------------
 // Issue #616: the bounded compile dispatcher
 // ---------------------------------------------------------------------------
 //
@@ -5680,6 +5728,23 @@ HRESULT CompileGraphicsPipelineWithPool(
     const blackwall::gpu::PipelineDeviceLostQuery device_gone = [native_dev]() -> bool {
         return native_dev == nullptr || native_dev->GetDeviceRemovedReason() != S_OK;
     };
+    // Issue #593: the free-memory gate for large compiles, armed only when the
+    // reserve switch names a reserve. A compile at or above the size class while
+    // free memory is below the reserve is refused before anything is queued,
+    // counted on the gate and named on one capped line. With the switch off the
+    // gate is never asked and nothing is logged.
+    blackwall::gpu::PipelineFrameGate& frame_gate = ShimPipelineFrameGate();
+    if (frame_gate.memory_gate_armed()) {
+        const uint64_t compile_bytes = GraphicsShaderBytecodeBytes(desc);
+        const uint64_t free_bytes = blackwall::gpu::QueryHostPipelineFreeMemoryBytes();
+        const blackwall::gpu::CompileGateReason reason =
+            frame_gate.AdmitCompileWithFreeMemory(compile_bytes, free_bytes);
+        if (reason != blackwall::gpu::CompileGateReason::kNone) {
+            LogPipelineGateEvent("refused", key, compile_bytes, reason, free_bytes,
+                                 frame_gate.memory_reserve_bytes());
+            return E_OUTOFMEMORY;
+        }
+    }
     const auto background_compile =
         [native_dev, deferred, root_ref, key]() -> blackwall::Status {
         ID3D12PipelineState* built = nullptr;
@@ -5708,9 +5773,11 @@ HRESULT CompileGraphicsPipelineWithPool(
     }
     // Issue #839: the same device-removal query wakes this wait as soon as the
     // device is gone, instead of holding the title's thread out to the pool's
-    // wait bound before it compiles the state on a dead device.
+    // wait bound before it compiles the state on a dead device. Issue #593: the
+    // wait is also bounded by the frame's remaining compile wait budget; with
+    // the budget switch off it is the Await it was.
     const blackwall::gpu::PipelineAwaitResult awaited =
-        ShimPipelinePool().Await(key, device_gone);
+        ShimPipelinePool().AwaitInFrame(key, frame_gate, device_gone);
     {
         std::lock_guard<std::mutex> lock(deferred->mutex);
         // A ready answer only belongs to this call when this call's compile is
@@ -5740,6 +5807,16 @@ HRESULT CompileGraphicsPipelineWithPool(
         // no reason, rather than compiling the state on a removed device.
         const HRESULT reason = native_dev->GetDeviceRemovedReason();
         return reason != S_OK ? reason : static_cast<HRESULT>(0x887A0005u);
+    }
+    if (awaited.outcome == blackwall::gpu::PipelineWait::kDeferred) {
+        // Issue #593: the frame's wait budget is spent and the compile is still
+        // running on its worker. The state is deferred to a later frame: the
+        // wait is not paid now, the worker finishes the compile in the
+        // background, and the title is answered the pending code so it can ask
+        // again next frame instead of the frame stalling here.
+        LogPipelineGateEvent("deferred", key, 0, blackwall::gpu::CompileGateReason::kWaitBudget,
+                             0, 0);
+        return E_PENDING;
     }
     // The wait did not cover the compile: build it here rather than wait again, and
     // under the same guard the worker's own compile took.
@@ -12700,6 +12777,24 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(mip_residency.oom_refusals));
         }
 #endif
+        // Issue #593: the per-frame compile wait budget and free-memory gate
+        // counters, printed only while one of the gate's switches is armed, so
+        // the line with them off is the one it was.
+        char frame_gate_fields[256] = {};
+        {
+            const blackwall::gpu::PipelineFrameGate& frame_gate = ShimPipelineFrameGate();
+            if (frame_gate.wait_budget_armed() || frame_gate.memory_gate_armed()) {
+                const blackwall::gpu::PipelineFrameGateStats gate_stats = frame_gate.Stats();
+                std::snprintf(frame_gate_fields, sizeof(frame_gate_fields),
+                              "pipegate_waits=%llu pipegate_wait_us=%llu pipegate_deferred=%llu "
+                              "pipegate_checks=%llu pipegate_refused=%llu ",
+                              static_cast<unsigned long long>(gate_stats.waits),
+                              static_cast<unsigned long long>(gate_stats.wait_micros),
+                              static_cast<unsigned long long>(gate_stats.deferrals),
+                              static_cast<unsigned long long>(gate_stats.gate_checks),
+                              static_cast<unsigned long long>(gate_stats.gate_refusals));
+            }
+        }
         // Issue #578: the residency priority policy counters, printed only while
         // BLACKWALL_RESIDENCY_PRIORITY_POLICY arms the policy, so the line with
         // the switch off is the one it was.
@@ -12844,7 +12939,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -12863,9 +12958,9 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      command_allocator_fields, host_exception_fields, stall_fields,
-                     mip_residency_fields, residency_policy_fields, shadow_slab_fields,
-                     deferred_cmd_fields, spill_guard_fields, deferred_release_fields,
-                     hazard_gate_fields, sampler_slot_fields,
+                     frame_gate_fields, mip_residency_fields, residency_policy_fields,
+                     shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
+                     deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -17110,6 +17205,8 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
     static std::atomic<uint64_t> present_count{0};
     const uint64_t n = present_count.fetch_add(1, std::memory_order_relaxed) + 1;
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // Issue #593: a presented frame starts a new frame for the compile wait budget.
+    ShimPipelineFrameGate().BeginFrame();
     // F76: the frame's fault readback. The GPU side of a frame's translated
     // shaders has had its whole run by present, so the pages it faulted on are
     // known and the next frame's dispatches resolve them.
@@ -28477,6 +28574,9 @@ int32_t D3D12XboxGetHeapPlacementStats(D3D12XBOX_HEAP_PLACEMENT_STATS* out_stats
 int32_t D3D12XboxAdvanceFrameBoundary(void) {
 #if defined(_WIN32)
     g_frame_epoch.fetch_add(1, std::memory_order_relaxed);
+    // Issue #593: a headless frame boundary starts a new frame for the compile
+    // wait budget the same way a present does.
+    ShimPipelineFrameGate().BeginFrame();
     // i751: the shared build generation record ages every structure by one
     // frame, so the policy's hold window is measured in frames.
     blackwall::AdvanceRtBuildFrame();
