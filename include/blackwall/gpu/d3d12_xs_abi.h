@@ -524,6 +524,40 @@ BLACKWALL_D3D12_API void BlackwallResetFrameCapForTest(void);
 // after the shim module loads; zero means the thread is unknown.
 BLACKWALL_D3D12_API void BlackwallSetFrameCapGuestThread(uint32_t thread_id);
 
+// Issue #625: the diagnostic HUD the present path feeds at frame end behind the
+// class B switch BLACKWALL_HUD. Armed is 1 while the switch is armed and
+// EveryFrames the parsed cadence; FramesSeen counts presented frames offered to
+// the HUD, FramesLogged the frames whose lines went to stderr and ImagesWritten
+// the coverage images written to BLACKWALL_HUD_IMAGE. LastFrameIndex and
+// LastLineCount describe the last offered frame, LastPsoCreated and
+// LastPsoRefused the pipeline-state counters it carried, and LastCostUs,
+// MaxCostUs and TotalCostUs are the measured cost of the feed in microseconds.
+// A run with the switch unset keeps every counter at zero.
+typedef struct D3D12XBOX_DIAGNOSTIC_HUD_STATS {
+    uint32_t Armed;
+    uint32_t EveryFrames;
+    uint64_t FramesSeen;
+    uint64_t FramesLogged;
+    uint64_t ImagesWritten;
+    uint32_t LastFrameIndex;
+    uint32_t LastLineCount;
+    uint64_t LastCostUs;
+    uint64_t MaxCostUs;
+    uint64_t TotalCostUs;
+    uint32_t LastPsoCreated;
+    uint32_t LastPsoRefused;
+} D3D12XBOX_DIAGNOSTIC_HUD_STATS;
+BLACKWALL_D3D12_API int32_t BlackwallGetDiagnosticHudStats(
+    D3D12XBOX_DIAGNOSTIC_HUD_STATS* out_stats);
+// Copies the HUD lines of the last offered frame into `buffer`, one per line
+// separated by a newline and NUL-terminated: returns the bytes written, or -1
+// for a null buffer or zero capacity. A capacity too small truncates the text
+// and still NUL-terminates.
+BLACKWALL_D3D12_API int32_t BlackwallGetDiagnosticHudLines(char* buffer, uint32_t capacity);
+// Test-only: re-reads BLACKWALL_HUD and BLACKWALL_HUD_IMAGE and clears the
+// counters so a test can arm and disarm the HUD in one process.
+BLACKWALL_D3D12_API void BlackwallResetDiagnosticHudForTest(void);
+
 BLACKWALL_D3D12_API int32_t D3D12XboxSuspendX(
     uint64_t device_handle,
     uint32_t flags);

@@ -576,6 +576,20 @@ void NullOutputStep(AvSyncLiveRecorder& recorder, int64_t timestamp_us,
     recorder.RecordAudioPass(timestamp_us, requested_samples, produced_samples);
 }
 
+float LiveAudioBufferHealthPercent() {
+    SharedPage* page = SharedPageInstance();
+    while (page->lock.exchange(1, std::memory_order_acquire) != 0) YieldSpin();
+    const LiveAvSyncState& state = page->state;
+    float percent = 0.0f;
+    if (state.initialized != 0 && state.audio_callbacks > 0 && state.budgets.max_queue_samples > 0) {
+        const double share = static_cast<double>(state.queue_samples) * 100.0 /
+                             static_cast<double>(state.budgets.max_queue_samples);
+        percent = static_cast<float>(std::max(0.0, std::min(100.0, share)));
+    }
+    page->lock.store(0, std::memory_order_release);
+    return percent;
+}
+
 bool FinishAvSyncEvidenceFromEnvironment() {
     const char* path = std::getenv(kAvSyncEvidenceSwitchName);
     if (path == nullptr || path[0] == '\0') return false;
