@@ -195,8 +195,8 @@ std::string BootReportText(const std::string& exit_class, uint64_t frames_presen
 std::string AvSyncText(bool present) {
     return std::string("{\"schema\":\"") + kRunEvidenceAvSyncSchema +
            "\",\"present\":" + (present ? "true" : "false") +
-           ",\"within_budget\":true,\"frames_presented\":3700,\"underruns\":0,"
-           "\"overruns\":0,\"worst_drift_samples\":1}";
+           ",\"within_budget\":true,\"frames_presented\":3700,\"underrun_events\":0,"
+           "\"overrun_events\":0,\"failure_count\":0,\"worst_drift_samples\":1}";
 }
 
 std::string InputText(bool present) {

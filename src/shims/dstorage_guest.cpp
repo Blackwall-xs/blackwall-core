@@ -213,8 +213,7 @@ constexpr uint32_t kMaxSlots = 16;
 // Each interface's vtable shape in the declaration order the public dstorage_xs.h
 // gives: IUnknown's three slots, then the interface's own methods, then the ones
 // its X1 and X2 extensions add. These tables name a slot in the log and tell a
-// documented method this shim does not answer (the queue's EnqueueSetEvent and
-// Query1) apart from a slot past the documented interface.
+// documented method apart from a slot past the documented interface.
 const char* const kFactorySlotNames[] = {
     "QueryInterface", "AddRef", "Release",
     "CreateQueue",           // 3,  IDStorageFactoryX
@@ -447,7 +446,7 @@ void* const kFileVtbl[kMaxSlots] = {
 
 // ---- what a request asks the queue to do ------------------------------------
 
-enum class EntryKind { kRequest, kStatus, kSignal };
+enum class EntryKind { kRequest, kStatus, kSignal, kEvent };
 
 struct Entry {
     EntryKind kind = EntryKind::kRequest;
@@ -457,12 +456,16 @@ struct Entry {
     uint32_t index = 0;
     void* fence = nullptr;  // a signal: an ID3D12Fence*
     uint64_t fence_value = 0;
+    HANDLE event = nullptr;  // a set-event: the queue's own duplicate
     bool cancelled = false;
 };
 
 void ReleaseEntry(const Entry& entry) {
     if (entry.file) ObjectRelease(entry.file);
     if (entry.status) ObjectRelease(entry.status);
+    // The duplicate an EnqueueSetEvent entry holds is released here, whether
+    // the entry has run or the queue is destroyed with it still waiting.
+    if (entry.event) CloseHandle(entry.event);
 }
 
 struct Queue : Object {
@@ -490,6 +493,7 @@ struct Queue : Object {
     std::atomic<uint32_t> requests_enqueued{0};
     std::atomic<uint32_t> statuses_enqueued{0};
     std::atomic<uint32_t> signals_enqueued{0};
+    std::atomic<uint32_t> events_enqueued{0};
     // The scheduler slot this queue holds, and the turns its worker has been
     // served: the weight its priority buys is spent one turn at a time.
     int schedule_slot = -1;
@@ -814,6 +818,14 @@ void RunEntry(Queue* queue, const Entry& entry) {
         queue->first_failure = kOk;
     } else if (entry.kind == EntryKind::kSignal) {
         hr = SignalFence(entry.fence, entry.fence_value);
+    } else if (entry.kind == EntryKind::kEvent) {
+        // A set-event retires in queue order like the rest: every entry
+        // enqueued before it has run or failed when the event is signalled.
+        counted = false;
+        if (entry.event && !SetEvent(entry.event)) {
+            DS_TRACE(4, "EnqueueSetEvent: SetEvent failed hr=0x%08X",
+                     static_cast<unsigned>(HresultFromWin32(GetLastError())));
+        }
     } else if (entry.cancelled) {
         // A cancelled request retires in queue order without running and
         // without counting as a failure.
@@ -1010,6 +1022,33 @@ void WINAPI QueueEnqueueSignal(Object* self, void* fence, uint64_t value) {
     EnqueueLocked(queue, entry);
 }
 
+// EnqueueSetEvent (slot 12, IDStorageQueueX1): the queue signals the title's
+// event once every entry enqueued before it has completed, in queue order. The
+// handle is duplicated at enqueue so the title may close its own copy at once;
+// the duplicate is released once the entry has run or the queue is destroyed.
+void WINAPI QueueEnqueueSetEvent(Object* self, HANDLE event) {
+    auto* queue = static_cast<Queue*>(self);
+    DS_TRACE(8, "EnqueueSetEvent event=%p", event);
+    if (!event) {
+        DS_LOG("EnqueueSetEvent ignored: null event");
+        return;
+    }
+    std::lock_guard<std::mutex> lock(queue->mu);
+    if (RefuseClosedLocked(queue, "EnqueueSetEvent")) return;
+    HANDLE duplicate = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &duplicate, 0, FALSE,
+                         DUPLICATE_SAME_ACCESS)) {
+        DS_LOG("EnqueueSetEvent ignored: DuplicateHandle failed hr=0x%08X",
+               static_cast<unsigned>(HresultFromWin32(GetLastError())));
+        return;
+    }
+    Entry entry;
+    entry.kind = EntryKind::kEvent;
+    entry.event = duplicate;
+    queue->events_enqueued.fetch_add(1, std::memory_order_relaxed);
+    EnqueueLocked(queue, entry);
+}
+
 void WINAPI QueueSubmit(Object* self) {
     auto* queue = static_cast<Queue*>(self);
     std::lock_guard<std::mutex> lock(queue->mu);
@@ -1088,6 +1127,47 @@ void WINAPI QueueQuery(Object* self, uint32_t info_type, void* info, uint32_t in
     }
 }
 
+// Query1 (slot 13, IDStorageQueueX2) fills the extended queue info from the
+// queue's own counters and pending sizes under the queue lock. The shim
+// documents one extended info type; a type it does not fill answers with a
+// size of zero, and so does a buffer too small for the structure, which is the
+// same size negotiation the base Query uses.
+constexpr uint32_t kQueueInfo1Extended = 0;
+
+struct QueueInfo1 {
+    uint64_t bytes_completed;    // source bytes the queue's requests have moved
+    uint32_t queued_depth;       // submitted entries not yet run
+    uint32_t pending_depth;      // enqueued entries not yet submitted
+    uint32_t requests_enqueued;  // entries accepted of each kind
+    uint32_t statuses_enqueued;
+    uint32_t signals_enqueued;
+    uint32_t events_enqueued;
+};
+static_assert(sizeof(QueueInfo1) == 32, "extended queue info size");
+
+void WINAPI QueueQuery1(Object* self, uint32_t info_type, void* info, uint32_t info_size,
+                        uint32_t* out_size) {
+    auto* queue = static_cast<Queue*>(self);
+    if (out_size) *out_size = 0;
+    if (!out_size) return;
+    if (info_type != kQueueInfo1Extended) {
+        DS_TRACE(8, "Query1 info type %u is not one this shim fills", info_type);
+        return;
+    }
+    std::lock_guard<std::mutex> lock(queue->mu);
+    if (!info || info_size < sizeof(QueueInfo1)) return;
+    QueueInfo1 filled{};
+    filled.bytes_completed = queue->bytes_completed.Value();
+    filled.queued_depth = static_cast<uint32_t>(queue->submitted.size());
+    filled.pending_depth = static_cast<uint32_t>(queue->pending.size());
+    filled.requests_enqueued = queue->requests_enqueued.load(std::memory_order_relaxed);
+    filled.statuses_enqueued = queue->statuses_enqueued.load(std::memory_order_relaxed);
+    filled.signals_enqueued = queue->signals_enqueued.load(std::memory_order_relaxed);
+    filled.events_enqueued = queue->events_enqueued.load(std::memory_order_relaxed);
+    std::memcpy(info, &filled, sizeof(filled));
+    *out_size = sizeof(filled);
+}
+
 // void RetrieveErrorRecord(DSTORAGE_ERROR_RECORD*): the queue hands its record
 // over and starts a new one, which is what the SDK's reader does.
 void WINAPI QueueRetrieveErrorRecord(Object* self, ErrorRecord* out) {
@@ -1144,10 +1224,8 @@ void* const kQueueVtbl[kMaxSlots] = {
     DS_SLOT(QueueGetErrorEvent),          // 9,  IDStorageQueueX::GetErrorEvent
     DS_SLOT(QueueRetrieveErrorRecord),    // 10, IDStorageQueueX::RetrieveErrorRecord
     DS_SLOT(QueueQuery),                  // 11, IDStorageQueueX::Query
-    // The two extension methods this shim does not answer are named and
-    // counted, and answer E_NOTIMPL instead of 0.
-    DS_SLOT((UnansweredSlot<kQueueInterface, 12>)),  // 12, IDStorageQueueX1::EnqueueSetEvent
-    DS_SLOT((UnansweredSlot<kQueueInterface, 13>)),  // 13, IDStorageQueueX2::Query1
+    DS_SLOT(QueueEnqueueSetEvent),        // 12, IDStorageQueueX1::EnqueueSetEvent
+    DS_SLOT(QueueQuery1),                 // 13, IDStorageQueueX2::Query1
     // 14 and up are past the documented queue tables.
     DS_SLOT((UnansweredSlot<kQueueInterface, 14>)), DS_SLOT((UnansweredSlot<kQueueInterface, 15>)),
 };
@@ -1451,8 +1529,8 @@ extern "C" __declspec(dllexport) const char* WINAPI BlackwallDStorageGuestSlotNa
 }
 
 // How many calls have landed on a slot with no handler: a documented method
-// this shim does not answer (the IDStorageQueueX1/X2 extension slots) or a slot
-// past the interface's documented table. Both answer E_NOTIMPL and are logged.
+// this shim does not answer or a slot past the interface's documented table.
+// Both answer E_NOTIMPL and are logged.
 extern "C" __declspec(dllexport) uint32_t WINAPI BlackwallDStorageGuestUnansweredSlotCalls(
     uint32_t interface_id, uint32_t slot) {
     if (interface_id >= kInterfaceCount || slot >= kMaxSlots) return 0;

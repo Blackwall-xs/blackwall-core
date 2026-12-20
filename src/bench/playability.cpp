@@ -128,6 +128,20 @@ public:
         return true;
     }
 
+    // A signed whole number: a finite JSON number with no fractional part. An
+    // AV-sync drift measured in samples is signed (audio ahead or behind the
+    // picture), so the non-negative Count rule does not fit it.
+    bool SignedWhole(const Json* object, const char* key, const char* path, double* out) {
+        const Json* value = Member(object, key);
+        if (!IsType(value, Json::Type::kNumber) || !std::isfinite(value->number) ||
+            std::floor(value->number) != value->number) {
+            Add(path);
+            return false;
+        }
+        *out = value->number;
+        return true;
+    }
+
 private:
     std::vector<std::string>* local_;
     std::vector<std::string>* all_;
@@ -502,16 +516,82 @@ PlayabilityVerdict VerifyPlayabilityEvidence(const std::string& json_text) {
         verdict.criteria.push_back(std::move(row));
     }
 
-    // 6. audio_present.
+    // 6. audio_present. Audio evidence is present. An audio object that also
+    //    carries the AV-sync quality members (`within_budget`, the failure
+    //    counters `failure_count`, `underrun_events` and `overrun_events`, and
+    //    the optional `worst_drift_samples`) is judged on alignment too: the
+    //    budget flag must be true and the failure count zero, and the detail
+    //    names the worst drift and the starvation counts. A legacy record that
+    //    carries only `present` keeps the old pass on presence and names the
+    //    absent quality fields in the detail instead of failing (issue #948).
     {
         PlayabilityCriterionResult row = NewResult(PlayabilityCriterion::AudioPresent);
         MissingSink sink(&row.missing_fields, &verdict.missing_fields);
         bool present = false;
-        if (sink.Bool(audio, "present", "audio.present", &present)) {
-            row.passed = present;
-            row.detail = present ? "audio evidence is present" : "the run recorded no audio";
-        } else {
+        if (!sink.Bool(audio, "present", "audio.present", &present)) {
             row.detail = "the record states no audio evidence";
+        } else if (!present) {
+            row.detail = "the run recorded no audio";
+        } else {
+            const bool has_budget = Member(audio, "within_budget") != nullptr;
+            const bool has_failures = Member(audio, "failure_count") != nullptr;
+            const bool has_underruns = Member(audio, "underrun_events") != nullptr;
+            const bool has_overruns = Member(audio, "overrun_events") != nullptr;
+            const bool has_drift = Member(audio, "worst_drift_samples") != nullptr;
+            if (!has_budget && !has_failures && !has_underruns && !has_overruns && !has_drift) {
+                row.passed = true;
+                row.detail =
+                    "audio evidence is present (legacy record: audio.within_budget, "
+                    "audio.failure_count, audio.underrun_events, audio.overrun_events and "
+                    "audio.worst_drift_samples absent; sync quality not judged)";
+            } else {
+                bool within_budget = false;
+                double failure_count = 0.0;
+                double underruns = 0.0;
+                double overruns = 0.0;
+                double drift = 0.0;
+                const bool budget_ok =
+                    sink.Bool(audio, "within_budget", "audio.within_budget", &within_budget);
+                const bool failures_ok =
+                    sink.Count(audio, "failure_count", "audio.failure_count", &failure_count);
+                const bool underruns_ok =
+                    sink.Count(audio, "underrun_events", "audio.underrun_events", &underruns);
+                const bool overruns_ok =
+                    sink.Count(audio, "overrun_events", "audio.overrun_events", &overruns);
+                const bool drift_ok =
+                    !has_drift ||
+                    sink.SignedWhole(audio, "worst_drift_samples",
+                                     "audio.worst_drift_samples", &drift);
+                if (!budget_ok || !failures_ok || !underruns_ok || !overruns_ok || !drift_ok) {
+                    row.passed = false;
+                    row.detail = "the audio sync quality members are missing or invalid: " +
+                                 Join(row.missing_fields, ", ");
+                } else {
+                    const std::string drift_text =
+                        has_drift ? FormatBytes(drift) + " samples" : std::string("not recorded");
+                    const std::string counts = "worst drift " + drift_text + ", underruns " +
+                                               FormatBytes(underruns) + ", overruns " +
+                                               FormatBytes(overruns);
+                    if (!within_budget || failure_count > 0.0) {
+                        row.passed = false;
+                        std::string why = "audio is outside its sync budget: ";
+                        if (!within_budget) {
+                            why += "within_budget=false";
+                        }
+                        if (failure_count > 0.0) {
+                            if (!within_budget) {
+                                why += ", ";
+                            }
+                            why += "failure_count=" + FormatBytes(failure_count);
+                        }
+                        row.detail = why + "; " + counts;
+                    } else {
+                        row.passed = true;
+                        row.detail = "audio evidence is present within its sync budget: " +
+                                     counts + ", failure_count=0";
+                    }
+                }
+            }
         }
         verdict.criteria.push_back(std::move(row));
     }

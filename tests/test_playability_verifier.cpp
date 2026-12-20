@@ -11,9 +11,11 @@
 // malformed record, an unknown evidence schema tag, an unknown boot report
 // schema tag and an unknown tier id, unknown members ignored, a non-object
 // `boot_report` judged rather than refused, fractional and negative numbers
-// named as invalid fields, the named missing fields, and the CLI exit codes
-// driven both in-process and through the built `blackwall_playability_verify`
-// executable.
+// named as invalid fields, the named missing fields, the AV-sync quality rule
+// of issue #948 in `audio_present` (budget flag and failure count judged when
+// the quality members are carried, legacy presence-only records kept passing),
+// and the CLI exit codes driven both in-process and through the built
+// `blackwall_playability_verify` executable.
 
 #include <cstdint>
 #include <cstdio>
@@ -122,6 +124,8 @@ struct Evidence {
     bool input_present = true;
     bool include_audio = true;
     bool audio_present = true;
+    bool audio_raw = false;
+    std::string audio_literal;
     bool include_save = true;
     bool save_present = true;
     bool save_readback_ok = true;
@@ -182,8 +186,12 @@ struct Evidence {
                     (input_present ? "true" : "false") + "}";
         }
         if (include_audio) {
-            json += std::string(",\"audio\":{\"present\":") +
-                    (audio_present ? "true" : "false") + "}";
+            if (audio_raw) {
+                json += ",\"audio\":" + audio_literal;
+            } else {
+                json += std::string(",\"audio\":{\"present\":") +
+                        (audio_present ? "true" : "false") + "}";
+            }
         }
         if (include_save) {
             json += std::string(",\"save\":{\"schema\":\"blackwall.save-evidence/1\",") +
@@ -331,6 +339,191 @@ void TestPassingFixture() {
     SX_REQUIRE(Contains(text, "save_present: PASS"));
     SX_REQUIRE(Contains(text, "evidence_completeness: PASS"));
     SX_REQUIRE(Contains(text, "tier: 60fps"));
+    // The passing fixture carries the AV-sync quality members, so the audio
+    // criterion judges its budget and names the drift and starvation counts.
+    const PlayabilityCriterionResult& audio_row =
+        Row(verdict, PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(Contains(audio_row.detail, "within its sync budget"));
+    SX_REQUIRE(Contains(audio_row.detail, "worst drift 1 samples"));
+    SX_REQUIRE(Contains(audio_row.detail, "underruns 0"));
+    SX_REQUIRE(Contains(audio_row.detail, "overruns 0"));
+}
+
+// Builds an audio member in the blackwall.av-sync.evidence/1 shape.
+std::string AudioQuality(bool within_budget, double failure_count, double underrun_events,
+                         double overrun_events, double worst_drift_samples) {
+    return std::string("{\"present\":true,\"within_budget\":") +
+           (within_budget ? "true" : "false") +
+           ",\"failure_count\":" + Number(failure_count) +
+           ",\"underrun_events\":" + Number(underrun_events) +
+           ",\"overrun_events\":" + Number(overrun_events) +
+           ",\"worst_drift_samples\":" + Number(worst_drift_samples) + "}";
+}
+
+std::vector<std::string> FailedCriteria(const PlayabilityVerdict& verdict) {
+    std::vector<std::string> failed;
+    for (const PlayabilityCriterionResult& row : verdict.criteria) {
+        if (!row.passed) {
+            failed.push_back(row.name);
+        }
+    }
+    return failed;
+}
+
+void TestAudioSyncQuality() {
+    // Issue #948: an audio object that carries the AV-sync quality members is
+    // judged on its budget flag and failure count, and the detail names the
+    // worst drift and the starvation counts.
+    Evidence inside;
+    inside.audio_raw = true;
+    inside.audio_literal = AudioQuality(true, 0.0, 0.0, 0.0, 4.0);
+    const PlayabilityVerdict inside_verdict = VerifyPlayabilityEvidence(inside.Build());
+    SX_REQUIRE(inside_verdict.status == PlayabilityStatus::kPass);
+    SX_REQUIRE(inside_verdict.passed());
+    SX_REQUIRE(inside_verdict.missing_fields.empty());
+    const PlayabilityCriterionResult& inside_row =
+        Row(inside_verdict, PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(inside_row.passed);
+    SX_REQUIRE(Contains(inside_row.detail, "within its sync budget"));
+    SX_REQUIRE(Contains(inside_row.detail, "worst drift 4 samples"));
+    SX_REQUIRE(Contains(inside_row.detail, "underruns 0"));
+    SX_REQUIRE(Contains(inside_row.detail, "overruns 0"));
+    SX_REQUIRE(Contains(inside_row.detail, "failure_count=0"));
+
+    // Allowed underruns (a budget above zero) still pass while within budget,
+    // and a negative signed drift is named as measured.
+    Evidence allowed_underruns;
+    allowed_underruns.audio_raw = true;
+    allowed_underruns.audio_literal = AudioQuality(true, 0.0, 2.0, 0.0, -2.0);
+    const PlayabilityVerdict allowed_verdict =
+        VerifyPlayabilityEvidence(allowed_underruns.Build());
+    SX_REQUIRE(allowed_verdict.passed());
+    SX_REQUIRE(Contains(Row(allowed_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "underruns 2"));
+    SX_REQUIRE(Contains(Row(allowed_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "worst drift -2 samples"));
+
+    // within_budget false fails naming the drift and starvation counts.
+    Evidence over_budget;
+    over_budget.audio_raw = true;
+    over_budget.audio_literal = AudioQuality(false, 1.0, 1.0, 0.0, 120.0);
+    const PlayabilityVerdict over_verdict = VerifyPlayabilityEvidence(over_budget.Build());
+    SX_REQUIRE(over_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(over_verdict.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(over_verdict, PlayabilityCriterion::AudioPresent));
+    const PlayabilityCriterionResult& over_row =
+        Row(over_verdict, PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(Contains(over_row.detail, "within_budget=false"));
+    SX_REQUIRE(Contains(over_row.detail, "failure_count=1"));
+    SX_REQUIRE(Contains(over_row.detail, "worst drift 120 samples"));
+    SX_REQUIRE(Contains(over_row.detail, "underruns 1"));
+    SX_REQUIRE(over_row.missing_fields.empty());
+    SX_REQUIRE(RowPassed(over_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(over_verdict.summary, "audio_present"));
+    const std::vector<std::string> over_failed = FailedCriteria(over_verdict);
+    SX_REQUIRE(over_failed.size() == 1);
+    SX_REQUIRE(over_failed[0] == "audio_present");
+
+    // A nonzero failure count fails even when the budget flag says true.
+    Evidence counters;
+    counters.audio_raw = true;
+    counters.audio_literal = AudioQuality(true, 3.0, 0.0, 0.0, 7.0);
+    const PlayabilityVerdict counters_verdict = VerifyPlayabilityEvidence(counters.Build());
+    SX_REQUIRE(counters_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(counters_verdict, PlayabilityCriterion::AudioPresent));
+    SX_REQUIRE(Contains(Row(counters_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "failure_count=3"));
+    SX_REQUIRE(Contains(Row(counters_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "worst drift 7 samples"));
+    SX_REQUIRE(
+        Row(counters_verdict, PlayabilityCriterion::AudioPresent).missing_fields.empty());
+
+    // A drift that is not a whole number is an invalid field.
+    Evidence fractional_drift;
+    fractional_drift.audio_raw = true;
+    fractional_drift.audio_literal = AudioQuality(true, 0.0, 0.0, 0.0, 1.5);
+    const PlayabilityVerdict fractional_verdict =
+        VerifyPlayabilityEvidence(fractional_drift.Build());
+    SX_REQUIRE(!RowPassed(fractional_verdict, PlayabilityCriterion::AudioPresent));
+    SX_REQUIRE(HasMissing(fractional_verdict, "audio.worst_drift_samples"));
+    SX_REQUIRE(Contains(Row(fractional_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "audio.worst_drift_samples"));
+
+    // A wrong value type fails naming the field, and the field joins the
+    // missing union, so evidence_completeness fails with it.
+    Evidence wrong_type;
+    wrong_type.audio_raw = true;
+    wrong_type.audio_literal =
+        "{\"present\":true,\"within_budget\":\"yes\",\"failure_count\":0,"
+        "\"underrun_events\":0,\"overrun_events\":0,\"worst_drift_samples\":0}";
+    const PlayabilityVerdict wrong_verdict = VerifyPlayabilityEvidence(wrong_type.Build());
+    SX_REQUIRE(wrong_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(wrong_verdict, PlayabilityCriterion::AudioPresent));
+    SX_REQUIRE(HasMissing(wrong_verdict, "audio.within_budget"));
+    SX_REQUIRE(Contains(Row(wrong_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "audio.within_budget"));
+    SX_REQUIRE(!RowPassed(wrong_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // A negative or fractional count is not a valid failure counter.
+    Evidence negative_count;
+    negative_count.audio_raw = true;
+    negative_count.audio_literal = AudioQuality(true, -1.0, 0.0, 0.0, 0.0);
+    const PlayabilityVerdict negative_verdict =
+        VerifyPlayabilityEvidence(negative_count.Build());
+    SX_REQUIRE(!RowPassed(negative_verdict, PlayabilityCriterion::AudioPresent));
+    SX_REQUIRE(HasMissing(negative_verdict, "audio.failure_count"));
+
+    // A record that carries some quality members but not the failure counters
+    // is not a legacy record: it fails naming the absent fields.
+    Evidence partial;
+    partial.audio_raw = true;
+    partial.audio_literal = "{\"present\":true,\"within_budget\":true}";
+    const PlayabilityVerdict partial_verdict = VerifyPlayabilityEvidence(partial.Build());
+    SX_REQUIRE(!RowPassed(partial_verdict, PlayabilityCriterion::AudioPresent));
+    SX_REQUIRE(HasMissing(partial_verdict, "audio.failure_count"));
+    SX_REQUIRE(HasMissing(partial_verdict, "audio.underrun_events"));
+    SX_REQUIRE(HasMissing(partial_verdict, "audio.overrun_events"));
+    SX_REQUIRE(Contains(Row(partial_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "audio.failure_count"));
+
+    // A legacy record that carries only the presence flag keeps the old pass
+    // and names the absent quality fields in the detail instead of failing.
+    Evidence legacy;
+    legacy.audio_raw = true;
+    legacy.audio_literal = "{\"present\":true}";
+    const PlayabilityVerdict legacy_verdict = VerifyPlayabilityEvidence(legacy.Build());
+    SX_REQUIRE(legacy_verdict.status == PlayabilityStatus::kPass);
+    SX_REQUIRE(legacy_verdict.passed());
+    SX_REQUIRE(legacy_verdict.missing_fields.empty());
+    const PlayabilityCriterionResult& legacy_row =
+        Row(legacy_verdict, PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(legacy_row.passed);
+    SX_REQUIRE(Contains(legacy_row.detail, "legacy record"));
+    SX_REQUIRE(Contains(legacy_row.detail, "audio.within_budget"));
+    SX_REQUIRE(Contains(legacy_row.detail, "audio.failure_count"));
+    SX_REQUIRE(Contains(legacy_row.detail, "audio.underrun_events"));
+    SX_REQUIRE(Contains(legacy_row.detail, "audio.overrun_events"));
+    SX_REQUIRE(RowPassed(legacy_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // Worst drift is optional in the quality path: the counters alone are
+    // judged, and the detail says the drift was not recorded.
+    Evidence no_drift;
+    no_drift.audio_raw = true;
+    no_drift.audio_literal =
+        "{\"present\":true,\"within_budget\":true,\"failure_count\":0,"
+        "\"underrun_events\":0,\"overrun_events\":0}";
+    const PlayabilityVerdict no_drift_verdict = VerifyPlayabilityEvidence(no_drift.Build());
+    SX_REQUIRE(no_drift_verdict.passed());
+    SX_REQUIRE(Contains(Row(no_drift_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "worst drift not recorded"));
+
+    // No audio at all keeps the old failure and detail.
+    Evidence no_audio;
+    no_audio.audio_present = false;
+    const PlayabilityVerdict no_audio_verdict = VerifyPlayabilityEvidence(no_audio.Build());
+    SX_REQUIRE(!RowPassed(no_audio_verdict, PlayabilityCriterion::AudioPresent));
+    SX_REQUIRE(Contains(Row(no_audio_verdict, PlayabilityCriterion::AudioPresent).detail,
+                        "no audio"));
 }
 
 void TestTiersAndSustainedFloors() {
@@ -1088,6 +1281,7 @@ int main() {
     TestFailingFirstFrame();
     TestFailingFaultCriteria();
     TestFailingInputAndAudio();
+    TestAudioSyncQuality();
     TestFailingMemoryHeadroom();
     TestFramePacingCriterion();
     TestSavePresentCriterion();

@@ -105,6 +105,15 @@ struct FactoryStats {
 static_assert(sizeof(PriorityStats) == 48 && sizeof(FactoryStats) == 256,
               "console DSTORAGE_STATS layout");
 
+// The extended queue info IDStorageQueueX2::Query1 fills (see
+// src/shims/dstorage_guest.cpp): the live queue counters and pending depths.
+struct QueueInfo1 {
+    uint64_t bytes_completed;
+    uint32_t queued_depth, pending_depth, requests_enqueued, statuses_enqueued,
+        signals_enqueued, events_enqueued;
+};
+static_assert(sizeof(QueueInfo1) == 32, "extended queue info layout");
+
 // The request option bits this test drives (see src/shims/dstorage_guest.cpp).
 constexpr uint64_t kZlib = 1ull << 0;
 constexpr uint64_t kBcFormatShift = 1;
@@ -123,7 +132,7 @@ constexpr int kCreateQueueXbox = 10;
 // IDStorageQueueX in the public dstorage_xs.h declaration order: EnqueueRequest,
 // EnqueueStatus, EnqueueSignal, Submit, CancelRequestsWithTag, Close,
 // GetErrorEvent, RetrieveErrorRecord, Query. EnqueueSetEvent (12) and Query1 (13)
-// are the IDStorageQueueX1/X2 extension slots this shim does not answer.
+// are the IDStorageQueueX1/X2 extension slots.
 constexpr int kEnqueueRequest = 3, kEnqueueStatus = 4, kEnqueueSignal = 5, kSubmit = 6;
 constexpr int kCancelRequestsWithTag = 7;
 constexpr int kQueueClose = 8, kQueueGetErrorEvent = 9, kRetrieveErrorRecord = 10, kQuery = 11;
@@ -145,6 +154,15 @@ uint8_t Pattern(size_t i) { return static_cast<uint8_t>(i * 7 + (i >> 8) + 3); }
 bool SlotIs(uint32_t interface_id, uint32_t slot, const char* expected) {
     const char* name = BlackwallDStorageGuestSlotName(interface_id, slot);
     return name != nullptr && std::strcmp(name, expected) == 0;
+}
+
+QueueInfo1 QueryExtended(void* queue, uint32_t* out_size = nullptr) {
+    QueueInfo1 info{};
+    uint32_t size = 0;
+    VCall<void>(queue, kQueueQuery1, 0u, static_cast<void*>(&info),
+                static_cast<uint32_t>(sizeof(info)), &size);
+    if (out_size) *out_size = size;
+    return info;
 }
 
 bool WaitComplete(void* status, uint32_t index) {
@@ -999,15 +1017,165 @@ int main() {
         SX_CHECK(after[0] == 0xAB && after[1023] == 0xAB);
     }
 
-    // The queue's X1/X2 extension slots (EnqueueSetEvent 12, Query1 13) are named
-    // and answer E_NOTIMPL; slot 14 is past the documented table. All three are
-    // counted, and none of them answers 0.
-    SX_CHECK(VCall<int32_t>(queue, kQueueEnqueueSetEvent) == kNotImpl);
-    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, kQueueEnqueueSetEvent) == 1);
-    SX_CHECK(VCall<int32_t>(queue, kQueueQuery1) == kNotImpl);
-    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, kQueueQuery1) == 1);
+    // IDStorageQueueX1::EnqueueSetEvent (slot 12) and IDStorageQueueX2::Query1
+    // (slot 13) answer from the queue's own state. An event enqueued after two
+    // requests is not signalled before the queue is submitted and is signalled
+    // only once both requests have completed, and only once. The queue
+    // duplicates the handle at enqueue, so the title's own handle is closed
+    // before the batch runs.
+    {
+        uint32_t info_size = 0;
+        const QueueInfo1 base = QueryExtended(queue, &info_size);
+        SX_CHECK(info_size == sizeof(base));
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        SX_CHECK(event != nullptr && event != INVALID_HANDLE_VALUE);
+        HANDLE watcher = nullptr;
+        SX_CHECK(DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &watcher, 0, FALSE,
+                                 DUPLICATE_SAME_ACCESS) != 0);
+        std::vector<uint8_t> first(1000, 0), second(50000, 0);
+        Request r1 = FileRead(file, 100, first.data(), static_cast<uint32_t>(first.size()));
+        Request r2 = FileRead(file, 123456, second.data(), static_cast<uint32_t>(second.size()));
+        VCall<void>(queue, kEnqueueRequest, &r1);
+        VCall<void>(queue, kEnqueueRequest, &r2);
+        VCall<void>(queue, kQueueEnqueueSetEvent, event);
+        SX_CHECK(CloseHandle(event));  // the queue holds its own duplicate
+        SX_CHECK(WaitForSingleObject(watcher, 0) == WAIT_TIMEOUT && first[0] == 0 && second[0] == 0);
+        // Two requests and the event entry itself are waiting, none submitted.
+        const QueueInfo1 waiting = QueryExtended(queue);
+        SX_CHECK(waiting.pending_depth == 3u && waiting.queued_depth == 0u);
+        VCall<void>(queue, kSubmit);
+        SX_CHECK(WaitForSingleObject(watcher, 5000) == WAIT_OBJECT_0);
+        // The event retired after both requests completed ...
+        SX_CHECK(Matches(first, 100) && Matches(second, 123456));
+        // ... and was signalled once: later work does not signal it again.
+        {
+            std::vector<uint8_t> after(1024, 0);
+            Request r3 = FileRead(file, 0, after.data(), static_cast<uint32_t>(after.size()));
+            VCall<void>(queue, kEnqueueRequest, &r3);
+            VCall<void>(queue, kEnqueueStatus, status, 0u);
+            VCall<void>(queue, kSubmit);
+            SX_CHECK(WaitComplete(status, 0));
+            SX_CHECK(VCall<int32_t>(status, kGetHResult, 0u) == 0);
+            SX_CHECK(WaitForSingleObject(watcher, 0) == WAIT_TIMEOUT);
+            SX_CHECK(Matches(after, 0));
+        }
+        const QueueInfo1 after = QueryExtended(queue);
+        SX_CHECK(after.requests_enqueued - base.requests_enqueued == 3u);
+        SX_CHECK(after.statuses_enqueued - base.statuses_enqueued == 1u);
+        SX_CHECK(after.events_enqueued - base.events_enqueued == 1u);
+        SX_CHECK(after.signals_enqueued == base.signals_enqueued);
+        SX_CHECK(after.bytes_completed - base.bytes_completed == 1000u + 50000u + 1024u);
+        SX_CHECK(after.pending_depth == 0u && after.queued_depth == 0u);
+        SX_CHECK(CloseHandle(watcher));
+    }
+
+    // Two events fire in order: the first is signalled while the backlog behind
+    // it is still waiting, the second only once that backlog has completed, and
+    // the extended query reports the live queued depth of the backlog.
+    {
+        HANDLE first_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        HANDLE second_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        SX_CHECK(first_event != nullptr && second_event != nullptr);
+        std::vector<uint8_t> scratch(kFileSize, 0);
+        Request read = FileRead(file, 0, scratch.data(), static_cast<uint32_t>(scratch.size()));
+        VCall<void>(queue, kQueueEnqueueSetEvent, first_event);
+        for (int i = 0; i < 512; ++i) VCall<void>(queue, kEnqueueRequest, &read);
+        VCall<void>(queue, kQueueEnqueueSetEvent, second_event);
+        VCall<void>(queue, kSubmit);
+        SX_CHECK(WaitForSingleObject(first_event, 5000) == WAIT_OBJECT_0);
+        const QueueInfo1 live = QueryExtended(queue);
+        SX_CHECK(live.queued_depth > 0u);
+        SX_CHECK(WaitForSingleObject(second_event, 0) == WAIT_TIMEOUT);
+        SX_CHECK(WaitForSingleObject(second_event, 15000) == WAIT_OBJECT_0);
+        SX_CHECK(Matches(scratch, 0));
+        SX_CHECK(CloseHandle(first_event));
+        SX_CHECK(CloseHandle(second_event));
+    }
+
+    // A failed request entry still results in the event enqueued after it being
+    // signalled, and the failure lands in the queue's own error record.
+    {
+        HANDLE fail_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        SX_CHECK(fail_event != nullptr);
+        std::vector<uint8_t> short_read(64, 0);
+        Request failing = FileRead(file, kFileSize - 10, short_read.data(),
+                                   static_cast<uint32_t>(short_read.size()));
+        failing.name = "event after failure";
+        VCall<void>(queue, kEnqueueRequest, &failing);
+        VCall<void>(queue, kQueueEnqueueSetEvent, fail_event);
+        VCall<void>(queue, kSubmit);
+        SX_CHECK(WaitForSingleObject(fail_event, 5000) == WAIT_OBJECT_0);
+        ErrorRecord failed{};
+        VCall<void>(queue, kRetrieveErrorRecord, &failed);
+        SX_CHECK(failed.failure_count == 1u && failed.first_failure < 0);
+        SX_CHECK(std::strcmp(failed.failed_request_name, "event after failure") == 0);
+        SX_CHECK(CloseHandle(fail_event));
+    }
+
+    // Query1 uses the same size negotiation as the base Query: a short buffer, a
+    // null buffer or an info type the shim does not fill answers a size of zero
+    // and fills nothing.
+    {
+        QueueInfo1 small{};
+        uint32_t info_size = 0xFFFFFFFFu;
+        VCall<void>(queue, kQueueQuery1, 0u, static_cast<void*>(&small),
+                    static_cast<uint32_t>(sizeof(QueueInfo1) - 1), &info_size);
+        SX_CHECK(info_size == 0u && small.bytes_completed == 0u && small.requests_enqueued == 0u);
+        info_size = 0xFFFFFFFFu;
+        VCall<void>(queue, kQueueQuery1, 0u, static_cast<void*>(nullptr),
+                    static_cast<uint32_t>(sizeof(QueueInfo1)), &info_size);
+        SX_CHECK(info_size == 0u);
+        info_size = 0xFFFFFFFFu;
+        VCall<void>(queue, kQueueQuery1, 40u, static_cast<void*>(&small),
+                    static_cast<uint32_t>(sizeof(QueueInfo1)), &info_size);
+        SX_CHECK(info_size == 0u && small.bytes_completed == 0u);
+    }
+
+    // A closed queue ignores a late EnqueueSetEvent like its neighbours, while
+    // an event enqueued before Close is signalled when Close drains the queue.
+    // An event still waiting when its queue is destroyed is released with it.
+    {
+        QueueDesc event_desc = desc;
+        event_desc.name = "event queue";
+        void* event_queue = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &event_desc, &kAnyIid, &event_queue) == 0 &&
+                 event_queue != nullptr);
+        HANDLE drained = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        HANDLE late = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        SX_CHECK(drained != nullptr && late != nullptr);
+        VCall<void>(event_queue, kQueueEnqueueSetEvent, drained);
+        VCall<void>(event_queue, kQueueClose);
+        SX_CHECK(WaitForSingleObject(drained, 0) == WAIT_OBJECT_0);
+        VCall<void>(event_queue, kQueueEnqueueSetEvent, late);
+        VCall<void>(event_queue, kSubmit);
+        Sleep(20);
+        SX_CHECK(WaitForSingleObject(late, 0) == WAIT_TIMEOUT);
+        const QueueInfo1 closed = QueryExtended(event_queue);
+        SX_CHECK(closed.events_enqueued == 1u && closed.pending_depth == 0u &&
+                 closed.queued_depth == 0u && closed.bytes_completed == 0u);
+        SX_CHECK(CloseHandle(drained));
+        SX_CHECK(CloseHandle(late));
+        SX_CHECK(VCall<uint32_t>(event_queue, kRelease) == 0);
+
+        void* dropped_queue = nullptr;
+        SX_CHECK(VCall<int32_t>(factory, kCreateQueue, &event_desc, &kAnyIid, &dropped_queue) == 0 &&
+                 dropped_queue != nullptr);
+        HANDLE dropped = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        SX_CHECK(dropped != nullptr);
+        VCall<void>(dropped_queue, kQueueEnqueueSetEvent, dropped);
+        SX_CHECK(VCall<uint32_t>(dropped_queue, kRelease) == 0);
+        SX_CHECK(CloseHandle(dropped));
+    }
+
+    // Slots 14 and 15 are past the documented queue table: counted, logged and
+    // E_NOTIMPL, not 0. Neither answered extension slot has landed on the
+    // unanswered-slot counter.
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, kQueueEnqueueSetEvent) == 0);
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, kQueueQuery1) == 0);
     SX_CHECK(VCall<int32_t>(queue, 14) == kNotImpl);
     SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, 14) == 1);
+    SX_CHECK(VCall<int32_t>(queue, 15) == kNotImpl);
+    SX_CHECK(BlackwallDStorageGuestUnansweredSlotCalls(kQueueInterface, 15) == 1);
 
     // The scheduler's policy on its own: a priority is a weight, and the
     // weighted round robin serves the queues that have work in that proportion.
@@ -1225,7 +1393,8 @@ int main() {
 
     std::cout << "[PASS] test_dstorage_guest (factory, file, queues, status array, slot names, zlib, "
                  "GDeflate, BCPack, decoded BCPack disk cache, priority scheduling, swizzle, physical "
-                 "views, signals, cancel, close, error event, query, error record, factory stats)\n";
+                 "views, signals, cancel, close, error event, set event, query, query1, error record, "
+                 "factory stats)\n";
     return 0;
 }
 
