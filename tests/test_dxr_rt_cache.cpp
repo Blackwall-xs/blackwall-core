@@ -33,6 +33,7 @@
 
 #include "sx_check.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -40,6 +41,7 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/fence_wait.h"
 #include "blackwall/gpu/rt_bvh.h"
 #include "xbox_bvh_builder_lifetimes.h"
 #include "xbox_bvh_builder_rt_cache.h"
@@ -596,6 +598,59 @@ ID3D12Device5* CreateDevice(bool warp) {
     return SUCCEEDED(hr) ? device : nullptr;
 }
 
+// Issue #965: a completion event left signaled by an earlier arming must not
+// be read as this wait's completion. The wait answers Signalled only once the
+// fence has actually reached the awaited value.
+struct FenceWaitThreadState {
+    ID3D12Device5* device = nullptr;
+    ID3D12Fence* fence = nullptr;
+    HANDLE event = nullptr;
+    blackwall::gpu::FenceWaitReport report{};
+    uint64_t completed_at_return = 0;
+    std::atomic<bool> started{false};
+};
+
+DWORD WINAPI FenceWaitThreadProc(void* param) {
+    auto* state = static_cast<FenceWaitThreadState*>(param);
+    state->started.store(true);
+    state->report = blackwall::gpu::WaitGpuFenceSliced(state->device, state->fence, 1u,
+                                                      state->event);
+    state->completed_at_return = state->fence->GetCompletedValue();
+    return 0;
+}
+
+void RunFenceWaitEventChecks(ID3D12Device5* device) {
+    ID3D12Fence* fence = nullptr;
+    SX_REQUIRE(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))));
+    SX_REQUIRE(fence != nullptr);
+    HANDLE event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    SX_REQUIRE(event != nullptr);
+
+    // A stale signal: the event is already signaled before the wait arms it
+    // for value 1, while the fence still reads 0.
+    SetEvent(event);
+    FenceWaitThreadState state;
+    state.device = device;
+    state.fence = fence;
+    state.event = event;
+    HANDLE worker = CreateThread(nullptr, 0, &FenceWaitThreadProc, &state, 0, nullptr);
+    SX_REQUIRE(worker != nullptr);
+    for (int i = 0; i < 5000 && !state.started.load(); ++i) Sleep(1);
+    SX_REQUIRE(state.started.load());
+    Sleep(100);
+    SX_REQUIRE(fence->Signal(1u) == S_OK);
+    const DWORD joined = WaitForSingleObject(worker, 15000);
+    CloseHandle(worker);
+    SX_REQUIRE(joined == WAIT_OBJECT_0);
+    SX_REQUIRE(state.report.outcome == blackwall::gpu::FenceWaitOutcome::Signalled);
+    SX_REQUIRE(state.completed_at_return >= 1u);
+
+    CloseHandle(event);
+    fence->Release();
+    std::printf("[test_dxr_rt_cache] fence wait: a stale completion signal did not "
+                "report completion before the fence reached the awaited value\n");
+}
+
 // The shim path of F67, where the device has DXR: the same static build is
 // answered from the cache, a geometry change rebuilds, an update build never
 // deduplicates, and the scratch of a rebuild is the buffer the last build
@@ -876,6 +931,7 @@ int main() {
     std::printf("[test_dxr_rt_cache] %s device, DXR tier %u\n", hardware ? "hardware" : "warp",
                 queried ? static_cast<unsigned>(options.RaytracingTier) : 0u);
     if (has_dxr) {
+        RunFenceWaitEventChecks(device);
         RunShimDedupChecks(device);
         RunShimBatchAndCopyChecks(device);
     } else {
