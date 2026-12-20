@@ -330,6 +330,41 @@ these memory fields.
 
 ---
 
+## 5.2 `blackwall.playability.evidence/1` audio member (issue #948)
+
+The run evidence record of [`docs/TITLE_BRINGUP.md`](TITLE_BRINGUP.md) section
+10.1 carries an `audio` object that the verifier's `audio_present` criterion
+reads. It may be the whole `blackwall.av-sync.evidence/1` document of
+[`docs/AV_SYNC.md`](AV_SYNC.md) (section 4 row), folded in by the live session
+or the offline directory builder. The criterion judges the quality members
+below when the object carries them:
+
+| Member | Type | Meaning |
+| :--- | :--- | :--- |
+| `audio.present` | boolean | Whether audio evidence was recorded. Required; false or absent fails `audio_present`. |
+| `audio.within_budget` | boolean | The AV-sync budget verdict. Required when any quality member is present; the criterion requires it true. |
+| `audio.failure_count` | number | Whole count of AV-sync budget failures, non-negative. Required with the quality members; the criterion requires zero. |
+| `audio.underrun_events` | number | Whole count of contiguous audio starvation stretches, non-negative. Required with the quality members; named in the detail as `underruns`. |
+| `audio.overrun_events` | number | Whole count of production overrun events, non-negative. Required with the quality members; named in the detail as `overruns`. |
+| `audio.worst_drift_samples` | number | Optional signed whole number of samples at the worst drift point. Named in the detail when present; a non-whole or non-numeric value fails naming the field. |
+
+**The `audio_present` rule.** When the `audio` object carries any of the
+quality members above, `audio_present` requires `audio.within_budget` true and
+`audio.failure_count` zero; the detail names the worst drift and the
+starvation counts whether the criterion passes or fails. A quality member of
+the wrong type, a fractional or negative count, or any missing required quality
+member fails the criterion naming the field, and the field joins the verdict's
+missing-fields union, so `evidence_completeness` fails with it. Allowed
+underruns (an AV-sync budget above zero) still pass while `within_budget` is
+true and `failure_count` is zero. A legacy record whose `audio` object carries
+only `present` keeps the presence-only pass and names the absent quality fields
+(`audio.within_budget`, `audio.failure_count`, `audio.underrun_events`,
+`audio.overrun_events`, `audio.worst_drift_samples`) in the detail instead of
+failing, so older records keep parsing. The criterion never refuses the record
+for these audio fields, and unknown members are ignored.
+
+---
+
 ## 6. `blackwall.save-evidence/1` save evidence document and the `save` member
 
 Written at run end when `BLACKWALL_SAVE_EVIDENCE_OUT` names a path

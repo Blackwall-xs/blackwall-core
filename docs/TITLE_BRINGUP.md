@@ -339,7 +339,7 @@ tiers:
 | `frame_pacing` | The pacing sample's p95 and p99 frame periods stayed inside the selected tier's ceilings and its hitch count stayed inside the hitch budget (at most 1 percent of the sampled frames, rounded down). | `pacing.p95_us`, `pacing.p99_us`, `pacing.hitches`, `pacing.frames`, `pacing.seconds`, `tier` |
 | `no_fatal_fault` | Clean exit class, no device loss, no fault recorded. | `boot_report.exit_class`, `boot_report.device_lost`, `boot_report.fault` |
 | `input_present` | Input evidence is present. | `input.present` |
-| `audio_present` | Audio evidence is present. | `audio.present` |
+| `audio_present` | Audio evidence is present. When the `audio` object also carries the AV-sync quality members, `audio.within_budget` is true and `audio.failure_count` is zero; a legacy record with only `present` keeps the presence-only pass and names the absent quality fields in the detail. | `audio.present`, and when carried `audio.within_budget`, `audio.failure_count`, `audio.underrun_events`, `audio.overrun_events`, `audio.worst_drift_samples` |
 | `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed. | `save.present`, `save.readback_ok`, `save.restart_ok` |
 | `memory_headroom` | Measured peak commit stayed inside the run's memory budget, the VRAM band `budget_status` is not `fail`, and a `memory.growth` report at or above 3 samples does not flag growth; a run longer than 300 s must carry `memory.growth` with `samples` and `growth_detected`. | `memory.measured`, `memory.peak_commit_bytes`, `memory.budget_bytes`, `memory.budget_status`, `sustained.seconds`, and on runs longer than 300 s `memory.growth.samples`, `memory.growth.growth_detected` |
 | `evidence_completeness` | Every required field is present and has the right type. | the whole record |
@@ -352,6 +352,23 @@ reads one such document from the path `BLACKWALL_AUDIO_EVIDENCE` names at run
 end and folds it into `audio` (issue
 [#744](https://github.com/Blackwall-xs/blackwall-core/issues/744)); a missing or
 malformed document leaves `audio.present` false.
+
+**The audio sync quality rule.** Audio that is present can still be out of step
+with the picture or starve every few frames, so `audio_present` does not stop
+at presence when the `audio` object carries the AV-sync quality members (issue
+[#948](https://github.com/Blackwall-xs/blackwall-core/issues/948)). When the
+object carries `within_budget`, `failure_count`, `underrun_events` and
+`overrun_events` (and optionally `worst_drift_samples`), the criterion requires
+`audio.within_budget` true and `audio.failure_count` zero, and its detail names
+the worst drift and the starvation counts (`underruns`, `overruns`) whether it
+passes or fails. A missing, non-boolean `within_budget` or a missing or
+invalid failure counter fails the criterion naming the field, and the field
+joins the missing-fields union like any other wrong-type field. A legacy record
+whose `audio` object carries only `present` keeps the old presence-only pass
+and names the absent quality fields in the detail instead of failing; older
+records keep parsing. Allowed underruns (a budget above zero) still pass while
+`within_budget` is true and `failure_count` is zero. The passing fixture
+`tests/fixtures/playability-evidence-pass.json` carries the quality members.
 
 The `input` object may be the `blackwall.input-evidence/1` document the
 GameInput shim and the runner produce when `BLACKWALL_INPUT_EVIDENCE` names a
@@ -473,7 +490,7 @@ One JSON object per title run, on one host:
 | `sustained` | object | `presented_fps` and `seconds`: the presented frame rate over the measured window |
 | `pacing` | object | Optional frame-period statistics: `p95_us` and `p99_us` (nearest-rank frame-period percentiles in microseconds), `hitches` (periods over the log's hitch threshold), `frames` and `seconds` (the sampled window). Older records without it still parse and fail `frame_pacing` with the missing fields named |
 | `input` | object | `present`: whether input evidence was recorded; may be the `blackwall.input-evidence/1` document above |
-| `audio` | object | `present`: whether audio evidence was recorded; may be the `blackwall.av-sync.evidence/1` document above |
+| `audio` | object | `present`: whether audio evidence was recorded; may be the `blackwall.av-sync.evidence/1` document above. When it also carries the AV-sync quality members (`within_budget`, `failure_count`, `underrun_events`, `overrun_events` and optionally `worst_drift_samples`), `audio_present` requires `within_budget` true and `failure_count` zero and names the worst drift and the starvation counts in its detail; a legacy record with only `present` passes on presence and names the absent quality fields in the detail |
 | `save` | object | The `blackwall.save-evidence/1` document of the save evidence producer: generated redacted `key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok` and `restart_ok` (the restart round-trip verdict). Older records without the member still parse and fail `save_present` naming those fields |
 | `memory` | object | `measured`, `peak_commit_bytes`, `budget_bytes` and `budget_status` for the run, plus the optional memory budget metrics of issue #582 when the writer or the artifact has them: current and peak `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, the generic VRAM-band `band`, the three band ceilings (`rss_limit_bytes`, `commit_limit_bytes`, `gpu_limit_bytes`), the per-metric statuses (`rss_status`, `commit_status`, `gpu_status`, each emitted only when its metric has a reading) and the overall `budget_status` (the worst emitted status); and, in a live session with at least two memory samples, a `growth` object (`samples`, `growth_detected`, `rss_drift_bytes`, `commit_drift_bytes`, `gpu_drift_bytes`). The band and statuses describe the generic policy of [BENCHMARKS.md](BENCHMARKS.md) section 1.5. `memory_headroom` reads `peak_commit_bytes` against `budget_bytes`, requires `budget_status` (`pass` and `warn` pass, `fail` fails, and a missing or unknown status fails naming `memory.budget_status`), fails when `growth.growth_detected` is true at `growth.samples` of at least 3, and requires `growth.samples` and `growth.growth_detected` when `sustained.seconds` is longer than 300 s; a shorter run may omit `growth`. An older record without `budget_status` still parses and fails `memory_headroom` naming `memory.budget_status` |
 
