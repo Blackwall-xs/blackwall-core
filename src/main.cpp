@@ -547,6 +547,7 @@ int main(int argc, char** argv) {
                       << " skipped_bad=" << summary.report.skipped_bad
                       << " deferred=" << summary.report.deferred_by_ceiling
                       << " deferred_bytes=" << summary.report.deferred_bytes
+                      << " memory_refused=" << summary.report.refused_by_memory_gate
                       << " preload_stop="
                       << blackwall::gpu::PreloadStopReasonName(summary.report.preload_stop)
                       << " no_blob=" << summary.skipped_no_blob

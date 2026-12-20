@@ -569,6 +569,53 @@ private:
     PipelineFrameGateStats stats_;
 };
 
+// ---------------------------------------------------------------------------
+// Issue #932: the deferred builds of a pooled compile
+// ---------------------------------------------------------------------------
+//
+// A state the frame wait budget deferred is answered pending, and its build
+// stays with the worker pool. The submitter's holder of the result is kept
+// here under the pipeline key until the frame that answers ready takes it
+// back, so a retry waits on the key's own worker build instead of compiling
+// the state inline on the calling thread. The store is bounded: past `cap`
+// keys the oldest key is dropped (its holder is released) and a later retry
+// falls back to the compile-inline path it had before. Thread-safe.
+
+inline constexpr uint32_t kDefaultDeferredBuildsCap = 32;
+
+class PipelineDeferredBuilds {
+public:
+    explicit PipelineDeferredBuilds(uint32_t cap = kDefaultDeferredBuildsCap);
+    PipelineDeferredBuilds(const PipelineDeferredBuilds&) = delete;
+    PipelineDeferredBuilds& operator=(const PipelineDeferredBuilds&) = delete;
+
+    // The holder kept for `key`, or an empty pointer when none is kept. Does
+    // not remove it.
+    std::shared_ptr<void> Find(uint64_t key) const;
+    // Keeps `holder` under `key`, replacing a previous holder of that key. A
+    // new key at the cap evicts the oldest kept key first.
+    void Keep(uint64_t key, std::shared_ptr<void> holder);
+    // Removes and returns the holder kept for `key`; empty when none is kept.
+    std::shared_ptr<void> Take(uint64_t key);
+    // Drops the holder kept for `key`, if any.
+    void Forget(uint64_t key);
+
+    uint32_t cap() const noexcept { return cap_; }
+    uint32_t size() const;
+    uint64_t kept() const;
+    uint64_t taken() const;
+    uint64_t evicted() const;
+
+private:
+    uint32_t cap_;
+    mutable std::mutex mutex_;
+    std::unordered_map<uint64_t, std::shared_ptr<void>> holders_;
+    std::deque<uint64_t> order_;
+    uint64_t kept_ = 0;
+    uint64_t taken_ = 0;
+    uint64_t evicted_ = 0;
+};
+
 struct PipelinePoolStats {
     uint64_t submitted = 0;
     uint64_t compiled = 0;   // finished on a worker
@@ -762,9 +809,14 @@ public:
     // Issue #593: Submit behind the gate's free-memory gate. `compile_bytes` is
     // the caller's measured size for the compile; a large compile while free
     // memory is below the reserve starts nothing, answers false and is counted
-    // as a refusal on the gate. With the gate off this is Submit.
+    // as a refusal on the gate. With the gate off this is Submit. Issue #932:
+    // when `refused_reason` is not null it is set to the gate's refusal reason
+    // (kNone when the gate admitted the compile or is off), so a caller that
+    // counts its own refusals can tell a memory-reserve refusal from the pool
+    // declining the key.
     bool SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
-                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost = {});
+                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost = {},
+                       CompileGateReason* refused_reason = nullptr);
 
     // Runs `compile` on the calling thread, unless `key` is remembered as bad
     // (a StatusCode::Unsupported refusal then, without running anything) or was
@@ -885,9 +937,14 @@ enum class PreloadStopReason : uint8_t {
     kCardBudget = 1,
     kRamHeadroom = 2,
     kCommitHeadroom = 3,
+    // Issue #932: the compile gate's free-memory admission refused a preload
+    // compile at or above the large-compile class while free memory was below
+    // the reserve. The refused state loads on demand.
+    kMemoryReserve = 4,
 };
 
-// "none", "card-budget", "ram-headroom" or "commit-headroom".
+// "none", "card-budget", "ram-headroom", "commit-headroom" or
+// "memory-reserve".
 const char* PreloadStopReasonName(PreloadStopReason reason) noexcept;
 
 struct PreloadCeilingLimits {
@@ -956,6 +1013,10 @@ struct WarmupReport {
     // Issue #525: entries the preload ceiling left for on-demand loading.
     uint64_t deferred_by_ceiling = 0;
     uint64_t deferred_bytes = 0;
+    // Issue #932: entries the compile gate's free-memory admission refused
+    // before the ceiling charged them or anything was submitted. They load on
+    // demand and are not failures; the named stop is `memory-reserve`.
+    uint64_t refused_by_memory_gate = 0;
     PreloadStopReason preload_stop = PreloadStopReason::kNone;
 };
 
@@ -964,11 +1025,17 @@ struct WarmupReport {
 // and the report says what happened. `compile` is nil in a dry run, where the
 // report is the plan alone. With a non-null `ceiling`, each entry is admitted
 // against it first; the first refusal stops the preload and the remaining
-// entries count as deferred to on-demand loading.
+// entries count as deferred to on-demand loading. Issue #932: with a non-null
+// `frame_gate` whose memory gate is armed, each entry is admitted through the
+// gate's free-memory admission (`AdmitCompile`) before the ceiling charges it;
+// a refused entry is counted in `refused_by_memory_gate` and left for on-demand
+// loading, and the report's stop is `memory-reserve` when the ceiling stopped
+// nothing. With the gate off this is the call it was.
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
-                               WarmStartPreloadCeiling* ceiling = nullptr);
+                               WarmStartPreloadCeiling* ceiling = nullptr,
+                               PipelineFrameGate* frame_gate = nullptr);
 
 // ---------------------------------------------------------------------------
 // Issue #576: the in-run preload of recorded pipeline states at device creation
@@ -1018,6 +1085,9 @@ struct PipelinePreloadStats {
     uint64_t refused = 0;
     uint64_t cancelled = 0;
     uint64_t admitted_bytes = 0;
+    // Issue #932: states the plan refused because the compile gate's
+    // free-memory admission refused their compile size; included in `refused`.
+    uint64_t refused_by_memory_gate = 0;
     PreloadStopReason stop = PreloadStopReason::kNone;
 };
 
@@ -1035,11 +1105,18 @@ struct PipelinePreloadPlan {
 // remaining state is admitted through `ceiling`, where the first refusal
 // defers that state and every later one to on-demand loading. No state is
 // skipped because another pool or another device already built it: every
-// device lifts into its own cache.
+// device lifts into its own cache. Issue #932: with a non-null `frame_gate`
+// whose memory gate is armed, each remaining state is first admitted through
+// the gate's free-memory admission (`AdmitCompile`) with its recorded
+// `shader_bytes`; a refused state is counted in `refused` and
+// `refused_by_memory_gate` and left for on-demand loading, and the plan's stop
+// is `memory-reserve` when the ceiling stopped nothing. With the gate off the
+// plan is the call it was.
 PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
                                         const PipelineWorkerPool& known_bad,
                                         WarmStartPreloadCeiling* ceiling,
-                                        const std::function<bool()>& cancelled = {});
+                                        const std::function<bool()>& cancelled = {},
+                                        PipelineFrameGate* frame_gate = nullptr);
 
 // One in-run preload: the plan, the submission of its admitted states to the
 // pool's workers, and the live counters. `Start` never waits for a worker, so
@@ -1063,7 +1140,8 @@ public:
         const std::function<Status(const PipelineBookEntry&)>& compile,
         WarmStartPreloadCeiling* ceiling = nullptr,
         const std::function<bool()>& cancelled = {},
-        uint32_t workers = kDefaultPipelineWorkers);
+        uint32_t workers = kDefaultPipelineWorkers,
+        PipelineFrameGate* frame_gate = nullptr);
 
     // Stops the plan at the next state it has not admitted yet; the plan is
     // built synchronously inside Start, so after Start returns this latches the

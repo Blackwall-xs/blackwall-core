@@ -705,6 +705,7 @@ const char* PreloadStopReasonName(PreloadStopReason reason) noexcept {
         case PreloadStopReason::kCardBudget: return "card-budget";
         case PreloadStopReason::kRamHeadroom: return "ram-headroom";
         case PreloadStopReason::kCommitHeadroom: return "commit-headroom";
+        case PreloadStopReason::kMemoryReserve: return "memory-reserve";
         case PreloadStopReason::kNone: break;
     }
     return "none";
@@ -995,6 +996,92 @@ std::vector<uint64_t> PipelineFrameGate::DeferredKeys() const {
 PipelineFrameGateStats PipelineFrameGate::Stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #932: the deferred builds of a pooled compile
+// ---------------------------------------------------------------------------
+
+PipelineDeferredBuilds::PipelineDeferredBuilds(uint32_t cap)
+    : cap_(cap == 0 ? kDefaultDeferredBuildsCap : cap) {}
+
+std::shared_ptr<void> PipelineDeferredBuilds::Find(uint64_t key) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = holders_.find(key);
+    return it == holders_.end() ? std::shared_ptr<void>() : it->second;
+}
+
+void PipelineDeferredBuilds::Keep(uint64_t key, std::shared_ptr<void> holder) {
+    if (!holder) return;
+    // A dropped holder is released after the lock is let go, so a holder's
+    // destructor never runs under the store's mutex.
+    std::shared_ptr<void> dropped;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto existing = holders_.find(key);
+        if (existing != holders_.end()) {
+            // Replacing a holder keeps the key's place in the eviction order.
+            dropped = std::move(existing->second);
+            existing->second = std::move(holder);
+            ++kept_;
+            return;
+        }
+        while (holders_.size() >= cap_ && !order_.empty()) {
+            const uint64_t oldest = order_.front();
+            order_.pop_front();
+            const auto it = holders_.find(oldest);
+            if (it == holders_.end()) continue;
+            dropped = std::move(it->second);
+            holders_.erase(it);
+            ++evicted_;
+        }
+        holders_.emplace(key, std::move(holder));
+        order_.push_back(key);
+        ++kept_;
+    }
+}
+
+std::shared_ptr<void> PipelineDeferredBuilds::Take(uint64_t key) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = holders_.find(key);
+    if (it == holders_.end()) return std::shared_ptr<void>();
+    std::shared_ptr<void> holder = std::move(it->second);
+    holders_.erase(it);
+    order_.erase(std::remove(order_.begin(), order_.end(), key), order_.end());
+    ++taken_;
+    return holder;
+}
+
+void PipelineDeferredBuilds::Forget(uint64_t key) {
+    std::shared_ptr<void> dropped;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = holders_.find(key);
+        if (it == holders_.end()) return;
+        dropped = std::move(it->second);
+        holders_.erase(it);
+        order_.erase(std::remove(order_.begin(), order_.end(), key), order_.end());
+    }
+}
+
+uint32_t PipelineDeferredBuilds::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<uint32_t>(holders_.size());
+}
+
+uint64_t PipelineDeferredBuilds::kept() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return kept_;
+}
+
+uint64_t PipelineDeferredBuilds::taken() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return taken_;
+}
+
+uint64_t PipelineDeferredBuilds::evicted() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return evicted_;
 }
 
 // ---------------------------------------------------------------------------
@@ -1554,13 +1641,18 @@ PipelineAwaitResult PipelineWorkerPool::AwaitGated(uint64_t key,
 }
 
 bool PipelineWorkerPool::SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
-                                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost) {
+                                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost,
+                                       CompileGateReason* refused_reason) {
+    if (refused_reason != nullptr) *refused_reason = CompileGateReason::kNone;
     // Issue #593: the free-memory gate is asked before anything is queued, so a
     // refused large compile starts no work and is counted as a refusal. With the
     // reserve switch off the gate is never asked and the submission is Submit.
-    if (gate.memory_gate_armed() &&
-        gate.AdmitCompile(compile_bytes) != CompileGateReason::kNone) {
-        return false;
+    if (gate.memory_gate_armed()) {
+        const CompileGateReason reason = gate.AdmitCompile(compile_bytes);
+        if (reason != CompileGateReason::kNone) {
+            if (refused_reason != nullptr) *refused_reason = reason;
+            return false;
+        }
     }
     return Submit(key, std::move(compile), std::move(device_lost));
 }
@@ -1937,7 +2029,8 @@ std::vector<PipelineBookEntry> WarmupShard(const std::vector<PipelineBookEntry>&
 WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
                                PipelineWorkerPool& pool,
                                const std::function<Status(const PipelineBookEntry&)>& compile,
-                               WarmStartPreloadCeiling* ceiling) {
+                               WarmStartPreloadCeiling* ceiling,
+                               PipelineFrameGate* frame_gate) {
     WarmupReport report;
     report.entries = shard.size();
     const Clock::time_point start = Clock::now();
@@ -1955,6 +2048,15 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
         if (pool.IsDone(entry.key)) {
             // Built in this process already; no second compile is started.
             warmed.fetch_add(1, std::memory_order_relaxed);
+            continue;
+        }
+        // Issue #932: the compile gate's free-memory admission, asked before
+        // the ceiling charges the state, so a state the gate refuses leaves the
+        // ceiling's room for the states that follow. With the reserve switch off
+        // the gate is never asked and this is the warm-up it was.
+        if (frame_gate != nullptr && frame_gate->memory_gate_armed() &&
+            frame_gate->AdmitCompile(entry.shader_bytes) != CompileGateReason::kNone) {
+            ++report.refused_by_memory_gate;
             continue;
         }
         // Issue #525: the preload ceiling. The first state the ceiling refuses
@@ -1978,8 +2080,12 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
     }
     pool.Drain();
     report.warmed = warmed.load(std::memory_order_relaxed);
-    report.failed = report.unique - report.warmed - report.skipped_bad - report.deferred_by_ceiling;
+    report.failed = report.unique - report.warmed - report.skipped_bad - report.deferred_by_ceiling -
+                     report.refused_by_memory_gate;
     if (ceiling != nullptr) report.preload_stop = ceiling->stop_reason();
+    if (report.preload_stop == PreloadStopReason::kNone && report.refused_by_memory_gate != 0) {
+        report.preload_stop = PreloadStopReason::kMemoryReserve;
+    }
     for (const PipelineBookEntry& entry : shard) {
         if (pool.IsSlow(entry.key)) ++report.slow;
     }
@@ -1994,12 +2100,14 @@ WarmupReport WarmPipelineShard(const std::vector<PipelineBookEntry>& shard,
 PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& book,
                                         const PipelineWorkerPool& known_bad,
                                         WarmStartPreloadCeiling* ceiling,
-                                        const std::function<bool()>& cancelled) {
+                                        const std::function<bool()>& cancelled,
+                                        PipelineFrameGate* frame_gate) {
     PipelinePreloadPlan plan;
     plan.stats.entries = book.size();
     std::set<uint64_t> seen;
     bool stopped_by_ceiling = false;
     bool stopped_by_cancel = false;
+    bool refused_by_memory = false;
     for (const PipelineBookEntry& entry : book) {
         // The same key twice in the book is one state; the second record is not
         // a second state and costs nothing.
@@ -2033,6 +2141,19 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
             ++plan.stats.refused;
             continue;
         }
+        // Issue #932: the compile gate's free-memory admission, asked before
+        // the ceiling charges the state, so a state the gate refuses (a compile
+        // at or above the large-compile class while free memory is below the
+        // reserve) is refused under the named stop reason and loads on demand
+        // without spending the preload ceiling's room. With the reserve switch
+        // off the gate is never asked and the plan is the one it was.
+        if (frame_gate != nullptr && frame_gate->memory_gate_armed() &&
+            frame_gate->AdmitCompile(entry.shader_bytes) != CompileGateReason::kNone) {
+            ++plan.stats.refused;
+            ++plan.stats.refused_by_memory_gate;
+            refused_by_memory = true;
+            continue;
+        }
         if (ceiling != nullptr && !ceiling->Admit(entry.shader_bytes)) {
             stopped_by_ceiling = true;
             ++plan.stats.deferred;
@@ -2043,6 +2164,9 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
         plan.admitted.push_back(entry);
     }
     if (ceiling != nullptr) plan.stats.stop = ceiling->stop_reason();
+    if (plan.stats.stop == PreloadStopReason::kNone && refused_by_memory) {
+        plan.stats.stop = PreloadStopReason::kMemoryReserve;
+    }
     return plan;
 }
 
@@ -2073,7 +2197,8 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
     const std::function<Status(const PipelineBookEntry&)>& compile,
     WarmStartPreloadCeiling* ceiling,
     const std::function<bool()>& cancelled,
-    uint32_t workers) {
+    uint32_t workers,
+    PipelineFrameGate* frame_gate) {
     auto impl = std::make_shared<Impl>();
     impl->counters = std::make_shared<PreloadCounters>();
     const std::shared_ptr<PreloadCounters> counters = impl->counters;
@@ -2081,7 +2206,8 @@ std::shared_ptr<PipelinePreloadRun> PipelinePreloadRun::Start(
         return counters->cancel_requested.load(std::memory_order_relaxed) ||
                (cancelled && cancelled());
     };
-    PipelinePreloadPlan plan = PlanPipelinePreload(book, known_bad, ceiling, stop_requested);
+    PipelinePreloadPlan plan =
+        PlanPipelinePreload(book, known_bad, ceiling, stop_requested, frame_gate);
     impl->base = plan.stats;
     impl->pool = std::make_unique<PipelineWorkerPool>(
         workers, kDefaultPipelineWaitMs, kDefaultSlowPipelineMicros, kDefaultBadPipelineStrikes,
