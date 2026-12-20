@@ -291,7 +291,15 @@ struct GpuFenceContext {
 FenceSliceResult WaitSliceOnEvent(void* context, uint32_t slice_ms) {
     auto* state = static_cast<GpuFenceContext*>(context);
     const DWORD result = WaitForSingleObject(state->event, slice_ms);
-    if (result == WAIT_OBJECT_0) return FenceSliceResult::Signalled;
+    if (result == WAIT_OBJECT_0) {
+        // The event can carry a signal that belongs to an earlier arming of
+        // the same event. Only the fence's own completed value answers for
+        // this wait: a value still below the awaited one is not completion.
+        return ClassifyFenceCompletedValue(state->fence->GetCompletedValue(),
+                                           state->awaited) == FenceCompletedState::Reached
+                   ? FenceSliceResult::Signalled
+                   : FenceSliceResult::Timeout;
+    }
     if (result == WAIT_TIMEOUT) return FenceSliceResult::Timeout;
     // WAIT_FAILED, WAIT_ABANDONED and anything else the wait object reports:
     // the slice could not be served, fail fast instead of burning the bound.
@@ -307,6 +315,20 @@ int32_t FenceDeviceRemovedReason(void* context) {
 FenceCompletedState CompletedFenceState(void* context) {
     auto* state = static_cast<GpuFenceContext*>(context);
     return ClassifyFenceCompletedValue(state->fence->GetCompletedValue(), state->awaited);
+}
+
+FenceCompletedState ArmedCompletedFenceState(void* context) {
+    auto* state = static_cast<GpuFenceContext*>(context);
+    const FenceCompletedState state_read =
+        ClassifyFenceCompletedValue(state->fence->GetCompletedValue(), state->awaited);
+    // Once the completion event is armed, completion is answered by the event
+    // wait, which consumes the auto-reset signal. Settling on Reached here
+    // would return with the armed event still signalled, and the next wait
+    // would read that leftover signal as its own completion. Only the
+    // all-ones value settles the wait from the probe, because no submission
+    // will ever signal the event for it.
+    return state_read == FenceCompletedState::Invalid ? FenceCompletedState::Invalid
+                                                      : FenceCompletedState::Pending;
 }
 
 }  // namespace
@@ -336,12 +358,19 @@ FenceWaitReport WaitGpuFenceSliced(void* device_ptr, void* fence_ptr, uint64_t v
     // the event at once, and an auto-reset event nobody waits on afterwards
     // stays signalled - the next frame's wait would then return before that
     // frame's GPU work has run, which is the bug this single call avoids.
-    if (FAILED(fence->SetEventOnCompletion(value, static_cast<HANDLE>(event)))) {
+    // A signal left over from an earlier arming of the same event is cleared
+    // before arming, so it cannot be read as this wait's completion either.
+    HANDLE completion_event = static_cast<HANDLE>(event);
+    ResetEvent(completion_event);
+    if (FAILED(fence->SetEventOnCompletion(value, completion_event))) {
         return report;
     }
     const FenceWaitReport wait_report =
         WaitResidencyHeartbeat(&context, &WaitSliceOnEvent, &FenceDeviceRemovedReason,
-                               timeout_ms, &CompletedFenceState);
+                               timeout_ms, &ArmedCompletedFenceState);
+    // The wait leaves the event clear for the next wait, whether it ended on
+    // the event, on the probe or on the bound.
+    ResetEvent(completion_event);
     if (heartbeat &&
         (FenceWaitTimedOut(wait_report.outcome) ||
          wait_report.outcome == FenceWaitOutcome::DeviceRemoved)) {
