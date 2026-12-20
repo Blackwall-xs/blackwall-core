@@ -14,6 +14,7 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -30,6 +31,7 @@
 #include <condition_variable>
 #include <queue>
 #include <thread>
+#include <type_traits>
 
 #include "blackwall/gpu/adapter_vendor.h"
 #include "blackwall/gpu/async_submit.h"
@@ -2788,6 +2790,249 @@ std::uint64_t GraphicsShaderBytecodeBytes(const D3D12_GRAPHICS_PIPELINE_STATE_DE
 // ---------------------------------------------------------------------------
 using ComVtableFn = intptr_t (BLACKWALL_GDK_CALLBACK*)(void*, uintptr_t, uintptr_t, uintptr_t);
 
+// ---------------------------------------------------------------------------
+// Issue #936: the guest-call exception boundary over every shim proxy slot
+// ---------------------------------------------------------------------------
+//
+// Every handler a guest reaches through a proxy vtable slot runs inside the
+// shared boundary of include/blackwall/gdk/xgameruntime_abi.h. One wrapper per
+// (family, slot) keeps the handler's own parameter list, so arguments past the
+// fourth are forwarded unchanged, and holds the one contained-exception counter
+// of that helper call site beside the process-wide total. A call that does not
+// throw takes one relaxed atomic load, no lock, no allocation and no
+// formatting; a throw is contained, counted, logged as one named line and
+// answered E_FAIL.
+constexpr size_t kProxySlotFamilyCount =
+    static_cast<size_t>(D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT);
+constexpr size_t kProxySlotLimit = 160;  // D3D12XBOX_VTABLE_SLOT_LIMIT
+
+// Named after D3D12XBOX_PROXY_VTABLE_FAMILY, in enum order.
+constexpr const char* kProxyFamilyDisplayNames[kProxySlotFamilyCount] = {
+    "XboxID3D12Device",         "XboxID3D12CommandQueue",
+    "XboxID3D12GraphicsCommandList", "XboxID3D12DmaCommandList",
+    "XboxIDXGIDevice",           "XboxID3D12PipelineLibrary",
+    "XboxIDXGIOutput",           "XboxIDXGIAdapter",
+    "XboxID3D12DescriptorHeap",  "XboxID3D12Fence",
+    "XboxID3D12CommandAllocator", "XboxID3D12Object",
+    "XboxID3D12Heap",            "XboxID3D12Resource",
+};
+
+// A fixed-size set of atomic counters, zeroed before any guest call can run.
+template <size_t N>
+struct ContainedCounterSet {
+    std::atomic<uint64_t> counters[N];
+    ContainedCounterSet() noexcept {
+        for (size_t i = 0; i < N; ++i) counters[i].store(0, std::memory_order_relaxed);
+    }
+    std::atomic<uint64_t>& operator[](size_t index) noexcept { return counters[index]; }
+};
+
+// Issue #830: host exceptions contained at the guest-call boundary, counted
+// once per contained throw and shown on the [STATS] line as hostexc=.
+std::atomic<uint64_t> g_contained_host_exceptions{0};
+// Issue #936: the four callbacks converted by issue #830, one counter each.
+ContainedCounterSet<static_cast<size_t>(D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT)>
+    g_contained_callback_sites;
+// Issue #936: one contained-exception counter per proxy vtable slot.
+std::array<ContainedCounterSet<kProxySlotLimit>, kProxySlotFamilyCount>
+    g_proxy_slot_contained;
+
+uint64_t ContainedCallbackSiteCount(uint32_t site) noexcept {
+    if (site >= static_cast<uint32_t>(D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT)) return 0;
+    return g_contained_callback_sites[site].load(std::memory_order_relaxed);
+}
+
+uint64_t ProxySlotFamilyContainedCount(uint32_t family) noexcept {
+    if (family >= kProxySlotFamilyCount) return 0;
+    uint64_t sum = 0;
+    for (size_t slot = 0; slot < kProxySlotLimit; ++slot) {
+        sum += g_proxy_slot_contained[family][slot].load(std::memory_order_relaxed);
+    }
+    return sum;
+}
+
+// Issue #936: the per-call-site contained-exception fields the [STATS] line
+// carries beside hostexc=<total>: the four converted callbacks and one total
+// per proxy vtable family.
+void FormatGuestCallSiteExceptionFields(char* out, size_t capacity) noexcept {
+    using blackwall::gdk::ContainedHostExceptionSite;
+    const ContainedHostExceptionSite sites[] = {
+        {"hostexc_gfxpso",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_GRAPHICS_PIPELINE_STATE)},
+        {"hostexc_comppso",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_COMPUTE_PIPELINE_STATE)},
+        {"hostexc_libcreate",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_LIBRARY)},
+        {"hostexc_cachedesc",
+         ContainedCallbackSiteCount(D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_STATE_CACHE_DESC)},
+        {"hostexc_dev", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DEVICE)},
+        {"hostexc_queue", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE)},
+        {"hostexc_list",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST)},
+        {"hostexc_dma", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST)},
+        {"hostexc_dxgidev", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE)},
+        {"hostexc_lib",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY)},
+        {"hostexc_out", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT)},
+        {"hostexc_adapter", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER)},
+        {"hostexc_dsheap",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP)},
+        {"hostexc_fence", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_FENCE)},
+        {"hostexc_alloc",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR)},
+        {"hostexc_simple",
+         ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT)},
+        {"hostexc_heap", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_HEAP)},
+        {"hostexc_rsrc", ProxySlotFamilyContainedCount(D3D12XBOX_PROXY_VTABLE_RESOURCE)},
+    };
+    blackwall::gdk::FormatContainedHostExceptionSiteFields(
+        out, capacity, sites, sizeof(sites) / sizeof(sites[0]));
+}
+
+// Test-only injection of a throwing implementation on one proxy slot. An
+// ordinary run never arms it, so the guard reads the one armed_count atomic,
+// sees zero and skips the slot lookup.
+constexpr uint32_t kProxySlotThrowArmFree = 0xFFFFFFFFu;
+constexpr size_t kProxySlotThrowArmCapacity = 8;
+constexpr uint32_t kProxySlotThrowModeStd = 1;
+constexpr uint32_t kProxySlotThrowModeUnknown = 2;
+
+struct ProxySlotThrowArm {
+    std::atomic<uint32_t> family;
+    std::atomic<uint32_t> slot;
+    std::atomic<uint32_t> mode;
+};
+
+struct ProxySlotThrowArmTable {
+    ProxySlotThrowArm entries[kProxySlotThrowArmCapacity];
+    std::atomic<uint32_t> armed_count{0};
+    ProxySlotThrowArmTable() noexcept {
+        for (auto& entry : entries) {
+            entry.family.store(kProxySlotThrowArmFree, std::memory_order_relaxed);
+            entry.slot.store(0, std::memory_order_relaxed);
+            entry.mode.store(0, std::memory_order_relaxed);
+        }
+    }
+};
+
+ProxySlotThrowArmTable g_proxy_slot_throw_arms;
+
+// The mode armed for one slot, or 0 when it is not armed.
+uint32_t ArmedProxySlotThrowMode(uint32_t family, uint32_t slot) noexcept {
+    for (auto& entry : g_proxy_slot_throw_arms.entries) {
+        if (entry.family.load(std::memory_order_relaxed) == family &&
+            entry.slot.load(std::memory_order_relaxed) == slot) {
+            return entry.mode.load(std::memory_order_relaxed);
+        }
+    }
+    return 0;
+}
+
+// A std::exception-derived throw value that carries no allocation itself.
+struct ProxySlotInjectedException : std::exception {
+    const char* what() const noexcept override { return "injected proxy slot throw"; }
+};
+
+// Raises the armed throw, if any, inside the boundary body.
+template <uint32_t Family, uint32_t Slot>
+void RaiseArmedProxySlotThrow() {
+    if (g_proxy_slot_throw_arms.armed_count.load(std::memory_order_relaxed) == 0) return;
+    const uint32_t mode = ArmedProxySlotThrowMode(Family, Slot);
+    if (mode == kProxySlotThrowModeStd) throw ProxySlotInjectedException{};
+    if (mode == kProxySlotThrowModeUnknown) throw 0x936u;
+}
+
+// The call-site name a guarded handler logs when it contains a throw: the
+// handler's own name as source text, as a structural template parameter.
+template <size_t N>
+struct ProxySlotCallSiteName {
+    char text[N]{};
+    constexpr ProxySlotCallSiteName(const char* source) {
+        for (size_t i = 0; i < N; ++i) text[i] = source[i];
+    }
+};
+
+// One guarded wrapper per handler signature: the wrapper's parameter list is
+// the handler's own, so every argument reaches the handler unchanged.
+template <typename FnType>
+struct ProxySlotWrapperFor;
+
+template <typename R, typename... Args>
+struct ProxySlotWrapperFor<R (*)(Args...)> {
+    template <uint32_t Family, uint32_t Slot, auto Fn, ProxySlotCallSiteName Name>
+    struct Wrapper {
+        static R BLACKWALL_GDK_CALLBACK Call(Args... args) noexcept {
+            static_assert(Family < kProxySlotFamilyCount, "proxy family out of range");
+            static_assert(Slot < kProxySlotLimit, "proxy slot out of range");
+            const intptr_t answer = blackwall::gdk::RunGuestCallBoundary(
+                Name.text, g_contained_host_exceptions,
+                [&]() -> intptr_t {
+                    RaiseArmedProxySlotThrow<Family, Slot>();
+                    if constexpr (std::is_void_v<R>) {
+                        (*Fn)(args...);
+                        return 0;
+                    } else {
+                        return static_cast<intptr_t>((*Fn)(args...));
+                    }
+                },
+                stderr, &g_proxy_slot_contained[Family][Slot]);
+            if constexpr (std::is_void_v<R>) {
+                (void)answer;
+                return;
+            } else {
+                return static_cast<R>(answer);
+            }
+        }
+    };
+};
+
+// Builds the guarded handler pointer for one wired slot. `entry_type` is the
+// table's function pointer type (ComVtableFn, or PipelineLibraryFn for the
+// pipeline library table).
+template <typename Entry, uint32_t Family, uint32_t Slot, auto Fn, ProxySlotCallSiteName Name>
+Entry GuardedProxySlot() noexcept {
+    using Wrapper =
+        typename ProxySlotWrapperFor<decltype(Fn)>::template Wrapper<Family, Slot, Fn, Name>;
+    return reinterpret_cast<Entry>(&Wrapper::Call);
+}
+
+#define BW_GUARD_PROXY_SLOT(entry_type, family, slot, fn)                                   \
+    GuardedProxySlot<entry_type, static_cast<uint32_t>(family),                             \
+                     static_cast<uint32_t>(slot), &fn,                                      \
+                     ProxySlotCallSiteName<sizeof(#fn)>{#fn}>()
+
+// Issue #936: the three IUnknown slots (0 QueryInterface, 1 AddRef, 2 Release)
+// of every proxy table go through the same guard as the rest of its wired
+// slots, so a throw raised there is contained and answered with E_FAIL too.
+
+// Runs one counted probe slot body inside the boundary. Probe slots answer
+// E_NOTIMPL, so the formatted name costs nothing on a hot path.
+template <uint32_t Family, uint32_t Slot, typename Body>
+intptr_t RunProxySlotProbeBoundary(Body&& body) noexcept {
+    static_assert(Family < kProxySlotFamilyCount, "proxy family out of range");
+    static_assert(Slot < kProxySlotLimit, "proxy slot out of range");
+    char name[96];
+    std::snprintf(name, sizeof(name), "%s::vtable[%u]", kProxyFamilyDisplayNames[Family],
+                  static_cast<unsigned>(Slot));
+    return blackwall::gdk::RunGuestCallBoundary(
+        name, g_contained_host_exceptions,
+        [&]() -> intptr_t {
+            RaiseArmedProxySlotThrow<Family, Slot>();
+            return static_cast<intptr_t>(body());
+        },
+        stderr, &g_proxy_slot_contained[Family][Slot]);
+}
+
+// Runs one of the four converted callbacks inside the boundary against its own
+// call-site counter beside the process-wide total.
+template <typename Body>
+intptr_t RunShimGuestCallBoundary(const char* call_name, size_t callback_site,
+                                  Body&& body) noexcept {
+    return blackwall::gdk::RunGuestCallBoundary(
+        call_name, g_contained_host_exceptions, std::forward<Body>(body), stderr,
+        &g_contained_callback_sites[callback_site]);
+}
+
 struct ProxyGuid {
     uint32_t d1;
     uint16_t d2;
@@ -3207,22 +3452,25 @@ intptr_t BLACKWALL_GDK_CALLBACK OutputProxyRelease(void* self, uintptr_t, uintpt
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK OutputProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxIDXGIOutput", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        // Formatted into a local buffer and written with one call, for the same
-        // reason the device's traced slot is: std::cerr's hex/dec manipulators
-        // are shared state, and a second thread logging a decimal count while
-        // they are set prints that count as hexadecimal.
-        char line[128];
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] XboxIDXGIOutput::vtable[%d](a1=0x%llx, a2=0x%llx, "
-                      "a3=0x%llx) -> E_NOTIMPL\n",
-                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-                      static_cast<unsigned long long>(a3));
-        std::fputs(line, stderr);
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxIDXGIOutput", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            // Formatted into a local buffer and written with one call, for the same
+            // reason the device's traced slot is: std::cerr's hex/dec manipulators
+            // are shared state, and a second thread logging a decimal count while
+            // they are set prints that count as hexadecimal.
+            char line[128];
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][d3d12_xs] XboxIDXGIOutput::vtable[%d](a1=0x%llx, a2=0x%llx, "
+                          "a3=0x%llx) -> E_NOTIMPL\n",
+                          Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                          static_cast<unsigned long long>(a3));
+            std::fputs(line, stderr);
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 // The console's display-mode description: the host's DXGI_MODE_DESC fields and
@@ -3290,11 +3538,11 @@ intptr_t BLACKWALL_GDK_CALLBACK OutputProxyGetDisplayModeListX(
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::index_sequence<Is...>) {
     return {
-        &OutputProxyQueryInterface,
-        &OutputProxyAddRef,
-        &OutputProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 0, OutputProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 1, OutputProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 2, OutputProxyRelease),
         &OutputProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -3304,10 +3552,10 @@ constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeOutputProxyVtable(std::
 // not the last: it is overridden below with the console's mode-list query.
 std::array<ComVtableFn, 24> BuildOutputProxyVtable() {
     auto vtbl = MakeOutputProxyVtable(std::make_index_sequence<21>{});
-    vtbl[3] = &OutputProxySetPrivateData;
-    vtbl[4] = &OutputProxySetPrivateDataInterface;
-    vtbl[5] = &OutputProxyGetPrivateData;
-    vtbl[21] = reinterpret_cast<ComVtableFn>(&OutputProxyGetDisplayModeListX);  // +0xa8
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 3, OutputProxySetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 4, OutputProxySetPrivateDataInterface);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 5, OutputProxyGetPrivateData);
+    vtbl[21] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT, 21, OutputProxyGetDisplayModeListX);  // +0xa8
     return vtbl;
 }
 
@@ -3437,34 +3685,37 @@ intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyEnumOutputs(void* self, uintptr_t in
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK AdapterProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxIDXGIAdapter", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIAdapter::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxIDXGIAdapter", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIAdapter::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAdapterProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeAdapterProxyVtable(std::index_sequence<Is...>) {
     return {
-        &AdapterProxyQueryInterface,
-        &AdapterProxyAddRef,
-        &AdapterProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 0, AdapterProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 1, AdapterProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 2, AdapterProxyRelease),
         &AdapterProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
 
 std::array<ComVtableFn, 24> BuildAdapterProxyVtable() {
     auto vtbl = MakeAdapterProxyVtable(std::make_index_sequence<21>{});
-    vtbl[3] = &AdapterProxySetPrivateData;
-    vtbl[4] = &AdapterProxySetPrivateDataInterface;
-    vtbl[5] = &AdapterProxyGetPrivateData;
-    vtbl[7] = &AdapterProxyEnumOutputs;
-    vtbl[8] = &AdapterProxyGetDesc;
-    vtbl[10] = &AdapterProxyGetDesc1;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 3, AdapterProxySetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 4, AdapterProxySetPrivateDataInterface);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 5, AdapterProxyGetPrivateData);
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 7, AdapterProxyEnumOutputs);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 8, AdapterProxyGetDesc);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER, 10, AdapterProxyGetDesc1);
     return vtbl;
 }
 
@@ -4087,37 +4338,40 @@ intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyGetGPUStart(void* self, uintptr_t a
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DescHeapProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12DescriptorHeap", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12DescriptorHeap::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12DescriptorHeap", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12DescriptorHeap::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDescHeapProxyVtable(std::index_sequence<Is...>) {
     return {
-        &DescHeapProxyQueryInterface,
-        &DescHeapProxyAddRef,
-        &DescHeapProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 0, DescHeapProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 1, DescHeapProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 2, DescHeapProxyRelease),
         &DescHeapProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
 
 std::array<ComVtableFn, 16> BuildDescHeapProxyVtable() {
     auto vtbl = MakeDescHeapProxyVtable(std::make_index_sequence<13>{});
-    vtbl[3] = &DescHeapProxyGetPrivateData;
-    vtbl[4] = &DescHeapProxySetPrivateData;
-    vtbl[5] = &DescHeapProxySetPrivateDataInterface;
-    vtbl[6] = &DescHeapProxySetName;      // +0x30
-    vtbl[7] = &DescHeapProxyGetDevice;    // +0x38 (ID3D12DeviceChild)
-    vtbl[8] = &DescHeapProxyGetDesc;      // +0x40 (ID3D12DescriptorHeap)
-    vtbl[9] = &DescHeapProxyGetCPUStart;  // +0x48 (verified in ConceptDestruction.exe: returns SIZE_T in RAX)
-    vtbl[10] = &DescHeapProxyGetGPUStart; // +0x50
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 3, DescHeapProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 4, DescHeapProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 5, DescHeapProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 6, DescHeapProxySetName);  // +0x30
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 7, DescHeapProxyGetDevice);  // +0x38 (ID3D12DeviceChild)
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 8, DescHeapProxyGetDesc);  // +0x40 (ID3D12DescriptorHeap)
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 9, DescHeapProxyGetCPUStart);  // +0x48 (verified in ConceptDestruction.exe: returns SIZE_T in RAX)
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 10, DescHeapProxyGetGPUStart);  // +0x50
     return vtbl;
 }
 
@@ -4194,28 +4448,36 @@ intptr_t BLACKWALL_GDK_CALLBACK FenceProxySignal(void* self, uintptr_t val, uint
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK FenceProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12Fence", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Fence::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_FENCE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12Fence", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Fence::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeFenceProxyVtable(std::index_sequence<Is...>) {
-    return {&FenceProxyQueryInterface, &FenceProxyAddRef, &FenceProxyRelease, &FenceProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeFenceProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 0, FenceProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 1, FenceProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 2, FenceProxyRelease),
+        &FenceProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildFenceProxyVtable() {
     auto vtbl = MakeFenceProxyVtable(std::make_index_sequence<13>{});
-    vtbl[3] = &FenceProxyGetPrivateData;
-    vtbl[4] = &FenceProxySetPrivateData;
-    vtbl[5] = &FenceProxySetPrivateDataInterface;
-    vtbl[6] = &FenceProxySetName;
-    vtbl[8] = &FenceProxyGetCompletedValue;
-    vtbl[9] = &FenceProxySetEventOnCompletion;
-    vtbl[10] = &FenceProxySignal;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 3, FenceProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 4, FenceProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 5, FenceProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 6, FenceProxySetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 8, FenceProxyGetCompletedValue);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 9, FenceProxySetEventOnCompletion);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_FENCE, 10, FenceProxySignal);
     return vtbl;
 }
 const auto kXboxFenceProxyVtbl = BuildFenceProxyVtable();
@@ -4275,27 +4537,35 @@ intptr_t BLACKWALL_GDK_CALLBACK AllocProxyReset(void* self, uintptr_t, uintptr_t
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK AllocProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12CommandAllocator", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandAllocator::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12CommandAllocator", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandAllocator::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeAllocProxyVtable(std::index_sequence<Is...>) {
-    return {&AllocProxyQueryInterface, &AllocProxyAddRef, &AllocProxyRelease, &AllocProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeAllocProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 0, AllocProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 1, AllocProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 2, AllocProxyRelease),
+        &AllocProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildAllocProxyVtable() {
     auto vtbl = MakeAllocProxyVtable(std::make_index_sequence<13>{});
-    vtbl[3] = &AllocProxyGetPrivateData;
-    vtbl[4] = &AllocProxySetPrivateData;
-    vtbl[5] = &AllocProxySetPrivateDataInterface;
-    vtbl[6] = &AllocProxySetName;
-    vtbl[8] = &AllocProxyReset;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 3, AllocProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 4, AllocProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 5, AllocProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 6, AllocProxySetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR, 8, AllocProxyReset);
     return vtbl;
 }
 const auto kXboxCommandAllocatorProxyVtbl = BuildAllocProxyVtable();
@@ -4523,31 +4793,39 @@ intptr_t BLACKWALL_GDK_CALLBACK SimpleObjSetName(void* self, uintptr_t name_ptr,
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK SimpleObjTracedSlot(void* self, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    if (blackwall::ImpactStatsEnabled()) {
-        auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
-        const char* kind = obj ? obj->kind : "Object";
-        RecordSlotImpactNamed(std::string("XboxID3D12") + kind, static_cast<uint32_t>(Slot),
-                              kImpactNotImplemented,
-                              reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    }
-    if (TraceEnabled()) {
-        auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12" << obj->kind << "::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        if (blackwall::ImpactStatsEnabled()) {
+            auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
+            const char* kind = obj ? obj->kind : "Object";
+            RecordSlotImpactNamed(std::string("XboxID3D12") + kind, static_cast<uint32_t>(Slot),
+                                  kImpactNotImplemented,
+                                  reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        }
+        if (TraceEnabled()) {
+            auto* obj = static_cast<XboxD3D12SimpleObjectProxy*>(self);
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12" << obj->kind << "::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeSimpleObjVtable(std::index_sequence<Is...>) {
-    return {&SimpleObjQueryInterface, &SimpleObjAddRef, &SimpleObjRelease, &SimpleObjTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeSimpleObjVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 0, SimpleObjQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 1, SimpleObjAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 2, SimpleObjRelease),
+        &SimpleObjTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildSimpleObjVtable() {
     auto vtbl = MakeSimpleObjVtable(std::make_index_sequence<13>{});
-    vtbl[3] = &SimpleObjGetPrivateData;
-    vtbl[4] = &SimpleObjSetPrivateData;
-    vtbl[5] = &SimpleObjSetPrivateDataInterface;
-    vtbl[6] = &SimpleObjSetName;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 3, SimpleObjGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 4, SimpleObjSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 5, SimpleObjSetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT, 6, SimpleObjSetName);
     return vtbl;
 }
 const auto kXboxSimpleObjProxyVtbl = BuildSimpleObjVtable();
@@ -6950,19 +7228,19 @@ intptr_t BLACKWALL_GDK_CALLBACK PipelineLibraryLoadComputePipeline(void* self, u
 std::array<PipelineLibraryFn, 13> BuildPipelineLibraryVtable() {
     std::array<PipelineLibraryFn, 13> vtbl{};
     for (auto& slot : vtbl) slot = &PipelineLibraryPrivateData;
-    vtbl[0] = &PipelineLibraryQueryInterface;
-    vtbl[1] = &PipelineLibraryAddRef;
-    vtbl[2] = &PipelineLibraryRelease;
-    vtbl[3] = &PipelineLibraryGetPrivateData;
-    vtbl[4] = &PipelineLibrarySetPrivateData;
-    vtbl[5] = &PipelineLibrarySetPrivateDataInterface;
-    vtbl[6] = &PipelineLibrarySetName;
-    vtbl[7] = &PipelineLibraryGetDevice;
-    vtbl[8] = &PipelineLibraryStorePipeline;
-    vtbl[9] = &PipelineLibraryLoadGraphicsPipeline;
-    vtbl[10] = &PipelineLibraryLoadComputePipeline;
-    vtbl[11] = &PipelineLibraryGetSerializedSize;
-    vtbl[12] = &PipelineLibrarySerialize;
+    vtbl[0] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 0, PipelineLibraryQueryInterface);
+    vtbl[1] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 1, PipelineLibraryAddRef);
+    vtbl[2] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 2, PipelineLibraryRelease);
+    vtbl[3] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 3, PipelineLibraryGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 4, PipelineLibrarySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 5, PipelineLibrarySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 6, PipelineLibrarySetName);
+    vtbl[7] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 7, PipelineLibraryGetDevice);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 8, PipelineLibraryStorePipeline);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 9, PipelineLibraryLoadGraphicsPipeline);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 10, PipelineLibraryLoadComputePipeline);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 11, PipelineLibraryGetSerializedSize);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(PipelineLibraryFn, D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY, 12, PipelineLibrarySerialize);
     return vtbl;
 }
 
@@ -7079,23 +7357,31 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
 }
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK HeapTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12Heap", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Heap::vtable[" << Slot << "](a1=0x" << std::hex << a1
-                  << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_HEAP, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12Heap", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Heap::vtable[" << Slot << "](a1=0x" << std::hex << a1
+                      << ", a2=0x" << a2 << ", a3=0x" << a3 << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeHeapVtable(std::index_sequence<Is...>) {
-    return {&HeapQueryInterface, &HeapAddRef, &HeapRelease, &HeapTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeHeapVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 0, HeapQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 1, HeapAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 2, HeapRelease),
+        &HeapTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 16> BuildHeapProxyVtable() {
     auto vtbl = MakeHeapVtable(std::make_index_sequence<13>{});
-    vtbl[3] = &HeapGetPrivateData;
-    vtbl[4] = &HeapSetPrivateData;
-    vtbl[5] = &HeapSetPrivateDataInterface;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 3, HeapGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 4, HeapSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_HEAP, 5, HeapSetPrivateDataInterface);
     return vtbl;
 }
 const auto kXboxHeapProxyVtbl = BuildHeapProxyVtable();
@@ -11199,35 +11485,43 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyGetHeapProperties(
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK ResProxyTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordSlotImpact("XboxID3D12Resource", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Resource::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_RESOURCE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordSlotImpact("XboxID3D12Resource", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Resource::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeResProxyVtable(std::index_sequence<Is...>) {
-    return {&ResProxyQueryInterface, &ResProxyAddRef, &ResProxyRelease, &ResProxyTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeResProxyVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 0, ResProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 1, ResProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 2, ResProxyRelease),
+        &ResProxyTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 24> BuildResProxyVtable() {
     auto vtbl = MakeResProxyVtable(std::make_index_sequence<21>{});
-    vtbl[3] = &ResProxyGetPrivateData;
-    vtbl[4] = &ResProxySetPrivateData;
-    vtbl[5] = &ResProxySetPrivateDataInterface;
-    vtbl[6] = &ResProxySetName;
-    vtbl[7] = &ResProxyGetDevice;
-    vtbl[8] = &ResProxyMap;
-    vtbl[9] = &ResProxyUnmap;
-    vtbl[10] = &ResProxyGetDesc;
-    vtbl[11] = &ResProxyGetGPUVirtualAddress;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 3, ResProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 4, ResProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 5, ResProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 6, ResProxySetName);
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 7, ResProxyGetDevice);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 8, ResProxyMap);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 9, ResProxyUnmap);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 10, ResProxyGetDesc);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 11, ResProxyGetGPUVirtualAddress);
     // The subresource read/write pair and the heap query sit where the host's
     // own ID3D12Resource puts them, right past the GPU address.
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&ResProxyWriteToSubresource);
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&ResProxyReadFromSubresource);
-    vtbl[14] = reinterpret_cast<ComVtableFn>(&ResProxyGetHeapProperties);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 12, ResProxyWriteToSubresource);
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 13, ResProxyReadFromSubresource);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_RESOURCE, 14, ResProxyGetHeapProperties);
     return vtbl;
 }
 const auto kXboxResourceProxyVtbl = BuildResProxyVtable();
@@ -13086,16 +13380,10 @@ std::atomic<uint64_t> g_pso_cache_fx_fields_defaulted{0};
 
 // Issue #830: host exceptions contained at the guest-call boundary of the
 // pipeline-state creation and pipeline-cache description callbacks, counted
-// once per contained throw and shown on the [STATS] line as hostexc=.
-std::atomic<uint64_t> g_contained_host_exceptions{0};
-
-// Runs one shim callback body inside the guest-call exception boundary defined
-// in blackwall/gdk/xgameruntime_abi.h, against this module's own counter.
-template <typename Body>
-intptr_t RunShimGuestCallBoundary(const char* call_name, Body&& body) noexcept {
-    return blackwall::gdk::RunGuestCallBoundary(call_name, g_contained_host_exceptions,
-                                                std::forward<Body>(body));
-}
+// once per contained throw and shown on the [STATS] line as hostexc=. Issue
+// #936 moved the total and the per-call-site counters to the boundary section
+// near ComVtableFn, so every proxy slot and every converted callback counter
+// exists before the first vtable is built.
 
 bool StatsEnabled() {
     static const bool enabled = []() {
@@ -13311,6 +13599,12 @@ void MaybePrintStats(uint64_t frame) {
         blackwall::gdk::FormatContainedHostExceptionStatsField(
             host_exception_fields, sizeof(host_exception_fields),
             g_contained_host_exceptions.load(std::memory_order_relaxed));
+        // Issue #936: the same count per helper call site, one field for each
+        // converted callback and one per proxy vtable family, always present
+        // so a stats run names every site even when all are zero.
+        char guest_call_site_fields[1024] = {};
+        FormatGuestCallSiteExceptionFields(guest_call_site_fields,
+                                           sizeof(guest_call_site_fields));
         // Issue #833: the console sampler-create slot counters, printed only
         // while BLACKWALL_CONSOLE_SAMPLER_DECODE arms the decode, so the line
         // with the switch off is the one it was.
@@ -13356,7 +13650,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -13375,7 +13669,7 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      frame_gpu_fields, command_allocator_fields, host_exception_fields,
-                     stall_fields,
+                     guest_call_site_fields, stall_fields,
                      frame_gate_fields, mip_residency_fields, residency_policy_fields,
                      shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
                      deferred_release_fields, hazard_gate_fields, sampler_slot_fields,
@@ -14770,41 +15064,49 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitOnAddress(
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK CmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    // Stage CORE-E3: an extended command-list slot, counted and answered
-    // `E_NOTIMPL`.
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxID3D12GraphicsCommandList", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::ostringstream line;
-        line << "[Blackwall][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
-             << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-             << ", caller=0x" << reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS())
-             << std::dec << ") -> E_NOTIMPL";
-#if defined(_WIN32)
-        // Unknown slot: show what a pointer argument refers to, to help identify it.
-        MEMORY_BASIC_INFORMATION mbi = {};
-        if (a1 > 0x10000 && VirtualQuery(reinterpret_cast<void*>(a1), &mbi, sizeof(mbi)) &&
-            mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
-            a1 + 0x80 <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
-            line << " [a1:" << std::hex;
-            for (int i = 0; i < 16; ++i) {
-                uint64_t q = 0;
-                std::memcpy(&q, reinterpret_cast<const void*>(a1 + i * 8), 8);
-                line << ' ' << q;
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        // Stage CORE-E3: an extended command-list slot, counted and answered
+        // `E_NOTIMPL`.
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12GraphicsCommandList", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::ostringstream line;
+            line << "[Blackwall][d3d12_xs] XboxID3D12GraphicsCommandList::vtable[" << Slot
+                 << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                 << ", caller=0x" << reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS())
+                 << std::dec << ") -> E_NOTIMPL";
+    #if defined(_WIN32)
+            // Unknown slot: show what a pointer argument refers to, to help identify it.
+            MEMORY_BASIC_INFORMATION mbi = {};
+            if (a1 > 0x10000 && VirtualQuery(reinterpret_cast<void*>(a1), &mbi, sizeof(mbi)) &&
+                mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+                a1 + 0x80 <= reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize) {
+                line << " [a1:" << std::hex;
+                for (int i = 0; i < 16; ++i) {
+                    uint64_t q = 0;
+                    std::memcpy(&q, reinterpret_cast<const void*>(a1 + i * 8), 8);
+                    line << ' ' << q;
+                }
+                line << std::dec << ']';
             }
-            line << std::dec << ']';
+    #endif
+            line << "\n";
+            std::cerr << line.str();
         }
-#endif
-        line << "\n";
-        std::cerr << line.str();
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeCmdListVtable(std::index_sequence<Is...>) {
-    return {&CmdListQueryInterface, &CmdListAddRef, &CmdListRelease, &CmdListTracedSlot<static_cast<int>(Is + 3)>...};
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeCmdListVtable(std::index_sequence<Is...>) {
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 0, CmdListQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 1, CmdListAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 2, CmdListRelease),
+        &CmdListTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 // ID3D12GraphicsCommandList::CopyTiles. The tiles the region names are copied
 // from a buffer that has to hold a 64 KiB tile for each of them, so a region and
@@ -15728,103 +16030,106 @@ intptr_t BLACKWALL_GDK_CALLBACK CmdListWaitForValue(
 // out of bounds.
 std::array<ComVtableFn, 150> BuildCmdListVtable() {
     auto vtbl = MakeCmdListVtable(std::make_index_sequence<147>{});
-    vtbl[3] = &CmdListGetPrivateData;
-    vtbl[4] = &CmdListSetPrivateData;
-    vtbl[5] = &CmdListSetPrivateDataInterface;
-    vtbl[6] = &CmdListSetName;
-    vtbl[8] = &CmdListGetType;
-    vtbl[9] = &CmdListClose;
-    vtbl[10] = &CmdListReset;
-    vtbl[11] = &CmdListClearState;
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&CmdListDrawInstanced);
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&CmdListDrawIndexedInstanced);
-    vtbl[14] = &CmdListDispatch;
-    vtbl[15] = reinterpret_cast<ComVtableFn>(&CmdListCopyBufferRegion);
-    vtbl[16] = reinterpret_cast<ComVtableFn>(&CmdListCopyTextureRegion);
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 3, CmdListGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 4, CmdListSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 5, CmdListSetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 6, CmdListSetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 8, CmdListGetType);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 9, CmdListClose);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 10, CmdListReset);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 11, CmdListClearState);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 12, CmdListDrawInstanced);
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 13, CmdListDrawIndexedInstanced);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 14, CmdListDispatch);
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 15, CmdListCopyBufferRegion);
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 16, CmdListCopyTextureRegion);
     // Slot 83 (+0x298) is CopyTextureRegionX: the argument list of slot 16
     // plus copy flags (0 at every observed call). Titles upload textures
-    // with it.
-    vtbl[83] = reinterpret_cast<ComVtableFn>(&CmdListCopyTextureRegion);
-    vtbl[17] = &CmdListCopyResource;
+    // with it. It shares slot 16's guarded wrapper so both slots keep the
+    // one handler address they carried before issue #936 and share its
+    // contained-exception counter.
+    vtbl[83] = vtbl[16];
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 17, CmdListCopyResource);
     // The console's list carries the host's own order a fixed distance on, so
     // CopyTiles, six slots past CopyResource, sits at 18.
-    vtbl[18] = reinterpret_cast<ComVtableFn>(&CmdListCopyTiles);
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 18, CmdListCopyTiles);
     // F28: the host-order slots the shared prefix left as stubs, 19 through 31.
-    vtbl[19] = reinterpret_cast<ComVtableFn>(&CmdListResolveSubresource);
-    vtbl[27] = reinterpret_cast<ComVtableFn>(&CmdListExecuteBundle);
-    vtbl[28] = reinterpret_cast<ComVtableFn>(&CmdListBeginQuery);
-    vtbl[29] = reinterpret_cast<ComVtableFn>(&CmdListEndQuery);
-    vtbl[30] = reinterpret_cast<ComVtableFn>(&CmdListResolveQueryData);
-    vtbl[31] = reinterpret_cast<ComVtableFn>(&CmdListSetPredication);
-    vtbl[20] = &CmdListIASetPrimitiveTopology;
-    vtbl[21] = &CmdListRSSetViewports;
-    vtbl[22] = &CmdListRSSetScissorRects;
-    vtbl[23] = &CmdListOMSetBlendFactor;
-    vtbl[24] = &CmdListOMSetStencilRef;
-    vtbl[25] = &CmdListSetPipelineState;
-    vtbl[26] = &CmdListResourceBarrier;
+    vtbl[19] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 19, CmdListResolveSubresource);
+    vtbl[27] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 27, CmdListExecuteBundle);
+    vtbl[28] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 28, CmdListBeginQuery);
+    vtbl[29] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 29, CmdListEndQuery);
+    vtbl[30] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 30, CmdListResolveQueryData);
+    vtbl[31] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 31, CmdListSetPredication);
+    vtbl[20] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 20, CmdListIASetPrimitiveTopology);
+    vtbl[21] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 21, CmdListRSSetViewports);
+    vtbl[22] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 22, CmdListRSSetScissorRects);
+    vtbl[23] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 23, CmdListOMSetBlendFactor);
+    vtbl[24] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 24, CmdListOMSetStencilRef);
+    vtbl[25] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 25, CmdListSetPipelineState);
+    vtbl[26] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 26, CmdListResourceBarrier);
     // The console's list puts every method the PC orders at 28 or later four
     // slots further on, which the map below follows.
-    vtbl[32] = &CmdListSetDescriptorHeaps;
-    vtbl[33] = &CmdListSetComputeRootSignature;
-    vtbl[34] = &CmdListSetGraphicsRootSignature;
-    vtbl[35] = &CmdListSetComputeRootDescriptorTable;
-    vtbl[36] = &CmdListSetGraphicsRootDescriptorTable;
-    vtbl[37] = &CmdListSetComputeRoot32BitConstant;
-    vtbl[38] = &CmdListSetGraphicsRoot32BitConstant;
-    vtbl[39] = reinterpret_cast<ComVtableFn>(&CmdListSetComputeRoot32BitConstants);
-    vtbl[40] = reinterpret_cast<ComVtableFn>(&CmdListSetGraphicsRoot32BitConstants);
-    vtbl[41] = &CmdListSetComputeRootCBV;
-    vtbl[42] = &CmdListSetGraphicsRootCBV;
-    vtbl[43] = &CmdListSetComputeRootSRV;
-    vtbl[44] = &CmdListSetGraphicsRootSRV;
-    vtbl[45] = &CmdListSetComputeRootUAV;
-    vtbl[46] = &CmdListSetGraphicsRootUAV;
-    vtbl[47] = &CmdListIASetIndexBuffer;
-    vtbl[48] = &CmdListIASetVertexBuffers;
-    vtbl[50] = reinterpret_cast<ComVtableFn>(&CmdListOMSetRenderTargets);
-    vtbl[51] = reinterpret_cast<ComVtableFn>(&CmdListClearDepthStencilViewTyped);
-    vtbl[52] = reinterpret_cast<ComVtableFn>(&CmdListClearRenderTargetViewTyped);
+    vtbl[32] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 32, CmdListSetDescriptorHeaps);
+    vtbl[33] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 33, CmdListSetComputeRootSignature);
+    vtbl[34] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 34, CmdListSetGraphicsRootSignature);
+    vtbl[35] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 35, CmdListSetComputeRootDescriptorTable);
+    vtbl[36] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 36, CmdListSetGraphicsRootDescriptorTable);
+    vtbl[37] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 37, CmdListSetComputeRoot32BitConstant);
+    vtbl[38] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 38, CmdListSetGraphicsRoot32BitConstant);
+    vtbl[39] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 39, CmdListSetComputeRoot32BitConstants);
+    vtbl[40] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 40, CmdListSetGraphicsRoot32BitConstants);
+    vtbl[41] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 41, CmdListSetComputeRootCBV);
+    vtbl[42] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 42, CmdListSetGraphicsRootCBV);
+    vtbl[43] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 43, CmdListSetComputeRootSRV);
+    vtbl[44] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 44, CmdListSetGraphicsRootSRV);
+    vtbl[45] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 45, CmdListSetComputeRootUAV);
+    vtbl[46] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 46, CmdListSetGraphicsRootUAV);
+    vtbl[47] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 47, CmdListIASetIndexBuffer);
+    vtbl[48] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 48, CmdListIASetVertexBuffers);
+    vtbl[50] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 50, CmdListOMSetRenderTargets);
+    vtbl[51] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 51, CmdListClearDepthStencilViewTyped);
+    vtbl[52] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 52, CmdListClearRenderTargetViewTyped);
     // F28: the clears, the discard and the render pass, in the host's order.
-    vtbl[53] = reinterpret_cast<ComVtableFn>(&CmdListClearUnorderedAccessViewUint);
-    vtbl[54] = reinterpret_cast<ComVtableFn>(&CmdListClearUnorderedAccessViewFloat);
-    vtbl[55] = reinterpret_cast<ComVtableFn>(&CmdListDiscardResource);
-    vtbl[56] = reinterpret_cast<ComVtableFn>(&CmdListBeginRenderPass);
-    vtbl[57] = reinterpret_cast<ComVtableFn>(&CmdListEndRenderPass);
+    vtbl[53] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 53, CmdListClearUnorderedAccessViewUint);
+    vtbl[54] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 54, CmdListClearUnorderedAccessViewFloat);
+    vtbl[55] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 55, CmdListDiscardResource);
+    vtbl[56] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 56, CmdListBeginRenderPass);
+    vtbl[57] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 57, CmdListEndRenderPass);
     // PC slot 56 (ExecuteIndirect) sits four slots later on the console's
     // list, past SetMarker/BeginEvent/EndEvent of the PC slot 57..59 order.
-    vtbl[60] = reinterpret_cast<ComVtableFn>(&CmdListExecuteIndirect);
-    vtbl[61] = reinterpret_cast<ComVtableFn>(&CmdListSetMarker);
-    vtbl[62] = reinterpret_cast<ComVtableFn>(&CmdListBeginEvent);
-    vtbl[63] = reinterpret_cast<ComVtableFn>(&CmdListEndEvent);
-    vtbl[67] = &CmdListFlushPipelineX;
+    vtbl[60] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 60, CmdListExecuteIndirect);
+    vtbl[61] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 61, CmdListSetMarker);
+    vtbl[62] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 62, CmdListBeginEvent);
+    vtbl[63] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 63, CmdListEndEvent);
+    vtbl[67] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 67, CmdListFlushPipelineX);
     // F8: the console's own list methods, past the shared prefix. A rectangle
     // list and a quad list are topologies, not slots, and are handled at
     // IASetPrimitiveTopology and at the draw.
-    vtbl[84] = &CmdListOMSetSampleMaskX;
-    vtbl[85] = reinterpret_cast<ComVtableFn>(&CmdListWriteValueImmediate);
-    vtbl[86] = reinterpret_cast<ComVtableFn>(&CmdListWaitOnAddress);
+    vtbl[84] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 84, CmdListOMSetSampleMaskX);
+    vtbl[85] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 85, CmdListWriteValueImmediate);
+    vtbl[86] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 86, CmdListWaitOnAddress);
     // F28: the later-interface group. Slots 65 onward are free in this table,
     // so each method keeps its host-order position offset by the two console
     // markers the table already carries, and the last two slots Close the set.
-    vtbl[65] = reinterpret_cast<ComVtableFn>(&CmdListOMSetDepthBounds);
-    vtbl[66] = reinterpret_cast<ComVtableFn>(&CmdListResolveSubresourceRegion);
-    vtbl[71] = reinterpret_cast<ComVtableFn>(&CmdListBuildRaytracingAccelerationStructure);
-    vtbl[72] = reinterpret_cast<ComVtableFn>(
-        &CmdListEmitRaytracingAccelerationStructurePostbuildInfo);
-    vtbl[73] = reinterpret_cast<ComVtableFn>(&CmdListCopyRaytracingAccelerationStructure);
-    vtbl[74] = reinterpret_cast<ComVtableFn>(&CmdListSetPipelineState1);
-    vtbl[75] = reinterpret_cast<ComVtableFn>(&CmdListDispatchRays);
-    vtbl[76] = reinterpret_cast<ComVtableFn>(&CmdListRSSetShadingRate);
-    vtbl[77] = reinterpret_cast<ComVtableFn>(&CmdListRSSetShadingRateImage);
-    vtbl[78] = reinterpret_cast<ComVtableFn>(&CmdListDispatchMesh);
-    vtbl[79] = reinterpret_cast<ComVtableFn>(&CmdListEnhancedBarrier);
-    vtbl[87] = reinterpret_cast<ComVtableFn>(&CmdListWaitForValue);
+    vtbl[65] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 65, CmdListOMSetDepthBounds);
+    vtbl[66] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 66, CmdListResolveSubresourceRegion);
+    vtbl[71] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 71, CmdListBuildRaytracingAccelerationStructure);
+    vtbl[72] = BW_GUARD_PROXY_SLOT(
+        ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 72,
+        CmdListEmitRaytracingAccelerationStructurePostbuildInfo);
+    vtbl[73] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 73, CmdListCopyRaytracingAccelerationStructure);
+    vtbl[74] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 74, CmdListSetPipelineState1);
+    vtbl[75] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 75, CmdListDispatchRays);
+    vtbl[76] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 76, CmdListRSSetShadingRate);
+    vtbl[77] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 77, CmdListRSSetShadingRateImage);
+    vtbl[78] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 78, CmdListDispatchMesh);
+    vtbl[79] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 79, CmdListEnhancedBarrier);
+    vtbl[87] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 87, CmdListWaitForValue);
     // The console's pipeline sync points, at the earlier table's 0x408/0x410.
     // The later table picks them up two slots further on through the shift
     // below, at 0x418/0x420, which is where a later kit's title calls them.
-    vtbl[129] = reinterpret_cast<ComVtableFn>(&CmdListSyncTopOfPipeX);
-    vtbl[130] = reinterpret_cast<ComVtableFn>(&CmdListSyncBottomOfPipeX);
+    vtbl[129] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 129, CmdListSyncTopOfPipeX);
+    vtbl[130] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 130, CmdListSyncBottomOfPipeX);
     return vtbl;
 }
 const auto kXboxCmdListProxyVtbl = BuildCmdListVtable();
@@ -15848,43 +16153,50 @@ const auto kXboxCmdListProxyVtblV4 = BuildCmdListVtableV4();
 // slot telemetry instead of under the graphics command list's.
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DmaCmdListTracedSlot(void*, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxID3D12DmaCommandList", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        // Formatted into a local buffer and written with one call, so the shared
-        // hex/dec manipulators of std::cerr cannot leak into another thread's line.
-        char line[160];
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] XboxID3D12DmaCommandList::vtable[%d](a1=0x%llx, "
-                      "a2=0x%llx, a3=0x%llx) -> E_NOTIMPL\n",
-                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-                      static_cast<unsigned long long>(a3));
-        std::cerr << line;
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12DmaCommandList", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            // Formatted into a local buffer and written with one call, so the shared
+            // hex/dec manipulators of std::cerr cannot leak into another thread's line.
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][d3d12_xs] XboxID3D12DmaCommandList::vtable[%d](a1=0x%llx, "
+                          "a2=0x%llx, a3=0x%llx) -> E_NOTIMPL\n",
+                          Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                          static_cast<unsigned long long>(a3));
+            std::cerr << line;
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDmaCmdListVtable(
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDmaCmdListVtable(
     std::index_sequence<Is...>) {
-    return {&CmdListQueryInterface, &CmdListAddRef, &CmdListRelease,
-            &DmaCmdListTracedSlot<static_cast<int>(Is + 3)>...};
+    return {
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 0, CmdListQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 1, CmdListAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 2, CmdListRelease),
+        &DmaCmdListTracedSlot<static_cast<int>(Is + 3)>...,
+    };
 }
 std::array<ComVtableFn, 96> BuildDmaCmdListVtable() {
     auto vtbl = MakeDmaCmdListVtable(std::make_index_sequence<93>{});
     // Issue #844: the shared private-data trio and SetName the list object
     // carries, before the copy-list methods.
-    vtbl[3] = &CmdListGetPrivateData;
-    vtbl[4] = &CmdListSetPrivateData;
-    vtbl[5] = &CmdListSetPrivateDataInterface;
-    vtbl[6] = &CmdListSetName;
-    vtbl[8] = &CmdListGetType;
-    vtbl[9] = &CmdListClose;
-    vtbl[10] = &CmdListReset;
-    vtbl[11] = reinterpret_cast<ComVtableFn>(&CmdListCopyBufferRegion);   // +0x58
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&CmdListCopyTextureRegion);  // +0x60
-    vtbl[15] = &CmdListResourceBarrier;                                   // +0x78
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 3, CmdListGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 4, CmdListSetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 5, CmdListSetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 6, CmdListSetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 8, CmdListGetType);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 9, CmdListClose);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 10, CmdListReset);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 11, CmdListCopyBufferRegion);  // +0x58
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 12, CmdListCopyTextureRegion);  // +0x60
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST, 15, CmdListResourceBarrier);  // +0x78
     return vtbl;
 }
 const auto kXboxDmaCmdListProxyVtbl = BuildDmaCmdListVtable();
@@ -16258,25 +16570,28 @@ void ApplyBottomOfPipeWrites(XboxD3D12CommandQueueProxy* obj,
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK QueueProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    // Stage CORE-E3: an extended queue slot, counted and answered `E_NOTIMPL`.
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxID3D12CommandQueue", static_cast<uint32_t>(Slot),
-                     kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        // Stage CORE-E3: an extended queue slot, counted and answered `E_NOTIMPL`.
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12CommandQueue", static_cast<uint32_t>(Slot),
+                         kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxID3D12CommandQueue::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeQueueProxyVtable(std::index_sequence<Is...>) {
     return {
-        &QueueProxyQueryInterface,
-        &QueueProxyAddRef,
-        &QueueProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 0, QueueProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 1, QueueProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 2, QueueProxyRelease),
         &QueueProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -18292,28 +18607,28 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyEnableLiveDebuggingX(
 
 std::array<ComVtableFn, 64> BuildQueueProxyVtable() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
-    vtbl[3] = &QueueProxyGetPrivateData;
-    vtbl[4] = &QueueProxySetPrivateData;
-    vtbl[5] = &QueueProxySetPrivateDataInterface;
-    vtbl[6] = &QueueProxySetName;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 3, QueueProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 4, QueueProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 5, QueueProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 6, QueueProxySetName);
     // The console's queue names the two tile methods ahead of the submission, as
     // the host's table does: they sit three slots past the host's own index.
-    vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
-    vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
-    vtbl[10] = &QueueProxyExecuteCommandLists;
-    vtbl[11] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
-    vtbl[14] = &QueueProxySignal;
-    vtbl[15] = &QueueProxyWait;
-    vtbl[16] = &QueueProxyGetTimestampFrequency;
-    vtbl[17] = &QueueProxyGetClockCalibration;
-    vtbl[18] = &QueueProxyGetDesc;
-    vtbl[30] = &QueueProxyPresentX;
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 8, QueueProxyUpdateTileMappings);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 9, QueueProxyCopyTileMappings);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 10, QueueProxyExecuteCommandLists);
+    vtbl[11] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 11, QueueProxySetMarker);
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 12, QueueProxyBeginEvent);
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 13, QueueProxyEndEvent);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 14, QueueProxySignal);
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 15, QueueProxyWait);
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 16, QueueProxyGetTimestampFrequency);
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 17, QueueProxyGetClockCalibration);
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 18, QueueProxyGetDesc);
+    vtbl[30] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 30, QueueProxyPresentX);
     // The console's own submission and debugging pair, at the earlier table's
     // positions (0x108/0x110).
-    vtbl[33] = reinterpret_cast<ComVtableFn>(&QueueProxyExecuteCommandLists2X);
-    vtbl[34] = reinterpret_cast<ComVtableFn>(&QueueProxyEnableLiveDebuggingX);
+    vtbl[33] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 33, QueueProxyExecuteCommandLists2X);
+    vtbl[34] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 34, QueueProxyEnableLiveDebuggingX);
     return vtbl;
 }
 
@@ -18324,30 +18639,30 @@ const auto kXboxCommandQueueProxyVtbl = BuildQueueProxyVtable();
 // Signal. Only the slots a title was seen calling have a name here.
 std::array<ComVtableFn, 64> BuildQueueProxyVtableV4() {
     auto vtbl = MakeQueueProxyVtable(std::make_index_sequence<61>{});
-    vtbl[3] = &QueueProxyGetPrivateData;
-    vtbl[4] = &QueueProxySetPrivateData;
-    vtbl[5] = &QueueProxySetPrivateDataInterface;
-    vtbl[6] = &QueueProxySetName;
-    vtbl[8] = reinterpret_cast<ComVtableFn>(&QueueProxyUpdateTileMappings);
-    vtbl[9] = reinterpret_cast<ComVtableFn>(&QueueProxyCopyTileMappings);
-    vtbl[10] = &QueueProxyExecuteCommandLists;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 3, QueueProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 4, QueueProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 5, QueueProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 6, QueueProxySetName);
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 8, QueueProxyUpdateTileMappings);
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 9, QueueProxyCopyTileMappings);
+    vtbl[10] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 10, QueueProxyExecuteCommandLists);
     // F28: the two methods the later SDK inserted ahead of Signal move every
     // method after them two slots on, so the shared pair and the timestamp
     // group that used to sit at 11..18 are wired at 13..20 here.
-    vtbl[13] = reinterpret_cast<ComVtableFn>(&QueueProxySetMarker);
-    vtbl[14] = reinterpret_cast<ComVtableFn>(&QueueProxyBeginEvent);
-    vtbl[15] = reinterpret_cast<ComVtableFn>(&QueueProxyEndEvent);
-    vtbl[16] = &QueueProxySignal;    // +0x80, observed slot
-    vtbl[17] = &QueueProxyWait;
-    vtbl[18] = &QueueProxyGetTimestampFrequency;
-    vtbl[19] = &QueueProxyGetClockCalibration;
-    vtbl[20] = &QueueProxyGetDesc;
-    vtbl[32] = &QueueProxyPresentX;  // +0x100, observed slot
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 13, QueueProxySetMarker);
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 14, QueueProxyBeginEvent);
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 15, QueueProxyEndEvent);
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 16, QueueProxySignal);  // +0x80, observed slot
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 17, QueueProxyWait);
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 18, QueueProxyGetTimestampFrequency);
+    vtbl[19] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 19, QueueProxyGetClockCalibration);
+    vtbl[20] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 20, QueueProxyGetDesc);
+    vtbl[32] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 32, QueueProxyPresentX);  // +0x100, observed slot
     // The same pair two slots further on, at the later table's 0x118/0x120: the
     // submission a later kit's title makes instead of slot 10, and the switch
     // beside it.
-    vtbl[35] = reinterpret_cast<ComVtableFn>(&QueueProxyExecuteCommandLists2X);  // +0x118
-    vtbl[36] = reinterpret_cast<ComVtableFn>(&QueueProxyEnableLiveDebuggingX);   // +0x120
+    vtbl[35] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 35, QueueProxyExecuteCommandLists2X);  // +0x118
+    vtbl[36] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 36, QueueProxyEnableLiveDebuggingX);  // +0x120
     return vtbl;
 }
 
@@ -19409,23 +19724,26 @@ intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyGetAdapter(void* self, uintptr_t ppA
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK DxgiDevProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxIDXGIDevice", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::vtable[" << Slot
-                  << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
-                  << std::dec << ") -> E_NOTIMPL\n";
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxIDXGIDevice", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            std::cerr << "[Blackwall][d3d12_xs] XboxIDXGIDevice::vtable[" << Slot
+                      << "](a1=0x" << std::hex << a1 << ", a2=0x" << a2 << ", a3=0x" << a3
+                      << std::dec << ") -> E_NOTIMPL\n";
+        }
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeDxgiDevProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeDxgiDevProxyVtable(std::index_sequence<Is...>) {
     return {
-        &DxgiDevProxyQueryInterface,
-        &DxgiDevProxyAddRef,
-        &DxgiDevProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 0, DxgiDevProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 1, DxgiDevProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 2, DxgiDevProxyRelease),
         &DxgiDevProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -19435,11 +19753,11 @@ std::array<ComVtableFn, 24> BuildDxgiDevProxyVtable() {
     // Issue #844: IDXGIObject order at slots 3 to 5: SetPrivateData,
     // SetPrivateDataInterface, GetPrivateData. IDXGIObject declares no SetName
     // (slot 6 is GetParent), so no name-setting slot exists on this table.
-    vtbl[3] = &DxgiDevProxySetPrivateData;
-    vtbl[4] = &DxgiDevProxySetPrivateDataInterface;
-    vtbl[5] = &DxgiDevProxyGetPrivateData;
-    vtbl[6] = &DxgiDevProxyGetParent;  // IDXGIObject::GetParent (+0x30)
-    vtbl[7] = &DxgiDevProxyGetAdapter;
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 3, DxgiDevProxySetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 4, DxgiDevProxySetPrivateDataInterface);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 5, DxgiDevProxyGetPrivateData);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 6, DxgiDevProxyGetParent);  // IDXGIObject::GetParent (+0x30)
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE, 7, DxgiDevProxyGetAdapter);
     return vtbl;
 }
 
@@ -19957,43 +20275,46 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySlot69XboxSetting(void* /*self*/, uintptr_t
 
 template <int Slot>
 intptr_t BLACKWALL_GDK_CALLBACK ProxyTracedSlot(void* /*self*/, uintptr_t a1, uintptr_t a2, uintptr_t a3) {
-    // Stage CORE-E3: an extended slot the host has no method for. It is counted
-    // before the trace line so the count is right whether or not tracing is on,
-    // and it answers `E_NOTIMPL` rather than forwarding anything to the host.
-    RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, static_cast<uint32_t>(Slot));
-    RecordSlotImpact("XboxID3D12Device", static_cast<uint32_t>(Slot), kImpactNotImplemented,
-                     reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
-    if (TraceEnabled()) {
-        uintptr_t norm_ret = 0;
-#if defined(_WIN32)
-        const auto ret = reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS());
-        const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-        if (ret >= base && ret < base + blackwall::kMainModuleSpan) {
-            norm_ret = blackwall::kGuestBase + (ret - base);
+    return RunProxySlotProbeBoundary<D3D12XBOX_PROXY_VTABLE_DEVICE, static_cast<uint32_t>(Slot)>(
+        [&]() -> intptr_t {
+        // Stage CORE-E3: an extended slot the host has no method for. It is counted
+        // before the trace line so the count is right whether or not tracing is on,
+        // and it answers `E_NOTIMPL` rather than forwarding anything to the host.
+        RecordVtableProbe(D3D12XBOX_VTABLE_INTERFACE_DEVICE, static_cast<uint32_t>(Slot));
+        RecordSlotImpact("XboxID3D12Device", static_cast<uint32_t>(Slot), kImpactNotImplemented,
+                         reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS()), a1, a2, a3);
+        if (TraceEnabled()) {
+            uintptr_t norm_ret = 0;
+    #if defined(_WIN32)
+            const auto ret = reinterpret_cast<uintptr_t>(BLACKWALL_RETURN_ADDRESS());
+            const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
+            if (ret >= base && ret < base + blackwall::kMainModuleSpan) {
+                norm_ret = blackwall::kGuestBase + (ret - base);
+            }
+    #endif
+            // The line is formatted into a local buffer with snprintf. Building it
+            // through std::cerr's hex/dec manipulators mutates the stream's shared
+            // format flags, and a second thread logging a decimal count on the same
+            // stream then prints that count as hexadecimal, which reads as a
+            // different slot than the one that was called.
+            char line[160];
+            std::snprintf(line, sizeof(line),
+                          "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[%d](a1=0x%llx, a2=0x%llx, "
+                          "a3=0x%llx, ret=0x%llx) -> E_NOTIMPL\n",
+                          Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
+                          static_cast<unsigned long long>(a3), static_cast<unsigned long long>(norm_ret));
+            std::fputs(line, stderr);
         }
-#endif
-        // The line is formatted into a local buffer with snprintf. Building it
-        // through std::cerr's hex/dec manipulators mutates the stream's shared
-        // format flags, and a second thread logging a decimal count on the same
-        // stream then prints that count as hexadecimal, which reads as a
-        // different slot than the one that was called.
-        char line[160];
-        std::snprintf(line, sizeof(line),
-                      "[Blackwall][d3d12_xs] XboxID3D12Device::vtable[%d](a1=0x%llx, a2=0x%llx, "
-                      "a3=0x%llx, ret=0x%llx) -> E_NOTIMPL\n",
-                      Slot, static_cast<unsigned long long>(a1), static_cast<unsigned long long>(a2),
-                      static_cast<unsigned long long>(a3), static_cast<unsigned long long>(norm_ret));
-        std::fputs(line, stderr);
-    }
-    return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
+        return static_cast<intptr_t>(static_cast<int32_t>(0x80004001u));  // E_NOTIMPL
+        });
 }
 
 template <size_t... Is>
-constexpr std::array<ComVtableFn, sizeof...(Is) + 3> MakeProxyVtable(std::index_sequence<Is...>) {
+std::array<ComVtableFn, sizeof...(Is) + 3> MakeProxyVtable(std::index_sequence<Is...>) {
     return {
-        &ProxyQueryInterface,
-        &ProxyAddRef,
-        &ProxyRelease,
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 0, ProxyQueryInterface),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 1, ProxyAddRef),
+        BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 2, ProxyRelease),
         &ProxyTracedSlot<static_cast<int>(Is + 3)>...,
     };
 }
@@ -20824,7 +21145,9 @@ intptr_t CreateGraphicsPipelineStateBody(
 // line and answered with E_FAIL instead of unwinding across the guest call.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateGraphicsPipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
-    return RunShimGuestCallBoundary("CreateGraphicsPipelineState", [&]() -> intptr_t {
+    return RunShimGuestCallBoundary(
+        "CreateGraphicsPipelineState", D3D12XBOX_GUEST_CALL_CREATE_GRAPHICS_PIPELINE_STATE,
+        [&]() -> intptr_t {
         const intptr_t result = CreateGraphicsPipelineStateBody(self, pDesc, riid, ppPso);
         // Issue #625: the HUD counts every creation and refusal at the boundary.
         NoteHudPsoOutcome(result == 0);
@@ -21336,7 +21659,9 @@ intptr_t CreateComputePipelineStateBody(
 // catch-all host-exception boundary as the graphics one.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateComputePipelineState(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
-    return RunShimGuestCallBoundary("CreateComputePipelineState", [&]() -> intptr_t {
+    return RunShimGuestCallBoundary(
+        "CreateComputePipelineState", D3D12XBOX_GUEST_CALL_CREATE_COMPUTE_PIPELINE_STATE,
+        [&]() -> intptr_t {
         const intptr_t result = CreateComputePipelineStateBody(self, pDesc, riid, ppPso);
         NoteHudPsoOutcome(result == 0);
         return result;
@@ -23745,7 +24070,9 @@ intptr_t CreatePipelineLibraryBody(
 // same catch-all host-exception boundary as the pipeline-state creation ones.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineLibrary(
     void* self, uintptr_t pLibraryBlob, uintptr_t BlobLength, uintptr_t ppLibrary) {
-    return RunShimGuestCallBoundary("CreatePipelineLibrary", [&]() -> intptr_t {
+    return RunShimGuestCallBoundary(
+        "CreatePipelineLibrary", D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_LIBRARY,
+        [&]() -> intptr_t {
         return CreatePipelineLibraryBody(self, pLibraryBlob, BlobLength, ppLibrary);
     });
 }
@@ -25565,7 +25892,9 @@ intptr_t CreatePipelineStateCacheDescBody(
 // same catch-all host-exception boundary as the pipeline-state creation ones.
 intptr_t BLACKWALL_GDK_CALLBACK ProxyCreatePipelineStateCacheDesc(
     void* self, uintptr_t pDesc, uintptr_t riid, uintptr_t ppPso) {
-    return RunShimGuestCallBoundary("CreatePipelineStateCacheDesc", [&]() -> intptr_t {
+    return RunShimGuestCallBoundary(
+        "CreatePipelineStateCacheDesc", D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_STATE_CACHE_DESC,
+        [&]() -> intptr_t {
         return CreatePipelineStateCacheDescBody(self, pDesc, riid, ppPso);
     });
 }
@@ -26613,92 +26942,96 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateCommittedResourceX(
 
 std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     auto vtbl = MakeProxyVtable(std::make_index_sequence<133>{});
-    vtbl[3] = &ProxyGetPrivateData;
-    vtbl[4] = &ProxySetPrivateData;
-    vtbl[5] = &ProxySetPrivateDataInterface;
-    vtbl[6] = &ProxySetName;                                                           // +0x30
-    vtbl[7] = &ProxyGetNodeCount;                                                      // +0x38
-    vtbl[8] = &ProxyCreateCommandQueue;                                                // +0x40
-    vtbl[9] = &ProxyCreateCommandAllocator;                                            // +0x48
+    vtbl[3] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 3, ProxyGetPrivateData);
+    vtbl[4] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 4, ProxySetPrivateData);
+    vtbl[5] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 5, ProxySetPrivateDataInterface);
+    vtbl[6] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 6, ProxySetName);  // +0x30
+    vtbl[7] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 7, ProxyGetNodeCount);  // +0x38
+    vtbl[8] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 8, ProxyCreateCommandQueue);  // +0x40
+    vtbl[9] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 9, ProxyCreateCommandAllocator);  // +0x48
     vtbl[10] = &ProxyCreateGraphicsPipelineState;                                      // +0x50
     vtbl[11] = &ProxyCreateComputePipelineState;                                       // +0x58
-    vtbl[12] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandList);                 // +0x60
-    vtbl[13] = &ProxyCheckFeatureSupport;                                              // +0x68
-    vtbl[14] = &ProxyCreateDescriptorHeap;                                             // +0x70
-    vtbl[15] = &ProxyGetDescriptorHandleIncrementSize;                                 // +0x78
-    vtbl[16] = reinterpret_cast<ComVtableFn>(&ProxyCreateRootSignature);               // +0x80
-    vtbl[17] = &ProxyCreateConstantBufferView;                                         // +0x88
-    vtbl[18] = &ProxyCreateShaderResourceView;                                         // +0x90
-    vtbl[19] = reinterpret_cast<ComVtableFn>(&ProxyCreateUnorderedAccessView);         // +0x98
-    vtbl[20] = &ProxyCreateRenderTargetView;                                           // +0xa0
-    vtbl[21] = &ProxyCreateDepthStencilView;                                           // +0xa8
-    vtbl[22] = &ProxyCreateSampler;                                                    // +0xb0
-    vtbl[23] = reinterpret_cast<ComVtableFn>(&ProxyCopyDescriptors);                   // +0xb8
-    vtbl[24] = reinterpret_cast<ComVtableFn>(&ProxyCopyDescriptorsSimple);             // +0xc0
-    vtbl[25] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo);         // +0xc8
-    vtbl[26] = &ProxyGetCustomHeapProperties;                                          // +0xd0
-    vtbl[27] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource);           // +0xd8
-    vtbl[28] = &ProxyCreateHeap;                                                       // +0xe0
-    vtbl[29] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource);              // +0xe8
-    vtbl[30] = reinterpret_cast<ComVtableFn>(&ProxyCreateReservedResource);            // +0xf0
+    vtbl[12] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 12, ProxyCreateCommandList);  // +0x60
+    vtbl[13] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 13, ProxyCheckFeatureSupport);  // +0x68
+    vtbl[14] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 14, ProxyCreateDescriptorHeap);  // +0x70
+    vtbl[15] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 15, ProxyGetDescriptorHandleIncrementSize);  // +0x78
+    vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 16, ProxyCreateRootSignature);  // +0x80
+    vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 17, ProxyCreateConstantBufferView);  // +0x88
+    vtbl[18] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 18, ProxyCreateShaderResourceView);  // +0x90
+    vtbl[19] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 19, ProxyCreateUnorderedAccessView);  // +0x98
+    vtbl[20] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 20, ProxyCreateRenderTargetView);  // +0xa0
+    vtbl[21] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 21, ProxyCreateDepthStencilView);  // +0xa8
+    vtbl[22] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 22, ProxyCreateSampler);  // +0xb0
+    vtbl[23] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 23, ProxyCopyDescriptors);  // +0xb8
+    vtbl[24] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 24, ProxyCopyDescriptorsSimple);  // +0xc0
+    vtbl[25] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 25, ProxyGetResourceAllocationInfo);  // +0xc8
+    vtbl[26] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 26, ProxyGetCustomHeapProperties);  // +0xd0
+    vtbl[27] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 27, ProxyCreateCommittedResource);  // +0xd8
+    vtbl[28] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 28, ProxyCreateHeap);  // +0xe0
+    vtbl[29] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 29, ProxyCreatePlacedResource);  // +0xe8
+    vtbl[30] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 30, ProxyCreateReservedResource);  // +0xf0
     // Issue #635: the host-order shared-handle trio, between CreateReservedResource
     // and MakeResident, at slots 31 to 33.
-    vtbl[31] = reinterpret_cast<ComVtableFn>(&ProxyCreateSharedHandle);
-    vtbl[32] = reinterpret_cast<ComVtableFn>(&ProxyOpenSharedHandle);
-    vtbl[33] = reinterpret_cast<ComVtableFn>(&ProxyOpenSharedHandleByName);
-    vtbl[34] = &ProxyMakeResident;                                                     // +0x110
-    vtbl[35] = &ProxyEvict;                                                            // +0x118
-    vtbl[36] = reinterpret_cast<ComVtableFn>(&ProxyCreateFence);                       // +0x120
-    vtbl[37] = &ProxyGetDeviceRemovedReason;                                           // +0x128
-    vtbl[38] = reinterpret_cast<ComVtableFn>(&ProxyGetCopyableFootprints);             // +0x130
-    vtbl[39] = &ProxyCreateQueryHeap;                                                  // +0x138
-    vtbl[40] = &ProxySetStablePowerState;                                              // +0x140
-    vtbl[41] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandSignature);            // +0x148
-    vtbl[43] = &ProxyGetAdapterLuid;                                                   // +0x158
+    vtbl[31] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 31, ProxyCreateSharedHandle);
+    vtbl[32] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 32, ProxyOpenSharedHandle);
+    vtbl[33] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 33, ProxyOpenSharedHandleByName);
+    vtbl[34] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 34, ProxyMakeResident);  // +0x110
+    vtbl[35] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 35, ProxyEvict);  // +0x118
+    vtbl[36] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 36, ProxyCreateFence);  // +0x120
+    vtbl[37] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 37, ProxyGetDeviceRemovedReason);  // +0x128
+    vtbl[38] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 38, ProxyGetCopyableFootprints);  // +0x130
+    vtbl[39] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 39, ProxyCreateQueryHeap);  // +0x138
+    vtbl[40] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 40, ProxySetStablePowerState);  // +0x140
+    vtbl[41] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 41, ProxyCreateCommandSignature);  // +0x148
+    vtbl[43] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 43, ProxyGetAdapterLuid);  // +0x158
     vtbl[44] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineLibrary);             // +0x160
-    vtbl[45] = &ProxySetResidencyPriority;                                             // +0x168
-    vtbl[42] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceTiling);                 // +0x150
-    vtbl[47] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineState);               // +0x178
+    vtbl[45] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 45, ProxySetResidencyPriority);  // +0x168
+    vtbl[42] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 42, ProxyGetResourceTiling);  // +0x150
+    vtbl[47] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 47, ProxyCreatePipelineState);  // +0x178
     // 1c8: the graphics pipeline of the title's pipeline cache, which the
     // cache's creation job calls for every cached pipeline of a root
     // signature. The stream-based creation the PC slot 47 stands for is not
     // this slot's shape: the record names the stages' console code and the
     // signature object, not a desktop subobject stream.
     vtbl[57] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateCacheDesc);  // +0x1c8
-    vtbl[48] = &ProxyCreateCommandQueueX;                                              // +0x180
+    vtbl[48] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 48, ProxyCreateCommandQueueX);  // +0x180
     // 0x360: the console's own position for the allocation-info-2 query. Slot
     // 67 stays wired beside it for the callers that reach the handler through
     // the derived interface map, which names the host's interface order.
-    vtbl[108] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo2);       // +0x360
-    vtbl[68] = &ProxySlot68XboxInfo;                                                   // +0x220
-    vtbl[69] = &ProxySlot69XboxSetting;                                                // +0x228
-    vtbl[73] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommandListX);                // +0x248
-    vtbl[78] = reinterpret_cast<ComVtableFn>(&ProxySetFrameIntervalX);                // +0x270
-    vtbl[79] = reinterpret_cast<ComVtableFn>(&ProxyScheduleFrameEventX);              // +0x278
-    vtbl[80] = reinterpret_cast<ComVtableFn>(&ProxyWaitFrameEventX);                   // +0x280
+    vtbl[108] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 108, ProxyGetResourceAllocationInfo2);  // +0x360
+    vtbl[68] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 68, ProxySlot68XboxInfo);  // +0x220
+    vtbl[69] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 69, ProxySlot69XboxSetting);  // +0x228
+    vtbl[73] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 73, ProxyCreateCommandListX);  // +0x248
+    vtbl[78] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 78, ProxySetFrameIntervalX);  // +0x270
+    vtbl[79] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 79, ProxyScheduleFrameEventX);  // +0x278
+    vtbl[80] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 80, ProxyWaitFrameEventX);  // +0x280
     // F8: the console's own device methods, past the shared prefix. Each answers
     // `E_NOTIMPL` while the extended-slot switch is off, which is what the stub
     // they replace answered.
-    vtbl[81] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedPipelineState);
-    vtbl[82] = reinterpret_cast<ComVtableFn>(&ProxyCreatePipelineStateX);
-    vtbl[83] = reinterpret_cast<ComVtableFn>(&ProxyAllocateUploadMemory);
+    vtbl[81] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 81, ProxyCreateDerivedPipelineState);
+    vtbl[82] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 82, ProxyCreatePipelineStateX);
+    vtbl[83] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 83, ProxyAllocateUploadMemory);
     // F28: the versioned D3D12 slots a commercial title reaches. Those whose
     // host-order position is already taken by a console extension (68 and 69)
     // move to the free positions after 69, which is why the group is 70..72.
     // 61 is the console's own sampler creation (the title's call site passes a
     // description and a record, not a state-object shape), so it does not
     // belong to this group.
-    vtbl[53] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResource1);
-    vtbl[61] = reinterpret_cast<ComVtableFn>(&ProxyCreateSamplerX);
-    vtbl[62] = reinterpret_cast<ComVtableFn>(&ProxyGetRaytracingAccelerationStructurePrebuildInfo);
-    vtbl[67] = reinterpret_cast<ComVtableFn>(&ProxyGetResourceAllocationInfo2);
-    vtbl[70] = reinterpret_cast<ComVtableFn>(&ProxyCreateSrvAtAddressX);
-    vtbl[71] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource1);
-    vtbl[72] = reinterpret_cast<ComVtableFn>(&ProxyCreatePlacedResource2);
-    vtbl[84] = reinterpret_cast<ComVtableFn>(&ProxySuspendX);
-    vtbl[85] = reinterpret_cast<ComVtableFn>(&ProxyResumeX);
+    vtbl[53] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 53, ProxyCreateCommittedResource1);
+    vtbl[61] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 61, ProxyCreateSamplerX);
+    vtbl[62] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 62, ProxyGetRaytracingAccelerationStructurePrebuildInfo);
+    // Slot 67 is the derived map's position for the handler slot 108 (+0x360)
+    // already carries, so it shares slot 108's guarded wrapper: the two
+    // entries keep the one handler address they had before issue #936 and
+    // share its contained-exception counter.
+    vtbl[67] = vtbl[108];
+    vtbl[70] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 70, ProxyCreateSrvAtAddressX);
+    vtbl[71] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 71, ProxyCreatePlacedResource1);
+    vtbl[72] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 72, ProxyCreatePlacedResource2);
+    vtbl[84] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 84, ProxySuspendX);
+    vtbl[85] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 85, ProxyResumeX);
     // F71: the derived state built from the retained description store.
-    vtbl[86] = reinterpret_cast<ComVtableFn>(&ProxyCreateDerivedGraphicsPipelineStateX);
+    vtbl[86] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 86, ProxyCreateDerivedGraphicsPipelineStateX);
     // The console slots past the table's previous end: 74/75 are the page-pool
     // registry the tiled-resource path registers with; 127 is the committed
     // resource creation the title's texture loop calls; 131/132 are the cache
@@ -26706,16 +27039,63 @@ std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     // creation the title's memory-layout initialization calls for its GPU
     // pool. Slots 128-130 and 134+ stay counted probes, so a call there is
     // logged instead of reading past the table.
-    vtbl[74] = reinterpret_cast<ComVtableFn>(&ProxyRegisterPagePool);  // +0x250
-    vtbl[75] = reinterpret_cast<ComVtableFn>(&ProxyUnregisterPagePool);  // +0x258
-    vtbl[127] = reinterpret_cast<ComVtableFn>(&ProxyCreateCommittedResourceX);  // +0x3F8
-    vtbl[131] = reinterpret_cast<ComVtableFn>(&ProxyFlushCacheRangeX<131>);  // +0x418
-    vtbl[132] = reinterpret_cast<ComVtableFn>(&ProxyFlushCacheRangeX<132>);  // +0x420
-    vtbl[133] = reinterpret_cast<ComVtableFn>(&ProxyCreateResourceAtAddressX);  // +0x428
+    vtbl[74] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 74, ProxyRegisterPagePool);  // +0x250
+    vtbl[75] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 75, ProxyUnregisterPagePool);  // +0x258
+    vtbl[127] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 127, ProxyCreateCommittedResourceX);  // +0x3F8
+    vtbl[131] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 131, ProxyFlushCacheRangeX<131>);  // +0x418
+    vtbl[132] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 132, ProxyFlushCacheRangeX<132>);  // +0x420
+    vtbl[133] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 133, ProxyCreateResourceAtAddressX);  // +0x428
     return vtbl;
 }
 
 const std::array<ComVtableFn, 136> kXboxDeviceProxyVtbl = BuildXboxDeviceProxyVtable();
+
+// Issue #936: the built table and slot count of one proxy vtable family, so a
+// diagnostic or test can reach the handler the shim installs at a slot.
+struct ProxyFamilyTable {
+    const void* const* slots = nullptr;
+    size_t count = 0;
+};
+
+template <typename Fn, size_t N>
+ProxyFamilyTable ProxyTableOf(const std::array<Fn, N>& table) noexcept {
+    return ProxyFamilyTable{reinterpret_cast<const void* const*>(table.data()), N};
+}
+
+ProxyFamilyTable SelectProxyFamilyTable(uint32_t family) noexcept {
+    switch (family) {
+        case D3D12XBOX_PROXY_VTABLE_DEVICE:
+            return ProxyTableOf(kXboxDeviceProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE:
+            return ProxyTableOf(kXboxCommandQueueProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST:
+            return ProxyTableOf(kXboxCmdListProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST:
+            return ProxyTableOf(kXboxDmaCmdListProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE:
+            return ProxyTableOf(kXboxDXGIDeviceProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY:
+            return ProxyTableOf(kXboxPipelineLibraryVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT:
+            return ProxyTableOf(kXboxDXGIOutputProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER:
+            return ProxyTableOf(kXboxDXGIAdapterProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP:
+            return ProxyTableOf(kXboxD3D12DescriptorHeapProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_FENCE:
+            return ProxyTableOf(kXboxFenceProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR:
+            return ProxyTableOf(kXboxCommandAllocatorProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT:
+            return ProxyTableOf(kXboxSimpleObjProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_HEAP:
+            return ProxyTableOf(kXboxHeapProxyVtbl);
+        case D3D12XBOX_PROXY_VTABLE_RESOURCE:
+            return ProxyTableOf(kXboxResourceProxyVtbl);
+        default:
+            return ProxyFamilyTable{};
+    }
+}
 
 }  // namespace
 
@@ -27130,12 +27510,85 @@ extern "C" BLACKWALL_D3D12_API uint64_t BlackwallContainedHostExceptionCount() {
 
 extern "C" BLACKWALL_D3D12_API void BlackwallResetContainedHostExceptionCount() {
     g_contained_host_exceptions.store(0, std::memory_order_relaxed);
+    for (size_t site = 0; site < static_cast<size_t>(D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT);
+         ++site) {
+        g_contained_callback_sites[site].store(0, std::memory_order_relaxed);
+    }
+    for (size_t family = 0; family < kProxySlotFamilyCount; ++family) {
+        for (size_t slot = 0; slot < kProxySlotLimit; ++slot) {
+            g_proxy_slot_contained[family][slot].store(0, std::memory_order_relaxed);
+        }
+    }
 }
 
 extern "C" BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
     const char* call_name, intptr_t (*body)(void* context), void* context) {
     if (body == nullptr) return static_cast<intptr_t>(XGR_E_INVALIDARG);
-    return RunShimGuestCallBoundary(call_name, [&]() -> intptr_t { return body(context); });
+    return blackwall::gdk::RunGuestCallBoundary(
+        call_name, g_contained_host_exceptions,
+        [&]() -> intptr_t { return body(context); });
+}
+
+// Issue #936: the per-call-site contained-exception counts, one slot counter
+// per proxy vtable slot and one counter for each of the four converted
+// callbacks. Diagnostic and test surface only (NOT retail Xbox ABI).
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetGuestCallExceptionStats(
+    D3D12XBOX_GUEST_CALL_EXCEPTION_STATS* out_stats) {
+    if (out_stats == nullptr) return -1;
+    *out_stats = D3D12XBOX_GUEST_CALL_EXCEPTION_STATS{};
+    out_stats->Total = g_contained_host_exceptions.load(std::memory_order_relaxed);
+    for (uint32_t site = 0; site < D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT; ++site) {
+        out_stats->CallbackSites[site] = ContainedCallbackSiteCount(site);
+    }
+    for (uint32_t family = 0; family < D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT; ++family) {
+        out_stats->ProxyFamilies[family] = ProxySlotFamilyContainedCount(family);
+    }
+    return 0;
+}
+
+extern "C" BLACKWALL_D3D12_API uint64_t BlackwallProxySlotExceptionCount(uint32_t family,
+                                                                          uint32_t slot) {
+    if (family >= kProxySlotFamilyCount || slot >= kProxySlotLimit) return 0;
+    return g_proxy_slot_contained[family][slot].load(std::memory_order_relaxed);
+}
+
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallArmProxySlotThrow(uint32_t family, uint32_t slot,
+                                                                 uint32_t mode) {
+    if (family >= kProxySlotFamilyCount ||
+        family >= D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT || slot >= kProxySlotLimit) {
+        return -1;
+    }
+    if (mode != kProxySlotThrowModeStd && mode != kProxySlotThrowModeUnknown) return -2;
+    if (ArmedProxySlotThrowMode(family, slot) != 0) return 0;
+    for (auto& entry : g_proxy_slot_throw_arms.entries) {
+        if (entry.family.load(std::memory_order_relaxed) != kProxySlotThrowArmFree) continue;
+        entry.slot.store(slot, std::memory_order_relaxed);
+        entry.mode.store(mode, std::memory_order_relaxed);
+        entry.family.store(family, std::memory_order_relaxed);
+        g_proxy_slot_throw_arms.armed_count.fetch_add(1, std::memory_order_relaxed);
+        return 0;
+    }
+    return -3;
+}
+
+extern "C" BLACKWALL_D3D12_API void BlackwallDisarmProxySlotThrow(void) {
+    g_proxy_slot_throw_arms.armed_count.store(0, std::memory_order_relaxed);
+    for (auto& entry : g_proxy_slot_throw_arms.entries) {
+        entry.family.store(kProxySlotThrowArmFree, std::memory_order_relaxed);
+        entry.slot.store(0, std::memory_order_relaxed);
+        entry.mode.store(0, std::memory_order_relaxed);
+    }
+}
+
+extern "C" BLACKWALL_D3D12_API int32_t BlackwallGetProxySlotHandler(uint32_t family,
+                                                                   uint32_t slot,
+                                                                   void** out_handler) {
+    if (out_handler == nullptr) return -1;
+    *out_handler = nullptr;
+    const ProxyFamilyTable table = SelectProxyFamilyTable(family);
+    if (table.slots == nullptr || slot >= table.count) return -1;
+    *out_handler = const_cast<void*>(table.slots[slot]);
+    return 0;
 }
 
 // Issue #832: the pipeline-cache description path counters, process-wide, and

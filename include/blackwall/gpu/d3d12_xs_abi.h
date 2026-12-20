@@ -289,6 +289,64 @@ BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
     const char* call_name,
     intptr_t (*body)(void* context),
     void* context);
+// Issue #936: every guest-facing proxy vtable slot runs inside the same
+// guest-call exception boundary, with one contained-exception counter per
+// helper call site. The families below name every proxy table the shim builds;
+// the four converted callbacks and each family print their counts on the
+// [STATS] line beside hostexc=<total>, and a diagnostic or test can read one
+// slot's own count. Diagnostic and test surface only (NOT retail Xbox ABI).
+typedef enum D3D12XBOX_PROXY_VTABLE_FAMILY {
+    D3D12XBOX_PROXY_VTABLE_DEVICE = 0,
+    D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE = 1,
+    D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST = 2,
+    D3D12XBOX_PROXY_VTABLE_DMA_COMMAND_LIST = 3,
+    D3D12XBOX_PROXY_VTABLE_DXGI_DEVICE = 4,
+    D3D12XBOX_PROXY_VTABLE_PIPELINE_LIBRARY = 5,
+    D3D12XBOX_PROXY_VTABLE_DXGI_OUTPUT = 6,
+    D3D12XBOX_PROXY_VTABLE_DXGI_ADAPTER = 7,
+    D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP = 8,
+    D3D12XBOX_PROXY_VTABLE_FENCE = 9,
+    D3D12XBOX_PROXY_VTABLE_COMMAND_ALLOCATOR = 10,
+    D3D12XBOX_PROXY_VTABLE_SIMPLE_OBJECT = 11,
+    D3D12XBOX_PROXY_VTABLE_HEAP = 12,
+    D3D12XBOX_PROXY_VTABLE_RESOURCE = 13,
+    D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT = 14
+} D3D12XBOX_PROXY_VTABLE_FAMILY;
+// The four callbacks converted by issue #830, each now its own helper call
+// site, in the order the [STATS] line prints them.
+typedef enum D3D12XBOX_GUEST_CALL_CALLBACK_SITE {
+    D3D12XBOX_GUEST_CALL_CREATE_GRAPHICS_PIPELINE_STATE = 0,
+    D3D12XBOX_GUEST_CALL_CREATE_COMPUTE_PIPELINE_STATE = 1,
+    D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_LIBRARY = 2,
+    D3D12XBOX_GUEST_CALL_CREATE_PIPELINE_STATE_CACHE_DESC = 3,
+    D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT = 4
+} D3D12XBOX_GUEST_CALL_CALLBACK_SITE;
+// The contained-exception counts per helper call site: the process-wide total
+// (the hostexc= field), the four converted callbacks and one total per proxy
+// vtable family (the sum of its slots, read one slot at a time with
+// BlackwallProxySlotExceptionCount).
+typedef struct D3D12XBOX_GUEST_CALL_EXCEPTION_STATS {
+    uint64_t Total;
+    uint64_t CallbackSites[D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT];
+    uint64_t ProxyFamilies[D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT];
+} D3D12XBOX_GUEST_CALL_EXCEPTION_STATS;
+BLACKWALL_D3D12_API int32_t BlackwallGetGuestCallExceptionStats(
+    D3D12XBOX_GUEST_CALL_EXCEPTION_STATS* out_stats);
+BLACKWALL_D3D12_API uint64_t BlackwallProxySlotExceptionCount(uint32_t family, uint32_t slot);
+// Test injection on one proxy slot: mode 1 throws a std::exception-derived
+// value inside the boundary before the real handler runs, mode 2 throws a
+// non-std value. Never armed outside a test; the guard reads one relaxed atomic
+// and skips the whole check in a normal run. Arm answers 0 on success, -1 for
+// an unknown family or slot, -2 for an unknown mode, -3 when the arm table is
+// full; disarm clears every armed slot.
+BLACKWALL_D3D12_API int32_t BlackwallArmProxySlotThrow(uint32_t family, uint32_t slot,
+                                                       uint32_t mode);
+BLACKWALL_D3D12_API void BlackwallDisarmProxySlotThrow(void);
+// The handler the built table installs at `slot` of `family`, for every proxy
+// vtable family. Returns -1 for an unknown family, a slot past the table or a
+// null out pointer; 0 on success.
+BLACKWALL_D3D12_API int32_t BlackwallGetProxySlotHandler(uint32_t family, uint32_t slot,
+                                                         void** out_handler);
 // Issue #832: the pipeline-cache description path counters, process-wide (the
 // records seen, the states created, the records refused, the vertex-only
 // depth-only states, the record structure blocks skipped and the DXIL and

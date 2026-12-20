@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -51,6 +53,30 @@
 #include <dxgi.h>
 #include <d3dcompiler.h>
 #endif
+
+// Issue #936: a counting allocator for the non-throwing proxy slot test. The
+// guard adds no allocation on the path a call that does not throw takes, so
+// the test arms this counter around one guarded slot call and requires zero
+// C++ allocations. Everything else in the test keeps working as before; the
+// deletes free what malloc handed out.
+std::atomic<bool> g_count_allocations{false};
+std::atomic<uint64_t> g_allocation_count{0};
+
+void* CountedAllocate(std::size_t size) {
+    if (g_count_allocations.load(std::memory_order_relaxed)) {
+        g_allocation_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* memory = std::malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) throw std::bad_alloc();
+    return memory;
+}
+
+void* operator new(std::size_t size) { return CountedAllocate(size); }
+void* operator new[](std::size_t size) { return CountedAllocate(size); }
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
 
 namespace {
 
@@ -1735,6 +1761,203 @@ int RunGuestCallExceptionBoundaryProbe() {
     return 0;
 }
 
+// Issue #936: the guest-call exception boundary over every proxy vtable slot.
+// Device free: the shim's own built tables are reached through its exports,
+// a throwing implementation is injected on a sampled queue, resource,
+// descriptor-heap and probe slot, and a non-throwing call through a guarded
+// slot is measured to allocate nothing.
+int RunProxySlotExceptionBoundaryProbe() {
+    using blackwall::gdk::ContainedHostExceptionSite;
+    using blackwall::gdk::FormatContainedHostExceptionSiteFields;
+    using blackwall::gdk::kGuestCallFailureHresult;
+
+    // The per-call-site [STATS] field formatter: one named field per site in
+    // order, a null name skipped, and only whole fields that fit written.
+    {
+        const ContainedHostExceptionSite sites[] = {
+            {"hostexc_gfxpso", 2}, {"hostexc_queue", 1}, {nullptr, 9}, {"hostexc_rsrc", 0}};
+        char field[128] = {};
+        FormatContainedHostExceptionSiteFields(field, sizeof(field), sites, 4);
+        SX_CHECK_EQ(std::string(field),
+                    std::string("hostexc_gfxpso=2 hostexc_queue=1 hostexc_rsrc=0 "));
+        char first_only[18] = {};
+        FormatContainedHostExceptionSiteFields(first_only, sizeof(first_only), sites, 4);
+        SX_CHECK_EQ(std::string(first_only), std::string("hostexc_gfxpso=2 "));
+        char none[4] = {};
+        FormatContainedHostExceptionSiteFields(none, sizeof(none), sites, 4);
+        SX_CHECK_EQ(std::string(none), std::string(""));
+        FormatContainedHostExceptionSiteFields(nullptr, 0, sites, 4);
+        FormatContainedHostExceptionSiteFields(field, sizeof(field), nullptr, 0);
+        SX_CHECK_EQ(std::string(field), std::string(""));
+    }
+
+    // Every proxy family the shim builds exposes its built table, starting at
+    // slot 0 (QueryInterface), and invalid queries are refused.
+    using SlotFn = intptr_t (*)(void*, uintptr_t, uintptr_t, uintptr_t);
+    for (uint32_t family = 0; family < D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT; ++family) {
+        void* handler = nullptr;
+        SX_CHECK_EQ(BlackwallGetProxySlotHandler(family, 0, &handler), 0);
+        SX_CHECK(handler != nullptr);
+    }
+    {
+        void* handler = nullptr;
+        SX_CHECK_EQ(BlackwallGetProxySlotHandler(D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT, 0,
+                                                 &handler),
+                    -1);
+        SX_CHECK_EQ(BlackwallGetProxySlotHandler(D3D12XBOX_PROXY_VTABLE_DEVICE, 200,
+                                                 &handler),
+                    -1);
+        SX_CHECK_EQ(BlackwallGetProxySlotHandler(D3D12XBOX_PROXY_VTABLE_DEVICE, 0, nullptr),
+                    -1);
+        SX_CHECK_EQ(BlackwallArmProxySlotThrow(D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT, 0, 1), -1);
+        SX_CHECK_EQ(BlackwallArmProxySlotThrow(D3D12XBOX_PROXY_VTABLE_DEVICE, 1000, 1), -1);
+        SX_CHECK_EQ(BlackwallArmProxySlotThrow(D3D12XBOX_PROXY_VTABLE_DEVICE, 0, 9), -2);
+    }
+
+    BlackwallResetContainedHostExceptionCount();
+    BlackwallDisarmProxySlotThrow();
+    D3D12XBOX_GUEST_CALL_EXCEPTION_STATS stats{};
+    SX_CHECK_EQ(BlackwallGetGuestCallExceptionStats(nullptr), -1);
+    SX_CHECK_EQ(BlackwallGetGuestCallExceptionStats(&stats), 0);
+    SX_CHECK_EQ(stats.Total, uint64_t{0});
+    for (uint32_t family = 0; family < D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT; ++family) {
+        SX_CHECK_EQ(stats.ProxyFamilies[family], uint64_t{0});
+    }
+    for (uint32_t site = 0; site < D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT; ++site) {
+        SX_CHECK_EQ(stats.CallbackSites[site], uint64_t{0});
+    }
+
+    // Sampled proxy slots: the queue Signal slot, the resource GetDesc slot,
+    // the descriptor-heap GetDesc slot and a device probe slot (a non-std
+    // throw, so the catch-all path is exercised through a slot as well). With
+    // a throwing implementation armed on the slot, the real built table entry
+    // answers E_FAIL, moves its own slot counter and the total once, and the
+    // process carries on at the next statement.
+    struct SampledSlot {
+        uint32_t family;
+        uint32_t slot;
+        uint32_t mode;
+    };
+    const SampledSlot samples[] = {
+        {D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 14, 1},
+        {D3D12XBOX_PROXY_VTABLE_RESOURCE, 10, 1},
+        {D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 8, 1},
+        {D3D12XBOX_PROXY_VTABLE_DEVICE, 46, 2},
+    };
+    uint64_t expected_total = 0;
+    for (const SampledSlot& sample : samples) {
+        void* handler = nullptr;
+        SX_CHECK_EQ(BlackwallGetProxySlotHandler(sample.family, sample.slot, &handler), 0);
+        SX_CHECK(handler != nullptr);
+        SX_CHECK_EQ(BlackwallArmProxySlotThrow(sample.family, sample.slot, sample.mode), 0);
+        const intptr_t thrown = reinterpret_cast<SlotFn>(handler)(nullptr, 0, 0, 0);
+        SX_CHECK_EQ(thrown, kGuestCallFailureHresult);
+        SX_CHECK_EQ(static_cast<int32_t>(thrown), static_cast<int32_t>(0x80004005u));
+        ++expected_total;
+        SX_CHECK_EQ(BlackwallProxySlotExceptionCount(sample.family, sample.slot), uint64_t{1});
+        SX_CHECK_EQ(BlackwallGetGuestCallExceptionStats(&stats), 0);
+        SX_CHECK_EQ(stats.Total, expected_total);
+        SX_CHECK_EQ(stats.ProxyFamilies[sample.family], uint64_t{1});
+        // The callback call sites stay apart from the proxy slot counters.
+        for (uint32_t site = 0; site < D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT; ++site) {
+            SX_CHECK_EQ(stats.CallbackSites[site], uint64_t{0});
+        }
+        // A different slot of the same family is not moved by this throw.
+        SX_CHECK_EQ(BlackwallProxySlotExceptionCount(sample.family, sample.slot + 1),
+                    uint64_t{0});
+        BlackwallDisarmProxySlotThrow();
+        SX_CHECK_EQ(BlackwallArmProxySlotThrow(sample.family, sample.slot, sample.mode), 0);
+        SX_CHECK_EQ(BlackwallProxySlotExceptionCount(sample.family, sample.slot), uint64_t{1});
+        BlackwallDisarmProxySlotThrow();
+    }
+
+    // A non-throwing call through a guarded slot runs the real handler: the
+    // descriptor-heap GetDesc entry refuses a null description with
+    // E_INVALIDARG before any host call, adds no contained count and makes no
+    // C++ allocation.
+    {
+        void* desc_handler = nullptr;
+        SX_CHECK_EQ(BlackwallGetProxySlotHandler(D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 8,
+                                                 &desc_handler),
+                    0);
+        SX_CHECK(desc_handler != nullptr);
+        const uint64_t total_before = BlackwallContainedHostExceptionCount();
+        g_allocation_count.store(0, std::memory_order_relaxed);
+        g_count_allocations.store(true, std::memory_order_release);
+        const intptr_t answer = reinterpret_cast<SlotFn>(desc_handler)(nullptr, 0, 0, 0);
+        g_count_allocations.store(false, std::memory_order_release);
+        const uint64_t allocations = g_allocation_count.load(std::memory_order_relaxed);
+        SX_CHECK_EQ(allocations, uint64_t{0});
+        SX_CHECK_EQ(static_cast<uint32_t>(answer), uint32_t{0x80070057u});
+        SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), total_before);
+        SX_CHECK_EQ(BlackwallProxySlotExceptionCount(D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 8),
+                    uint64_t{1});
+    }
+
+    // Issue #936 review B1: slots 0, 1 and 2 (QueryInterface, AddRef and
+    // Release) are guest-facing too, so a throw armed there must be contained
+    // like on any other wired slot. Walk all three prefix slots of all 14
+    // proxy families through their built table entries, with the unknown
+    // throw on slot 2 and a std::exception on slots 0 and 1, and check E_FAIL,
+    // the per-slot count, the family count and the running total.
+    BlackwallResetContainedHostExceptionCount();
+    BlackwallDisarmProxySlotThrow();
+    uint64_t prefix_total = 0;
+    for (uint32_t family = 0; family < D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT; ++family) {
+        for (uint32_t slot = 0; slot < 3; ++slot) {
+            void* handler = nullptr;
+            SX_CHECK_EQ(BlackwallGetProxySlotHandler(family, slot, &handler), 0);
+            SX_CHECK(handler != nullptr);
+            const uint32_t mode = slot == 2 ? 2 : 1;
+            SX_CHECK_EQ(BlackwallArmProxySlotThrow(family, slot, mode), 0);
+            const intptr_t thrown = reinterpret_cast<SlotFn>(handler)(nullptr, 0, 0, 0);
+            SX_CHECK_EQ(thrown, kGuestCallFailureHresult);
+            SX_CHECK_EQ(static_cast<int32_t>(thrown), static_cast<int32_t>(0x80004005u));
+            ++prefix_total;
+            SX_CHECK_EQ(BlackwallProxySlotExceptionCount(family, slot), uint64_t{1});
+            SX_CHECK_EQ(BlackwallGetGuestCallExceptionStats(&stats), 0);
+            SX_CHECK_EQ(stats.Total, prefix_total);
+            SX_CHECK_EQ(stats.ProxyFamilies[family], static_cast<uint64_t>(slot + 1));
+            for (uint32_t site = 0; site < D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT; ++site) {
+                SX_CHECK_EQ(stats.CallbackSites[site], uint64_t{0});
+            }
+            // A neighbour slot of the same family that stays disarmed is not
+            // counted by this throw.
+            SX_CHECK_EQ(BlackwallProxySlotExceptionCount(family, slot + 3), uint64_t{0});
+            BlackwallDisarmProxySlotThrow();
+        }
+    }
+    SX_CHECK_EQ(prefix_total, uint64_t{42});
+
+    // The exported probe keeps the total counter alone: it does not count as a
+    // callback call site or a proxy family.
+    BlackwallResetContainedHostExceptionCount();
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{0});
+    {
+        auto throws = [](void*) -> intptr_t { throw std::runtime_error("injected"); };
+        SX_CHECK_EQ(BlackwallRunGuestCallBoundary("ProbeOnlyStep", throws, nullptr),
+                    kGuestCallFailureHresult);
+    }
+    SX_CHECK_EQ(BlackwallGetGuestCallExceptionStats(&stats), 0);
+    SX_CHECK_EQ(stats.Total, uint64_t{1});
+    for (uint32_t site = 0; site < D3D12XBOX_GUEST_CALL_CALLBACK_SITE_COUNT; ++site) {
+        SX_CHECK_EQ(stats.CallbackSites[site], uint64_t{0});
+    }
+    for (uint32_t family = 0; family < D3D12XBOX_PROXY_VTABLE_FAMILY_COUNT; ++family) {
+        SX_CHECK_EQ(stats.ProxyFamilies[family], uint64_t{0});
+    }
+
+    BlackwallResetContainedHostExceptionCount();
+    SX_CHECK_EQ(BlackwallContainedHostExceptionCount(), uint64_t{0});
+    SX_CHECK_EQ(BlackwallProxySlotExceptionCount(D3D12XBOX_PROXY_VTABLE_COMMAND_QUEUE, 14),
+                uint64_t{0});
+    SX_CHECK_EQ(BlackwallProxySlotExceptionCount(D3D12XBOX_PROXY_VTABLE_RESOURCE, 10),
+                uint64_t{0});
+    SX_CHECK_EQ(BlackwallProxySlotExceptionCount(D3D12XBOX_PROXY_VTABLE_DESCRIPTOR_HEAP, 8),
+                uint64_t{0});
+    return 0;
+}
+
 // Issue #832: the pipeline-cache description path counters export, device free.
 // The reset zeroes every counter and a null stats pointer is refused.
 int RunPipelineCacheDescStatsProbe() {
@@ -1760,6 +1983,8 @@ int main() {
     // Issue #830: the device-free guest-call exception boundary probe runs
     // before any device exists.
     if (RunGuestCallExceptionBoundaryProbe() != 0) return 1;
+    // Issue #936: the device-free proxy slot exception boundary probe.
+    if (RunProxySlotExceptionBoundaryProbe() != 0) return 1;
     // Issue #832: the device-free pipeline-cache description counter probe.
     if (RunPipelineCacheDescStatsProbe() != 0) return 1;
     // Issue #846: the command-allocator fallback split, before the parity device

@@ -323,6 +323,12 @@ add_library(d3d12_xs SHARED src/shims/d3d12_xs_shim.cpp src/shims/d3d12_xs_expor
 set_target_properties(d3d12_xs PROPERTIES PREFIX "" OUTPUT_NAME "d3d12_xs")
 target_link_libraries(d3d12_xs PRIVATE blackwall_core)
 target_compile_definitions(d3d12_xs PRIVATE BLACKWALL_BUILDING_D3D12_XS=1)
+if(MSVC)
+    # Issue #936: one guarded wrapper per proxy vtable slot (several hundred
+    # template instantiations in the one shim translation unit) passes the
+    # default object section limit, so the shim compiles with /bigobj.
+    target_compile_options(d3d12_xs PRIVATE /bigobj)
+endif()
 
 add_library(xg_xs SHARED src/shims/xg_xs_shim.cpp)
 set_target_properties(xg_xs PROPERTIES PREFIX "" OUTPUT_NAME "xg_xs")
