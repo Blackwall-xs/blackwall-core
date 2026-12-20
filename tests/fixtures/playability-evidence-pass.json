@@ -24,7 +24,12 @@
     "present": true
   },
   "audio": {
-    "present": true
+    "present": true,
+    "within_budget": true,
+    "failure_count": 0,
+    "underrun_events": 0,
+    "overrun_events": 0,
+    "worst_drift_samples": 1
   },
   "save": {
     "schema": "blackwall.save-evidence/1",

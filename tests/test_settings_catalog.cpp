@@ -390,6 +390,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_KEPT_MIPS_MB", "uint"},
     {"BLACKWALL_LDS_WAVE_FENCES", "enum"},
     {"BLACKWALL_LEARNED_FALLBACK", "path"},
+    {"BLACKWALL_LIFT_CACHE_MAX_BYTES", "bytes"},
     {"BLACKWALL_LOCALE", "string"},
     {"BLACKWALL_LOOP_COUNTER_CAP", "uint"},
     {"BLACKWALL_LOOP_PHI_WIRING", "bool"},

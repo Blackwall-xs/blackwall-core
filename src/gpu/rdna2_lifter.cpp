@@ -13735,13 +13735,32 @@ LiftKey MakeLiftKey(const NativeProgram& program, const LiftOptions& options,
     return MakeLiftKeyForIdentity(program, options, contract_digest, CurrentTranslatorIdentity());
 }
 
-LiftCache::LiftCache() : identity_(CurrentTranslatorIdentity()) {}
+uint64_t LiftCacheMemoryCapFromValue(const char* value) {
+    if (value == nullptr || value[0] == '\0') return 0u;
+    // A plain decimal number of bytes only: `strtoull` would take leading
+    // whitespace and a sign, and neither is a cap anyone wrote down on purpose.
+    if (value[0] < '0' || value[0] > '9') return 0u;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (errno == ERANGE) return 0u;
+    if (end == value || *end != '\0' || parsed == 0) return 0u;
+    return static_cast<uint64_t>(parsed);
+}
+
+LiftCache::LiftCache()
+    : memory_cap_bytes_(LiftCacheMemoryCapFromValue(std::getenv(kLiftCacheMemoryCapEnvVar))),
+      identity_(CurrentTranslatorIdentity()) {}
 
 LiftCache::LiftCache(std::string directory)
-    : directory_(std::move(directory)), identity_(CurrentTranslatorIdentity()) {}
+    : directory_(std::move(directory)),
+      memory_cap_bytes_(LiftCacheMemoryCapFromValue(std::getenv(kLiftCacheMemoryCapEnvVar))),
+      identity_(CurrentTranslatorIdentity()) {}
 
 LiftCache::LiftCache(std::string directory, gpu::TranslatorIdentity identity)
-    : directory_(std::move(directory)), identity_(std::move(identity)) {}
+    : directory_(std::move(directory)),
+      memory_cap_bytes_(LiftCacheMemoryCapFromValue(std::getenv(kLiftCacheMemoryCapEnvVar))),
+      identity_(std::move(identity)) {}
 
 gpu::TranslatorIdentity LiftCache::Identity() const {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -13751,6 +13770,82 @@ gpu::TranslatorIdentity LiftCache::Identity() const {
 void LiftCache::SetDirectory(std::string directory) {
     std::lock_guard<std::mutex> lock(mutex_);
     directory_ = std::move(directory);
+}
+
+void LiftCache::SetMemoryCapBytes(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    memory_cap_bytes_ = bytes;
+    EnforceMemoryCapLocked();
+}
+
+uint64_t LiftCache::MemoryCapBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return memory_cap_bytes_;
+}
+
+bool LiftCache::TakeMemoryEntryLocked(uint64_t combined_key, std::vector<uint8_t>& out_dxbc) {
+    const auto it = memory_.find(combined_key);
+    if (it == memory_.end()) return false;
+    lru_.splice(lru_.begin(), lru_, it->second.lru_position);
+    out_dxbc = it->second.bytes;
+    return true;
+}
+
+void LiftCache::StoreMemoryEntryLocked(uint64_t combined_key,
+                                       const std::vector<uint8_t>& bytes) {
+    const auto existing = memory_.find(combined_key);
+    if (existing != memory_.end()) {
+        memory_bytes_ -= existing->second.bytes.size();
+        existing->second.bytes = bytes;
+        memory_bytes_ += existing->second.bytes.size();
+        lru_.splice(lru_.begin(), lru_, existing->second.lru_position);
+    } else {
+        lru_.push_front(combined_key);
+        MemoryEntry entry;
+        entry.bytes = bytes;
+        entry.lru_position = lru_.begin();
+        memory_bytes_ += entry.bytes.size();
+        memory_.emplace(combined_key, std::move(entry));
+    }
+    EnforceMemoryCapLocked();
+}
+
+void LiftCache::ClearMemoryLocked() {
+    memory_.clear();
+    lru_.clear();
+    memory_bytes_ = 0;
+}
+
+bool LiftCache::MemoryEntryCanBeRereadLocked(uint64_t combined_key) const {
+    if (directory_.empty()) return false;
+    std::error_code ec;
+    const std::filesystem::path path =
+        std::filesystem::path(directory_) / EntryFileName(combined_key);
+    return std::filesystem::is_regular_file(path, ec) && !ec;
+}
+
+void LiftCache::EnforceMemoryCapLocked() {
+    if (memory_cap_bytes_ == 0 || directory_.empty()) return;
+    while (memory_bytes_ > memory_cap_bytes_ && !lru_.empty()) {
+        // Evict the least-recently-used entry the cache can re-read from disk.
+        // An entry whose file is not on disk is kept: an eviction must never
+        // drop a module the cache could not serve again.
+        bool evicted = false;
+        for (auto rit = lru_.rbegin(); rit != lru_.rend(); ++rit) {
+            const uint64_t key = *rit;
+            if (!MemoryEntryCanBeRereadLocked(key)) continue;
+            const auto entry_it = memory_.find(key);
+            if (entry_it == memory_.end()) continue;
+            const uint64_t entry_bytes = entry_it->second.bytes.size();
+            lru_.erase(entry_it->second.lru_position);
+            memory_.erase(entry_it);
+            memory_bytes_ -= entry_bytes;
+            ++stats_.evictions;
+            evicted = true;
+            break;
+        }
+        if (!evicted) break;
+    }
 }
 
 std::string LiftCache::Directory() const {
@@ -13875,9 +13970,7 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
     // translator identity is not this cache's entry. Both are plain misses.
     if (detached_) return false;
     if (key.translator_digest != identity_.digest) return false;
-    const auto memory_it = memory_.find(key.combined);
-    if (memory_it != memory_.end()) {
-        out_dxbc = memory_it->second;
+    if (TakeMemoryEntryLocked(key.combined, out_dxbc)) {
         ++stats_.hits;
         return true;
     }
@@ -13895,8 +13988,9 @@ bool LiftCache::Lookup(const LiftKey& key, std::vector<uint8_t>& out_dxbc) {
         std::filesystem::remove(path, ec);
         return false;
     }
-    memory_[key.combined] = payload;
+    StoreMemoryEntryLocked(key.combined, payload);
     out_dxbc = std::move(payload);
+    ++stats_.disk_reloads;
     ++stats_.hits;
     return true;
 }
@@ -13945,13 +14039,10 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
             // missed can be descheduled while a leader runs and stores the
             // entry; answering from memory here keeps it from becoming a
             // second leader for the same key.
-            if (key.translator_digest == identity_.digest) {
-                const auto memory_it = memory_.find(key.combined);
-                if (memory_it != memory_.end()) {
-                    out_dxbc = memory_it->second;
-                    ++stats_.hits;
-                    memory_hit = true;
-                }
+            if (key.translator_digest == identity_.digest &&
+                TakeMemoryEntryLocked(key.combined, out_dxbc)) {
+                ++stats_.hits;
+                memory_hit = true;
             }
             if (!memory_hit) {
                 const auto it = in_flight_.find(key.combined);
@@ -14016,7 +14107,7 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         // also wins: an entry keyed under an identity the cache no longer holds
         // would be an uncounted stale entry, so it is not stored either.
         if (!detached_ && key.translator_digest == identity_.digest) {
-            memory_[key.combined] = lifted;
+            StoreMemoryEntryLocked(key.combined, lifted);
             stored = true;
         }
     }
@@ -14030,6 +14121,9 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
             if (WriteEntry(key, out_dxbc)) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 ++stats_.writes;
+                // The entry is now on disk, so the cap may evict it (or an
+                // older entry that could not be evicted while this write ran).
+                EnforceMemoryCapLocked();
             }
             RecordLiftInBook(key, static_cast<uint64_t>(out_dxbc.size()));
         } catch (...) {
@@ -14088,7 +14182,7 @@ uint32_t LiftCache::WarmUpFromDisk() {
             ++stats_.retired_disk_entries;
             continue;
         }
-        memory_[key.combined] = std::move(payload);
+        StoreMemoryEntryLocked(key.combined, payload);
         ++loaded;
     }
     return loaded;
@@ -14106,7 +14200,11 @@ uint32_t LiftCache::WarmUp(const std::vector<NativeProgram>& programs, const Lif
 
 LiftCacheStats LiftCache::Stats() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+    LiftCacheStats stats = stats_;
+    // The byte total lives beside the table it counts, so the report copies it
+    // in rather than duplicating a counter every store and eviction must move.
+    stats.memory_bytes = memory_bytes_;
+    return stats;
 }
 
 size_t LiftCache::MemoryEntries() const {
@@ -14117,7 +14215,7 @@ size_t LiftCache::MemoryEntries() const {
 void LiftCache::Clear() {
     std::lock_guard<std::mutex> lock(mutex_);
     stats_.retired_entries += memory_.size();
-    memory_.clear();
+    ClearMemoryLocked();
 }
 
 uint64_t LiftCache::SweepStaleDiskEntriesLocked() {
@@ -14162,7 +14260,7 @@ uint64_t LiftCache::ReloadTranslator(const gpu::TranslatorIdentity& identity) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (identity == identity_) return 0;
     uint64_t retired = memory_.size();
-    memory_.clear();
+    ClearMemoryLocked();
     ++stats_.identity_retirements;
     stats_.retired_entries += retired;
     identity_ = identity;
@@ -14191,7 +14289,7 @@ void LiftCache::RetireForDeviceTeardown() {
     std::lock_guard<std::mutex> lock(mutex_);
     if (detached_ && !device_.bound()) return;
     stats_.retired_entries += memory_.size();
-    memory_.clear();
+    ClearMemoryLocked();
     ++stats_.device_teardowns;
     device_.ForceRelease();
     detached_ = true;
