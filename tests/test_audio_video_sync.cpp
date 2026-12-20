@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 // Issue #586: the deterministic audio and video sync harness.
 //
 // The checks here prove the harness measures what it claims without a title,
@@ -19,6 +21,7 @@
 #include "blackwall/bench/playability.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/run_evidence.h"
 #include "sx_check.h"
 
 #include <cstdint>
@@ -819,6 +822,68 @@ void TestLiveFeedEvidenceAndCheckpoints() {
     std::remove(path.c_str());
 }
 
+void TestLiveFeedFrameOnlyRunWithinBudget() {
+    // Issue #923 and #948: a live run that presented frames but fed no audio
+    // pass writes one AV-sync document. The audio device never started, so no
+    // played position exists to measure drift against: the document stays
+    // within budget with zero failures rather than recording drift against an
+    // audio timeline that never ran, and the audio member passes the
+    // playability audio_present criterion on its quality fields.
+    AudioVideoSyncConfig config{};
+    config.budgets.max_drift_samples = 48;
+    config.budgets.max_underruns = 0;
+    config.budgets.max_overruns = 0;
+    config.budgets.max_queue_samples = 48000;
+    const std::string path = TempPath("test_audio_video_sync_frame_only.json");
+    std::remove(path.c_str());
+    AvSyncLiveRecorder recorder(config, path);
+    recorder.RecordFrame(0, 0, true);
+    recorder.RecordFrame(16667, 1, true);
+    SX_REQUIRE(recorder.Finish());
+    const SyncRunResult result = recorder.Result();
+    SX_REQUIRE(result.within_budget);
+    SX_REQUIRE(result.failures.empty());
+    SX_REQUIRE(result.frames_presented == 2);
+    SX_REQUIRE(result.audio_callbacks == 0);
+    SX_REQUIRE(result.samples_played == 0);
+    SX_REQUIRE(result.underrun_events == 0);
+    SX_REQUIRE(result.overrun_events == 0);
+    SX_REQUIRE(result.max_abs_drift_samples == 0);
+    SX_REQUIRE(result.worst_drift_samples == 0);
+    const std::string text = ReadTextFile(path);
+    const blackwall::bench::PlayabilityVerdict verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(PlayabilityRecordWithAudio(text));
+    SX_REQUIRE(verdict.status == blackwall::bench::PlayabilityStatus::kPass);
+    const blackwall::bench::PlayabilityCriterionResult* audio =
+        verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(audio != nullptr && audio->passed);
+    SX_REQUIRE(audio->detail.find("within its sync budget") != std::string::npos);
+
+    // One audio pass starts the device, and a starving run is still judged: a
+    // second frame at 16667 us with no samples played drifts 800 samples past
+    // the 48-sample budget and the criterion fails on the quality fields.
+    AvSyncLiveRecorder starving(config, path);
+    starving.RecordAudioPass(0, 480, 0);
+    starving.RecordFrame(0, 0, true);
+    starving.RecordFrame(16667, 1, true);
+    SX_REQUIRE(starving.Finish());
+    const SyncRunResult starving_result = starving.Result();
+    SX_REQUIRE(!starving_result.within_budget);
+    SX_REQUIRE(!starving_result.failures.empty());
+    SX_REQUIRE(starving_result.audio_callbacks == 1);
+    const std::string starving_text = ReadTextFile(path);
+    const blackwall::bench::PlayabilityVerdict starving_verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(PlayabilityRecordWithAudio(starving_text));
+    SX_REQUIRE(starving_verdict.status == blackwall::bench::PlayabilityStatus::kCriteriaFailed);
+    const blackwall::bench::PlayabilityCriterionResult* starving_audio =
+        starving_verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(starving_audio != nullptr && !starving_audio->passed);
+    SX_REQUIRE(starving_audio->detail.find("within_budget=false") != std::string::npos);
+    std::remove(path.c_str());
+    std::printf("[test_audio_video_sync] live frame-only: 2 frames, no audio pass, within budget, "
+                "audio_present passes; a started starving device still fails\n");
+}
+
 void TestLiveFeedSwitchOff() {
     const std::string path = TempPath("test_audio_video_sync_unarmed.json");
     std::remove(path.c_str());
@@ -829,6 +894,47 @@ void TestLiveFeedSwitchOff() {
     SX_REQUIRE(AvSyncLiveRecorder::FromEnvironment() == nullptr);
     SX_REQUIRE(!blackwall::audio::FinishAvSyncEvidenceFromEnvironment());
     std::printf("[test_audio_video_sync] live switch off: no recorder, no file, no extra clock call\n");
+}
+
+void TestRunEvidenceAvSyncPathArmingAndSkip() {
+    const std::string directory = TempPath("test_audio_video_sync_run_dir_arm");
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    SX_REQUIRE(!ec);
+    const std::string expected = blackwall::RunEvidenceDirectoryPath(
+        directory, blackwall::kRunEvidenceAvSyncFile);
+    std::filesystem::remove(expected, ec);
+
+    // Unset or empty switch with a run directory: published to av-sync.json.
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", ""));
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath(directory) == expected);
+    const char* armed = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(armed != nullptr && expected == armed);
+
+    // An explicit caller value wins and is left untouched.
+    const std::string caller_path = TempPath("test_audio_video_sync_caller_av_sync.json");
+    std::remove(caller_path.c_str());
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", caller_path.c_str()));
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath(directory) == caller_path);
+    const char* kept = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(kept != nullptr && caller_path == kept);
+
+    // An empty directory leaves the switch untouched.
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", ""));
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath("").empty());
+    const char* unarmed = std::getenv("BLACKWALL_AV_SYNC_EVIDENCE");
+    SX_REQUIRE(unarmed == nullptr || unarmed[0] == '\0');
+
+    // Armed to the directory path but with neither a frame nor an audio pass:
+    // the finish answers false and leaves the document absent (skip case).
+    SX_REQUIRE(blackwall::PublishRunEvidenceAvSyncPath(directory) == expected);
+    const int rc = RunTool(g_self_exe, {"--armed-skip-child", expected});
+    SX_REQUIRE(rc == 0);
+    SX_REQUIRE(!std::filesystem::exists(expected));
+    SX_REQUIRE(SetEnvText("BLACKWALL_AV_SYNC_EVIDENCE", ""));
+    std::filesystem::remove_all(directory, ec);
+    std::printf("[test_audio_video_sync] run-dir arming: directory path, caller wins, empty "
+                "directory untouched, no-event finish leaves no document\n");
 }
 
 void TestLiveFeedArmedEnvironment() {
@@ -906,6 +1012,14 @@ int main(int argc, char** argv) {
         if (!std::filesystem::exists(argv[2])) return 3;
         return 0;
     }
+    if (argc >= 3 && std::strcmp(argv[1], "--armed-skip-child") == 0) {
+        using blackwall::audio::AvSyncLiveRecorder;
+        AvSyncLiveRecorder* recorder = AvSyncLiveRecorder::FromEnvironment();
+        if (recorder == nullptr) return 1;
+        if (blackwall::audio::FinishAvSyncEvidenceFromEnvironment()) return 2;
+        if (std::filesystem::exists(argv[2])) return 3;
+        return 0;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--unarmed-child") == 0) {
         using blackwall::audio::AvSyncLiveRecorder;
         using blackwall::gpu::PacingConfig;
@@ -963,7 +1077,9 @@ int main(int argc, char** argv) {
     TestLiveFeedStalledAudioShapes();
     TestLiveFeedOverrunShape();
     TestLiveFeedEvidenceAndCheckpoints();
+    TestLiveFeedFrameOnlyRunWithinBudget();
     TestLiveFeedSwitchOff();
+    TestRunEvidenceAvSyncPathArmingAndSkip();
     TestLiveFeedArmedEnvironment();
     std::printf("[test_audio_video_sync] OK\n");
     return 0;

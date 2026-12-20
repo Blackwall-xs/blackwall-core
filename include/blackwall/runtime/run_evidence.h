@@ -99,8 +99,10 @@ inline constexpr char kRunEvidenceSaveFile[] = "save.json";
 // Issue #836: the opt-in run evidence directory emitter behind `blackwall boot
 // --run-dir DIR`. One boot writes the artifacts it produced under the builder's
 // exact names above, so `blackwall run-evidence <dir>` is reachable from a real
-// run. With no audio evidence document produced by the boot, av-sync.json is
-// skipped and the named reason below is logged; the builder then accepts the
+// run. Issue #923: the emitter also arms the live AV-sync producer to
+// av-sync.json unless the caller named its own path; when no frame or audio
+// pass was observed, or an explicit caller path received the document, the
+// file stays absent, the named reason below is logged, the builder accepts the
 // directory with audio evidence absent and the verifier names audio_present.
 inline constexpr char kRunEvidenceAudioAbsentReason[] = "no-audio-evidence-document";
 
@@ -110,6 +112,15 @@ bool PrepareRunEvidenceDirectory(const std::string& directory, std::string* erro
 // The path of one artifact inside the run evidence directory. The path is only
 // handed to the boot's own artifact producers, never written into a document.
 std::string RunEvidenceDirectoryPath(const std::string& directory, const char* file);
+// Issue #923: arm the live AV-sync evidence producer from a run evidence
+// directory. When `BLACKWALL_AV_SYNC_EVIDENCE` is unset or empty, publishes it
+// to the directory's av-sync.json path (both the Win32 environment block and
+// the C runtime copy) and answers the path now in effect. An explicit caller
+// value is left untouched and answered instead, so its path receives the
+// document and the run directory keeps its named skip line. An empty directory
+// leaves the switch untouched and answers empty. The boot-mode environment
+// guard snapshots the switch before this runs and restores it on return.
+std::string PublishRunEvidenceAvSyncPath(const std::string& directory);
 // The run manifest (`run.json`) carrying only the schema and the title id.
 // Refuses an empty or path-like title id: the document carries no path and no
 // title name beyond the title id contract. Empty on refusal, error set.
@@ -480,8 +491,10 @@ struct RunEvidenceBuildResult {
 
 // Reads the run evidence directory at `directory` and builds the record the
 // verifier reads at `tier`. Every artifact is field-checked and never invented.
-// Issue #836: `av-sync.json` is optional because no boot audio evidence
-// producer exists yet: when it is absent the record's audio member states
+// Issue #836 made `av-sync.json` optional; issue #923 arms the live AV-sync
+// producer into it from `--run-dir`, so a boot that presented a frame or fed
+// an audio pass writes it. When it is absent (no frame or audio pass, or an
+// explicit caller path took the document) the record's audio member states
 // `present: false`, the verifier fails `audio_present` naming audio absence,
 // and a present but malformed file is still refused naming the artifact and
 // criterion.

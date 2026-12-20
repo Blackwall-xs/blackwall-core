@@ -605,7 +605,7 @@ zero-filled or invented:
 | `run.json` | `blackwall.run-evidence-dir/1` (`title_id`) | `evidence_completeness` |
 | `boot-report.json` | `blackwall.boot-report/1` | `boot`, `first_frame`, `no_fatal_fault` |
 | `frame-log.txt` | the frame log of [FRAME_LOG.md](FRAME_LOG.md) | `sustained_frame_rate` (presented frames over the summed frame periods) and `frame_pacing` (period statistics when the log has frame records; `pacing` stays absent for a log with none) |
-| `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`; optional since issue #836 because no boot audio evidence producer exists yet, and absent means audio absence) |
+| `av-sync.json` | `blackwall.av-sync.evidence/1` | `audio_present` (passed through whole as `audio`; the live AV-sync producer writes it when a boot presented a frame or fed an audio pass, and `--run-dir` arms the switch to this file unless the caller named a path (issue #923); absent means audio absence) |
 | `input.json` | `blackwall.input-evidence/1` (`present`) | `input_present` (passed through whole as `input`) |
 | `save.json` | `blackwall.save-evidence/1` (`key`, `present`, `write_count`, `readback_count`, `bytes_written`, `sequence`, `readback_ok`, `restart_ok`, optional `restart_scope`, optional `ledger_ignored`) | `save_present` (passed through whole as `save`) |
 | `memory.json` | `blackwall.run-memory/1` (`measured`, `peak_commit_bytes`, `budget_bytes`, and optional `rss_bytes`, `peak_rss_bytes`, `commit_bytes`, `tracked_gpu_bytes`, `peak_tracked_gpu_bytes`, `dedicated_video_memory_bytes`) | `memory_headroom`, the memory budget metrics and the band status of [BENCHMARKS.md](BENCHMARKS.md) section 1.5; the builder does not emit `memory.growth`, so a directory record longer than 300 s fails `memory_headroom` naming the missing growth fields |
@@ -717,21 +717,39 @@ the boot report guard whenever `--report` did not take another path),
 and `memory.json` (`blackwall.run-memory/1` from the run's host memory
 measurement and the generic VRAM-band commit ceiling when no budget was
 stated). No emitted document carries a path, a directory separator or a title
-name beyond the title id contract. An audio evidence document has no boot
-producer yet: when `DIR/av-sync.json` does not exist the emitter skips that
-artifact and logs one named `[Blackwall][run-evidence-dir] skipped av-sync.json
-reason=no-audio-evidence-document (criterion: audio_present)` line, and the
+name beyond the title id contract. Issue #923 arms the live AV-sync producer
+into the directory: when `BLACKWALL_AV_SYNC_EVIDENCE` is unset or empty the
+boot publishes it to `DIR/av-sync.json` before the guest and the shim modules
+start, and the boot-mode environment guard restores the caller's value when
+the boot returns so a second boot in the same process never inherits the first
+boot's path. An explicit caller value wins: that path receives the document
+and the run directory keeps the named skip line. At run end the audio document
+is finished before the run-directory guard counts artifacts, so an in-process
+boot with at least one presented frame or audio pass writes `av-sync.json`
+with schema `blackwall.av-sync.evidence/1` and `present: true`, logs
+`[Blackwall][run-evidence-dir] av-sync.json present` and
+`artifacts=7/7`, and the builder folds the document whole into the record's
+`audio` member with `audio_present` passing. A boot with neither a frame nor
+an audio pass leaves the file absent and logs one named
+`[Blackwall][run-evidence-dir] skipped av-sync.json
+reason=no-audio-evidence-document (criterion: audio_present)` line; the
 builder accepts the directory with audio evidence absent (the record's `audio`
 member states `present: false` and the verifier fails `audio_present` naming
-it). The emitter logs one `[Blackwall][run-evidence-dir] artifacts=N/7`
+it). In child-process mode the child shim inherits the path and its periodic
+checkpoints are the evidence, because the parent process observed no events of
+its own. The emitter logs one `[Blackwall][run-evidence-dir] artifacts=N/7`
 summary line. With `--run-dir` absent no directory or file is created and the
 boot is the one it was before. Verified in `test_run_evidence` (the run
 manifest and memory documents, the absent audio directory accepted as audio
 absence) and `test_boot_report` (a synthetic boot with `--run-dir` through the
-built runner, every artifact parsed, no path or title name beyond the title
-id, `blackwall run-evidence` accepting the directory and its record failing
-only the criteria the synthetic run did not satisfy, and the flag absent
-creating nothing).
+built runner producing all seven artifacts with the live AV-sync document, an
+explicit caller path winning while the directory keeps the skip line, a
+`silent_probe` boot with no frame or audio pass keeping the skip line, the
+switch restored between in-process boots, every artifact parsed with no path
+or title name beyond the title id, `blackwall run-evidence` accepting the
+directory and its record failing only the criteria the synthetic run did not
+satisfy, and the flag absent creating nothing); `test_audio_video_sync` covers
+the switch arming helper and the armed no-event skip.
 
 **Honest gaps.** The evidence is produced, not yet a playable run: no
 commercial title has written an evidence record, so the passing fixtures and
@@ -749,8 +767,12 @@ and a fault line only when the device-lost trap, the present path, the removal
 latch or the runner observed them, and folds input or audio evidence only when its switch names a
 document; a run with those switches unset still states `input.present: false`
 and `audio.present: false` and fails those criteria rather than inventing them.
-The audio document is consumed from a path; the live audio and video sync
-producer stays a separate issue. In child-process mode the record
+The audio document is written by the live AV-sync producer, armed from
+`--run-dir` or an explicit caller path, and is fed only by the present pacer
+and the null XAudio2 output until the guest XAudio2 path lands (issue #933);
+a caller path for `BLACKWALL_AV_SYNC_EVIDENCE` leaves the run directory's
+`av-sync.json` absent with the named skip line, and a child-process directory
+carries the child's periodic checkpoint rather than a final summary. In child-process mode the record
 is written inside the guest process when the shim unloads, where the runner's
 exit class is not available, so it states `exit_class` `unknown` and fails
 `no_fatal_fault` even after a clean guest exit. A run that crashes writes no
