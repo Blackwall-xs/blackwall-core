@@ -1398,6 +1398,19 @@ uint64_t TrigPreopF64Bits(uint64_t s0_bits, uint32_t s1) {
     return out;
 }
 
+std::array<uint32_t, 4> LdsAtomicsLaneDwords(uint32_t lane) {
+    // The lane initializes its slot to its own number, so every returning
+    // operation and every read-back has an answer distinct from its neighbours.
+    return {lane, lane + 1u, 9u, lane};
+}
+
+uint32_t GlobalAtomicCounter(uint32_t lanes) {
+    // Sum of lane + 1 over the lanes, in 32-bit wrapping arithmetic.
+    uint32_t sum = 0;
+    for (uint32_t lane = 0; lane < lanes; ++lane) sum += lane + 1u;
+    return sum;
+}
+
 uint32_t LerpU8(uint32_t a, uint32_t b, uint32_t c) {
     // The eight-bit lerp: the first two sources multiplied and the third
     // brought in at bit 8, with the half-way rounding the form's 0x80 carries.

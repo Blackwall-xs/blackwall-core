@@ -220,8 +220,10 @@ The same table backs four surfaces:
 - the `memory` object of a `blackwall.playability.evidence/1` record
   ([TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10), which adds the current and
   peak RSS, commit and tracked GPU bytes, the band, the three ceilings and the
-  statuses beside the existing `peak_commit_bytes` and `budget_bytes` that the
-  `memory_headroom` criterion reads.
+  statuses beside the existing `peak_commit_bytes` and `budget_bytes`; the
+  `memory_headroom` criterion reads `budget_status`, fails on `fail`, and reads
+  `growth.samples` and `growth.growth_detected` (requiring `growth` on runs
+  longer than 300 s, at least 3 samples for a growth verdict).
 
 **Long-run growth.** The check is `DetectMonotonicGrowth` and
 `MemoryGrowthTracker` in `include/blackwall/runtime/memory_telemetry.h`. It
@@ -1023,6 +1025,35 @@ claim that every real regression still fails — a real regression smaller than
 the measured spread can hide inside the tolerance on this shared runner. The
 gate enforces the ceiling on the runner-class host; a real regression only
 fails once it rises above `target * (1 + tolerance / 100)`.
+
+**Hardware host-class baseline (issue #743).** The manual `live-gpu-windows`
+lane (runner labels `[self-hosted, windows, x64, gpu]`) is the first job that
+runs the Stage 4 benchmark on a hardware adapter. It
+builds `blackwall`, `blackwall_bench` and `default_boot_probe` with
+`cmake --build build --target blackwall blackwall_bench default_boot_probe`,
+records the doctor JSON (`live-gpu-adapter.json`), runs the gpu label set, then
+runs `blackwall_bench.exe --present-swapchain --budget-tier 30fps
+--require-targets --json stage4-hw-30fps.json` on the hardware adapter. The
+frame log writer lives in the runner's present path, so the lane arms it on a
+probe boot on the hardware adapter (`blackwall.exe boot
+./build/packages/default_boot_probe --gpu --frames 120` with
+`BLACKWALL_FRAME_LOG=1` and `BLACKWALL_FRAME_LOG_PATH=stage4-hw-frame-log.log`),
+the same switches the `build-and-test` probe uses under WARP. The report, the
+frame log, the doctor JSON, the benchmark and gate logs, the gate summary and
+the gpu CTest XML and log are uploaded as the `live-gpu-windows-evidence`
+artifact with `if: always()`. The lane then runs the gate against the shipped
+`tools/stage4_baseline.json` with `--expect-budget-tier 30fps --report-only`.
+The shipped WARP `host_classes` row is never lowered or widened for the
+hardware lane: a hardware host class is a new additive row (or a separate
+baseline file passed with `--baseline`) whose ceilings, tolerances, cache
+floors and `source` spread come from a recorded hardware run. Until such a run
+is recorded the gate runs `--report-only`: it prints the verdict lines and the
+`stage4-perf-gate: REPORT-ONLY` banner, says the thresholds are reported and
+not enforced, exits 0 on a failing verdict or a `NO-HOST-CLASS` report, and
+still exits 1 on a malformed report or baseline. Recording the class is one
+PR: add the row with its measured spread in `source`, confirm a fresh hardware
+report selects and passes it, and drop `--report-only` from the lane step in
+the same PR.
 
 **Updating the baseline.** The baseline is checked in with the tree. To raise
 a ceiling because the host the profile was written for genuinely changed, edit
