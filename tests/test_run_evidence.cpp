@@ -214,12 +214,17 @@ std::string SaveEvidenceText(bool present, bool readback_ok, bool restart_ok) {
            (restart_ok ? "true" : "false") + "}";
 }
 
-std::string MemoryText(bool measured, uint64_t peak, uint64_t budget) {
+std::string MemoryText(bool measured, uint64_t peak, uint64_t budget,
+                       uint64_t dedicated_vram = 16ull * 1024ull * 1024ull * 1024ull) {
     std::string json = std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
                        "\",\"measured\":" + (measured ? "true" : "false");
     if (measured) {
         json += ",\"peak_commit_bytes\":" + std::to_string(peak);
         json += ",\"budget_bytes\":" + std::to_string(budget);
+        // Issue #756: the fixture states a 16 GiB adapter so the generic
+        // VRAM-band commit ceiling (12 GiB) gives a passing budget_status
+        // around the 8 GiB explicit budget.
+        json += ",\"dedicated_video_memory_bytes\":" + std::to_string(dedicated_vram);
     }
     json += "}";
     return json;

@@ -506,9 +506,15 @@ void TestSessionReportCarriesMemoryBudgetAndGrowth() {
     SX_REQUIRE(Contains(json, "\"gpu_limit_bytes\":4294967296"));
     SX_REQUIRE(Contains(json, "\"growth\":{\"samples\":120,\"growth_detected\":true"));
     SX_REQUIRE(Contains(json, "\"commit_drift_bytes\":124780544"));
-    // The pre-existing verifier still passes the record's criteria.
+    // Issue #756: the verifier now fails the record on both the failed band
+    // status and the growth report, naming memory_headroom and both fields.
     const auto verdict = VerifyPlayabilityEvidence(json);
-    SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kCriteriaFailed);
+    const auto* memory_row = verdict.Find(blackwall::bench::PlayabilityCriterion::MemoryHeadroom);
+    SX_REQUIRE(memory_row != nullptr && !memory_row->passed);
+    SX_REQUIRE(Contains(memory_row->detail, "memory.budget_status"));
+    SX_REQUIRE(Contains(memory_row->detail, "memory.growth.growth_detected"));
+    SX_REQUIRE(Contains(verdict.summary, "memory_headroom"));
 
     // Freeing the allocations on the next sample clears the growth flag and
     // the current readings drop while the peaks stay.
