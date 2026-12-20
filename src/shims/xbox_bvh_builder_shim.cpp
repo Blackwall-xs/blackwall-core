@@ -558,7 +558,14 @@ public:
         if (FAILED(queue_->Signal(fence_, value))) {
             return false;
         }
-        if (fence_->GetCompletedValue() < value) {
+        // A removed device reads the all-ones completed value, which is not
+        // completion: the build is not done and must not be handed back.
+        const blackwall::gpu::FenceCompletedState completed =
+            blackwall::gpu::ClassifyFenceCompletedValue(fence_->GetCompletedValue(), value);
+        if (completed == blackwall::gpu::FenceCompletedState::Invalid) {
+            return false;
+        }
+        if (completed == blackwall::gpu::FenceCompletedState::Pending) {
             // F81: sliced and bounded, with the device's removal reason
             // polled every slice. A timeout or a removal fails the build
             // here instead of handing the title an acceleration structure

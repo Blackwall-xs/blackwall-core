@@ -271,6 +271,42 @@ stalling the caller over keeping every store, so a store can be lost under
 sustained pressure and is reported as `PsoBlobDropped`; and no retail title was
 run, so the evidence is the unit tests (`test_i532_warm_manifest`).
 
+## Lifted-module in-memory byte cap
+
+Issue #930. Every lifted shader a run produces stays in the lift cache's
+in-memory table, and a warm start reads every disk entry into it at boot, so a
+warm cache with tens of thousands of programs holds every lifted container in
+RAM beside the host pipelines and blobs. The class B runtime-only switch
+`BLACKWALL_LIFT_CACHE_MAX_BYTES` (off by default) caps the bytes that table
+holds. A plain positive decimal is the cap in bytes; absent, empty, zero,
+signed, padded, non-decimal or out-of-range text leaves the table unbounded as
+before. The switch is read once when a cache is constructed, and
+`LiftCache::SetMemoryCapBytes` / `MemoryCapBytes` expose the same cap to a
+caller or a test.
+
+The table tracks each resident entry's payload bytes and its least-recently-used
+position, and `LiftCacheStats` adds `memory_bytes` (the payload bytes resident
+now), `evictions` (entries the cap evicted) and `disk_reloads` (lookups answered
+from a disk entry after a memory miss). When a store pushes the table over the
+cap, the least-recently-used entry is evicted first, and only an entry the cache
+can re-read from disk (its entry file exists in the configured cache directory)
+is evicted at all. With no cache directory configured the cache refuses to evict
+and keeps every entry; an entry whose write has not landed yet is not evicted
+either. An evicted entry answers from its disk file on the next lookup with the
+same bytes, counts one disk reload, and is stored back into the table under the
+same cap. A memory or disk hit refreshes the entry's position, so a hot entry is
+not evicted ahead of a colder one. Lowering the cap enforces it at once, while
+clearing or retiring the cache resets `memory_bytes` to zero.
+
+The disk entry format, the lift key and the translation metadata lookup are
+unchanged: the cap only drops resident copies that the validated disk entry can
+serve again. The switch is classified runtime-only in
+`WarmEnvSwitchClassifications` because it changes no cached bytes and no cache
+identity, and `tests/test_i585_translator_cache_retirement` verifies eviction
+order, the disk reload bytes and count, the refusal to evict without a
+directory, the inactive default, the bounded table over distinct lifts and the
+`dxil.dll` validation of the lifted stages.
+
 ## Cache classification of the runner switches
 
 Every runner switch in `docs/ENV_SWITCHES.md` is classified once in
