@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 
 #include "blackwall/gdk/xgameruntime_abi.h"
 
@@ -394,6 +395,12 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetNativeDevice(
 // it through its own vtable (slot 2).
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateGuestDevice(
     uint64_t device_handle,
+    void** out_guest_device);
+// Issue #846: a title-facing device proxy with no host adapter, so a harness can
+// drive the null-device paths on the guest COM surface. A command-allocator
+// creation on it answers success with the inert allocator. Reference counted;
+// release it through its own vtable (slot 2).
+BLACKWALL_D3D12_API int32_t D3D12XboxCreateNullHostGuestDevice(
     void** out_guest_device);
 BLACKWALL_D3D12_API int32_t D3D12XboxQueryCapabilities(
     uint64_t device_handle,
@@ -1163,7 +1170,10 @@ BLACKWALL_D3D12_API int32_t D3D12XboxResetSharedHandleStats(void);
 // breadcrumb names the command, the command list it was recorded on, the
 // pipeline state and root signature that were bound, and the command's own first
 // argument (a vertex, index or group count), so what the GPU was last asked to do
-// survives a device removal.
+// survives a device removal. Issue #846: a title-facing command-allocator
+// creation a present host device refused is recorded in the same ring, with
+// `CREATE_COMMAND_ALLOCATOR_REFUSED`: `ArgumentCount` then holds the list type
+// the title asked for and `Reserved` holds the HRESULT the host answered.
 typedef enum D3D12XBOX_COMMAND_KIND {
     D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE = 0,
     D3D12XBOX_COMMAND_KIND_SET_GRAPHICS_ROOT_SIGNATURE = 1,
@@ -1172,7 +1182,8 @@ typedef enum D3D12XBOX_COMMAND_KIND {
     D3D12XBOX_COMMAND_KIND_DRAW_INDEXED_INSTANCED = 4,
     D3D12XBOX_COMMAND_KIND_DISPATCH = 5,
     D3D12XBOX_COMMAND_KIND_EXECUTE_INDIRECT = 6,
-    D3D12XBOX_COMMAND_KIND_SUBMIT = 7
+    D3D12XBOX_COMMAND_KIND_SUBMIT = 7,
+    D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED = 8
 } D3D12XBOX_COMMAND_KIND;
 
 // The ring keeps the newest entries; a long frame overwrites its own oldest ones.
@@ -1185,7 +1196,7 @@ typedef struct D3D12XBOX_COMMAND_BREADCRUMB {
     uint64_t PipelineStateHandle;  // the state that was bound
     uint64_t RootSignatureHandle;  // the signature that was bound
     uint32_t ArgumentCount;        // the command's first count argument
-    uint32_t Reserved;
+    uint32_t Reserved;             // the host failure code for a refused allocator creation, 0 otherwise
 } D3D12XBOX_COMMAND_BREADCRUMB;
 
 // What a device's removal diagnostics hold. `DeviceRemovedReason` is the host's
@@ -1237,6 +1248,10 @@ typedef struct D3D12XBOX_TDR_DIAGNOSTICS {
     uint32_t DredCaptured;
     uint32_t DredSkippedAlreadyCaptured;
     uint32_t DredFailed;
+    // Issue #846: the reserved word of the newest ring entry. It holds the host
+    // failure code when the newest entry is a refused allocator creation.
+    uint32_t LastCommandReserved;
+    uint32_t Reserved2;
 } D3D12XBOX_TDR_DIAGNOSTICS;
 
 // What a device's diagnostics hold: the host's removal reason, the DRED capture
@@ -1272,6 +1287,24 @@ BLACKWALL_D3D12_API int32_t D3D12XboxFormatTdrDiagnostics(
 // device and its removal reason. A harness uses it to separate one phase's
 // commands from the next one's.
 BLACKWALL_D3D12_API int32_t D3D12XboxResetTdrDiagnostics(uint64_t device_handle);
+
+// Issue #846: counters of the title-facing command-allocator creation proxy.
+// `Created` counts host allocators the host made, `NullDeviceFallbacks` counts
+// the inert allocators handed to a device with no host adapter (the null-device
+// case, answered S_OK), `HostRefusals` counts the creations a present host
+// device refused (answered with that failure code and a null out pointer), and
+// `LastRefusalCode` is the most recent host refusal code (0 before any).
+typedef struct D3D12XBOX_COMMAND_ALLOCATOR_STATS {
+    uint64_t Created;
+    uint64_t NullDeviceFallbacks;
+    uint64_t HostRefusals;
+    int32_t LastRefusalCode;
+    uint32_t Reserved;
+} D3D12XBOX_COMMAND_ALLOCATOR_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetCommandAllocatorStats(
+    D3D12XBOX_COMMAND_ALLOCATOR_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetCommandAllocatorStats(void);
 
 // ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs
@@ -2031,3 +2064,17 @@ BLACKWALL_BVH_API int32_t XboxBvhDestroy(uint64_t handle);
 //     Drops a structure the builder kept for the title, with its resources.
 
 }  // extern "C"
+
+// Issue #846: formats the two command-allocator outcome fields the shim [STATS]
+// line carries ("cmdalloc_null_device=<n> cmdalloc_host_refused=<n> "), so the
+// stats line and the device-free test read the same text.
+inline void FormatCommandAllocatorStatsFields(char* out, size_t capacity,
+                                              uint64_t null_device_fallbacks,
+                                              uint64_t host_refusals) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity, "cmdalloc_null_device=%llu cmdalloc_host_refused=%llu ",
+        static_cast<unsigned long long>(null_device_fallbacks),
+        static_cast<unsigned long long>(host_refusals));
+    if (written < 0) out[0] = '\0';
+}
