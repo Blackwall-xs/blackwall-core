@@ -75,18 +75,31 @@ TAG_ROW = re.compile(r"^##\s+[0-9]+\.\s+Related Versioned Schemas\s*$")
 FRAME_LOG_HEADER = Path("include/blackwall/runtime/frame_log.h")
 FRAME_LOG_SOURCE = Path("src/runtime/frame_log.cpp")
 # Issue #860: the title profile version 1 key list, in parser declared order,
-# after the leading `version` member. The profile parser source, the docs
-# section 10 key table, the related-schema row and the checked-in example must
-# agree on this list.
+# after the leading `version` member. Issue #940 extends the class B keys in
+# docs/ENV_SWITCHES.md runner table order. The profile parser source, the docs
+# section 10 key table, the related-schema row, the checked-in example and the
+# docs/ENV_SWITCHES.md class B key paragraph must agree on this list.
 TITLE_PROFILE_KEYS = (
     "prefer_warp", "gpu_backend", "shader_override_dir", "skip_bink", "frame_rate",
     "hdr10", "present_vsync", "in_process", "import_routing", "tls_slot0_redirect",
     "headless", "guest_cpu_topology", "package_drive", "require_drive", "safe_mode",
-    "d3d12x_extended_slots", "d3d12x_format_parity", "d3d12x_translate",
-    "descriptor_mirror", "gpu_state_shadow", "pso_evict", "shader_heap_ceiling",
-    "spill_arena", "split_submissions", "thread_placement", "vram_slabs",
-    "xmem_open_heap",
+    "capture_frames", "d3d12x_extended_slots", "d3d12x_format_parity",
+    "d3d12x_translate", "deferred_cmd_lists", "deferred_release_queue",
+    "descriptor_mirror", "frame_log_gpu_us", "gpu_state_shadow", "hud",
+    "input_device_slots", "mip_residency_guard", "net_host_sockets",
+    "pipeline_faulted_list", "pso_evict", "residency_priority_policy",
+    "shader_heap_ceiling", "spill_arena", "split_submissions", "thread_placement",
+    "trim_spare_heap", "vram_slabs", "xmem_filebacked", "xmem_open_heap",
+    "xmem_veh_watch",
 )
+# The version 1 keys before the class B block: they carry no class B profile
+# binding, so the docs/ENV_SWITCHES.md class B key paragraph names only the rest.
+TITLE_PROFILE_NON_CLASS_B_KEYS = (
+    "prefer_warp", "gpu_backend", "shader_override_dir", "skip_bink", "frame_rate",
+    "hdr10", "present_vsync", "in_process", "import_routing", "tls_slot0_redirect",
+    "headless", "guest_cpu_topology", "package_drive", "require_drive", "safe_mode",
+)
+ENV_SWITCHES_DOC = "docs/ENV_SWITCHES.md"
 TITLE_PROFILE_SOURCE = "src/runtime/title_profile.cpp"
 TITLE_PROFILE_FIXTURE = "tests/fixtures/title-profile/valid-v1.json"
 TITLE_PROFILE_LEGACY_FIXTURE = "tests/fixtures/title-profile/legacy-v0.json"
@@ -574,6 +587,22 @@ def title_profile_parser_keys():
     return ["version"] + apply_keys + class_b_keys
 
 
+def parse_env_switches_class_b_keys(doc_text):
+    """Returns the class B profile key list of the docs/ENV_SWITCHES.md paragraph."""
+    marker = "optional boolean profile key"
+    start = doc_text.find(marker)
+    if start < 0:
+        return []
+    list_at = doc_text.find("lowercased:", start)
+    if list_at < 0:
+        return []
+    list_at += len("lowercased:")
+    end = doc_text.find(".", list_at)
+    if end < 0:
+        return []
+    return re.findall(r"`([a-z0-9_]+)`", doc_text[list_at:end])
+
+
 def parse_title_profile_key_table(doc_text):
     """Returns the key column of the docs section 10 title profile key table."""
     lines = doc_text.splitlines()
@@ -755,6 +784,13 @@ class RelatedSchemaDocDriftTest(unittest.TestCase):
         self.assertEqual(backtick_tokens(row["rule"]), expected)
         fixture_keys = list(json.loads(read_text(TITLE_PROFILE_FIXTURE)).keys())
         self.assertEqual(fixture_keys, expected)
+
+    def test_title_profile_key_list_matches_env_switches_doc(self):
+        class_b_keys = list(TITLE_PROFILE_KEYS[len(TITLE_PROFILE_NON_CLASS_B_KEYS):])
+        self.assertEqual(list(TITLE_PROFILE_KEYS[:len(TITLE_PROFILE_NON_CLASS_B_KEYS)]),
+                         list(TITLE_PROFILE_NON_CLASS_B_KEYS))
+        env_doc = read_text(ENV_SWITCHES_DOC)
+        self.assertEqual(parse_env_switches_class_b_keys(env_doc), class_b_keys)
 
     def test_drift_fails_when_a_doc_row_is_removed(self):
         tag = "blackwall.crash-evidence/1"

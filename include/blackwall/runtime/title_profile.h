@@ -62,30 +62,50 @@ struct TitleProfile {
     // Issue #588: the safe-mode key. Precedence for the resolved value is
     // explicit CLI override > BLACKWALL_SAFE_MODE > this key > off.
     std::optional<bool> safe_mode;             // BLACKWALL_SAFE_MODE
-    // Issue #750: the console-parity class B switches. Each key is optional,
-    // defaults to off, and publishes to its environment switch only when the
-    // environment does not already set it. Precedence for each is explicit CLI
-    // flag > existing environment value > profile key > off. Safe mode wins
-    // over a key that arms a switch in the safe-mode disabled set: the runner
-    // publishes 0 to that switch after the profile is published.
-    std::optional<bool> d3d12x_translate;      // BLACKWALL_D3D12X_TRANSLATE
-    std::optional<bool> d3d12x_extended_slots; // BLACKWALL_D3D12X_EXTENDED_SLOTS
-    std::optional<bool> d3d12x_format_parity;  // BLACKWALL_D3D12X_FORMAT_PARITY
-    std::optional<bool> descriptor_mirror;     // BLACKWALL_DESCRIPTOR_MIRROR
-    std::optional<bool> gpu_state_shadow;      // BLACKWALL_GPU_STATE_SHADOW
-    std::optional<bool> pso_evict;             // BLACKWALL_PSO_EVICT
-    std::optional<bool> shader_heap_ceiling;   // BLACKWALL_SHADER_HEAP_CEILING
-    std::optional<bool> spill_arena;           // BLACKWALL_SPILL_ARENA
-    std::optional<bool> split_submissions;     // BLACKWALL_SPLIT_SUBMISSIONS
-    std::optional<bool> thread_placement;      // BLACKWALL_THREAD_PLACEMENT
-    std::optional<bool> vram_slabs;            // BLACKWALL_VRAM_SLABS
-    std::optional<bool> xmem_open_heap;        // BLACKWALL_XMEM_OPEN_HEAP
+    // Issues #750 and #940: the class B switches, in docs/ENV_SWITCHES.md
+    // runner table order: the console-parity keys of #750 and the switches
+    // landed after them that #940 binds. Each key is optional, defaults to
+    // off, and publishes to its environment switch only when the environment
+    // does not already set it. Precedence for each is explicit CLI flag >
+    // existing environment value > profile key > off. Safe mode wins over a
+    // key that arms a switch in the safe-mode disabled set: the runner
+    // publishes 0 to that switch after the profile is published. The two
+    // count switches (capture_frames, hud) publish 1 or 0: true arms the
+    // switch at its smallest count, and the environment switch keeps a larger
+    // count and its own precedence.
+    std::optional<bool> capture_frames;          // BLACKWALL_CAPTURE_FRAMES
+    std::optional<bool> d3d12x_extended_slots;   // BLACKWALL_D3D12X_EXTENDED_SLOTS
+    std::optional<bool> d3d12x_format_parity;    // BLACKWALL_D3D12X_FORMAT_PARITY
+    std::optional<bool> d3d12x_translate;        // BLACKWALL_D3D12X_TRANSLATE
+    std::optional<bool> deferred_cmd_lists;      // BLACKWALL_DEFERRED_CMD_LISTS
+    std::optional<bool> deferred_release_queue;  // BLACKWALL_DEFERRED_RELEASE_QUEUE
+    std::optional<bool> descriptor_mirror;       // BLACKWALL_DESCRIPTOR_MIRROR
+    std::optional<bool> frame_log_gpu_us;        // BLACKWALL_FRAME_LOG_GPU_US
+    std::optional<bool> gpu_state_shadow;        // BLACKWALL_GPU_STATE_SHADOW
+    std::optional<bool> hud;                     // BLACKWALL_HUD
+    std::optional<bool> input_device_slots;      // BLACKWALL_INPUT_DEVICE_SLOTS
+    std::optional<bool> mip_residency_guard;     // BLACKWALL_MIP_RESIDENCY_GUARD
+    std::optional<bool> net_host_sockets;        // BLACKWALL_NET_HOST_SOCKETS
+    std::optional<bool> pipeline_faulted_list;   // BLACKWALL_PIPELINE_FAULTED_LIST
+    std::optional<bool> pso_evict;               // BLACKWALL_PSO_EVICT
+    std::optional<bool> residency_priority_policy;  // BLACKWALL_RESIDENCY_PRIORITY_POLICY
+    std::optional<bool> shader_heap_ceiling;     // BLACKWALL_SHADER_HEAP_CEILING
+    std::optional<bool> spill_arena;             // BLACKWALL_SPILL_ARENA
+    std::optional<bool> split_submissions;       // BLACKWALL_SPLIT_SUBMISSIONS
+    std::optional<bool> thread_placement;        // BLACKWALL_THREAD_PLACEMENT
+    std::optional<bool> trim_spare_heap;         // BLACKWALL_TRIM_SPARE_HEAP
+    std::optional<bool> vram_slabs;              // BLACKWALL_VRAM_SLABS
+    std::optional<bool> xmem_filebacked;         // BLACKWALL_XMEM_FILEBACKED
+    std::optional<bool> xmem_open_heap;          // BLACKWALL_XMEM_OPEN_HEAP
+    std::optional<bool> xmem_veh_watch;          // BLACKWALL_XMEM_VEH_WATCH
 };
 
-// Issue #750: one console-parity class B profile key beside the environment
-// switch it publishes to. The profile key is the switch name without the
-// BLACKWALL_ prefix, lowercased; the list follows the docs/ENV_SWITCHES.md
-// runner table order.
+// Issues #750 and #940: one class B profile key beside the environment switch
+// it publishes to. The profile key is the switch name without the BLACKWALL_
+// prefix, lowercased; the list follows the docs/ENV_SWITCHES.md runner table
+// order. The drift test in tests/test_title_profile.cpp fails when a runner
+// switch with a boolean exact-1 reader has neither a binding here nor an
+// explicit exemption.
 struct ClassBProfileKey {
     const char* profile_key;
     const char* env_switch;
