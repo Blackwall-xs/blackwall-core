@@ -87,7 +87,10 @@ public:
     // (unlike the D3D12.X shim's cache accessor, which holds its own mutex).
     // Call LiftCache() from one thread, or create the cache before any worker
     // thread can reach it; the cache it returns is itself thread safe.
+    // Issue #642: a background family pre-request holds the cache through this
+    // shared pointer, so the cache outlives a device destroyed under it.
     rdna2::LiftCache& LiftCache();
+    std::shared_ptr<rdna2::LiftCache> LiftCacheShared();
     const rdna2::LiftCache* LiftCacheIfCreated() const noexcept;
     uint64_t RetiredLiftEntriesOnTeardown() const noexcept { return retired_lift_entries_; }
 
@@ -102,7 +105,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
-    std::unique_ptr<rdna2::LiftCache> lift_cache_;
+    std::shared_ptr<rdna2::LiftCache> lift_cache_;
     uint64_t lift_device_token_ = 0;
     uint64_t retired_lift_entries_ = 0;
     D3D12AdapterInfo adapter_info_{};
