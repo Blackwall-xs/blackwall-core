@@ -5371,6 +5371,33 @@ HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
     return static_cast<HRESULT>(guarded);
 }
 
+// N7: the one shader-heap ceiling decision, shared by the graphics and the
+// compute pipeline builds on both device entries. `bytecode_bytes` is what the
+// state charges against the ceiling: every stage a graphics description names,
+// or the compute shader alone. `compile` is the guarded driver call the ceiling
+// stands in front of, and `retry` is the runtime-coverage twin attempt; both
+// update the caller's `hr` and output, and each answers that a state exists
+// only when one does. The order is the graphics path's: the ceiling is checked
+// before the driver, a compile that built nothing gets the twin retry, and only
+// a state still missing after the retry answers E_OUTOFMEMORY (the ceiling
+// refused) or the driver's own failure. Returns S_OK when a state exists, else
+// the code to return to the title.
+HRESULT CompilePipelineUnderShaderHeapCeiling(std::uint64_t bytecode_bytes,
+                                              const blackwall::gpu::ShaderDriverCompile& compile,
+                                              const blackwall::gpu::ShaderDriverRetry& retry,
+                                              HRESULT* hr) {
+    const blackwall::Status compiled =
+        blackwall::gpu::CompileShaderWithRetry(ShimShaderHeap(), bytecode_bytes, compile, retry);
+    if (compiled.ok()) {
+        return S_OK;
+    }
+    std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
+    if (compiled.code == blackwall::StatusCode::ShaderError) {
+        return E_OUTOFMEMORY;
+    }
+    return *hr;
+}
+
 // Whether `bytes` behind `p` sit in committed, readable memory.  Defined
 // beside the pipeline-cache slot's own bounds checks; declared here for the
 // key that must never read a description field blind.
@@ -20021,10 +20048,10 @@ intptr_t CreateGraphicsPipelineStateBody(
         }
     }
     // N7: with the switch off this is one driver call and nothing else, exactly
-    // as before. With it on, the ceiling is checked first: CompileShader refuses
-    // before the driver is reached, and the refusal is reported to the title as
-    // E_OUTOFMEMORY with the ceiling's line on stderr, rather than as a device
-    // that stopped answering.
+    // as before. With it on, the ceiling is checked first: the shared decision
+    // helper refuses before the driver is reached, and the refusal is reported to
+    // the title as E_OUTOFMEMORY with the ceiling's line on stderr, rather than
+    // as a device that stopped answering.
     std::uint64_t shader_bytes = 0;
     if (answered_by_library || compiled_by_pool) {
         // Nothing to compile and nothing to hold against the ceiling: the
@@ -20032,27 +20059,25 @@ intptr_t CreateGraphicsPipelineStateBody(
         // state, or produced the failure the tail below returns.
     } else if (ShaderHeapCeilingArmed()) {
         shader_bytes = GraphicsShaderBytecodeBytes(desc);
-        const blackwall::Status compiled = blackwall::gpu::CompileShader(
-            ShimShaderHeap(), shader_bytes,
+        const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+            shader_bytes,
             [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
                 hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
                 if (FAILED(hr) || !pc_pso) {
-                    // The driver built nothing, so the ceiling takes the
-                    // reservation back inside CompileShader and this answers with
-                    // the driver's own failure, not with a refusal.
+                    // The driver built nothing: the ceiling gives the reservation
+                    // back and this answers with the driver's own failure, not
+                    // with a refusal.
                     return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
                                                     "CreateGraphicsPipelineState failed");
                 }
                 return blackwall::Status::Ok();
-            });
-        if (!compiled.ok()) {
-            std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-            retry_under_twin();
-            if (FAILED(hr) || !pc_pso) {
-                return static_cast<intptr_t>(
-                    compiled.code == blackwall::StatusCode::ShaderError ? E_OUTOFMEMORY : hr);
-            }
-        }
+            },
+            [&]() {
+                retry_under_twin();
+                return SUCCEEDED(hr) && pc_pso != nullptr;
+            },
+            &hr);
+        if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
     } else {
         hr = GuardedCreateGraphicsPipeline(obj->pc_device, desc, &pc_pso, state_digest, 0);
     }
@@ -20486,6 +20511,9 @@ intptr_t CreateComputePipelineStateBody(
         desc.CS.BytecodeLength = cs_tr.pc_bytecode.size();
     }
     ID3D12PipelineState* pc_pso = nullptr;
+    // N7: the translated compute shader bytes this state holds against the
+    // ceiling. 0 while the switch is off and 0 when the library answered it.
+    std::uint64_t shader_bytes = 0;
     // F22: the library the device carries answers first, exactly as it does for a
     // graphics state.
     LibraryReference library;
@@ -20521,13 +20549,57 @@ intptr_t CreateComputePipelineStateBody(
     // Issue #575: the compute shape recorded beside a contained fault.
     const uint32_t compute_shape =
         ComputeShapeFrom(cs_tr.uses_spill_arena, root_sig_uses_table);
-    HRESULT hr =
-        pc_pso != nullptr
-            ? S_OK
-            : GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
-                                           cs_tr.translated_hash, compute_shape,
-                                           &obj->pso_refused);
-    if (pc_pso != nullptr && !answered_by_library && cached_blob.empty() &&
+    HRESULT hr = E_FAIL;
+    // i311: true when the armed ceiling branch built the state under the twin.
+    // Such a state stays out of the library and the disk blob, which both name
+    // the state without the signature the twin added.
+    bool twin_built = false;
+    if (pc_pso != nullptr) {
+        // The library answered the state: nothing was compiled, so there are no
+        // bytes to hold against the ceiling.
+        hr = S_OK;
+    } else if (ShaderHeapCeilingArmed()) {
+        // N7: the compute build goes through the same ceiling decision as the
+        // graphics build, charging the compute shader bytecode only.
+        shader_bytes = static_cast<std::uint64_t>(cs_tr.pc_bytecode.size());
+        const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+            shader_bytes,
+            [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+                hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                                  cs_tr.translated_hash, compute_shape,
+                                                  &obj->pso_refused);
+                if (FAILED(hr) || !pc_pso) {
+                    return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                    "CreateComputePipelineState failed");
+                }
+                return blackwall::Status::Ok();
+            },
+            [&]() {
+                // i311: the same retry-under-the-twin the graphics state gets,
+                // in the graphics path's order: after the compile, before the
+                // store and the blob.
+                if (hr != E_INVALIDARG || pc_pso != nullptr || state_rs_proxy == nullptr) {
+                    return false;
+                }
+                EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
+                if (state_rs_proxy->pc_obj_extended == nullptr) return false;
+                desc.pRootSignature = state_rs_proxy->pc_obj_extended;
+                desc.CachedPSO.pCachedBlob = nullptr;
+                desc.CachedPSO.CachedBlobSizeInBytes = 0;
+                hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                                  cs_tr.translated_hash, compute_shape,
+                                                  &obj->pso_refused);
+                twin_built = SUCCEEDED(hr) && pc_pso != nullptr;
+                return twin_built;
+            },
+            &hr);
+        if (FAILED(ceiling_hr) || !pc_pso) return static_cast<intptr_t>(ceiling_hr);
+    } else {
+        hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                          cs_tr.translated_hash, compute_shape,
+                                          &obj->pso_refused);
+    }
+    if (pc_pso != nullptr && !twin_built && !answered_by_library && cached_blob.empty() &&
         obj->owner_device_handle != 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
         auto it = g_devices.find(obj->owner_device_handle);
@@ -20535,7 +20607,7 @@ intptr_t CreateComputePipelineStateBody(
             PersistPsoBlob(*it->second, obj->pc_device, state_digest, pc_pso);
         }
     }
-    if (pc_pso != nullptr && !answered_by_library && library.library != nullptr &&
+    if (pc_pso != nullptr && !twin_built && !answered_by_library && library.library != nullptr &&
         library.library->native != nullptr) {
         library.library->native->StorePipeline(library_name.c_str(), pc_pso);
     }
@@ -20546,7 +20618,9 @@ intptr_t CreateComputePipelineStateBody(
             static_cast<uint32_t>(hr));
     }
     // i311: the same retry-under-the-twin the graphics state gets, for the
-    // compute pairing the console refuses the same way.
+    // compute pairing the console refuses the same way. The armed ceiling
+    // branch already ran the retry above (a state it left missing returned),
+    // so with the switch on this block only sees a state that exists.
     if (hr == E_INVALIDARG && pc_pso == nullptr && state_rs_proxy != nullptr) {
         EnsureRuntimeCoverageTwin(state_rs_proxy, obj->pc_device);
         if (state_rs_proxy->pc_obj_extended != nullptr) {
@@ -20581,6 +20655,10 @@ intptr_t CreateComputePipelineStateBody(
     proxy->pso_cache_digest = state_digest;
     proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
+    // N7: the bytes this compute state holds against the ceiling. 0 while the
+    // switch is off, 0 when the library answered it, and 0 while the switch is
+    // on and no compute shader was translated.
+    proxy->shader_heap_bytes = shader_bytes;
     *out = proxy;
     return 0;
 #else
@@ -30924,17 +31002,16 @@ static int32_t CreateGraphicsPipelineStateHandleBody(
         } else if (ShaderHeapCeilingArmed()) {
             const std::uint64_t shader_bytes =
                 static_cast<std::uint64_t>(vs_tr.pc_bytecode.size() + ps_tr.pc_bytecode.size());
-            const blackwall::Status compiled =
-                blackwall::gpu::CompileShader(ShimShaderHeap(), shader_bytes, build);
-            if (!compiled.ok()) {
-                std::cerr << "[Blackwall][d3d12_xs] " << compiled.message << "\n";
-                retry_under_twin();
-                if (FAILED(hr) || !entry->native) {
-                    entry->native = nullptr;
-                    return compiled.code == blackwall::StatusCode::ShaderError
-                               ? static_cast<int32_t>(E_OUTOFMEMORY)
-                               : static_cast<int32_t>(hr);
-                }
+            const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+                shader_bytes, build,
+                [&]() {
+                    retry_under_twin();
+                    return entry->native != nullptr;
+                },
+                &hr);
+            if (FAILED(ceiling_hr) || !entry->native) {
+                entry->native = nullptr;
+                return static_cast<int32_t>(ceiling_hr);
             }
         } else {
             const blackwall::Status built = build(0);
@@ -31127,9 +31204,7 @@ static int32_t CreateComputePipelineStateHandleBody(
             pso_desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
         }
         if (!entry->native) {
-            HRESULT hr = GuardedCreateComputePipeline(
-                native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
-                compute_shape, &dev.pso_refused);
+            HRESULT hr = E_FAIL;
             // i311: the refusal the console pairing's under-bind gets is answered
             // with one retry under the runtime-coverage twin. A state the twin
             // built is flagged and kept out of the library and the disk blob
@@ -31139,8 +31214,9 @@ static int32_t CreateComputePipelineStateHandleBody(
             // dispatch binds the plain signature the twin's state does not
             // match.
             bool twin_built = false;
-            if (hr == E_INVALIDARG && entry->native == nullptr &&
-                SUCCEEDED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) {
+            const auto retry_under_twin = [&]() {
+                if (hr != E_INVALIDARG || entry->native != nullptr) return;
+                if (FAILED(EnsureEntryRuntimeCoverageTwin(rs_it->second.get(), native_dev))) return;
                 pso_desc.pRootSignature = rs_it->second->native_extended;
                 pso_desc.CachedPSO.pCachedBlob = nullptr;
                 pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
@@ -31148,9 +31224,45 @@ static int32_t CreateComputePipelineStateHandleBody(
                     native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
                     compute_shape, &dev.pso_refused);
                 twin_built = SUCCEEDED(hr) && entry->native != nullptr;
-            }
-            if (FAILED(hr) || !entry->native) {
-                return static_cast<int32_t>(hr);
+            };
+            if (ShaderHeapCeilingArmed()) {
+                // N7: the handle compute build goes through the same ceiling
+                // decision as the handle graphics build, in the same order and
+                // charging the compute shader bytecode only. The state this
+                // builds is cached for the device's life, so the bytes are held
+                // rather than handed back, as the graphics handle path holds
+                // them.
+                const std::uint64_t shader_bytes =
+                    static_cast<std::uint64_t>(cs_tr.pc_bytecode.size());
+                const auto build = [&](std::uint64_t /*bytecode_bytes*/) -> blackwall::Status {
+                    hr = GuardedCreateComputePipeline(
+                        native_dev, pso_desc, &entry->native, library_digest,
+                        cs_tr.translated_hash, compute_shape, &dev.pso_refused);
+                    if (FAILED(hr) || !entry->native) {
+                        return blackwall::Status::Error(blackwall::StatusCode::DeviceError,
+                                                        "CreateComputePipelineState failed");
+                    }
+                    return blackwall::Status::Ok();
+                };
+                const HRESULT ceiling_hr = CompilePipelineUnderShaderHeapCeiling(
+                    shader_bytes, build,
+                    [&]() {
+                        retry_under_twin();
+                        return entry->native != nullptr;
+                    },
+                    &hr);
+                if (FAILED(ceiling_hr) || !entry->native) {
+                    entry->native = nullptr;
+                    return static_cast<int32_t>(ceiling_hr);
+                }
+            } else {
+                hr = GuardedCreateComputePipeline(
+                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
+                    compute_shape, &dev.pso_refused);
+                retry_under_twin();
+                if (FAILED(hr) || !entry->native) {
+                    return static_cast<int32_t>(hr);
+                }
             }
             if (!twin_built && dev.active_library && dev.active_library->native) {
                 if (SUCCEEDED(dev.active_library->native->StorePipeline(library_name.c_str(),
