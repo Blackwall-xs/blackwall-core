@@ -22,6 +22,7 @@
 #include "blackwall/gpu/d3d12x_out_of_line.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_warmup.h"
+#include "blackwall/runtime/av_trace.h"
 
 #define SX_CHECK(cond)                                                          \
     do {                                                                        \
@@ -1172,6 +1173,162 @@ int RunOutOfLineHeaderLive() {
     return 0;
 }
 
+// Issue #846: the command-allocator fallback split. A proxy with no host adapter
+// keeps the inert allocator and S_OK; a present host device that refuses the
+// allocator returns its failure code with a null out pointer, records the refusal
+// with its code on the device's removal ring and the shim result ring, and the
+// two outcomes are counted apart from each other and from a created allocator.
+int RunCommandAllocatorFallbackProbe() {
+    // The two outcome counts and their text on the shim's [STATS] line, read
+    // from the same formatter the line uses.
+    char stats_field[96] = {};
+    FormatCommandAllocatorStatsFields(stats_field, sizeof(stats_field), 2, 3);
+    SX_CHECK_EQ(std::string(stats_field),
+                std::string("cmdalloc_null_device=2 cmdalloc_host_refused=3 "));
+
+    D3D12XboxResetCommandAllocatorStats();
+    D3D12XBOX_COMMAND_ALLOCATOR_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetCommandAllocatorStats(&stats), 0);
+    SX_CHECK_EQ(stats.Created, uint64_t{0});
+    SX_CHECK_EQ(stats.NullDeviceFallbacks, uint64_t{0});
+    SX_CHECK_EQ(stats.HostRefusals, uint64_t{0});
+    SX_CHECK_EQ(stats.LastRefusalCode, int32_t{0});
+    SX_CHECK_EQ(D3D12XboxGetCommandAllocatorStats(nullptr), -1);
+
+    const IID allocator_iid = __uuidof(ID3D12CommandAllocator);
+
+    // The null-device case: no host adapter behind the proxy.
+    void* null_device = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateNullHostGuestDevice(&null_device), 0);
+    SX_CHECK(null_device != nullptr);
+    SX_CHECK_EQ(D3D12XboxCreateNullHostGuestDevice(nullptr), -1);
+    void* inert = nullptr;
+    SX_CHECK_EQ((CallSlot(null_device, kDevCreateCommandAllocator,
+                          uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                          reinterpret_cast<uintptr_t>(&allocator_iid),
+                          reinterpret_cast<uintptr_t>(&inert))),
+                intptr_t{0});
+    SX_CHECK(inert != nullptr);
+    // The inert allocator answers its S_OK-shaped calls and refuses the rest.
+    SX_CHECK_EQ((CallSlot(inert, 8, uintptr_t{0}, uintptr_t{0}, uintptr_t{0})), intptr_t{0});
+    SX_CHECK_EQ(static_cast<int32_t>(CallSlot(inert, 7, uintptr_t{0}, uintptr_t{0}, uintptr_t{0})),
+                static_cast<int32_t>(0x80004001u));
+    SX_CHECK_EQ(D3D12XboxGetCommandAllocatorStats(&stats), 0);
+    SX_CHECK_EQ(stats.Created, uint64_t{0});
+    SX_CHECK_EQ(stats.NullDeviceFallbacks, uint64_t{1});
+    SX_CHECK_EQ(stats.HostRefusals, uint64_t{0});
+    SX_CHECK_EQ(stats.LastRefusalCode, int32_t{0});
+    ReleaseGuest(inert);
+    ReleaseGuest(null_device);
+
+    // The host cases run on isolated WARP devices of this test's own; the
+    // refusal half removes its device on purpose, so the host answers the
+    // allocator request with the removal code. The environment override is set
+    // aside for the creations only and put back exactly as it was.
+    std::string saved_warp;
+    const char* existing_warp = std::getenv("BLACKWALL_PREFER_WARP");
+    const bool had_warp = existing_warp != nullptr;
+    if (had_warp) {
+        saved_warp = existing_warp;
+        _putenv_s("BLACKWALL_PREFER_WARP", "");
+    }
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.PreferWarp = 1;
+    uint64_t removed_device = 0;
+    const bool made_removed = D3D12XboxCreateSyntheticDevice(&params, &removed_device) == 0;
+    SX_CHECK(made_removed);
+    SX_CHECK(removed_device != 0);
+    void* guest = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(removed_device, &guest), 0);
+    SX_CHECK(guest != nullptr);
+
+    D3D12XboxResetCommandAllocatorStats();
+    blackwall::AvTraceSetArmedForTest(true);
+    void* native = nullptr;
+    SX_CHECK_EQ(D3D12XboxGetNativeDevice(removed_device, &native), 0);
+    SX_CHECK(native != nullptr);
+    auto* host_device = static_cast<ID3D12Device*>(native);
+    ID3D12Device5* device5 = nullptr;
+    SX_CHECK(SUCCEEDED(host_device->QueryInterface(IID_PPV_ARGS(&device5))) && device5 != nullptr);
+    device5->RemoveDevice();
+    device5->Release();
+    host_device->Release();
+
+    void* refused = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
+    const intptr_t refusal = CallSlot(guest, kDevCreateCommandAllocator,
+                                      uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                                      reinterpret_cast<uintptr_t>(&allocator_iid),
+                                      reinterpret_cast<uintptr_t>(&refused));
+    SX_CHECK_EQ(static_cast<uint32_t>(static_cast<int32_t>(refusal)), 0x887A0005u);
+    SX_CHECK(refused == nullptr);
+    SX_CHECK_EQ(D3D12XboxGetCommandAllocatorStats(&stats), 0);
+    SX_CHECK_EQ(stats.Created, uint64_t{0});
+    SX_CHECK_EQ(stats.NullDeviceFallbacks, uint64_t{0});
+    SX_CHECK_EQ(stats.HostRefusals, uint64_t{1});
+    SX_CHECK_EQ(stats.LastRefusalCode, static_cast<int32_t>(0x887A0005u));
+
+    // The refusal is recorded with its code in the shim result ring...
+    const std::string trace = blackwall::AvTraceSnapshot();
+    SX_CHECK(trace.find("api=CreateCommandAllocator") != std::string::npos);
+    SX_CHECK(trace.find("detail=host refused") != std::string::npos);
+    SX_CHECK(trace.find("result=0x887A0005") != std::string::npos);
+    blackwall::AvTraceSetArmedForTest(false);
+    // ...and on the device's removal ring, carrying the list type and the code.
+    D3D12XBOX_COMMAND_BREADCRUMB crumbs[D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY] = {};
+    uint32_t crumb_count = 0;
+    SX_CHECK_EQ(D3D12XboxGetCommandBreadcrumbs(removed_device, crumbs,
+                                               D3D12XBOX_COMMAND_BREADCRUMB_CAPACITY,
+                                               &crumb_count),
+                0);
+    SX_CHECK(crumb_count >= 1);
+    SX_CHECK_EQ(crumbs[crumb_count - 1].Kind,
+                uint32_t{D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED});
+    SX_CHECK_EQ(crumbs[crumb_count - 1].ArgumentCount,
+                uint32_t{D3D12_COMMAND_LIST_TYPE_DIRECT});
+    SX_CHECK_EQ(crumbs[crumb_count - 1].Reserved, uint32_t{0x887A0005u});
+    D3D12XBOX_TDR_DIAGNOSTICS diagnostics{};
+    SX_CHECK_EQ(D3D12XboxGetTdrDiagnostics(removed_device, &diagnostics), 0);
+    SX_CHECK_EQ(diagnostics.DeviceRemoved, uint32_t{1});
+    SX_CHECK_EQ(diagnostics.DeviceRemovedReason, static_cast<int32_t>(0x887A0005u));
+    SX_CHECK_EQ(diagnostics.LastCommandKind,
+                uint32_t{D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED});
+    SX_CHECK_EQ(diagnostics.LastCommandReserved, uint32_t{0x887A0005u});
+    ReleaseGuest(guest);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(removed_device), 0);
+
+    // The successful case is unchanged: a host allocator the host made is
+    // counted as created and adds to neither outcome.
+    uint64_t live_device = 0;
+    const bool made_live = D3D12XboxCreateSyntheticDevice(&params, &live_device) == 0;
+    SX_CHECK(made_live);
+    SX_CHECK(live_device != 0);
+    if (had_warp) _putenv_s("BLACKWALL_PREFER_WARP", saved_warp.c_str());
+    void* live_guest = nullptr;
+    SX_CHECK_EQ(D3D12XboxCreateGuestDevice(live_device, &live_guest), 0);
+    SX_CHECK(live_guest != nullptr);
+    D3D12XboxResetCommandAllocatorStats();
+    void* created_allocator = nullptr;
+    SX_CHECK_EQ((CallSlot(live_guest, kDevCreateCommandAllocator,
+                          uintptr_t{D3D12_COMMAND_LIST_TYPE_DIRECT},
+                          reinterpret_cast<uintptr_t>(&allocator_iid),
+                          reinterpret_cast<uintptr_t>(&created_allocator))),
+                intptr_t{0});
+    SX_CHECK(created_allocator != nullptr);
+    SX_CHECK_EQ(D3D12XboxGetCommandAllocatorStats(&stats), 0);
+    SX_CHECK_EQ(stats.Created, uint64_t{1});
+    SX_CHECK_EQ(stats.NullDeviceFallbacks, uint64_t{0});
+    SX_CHECK_EQ(stats.HostRefusals, uint64_t{0});
+    SX_CHECK_EQ(stats.LastRefusalCode, int32_t{0});
+    ReleaseGuest(created_allocator);
+    ReleaseGuest(live_guest);
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(live_device), 0);
+
+    std::cout << "[test_d3d12_xs_abi] #846: null-device inert allocator and S_OK, host "
+                 "refusal 0x887A0005 with a null out pointer on the removal ring, and "
+                 "the two outcomes counted apart\n";
+    return 0;
+}
+
 // Issue #578: one clear and readback frame on a fresh allocator and list, used
 // twice by the WARP forwarding probe so the pixel bytes before and after the
 // SetResidencyPriority call can be compared. Returns 0 on success.
@@ -1605,6 +1762,11 @@ int main() {
     if (RunGuestCallExceptionBoundaryProbe() != 0) return 1;
     // Issue #832: the device-free pipeline-cache description counter probe.
     if (RunPipelineCacheDescStatsProbe() != 0) return 1;
+    // Issue #846: the command-allocator fallback split, before the parity device
+    // is created.
+#if defined(_WIN32)
+    if (RunCommandAllocatorFallbackProbe() != 0) return 1;
+#endif
     // Issue #833: the device-free console sampler slot plan and guard run
     // before any device exists.
     if (RunConsoleSamplerSlotDecodeDeviceFree() != 0) return 1;
