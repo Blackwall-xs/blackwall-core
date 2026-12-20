@@ -40,15 +40,17 @@ import sys
 sys.dont_write_bytecode = True
 
 # The shared Windows runner runs the default BLACKWALL_PREFER_WARP=1 suite: the
-# three live-GPU targets below skip there, and no other target may skip. The
-# value is the reason fragment the skip line must carry. On the bring-up host
-# with a hardware adapter test_rdna2_gpu_conformance runs its live half and does
-# not skip, so it is absent there. docs/TESTING.md states the same list and the
-# rule for changing it.
+# two live-GPU targets below skip there, and no other target may skip. The
+# value is the reason fragment the skip line must carry. Issue #565: WARP now
+# compiles the wave-free lifted containers, so test_rdna2_gpu_conformance runs
+# its live half on the shared runner (three passes, the trig_preop_f64 finding
+# and the wave-range skips, recorded as a partial-skip summary) instead of
+# whole-test skipping with "no adapter ran a live dispatch"; that whole-test
+# skip is still what a host with no adapter that runs a dispatch reports.
+# docs/TESTING.md states the same list and the rule for changing it.
 EXPECTED_SKIPS = {
     "test_bcpack_gpu": "software adapter (WARP)",
     "test_d3d12_pipeline_library": "32-lane wave",
-    "test_rdna2_gpu_conformance": "no adapter ran a live dispatch",
 }
 
 SKIP_REPORT_SCHEMA = "blackwall.ctest-skip-report/1"

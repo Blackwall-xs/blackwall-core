@@ -12729,8 +12729,11 @@ Status LiftRdna2ToDxil(
     // translator's own bookkeeping can name a use the optimizer folded away,
     // and a declared flag with no remaining `dx.op.wave*` call is refused
     // ("Flags declared=524288, actual=0"), so the answer comes off the module
-    // (i351).
-    if (mod.UsesWaveOps()) {
+    // (i351). The same answer decides whether the module declares a wave
+    // size (issue #565): only a module whose own wave operations depend on
+    // the width asks the host to run it at a fixed width.
+    const bool module_wave_ops = mod.UsesWaveOps();
+    if (module_wave_ops) {
         shader_flags |= (1ull << 19);  // WAVE_OPS (524288)
     }
     if (module_int64) {
@@ -12799,9 +12802,21 @@ Status LiftRdna2ToDxil(
             md_i32(host_threads[1]),
             md_i32(host_threads[2]),
         }));
-        // Tag 11: wave size (only for compute shaders per DXIL spec)
-        prop_entries.push_back(md_i32(11));
-        prop_entries.push_back(mod.MdNode({md_i32(host_wave)}));
+        // Tag 11: wave size (only for compute shaders per DXIL spec). It is
+        // the width the module asks the host to run it at, and it is written
+        // only when the module's own `dx.op.wave*` operations depend on that
+        // width. A module with none answers the same at any wave width, so it
+        // declares no width (the tag is absent, the PSV0 range stays
+        // 0..UINT32_MAX) the way a dxc module without a wave-size attribute
+        // does. Issue #565: a host whose wave lane range does not contain 32
+        // (WARP reports 4..4) refuses a module that demands 32 at
+        // CreateComputeShader with "Shader wants wave lane count of 32 but
+        // maximum wave lane count for device is 4", so a needless
+        // requirement kept every lifted container off the software adapter.
+        if (module_wave_ops) {
+            prop_entries.push_back(md_i32(11));
+            prop_entries.push_back(mod.MdNode({md_i32(host_wave)}));
+        }
     }
     if (is_hull) {
         // Tag 3: hull state - the patch constant function, the control point
@@ -13109,7 +13124,10 @@ Status LiftRdna2ToDxil(
     // Only set threads and wave_size in PSV0 for compute shaders to match DXIL entry properties.
     if (program.stage == HwStage::Cs) {
         psv_info.threads = host_threads;
-        psv_info.wave_size = host_wave;
+        // The runtime info states the same wave range the entry metadata does
+        // (issue #565): only a module whose wave operations need a width
+        // declares one, and a wave-free module leaves the range open.
+        if (module_wave_ops) psv_info.wave_size = host_wave;
     }
     if (is_mesh) {
         psv_info.threads = program.threads;
@@ -13417,8 +13435,11 @@ void RecordLiftInBook(const LiftKey& key, uint64_t lifted_bytes) {
 // entry written by the older build is refused rather than served as if it were
 // this build's answer; stage F5's paired mapping and its LDS bound are such a
 // change, and issue #531's clamp of computed view indices (an `icmp ult` plus
-// `select` around a dynamic index) is another.
-constexpr uint64_t kLifterAbiVersion = 7;
+// `select` around a dynamic index) is another. Issue #565 is one too: a
+// wave-free compute module no longer writes the wave-size metadata tag or the
+// fixed PSV0 wave range, so an entry the older build cached still carries the
+// width a narrow-wave host refuses.
+constexpr uint64_t kLifterAbiVersion = 8;
 
 // "BWLIFTL1": eight bytes, so a file of another format is refused by its first
 // eight bytes alone.
@@ -13878,6 +13899,71 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
         return Status::Ok();
     }
+    // Issue #565: one lift per key at a time. A caller that asks for a key
+    // whose lift is already running waits for that lift and then answers from
+    // the memory entry it stored, instead of lifting the same program beside
+    // it. The preload on two pool workers reaches this with two states that
+    // share one shader: a host whose wave range lets the lifted container
+    // compile preloads both states, and both must share the one lift.
+    std::shared_ptr<InFlightLift> mine;
+    for (;;) {
+        std::shared_ptr<InFlightLift> other;
+        bool memory_hit = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (detached_) {
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "lift cache is detached after device teardown");
+            }
+            // Issue #565: the memory-entry check and the in-flight registration
+            // are one atomic step under mutex_. A caller whose outer Lookup
+            // missed can be descheduled while a leader runs and stores the
+            // entry; answering from memory here keeps it from becoming a
+            // second leader for the same key.
+            if (key.translator_digest == identity_.digest) {
+                const auto memory_it = memory_.find(key.combined);
+                if (memory_it != memory_.end()) {
+                    out_dxbc = memory_it->second;
+                    ++stats_.hits;
+                    memory_hit = true;
+                }
+            }
+            if (!memory_hit) {
+                const auto it = in_flight_.find(key.combined);
+                if (it != in_flight_.end()) {
+                    other = it->second;
+                } else {
+                    mine = std::make_shared<InFlightLift>();
+                    in_flight_.emplace(key.combined, mine);
+                }
+            }
+        }
+        if (memory_hit) {
+            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+            return Status::Ok();
+        }
+        if (!other) break;
+        {
+            std::unique_lock<std::mutex> wait_lock(other->mutex);
+            other->cv.wait(wait_lock, [&other]() { return other->done; });
+        }
+        // The lift this caller waited on finished: answer from the cache when
+        // it stored an entry, or try again (the other lift failed, or a
+        // teardown won and the loop's detached check answers it).
+        if (Lookup(key, out_dxbc)) {
+            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+            return Status::Ok();
+        }
+    }
+    // The leader wakes its waiters when it leaves, on every path.
+    struct FinishInFlightOnExit {
+        LiftCache* cache;
+        uint64_t combined_key;
+        std::shared_ptr<InFlightLift> mine;
+        ~FinishInFlightOnExit() {
+            if (mine) cache->FinishInFlightLift(combined_key, mine);
+        }
+    } finish_guard{this, key.combined, mine};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.misses;
@@ -13925,6 +14011,24 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         }
     }
     return Status::Ok();
+}
+
+void LiftCache::FinishInFlightLift(uint64_t combined_key,
+                                   const std::shared_ptr<InFlightLift>& mine) {
+    std::shared_ptr<InFlightLift> done;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = in_flight_.find(combined_key);
+        if (it != in_flight_.end() && it->second == mine) {
+            done = it->second;
+            in_flight_.erase(it);
+        }
+    }
+    if (done) {
+        std::lock_guard<std::mutex> lock(done->mutex);
+        done->done = true;
+        done->cv.notify_all();
+    }
 }
 
 uint32_t LiftCache::WarmUpFromDisk() {

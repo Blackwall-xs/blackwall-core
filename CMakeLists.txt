@@ -1914,6 +1914,13 @@ blackwall_enable_warnings(test_d3d12_pipeline_worker_pool)
 blackwall_add_test(test_i753_pipeline_faulted_list tests/test_i753_pipeline_faulted_list.cpp)
 blackwall_enable_warnings(test_i753_pipeline_faulted_list)
 set_tests_properties(test_i753_pipeline_faulted_list PROPERTIES LABELS "win32;cpu")
+# Issue #593: the per-frame compile wait budget and the free-memory gate for
+# large compiles - the switch parsers, the pure memory gate, a budget expiry
+# that defers a still-compiling state with the key's wait kept for the next
+# frame, the deferral order, and the disabled default over a fake blocking sink.
+blackwall_add_test(test_i593_pipeline_frame_gate tests/test_i593_pipeline_frame_gate.cpp)
+blackwall_enable_warnings(test_i593_pipeline_frame_gate)
+set_tests_properties(test_i593_pipeline_frame_gate PROPERTIES LABELS "win32;cpu")
 # Issue #576: the recorded pipeline book is preloaded at device creation and the
 # synthetic frame on WARP reuses the preloaded state with no duplicate lift and
 # no second driver compile.
@@ -2197,6 +2204,12 @@ blackwall_add_test(test_rdna2_gpu_conformance tests/test_rdna2_gpu_conformance.c
 # the saveexec predicate leaves are pinned without an adapter.
 target_sources(test_rdna2_gpu_conformance PRIVATE tests/rdna2_soft_oracle.cpp)
 blackwall_enable_warnings(test_rdna2_gpu_conformance)
+# Issue #565: the WARP software adapter compiles a wave-free lifted compute
+# container (CreateComputePipelineState, debug layer clean and dxil.dll
+# validated) and refuses a module that declares 32-lane waves on a 4-lane
+# adapter with the diagnosed message.
+blackwall_add_test(test_warp_shader_compile tests/test_warp_shader_compile.cpp)
+blackwall_enable_warnings(test_warp_shader_compile)
 # Issue #857: device-free unit test for the conformance findings baseline,
 # triage and the checked-in finding fixtures. Needs no adapter and no dxil.dll.
 blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
@@ -2286,6 +2299,7 @@ set_tests_properties(
     test_f70_validation_matrix
     test_f70_torture_harness
     test_rdna2_gpu_conformance
+    test_warp_shader_compile
     test_d3d12_pipeline_library
     test_d3d12_xs_linkage
     test_golden_frame_corpus

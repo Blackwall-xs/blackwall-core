@@ -73,6 +73,26 @@ inline constexpr uint32_t kMaxShaderFamilySiblings = 64;
 // off.
 bool PipelineFamilyPrefetchFromValue(const char* value);
 
+// Issue #593: the per-frame compile wait budget and the free-memory gate for
+// large compiles. All three switches are class B and off by default: unset,
+// empty, zero or an unparsable value leaves every wait and compile the call it
+// was. The frame budget bounds how long one frame's pooled waits may park in
+// total; the memory gate refuses a compile at or above the size class while
+// the host's free memory is below the reserve, and names the reason.
+inline constexpr std::string_view kPipelineFrameBudgetEnvVar =
+    "BLACKWALL_PIPELINE_FRAME_BUDGET_MS";
+inline constexpr std::string_view kPipelineMemoryReserveEnvVar =
+    "BLACKWALL_PIPELINE_MEMORY_RESERVE_MB";
+inline constexpr std::string_view kPipelineLargeCompileEnvVar =
+    "BLACKWALL_PIPELINE_LARGE_COMPILE_KB";
+// Ceilings of the plain-decimal switches: a larger value is capped.
+inline constexpr uint32_t kMaxPipelineFrameBudgetMs = 60000;
+inline constexpr uint32_t kMaxPipelineMemoryReserveMb = 1048576;
+inline constexpr uint32_t kMaxPipelineLargeCompileKb = 1048576;
+// The size class a compile must reach to be gated when the run names no class:
+// 1 MiB of shader bytecode.
+inline constexpr uint64_t kDefaultLargeCompileBytes = 1024ull * 1024ull;
+
 // The wait a run gets without asking: five seconds. The pool is armed by
 // default (i378), so graphics-state creation runs on the pool's workers and not
 // on the calling thread. `kPipelineWaitEnvVar` set to `0` restores the old
@@ -276,6 +296,18 @@ uint32_t ResolvePipelineWorkers(const char* override_value, uint32_t logical_pro
 // Only a plain decimal number is a wait; anything else leaves the default.
 uint32_t PipelineWaitMsFromValue(const char* value);
 
+// Issue #593: the frame wait budget in milliseconds, 0 for off. A plain
+// decimal above zero is capped at kMaxPipelineFrameBudgetMs; unset, empty, zero
+// or an unparsable value keeps the gate off (zero).
+uint32_t PipelineFrameBudgetMsFromValue(const char* value);
+// The free-memory reserve in MiB, 0 for off; a plain decimal above zero is
+// capped at kMaxPipelineMemoryReserveMb, and anything else keeps the gate off.
+uint32_t PipelineMemoryReserveMbFromValue(const char* value);
+// The large-compile size class in KiB. A plain decimal above zero is capped at
+// kMaxPipelineLargeCompileKb; unset, empty, zero or an unparsable value keeps
+// kDefaultLargeCompileBytes.
+uint64_t PipelineLargeCompileBytesFromValue(const char* value);
+
 // Issue #616: true on a thread the pool's worker loop is running, false on every
 // other thread. A compile submitted from a worker and one submitted from the
 // title's own thread are named apart by it in the stall log line.
@@ -391,6 +423,7 @@ enum class PipelineWait : uint8_t {
     kBad,         // the state is remembered as bad; do not wait for it
     kSkipped,     // no compile is tracked under this key
     kDeviceLost,  // Issue #839: the device was removed while this call waited
+    kDeferred,    // Issue #593: the frame wait budget ran out; use it next frame
 };
 
 struct PipelineAwaitResult {
@@ -425,6 +458,117 @@ using PipelineDeviceLostQuery = std::function<bool()>;
 PipelineCompileFailure ClassifyPipelineCompileFailure(const Status& status,
                                                       const PipelineDeviceLostQuery& device_lost);
 
+// ---------------------------------------------------------------------------
+// Issue #593: the per-frame compile wait budget and the free-memory gate
+// ---------------------------------------------------------------------------
+//
+// A burst of pipeline compiles at the critical moment can hold a frame past its
+// budget, and a large compile can pressure host memory while it runs. The gate
+// below turns both into explicit policy: a per-frame wait budget that defers a
+// still-compiling state to a later frame once the frame has parked long enough,
+// and a free-memory gate that refuses a compile at or above a size class while
+// the host's free memory is below a reserve. Both are off by default: with the
+// limits at zero the gate answers as if it were absent and every wait and
+// compile is the call it was.
+
+// Why the gate deferred or refused a compile.
+enum class CompileGateReason : uint8_t {
+    kNone = 0,
+    kWaitBudget = 1,     // the frame's compile wait budget is spent
+    kMemoryReserve = 2,  // free memory below the reserve for a large compile
+};
+// "none", "wait-budget" or "memory-reserve".
+const char* CompileGateReasonName(CompileGateReason reason) noexcept;
+
+// The pure memory gate: a compile below the size class passes, a reserve of
+// zero turns the gate off, an unknown free figure (zero) never refuses, and a
+// compile at or above the size class whose free memory is below the reserve is
+// refused as kMemoryReserve. A size class of zero is read as the default.
+CompileGateReason EvaluateCompileMemoryGate(uint64_t compile_bytes,
+                                            uint64_t free_memory_bytes,
+                                            uint64_t large_compile_bytes,
+                                            uint64_t memory_reserve_bytes) noexcept;
+
+struct PipelineFrameGateLimits {
+    uint32_t frame_budget_ms = 0;               // 0 = the wait budget is off
+    uint64_t memory_reserve_bytes = 0;          // 0 = the memory gate is off
+    uint64_t large_compile_bytes = kDefaultLargeCompileBytes;
+};
+
+struct PipelineFrameGateStats {
+    uint64_t frames = 0;         // frame boundaries BeginFrame saw
+    uint64_t waits = 0;          // pooled waits the budget admitted
+    uint64_t wait_micros = 0;    // total time those waits spent parked
+    uint64_t deferrals = 0;      // still-compiling states deferred to a later frame
+    uint64_t gate_checks = 0;    // compiles asked of the memory gate
+    uint64_t gate_passes = 0;    // compiles the memory gate admitted
+    uint64_t gate_refusals = 0;  // large compiles the memory gate refused
+};
+
+// The free-memory figure the gate compares against the reserve, in bytes. Zero
+// means unknown and never refuses a compile. A query that throws is read as
+// zero.
+using PipelineFreeMemoryQuery = std::function<uint64_t()>;
+// The host's free physical memory, from GlobalMemoryStatusEx on Windows and
+// zero (unknown) elsewhere.
+uint64_t QueryHostPipelineFreeMemoryBytes();
+
+// The gate one run's frame path shares. Thread-safe: the pool may ask from
+// several waiting threads while the title's thread submits compiles. The
+// limits are fixed at construction; only the frame state and the counters move.
+class PipelineFrameGate {
+public:
+    explicit PipelineFrameGate(PipelineFrameGateLimits limits = {},
+                               PipelineFreeMemoryQuery free_memory = {});
+    PipelineFrameGate(const PipelineFrameGate&) = delete;
+    PipelineFrameGate& operator=(const PipelineFrameGate&) = delete;
+
+    // Starts a new frame: the spent wait clears and the deferral list is empty
+    // again. Counters are cumulative for the run.
+    void BeginFrame();
+
+    // The memory gate for one compile, against the gate's own free-memory query
+    // or a figure the caller measured. Records the check and its outcome and
+    // answers kNone when the compile may go ahead, kMemoryReserve when refused.
+    // The query runs outside the gate's lock. Both are called by AdmitCompile.
+    CompileGateReason AdmitCompile(uint64_t compile_bytes);
+    CompileGateReason AdmitCompileWithFreeMemory(uint64_t compile_bytes,
+                                                 uint64_t free_memory_bytes);
+
+    bool wait_budget_armed() const noexcept { return budget_us_ != 0; }
+    bool memory_gate_armed() const noexcept { return memory_reserve_bytes_ != 0; }
+    uint64_t frame_budget_us() const noexcept { return budget_us_; }
+    uint64_t memory_reserve_bytes() const noexcept { return memory_reserve_bytes_; }
+    uint64_t large_compile_bytes() const noexcept { return large_compile_bytes_; }
+
+    // What the current frame's wait budget has left, in microseconds: zero once
+    // the budget is spent, the full frame budget after BeginFrame, and the
+    // whole range while the budget is off.
+    uint64_t RemainingWaitBudgetMicros() const;
+    uint64_t waited_this_frame_us() const;
+
+    // Records one admitted wait: its duration comes off the frame's budget and
+    // agrees with the stats.
+    void NoteWait(uint64_t waited_us);
+    // Records one still-compiling state deferred by the budget, in deferral
+    // order.
+    void NoteDeferral(uint64_t key);
+
+    // The keys deferred since the last BeginFrame, in the order they deferred.
+    std::vector<uint64_t> DeferredKeys() const;
+    PipelineFrameGateStats Stats() const;
+
+private:
+    uint64_t budget_us_ = 0;
+    uint64_t memory_reserve_bytes_ = 0;
+    uint64_t large_compile_bytes_ = kDefaultLargeCompileBytes;
+    PipelineFreeMemoryQuery free_memory_;
+    mutable std::mutex mutex_;
+    uint64_t waited_this_frame_us_ = 0;
+    std::vector<uint64_t> deferred_keys_;
+    PipelineFrameGateStats stats_;
+};
+
 struct PipelinePoolStats {
     uint64_t submitted = 0;
     uint64_t compiled = 0;   // finished on a worker
@@ -458,6 +602,11 @@ struct PipelinePoolStats {
     // predicate was supplied.
     uint64_t removal_wakes = 0;
     uint64_t poll_iterations = 0;
+    // Issue #593: `wait_micros` is the total time every await spent parked, in
+    // microseconds, and `deferred` counts the awaits the frame wait budget
+    // answered kDeferred. Both stay zero when no wait parks and no gate is used.
+    uint64_t wait_micros = 0;
+    uint64_t deferred = 0;
     // Issue #642: the shader-family pre-request counters. `family_hits` counts
     // first submissions that found a recorded shader family; `family_queued`
     // counts sibling compiles the pool accepted; `family_queue_refused` counts
@@ -599,6 +748,24 @@ public:
     PipelineAwaitResult Await(uint64_t key, PipelineDeviceRemovedPredicate device_removed = {},
                               uint32_t poll_ms = kDefaultPipelineDevicePollMs);
 
+    // Issue #593: Await under the gate's per-frame wait budget. With no budget
+    // armed this is Await exactly. With it armed, a key that is still compiling
+    // and whose frame budget is already spent is answered kDeferred without
+    // waiting; a wait the frame budget cuts short is answered kDeferred too, and
+    // the key keeps its one wait for a later frame (BeginFrame refreshes the
+    // budget). Each deferral is recorded in the gate in the order it happened
+    // and counted on the pool and the gate.
+    PipelineAwaitResult AwaitInFrame(uint64_t key, PipelineFrameGate& gate,
+                                     PipelineDeviceRemovedPredicate device_removed = {},
+                                     uint32_t poll_ms = kDefaultPipelineDevicePollMs);
+
+    // Issue #593: Submit behind the gate's free-memory gate. `compile_bytes` is
+    // the caller's measured size for the compile; a large compile while free
+    // memory is below the reserve starts nothing, answers false and is counted
+    // as a refusal on the gate. With the gate off this is Submit.
+    bool SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
+                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost = {});
+
     // Runs `compile` on the calling thread, unless `key` is remembered as bad
     // (a StatusCode::Unsupported refusal then, without running anything) or was
     // excluded for this run by device loss (the failed compile's own status,
@@ -641,6 +808,9 @@ public:
     uint32_t wait_ms() const noexcept { return wait_ms_; }
 
 private:
+    PipelineAwaitResult AwaitGated(uint64_t key, PipelineDeviceRemovedPredicate device_removed,
+                                   uint32_t poll_ms, PipelineFrameGate* gate);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
     uint32_t wait_ms_ = kDefaultPipelineWaitMs;
