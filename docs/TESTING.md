@@ -137,7 +137,8 @@ expected list is a deliberate edit to `EXPECTED_SKIPS` and this table in the
 same pull request. The shared runner skips these two targets. Issue #565: WARP
 compiles the wave-free lifted containers, so `test_rdna2_gpu_conformance` now
 runs its live half on the shared runner (three passes, the `trig_preop_f64`
-finding and the six wave-range skips on WARP's four-lane wave, carried as a
+finding and the thirteen skips on WARP's four-lane wave: the six wave-using
+cases, `descriptor_table` and the six driver-miscompile shapes, carried as a
 `[blackwall-skip-summary]` partial-skip line) instead of whole-test skipping. A
 host where no adapter runs a live dispatch still reports the whole-test skip
 `no adapter ran a live dispatch` and exits 77. The tool's `--partial` option

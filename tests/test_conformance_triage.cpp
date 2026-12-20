@@ -183,10 +183,10 @@ void CheckDocumentRoundTrip(const FindingsSummary& baseline) {
     }
     // The baseline compared with itself is all known and never fails.
     const TriageReport self = Triage(baseline, baseline);
-    // Three findings on the discrete adapter class (issue #572 fixed
+    // Five findings on the discrete adapter class (issue #572 fixed
     // lds_atomics and global_atomic) and the WARP class's own trig_preop_f64
-    // finding (issue #565).
-    SX_REQUIRE(self.known == 4u);
+    // finding (issue #565), plus the six driver-miscompile shapes from #592.
+    SX_REQUIRE(self.known == 6u);
     SX_REQUIRE(self.new_findings == 0u);
     SX_REQUIRE(self.fixed == 0u);
     SX_REQUIRE(self.changed == 0u);
@@ -210,23 +210,38 @@ int main() {
     SX_REQUIRE(baseline.adapters[0].vendor == "0x1002");
     SX_REQUIRE(baseline.adapters[0].device_family_class == "RDNA 2");
     SX_REQUIRE(baseline.adapters[0].driver_version_class == "32.0");
-    SX_REQUIRE(baseline.adapters[0].cases.size() == 11u);
+    SX_REQUIRE(baseline.adapters[0].cases.size() == 17u);
     SX_REQUIRE(baseline.adapters[1].vendor == "0x1414");
     SX_REQUIRE(baseline.adapters[1].device_family_class == "warp");
     SX_REQUIRE(baseline.adapters[1].driver_version_class == "10.0");
-    SX_REQUIRE(baseline.adapters[1].cases.size() == 11u);
+    SX_REQUIRE(baseline.adapters[1].cases.size() == 17u);
     // Issue #565: the wave-free lifted compute modules compile and pass on
-    // WARP now; the six wave-using cases keep the host's wave-range limit as
-    // a skip and the f64 case reports the same finding the discrete adapter
-    // does.
-    const CaseOutcome warp_outcomes[11] = {
+    // WARP now; the wave-using cases and the six driver-miscompile shapes
+    // from #592 keep the host's wave-range limit as a skip, and the f64 case
+    // reports the same finding the discrete adapter does.
+    const CaseOutcome warp_outcomes[17] = {
         CaseOutcome::kPass,  CaseOutcome::kPass,  CaseOutcome::kPass,
         CaseOutcome::kFinding, CaseOutcome::kSkip, CaseOutcome::kSkip,
+        CaseOutcome::kSkip,  CaseOutcome::kSkip,  CaseOutcome::kSkip,
+        CaseOutcome::kSkip,  CaseOutcome::kSkip,  CaseOutcome::kSkip,
         CaseOutcome::kSkip,  CaseOutcome::kSkip,  CaseOutcome::kSkip,
         CaseOutcome::kSkip,  CaseOutcome::kSkip,
     };
     for (size_t i = 0; i < baseline.adapters[1].cases.size(); ++i) {
         SX_REQUIRE(baseline.adapters[1].cases[i].outcome == warp_outcomes[i]);
+    }
+    // Issue #592: the six driver-miscompile shapes are recorded beside the
+    // lifted cases; two of them are known findings on the RDNA 2 class.
+    const char* shape_names[6] = {
+        "driver_fma_contraction", "driver_signed_zero", "driver_nan_compare",
+        "driver_i32_signed_div", "driver_i64_unsigned_div", "driver_i64_loop_carry",
+    };
+    for (const char* name : shape_names) {
+        bool found = false;
+        for (const CaseRecord& record : baseline.adapters[0].cases) {
+            if (record.case_name == name) found = true;
+        }
+        SX_REQUIRE(found);
     }
     CheckClassFields();
     CheckKnownFindingSuppressed(baseline);

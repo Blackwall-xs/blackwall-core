@@ -13895,19 +13895,39 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
     std::shared_ptr<InFlightLift> mine;
     for (;;) {
         std::shared_ptr<InFlightLift> other;
+        bool memory_hit = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (detached_) {
                 return Status::Error(StatusCode::InvalidArgument,
                                      "lift cache is detached after device teardown");
             }
-            const auto it = in_flight_.find(key.combined);
-            if (it != in_flight_.end()) {
-                other = it->second;
-            } else {
-                mine = std::make_shared<InFlightLift>();
-                in_flight_.emplace(key.combined, mine);
+            // Issue #565: the memory-entry check and the in-flight registration
+            // are one atomic step under mutex_. A caller whose outer Lookup
+            // missed can be descheduled while a leader runs and stores the
+            // entry; answering from memory here keeps it from becoming a
+            // second leader for the same key.
+            if (key.translator_digest == identity_.digest) {
+                const auto memory_it = memory_.find(key.combined);
+                if (memory_it != memory_.end()) {
+                    out_dxbc = memory_it->second;
+                    ++stats_.hits;
+                    memory_hit = true;
+                }
             }
+            if (!memory_hit) {
+                const auto it = in_flight_.find(key.combined);
+                if (it != in_flight_.end()) {
+                    other = it->second;
+                } else {
+                    mine = std::make_shared<InFlightLift>();
+                    in_flight_.emplace(key.combined, mine);
+                }
+            }
+        }
+        if (memory_hit) {
+            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+            return Status::Ok();
         }
         if (!other) break;
         {

@@ -2243,11 +2243,18 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
             [
                 "cfg_divergence",
+                "driver_nan_compare",
+                "driver_signed_zero",
                 "trig_preop_f64",
                 "wave_reduce_u32",
             ],
         )
         self.assertEqual(outcomes["descriptor_table"], "skip")
+        self.assertEqual(outcomes["driver_fma_contraction"], "pass")
+        self.assertEqual(outcomes["driver_i32_signed_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_unsigned_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_loop_carry"], "pass")
+        self.assertEqual(len(adapter["cases"]), 17)
         self.assertNotIn("fail", outcomes.values())
         warp = doc["adapters"][1]
         self.assertEqual(
@@ -2255,8 +2262,9 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
             ("0x1414", "warp", "10.0"),
         )
         # Issue #565: the wave-free lifted modules pass on WARP, the f64 case
-        # reports the same finding the discrete adapter does and the six
-        # wave-using cases skip on the host wave range.
+        # reports the same finding the discrete adapter does and the wave-using
+        # cases plus the six driver-miscompile shapes from #592 skip on the
+        # host wave range.
         warp_outcomes = {case["case"]: case["outcome"] for case in warp["cases"]}
         self.assertEqual(
             warp_outcomes,
@@ -2272,8 +2280,49 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
                 "wave_reduce_u32": "skip",
                 "cfg_divergence": "skip",
                 "descriptor_table": "skip",
+                "driver_fma_contraction": "skip",
+                "driver_signed_zero": "skip",
+                "driver_nan_compare": "skip",
+                "driver_i32_signed_div": "skip",
+                "driver_i64_unsigned_div": "skip",
+                "driver_i64_loop_carry": "skip",
             },
         )
+
+
+class TestWerLocalDumpsRunbook(unittest.TestCase):
+    """Issue #862: docs/CRASH_EVIDENCE.md documents tools/wer_localdumps.ps1 and its three modes."""
+
+    DOC = os.path.join(REPO_ROOT, "docs", "CRASH_EVIDENCE.md")
+    SCRIPT = os.path.join(REPO_ROOT, "tools", "wer_localdumps.ps1")
+
+    @staticmethod
+    def _read(path):
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def _header_usage(self):
+        usage = []
+        for line in self._read(self.SCRIPT).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") and "tools/wer_localdumps.ps1" in stripped:
+                usage.append(re.sub(r"\s+", " ", stripped.lstrip("#").strip()))
+        return usage
+
+    def test_runbook_names_the_script_path(self):
+        text = self._read(self.DOC)
+        self.assertIn("tools/wer_localdumps.ps1", text)
+
+    def test_runbook_carries_the_enable_disable_and_check_modes(self):
+        text = self._read(self.DOC)
+        doc = re.sub(r"\s+", " ", text)
+        usage = self._header_usage()
+        self.assertEqual(len(usage), 3, usage)
+        self.assertIn("tools/wer_localdumps.ps1 # enable", usage)
+        for line in usage:
+            self.assertIn(line, doc)
+        self.assertIn("-Disable", text)
+        self.assertIn("-Check", text)
 
 
 if __name__ == "__main__":
