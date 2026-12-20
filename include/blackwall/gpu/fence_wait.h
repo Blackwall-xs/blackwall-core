@@ -205,7 +205,10 @@ std::string FenceWaitInvalidValueReportLine(const FenceWaitReport& report,
 /// `FenceWaitTimeoutMs()`. The `device` is the `ID3D12Device*` the fence
 /// belongs to and the `fence` an `ID3D12Fence*`, both passed untyped so this
 /// header stays free of the `d3d12.h` include; the `event` must be an
-/// auto-reset event the caller owns and closes.
+/// auto-reset event the caller owns and closes. The wait clears the event
+/// before arming it and before returning, and it answers Signalled only once
+/// the fence reads at or past the awaited value, so a stale signal from an
+/// earlier arming is never read as completion.
 FenceWaitReport WaitGpuFenceSliced(void* device, void* fence, uint64_t value,
                                    void* event);
 
