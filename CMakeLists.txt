@@ -162,6 +162,7 @@ add_library(blackwall_core STATIC
     src/gpu/dxil_batch.cpp
     src/gpu/structural_validators.cpp
     src/gpu/dxil_lifted_dump.cpp
+    src/gpu/conformance_shapes.cpp
     src/gpu/shader_fallback_learn.cpp
     src/gpu/shader_ir.cpp
     src/gpu/shader_heap.cpp
@@ -2195,6 +2196,11 @@ blackwall_enable_warnings(test_rdna2_gpu_conformance)
 blackwall_add_test(test_conformance_triage tests/test_conformance_triage.cpp)
 blackwall_enable_warnings(test_conformance_triage)
 set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
+# Issue #592: device-free check of the six driver-miscompile DXIL shapes and
+# their CPU references. dxil.dll validates each shape when the host has it.
+blackwall_add_test(test_conformance_shapes tests/test_conformance_shapes.cpp)
+blackwall_enable_warnings(test_conformance_shapes)
+set_tests_properties(test_conformance_shapes PROPERTIES LABELS "win32;cpu")
 # Issue #572: device-free test for the two atomics conformance reference rules
 # and the single global UAV binding both lowered kernels carry. It pins the
 # rules to hand-computed answers, lifts both programs, checks one binding each,

@@ -71,6 +71,7 @@
 #include <vector>
 
 #include "blackwall/gpu/conformance_findings.h"
+#include "blackwall/gpu/conformance_shapes.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -1591,6 +1592,55 @@ int main() {
                   << " cases lifted and validated\n";
     }
 
+    // Issue #592: the six hand-built driver-miscompile shapes take the same
+    // lift half, with no device: each container is built, inspected and
+    // judged by dxil.dll when the host has it, before any adapter is asked to
+    // dispatch it.
+    const std::vector<conf::Shape>& shapes = conf::DriverMiscompileShapes();
+    std::vector<std::vector<uint8_t>> shape_containers;
+    std::vector<std::vector<uint32_t>> shape_expected;
+    uint32_t shapes_lifted = 0;
+    for (const conf::Shape& shape : shapes) {
+        std::vector<uint8_t> dxbc = conf::BuildShapeContainer(shape);
+        blackwall::ShaderModuleInfo module{};
+        if (dxbc.empty() || !blackwall::InspectShaderContainer(dxbc, module).ok() ||
+            module.shader_model_major != 6u || module.shader_model_minor != 6u) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: shape " << shape.name
+                      << " container is not a readable SM 6.6 DXIL module\n";
+            return 1;
+        }
+        const blackwall::dxil::DxilValidationResult vr =
+            blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (!vr.available) {
+            if (!validator_warned) {
+                ReportSkippedPart(kTestName, "lift half",
+                                  "dxil.dll not found (" + vr.error +
+                                      "): the lift half is checked by inspection only");
+                validator_warned = true;
+            }
+            validator_available = false;
+        } else {
+            validator_available = true;
+            if (!vr.passed) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: dxil.dll refused shape "
+                          << shape.name << ": " << vr.error << "\n";
+                return 1;
+            }
+        }
+        std::vector<uint32_t> expected(conf::kShapeDwords, 0u);
+        shape.reference(expected.data());
+        shape_containers.push_back(std::move(dxbc));
+        shape_expected.push_back(std::move(expected));
+        ++shapes_lifted;
+    }
+    if (validator_available) {
+        std::cout << "[test_rdna2_gpu_conformance] lift half: " << shapes_lifted
+                  << " driver-miscompile shapes built and validated\n";
+    } else {
+        std::cout << "[test_rdna2_gpu_conformance] lift half: " << shapes_lifted
+                  << " driver-miscompile shapes built (dxil.dll unavailable)\n";
+    }
+
     // 2. The live half: every case dispatches on the discrete adapter and on
     //    WARP, and the UAV the dispatch leaves is compared dword for dword
     //    against the reference. Skips are printed with their reasons and never
@@ -1601,6 +1651,8 @@ int main() {
     uint32_t skips = 0;
     uint32_t findings = 0;
     uint32_t failures = 0;
+    const bool attribution_mode = EnvStartsOne("BLACKWALL_CONFORMANCE_ATTRIBUTE");
+    conf::AttributionTally attribution{};
     conf::FindingsSummary summary;
     for (const bool warp : {false, true}) {
         Adapter adapter;
@@ -1669,12 +1721,74 @@ int main() {
                 ++failures;
             }
         }
+        // Issue #592: the six driver-miscompile shapes run on every adapter
+        // that came up, through the same default root signature and the same
+        // dword-for-dword comparison as the lifted cases. Their outcomes join
+        // the findings summary, and with BLACKWALL_CONFORMANCE_ATTRIBUTE=1
+        // each result also prints an attribution line naming the shape and
+        // whether the CPU reference matched.
+        for (size_t si = 0; si < shapes.size(); ++si) {
+            const conf::Shape& shape = shapes[si];
+            const Case shape_case{shape.name, shape.family, shape.pattern,
+                                  false, false, nullptr, nullptr, 0u, true};
+            blackwall::ShaderModuleInfo shape_module{};
+            if (!blackwall::InspectShaderContainer(shape_containers[si], shape_module).ok()) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: shape " << shape.name
+                          << " container unreadable on the live pass\n";
+                record.cases.push_back({shape.name, conf::CaseOutcome::kFail});
+                ++failures;
+                ++attribution.shapes;
+                ++attribution.failed;
+                if (attribution_mode) {
+                    std::cout << conf::AttributionLine(adapter.description, shape.name, "fail",
+                                                       conf::CpuReferenceLabel("fail"))
+                              << "\n";
+                }
+                continue;
+            }
+            Outcome outcome = CheckCapabilities(adapter, shape_case, shape_module);
+            if (outcome == Outcome::kPass) {
+                adapter.ClearDebugMessages();
+                outcome = adapter.DispatchAndCompare(shape_containers[si], false,
+                                                     shape_expected[si].data(), shape_case);
+            }
+            record.cases.push_back({shape.name, RecordOutcome(outcome)});
+            const char* result_name = "fail";
+            if (outcome == Outcome::kPass) {
+                ++runs;
+                result_name = "pass";
+                std::cout << "[pass] adapter=\"" << adapter.description << "\" case="
+                          << shape.name << "\n";
+            } else if (outcome == Outcome::kSkip) {
+                ++skips;
+                result_name = "skip";
+            } else if (outcome == Outcome::kFinding) {
+                ++findings;
+                result_name = "finding";
+            } else {
+                ++failures;
+            }
+            ++attribution.shapes;
+            if (outcome == Outcome::kPass) ++attribution.matched;
+            else if (outcome == Outcome::kFinding) ++attribution.mismatched;
+            else if (outcome == Outcome::kSkip) ++attribution.skipped;
+            else ++attribution.failed;
+            if (attribution_mode) {
+                std::cout << conf::AttributionLine(adapter.description, shape.name, result_name,
+                                                   conf::CpuReferenceLabel(result_name))
+                          << "\n";
+            }
+        }
+        ++attribution.adapters;
         summary.adapters.push_back(std::move(record));
     }
 
     std::cout << "[test_rdna2_gpu_conformance] live half: " << runs << " ran, " << skips
               << " skipped, " << findings << " findings, " << failures << " failed\n";
     ReportSkipSummary(kTestName, runs, skips);
+    if (attribution_mode) {
+        std::cout << conf::AttributionSummaryLine(attribution) << "\n";
+    }
     // Issue #857: the machine-readable findings summary, one JSON line beside
     // the human log, carrying the adapter class and the per-case outcome.
     std::cout << "[blackwall-conformance-findings] " << conf::FindingsSummaryJson(summary) << "\n";
