@@ -777,6 +777,111 @@ void TheDeferredRetryAnswersFromTheKeyOnTheWorker() {
     SX_REQUIRE(pool.Stats().compiled == 1u);
 }
 
+// Issue #932 B1: a retry of a key whose kept holder the cap evicted makes a
+// fresh holder, but the pool still carries the key, so the retry's submission
+// is refused and nothing is kept. The retry answers pending without keeping
+// the holder; once the earlier job is done, the next retry finds no holder and
+// falls through to the inline compile, instead of adopting a holder no worker
+// ever fills and answering pending forever.
+void TheEvictedDeferredHolderRetryFallsBackToTheInlineCompile() {
+    // The adopt/keep decision: a fresh holder is kept only when its own
+    // submission was accepted by the pool.
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeferred, false, false, false) ==
+               DeferredBuildAction::kPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeferred, false, false, true) ==
+               DeferredBuildAction::kKeepAndPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeferred, false, true, false) ==
+               DeferredBuildAction::kPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, true, false, true) ==
+               DeferredBuildAction::kTakeReady);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, true, true, false) ==
+               DeferredBuildAction::kTakeReady);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, false, false, false) ==
+               DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kReady, false, true, false) ==
+               DeferredBuildAction::kPending);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kBad, false, false, true) ==
+               DeferredBuildAction::kFailBad);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kBad, false, true, false) ==
+               DeferredBuildAction::kFailBad);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kDeviceLost, false, false, true) ==
+               DeferredBuildAction::kFailDeviceLost);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kTimedOut, false, false, true) ==
+               DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kSkipped, false, false, true) ==
+               DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(DecideDeferredBuild(PipelineWait::kTimedOut, false, true, false) ==
+               DeferredBuildAction::kPending);
+
+    // The evicted-holder retry over the real pool and store, cap 1.
+    BlockingSink sink;
+    PipelineWorkerPool pool(1, 5000, kDefaultSlowPipelineMicros);
+    PipelineFrameGateLimits limits;
+    limits.frame_budget_ms = 25;
+    PipelineFrameGate gate(limits);
+    PipelineDeferredBuilds builds(1);
+    const uint64_t key = 0x9321ull;
+    const uint64_t other = 0x9322ull;
+    auto holder = std::make_shared<std::atomic<int>>(0);
+    SX_REQUIRE(pool.SubmitInFrame(key, 4096ull, [&sink]() { return sink.Run(); }, gate));
+
+    // Frame 1: the budget defers the first compile. Its holder was submitted
+    // by this call, so the decision keeps it under the key.
+    gate.BeginFrame();
+    const PipelineAwaitResult first = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(first.outcome == PipelineWait::kDeferred);
+    SX_REQUIRE(DecideDeferredBuild(first.outcome, false, false, true) ==
+               DeferredBuildAction::kKeepAndPending);
+    builds.Keep(key, holder);
+    SX_REQUIRE(builds.Find(key) == holder);
+
+    // One more key at cap 1 evicts the holder of `key` while its job still
+    // runs. The worker writes into the evicted holder, nobody else.
+    builds.Keep(other, std::make_shared<std::atomic<int>>(0));
+    SX_REQUIRE(builds.evicted() == 1u);
+    SX_REQUIRE(builds.Find(key) == nullptr);
+
+    // Frame 2: the retry finds no kept holder, makes a fresh one, and the pool
+    // refuses its submission because the key still carries the first job. The
+    // budget defers it again: the fresh holder is not kept, and the key stays
+    // without a holder while the job runs.
+    gate.BeginFrame();
+    auto fresh = std::static_pointer_cast<std::atomic<int>>(builds.Find(key));
+    SX_REQUIRE(fresh == nullptr);
+    fresh = std::make_shared<std::atomic<int>>(0);
+    const bool submitted = pool.SubmitInFrame(key, 4096ull, [&sink]() { return sink.Run(); }, gate);
+    SX_REQUIRE(!submitted);
+    const PipelineAwaitResult second = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(second.outcome == PipelineWait::kDeferred);
+    const DeferredBuildAction second_action =
+        DecideDeferredBuild(second.outcome, fresh->load() != 0, false, submitted);
+    SX_REQUIRE(second_action == DeferredBuildAction::kPending);
+    SX_REQUIRE(builds.Find(key) == nullptr);
+    SX_REQUIRE(builds.size() == 1u);
+    // The refused submission queued nothing: one worker compile in all.
+    SX_REQUIRE(sink.calls.load() == 1u);
+
+    // The first job finishes. The next retry again has nothing kept and is
+    // refused by a key the pool already built; its await answers ready with no
+    // result its fresh holder can own, so the decision compiles inline instead
+    // of answering pending forever.
+    sink.Release();
+    pool.Drain();
+    gate.BeginFrame();
+    SX_REQUIRE(builds.Find(key) == nullptr);
+    const bool resubmitted =
+        pool.SubmitInFrame(key, 4096ull, [&sink]() { return sink.Run(); }, gate);
+    SX_REQUIRE(!resubmitted);
+    const PipelineAwaitResult third = pool.AwaitInFrame(key, gate);
+    SX_REQUIRE(third.outcome == PipelineWait::kReady);
+    const DeferredBuildAction third_action =
+        DecideDeferredBuild(third.outcome, fresh->load() != 0, false, resubmitted);
+    SX_REQUIRE(third_action == DeferredBuildAction::kCompileInline);
+    SX_REQUIRE(builds.Find(key) == nullptr);
+    SX_REQUIRE(sink.calls.load() == 1u);
+    SX_REQUIRE(pool.Stats().compiled == 1u);
+}
+
 }  // namespace
 
 int main() {
@@ -791,6 +896,7 @@ int main() {
     TheWarmupIsGatedByTheMemoryReserve();
     TheDeferredBuildStoreIsBounded();
     TheDeferredRetryAnswersFromTheKeyOnTheWorker();
+    TheEvictedDeferredHolderRetryFallsBackToTheInlineCompile();
     std::cout << "[test_i593_pipeline_frame_gate] all checks passed\n";
     return 0;
 }

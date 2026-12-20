@@ -616,6 +616,53 @@ private:
     uint64_t evicted_ = 0;
 };
 
+// Issue #932: what one pooled graphics compile does with its deferred-build
+// holder once the frame-budget await has answered. The shim's compile path
+// decides through `DecideDeferredBuild` and acts on the verdict, so the
+// adopt/keep policy is testable without a device.
+enum class DeferredBuildAction : uint8_t {
+    // The holder carries the state the worker built: hand it to the caller and
+    // take the holder out of the store.
+    kTakeReady,
+    // The holder's worker compile failed: forget the holder and report its hr.
+    kFailBad,
+    // The device was removed while waiting: forget the holder and report it.
+    kFailDeviceLost,
+    // This call's fresh holder was accepted by the pool: keep it and answer
+    // pending, so the next retry adopts it.
+    kKeepAndPending,
+    // Keep nothing and answer pending: an adopted retry whose worker still runs,
+    // or a fresh holder the pool refused (the key still belongs to an earlier
+    // job, whose result lands in a holder the cap already evicted).
+    kPending,
+    // Nothing this call can take: compile on the calling thread.
+    kCompileInline,
+};
+
+// Issue #932: the adopt/keep verdict for one awaited compile. `result_ready`
+// names a holder whose worker compile already delivered its state,
+// `deferred_retry` names a call that adopted a kept holder, and `submitted`
+// names a call whose own fresh background compile the pool accepted. Only a
+// fresh holder this call submitted is ever kept. Keeping a holder the pool
+// refused would leave the key adopting a holder no worker fills, answering
+// pending forever; a retry of such a key falls through to the inline compile.
+inline DeferredBuildAction DecideDeferredBuild(PipelineWait outcome, bool result_ready,
+                                               bool deferred_retry, bool submitted) {
+    if (outcome == PipelineWait::kReady && result_ready) {
+        return DeferredBuildAction::kTakeReady;
+    }
+    if (outcome == PipelineWait::kBad) return DeferredBuildAction::kFailBad;
+    if (outcome == PipelineWait::kDeviceLost) return DeferredBuildAction::kFailDeviceLost;
+    if (outcome == PipelineWait::kDeferred) {
+        if (!deferred_retry && submitted) return DeferredBuildAction::kKeepAndPending;
+        return DeferredBuildAction::kPending;
+    }
+    // A ready answer with no result this call can own, a spent key's pending
+    // answer, a skip or a timeout: an adopted retry waits on the key again and
+    // a fresh call compiles inline, the documented fallback.
+    return deferred_retry ? DeferredBuildAction::kPending : DeferredBuildAction::kCompileInline;
+}
+
 struct PipelinePoolStats {
     uint64_t submitted = 0;
     uint64_t compiled = 0;   // finished on a worker
@@ -809,14 +856,9 @@ public:
     // Issue #593: Submit behind the gate's free-memory gate. `compile_bytes` is
     // the caller's measured size for the compile; a large compile while free
     // memory is below the reserve starts nothing, answers false and is counted
-    // as a refusal on the gate. With the gate off this is Submit. Issue #932:
-    // when `refused_reason` is not null it is set to the gate's refusal reason
-    // (kNone when the gate admitted the compile or is off), so a caller that
-    // counts its own refusals can tell a memory-reserve refusal from the pool
-    // declining the key.
+    // as a refusal on the gate. With the gate off this is Submit.
     bool SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
-                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost = {},
-                       CompileGateReason* refused_reason = nullptr);
+                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost = {});
 
     // Runs `compile` on the calling thread, unless `key` is remembered as bad
     // (a StatusCode::Unsupported refusal then, without running anything) or was

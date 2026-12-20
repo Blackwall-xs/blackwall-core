@@ -1641,18 +1641,13 @@ PipelineAwaitResult PipelineWorkerPool::AwaitGated(uint64_t key,
 }
 
 bool PipelineWorkerPool::SubmitInFrame(uint64_t key, uint64_t compile_bytes, Compile compile,
-                                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost,
-                                       CompileGateReason* refused_reason) {
-    if (refused_reason != nullptr) *refused_reason = CompileGateReason::kNone;
+                                       PipelineFrameGate& gate, PipelineDeviceLostQuery device_lost) {
     // Issue #593: the free-memory gate is asked before anything is queued, so a
     // refused large compile starts no work and is counted as a refusal. With the
     // reserve switch off the gate is never asked and the submission is Submit.
     if (gate.memory_gate_armed()) {
         const CompileGateReason reason = gate.AdmitCompile(compile_bytes);
-        if (reason != CompileGateReason::kNone) {
-            if (refused_reason != nullptr) *refused_reason = reason;
-            return false;
-        }
+        if (reason != CompileGateReason::kNone) return false;
     }
     return Submit(key, std::move(compile), std::move(device_lost));
 }
