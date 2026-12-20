@@ -51,6 +51,7 @@
 #include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/mip_dedup.h"
 #include "blackwall/gpu/mip_residency_guard.h"
+#include "blackwall/gpu/residency_policy.h"
 #include "blackwall/gpu/texture_pressure_wiring.h"
 #include "blackwall/gpu/pipeline_pool.h"
 #include "blackwall/gpu/pipeline_stall.h"
@@ -130,6 +131,181 @@ struct ChildRunStateModuleReady {
 
 // The console-to-PC decisions of docs/D3D12X_TRANSLATION.md, by short name.
 namespace d3d12x = blackwall::gpu::d3d12x;
+
+#if defined(_WIN32)
+// Issue #578: the process-wide card-memory residency priority policy state.
+// The policy itself is the device-free ResidencyPriorityPolicy; this wiring
+// keeps the host pageable each tracked resource proxy maps to, so a creation,
+// a title SetResidencyPriority request and a frame boundary can forward the
+// priority to the host object. One mutex guards the policy and the table, and
+// is held across the host call so a concurrent release cannot free a pageable
+// that is being forwarded.
+struct ResidencyPolicyPageable {
+    ID3D12Device* device = nullptr;
+    ID3D12Pageable* pageable = nullptr;
+};
+
+struct ResidencyPolicyState {
+    std::mutex mutex;
+    blackwall::gpu::ResidencyPriorityPolicy policy;
+    std::unordered_map<uint64_t, ResidencyPolicyPageable> pageables;
+};
+
+ResidencyPolicyState& SharedResidencyPolicyState() {
+    static ResidencyPolicyState* state = new ResidencyPolicyState();
+    return *state;
+}
+
+// ID3D12Device1 carries SetResidencyPriority; a host device that does not
+// expose it answers E_NOINTERFACE, which the policy counts as a host failure.
+HRESULT ForwardResidencyPriority(ID3D12Device* device, UINT count,
+                                 ID3D12Pageable* const* objects,
+                                 const D3D12_RESIDENCY_PRIORITY* priorities) {
+    if (!device) return E_INVALIDARG;
+    ID3D12Device1* device1 = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(ID3D12Device1),
+                                      reinterpret_cast<void**>(&device1))) ||
+        !device1) {
+        return E_NOINTERFACE;
+    }
+    const HRESULT hr = device1->SetResidencyPriority(count, objects, priorities);
+    device1->Release();
+    return hr;
+}
+
+bool ResidencyPolicyArmed() {
+    return blackwall::gpu::ResidencyPriorityPolicyEnabled();
+}
+
+uint64_t ResidencyPolicyIdFor(void* object) {
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(object));
+}
+
+uint64_t ResidencyPolicyBytesForDesc(ID3D12Device* device, const D3D12_RESOURCE_DESC& desc) {
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) return desc.Width;
+    if (!device) return 0;
+    const D3D12_RESOURCE_ALLOCATION_INFO info = device->GetResourceAllocationInfo(0, 1, &desc);
+    if (info.SizeInBytes == ~0ull) return 0;
+    return info.SizeInBytes;
+}
+
+void RegisterResidencyPolicyObject(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                   blackwall::gpu::ResidencyResourceClass resource_class,
+                                   uint64_t bytes) {
+    if (!ResidencyPolicyArmed() || !object || !device || !pageable) return;
+    auto& state = SharedResidencyPolicyState();
+    const uint64_t id = ResidencyPolicyIdFor(object);
+    blackwall::gpu::ResidencyPriority applied =
+        blackwall::gpu::PriorityForClass(resource_class);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.policy.RegisterResource(id, resource_class, bytes);
+        blackwall::gpu::ResidencyResourceRecord record;
+        if (state.policy.GetResource(id, &record)) {
+            applied = record.applied_priority;
+        }
+        state.pageables[id] = ResidencyPolicyPageable{device, pageable};
+        ID3D12Pageable* const objects[1] = {pageable};
+        D3D12_RESIDENCY_PRIORITY host_priority =
+            static_cast<D3D12_RESIDENCY_PRIORITY>(blackwall::gpu::ResidencyPriorityRaw(applied));
+        if (FAILED(ForwardResidencyPriority(device, 1, objects, &host_priority))) {
+            state.policy.NoteHostFailure();
+        }
+    }
+}
+
+void RegisterResidencyPolicyResource(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                     const D3D12_RESOURCE_DESC& desc, uint32_t orig_flags,
+                                     D3D12_HEAP_TYPE heap_type, bool tiled) {
+    if (!ResidencyPolicyArmed() || !object || !device || !pageable) return;
+    blackwall::gpu::ResidencyResourceInputs inputs;
+    inputs.allow_render_target =
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)) != 0;
+    inputs.allow_depth_stencil =
+        (orig_flags & static_cast<uint32_t>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    inputs.is_buffer = desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    inputs.upload_heap = heap_type == D3D12_HEAP_TYPE_UPLOAD;
+    inputs.tiled = tiled;
+    inputs.mip_levels = desc.MipLevels;
+    inputs.bytes = ResidencyPolicyBytesForDesc(device, desc);
+    const blackwall::gpu::ResidencyResourceClass resource_class =
+        blackwall::gpu::ClassifyResidencyResource(inputs);
+    RegisterResidencyPolicyObject(object, device, pageable, resource_class, inputs.bytes);
+}
+
+void RegisterResidencyPolicyHeap(void* object, ID3D12Device* device, ID3D12Pageable* pageable,
+                                 uint64_t bytes) {
+    RegisterResidencyPolicyObject(object, device, pageable,
+                                  blackwall::gpu::ResidencyResourceClass::kOther, bytes);
+}
+
+void UnregisterResidencyPolicyObject(void* object) {
+    if (!object) return;
+    auto& state = SharedResidencyPolicyState();
+    const uint64_t id = ResidencyPolicyIdFor(object);
+    std::lock_guard<std::mutex> lock(state.mutex);
+    if (state.policy.HasResource(id) || state.pageables.find(id) != state.pageables.end()) {
+        state.policy.UnregisterResource(id);
+        state.pageables.erase(id);
+    }
+}
+
+bool QueryResidencyPolicyBudget(ID3D12Device* device, uint64_t* budget_bytes,
+                                uint64_t* used_bytes) {
+    if (!device || !budget_bytes || !used_bytes) return false;
+    IDXGIDevice* dxgi_device = nullptr;
+    if (FAILED(device->QueryInterface(__uuidof(IDXGIDevice),
+                                      reinterpret_cast<void**>(&dxgi_device))) ||
+        !dxgi_device) {
+        return false;
+    }
+    IDXGIAdapter* adapter = nullptr;
+    const HRESULT adapter_hr = dxgi_device->GetAdapter(&adapter);
+    dxgi_device->Release();
+    if (FAILED(adapter_hr) || !adapter) return false;
+    IDXGIAdapter3* adapter3 = nullptr;
+    const HRESULT adapter3_hr =
+        adapter->QueryInterface(__uuidof(IDXGIAdapter3), reinterpret_cast<void**>(&adapter3));
+    adapter->Release();
+    if (FAILED(adapter3_hr) || !adapter3) return false;
+    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+    const HRESULT query_hr =
+        adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info);
+    adapter3->Release();
+    if (FAILED(query_hr)) return false;
+    *budget_bytes = info.Budget;
+    *used_bytes = info.CurrentUsage;
+    return true;
+}
+
+void ServiceResidencyPolicyFrameBoundary(ID3D12Device* device) {
+    if (!ResidencyPolicyArmed() || !device) return;
+    uint64_t budget_bytes = 0;
+    uint64_t used_bytes = 0;
+    const bool has_budget = QueryResidencyPolicyBudget(device, &budget_bytes, &used_bytes);
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const blackwall::gpu::ResidencyPolicyDecision decision = state.policy.OnFrameBoundary(
+        has_budget ? budget_bytes : 0, has_budget ? used_bytes : 0);
+    for (const blackwall::gpu::ResidencyPriorityChange& change : decision.changes) {
+        auto it = state.pageables.find(change.resource_id);
+        if (it == state.pageables.end() || !it->second.pageable) continue;
+        ID3D12Device* call_device = it->second.device ? it->second.device : device;
+        ID3D12Pageable* const objects[1] = {it->second.pageable};
+        D3D12_RESIDENCY_PRIORITY priority =
+            static_cast<D3D12_RESIDENCY_PRIORITY>(change.to_raw);
+        if (FAILED(ForwardResidencyPriority(call_device, 1, objects, &priority))) {
+            state.policy.NoteHostFailure();
+        }
+    }
+}
+
+blackwall::gpu::ResidencyPriorityStats ResidencyPolicyStatsSnapshot() {
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.policy.GetStats();
+}
+#endif
 
 namespace {
 // Each thread gets its own ring for each heap type, eliminating mutex contention
@@ -341,6 +517,10 @@ struct RootSignatureEntry {
     // console's own slot order is kept, so `remap[i]` is the host slot of the
     // console's parameter `i`, and `bindings[i]` is what it is bound to.
     bool bindless = false;
+    // Issue #575: the signature carries a descriptor table parameter, so a
+    // compute pipeline under it has the descriptor-table shape the compiler
+    // containment records beside a contained fault.
+    bool uses_descriptor_table = false;
     // Issue #772: the host root parameter the table-indirection metadata
     // buffer is bound at, one past the console's own parameters, or -1 when
     // BLACKWALL_TABLE_INDIRECTION_METADATA is off, the signature names no
@@ -405,6 +585,10 @@ struct PipelineStateEntry {
     uint64_t root_sig_handle = 0;
     uint32_t rtv_format = 28;  // DXGI_FORMAT_R8G8B8A8_UNORM
     uint64_t pso_key = 0;
+    // Issue #746: the digest the pipeline book names a compute state by, which
+    // is the digest a dispatch bind records in the drawn hot set. Zero on a
+    // state that never reached a book key space.
+    uint64_t state_digest = 0;
     uint32_t max_payload_bytes = 0;
     uint32_t max_attribute_bytes = 0;
     uint32_t max_recursion_depth = 0;
@@ -1050,6 +1234,10 @@ struct D3D12XsDeviceState {
     // says which of those states the device still holds in host memory, so a
     // graphics state whose blob is on disk can be dropped and rebuilt from it.
     blackwall::gpu::PsoBlobCache pso_blobs;
+    // Issue #575: compute states whose driver compile faulted, refused by the
+    // guard. A repeat request is answered with the named refusal and no driver
+    // call, so the title cannot drive the compiler in a tight loop.
+    blackwall::gpu::PsoRefusalTable pso_refused;
     blackwall::gpu::PsoResidencyTracker pso_residency{ShimPsoResidentCeiling(),
                                                       blackwall::gpu::kDefaultPsoColdSweeps};
     bool pso_blob_scope_set = false;
@@ -3846,6 +4034,9 @@ struct XboxD3D12SimpleObjectProxy {
     // answered for another.  Zero on every object that is not a root
     // signature.
     uint64_t root_sig_blob_digest = 0;
+    // Issue #575: whether the serialized blob this root signature was created
+    // from carries a descriptor table parameter.
+    bool root_sig_uses_table = false;
     // Issue #852: the digest the pipeline book records for the same root
     // signature, the CacheDigest of the serialized blob (the same value the
     // handle path's root signature entry keeps as its blob_digest). The
@@ -4190,6 +4381,48 @@ uint64_t CacheFold(uint64_t h, uint64_t value) {
     return h;
 }
 
+// Issue #575: whether a serialized root signature blob carries at least one
+// descriptor table parameter. Used to name the compute shape beside a contained
+// compiler fault; a blob that does not deserialize answers false.
+bool RootSignatureBlobUsesDescriptorTable(const void* blob, size_t blob_len) {
+#if defined(_WIN32)
+    if (blob == nullptr || blob_len == 0) return false;
+    ID3D12VersionedRootSignatureDeserializer* deserializer = nullptr;
+    if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(
+            blob, blob_len, __uuidof(ID3D12VersionedRootSignatureDeserializer),
+            reinterpret_cast<void**>(&deserializer))) ||
+        deserializer == nullptr) {
+        return false;
+    }
+    bool uses_table = false;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc =
+        deserializer->GetUnconvertedRootSignatureDesc();
+    if (desc != nullptr) {
+        if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+            for (UINT i = 0; i < desc->Desc_1_1.NumParameters; ++i) {
+                if (desc->Desc_1_1.pParameters[i].ParameterType ==
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                    uses_table = true;
+                }
+            }
+        } else if (desc->Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+            for (UINT i = 0; i < desc->Desc_1_0.NumParameters; ++i) {
+                if (desc->Desc_1_0.pParameters[i].ParameterType ==
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                    uses_table = true;
+                }
+            }
+        }
+    }
+    deserializer->Release();
+    return uses_table;
+#else
+    (void)blob;
+    (void)blob_len;
+    return false;
+#endif
+}
+
 // The name a pipeline is stored in the library under, as the wide string the
 // D3D12 API takes. It is derived only from what the state is, so a state built
 // by a later run reaches the entry an earlier run stored.
@@ -4481,7 +4714,9 @@ blackwall::Status TranslateRecordedPreloadEntry(const std::filesystem::path& dir
         const std::string* name;
         uint64_t digest;
     };
-    const Blob blobs[2] = {{&entry.vs_blob, entry.vs_digest}, {&entry.ps_blob, entry.ps_digest}};
+    const Blob blobs[3] = {{&entry.vs_blob, entry.vs_digest},
+                           {&entry.ps_blob, entry.ps_digest},
+                           {&entry.cs_blob, entry.cs_digest}};
     bool translated_any = false;
     for (const Blob& blob : blobs) {
         if (blob.name->empty()) continue;
@@ -4657,6 +4892,35 @@ bool PsoCompilerGuardEnabled() {
     return enabled;
 }
 
+// Issue #575: the compute compiler containment switch, read once per process
+// the way the guard switch is. Exact "1" arms the containment; anything else
+// leaves every compute compile the call it was before.
+bool ComputeFaultContainmentEnabled() {
+    static const bool enabled = []() {
+        const std::string name(blackwall::gpu::kComputeFaultContainmentEnvVar);
+        const char* raw = std::getenv(name.c_str());
+        const bool on = blackwall::gpu::ComputeFaultContainmentFromValue(raw);
+        if (on) {
+            std::fprintf(stderr,
+                         "[Blackwall][d3d12_xs] compute fault containment: %s=%s -> on\n",
+                         name.c_str(), raw != nullptr ? raw : "(unset)");
+            std::fflush(stderr);
+        }
+        return on;
+    }();
+    return enabled;
+}
+
+// Issue #575: the compute shape a compile records beside a fault. The bits
+// combine, so a lifted program that spills and reads a descriptor table carries
+// both. A graphics compile passes the plain shape and no containment.
+uint32_t ComputeShapeFrom(bool spill_arena, bool descriptor_table) {
+    uint32_t shape = BW_PSO_COMPUTE_SHAPE_PLAIN;
+    if (spill_arena) shape |= BW_PSO_COMPUTE_SHAPE_SPILL_ARENA;
+    if (descriptor_table) shape |= BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE;
+    return shape;
+}
+
 // Issue #525: the one process-wide in-flight driver compile job gate. Every
 // title pipeline-creation path in this shim takes a slot before the driver call
 // (the runner's own present-compose state is built once and direct), so a pool
@@ -4689,10 +4953,11 @@ blackwall::gpu::PipelineCompileJobGate& DriverCompileGate() {
 // its slot, and the bounded path's job runs it on its compile thread while the
 // dispatcher holds the slot for it.
 long RunCompileGuarded(BwPsoCompileBody body, void* context, const char* what,
-                       uint64_t state_digest, uint64_t shader_hash, BwPsoCompileFault* fault,
-                       bool guard_enabled) {
+                       uint64_t state_digest, uint64_t shader_hash, uint32_t compute_shape,
+                       int32_t contain, BwPsoCompileFault* fault, bool guard_enabled) {
     if (guard_enabled) {
-        return BwPsoGuardedCompile(body, context, what, state_digest, shader_hash, fault);
+        return BwPsoGuardedComputeCompile(body, context, what, state_digest, shader_hash,
+                                          compute_shape, contain, fault);
     }
     return body(context);
 }
@@ -4705,20 +4970,21 @@ long RunCompileGuarded(BwPsoCompileBody body, void* context, const char* what,
 // slots for the rest of the run. Scalars only, so MSVC allows the __try block.
 long RunCompileUnderJobSlot(BwPsoCompileBody body, void* context, const char* what,
                             uint64_t state_digest, uint64_t shader_hash,
-                            BwPsoCompileFault* fault, bool guard_enabled) {
+                            uint32_t compute_shape, int32_t contain, BwPsoCompileFault* fault,
+                            bool guard_enabled) {
     long result = BW_PSO_SEH_E_FAIL;
     blackwall::gpu::PipelineCompileJobGate& gate = DriverCompileGate();
     gate.Acquire();
 #if defined(_WIN32)
     __try {
-        result = RunCompileGuarded(body, context, what, state_digest, shader_hash, fault,
-                                   guard_enabled);
+        result = RunCompileGuarded(body, context, what, state_digest, shader_hash, compute_shape,
+                                   contain, fault, guard_enabled);
     } __finally {
         gate.Release();
     }
 #else
-    result = RunCompileGuarded(body, context, what, state_digest, shader_hash, fault,
-                               guard_enabled);
+    result = RunCompileGuarded(body, context, what, state_digest, shader_hash, compute_shape,
+                               contain, fault, guard_enabled);
     gate.Release();
 #endif
     return result;
@@ -4760,6 +5026,10 @@ struct BoundedComputeJob {
     std::shared_ptr<ID3D12RootSignature> root_ref;
     uint64_t state_digest = 0;
     uint64_t shader_hash = 0;
+    // Issue #575: the compute shape the job records beside a contained fault,
+    // and whether the containment policy is armed for this job.
+    uint32_t compute_shape = BW_PSO_COMPUTE_SHAPE_PLAIN;
+    bool contain = false;
     BwPsoCompileFault fault{};
 };
 
@@ -4819,7 +5089,8 @@ HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
         const long guarded = RunCompileGuarded(&GraphicsCompileBody, &call,
                                                "CreateGraphicsPipelineState",
                                                owned->state_digest, owned->shader_hash,
-                                               &owned->fault, PsoCompilerGuardEnabled());
+                                               BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &owned->fault,
+                                               PsoCompilerGuardEnabled());
         blackwall::gpu::PipelineCompileAnswer answer;
         answer.hr = static_cast<int32_t>(guarded);
         answer.value = built;
@@ -4854,7 +5125,8 @@ HRESULT BoundedCreateGraphicsPipeline(ID3D12Device* device,
 HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
-                                     uint64_t shader_hash) {
+                                     uint64_t shader_hash, uint32_t compute_shape, bool contain,
+                                     blackwall::gpu::PsoRefusalTable* refused) {
     auto owned = std::make_shared<BoundedComputeJob>();
     owned->device = device;
     owned->desc = desc;
@@ -4869,6 +5141,8 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
     owned->root_ref = blackwall::gpu::RetainComObject(desc.pRootSignature);
     owned->state_digest = state_digest;
     owned->shader_hash = shader_hash;
+    owned->compute_shape = compute_shape;
+    owned->contain = contain;
 
     blackwall::gpu::PipelineCompileDispatcher::Job job;
     // The same device retention the graphics job takes.
@@ -4882,6 +5156,7 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
         const long guarded = RunCompileGuarded(&ComputeCompileBody, &call,
                                                "CreateComputePipelineState",
                                                owned->state_digest, owned->shader_hash,
+                                               owned->compute_shape, owned->contain ? 1 : 0,
                                                &owned->fault, PsoCompilerGuardEnabled());
         blackwall::gpu::PipelineCompileAnswer answer;
         answer.hr = static_cast<int32_t>(guarded);
@@ -4903,7 +5178,14 @@ HRESULT BoundedCreateComputePipeline(ID3D12Device* device,
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         if (built != nullptr) built->Release();
         *out = nullptr;
-        return E_FAIL;
+        // Issue #575: a contained compute fault answers the named refusal and
+        // records the failed state as refused so a repeat request never drives
+        // the driver again.
+        if (contain && refused != nullptr) {
+            refused->Record(state_digest,
+                            blackwall::gpu::MakePsoRefusalRecord(state_digest, owned->fault));
+        }
+        return contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
     }
     *out = built;
     return static_cast<HRESULT>(dispatched.hr);
@@ -4933,9 +5215,9 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded =
-        RunCompileUnderJobSlot(&GraphicsCompileBody, &call, "CreateGraphicsPipelineState",
-                               state_digest, shader_hash, &fault, PsoCompilerGuardEnabled());
+    const long guarded = RunCompileUnderJobSlot(
+        &GraphicsCompileBody, &call, "CreateGraphicsPipelineState", state_digest, shader_hash,
+        BW_PSO_COMPUTE_SHAPE_PLAIN, 0, &fault, PsoCompilerGuardEnabled());
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
@@ -4949,29 +5231,44 @@ HRESULT GuardedCreateGraphicsPipeline(ID3D12Device* device,
     return hr;
 }
 
-// One compute compile, under the same guard and the same compile-job slot.
+// One compute compile, under the same guard and the same compile-job slot, with
+// the compute shape the state names and the per-device refusal table of issue
+// #575. With BLACKWALL_COMPUTE_FAULT_CONTAINMENT off every compile is the call
+// it was before; with it armed a caught fault answers the named refusal and the
+// state is recorded refused so a repeat request drives no driver compile.
 HRESULT GuardedCreateComputePipeline(ID3D12Device* device,
                                      const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
                                      ID3D12PipelineState** out, uint64_t state_digest,
-                                     uint64_t shader_hash) {
+                                     uint64_t shader_hash, uint32_t compute_shape,
+                                     blackwall::gpu::PsoRefusalTable* refused) {
     if (out == nullptr) return E_INVALIDARG;
+    const bool contain = ComputeFaultContainmentEnabled();
+    if (contain && refused != nullptr && refused->Find(state_digest, nullptr)) {
+        *out = nullptr;
+        return static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT);
+    }
     // Issue #616: the same bound the graphics call takes, when the switch arms
     // it; off by default.
     if (ShimPipelineStallMs() != 0) {
-        return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash);
+        return BoundedCreateComputePipeline(device, desc, out, state_digest, shader_hash,
+                                            compute_shape, contain, refused);
     }
     ComputeCompileCall call;
     call.device = device;
     call.desc = &desc;
     call.out = out;
     BwPsoCompileFault fault{};
-    const long guarded =
-        RunCompileUnderJobSlot(&ComputeCompileBody, &call, "CreateComputePipelineState",
-                               state_digest, shader_hash, &fault, PsoCompilerGuardEnabled());
+    const long guarded = RunCompileUnderJobSlot(
+        &ComputeCompileBody, &call, "CreateComputePipelineState", state_digest, shader_hash,
+        compute_shape, contain ? 1 : 0, &fault, PsoCompilerGuardEnabled());
     if (fault.handled != 0) {
         g_pso_compiler_faults.fetch_add(1, std::memory_order_relaxed);
         *out = nullptr;
-        return E_FAIL;
+        if (contain && refused != nullptr) {
+            refused->Record(state_digest,
+                            blackwall::gpu::MakePsoRefusalRecord(state_digest, fault));
+        }
+        return contain ? static_cast<HRESULT>(BW_PSO_SEH_E_COMPILE_FAULT) : E_FAIL;
     }
     return static_cast<HRESULT>(guarded);
 }
@@ -5361,6 +5658,20 @@ void RecordGraphicsPipelineInBook(
         (std::filesystem::path(book_directory) /
          std::string(blackwall::gpu::kPipelineBookFileName)).string(),
         entry);
+}
+
+// Issue #746: records one built compute state in the pipeline book, beside the
+// graphics recorder above. A compute state carries one translated shader blob,
+// written in the compute slot, and one entry is written per distinct state
+// digest, so a state built again is not appended twice. A run that named no
+// book writes nothing.
+void RecordComputePipelineInBook(
+    const std::string& book_directory, uint64_t digest, const std::vector<uint8_t>& cs_raw,
+    const blackwall::ShaderTranslationResult& cs_tr, uint64_t root_signature_digest) {
+    blackwall::gpu::RecordComputePipelineBookEntry(
+        book_directory, digest, cs_raw,
+        blackwall::HashShaderBytes(cs_raw.data(), cs_raw.size()),
+        static_cast<uint64_t>(cs_tr.pc_bytecode.size()), root_signature_digest);
 }
 
 // The low 64 bits of the adapter's LUID, which is what a cache file records.
@@ -6137,6 +6448,8 @@ intptr_t BLACKWALL_GDK_CALLBACK HeapRelease(void* self, uintptr_t, uintptr_t, ui
             blackwall::SharedXMemPageRegistry().Unregister(
                 reinterpret_cast<uint64_t>(obj->pc_heap));
         }
+        // Issue #578: the released heap leaves the residency priority table.
+        UnregisterResidencyPolicyObject(obj);
         // The reference taken in ProxyCreateHeap, through the proxy's own
         // vtable because the device is the title's object and not a host one.
         if (obj->owner_device) {
@@ -9956,6 +10269,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ResProxyRelease(void* self, uintptr_t, uintptr_t
         SharedTexturePressureWiring().ForgetTexture(obj->state_shadow_serial);
         // Issue #764: a released texture's resident mip chain goes with it.
         SharedStreamedMipResidency().ForgetTexture(obj->state_shadow_serial);
+        // Issue #578: the released proxy leaves the residency priority table.
+        UnregisterResidencyPolicyObject(obj);
         // F8: the address this resource carried is no longer one the runner can
         // resolve, so a bottom-of-pipe write to it is refused from here on.
         ForgetBottomOfPipeRange(obj);
@@ -12122,6 +12437,22 @@ void MaybePrintStats(uint64_t frame) {
                           static_cast<unsigned long long>(mip_residency.oom_refusals));
         }
 #endif
+        // Issue #578: the residency priority policy counters, printed only while
+        // BLACKWALL_RESIDENCY_PRIORITY_POLICY arms the policy, so the line with
+        // the switch off is the one it was.
+        char residency_policy_fields[160] = {};
+#if defined(_WIN32)
+        if (blackwall::gpu::ResidencyPriorityPolicyEnabled()) {
+            const blackwall::gpu::ResidencyPriorityStats residency_stats =
+                ResidencyPolicyStatsSnapshot();
+            std::snprintf(residency_policy_fields, sizeof(residency_policy_fields),
+                          "resprio_applied=%llu resprio_demote=%llu resprio_refused=%llu ",
+                          static_cast<unsigned long long>(residency_stats.applied),
+                          static_cast<unsigned long long>(residency_stats.demotions),
+                          static_cast<unsigned long long>(residency_stats.invalid_requests +
+                                                         residency_stats.unknown_resources));
+        }
+#endif
         // Issue #765: the placed shadow slab allocator and streamed range pool
         // counters, printed only while BLACKWALL_SHADOW_SLAB_ALLOCATOR arms the
         // wiring, so the line with the switch off is the one it was.
@@ -12230,7 +12561,7 @@ void MaybePrintStats(uint64_t frame) {
                      "structural=%llu structural_refused=%llu "
                      "srv_addr_created=%llu srv_addr_unbacked=%llu srv_addr_bad_handle=%llu "
                      "cachedesc_decoded=%llu cachedesc_defaulted=%llu "
-                     "%s%s%s%s%s%s%s%s%s\n",
+                     "%s%s%s%s%s%s%s%s%s%s\n",
                      frames / seconds, (draw - last_draw) / f, (dispatch - last_dispatch) / f,
                      (pso - last_pso) / f, (grs - last_grs) / f, (gdt - last_gdt) / f,
                      (copy - last_copy) / f, (submit - last_submit) / f,
@@ -12249,8 +12580,8 @@ void MaybePrintStats(uint64_t frame) {
                      static_cast<unsigned long long>(cachedesc_decoded),
                      static_cast<unsigned long long>(cachedesc_defaulted),
                      host_exception_fields, stall_fields, mip_residency_fields,
-                     shadow_slab_fields, deferred_cmd_fields, spill_guard_fields,
-                     hazard_gate_fields, sampler_slot_fields,
+                     residency_policy_fields, shadow_slab_fields, deferred_cmd_fields,
+                     spill_guard_fields, hazard_gate_fields, sampler_slot_fields,
                      blackwall::FormatMemoryTelemetry(memory).c_str());
         const blackwall::MemoryHotspotSnapshot hotspots =
             blackwall::MemoryHotspotProfiler::Instance().Snapshot();
@@ -16454,6 +16785,9 @@ intptr_t BLACKWALL_GDK_CALLBACK QueueProxyPresentX(
             PresentPacingEndFrame(false, true);
             return static_cast<intptr_t>(removed);
         }
+        // Issue #578: a frame boundary consults the card-memory residency
+        // priority policy while the class B switch is on.
+        ServiceResidencyPolicyFrameBoundary(obj->pc_device);
     }
     // The console plane block begins with the frame token, then the resource
     // count, then the resource array (docs/D3D12X_TRANSLATION.md, section 5).
@@ -17270,6 +17604,9 @@ struct XboxD3D12DeviceProxy {
     // twice.
     std::mutex indirect_clamp_mutex;
     std::unique_ptr<blackwall::indirect::gpu::Clamper> indirect_clamper;
+    // Issue #575: the compute states this COM device's driver compile faulted
+    // on and the guard contained, keyed by the state's own digest.
+    blackwall::gpu::PsoRefusalTable pso_refused;
     blackwall::indirect::gpu::Clamper* IndirectClamper() {
         if (!pc_device) return nullptr;
         std::lock_guard<std::mutex> lock(indirect_clamp_mutex);
@@ -18073,6 +18410,12 @@ XboxD3D12ResourceProxy* BuildResourceProxy(XboxD3D12DeviceProxy* obj, ID3D12Reso
     if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
         RecordCbvBufferRange(proxy);
     }
+#if defined(_WIN32)
+    // Issue #578: behind the class B switch the proxy is classified and gets
+    // its class residency priority on the host resource at creation.
+    RegisterResidencyPolicyResource(proxy, obj ? obj->pc_device : nullptr, pc_res, desc,
+                                     orig_flags, heap_type, /*tiled=*/false);
+#endif
     return proxy;
 }
 
@@ -19837,6 +20180,13 @@ intptr_t CreateComputePipelineStateBody(
             ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
                   ->root_sig_manifest_digest
             : 0;
+    // Issue #575: whether the state's root signature carries a descriptor
+    // table, read before the pointer is remapped to the host object.
+    const bool root_sig_uses_table =
+        desc.pRootSignature
+            ? reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature)
+                  ->root_sig_uses_table
+            : false;
     XboxD3D12SimpleObjectProxy* state_rs_proxy = nullptr;
     if (desc.pRootSignature) {
         auto* rs_proxy = reinterpret_cast<XboxD3D12SimpleObjectProxy*>(desc.pRootSignature);
@@ -19869,11 +20219,19 @@ intptr_t CreateComputePipelineStateBody(
     // F22: the console's compute program is translated for the host - lifted out
     // of its XDAT table when the container carries one - before the state is
     // built, and the description is pointed at the module the translation emitted.
+    // Issue #746: the console bytes are kept before the description moves to the
+    // translated module, so the pipeline book records the blob the state came
+    // from.
+    const std::vector<uint8_t> cs_in =
+        desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0
+            ? std::vector<uint8_t>(static_cast<const uint8_t*>(desc.CS.pShaderBytecode),
+                                   static_cast<const uint8_t*>(desc.CS.pShaderBytecode) +
+                                       desc.CS.BytecodeLength)
+            : std::vector<uint8_t>();
     blackwall::ShaderTranslationResult cs_tr{};
-    if (desc.CS.pShaderBytecode != nullptr && desc.CS.BytecodeLength != 0) {
-        const blackwall::Status translated = TranslateComShaderStage(
-            obj, desc.CS.pShaderBytecode, desc.CS.BytecodeLength, cs_tr,
-            root_sig_contract);
+    if (!cs_in.empty()) {
+        const blackwall::Status translated =
+            TranslateComShaderStage(obj, cs_in.data(), cs_in.size(), cs_tr, root_sig_contract);
         if (!translated.ok()) {
             std::cerr << "[Blackwall][d3d12_xs] CreateComputePipelineState: the CS stage was "
                          "refused: " << translated.message << "\n";
@@ -19915,10 +20273,15 @@ intptr_t CreateComputePipelineStateBody(
         desc.CachedPSO.pCachedBlob = cached_blob.data();
         desc.CachedPSO.CachedBlobSizeInBytes = cached_blob.size();
     }
+    // Issue #575: the compute shape recorded beside a contained fault.
+    const uint32_t compute_shape =
+        ComputeShapeFrom(cs_tr.uses_spill_arena, root_sig_uses_table);
     HRESULT hr =
         pc_pso != nullptr
             ? S_OK
-            : GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest, cs_tr.translated_hash);
+            : GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
+                                           cs_tr.translated_hash, compute_shape,
+                                           &obj->pso_refused);
     if (pc_pso != nullptr && !answered_by_library && cached_blob.empty() &&
         obj->owner_device_handle != 0) {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -19946,10 +20309,20 @@ intptr_t CreateComputePipelineStateBody(
             desc.CachedPSO.pCachedBlob = nullptr;
             desc.CachedPSO.CachedBlobSizeInBytes = 0;
             hr = GuardedCreateComputePipeline(obj->pc_device, desc, &pc_pso, state_digest,
-                                              cs_tr.translated_hash);
+                                              cs_tr.translated_hash, compute_shape,
+                                              &obj->pso_refused);
         }
     }
     if (FAILED(hr) || !pc_pso) return static_cast<intptr_t>(hr);
+    // Issue #852: the compute manifest pipeline key folds the same translated
+    // module and root signature digest the handle compute path records.
+    const uint64_t manifest_key = CacheFold(state_digest, root_sig_manifest_digest);
+    // Issue #746: the built state is recorded in the run's pipeline book under
+    // that manifest pipeline key, with the console compute shader blob it was
+    // built from. A state the device builds again is not appended a second
+    // time.
+    RecordComputePipelineInBook(ShimPipelineBookDirectory(), manifest_key, cs_in, cs_tr,
+                                root_sig_contract);
     auto* proxy = new XboxD3D12SimpleObjectProxy();
     proxy->lpVtbl = kXboxSimpleObjProxyVtbl.data();
     proxy->pc_obj = pc_pso;
@@ -19961,9 +20334,7 @@ intptr_t CreateComputePipelineStateBody(
     // F29: a compute state is marked when a dispatch binds it, but the tracker
     // never names one for eviction, so this is telemetry rather than a candidate.
     proxy->pso_cache_digest = state_digest;
-    // Issue #852: the compute manifest pipeline key folds the same translated
-    // module and root signature digest the handle compute path records.
-    proxy->pso_manifest_key = CacheFold(state_digest, root_sig_manifest_digest);
+    proxy->pso_manifest_key = manifest_key;
     proxy->owner_device_handle = obj->owner_device_handle;
     *out = proxy;
     return 0;
@@ -20572,6 +20943,8 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateRootSignature(
     // every state under it binds whole keeps the plain one everywhere.
     proxy->root_sig_blob.assign(reinterpret_cast<const uint8_t*>(pBlob),
                                 reinterpret_cast<const uint8_t*>(pBlob) + blobLen);
+    proxy->root_sig_uses_table = RootSignatureBlobUsesDescriptorTable(
+        reinterpret_cast<const void*>(pBlob), static_cast<size_t>(blobLen));
     *out = proxy;
     return 0;
 #else
@@ -21516,6 +21889,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateHeap(void* self, uintptr_t pDesc, uin
     // heap, and a placement then falls back to a committed resource of its own.
     const HRESULT heap_hr = CreateHostHeapForDesc(obj, proxy);
     g_heap_count.fetch_add(1, std::memory_order_relaxed);
+#if defined(_WIN32)
+    // Issue #578: a created heap joins the residency priority table behind
+    // the class B switch, with an Other-class priority on the host heap.
+    RegisterResidencyPolicyHeap(proxy, obj->pc_device, proxy->pc_heap, proxy->desc.SizeInBytes);
+#endif
     if (TraceEnabled()) {
         const auto& d = proxy->desc;
         std::cerr << "[Blackwall][d3d12_xs] XboxID3D12Device::CreateHeap(size=0x" << std::hex << d.SizeInBytes
@@ -22425,6 +22803,11 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxyCreateReservedResource(
     // A reserved resource is backed by tiles from a heap the CPU cannot map.
     proxy->cpu_mappable = false;
     AttachTiledResource(proxy);
+    // Issue #578: a reserved resource is streaming by class; behind the class
+    // B switch it receives the LOW priority on the host resource at creation.
+    RegisterResidencyPolicyResource(proxy, obj->pc_device, pc_res, desc,
+                                     static_cast<uint32_t>(desc.Flags),
+                                     D3D12_HEAP_TYPE_DEFAULT, /*tiled=*/true);
     *out = proxy;
     return 0;
 #else
@@ -22438,9 +22821,109 @@ intptr_t BLACKWALL_GDK_CALLBACK ProxySetStablePowerState(
     return 0;  // S_OK
 }
 
+// Issue #578: Validate and forward SetResidencyPriority. With the class B
+// switch off the call keeps the original S_OK no-op answer. With the switch on
+// every object must be a known resource or heap proxy and every priority word a
+// supported D3D12_RESIDENCY_PRIORITY value; the call is refused whole with
+// E_INVALIDARG and counted otherwise. The supported priorities are forwarded to
+// the host resource or heap in one host call, and each object records the
+// requested and, on host success, the applied priority.
 intptr_t BLACKWALL_GDK_CALLBACK ProxySetResidencyPriority(
-    void* /*self*/, uintptr_t /*numObjects*/, uintptr_t /*ppObjects*/, uintptr_t /*pPriorities*/) {
-    return 0;  // S_OK
+    void* self, uintptr_t numObjects, uintptr_t ppObjects, uintptr_t pPriorities) {
+#if defined(_WIN32)
+    if (!ResidencyPolicyArmed()) return 0;
+    auto* obj = static_cast<XboxD3D12DeviceProxy*>(self);
+    void** objects = reinterpret_cast<void**>(ppObjects);
+    const uint32_t* priority_words = reinterpret_cast<const uint32_t*>(pPriorities);
+    auto& state = SharedResidencyPolicyState();
+    if (!obj || !obj->pc_device || numObjects == 0 || !objects || !priority_words) {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.policy.NoteInvalidRequest();
+        return static_cast<intptr_t>(E_INVALIDARG);
+    }
+    struct RequestItem {
+        void* proxy = nullptr;
+        uint64_t id = 0;
+        uint32_t raw = 0;
+        blackwall::gpu::ResidencyPriority priority = blackwall::gpu::ResidencyPriority::kNormal;
+        ID3D12Pageable* pageable = nullptr;
+    };
+    std::vector<RequestItem> items;
+    items.reserve(static_cast<size_t>(numObjects));
+    for (uintptr_t i = 0; i < numObjects; ++i) {
+        void* candidate = objects[i];
+        if (!candidate) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        const ComVtableFn* candidate_vtbl =
+            *reinterpret_cast<const ComVtableFn* const*>(candidate);
+        ID3D12Pageable* pageable = nullptr;
+        if (candidate_vtbl == kXboxResourceProxyVtbl.data()) {
+            auto* resource = static_cast<XboxD3D12ResourceProxy*>(candidate);
+            pageable = resource->pc_res;
+        } else if (candidate_vtbl == kXboxHeapProxyVtbl.data()) {
+            auto* heap = static_cast<XboxD3D12HeapProxy*>(candidate);
+            pageable = heap->pc_heap;
+        } else {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        if (!pageable) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        blackwall::gpu::ResidencyPriority mapped = blackwall::gpu::ResidencyPriority::kNormal;
+        if (!blackwall::gpu::ResidencyPriorityFromRaw(priority_words[i], &mapped)) {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.policy.NoteInvalidRequest();
+            return static_cast<intptr_t>(E_INVALIDARG);
+        }
+        RequestItem item;
+        item.proxy = candidate;
+        item.id = ResidencyPolicyIdFor(candidate);
+        item.raw = priority_words[i];
+        item.priority = mapped;
+        item.pageable = pageable;
+        items.push_back(item);
+    }
+    std::vector<ID3D12Pageable*> host_objects;
+    std::vector<D3D12_RESIDENCY_PRIORITY> host_priorities;
+    host_objects.reserve(items.size());
+    host_priorities.reserve(items.size());
+    for (const RequestItem& item : items) {
+        host_objects.push_back(item.pageable);
+        host_priorities.push_back(static_cast<D3D12_RESIDENCY_PRIORITY>(item.raw));
+    }
+    std::lock_guard<std::mutex> lock(state.mutex);
+    const HRESULT hr = ForwardResidencyPriority(
+        obj->pc_device, static_cast<UINT>(host_objects.size()), host_objects.data(),
+        host_priorities.data());
+    const bool host_ok = SUCCEEDED(hr);
+    for (const RequestItem& item : items) {
+        if (!state.policy.HasResource(item.id)) {
+            state.policy.RegisterResource(item.id, blackwall::gpu::ResidencyResourceClass::kOther,
+                                          0);
+        }
+        auto binding = state.pageables.find(item.id);
+        if (binding == state.pageables.end()) {
+            state.pageables[item.id] = ResidencyPolicyPageable{obj->pc_device, item.pageable};
+        } else {
+            binding->second.pageable = item.pageable;
+            if (!binding->second.device) binding->second.device = obj->pc_device;
+        }
+        if (!state.policy.RequestPriority(item.id, item.raw).ok()) continue;
+        state.policy.CompleteRequest(item.id, host_ok, item.priority);
+    }
+    if (FAILED(hr)) return static_cast<intptr_t>(hr);
+    return 0;
+#else
+    (void)self; (void)numObjects; (void)ppObjects; (void)pPriorities;
+    return 0;
+#endif
 }
 
 intptr_t BLACKWALL_GDK_CALLBACK ProxyWaitFrameEventX(
@@ -23876,6 +24359,8 @@ intptr_t CreatePipelineStateCacheDescBody(
                     proxy->pc_obj = merged_rs;
                     proxy->kind = stage_signature_names[0];
                     proxy->root_sig_blob_digest = merged_digest;
+                    proxy->root_sig_uses_table = RootSignatureBlobUsesDescriptorTable(
+                        merged_blob.data(), merged_blob.size());
                     // i311: the union carries the stages' own signatures, so it
                     // can still leave a console module's declared ranges out. The
                     // bytes are kept so the runtime-coverage twin is built the
@@ -23963,6 +24448,8 @@ intptr_t CreatePipelineStateCacheDescBody(
                         repaired->pc_obj = repaired_rs;
                         repaired->kind = "RootSignature";
                         repaired->root_sig_blob_digest = blackwall::HashShaderBytes(
+                            repaired_blob.data(), repaired_blob.size());
+                        repaired->root_sig_uses_table = RootSignatureBlobUsesDescriptorTable(
                             repaired_blob.data(), repaired_blob.size());
                         repaired->root_sig_blob.assign(repaired_blob.begin(),
                                                        repaired_blob.end());
@@ -26391,6 +26878,8 @@ int32_t D3D12XboxPresentXParams(uint64_t device_handle, const D3D12XBOX_PRESENT_
                 PresentPacingEndFrame(false);
                 return static_cast<int32_t>(removed);
             }
+            // Issue #578: the handle-based present is a frame boundary too.
+            ServiceResidencyPolicyFrameBoundary(present_device);
         }
     }
 #endif
@@ -27444,6 +27933,18 @@ int32_t D3D12XboxAdvanceFrameBoundary(void) {
     // Issue #580: a headless frame boundary consults the commit-headroom valve
     // the same way a present does.
     ServiceCommitValve();
+    // Issue #578: and it consults the residency priority policy too.
+    {
+        std::lock_guard<std::mutex> lock(g_mutex);
+        for (auto& entry : g_devices) {
+            if (!entry.second || !entry.second->backend) continue;
+            if (auto* present_device =
+                    static_cast<ID3D12Device*>(entry.second->backend->NativeDevice())) {
+                ServiceResidencyPolicyFrameBoundary(present_device);
+                break;
+            }
+        }
+    }
 #endif
     return 0;
 }
@@ -27726,6 +28227,50 @@ int32_t D3D12XboxGetBarrierStats(D3D12XBOX_BARRIER_STATS* out_stats) {
     out_stats->Broad = g_barriers_broad.load(std::memory_order_relaxed);
     out_stats->Coalesced = g_barriers_coalesced.load(std::memory_order_relaxed);
     out_stats->Redundant = g_barriers_redundant.load(std::memory_order_relaxed);
+    return 0;
+}
+
+// Issue #578: the card-memory residency priority policy counters. Every field
+// stays zero while the class B switch is off.
+int32_t D3D12XboxGetResidencyPriorityStats(D3D12XBOX_RESIDENCY_PRIORITY_STATS* out_stats) {
+    if (!out_stats) return -1;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+#if defined(_WIN32)
+    if (!ResidencyPolicyArmed()) return 0;
+    const blackwall::gpu::ResidencyPriorityStats stats = ResidencyPolicyStatsSnapshot();
+    out_stats->Requests = stats.requests;
+    out_stats->Applied = stats.applied;
+    out_stats->Demotions = stats.demotions;
+    out_stats->Restorations = stats.restorations;
+    out_stats->Refused = stats.invalid_requests + stats.unknown_resources;
+    out_stats->HostFailures = stats.host_failures;
+    out_stats->PressureFrames = stats.pressure_frames;
+    out_stats->DemotedBytes = stats.demoted_bytes;
+    out_stats->AppliedRenderTarget =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kRenderTarget)];
+    out_stats->AppliedDepthStencil =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kDepthStencil)];
+    out_stats->AppliedFrameConstant =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kFrameConstant)];
+    out_stats->AppliedStreaming =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kStreaming)];
+    out_stats->AppliedOther =
+        stats.applied_by_class[static_cast<size_t>(
+            blackwall::gpu::ResidencyResourceClass::kOther)];
+#endif
+    return 0;
+}
+
+int32_t D3D12XboxResetResidencyPriorityStats(void) {
+#if defined(_WIN32)
+    auto& state = SharedResidencyPolicyState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.policy.ResetStats();
+#endif
     return 0;
 }
 
@@ -28362,6 +28907,7 @@ int32_t D3D12XboxCreateBindlessRootSignature(
 #endif
 
     entry->bindless = true;
+    entry->uses_descriptor_table = plan.NumTables > 0u;
     entry->table_indirection_param_idx = metadata_param_idx;
     entry->remap = remaps;
     entry->bindings.resize(remaps.size());
@@ -28874,6 +29420,7 @@ int32_t D3D12XboxGetBindlessRootSignatureObject(uint64_t device_handle,
     rs.native->AddRef();
     proxy->pc_obj = rs.native;
     proxy->kind = "RootSignature";
+    proxy->root_sig_uses_table = rs.uses_descriptor_table;
     proxy->bindless_device_handle = device_handle;
     proxy->bindless_root_sig_handle = root_sig_handle;
     *out_root_signature = proxy;
@@ -30148,7 +30695,17 @@ int32_t D3D12XboxCreateComputePipelineState(
     entry->is_compute = true;
     entry->root_sig_handle = desc->RootSignatureHandle;
     entry->pso_key = pso_key;
+    // Issue #746: the digest the pipeline book names this compute state by is
+    // computed before the cache lookup, so a handle served from the PSO cache
+    // carries the same digest as the one that built the state and a dispatch
+    // through either records the drawn hot set.
+    const uint64_t library_digest =
+        CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull), rs_it->second->blob_digest);
+    entry->state_digest = library_digest;
     entry->uses_spill_arena = cs_tr.uses_spill_arena;
+    // Issue #575: the compute shape recorded beside a contained driver fault.
+    const uint32_t compute_shape =
+        ComputeShapeFrom(cs_tr.uses_spill_arena, rs_it->second->uses_descriptor_table);
     // Issue #96: the arena of a spill-using device is made when the state that
     // reads it is made, so the buffer a dispatch writes is never created in the
     // middle of a submission.
@@ -30185,9 +30742,6 @@ int32_t D3D12XboxCreateComputePipelineState(
         // C3: the attached library is asked first, and what it does not hold is
         // compiled and stored. The name follows the translated module and the
         // serialized root signature only, so it is the same in a later run.
-        const uint64_t library_digest =
-            CacheFold(CacheFold(cs_tr.translated_hash, 0xC0DE0001ull),
-                      rs_it->second->blob_digest);
         const std::wstring library_name = PipelineLibraryName(library_digest);
         if (dev.active_library && dev.active_library->native) {
             ID3D12PipelineState* from_library = nullptr;
@@ -30213,7 +30767,8 @@ int32_t D3D12XboxCreateComputePipelineState(
         }
         if (!entry->native) {
             HRESULT hr = GuardedCreateComputePipeline(
-                native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
+                native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
+                compute_shape, &dev.pso_refused);
             // i311: the refusal the console pairing's under-bind gets is answered
             // with one retry under the runtime-coverage twin. A state the twin
             // built is flagged and kept out of the library and the disk blob
@@ -30229,7 +30784,8 @@ int32_t D3D12XboxCreateComputePipelineState(
                 pso_desc.CachedPSO.pCachedBlob = nullptr;
                 pso_desc.CachedPSO.CachedBlobSizeInBytes = 0;
                 hr = GuardedCreateComputePipeline(
-                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash);
+                    native_dev, pso_desc, &entry->native, library_digest, cs_tr.translated_hash,
+                    compute_shape, &dev.pso_refused);
                 twin_built = SUCCEEDED(hr) && entry->native != nullptr;
             }
             if (FAILED(hr) || !entry->native) {
@@ -30245,6 +30801,11 @@ int32_t D3D12XboxCreateComputePipelineState(
                 PersistPsoBlob(dev, native_dev, library_digest, entry->native);
             }
         }
+        // Issue #746: the built state is recorded in the run's pipeline book,
+        // with the console compute shader blob it was built from. The digest
+        // the book names it by is the state_digest set above for both paths.
+        RecordComputePipelineInBook(ShimPipelineBookDirectory(), library_digest, cs_in, cs_tr,
+                                    rs_it->second->lift_contract_digest);
         entry->native->AddRef();
         dev.pso_cache[pso_key] = entry->native;
         dev.pso_cache_key_of_digest[library_digest] = pso_key;
@@ -30322,6 +30883,20 @@ int32_t D3D12XboxDispatchCompute(
     if (pre_submit_reason != S_OK) {
         MarkRemovedWithDevice(native_dev, &dev.tdr, static_cast<int32_t>(pre_submit_reason));
         return static_cast<int32_t>(pre_submit_reason);
+    }
+
+    // Issue #746: a dispatch bind is the compute state's use, so the state's
+    // digest joins the drawn hot set once the dispatch has passed validation.
+    // The digest the book names the state by is its manifest pipeline key too
+    // (issue #852), so the line carries the same value in both columns. The
+    // device lock is already held, so the hot set takes its lock-free record
+    // directly and the residency tracker keeps its own lock.
+    if (pso_it->second->state_digest != 0) {
+        if (!ShimDrawnHotsetDirectory().empty()) {
+            ShimDrawnHotset().RecordComputeDispatch(pso_it->second->state_digest,
+                                                    pso_it->second->state_digest);
+        }
+        dev.pso_residency.MarkDrawn(pso_it->second->state_digest);
     }
 
     // Issue #96: the arena is made before this dispatch records anything, so a

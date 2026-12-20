@@ -47,6 +47,18 @@ extern "C" {
 
 // E_FAIL, spelled out so this header needs no Windows SDK.
 #define BW_PSO_SEH_E_FAIL ((long)0x80004005L)
+// Issue #575: the named refusal a contained compute compile answers with.
+// SEVERITY_ERROR | FACILITY_ITF | 0x0575, the issue number, beside E_FAIL. A
+// driver that refuses a state answers E_FAIL; this names the compiler fault the
+// guard contained so a caller can tell the two refusals apart.
+#define BW_PSO_SEH_E_COMPILE_FAULT ((long)0x80040575L)
+
+// Issue #575: the compute pipeline shapes the guard records beside a fault.
+// The bits combine, so a lifted compute program that reads a descriptor table
+// and spills registers carries both.
+#define BW_PSO_COMPUTE_SHAPE_PLAIN 0u
+#define BW_PSO_COMPUTE_SHAPE_SPILL_ARENA 1u
+#define BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE 2u
 
 // The characters kept of a faulting module's file name, and of the label the
 // caller gives the call. A longer name is truncated, so no record allocates.
@@ -73,6 +85,10 @@ typedef struct BwPsoCompileFault {
     // the driver was compiling, as the caller named them.
     uint64_t state_digest;
     uint64_t shader_hash;
+    // Issue #575: the compute pipeline shape the compile was building, one of
+    // the BW_PSO_COMPUTE_SHAPE_* values (or the OR of both bits), and zero for
+    // a graphics compile or a call that named no shape.
+    uint32_t compute_shape;
     char what[BW_PSO_SEH_WHAT_CHARS];
     char module[BW_PSO_SEH_MODULE_CHARS];
 } BwPsoCompileFault;
@@ -111,6 +127,22 @@ BwPsoGuardPolicy BW_PSO_SEH_CALL BwPsoGuardPolicyFromValue(const char* value);
 long BW_PSO_SEH_CALL BwPsoGuardedCompile(BwPsoCompileBody body, void* context, const char* what,
                                          uint64_t state_digest, uint64_t shader_hash,
                                          BwPsoCompileFault* out_fault);
+
+// Issue #575: the guarded compile of a compute pipeline state, with its shape
+// and the containment policy. `contain` zero keeps the call BwPsoGuardedCompile
+// is: a fault is recorded with its shape and answered E_FAIL. When `contain` is
+// non-zero a caught fault is recorded with its shape, its module, RVA and the
+// state and shader digests, and answered with the named refusal
+// BW_PSO_SEH_E_COMPILE_FAULT instead of E_FAIL. Only an access-violation class
+// code is caught, exactly as above.
+long BW_PSO_SEH_CALL BwPsoGuardedComputeCompile(BwPsoCompileBody body, void* context,
+                                                const char* what, uint64_t state_digest,
+                                                uint64_t shader_hash, uint32_t compute_shape,
+                                                int32_t contain, BwPsoCompileFault* out_fault);
+
+// Issue #575: the name of a compute shape bit set, for the diagnostic line and
+// the refusal record. Pure and allocation-free.
+const char* BW_PSO_SEH_CALL BwPsoComputeShapeName(uint32_t compute_shape);
 
 // How many faults the guard has caught in this process, and the record of the
 // `index`-th of them (0 is the oldest still held).

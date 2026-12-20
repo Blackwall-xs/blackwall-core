@@ -275,6 +275,76 @@ bool PipelineFaultedListArmedFromValue(const char* value) {
     return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
+// ---------------------------------------------------------------------------
+// Issue #575: compute compile fault containment
+// ---------------------------------------------------------------------------
+
+bool ComputeFaultContainmentFromValue(const char* value) {
+    return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+PsoRefusalRecord MakePsoRefusalRecord(uint64_t key, const BwPsoCompileFault& fault) {
+    PsoRefusalRecord record;
+    record.key = key;
+    record.state_digest = fault.state_digest;
+    record.shader_hash = fault.shader_hash;
+    record.fault_address = fault.fault_address;
+    record.module_base = fault.module_base;
+    record.module_rva = fault.module_rva;
+    record.fault_code = fault.code;
+    record.compute_shape = fault.compute_shape;
+    std::memcpy(record.what, fault.what, sizeof(record.what));
+    record.what[sizeof(record.what) - 1] = '\0';
+    std::memcpy(record.module, fault.module, sizeof(record.module));
+    record.module[sizeof(record.module) - 1] = '\0';
+    return record;
+}
+
+PsoRefusalTable::PsoRefusalTable(uint32_t cap) : cap_(cap == 0 ? kDefaultPsoRefusalCap : cap) {}
+
+bool PsoRefusalTable::Record(uint64_t key, const PsoRefusalRecord& record) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const PsoRefusalRecord& existing : entries_) {
+        if (existing.key == key) return false;
+    }
+    if (entries_.size() >= cap_) {
+        entries_.erase(entries_.begin());
+        ++stats_.evicted;
+    }
+    PsoRefusalRecord stored = record;
+    stored.key = key;
+    entries_.push_back(stored);
+    ++stats_.recorded;
+    return true;
+}
+
+bool PsoRefusalTable::Find(uint64_t key, PsoRefusalRecord* out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const PsoRefusalRecord& existing : entries_) {
+        if (existing.key != key) continue;
+        ++stats_.hits;
+        if (out != nullptr) *out = existing;
+        return true;
+    }
+    return false;
+}
+
+uint32_t PsoRefusalTable::size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<uint32_t>(entries_.size());
+}
+
+PsoRefusalTableStats PsoRefusalTable::Stats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void PsoRefusalTable::Reset() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    entries_.clear();
+    stats_ = PsoRefusalTableStats{};
+}
+
 // Issue #838: a failed compile is a pipeline fault unless the compile's own
 // device-lost query says the device is gone. A successful compile never asks
 // the query, so the clean path does no device work and keeps its old answer.
@@ -1334,8 +1404,15 @@ bool AppendPipelineBook(const std::string& path, const PipelineBookEntry& entry)
         << ",\"rtv\":" << entry.rtv_format
         << ",\"samples\":" << entry.sample_count
         << ",\"vs_blob\":\"" << entry.vs_blob << "\""
-        << ",\"ps_blob\":\"" << entry.ps_blob << "\""
-        << "}\n";
+        << ",\"ps_blob\":\"" << entry.ps_blob << "\"";
+    // Issue #746: the compute shader slot is additive and written only when
+    // the record carries one, so a graphics line is byte for byte the line an
+    // older reader already reads.
+    if (entry.cs_digest != 0 || !entry.cs_blob.empty()) {
+        out << ",\"cs\":\"" << HexKey(entry.cs_digest) << "\""
+            << ",\"cs_blob\":\"" << entry.cs_blob << "\"";
+    }
+    out << "}\n";
     return out.good();
 }
 
@@ -1359,10 +1436,55 @@ std::vector<PipelineBookEntry> ReadPipelineBook(const std::string& path) {
         if (JsonUint(line, "samples", samples)) entry.sample_count = static_cast<uint32_t>(samples);
         JsonField(line, "vs_blob", entry.vs_blob);
         JsonField(line, "ps_blob", entry.ps_blob);
+        JsonHex(line, "cs", entry.cs_digest);
+        JsonField(line, "cs_blob", entry.cs_blob);
         if (entry.kind.empty()) entry.kind = "graphics";
         entries.push_back(std::move(entry));
     }
     return entries;
+}
+
+bool RecordComputePipelineBookEntry(const std::string& book_directory, uint64_t digest,
+                                    const std::vector<uint8_t>& console_shader,
+                                    uint64_t shader_digest, uint64_t shader_bytes,
+                                    uint64_t root_signature_digest) {
+    if (book_directory.empty() || digest == 0 || console_shader.empty() || shader_digest == 0) {
+        return false;
+    }
+    // One entry per distinct compute state and book directory in this process.
+    // The device lock the shim records under and this lock keep two creations
+    // of the same state from appending it twice.
+    static std::mutex record_mutex;
+    static std::set<std::string> recorded;
+    std::lock_guard<std::mutex> lock(record_mutex);
+    const std::string record_key = book_directory + "\n" + HexKey(digest);
+    if (recorded.find(record_key) != recorded.end()) return false;
+    std::error_code ec;
+    std::filesystem::create_directories(book_directory, ec);
+    if (!std::filesystem::is_directory(book_directory, ec)) return false;
+    PipelineBookEntry entry;
+    entry.key = digest;
+    entry.kind = "compute";
+    entry.cs_digest = shader_digest;
+    entry.root_signature_digest = root_signature_digest;
+    entry.shader_bytes = shader_bytes;
+    entry.sample_count = 1;
+    entry.cs_blob = PipelineBookShaderBlobName(entry.cs_digest);
+    const std::filesystem::path blob_path = std::filesystem::path(book_directory) / entry.cs_blob;
+    if (!std::filesystem::exists(blob_path, ec)) {
+        std::ofstream out(blob_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(reinterpret_cast<const char*>(console_shader.data()),
+                  static_cast<std::streamsize>(console_shader.size()));
+        if (!out.good()) return false;
+    }
+    if (!AppendPipelineBook(
+            (std::filesystem::path(book_directory) / std::string(kPipelineBookFileName)).string(),
+            entry)) {
+        return false;
+    }
+    recorded.insert(record_key);
+    return true;
 }
 
 std::vector<PipelineBookEntry> WarmupShard(const std::vector<PipelineBookEntry>& entries,
@@ -1473,7 +1595,7 @@ PipelinePreloadPlan PlanPipelinePreload(const std::vector<PipelineBookEntry>& bo
         }
         // A lift record with no recorded shader blob is nothing this preload
         // can translate; it loads on demand like any other unrecorded state.
-        if (entry.vs_blob.empty() && entry.ps_blob.empty()) {
+        if (entry.vs_blob.empty() && entry.ps_blob.empty() && entry.cs_blob.empty()) {
             ++plan.stats.refused;
             continue;
         }

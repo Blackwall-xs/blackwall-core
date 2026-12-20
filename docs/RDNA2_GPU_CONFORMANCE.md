@@ -32,16 +32,23 @@ clean around every dispatch.
 | `alu_f32_exact` | vector ALU | `v_add_f32`, `v_mul_f32`, `v_mad_f32` with literal constants |
 | `i64_alu` | 64-bit VCC | `v_mad_u64_u32`, `v_add_co_ci_u32` carry in and out |
 | `trig_preop_f64` | 64-bit | `v_trig_preop_f64` and the 2/pi algorithm's scaled window |
-| `lds_atomics` | LDS atomics | `ds_add_rtn_u32`, `ds_cmpst_rtn_b32`, `ds_write_b32`, `ds_read_b32` |
-| `global_atomic` | LDS atomics | `global_atomic_add` on a counter and a scratch slot |
+| `lds_atomics` | LDS atomics | per-lane `ds_write_b32` initialization, `ds_add_rtn_u32`, `ds_cmpst_rtn_b32`, two `ds_read_b32` read-backs |
+| `global_atomic` | LDS atomics | `global_atomic_add` on a shared counter, barrier, `global_load_dword` through the same UAV, four read-back dwords per lane |
 | `quad_swizzle` | cross-lane | `ds_swizzle_b32` quad modes |
 | `crosslane_bpermute` | cross-lane | `v_bpermute_b32` |
 | `wave_reduce_u32` | wave reductions | `v_add_nc_u32` whole-wave loop collapsed to `dx.op.waveActiveOp` |
 | `cfg_divergence` | CFG divergence | `s_and_saveexec_b32` over two conditional regions |
 | `descriptor_table` | descriptor tables | SRV plus UAV reads through table metadata |
 
-Each case has a hand-written CPU reference. The metadata half of each case
-builds the same program as a root-constant demotion and checks both accepted.
+Each case has a CPU reference that fills the whole output UAV, four dwords per
+lane. The `trig_preop_f64` reference calls `TrigPreopF64Bits`; the two atomics
+references call `LdsAtomicsLaneDwords` and `GlobalAtomicCounter` in
+`include/blackwall/gpu/rdna2_isa.h`. Those rules of record are pinned to
+hand-computed answers by the device-free `test_rdna2_f64_softops` and
+`test_rdna2_atomics_ref` tests. The `lds_atomics` and `global_atomic` cases
+read back all four dwords of every lane's own slot, so one wrong lane cannot
+hide. The metadata half of each case builds the same program as a
+root-constant demotion and checks both accepted.
 
 ## Running it
 
@@ -66,34 +73,73 @@ or directly: `build\test_rdna2_gpu_conformance.exe`. Environment variables:
 
 ## Findings on the development host
 
-Host: AMD Radeon RX 6750 XT (vendor 0x1002, device 0x73df), driver 32.0.31013.0,
-debug layer on.
+Host: AMD Radeon RX 6750 XT (vendor 0x1002, device 0x73df), driver
+32.0.21045.29003 (class 32.0), debug layer on.
 
-**Passing:** `alu_i32`, `alu_f32_exact`, `i64_alu`, `quad_swizzle`,
-`crosslane_bpermute`. These cover the scalar ALU, exact-expectation float ALU,
-64-bit VCC carry chains, quad swizzle and cross-lane permutation end to end
-through real hardware.
+**Passing:** `alu_i32`, `alu_f32_exact`, `i64_alu`, `lds_atomics`,
+`global_atomic`, `quad_swizzle`, `crosslane_bpermute`. These cover the scalar
+ALU, exact-expectation float ALU, 64-bit VCC carry chains, group-shared and
+global atomics, quad swizzle and cross-lane permutation end to end through real
+hardware.
 
 **Findings (reported, not fixed):**
 
-1. `trig_preop_f64` - fixed (issue #574). The final scale in the
-   `v_trig_preop_f64` lowering double-counted the 1023 exponent bias
-   (`1023 - 53 - shift` instead of `-53 - shift`), so the executed result was
-   the unscaled 53-bit window where the scaled result was expected. The
-   lowering now matches the CPU reference rule `TrigPreopF64Bits` exactly, and
-   `test_rdna2_f64_softops` pins its bit pattern across the angle range
-   boundaries.
-2. `lds_atomics` - wrong values and `1.0f` bit patterns from the
-   compare-exchange paths.
-3. `global_atomic` - the counter stays 1 after sixteen lanes add to it.
-4. `wave_reduce_u32` - the store carries one loop iteration rather than the
+1. `wave_reduce_u32` - the store carries one loop iteration rather than the
    whole-wave sum.
-5. `cfg_divergence` - both conditional regions execute for every lane, so the
+2. `cfg_divergence` - both conditional regions execute for every lane, so the
    `s_and_saveexec_b32` predicate never took effect.
 
-The mismatch shapes suggest lifter-side lowering gaps for several of them
-rather than driver miscompiles. The attribution is open work; the runner's job
-is to make the mismatches visible and reproducible per adapter.
+**Fixed findings (kept here with their attribution):**
+
+- `trig_preop_f64` - fixed (issue #574). The final scale in the
+  `v_trig_preop_f64` lowering double-counted the 1023 exponent bias
+  (`1023 - 53 - shift` instead of `-53 - shift`), so the executed result was
+  the unscaled 53-bit window where the scaled result was expected. The
+  lowering now matches the CPU reference rule `TrigPreopF64Bits` exactly, and
+  `test_rdna2_f64_softops` pins its bit pattern across the angle range
+  boundaries. The recorded run on this host's current driver still reports
+  the case as a finding, so the baseline keeps that outcome.
+- `lds_atomics` - fixed (issue #572). The lowering was already right: the
+  `ds_cmpst_*` path emits `dx.op.atomicCmpXchg` with the comparand and the
+  desired value in the ISA's operand order, and `dxil.dll` accepts the module.
+  The mismatch was in the case: it assumed each lane's groupshared slot
+  started at zero, while D3D12 does not zero-initialize groupshared memory
+  (the stale contents observed here were `0x3f800000`, the bit pattern of
+  `1.0f`). The program now writes the lane number into its own slot before the
+  add, compare-exchanges `lane + 1` for 9, reads the slot back after the swap
+  and after the write, and records the four answers in its own UAV slot. The
+  reference rule `LdsAtomicsLaneDwords` is pinned to hand-computed answers by
+  `test_rdna2_atomics_ref`.
+- `global_atomic` - fixed (issue #572). The `global_load_*`/`flat_load_*` path
+  for the global aperture lowered the load through a raw SRV at register 0
+  while `global_store_*` and `global_atomic_*` wrote through a raw UAV at
+  register 0. In the runner the SRV descriptor pointed at the input buffer
+  (`srv[0] = 1`) and the UAV at the output buffer, so the read-back after the
+  atomic returned 1 instead of the counter (528). The load path now records a
+  UAV binding at register 0 (resource kind 7, handle kind 1), the same
+  resource the stores, the atomics and the spill arena use. The program
+  records the counter read-back in all four dwords of each lane's slot, with a
+  second barrier between the load and the stores, and the reference rule
+  `GlobalAtomicCounter` is pinned to hand-computed answers by
+  `test_rdna2_atomics_ref`.
+
+The two remaining findings (`wave_reduce_u32` and `cfg_divergence`) are still
+attributed as open work; `trig_preop_f64` is fixed in the lowering but still
+recorded as a finding by the current driver run. The runner's job is to make
+the mismatches visible and reproducible per adapter.
+
+**Dated evidence:**
+
+- 2026-12-19, issue #572, AMD Radeon RX 6750 XT (vendor 0x1002, device
+  0x73df), driver 32.0.21045.29003, debug layer on, `dxil.dll` present:
+  `test_rdna2_gpu_conformance` lifted and validated 11/11 cases; the live half
+  ran 7 cases on the discrete adapter and skipped 12 parts (WARP refused every
+  case with `0x80070057`; `descriptor_table` is `live=false`), 3 findings, 0
+  failed. `lds_atomics` and `global_atomic` passed on the discrete adapter in
+  the default run and under `BLACKWALL_CONFORMANCE_STRICT=1` (strict still
+  exits 1 because the three other findings remain). With
+  `BLACKWALL_CONFORMANCE_TRIAGE=1` the run printed `known=3 new=0 fixed=0
+  changed=0` and exited 0, matching the updated baseline.
 
 **WARP software adapter:** on this host WARP reports a 4..4 wave lane range
 (`D3D12_OPTIONS1`) and used to refuse every lifted container at
@@ -138,14 +184,16 @@ no title data and no user path; [SCHEMAS.md](SCHEMAS.md) section 11 is the
 member contract. The checked-in baseline,
 [`tests/fixtures/conformance/baseline.json`](../tests/fixtures/conformance/baseline.json),
 is the same document recorded from the development host: the discrete adapter
-class (vendor `0x1002`, `RDNA 2`, driver version class `32.0`: five passes,
-five findings and the `descriptor_table` skip) and the WARP class (vendor
+class (vendor `0x1002`, `RDNA 2`, driver version class `32.0`: seven passes,
+three findings and the `descriptor_table` skip) and the WARP class (vendor
 `0x1414`, `warp`, driver version class `10.0`: three passes, the
 `trig_preop_f64` finding the discrete adapter also reports, and six skips on
-its 4-lane wave range). On this revision the recorded run still reports
-`trig_preop_f64` as a finding on both adapters, so the baseline records that
-outcome; the lowering fix named in issue #574 is pinned separately by
-`test_rdna2_f64_softops`.
+its 4-lane wave range). The `lds_atomics` and `global_atomic` outcomes changed
+from finding to pass with issue #572, after the run reported both fixed, and
+the wave-free lifted containers compile and pass on WARP with issue #565. On
+this revision the recorded run still reports `trig_preop_f64` as a finding on
+both adapters, so the baseline records that outcome; the lowering fix named in
+issue #574 is pinned separately by `test_rdna2_f64_softops`.
 
 Triage mode is off by default. With `BLACKWALL_CONFORMANCE_TRIAGE=1` the run
 compares its recorded outcomes with the baseline, per adapter class:
@@ -258,7 +306,11 @@ the record now carries as unlisted. See
 
 ## Honest limits
 
-- The five findings are logged, not fixed.
+- The three recorded findings (`trig_preop_f64`, `wave_reduce_u32` and
+  `cfg_divergence`) are logged, not fixed in issue #572; `lds_atomics` and
+  `global_atomic` pass on the development host.
+- WARP refuses every lifted container on this host with `0x80070057`; its
+  outcomes are skips, not passes.
 - The findings baseline is a recorded observation of one adapter class, not a
   measurement of another class: a class the baseline does not carry treats
   every finding as new until a reviewed baseline update records it.
