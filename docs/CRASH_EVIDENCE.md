@@ -312,3 +312,65 @@ contributor attaches it by hand after reading the manifest.
 `unittest`) covers the newest three runs, the manifest members and caps,
 truncation, a residual refusal, the opt-in dump default and the bundle total
 cap.
+
+## The WER LocalDumps companion script (issue #862)
+
+[`tools/wer_localdumps.ps1`](../tools/wer_localdumps.ps1) is the companion
+script for a Windows Error Reporting dump of `blackwall.exe`. The terminating
+guest fault's in-process report does not always reach disk, and the WER record
+the Event Log keeps names only the exception code and address. WER LocalDumps
+makes WER itself write a full user-mode dump next to that record, whatever
+killed the process.
+
+The script writes the per-app key
+`HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\blackwall.exe`,
+which lives under HKLM, so the enable and disable modes need an elevated
+PowerShell and the script refuses to continue without one. The runner's own
+self-minidump (`BLACKWALL_MINIDUMP_DIR`, default
+`%LOCALAPPDATA%\Blackwall\minidumps`) stays the registry-free path that works
+without elevation. `-Check` only reads the key and returns before the
+elevation check, so it runs unelevated and changes nothing.
+
+```
+tools/wer_localdumps.ps1            # enable
+tools/wer_localdumps.ps1 -Disable   # remove the per-app key
+tools/wer_localdumps.ps1 -Check     # show the current state, change nothing
+```
+
+| Mode | Command | Effect |
+| :--- | :--- | :--- |
+| Enable (default) | `tools/wer_localdumps.ps1` | Creates the per-app key with the dump settings below and creates the dump folder. |
+| Disable | `tools/wer_localdumps.ps1 -Disable` | Removes the per-app key. |
+| Check | `tools/wer_localdumps.ps1 -Check` | Prints the current state and changes nothing. |
+
+A dump lands in `DumpFolder` as `blackwall.exe.<pid>.dmp`. The default
+`DumpFolder` is `%LOCALAPPDATA%\CrashDumps`; the `-DumpFolder DIR` parameter
+names another directory and the script creates it. The script sets `DumpType`
+to `2` (the full user-mode dump, with the guest image and the driver modules
+the stack resolves against the PDBs) and `DumpCount` to `5`.
+
+**Privacy.** The script never uploads anything: it writes only the registry
+key and the dump folder on the local disk. A dump joins a support bundle only
+as the opt-in dump of the support bundle contract above, included only when
+the contributor asks for it with `--include-dump`.
+
+**Handing a WER dump and a diagnose report to the support bundle tool.**
+`python tools/support_bundle.py RUNS_DIR --out BUNDLE_DIR [--include-dump]`
+searches each run folder and its `dumps` subfolder for its sources.
+
+1. Run `blackwall diagnose <package_dir> --out RUN_DIR` for the failing run.
+   The command writes `diagnose.json`, `diagnose.md` and `boot-report.json`
+   into `RUN_DIR`; the assembler accepts any of `diagnose.txt`, `diagnose.md`
+   or `diagnose.json` as the run's diagnose report and stores it as the
+   `diagnose.txt` bundle member.
+2. Copy the WER dump `blackwall.exe.<pid>.dmp` into the run folder or its
+   `dumps` subfolder under a name the assembler looks for: `minidump.dmp`, or
+   a `blackwall-minidump-*.dmp` name (the newest match is taken). The
+   assembler looks only for those two patterns, not for
+   `blackwall.exe.<pid>.dmp`, so the copy is what puts the WER dump in the
+   bundle.
+3. Run `python tools/support_bundle.py RUNS_DIR --out BUNDLE_DIR --include-dump`.
+   Without `--include-dump` the dump is excluded by default and the bundle names
+   no `.dmp` file. The diagnose report is redacted and residual-scanned like
+   every text member; the dump is copied byte for byte and is not redacted.
+   The assembler never uploads the bundle.

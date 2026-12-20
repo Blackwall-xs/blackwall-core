@@ -2262,5 +2262,40 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
         )
 
 
+class TestWerLocalDumpsRunbook(unittest.TestCase):
+    """Issue #862: docs/CRASH_EVIDENCE.md documents tools/wer_localdumps.ps1 and its three modes."""
+
+    DOC = os.path.join(REPO_ROOT, "docs", "CRASH_EVIDENCE.md")
+    SCRIPT = os.path.join(REPO_ROOT, "tools", "wer_localdumps.ps1")
+
+    @staticmethod
+    def _read(path):
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def _header_usage(self):
+        usage = []
+        for line in self._read(self.SCRIPT).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") and "tools/wer_localdumps.ps1" in stripped:
+                usage.append(re.sub(r"\s+", " ", stripped.lstrip("#").strip()))
+        return usage
+
+    def test_runbook_names_the_script_path(self):
+        text = self._read(self.DOC)
+        self.assertIn("tools/wer_localdumps.ps1", text)
+
+    def test_runbook_carries_the_enable_disable_and_check_modes(self):
+        text = self._read(self.DOC)
+        doc = re.sub(r"\s+", " ", text)
+        usage = self._header_usage()
+        self.assertEqual(len(usage), 3, usage)
+        self.assertIn("tools/wer_localdumps.ps1 # enable", usage)
+        for line in usage:
+            self.assertIn(line, doc)
+        self.assertIn("-Disable", text)
+        self.assertIn("-Check", text)
+
+
 if __name__ == "__main__":
     unittest.main()
