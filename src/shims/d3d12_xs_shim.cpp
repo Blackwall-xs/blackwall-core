@@ -15943,8 +15943,10 @@ std::array<ComVtableFn, 150> BuildCmdListVtable() {
     vtbl[16] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 16, CmdListCopyTextureRegion);
     // Slot 83 (+0x298) is CopyTextureRegionX: the argument list of slot 16
     // plus copy flags (0 at every observed call). Titles upload textures
-    // with it.
-    vtbl[83] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 83, CmdListCopyTextureRegion);
+    // with it. It shares slot 16's guarded wrapper so both slots keep the
+    // one handler address they carried before issue #936 and share its
+    // contained-exception counter.
+    vtbl[83] = vtbl[16];
     vtbl[17] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_GRAPHICS_COMMAND_LIST, 17, CmdListCopyResource);
     // The console's list carries the host's own order a fixed distance on, so
     // CopyTiles, six slots past CopyResource, sits at 18.
@@ -26912,7 +26914,11 @@ std::array<ComVtableFn, 136> BuildXboxDeviceProxyVtable() {
     vtbl[53] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 53, ProxyCreateCommittedResource1);
     vtbl[61] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 61, ProxyCreateSamplerX);
     vtbl[62] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 62, ProxyGetRaytracingAccelerationStructurePrebuildInfo);
-    vtbl[67] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 67, ProxyGetResourceAllocationInfo2);
+    // Slot 67 is the derived map's position for the handler slot 108 (+0x360)
+    // already carries, so it shares slot 108's guarded wrapper: the two
+    // entries keep the one handler address they had before issue #936 and
+    // share its contained-exception counter.
+    vtbl[67] = vtbl[108];
     vtbl[70] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 70, ProxyCreateSrvAtAddressX);
     vtbl[71] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 71, ProxyCreatePlacedResource1);
     vtbl[72] = BW_GUARD_PROXY_SLOT(ComVtableFn, D3D12XBOX_PROXY_VTABLE_DEVICE, 72, ProxyCreatePlacedResource2);
