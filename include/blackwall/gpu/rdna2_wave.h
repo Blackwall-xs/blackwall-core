@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/rdna2_bdd.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
 
@@ -37,6 +38,39 @@ namespace blackwall::rdna2 {
 //     a loop whose body touches neither the group's shared block nor another
 //     lane's copy of a value orders nothing with a barrier, so emulating a
 //     64-lane program on 32-lane host waves needs none inside it.
+
+// Issue #945: which order the mask structurisation hands its term variables out
+// in.  The reduced table orders by variable number ascending, so the term with
+// the lowest number sits at the root.
+enum class MaskTermOrder : uint8_t {
+    // The historical order: term 0 is variable 0, so the oldest term sits at the
+    // root and every later narrowing copies the reach expression under each
+    // term built before it.  This is what an unswitched walk still does.
+    kOldestAtRoot = 0,
+    // The newest term takes the lowest number, so it sits at the root and each
+    // narrowing adds one node above the mask it narrows.
+    kNewestAtRoot = 1,
+};
+
+// Issue #945: the caps the lift path's bounded newest-at-root build runs under.
+// They are generous enough for the programs the tree lifts and exist to stop a
+// pathological mask from growing without a bound; a build that reaches one is
+// re-run in the historical order.
+inline constexpr size_t kMaskBddNodeCap = 4096;
+inline constexpr size_t kMaskBddApplyStepCap = 200000;
+inline constexpr size_t kMaskBddCacheEntryCap = 32768;
+
+// Issue #945: how one mask structurisation runs.  The defaults are the walk the
+// tree ran before the bounded build existed: the historical term order, no cap
+// and no fallback.
+struct MaskStructurisationOptions {
+    MaskTermOrder term_order = MaskTermOrder::kOldestAtRoot;
+    BddLimits limits = {};
+    // Re-run the walk in the historical order with no caps when the bounded
+    // build overflows.  With it off an overflow is an error rather than a
+    // proof: a walk that stopped at a cap never answers a branch false.
+    bool fallback_on_overflow = false;
+};
 
 // What the mask structurisation proved about a block's incoming execution mask.
 enum class MaskState : uint8_t {
@@ -77,6 +111,10 @@ struct MaskStructurisation {
     // nodes the largest of them needs: the compact size of the program's masks.
     size_t mask_functions = 0;
     size_t bdd_nodes = 0;
+    // Issue #945: how many times the newest-at-root build hit one of its caps
+    // and was re-run in the historical order.  Zero when the build stayed inside
+    // its caps and for the historical order itself.
+    size_t fallbacks = 0;
 
     // The proof for the branch ending `block`, or nullptr when the table proved
     // nothing about it.
@@ -98,8 +136,16 @@ struct MaskStructurisation {
 // the same mask.  A header whose latch disagrees is symbolic like any other
 // block.  The mask an entry block is entered with is the full wave, which is the
 // hardware's own rule.
+// Issue #945: `options` selects the term order and the caps.  With the defaults
+// the walk is the one the tree ran before: unbounded, oldest term at the root.
+// With `kNewestAtRoot`, a `BddLimits` cap and `fallback_on_overflow`, a build
+// that reaches a cap stops, and the walk is re-run once in the historical order
+// with no caps and counted in `out.fallbacks`; a walk whose caps are reached
+// with the fallback off fails rather than returning a proof from a partial
+// table.
 Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flow,
-                        MaskStructurisation& out);
+                        MaskStructurisation& out,
+                        const MaskStructurisationOptions& options = {});
 
 // The reduction a recovered loop performs, in the order DXIL's own `kind`
 // operand numbers the first four.
