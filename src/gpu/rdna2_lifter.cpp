@@ -13604,6 +13604,51 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
         return Status::Ok();
     }
+    // Issue #565: one lift per key at a time. A caller that asks for a key
+    // whose lift is already running waits for that lift and then answers from
+    // the memory entry it stored, instead of lifting the same program beside
+    // it. The preload on two pool workers reaches this with two states that
+    // share one shader: a host whose wave range lets the lifted container
+    // compile preloads both states, and both must share the one lift.
+    std::shared_ptr<InFlightLift> mine;
+    for (;;) {
+        std::shared_ptr<InFlightLift> other;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (detached_) {
+                return Status::Error(StatusCode::InvalidArgument,
+                                     "lift cache is detached after device teardown");
+            }
+            const auto it = in_flight_.find(key.combined);
+            if (it != in_flight_.end()) {
+                other = it->second;
+            } else {
+                mine = std::make_shared<InFlightLift>();
+                in_flight_.emplace(key.combined, mine);
+            }
+        }
+        if (!other) break;
+        {
+            std::unique_lock<std::mutex> wait_lock(other->mutex);
+            other->cv.wait(wait_lock, [&other]() { return other->done; });
+        }
+        // The lift this caller waited on finished: answer from the cache when
+        // it stored an entry, or try again (the other lift failed, or a
+        // teardown won and the loop's detached check answers it).
+        if (Lookup(key, out_dxbc)) {
+            if (report != nullptr) *report = ReportFromLiftedModule(out_dxbc);
+            return Status::Ok();
+        }
+    }
+    // The leader wakes its waiters when it leaves, on every path.
+    struct FinishInFlightOnExit {
+        LiftCache* cache;
+        uint64_t combined_key;
+        std::shared_ptr<InFlightLift> mine;
+        ~FinishInFlightOnExit() {
+            if (mine) cache->FinishInFlightLift(combined_key, mine);
+        }
+    } finish_guard{this, key.combined, mine};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         ++stats_.misses;
@@ -13651,6 +13696,24 @@ Status LiftCache::Lift(const NativeProgram& program, const LiftOptions& options,
         }
     }
     return Status::Ok();
+}
+
+void LiftCache::FinishInFlightLift(uint64_t combined_key,
+                                   const std::shared_ptr<InFlightLift>& mine) {
+    std::shared_ptr<InFlightLift> done;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = in_flight_.find(combined_key);
+        if (it != in_flight_.end() && it->second == mine) {
+            done = it->second;
+            in_flight_.erase(it);
+        }
+    }
+    if (done) {
+        std::lock_guard<std::mutex> lock(done->mutex);
+        done->done = true;
+        done->cv.notify_all();
+    }
 }
 
 uint32_t LiftCache::WarmUpFromDisk() {

@@ -4,8 +4,10 @@
 #pragma once
 
 #include <array>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -824,6 +826,13 @@ public:
     // inspected.
     uint64_t RetireStaleDiskEntries();
 
+    // Issue #565: single flight per lift key.  A caller that asks for a key
+    // whose lift is already running waits for that lift and then answers from
+    // the memory entry it stored, instead of lifting the same program beside
+    // it.  The two-state preload on two pool workers needs this: a host whose
+    // wave range lets the lifted container compile preloads both states and
+    // they share one shader.
+
     // Point the cache at a directory.  Entries already in memory are kept, so a
     // caller can set the directory after constructing the cache.  An empty
     // directory makes the cache memory-only and stops every write.
@@ -879,9 +888,21 @@ private:
     // translator digest differs from `identity_.digest`.  Caller holds mutex_.
     uint64_t SweepStaleDiskEntriesLocked();
 
+    // One lift in flight, keyed by LiftKey::combined: waiters block on its
+    // condition variable until the leader sets `done`.
+    struct InFlightLift {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+    };
+    // Removes the in-flight entry for `combined_key` when it is still `mine`
+    // and wakes every waiter.  Safe to call after a teardown or a failed lift.
+    void FinishInFlightLift(uint64_t combined_key, const std::shared_ptr<InFlightLift>& mine);
+
     mutable std::mutex mutex_;
     std::string directory_;
     std::unordered_map<uint64_t, std::vector<uint8_t>> memory_;
+    std::unordered_map<uint64_t, std::shared_ptr<InFlightLift>> in_flight_;
     LiftCacheStats stats_;
     gpu::TranslatorIdentity identity_;
     gpu::LiftDeviceBinding device_;
