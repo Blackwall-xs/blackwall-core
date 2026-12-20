@@ -54,18 +54,69 @@ jobs:
 
   build-and-test:
     runs-on: windows-latest
+    env:
+      # Issue #920: sccache with the GitHub Actions cache backend.
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Issue #920: docs-only fast path. A pull request or main push whose
+      # change set is non-empty and entirely inside the docs and gate-test
+      # allowlist skips the compile, test and measurement steps below and
+      # still reports this job as success. workflow_dispatch, an empty diff,
+      # or any path outside the allowlist runs the full job. pull_request
+      # uses a three-dot diff against the PR base sha; push diffs the pushed
+      # range from the previous tip (github.event.before), falling back to
+      # the head first parent when the previous tip is absent.
+      - name: Classify changed files for the docs-only fast path
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              base="$BASE_SHA"
+              range="${base}...${GITHUB_SHA}"
+            else
+              base="$PUSH_BEFORE"
+              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
+              fi
+              range="${base}..${GITHUB_SHA}"
+            fi
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
+                docs_only=true
+              fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+      - name: Run sccache-cache
+        if: steps.changes.outputs.docs_only != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Configure MSVC x64 environment
+        if: steps.changes.outputs.docs_only != 'true'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
       - name: Configure CMake
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+        if: steps.changes.outputs.docs_only != 'true'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake --build build
 
       # The two label sets are complementary by the G6 label contract: cpu is
@@ -77,6 +128,7 @@ jobs:
       # the first fails; the step still fails with the first non-zero status.
       - name: Run CTest
         id: ctest
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           status=0
@@ -104,7 +156,7 @@ jobs:
       # Issue #858: opt-in flake sweep. Skipped unless a maintainer dispatches
       # the workflow with ctest_repeat_sweep=true.
       - name: Repeat the cpu label set to sweep for flakes
-        if: github.event_name == 'workflow_dispatch' && inputs.ctest_repeat_sweep
+        if: github.event_name == 'workflow_dispatch' && inputs.ctest_repeat_sweep && steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           set -e
@@ -123,7 +175,7 @@ jobs:
       # Kept even when CTest or the skip budget fails: the XML, logs and JSON
       # reports are what explain the failure.
       - name: Keep the CTest evidence
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: windows-ctest-evidence
@@ -151,6 +203,7 @@ jobs:
       # p95 budget row reports not compared with the named reason in the JSON
       # report until a tick source records GPU time; it never passes silently.
       - name: Boot the probe with the frame log armed
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         env:
           BLACKWALL_FRAME_LOG: "1"
@@ -166,6 +219,7 @@ jobs:
       # fixture records no gpu_us, so this budget is a ceiling armed for the
       # day the probe records GPU time, and the report says not compared today.
       - name: Gate the frame log against the baseline
+        if: steps.changes.outputs.docs_only != 'true'
         shell: bash
         run: |
           ./build/blackwall_frame_log_compare.exe \
@@ -180,7 +234,7 @@ jobs:
       # Kept even when the gate fails: the report names the threshold that was
       # exceeded, beside the Stage 4 bench reports.
       - name: Keep the frame-log report
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: frame-log-report
@@ -190,7 +244,12 @@ jobs:
           if-no-files-found: warn
 
       - name: Runner reports its version
+        if: steps.changes.outputs.docs_only != 'true'
         run: ./build/blackwall.exe --version
+
+      - name: Show sccache statistics
+        if: always() && steps.changes.outputs.docs_only != 'true'
+        run: sccache --show-stats
 
   # The mapping engine is the one part of the runner that has to work where the
   # exact-host-VA APIs are missing, so its tests are built and run on a
@@ -212,18 +271,69 @@ jobs:
   stage4-bench:
     name: Stage 4 bench report
     runs-on: windows-latest
+    env:
+      # Issue #920: sccache with the GitHub Actions cache backend.
+      SCCACHE_GHA_ENABLED: "true"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Issue #920: docs-only fast path. A pull request or main push whose
+      # change set is non-empty and entirely inside the docs and gate-test
+      # allowlist skips the compile, test and measurement steps below and
+      # still reports this job as success. workflow_dispatch, an empty diff,
+      # or any path outside the allowlist runs the full job. pull_request
+      # uses a three-dot diff against the PR base sha; push diffs the pushed
+      # range from the previous tip (github.event.before), falling back to
+      # the head first parent when the previous tip is absent.
+      - name: Classify changed files for the docs-only fast path
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              base="$BASE_SHA"
+              range="${base}...${GITHUB_SHA}"
+            else
+              base="$PUSH_BEFORE"
+              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
+              fi
+              range="${base}..${GITHUB_SHA}"
+            fi
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
+                docs_only=true
+              fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+
+      - name: Run sccache-cache
+        if: steps.changes.outputs.docs_only != 'true'
+        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Configure MSVC x64 environment
+        if: steps.changes.outputs.docs_only != 'true'
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
       - name: Configure CMake
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
+        if: steps.changes.outputs.docs_only != 'true'
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
 
       - name: Build the benchmark harness and the runner
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake --build build --target blackwall_bench blackwall
 
       # Issue #887: the shared windows-latest runner can produce one anomalous
@@ -241,20 +351,21 @@ jobs:
       # attempt, or the last attempt when all fail. The cold and 30 fps steps
       # run even when an earlier gate failed so every report still uploads.
       - name: Run the Stage 4 frame loop and performance regression gate (up to 3 attempts)
+        if: steps.changes.outputs.docs_only != 'true'
         run: >
           python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench.json
           --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --json stage4-bench.json"
           --gate "python tools/stage4_perf_gate.py --report stage4-bench.json"
 
       - name: Run the Stage 4 frame loop with a cold translation cache and gate (up to 3 attempts)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.changes.outputs.docs_only != 'true' }}
         run: >
           python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench-cold.json
           --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --cache-mode cold --json stage4-bench-cold.json"
           --gate "python tools/stage4_perf_gate.py --report stage4-bench-cold.json"
 
       - name: Run the Stage 4 frame loop at the 30 fps tier and gate (up to 3 attempts)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.changes.outputs.docs_only != 'true' }}
         run: >
           python tools/stage4_bench_retry.py --attempts 3 --report stage4-bench-30fps.json
           --bench "./build/blackwall_bench.exe --title blackwall-synthetic --frames 60 --budget-tier 30fps --json stage4-bench-30fps.json"
@@ -264,6 +375,7 @@ jobs:
       # (the checked-in warm-cache fixture, materialised into stage4-warm-cache)
       # and gate its hot set floor against the baseline's warm_cache block.
       - name: Materialise the synthetic warm cache book
+        if: steps.changes.outputs.docs_only != 'true'
         shell: python
         run: |
           import os, shutil
@@ -284,15 +396,21 @@ jobs:
                           os.path.join(cache, "drawn-pipelines.txt"))
 
       - name: Verify warm-cache coverage over the synthetic pipeline book
+        if: steps.changes.outputs.docs_only != 'true'
         run: ./build/blackwall.exe prepare-shaders stage4-warm-cache --verify --coverage-json warm-cache-coverage.json
 
       - name: Gate the warm-cache coverage hot set floor
+        if: steps.changes.outputs.docs_only != 'true'
         run: python tools/stage4_perf_gate.py --coverage-json warm-cache-coverage.json
+
+      - name: Show sccache statistics
+        if: always() && steps.changes.outputs.docs_only != 'true'
+        run: sccache --show-stats
 
       # Kept even when the gate fails: the report is what says which metric had
       # no reading, so losing it would leave the failure unexplained.
       - name: Keep the report
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: stage4-bench-report
@@ -300,7 +418,7 @@ jobs:
           if-no-files-found: error
 
       - name: Keep the cold cache report
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: stage4-bench-cold-report
@@ -308,7 +426,7 @@ jobs:
           if-no-files-found: error
 
       - name: Keep the 30 fps report
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: stage4-bench-30fps-report
@@ -316,7 +434,7 @@ jobs:
           if-no-files-found: error
 
       - name: Keep the warm-cache coverage report
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: stage4-warm-cache-coverage
@@ -327,31 +445,120 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Issue #920: docs-only fast path. A pull request or main push whose
+      # change set is non-empty and entirely inside the docs and gate-test
+      # allowlist skips the compile, test and measurement steps below and
+      # still reports this job as success. workflow_dispatch, an empty diff,
+      # or any path outside the allowlist runs the full job. pull_request
+      # uses a three-dot diff against the PR base sha; push diffs the pushed
+      # range from the previous tip (github.event.before), falling back to
+      # the head first parent when the previous tip is absent.
+      - name: Classify changed files for the docs-only fast path
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              base="$BASE_SHA"
+              range="${base}...${GITHUB_SHA}"
+            else
+              base="$PUSH_BEFORE"
+              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
+              fi
+              range="${base}..${GITHUB_SHA}"
+            fi
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
+                docs_only=true
+              fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
 
       - name: Configure CMake
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
       - name: Build the RDNA2 CPU host tests and the shadow slab allocator host test
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake --build build --target test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host
 
       - name: Run the RDNA2 CPU host tests
+        if: steps.changes.outputs.docs_only != 'true'
         run: ctest --test-dir build -R '^test_rdna2_(cpu|cfg|isa_coverage)_host$' --output-on-failure
 
       - name: Run the shadow slab allocator host test
+        if: steps.changes.outputs.docs_only != 'true'
         run: ./build/test_placed_shadow_slab_allocator_host
 
   xmem-mapping-linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Issue #920: docs-only fast path. A pull request or main push whose
+      # change set is non-empty and entirely inside the docs and gate-test
+      # allowlist skips the compile, test and measurement steps below and
+      # still reports this job as success. workflow_dispatch, an empty diff,
+      # or any path outside the allowlist runs the full job. pull_request
+      # uses a three-dot diff against the PR base sha; push diffs the pushed
+      # range from the previous tip (github.event.before), falling back to
+      # the head first parent when the previous tip is absent.
+      - name: Classify changed files for the docs-only fast path
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              base="$BASE_SHA"
+              range="${base}...${GITHUB_SHA}"
+            else
+              base="$PUSH_BEFORE"
+              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
+              fi
+              range="${base}..${GITHUB_SHA}"
+            fi
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
+                docs_only=true
+              fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
 
       - name: Configure CMake
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 
       - name: Build the mapping engine tests
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake --build build --target test_xmem_mapping_host
 
       - name: Run the mapping engine tests
+        if: steps.changes.outputs.docs_only != 'true'
         run: ctest --test-dir build -R test_xmem_mapping_host --output-on-failure
 
   # Issue #570: the portable Vulkan tests built standalone on a non-Windows
@@ -365,14 +572,58 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Issue #920: docs-only fast path. A pull request or main push whose
+      # change set is non-empty and entirely inside the docs and gate-test
+      # allowlist skips the compile, test and measurement steps below and
+      # still reports this job as success. workflow_dispatch, an empty diff,
+      # or any path outside the allowlist runs the full job. pull_request
+      # uses a three-dot diff against the PR base sha; push diffs the pushed
+      # range from the previous tip (github.event.before), falling back to
+      # the head first parent when the previous tip is absent.
+      - name: Classify changed files for the docs-only fast path
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              base="$BASE_SHA"
+              range="${base}...${GITHUB_SHA}"
+            else
+              base="$PUSH_BEFORE"
+              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
+              fi
+              range="${base}..${GITHUB_SHA}"
+            fi
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
+                docs_only=true
+              fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
 
       - name: Configure CMake
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON
 
       - name: Build the portable Vulkan host tests
+        if: steps.changes.outputs.docs_only != 'true'
         run: cmake --build build --target test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host
 
       - name: Run the portable Vulkan tests without a display
+        if: steps.changes.outputs.docs_only != 'true'
         env:
           DISPLAY: ""
           WAYLAND_DISPLAY: ""
@@ -380,7 +631,7 @@ jobs:
           ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose --output-junit vulkan-portable-ctest.xml | tee vulkan-portable-ctest.log
 
       - name: Keep the Vulkan portable log
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: vulkan-portable-linux-log
@@ -404,8 +655,50 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Issue #920: docs-only fast path. A pull request or main push whose
+      # change set is non-empty and entirely inside the docs and gate-test
+      # allowlist skips the compile, test and measurement steps below and
+      # still reports this job as success. workflow_dispatch, an empty diff,
+      # or any path outside the allowlist runs the full job. pull_request
+      # uses a three-dot diff against the PR base sha; push diffs the pushed
+      # range from the previous tip (github.event.before), falling back to
+      # the head first parent when the previous tip is absent.
+      - name: Classify changed files for the docs-only fast path
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          docs_only=false
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              base="$BASE_SHA"
+              range="${base}...${GITHUB_SHA}"
+            else
+              base="$PUSH_BEFORE"
+              if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+                base="$(git rev-parse --verify HEAD^1 2>/dev/null || true)"
+              fi
+              range="${base}..${GITHUB_SHA}"
+            fi
+            if [ -n "$base" ] && git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              # --no-renames lists both sides of a rename, so a move into docs/ is not docs-only.
+              changed="$(git diff --name-only --no-renames "$range")"
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -Evq '^(docs/.*|README\.md|tests/test_tools_gates\.py|tests/test_doc_notes\.py|tests/test_schema_docs\.py)$'; then
+                docs_only=true
+              fi
+            fi
+          fi
+          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
 
       - name: Configure CMake with ASan and UBSan
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           cmake -S . -B build-sanitize -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
@@ -415,6 +708,7 @@ jobs:
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
 
       - name: Build the portable host targets with ASan and UBSan
+        if: steps.changes.outputs.docs_only != 'true'
         run: |
           cmake --build build-sanitize --target \
             test_xmem_mapping_host \
@@ -428,6 +722,7 @@ jobs:
             test_placed_shadow_slab_allocator_host
 
       - name: Run the portable host targets under ASan and UBSan
+        if: steps.changes.outputs.docs_only != 'true'
         env:
           DISPLAY: ""
           WAYLAND_DISPLAY: ""
@@ -444,7 +739,7 @@ jobs:
           exit "$status"
 
       - name: Keep the sanitizer log
-        if: always()
+        if: always() && steps.changes.outputs.docs_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: linux-sanitizers-log
