@@ -35,12 +35,37 @@
 #include <vector>
 
 #include "blackwall/core/status.h"
+#include "blackwall/gpu/coherence.h"
+#include "blackwall/runtime/frame_log.h"
 
 namespace blackwall::bench {
 
 // The per-title report the gate reads. Declared here so this header does not
 // depend on the whole harness header; `benchmark.h` includes this one.
 struct TitleMeasurement;
+
+// Where a report row's numbers came from, written in the report beside its
+// cache mode so a stored report says where its numbers came from (issue #650).
+// `workload` is the harness's own synthetic frame loop; `frame_log` is a run's
+// frame log read offline by `Stage4ReportFromFrameLog`.
+inline constexpr char kReportSourceWorkload[] = "workload";
+inline constexpr char kReportSourceFrameLog[] = "frame_log";
+
+// The title id a frame-log report is filed under when the caller names none.
+inline constexpr char kFrameLogReportTitleId[] = "frame-log";
+
+// Issue #757: the optional per-frame GPU execution time a frame log carries in
+// `gpu_us`, exposed by the Stage 4 frame-log bridge as an optional measured
+// field beside the metric rows. `measured` is false for a log without gpu_us (a
+// v1 or v2 log, or a v3 log written with the capture switch off). It never
+// enters a Stage 4 metric row and never changes the frame period.
+struct Stage4GpuTime {
+    bool measured = false;
+    size_t frames = 0;
+    double mean_ms = 0.0;
+    double p95_ms = 0.0;
+    double max_ms = 0.0;
+};
 
 // The quantities Stage 4 measures for a title. The order is the order a report
 // lists them in, and the names are stable across releases because a stored
@@ -120,6 +145,10 @@ struct Stage4Verdict {
     // The generic budget tier the thresholds came from (`30fps` or `60fps`),
     // empty when the profile was selected by title id alone.
     std::string budget_tier;
+    // Issue #755: the stable id of the VRAM memory band the three cost
+    // ceilings came from (`under-4gib` to `16gib-plus`), empty when no band
+    // was selected.
+    std::string memory_band;
     // Where the profile's thresholds come from, in one sentence, so a stored
     // report says what it was judged against without the profile file.
     std::string source;
@@ -127,11 +156,22 @@ struct Stage4Verdict {
     // The measured-per-title gate: every required metric has a reading on every
     // adapter.
     bool measured_per_title = false;
-    // The targets gate as computed, and whether it counted.
+    // The targets gate as computed, and whether it counted. False when a
+    // measured metric is outside its target, when no threshold was set, or
+    // when the memory band status (issue #755) is fail.
     bool targets_met = false;
     bool targets_enforced = false;
     // What the two gates concluded, in one sentence, for the report itself.
     std::string summary;
+
+    // Issue #582: the worst adapter's memory budget measurement under the
+    // generic VRAM-band policy. False when no adapter carried a memory reading.
+    // The band, ceilings and evaluated readings are those of the first adapter
+    // that reached the highest overall status, and each per-metric status is
+    // the worst across all measured adapters; with one adapter they are that
+    // adapter's own measurement.
+    bool has_memory_budget = false;
+    gpu::MemoryBudgetMeasurement memory_budget{};
 
     bool Empty() const noexcept { return title_id.empty(); }
 };
@@ -166,6 +206,37 @@ const char* Stage4BudgetTierName(Stage4BudgetTier tier) noexcept;
 // refused id and the known tier ids. Both use StatusCode::InvalidArgument.
 Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out);
 
+// Issue #755: the generic VRAM memory band a budget tier's three cost ceilings
+// come from.
+//
+// The band is the adapter's own band, classified from the dedicated VRAM the
+// host publishes (`Stage4MemoryBandForDevice`). When the host publishes none
+// (zero) the caller may name a band with the documented band option
+// (`ParseStage4MemoryBand`); with neither, `has_band` is false and the tier's
+// three cost rows stay measured and carry no ceiling, so no band is invented.
+struct Stage4MemoryBand {
+    bool has_band = false;
+    gpu::VramBand band = gpu::VramBand::kUnder4GiB;
+};
+
+// The band `dedicated_video_memory` selects, or no band when the host
+// publishes none (zero).
+Stage4MemoryBand Stage4MemoryBandForDevice(uint64_t dedicated_video_memory) noexcept;
+
+// Reads a band id into `out`. The ids are the five stable band names
+// `under-4gib`, `4to6gib`, `6to10gib`, `10to16gib` and `16gib-plus`. A refused
+// id leaves `out` untouched and returns StatusCode::InvalidArgument naming the
+// refused text and the five known band ids.
+Status ParseStage4MemoryBand(const std::string& text, Stage4MemoryBand& out);
+
+// The band a tier's cost ceilings are selected for: the narrowest band among
+// the report's adapters that publish dedicated VRAM, else `option` when no
+// adapter publishes VRAM, else no band. Narrowest is the smallest published
+// dedicated VRAM, because a gate the smallest card passes and a larger one
+// misses has not been passed.
+Stage4MemoryBand Stage4MemoryBandForMeasurement(const TitleMeasurement& measurement,
+                                                const Stage4MemoryBand& option) noexcept;
+
 // The thresholds of one generic tier, each in its metric's own unit: frame
 // times in milliseconds, rates in frames per second, rung counts as counts.
 //
@@ -173,9 +244,9 @@ Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out);
 // (1000 / tier fps), the p95 ceiling is 1.5x the budget and the p99 ceiling is
 // 2x the budget; both fps rows have the tier fps as a floor; the ladder needs
 // at least one rung and at least zero scaled rungs, so no scaled rung and no
-// three-rung synthetic ladder is required. The memory and copy rows are not
-// part of a tier: those ceilings belong to the harness's own path, not to a
-// package's frame budget.
+// three-rung synthetic ladder is required. The memory and copy rows carry a
+// ceiling only when a memory band was selected (issue #755): the three values
+// then come from that band's memory policy, and with no band they stay zero.
 struct Stage4TierBudget {
     Stage4BudgetTier tier = Stage4BudgetTier::Fps30;
     // Stable id, `30fps` or `60fps`.
@@ -192,10 +263,26 @@ struct Stage4TierBudget {
     double ladder_rungs = 0.0;
     // Floor, in count of rungs, for the scaled rungs of the ladder.
     double ladder_scaled_rungs = 0.0;
+    // Issue #755: the memory band the three cost ceilings below came from.
+    bool has_memory_band = false;
+    gpu::VramBand memory_band = gpu::VramBand::kUnder4GiB;
+    // Ceiling, in bytes per frame, for the bytes the memory path copied: the
+    // band's tracked GPU ceiling.
+    double bytes_copied_per_frame = 0.0;
+    // Ceiling, in bytes, for the process peak working set: the band's RSS
+    // ceiling.
+    double peak_rss_bytes = 0.0;
+    // Ceiling, in bytes, for the process peak commit: the band's commit
+    // ceiling.
+    double peak_commit_bytes = 0.0;
 };
 
-// The thresholds of `tier` in every unit above.
+// The thresholds of `tier` in every unit above. The two-argument form selects
+// no memory band, so the three cost rows stay zero and unthresholded; the
+// three-argument form takes the three cost ceilings from the memory policy of
+// `band`'s VRAM band.
 Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept;
+Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier, const Stage4MemoryBand& band) noexcept;
 
 // The targets one title is measured against.
 struct Stage4Targets {
@@ -204,6 +291,11 @@ struct Stage4Targets {
     // The generic budget tier that set the thresholds, `30fps` or `60fps`, or
     // empty when the profile came from the title id alone.
     std::string budget_tier;
+    // Issue #755: the memory band the three cost ceilings were taken from, and
+    // the band an adapter that publishes no dedicated VRAM is judged at. False
+    // for a profile that selected no band.
+    bool has_memory_band = false;
+    gpu::VramBand memory_band = gpu::VramBand::kUnder4GiB;
     // Where the numbers come from: a run of this harness, an ADR, a reference
     // measurement. One sentence, and it reaches the report.
     std::string source;
@@ -232,7 +324,14 @@ Stage4Targets DefaultStage4Targets(const std::string& title_id);
 // tier wins over any title-id profile, so a title or package can select its
 // acceptance bar without the synthetic ladder. `budget_tier` carries the tier
 // id into the verdict and the report.
+//
+// Issue #755: the two-argument form selects no memory band, so the three memory
+// and copy rows are measured and carry no ceiling. The three-argument form adds
+// them with the ceilings of `band`'s memory policy, and the same band is the
+// one a host that publishes no dedicated VRAM is judged at.
 Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier);
+Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier,
+                                      const Stage4MemoryBand& band);
 
 // Judges `measurement` against `targets`, and fills the verdict.
 //
@@ -255,6 +354,39 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
 // what turns the decision into a pass or a failure.
 Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Targets& targets,
                              bool enforce_targets);
+
+// The Stage 4 report of one run, derived from its frame log alone (issue #650).
+//
+// A real run's only frame telemetry is its frame log, and the same records the
+// comparison tool reads (docs/FRAME_LOG.md). The frame periods
+// (`cpu_us + gpu_wait_us`) give the mean, p95 and p99 frame times through
+// `SummarizeFramePeriods`, the same rule the log's own session summary uses, so
+// the two cannot disagree; the report's frame-time row also carries the
+// smallest period, the nearest-rank median (`p50_ms`) and the population
+// deviation about the mean (`stddev_ms`), the same rules a harness row uses. A
+// record carries durations and no wall-clock
+// timestamp, so the log's time span is the sum of those periods: `rendered_fps`
+// is the record count over that span and `presented_fps` the records without
+// the `dropped` flag (a dropped present is a refused present) over the same
+// span. A gap in the frame ids and a dropped flag both still count their
+// record. A log with no record has nothing to divide by: every metric is then
+// unmeasured.
+//
+// The log carries no copy traffic, no process memory and no resolution ladder,
+// so `bytes_copied_per_frame`, `peak_rss_bytes`, `peak_commit_bytes` and both
+// ladder rows are left unmeasured with a reason naming the frame log, and the
+// measured-per-title gate fails on them exactly as it does on any other missing
+// reading. The adapter row is marked `source = frame_log` (the report writes it
+// beside `cache_mode`), and the report is judged against `targets` and
+// `enforce_targets` with the same verdict, writers and exit codes as a
+// synthetic run. An empty `title_id` files the report under
+// `kFrameLogReportTitleId`. Issue #757: when the log's records carry `gpu_us`,
+// the report's `gpu_time` field carries their mean, p95 and max in
+// milliseconds separately from the frame period; without `gpu_us` it stays
+// unmeasured.
+TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogSample>& samples,
+                                          const std::string& title_id,
+                                          const Stage4Targets& targets, bool enforce_targets);
 
 // Whether the verdict passes the gates that counted: the measured-per-title gate
 // always, and the targets gate only when `targets_enforced` is set.

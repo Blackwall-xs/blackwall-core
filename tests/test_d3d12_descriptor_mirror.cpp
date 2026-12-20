@@ -480,6 +480,666 @@ void ASlotInFlightIsRecycledOnlyAfterTheFencePasses() {
     SX_REQUIRE(mirror.Stats().slots_retired == 2u);
 }
 
+// Issue #647: with twins off every slot is its own twin, and a pool of one slot
+// cannot form a read/write pair so it stays untwinned too.
+void TwinsAreOffByDefault() {
+    DescriptorMirror plain(64, 8, 1);
+    SX_REQUIRE(!plain.twin_slots());
+    const DescriptorMirror::WriteTarget target = plain.BeginWrite(3);
+    SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(target.read_slot == target.host_slot);
+    SX_REQUIRE(plain.TwinOfHostSlot(target.host_slot) == target.host_slot);
+    SX_REQUIRE(plain.TwinSlot(3) == target.host_slot);
+
+    DescriptorMirror tiny(64, 1, 1, true);
+    SX_REQUIRE(!tiny.twin_slots());
+    SX_REQUIRE(tiny.TwinOfHostSlot(0) == 0u);
+}
+
+// Issue #647: writing a slot while a list holds its read view never changes the
+// read slot. The write lands in the pair's write twin at one fixed offset away,
+// the generation moves, and only a sync copies the twin into the read view.
+void TwinWritesNeverChangeTheReadSlot() {
+    DescriptorMirror mirror(1024, 32, 1, true);
+    SX_REQUIRE(mirror.twin_slots());
+    SX_REQUIRE(mirror.host_slots() == 32u);
+    // 16 pairs: read slots 0..15 and write twins 16..31 at one fixed offset.
+    SX_REQUIRE(mirror.TwinOfHostSlot(0) == 16u);
+    SX_REQUIRE(mirror.TwinOfHostSlot(15) == 31u);
+    SX_REQUIRE(mirror.TwinOfHostSlot(16) == 16u);
+    SX_REQUIRE(mirror.TwinSlot(7) == kInvalidDescriptorSlot);  // no host slot yet
+    SX_REQUIRE(mirror.SlotGeneration(7) == 0u);
+    SX_REQUIRE(!mirror.SlotStale(7));
+
+    const DescriptorMirror::WriteTarget first = mirror.BeginWrite(7);
+    SX_REQUIRE(first.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(first.read_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(first.read_slot < 16u);
+    SX_REQUIRE(first.host_slot == first.read_slot + 16u);  // the write twin
+    SX_REQUIRE(first.host_slot != first.read_slot);
+    mirror.CommitWrite(7);
+    SX_REQUIRE(mirror.HostSlot(7) == first.read_slot);  // the published read slot
+    SX_REQUIRE(mirror.TwinSlot(7) == first.host_slot);
+    SX_REQUIRE(mirror.SlotGeneration(7) == 1u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(7) == 0u);
+    SX_REQUIRE(mirror.SlotStale(7));
+
+    // A list holds the read view now. The next write answers the same twin and
+    // the read slot is the same slot it was: the write never touches it.
+    const DescriptorMirror::WriteTarget second = mirror.BeginWrite(7);
+    SX_REQUIRE(second.host_slot == first.host_slot);
+    SX_REQUIRE(second.read_slot == first.read_slot);
+    SX_REQUIRE(second.resident);
+    mirror.CommitWrite(7);
+    SX_REQUIRE(mirror.HostSlot(7) == first.read_slot);
+    SX_REQUIRE(mirror.TwinSlot(7) == first.host_slot);
+    SX_REQUIRE(mirror.SlotGeneration(7) == 2u);   // the write bumped the pair
+    SX_REQUIRE(mirror.LastSyncedGeneration(7) == 0u);  // the read view did not
+    SX_REQUIRE(mirror.Stats().writes == 2u);
+    SX_REQUIRE(mirror.Stats().host_slots_in_use == 1u);
+
+    // The sync copies the pair once and records the generation it copied; the
+    // read slot is still the same slot after it.
+    const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+    SX_REQUIRE(!pass.refused);
+    SX_REQUIRE(pass.slots.size() == 1u);
+    SX_REQUIRE(pass.slots[0].console_slot == 7u);
+    SX_REQUIRE(pass.slots[0].read_slot == first.read_slot);
+    SX_REQUIRE(pass.slots[0].twin_slot == first.host_slot);
+    SX_REQUIRE(pass.slots[0].generation == 2u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(7) == 2u);
+    SX_REQUIRE(!mirror.SlotStale(7));
+    SX_REQUIRE(mirror.HostSlot(7) == first.read_slot);
+    SX_REQUIRE(mirror.Stats().synced_slots == 1u);
+}
+
+// Issue #647: the next execute re-syncs only the slot that was written since the
+// last one, and a write that committed nothing names nothing.
+void TheNextExecuteResyncsOnlyTheChangedSlot() {
+    DescriptorMirror mirror(1024, 64, 1, true);
+    const uint32_t slots[3] = {3u, 9u, 40u};
+    for (uint32_t slot : slots) {
+        SX_REQUIRE(mirror.BeginWrite(slot).host_slot != kInvalidDescriptorSlot);
+        mirror.CommitWrite(slot);
+    }
+    const DescriptorMirrorSyncPass first = mirror.SyncBeforeExecute();
+    SX_REQUIRE(first.slots.size() == 3u);
+    SX_REQUIRE(first.drained == 3u);
+    SX_REQUIRE(first.slots[0].console_slot == 3u);
+    SX_REQUIRE(first.slots[1].console_slot == 9u);
+    SX_REQUIRE(first.slots[2].console_slot == 40u);
+    SX_REQUIRE(mirror.Stats().synced_slots == 3u);
+
+    // Write one of the three again: only that slot is in the next set.
+    const DescriptorMirror::WriteTarget again = mirror.BeginWrite(9);
+    mirror.CommitWrite(9);
+    const DescriptorMirrorSyncPass second = mirror.SyncBeforeExecute();
+    SX_REQUIRE(second.slots.size() == 1u);
+    SX_REQUIRE(second.drained == 1u);
+    SX_REQUIRE(second.slots[0].console_slot == 9u);
+    SX_REQUIRE(second.slots[0].read_slot == again.read_slot);
+    SX_REQUIRE(second.slots[0].twin_slot == again.host_slot);
+    SX_REQUIRE(second.slots[0].generation == 2u);
+    SX_REQUIRE(mirror.Stats().synced_slots == 4u);
+
+    // A commit into a slot that has no host slot is ignored and names nothing.
+    mirror.CommitWrite(999u);
+    const DescriptorMirrorSyncPass quiet = mirror.SyncBeforeExecute();
+    SX_REQUIRE(quiet.slots.empty());
+    SX_REQUIRE(quiet.drained == 0u);
+    SX_REQUIRE(mirror.Stats().synced_slots == 4u);
+}
+
+// Issue #647: destroying the source resource marks the slot stale and the next
+// sync remakes it, though nothing wrote the slot since the last sync.
+void ADestroyedResourceMarksTheSlotStaleAndTheNextSyncRemakesIt() {
+    DescriptorMirror mirror(64, 16, 1, true);
+    const uint64_t kResource = 0xABCDull;
+    const uint64_t kOther = 0x1234ull;
+    SX_REQUIRE(mirror.BeginWrite(2).host_slot != kInvalidDescriptorSlot);
+    mirror.NoteSlotKind(2, DescriptorSlotKind::UnorderedAccessFloat);
+    mirror.NoteBinding(2, kResource, DescriptorUavKind::Float);
+    mirror.CommitWrite(2);
+    const uint32_t read_slot = mirror.HostSlot(2);
+    const uint32_t twin_slot = mirror.TwinSlot(2);
+
+    const DescriptorMirrorSyncPass first = mirror.SyncBeforeExecute();
+    SX_REQUIRE(first.slots.size() == 1u);
+    SX_REQUIRE(!mirror.SlotStale(2));
+    SX_REQUIRE(mirror.SyncBeforeExecute().slots.empty());
+
+    // A destroy of a resource no slot names marks nothing, and the null token
+    // never marks anything.
+    SX_REQUIRE(mirror.MarkResourceStale(kOther) == 0u);
+    SX_REQUIRE(!mirror.SlotStale(2));
+    SX_REQUIRE(mirror.SyncBeforeExecute().slots.empty());
+    SX_REQUIRE(mirror.MarkResourceStale(kNoKeptDescriptorResource) == 0u);
+
+    // The destroy of the resource the slot names marks it stale, and the next
+    // sync carries it again on the same read slot and write twin.
+    SX_REQUIRE(mirror.MarkResourceStale(kResource) == 1u);
+    SX_REQUIRE(mirror.SlotStale(2));
+    SX_REQUIRE(mirror.Stats().stale_marks == 1u);
+    const DescriptorMirrorSyncPass remade = mirror.SyncBeforeExecute();
+    SX_REQUIRE(remade.slots.size() == 1u);
+    SX_REQUIRE(remade.slots[0].console_slot == 2u);
+    SX_REQUIRE(remade.slots[0].read_slot == read_slot);
+    SX_REQUIRE(remade.slots[0].twin_slot == twin_slot);
+    SX_REQUIRE(remade.slots[0].generation == mirror.SlotGeneration(2));
+    SX_REQUIRE(!mirror.SlotStale(2));
+    SX_REQUIRE(mirror.Stats().synced_slots == 2u);
+    SX_REQUIRE(mirror.SyncBeforeExecute().slots.empty());
+
+    // A destroy with no resource token held anywhere answers without a scan.
+    DescriptorMirror empty_mirror(64, 16, 1, true);
+    SX_REQUIRE(empty_mirror.BeginWrite(1).host_slot != kInvalidDescriptorSlot);
+    empty_mirror.CommitWrite(1);
+    SX_REQUIRE(empty_mirror.MarkResourceStale(kResource) == 0u);
+    SX_REQUIRE(empty_mirror.Stats().stale_marks == 0u);
+}
+
+// Issue #647: the pristine path emits no sync, and once a slot is synced a
+// second sync with no write in between emits nothing either.
+void ThePristinePathEmitsNoSync() {
+    DescriptorMirror mirror(256, 32, 2, true);
+    const DescriptorMirrorSyncPass fresh = mirror.SyncBeforeExecute();
+    SX_REQUIRE(!fresh.refused);
+    SX_REQUIRE(fresh.slots.empty());
+    SX_REQUIRE(fresh.drained == 0u);
+    DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.synced_slots == 0u);
+    SX_REQUIRE(stats.refused_double_sync == 0u);
+    SX_REQUIRE(stats.stale_marks == 0u);
+
+    SX_REQUIRE(mirror.BeginWrite(4).host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(4);
+    SX_REQUIRE(mirror.SyncBeforeExecute().slots.size() == 1u);
+    const DescriptorMirrorSyncPass quiet = mirror.SyncBeforeExecute();
+    SX_REQUIRE(quiet.slots.empty());
+    SX_REQUIRE(quiet.drained == 0u);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.synced_slots == 1u);
+    SX_REQUIRE(stats.marks == 1u);
+}
+
+// Issue #647: one sync runs at a time. A sync while another is in progress is
+// refused whole and counted, and the refused call does not drain the bitset.
+void ASyncIsRefusedWhileAnotherOneRuns() {
+    DescriptorMirror mirror(128, 16, 1, true);
+    SX_REQUIRE(mirror.BeginWrite(1).host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(1);
+    SX_REQUIRE(mirror.TryBeginSync());
+    const DescriptorMirrorSyncPass refused = mirror.SyncBeforeExecute();
+    SX_REQUIRE(refused.refused);
+    SX_REQUIRE(refused.slots.empty());
+    SX_REQUIRE(refused.drained == 0u);
+    SX_REQUIRE(mirror.Stats().refused_double_sync == 1u);
+    SX_REQUIRE(mirror.SlotStale(1));  // the refused call synced nothing
+    mirror.EndSync();
+    const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+    SX_REQUIRE(!pass.refused);
+    SX_REQUIRE(pass.slots.size() == 1u);
+    SX_REQUIRE(!mirror.SlotStale(1));
+    SX_REQUIRE(mirror.Stats().refused_double_sync == 1u);
+}
+
+// Issue #647: two threads writing different shards still do not block. One
+// thread writes console slots of shard 0 and the other console slots of shard 1
+// while a third syncs; both streams complete, every write lands inside its own
+// shard's pairs, and the sync is never refused.
+void TwoThreadsWritingDifferentShardsDoNotBlock() {
+    constexpr uint32_t kConsoleSlots = 4096u;
+    constexpr uint32_t kHostSlots = 32u;  // 16 pairs, two shards of 8 pairs
+    DescriptorMirror mirror(kConsoleSlots, kHostSlots, 2, true);
+
+    // Discover which console slots land in which shard from the pair they get:
+    // shard 0 owns read slots 0..7 and shard 1 owns read slots 8..15.
+    std::vector<uint32_t> shard_slots[2];
+    for (uint32_t slot = 0;
+         slot < 256u && (shard_slots[0].size() < 16u || shard_slots[1].size() < 16u); ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        const uint32_t shard = target.read_slot < 8u ? 0u : 1u;
+        if (shard_slots[shard].size() < 16u) shard_slots[shard].push_back(slot);
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(shard_slots[0].size() == 16u);
+    SX_REQUIRE(shard_slots[1].size() == 16u);
+
+    std::atomic<uint64_t> writes{0};
+    std::atomic<uint64_t> exhausted{0};
+    std::atomic<bool> wrong_half{false};
+    auto run = [&](uint32_t shard) {
+        for (uint32_t round = 0; round < 2000u; ++round) {
+            for (uint32_t slot : shard_slots[shard]) {
+                const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+                if (target.host_slot == kInvalidDescriptorSlot) {
+                    exhausted.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                const bool in_half = shard == 0u ? target.read_slot < 8u : target.read_slot >= 8u;
+                if (!in_half) wrong_half.store(true, std::memory_order_relaxed);
+                mirror.CommitWrite(slot);
+                writes.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+    std::atomic<bool> done{false};
+    std::atomic<bool> syncer_ran{false};
+    std::atomic<uint64_t> sync_calls{0};
+    std::atomic<uint64_t> sync_refused{0};
+    std::thread syncer([&]() {
+        while (!done.load(std::memory_order_acquire)) {
+            const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+            if (pass.refused) sync_refused.fetch_add(1, std::memory_order_relaxed);
+            sync_calls.fetch_add(1, std::memory_order_relaxed);
+            syncer_ran.store(true, std::memory_order_release);
+        }
+    });
+    // Let the syncer complete one pass before the writers start, so the count
+    // of sync calls is never zero by scheduling accident.
+    while (!syncer_ran.load(std::memory_order_acquire)) std::this_thread::yield();
+    std::thread first(run, 0u);
+    std::thread second(run, 1u);
+    first.join();
+    second.join();
+    done.store(true, std::memory_order_release);
+    syncer.join();
+
+    SX_REQUIRE(!wrong_half.load());
+    SX_REQUIRE(exhausted.load() == 0u);
+    SX_REQUIRE(writes.load() == 2u * 2000u * 16u);
+    SX_REQUIRE(sync_refused.load() == 0u);
+    SX_REQUIRE(sync_calls.load() > 0u);
+    const DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.pool_exhaustions == 0u);
+    SX_REQUIRE(stats.peak_host_slots <= 16u);
+    SX_REQUIRE(stats.host_slots_in_use <= 16u);
+    SX_REQUIRE(stats.marks >= writes.load());
+    SX_REQUIRE(stats.refused_double_sync == 0u);
+    SX_REQUIRE(stats.synced_slots > 0u);
+
+    // Every console slot of each shard that is still resident kept a read slot
+    // and a twin inside its own shard's range: neither thread's writes evicted
+    // the other's read slots.
+    const DescriptorMirrorSyncPass last = mirror.SyncBeforeExecute();
+    SX_REQUIRE(!last.refused);
+    uint32_t residents_checked = 0u;
+    for (uint32_t shard = 0u; shard < 2u; ++shard) {
+        const uint32_t read_lo = shard == 0u ? 0u : 8u;
+        const uint32_t read_hi = shard == 0u ? 8u : 16u;
+        const uint32_t twin_lo = read_lo + 16u;
+        const uint32_t twin_hi = read_hi + 16u;
+        for (uint32_t slot : shard_slots[shard]) {
+            const uint32_t read = mirror.HostSlot(slot);
+            if (read == kInvalidDescriptorSlot) continue;
+            SX_REQUIRE(read >= read_lo && read < read_hi);
+            const uint32_t twin = mirror.TwinSlot(slot);
+            SX_REQUIRE(twin >= twin_lo && twin < twin_hi);
+            SX_REQUIRE(!mirror.SlotStale(slot));
+            ++residents_checked;
+        }
+    }
+    SX_REQUIRE(residents_checked > 0u);
+}
+
+// Issue #647, fix2: with twins off the pair side arrays are never allocated and
+// the new #647 paths do no work: no generation, no synced mark, no stale scan,
+// and a sync answers an empty pass without draining the dirty bitset.
+void AnUnarmedMirrorAllocatesNoTwinArraysAndDoesNoSyncWork() {
+    DescriptorMirror plain(1000000, 1024, 8);
+    SX_REQUIRE(!plain.twin_slots());
+    SX_REQUIRE(!plain.twin_arrays_allocated());
+    DescriptorMirror twinned(1024, 32, 1, true);
+    SX_REQUIRE(twinned.twin_slots());
+    SX_REQUIRE(twinned.twin_arrays_allocated());
+
+    const uint64_t kResource = 0x77ull;
+    const DescriptorMirror::WriteTarget target = plain.BeginWrite(5);
+    SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(target.host_slot == target.read_slot);
+    SX_REQUIRE(plain.TwinSlot(5) == target.host_slot);
+    plain.NoteSlotKind(5, DescriptorSlotKind::UnorderedAccessFloat);
+    plain.NoteBinding(5, kResource, DescriptorUavKind::Float);
+    plain.CommitWrite(5);
+    SX_REQUIRE(plain.SlotGeneration(5) == 0u);
+    SX_REQUIRE(plain.LastSyncedGeneration(5) == 0u);
+    SX_REQUIRE(!plain.SlotStale(5));
+    SX_REQUIRE(plain.MarkResourceStale(kResource) == 0u);
+    const DescriptorMirrorSyncPass pass = plain.SyncBeforeExecute();
+    SX_REQUIRE(!pass.refused);
+    SX_REQUIRE(pass.slots.empty());
+    SX_REQUIRE(pass.drained == 0u);
+    SX_REQUIRE(plain.dirty().IsMarked(5));  // an untwinned sync drains nothing
+
+    DescriptorMirrorSync entry;
+    entry.console_slot = 5u;
+    entry.read_slot = target.host_slot;
+    entry.twin_slot = target.host_slot;
+    struct NoCopy {
+        uint32_t calls = 0;
+    } no_copy;
+    auto copy = [](void* context, const DescriptorMirrorSync&) {
+        ++static_cast<NoCopy*>(context)->calls;
+    };
+    SX_REQUIRE(!plain.CopySyncedSlot(entry, copy, &no_copy));
+    SX_REQUIRE(no_copy.calls == 0u);
+
+    const DescriptorMirrorStats stats = plain.Stats();
+    SX_REQUIRE(stats.synced_slots == 0u);
+    SX_REQUIRE(stats.refused_double_sync == 0u);
+    SX_REQUIRE(stats.stale_marks == 0u);
+    // A one-slot pool asked for twins stays untwinned and allocates no arrays.
+    DescriptorMirror tiny(64, 1, 1, true);
+    SX_REQUIRE(!tiny.twin_slots());
+    SX_REQUIRE(!tiny.twin_arrays_allocated());
+}
+
+// Issue #647, fix2: a pair recycled between the drain and the synced store must
+// not receive a synced mark from its previous life. One shard holds one pair, so
+// a write for a second console slot recycles it; the hook fires at the point a
+// concurrent BeginWrite on a full shard interleaved with the unlocked load in
+// the unfixed code, and the new owner's first commit must be returned by the
+// next sync.
+void SyncNeverStoresAStaleGenerationIntoARecycledPair() {
+    DescriptorMirror mirror(64, 2, 1, true);
+    SX_REQUIRE(mirror.twin_slots());
+    const DescriptorMirror::WriteTarget victim = mirror.BeginWrite(0);
+    SX_REQUIRE(victim.read_slot == 0u);
+    SX_REQUIRE(victim.host_slot == 1u);
+    mirror.CommitWrite(0);
+    SX_REQUIRE(mirror.SlotGeneration(0) == 1u);
+
+    const uint32_t new_owner_slot = 8u;
+    bool fired = false;
+    uint32_t new_read_slot = kInvalidDescriptorSlot;
+    mirror.SetSyncHook([&](uint32_t console_slot) {
+        if (fired || console_slot != 0u) return;
+        fired = true;
+        const DescriptorMirror::WriteTarget recycled = mirror.BeginWrite(new_owner_slot);
+        SX_REQUIRE(recycled.host_slot != kInvalidDescriptorSlot);
+        new_read_slot = recycled.read_slot;
+        mirror.CommitWrite(new_owner_slot);
+    });
+    const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+    mirror.SetSyncHook(nullptr);
+    SX_REQUIRE(fired);
+    SX_REQUIRE(new_read_slot == 0u);  // the same pair started a new life
+    SX_REQUIRE(pass.slots.empty());   // nothing declares the recycled pair synced
+    SX_REQUIRE(mirror.HostSlot(0) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(new_owner_slot) == 0u);
+    SX_REQUIRE(mirror.SlotGeneration(new_owner_slot) == 1u);
+    SX_REQUIRE(mirror.LastSyncedGeneration(new_owner_slot) == 0u);
+    SX_REQUIRE(mirror.SlotStale(new_owner_slot));
+
+    const DescriptorMirrorSyncPass next = mirror.SyncBeforeExecute();
+    SX_REQUIRE(next.slots.size() == 1u);
+    SX_REQUIRE(next.slots[0].console_slot == new_owner_slot);
+    SX_REQUIRE(next.slots[0].read_slot == 0u);
+    SX_REQUIRE(next.slots[0].twin_slot == 1u);
+    SX_REQUIRE(next.slots[0].generation == 1u);
+    SX_REQUIRE(!mirror.SlotStale(new_owner_slot));
+}
+
+// Issue #647, fix2: the copy of a pass entry runs with the pair protected. An
+// entry whose pair was rewritten or recycled since the pass is refused without
+// calling the copy, and the new owner's first commit is still synced next.
+void CopySyncedSlotRefusesAPairThatChangedLifeOrGeneration() {
+    DescriptorMirror mirror(64, 2, 1, true);
+    SX_REQUIRE(mirror.BeginWrite(3).read_slot == 0u);
+    mirror.CommitWrite(3);
+    const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+    SX_REQUIRE(pass.slots.size() == 1u);
+    const DescriptorMirrorSync entry = pass.slots[0];
+    SX_REQUIRE(entry.generation == 1u);
+
+    struct CopyLog {
+        uint32_t calls = 0;
+        uint32_t read_slot = kInvalidDescriptorSlot;
+        uint32_t twin_slot = kInvalidDescriptorSlot;
+    } log;
+    auto copy = [](void* context, const DescriptorMirrorSync& e) {
+        auto* l = static_cast<CopyLog*>(context);
+        ++l->calls;
+        l->read_slot = e.read_slot;
+        l->twin_slot = e.twin_slot;
+    };
+    SX_REQUIRE(mirror.CopySyncedSlot(entry, copy, &log));
+    SX_REQUIRE(log.calls == 1u);
+    SX_REQUIRE(log.read_slot == 0u);
+    SX_REQUIRE(log.twin_slot == 1u);
+
+    // A write after the pass bumps the generation: the entry is refused and the
+    // next sync carries the new generation.
+    SX_REQUIRE(mirror.BeginWrite(3).host_slot == 1u);
+    mirror.CommitWrite(3);
+    SX_REQUIRE(!mirror.CopySyncedSlot(entry, copy, &log));
+    SX_REQUIRE(log.calls == 1u);
+    const DescriptorMirrorSyncPass second = mirror.SyncBeforeExecute();
+    SX_REQUIRE(second.slots.size() == 1u);
+    SX_REQUIRE(second.slots[0].generation == 2u);
+    const DescriptorMirrorSync second_entry = second.slots[0];
+
+    // A recycle hands the pair to a new console slot whose first commit is
+    // generation 1 again: the old entry is refused by its life epoch.
+    const DescriptorMirror::WriteTarget recycled = mirror.BeginWrite(9);
+    SX_REQUIRE(recycled.read_slot == 0u);
+    SX_REQUIRE(recycled.host_slot == 1u);
+    mirror.CommitWrite(9);
+    SX_REQUIRE(mirror.SlotGeneration(9) == 1u);
+    SX_REQUIRE(!mirror.CopySyncedSlot(second_entry, copy, &log));
+    SX_REQUIRE(log.calls == 1u);
+    const DescriptorMirrorSyncPass third = mirror.SyncBeforeExecute();
+    SX_REQUIRE(third.slots.size() == 1u);
+    SX_REQUIRE(third.slots[0].console_slot == 9u);
+    SX_REQUIRE(third.slots[0].generation == 1u);
+}
+
+// Issue #773: a slot chosen for eviction that was re-asked while resident gets
+// one second-chance promotion to the shard tail instead of being evicted, and
+// a later pass that reaches it without a new ask evicts it as a re-eviction.
+void SecondChancePromotesAReAskedSlotToTheShardTail() {
+    DescriptorMirror mirror(64, 4, 1);
+    uint32_t host_of[4] = {};
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        host_of[slot] = target.host_slot;
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.Stats().host_slots_in_use == 4u);
+
+    // Re-ask console slot 0 while it is resident: its host slot earns the mark.
+    const DescriptorMirror::WriteTarget ask = mirror.BeginWrite(0);
+    SX_REQUIRE(ask.resident);
+    SX_REQUIRE(ask.host_slot == host_of[0]);
+    mirror.CommitWrite(0);
+
+    // The next allocation scans host slots 0, 1, 2 and 3 in turn. Host slot 0 is
+    // re-asked, so it is promoted and skipped; host slot 1 is evicted instead.
+    const DescriptorMirror::WriteTarget fourth = mirror.BeginWrite(4);
+    SX_REQUIRE(fourth.host_slot == host_of[1]);
+    SX_REQUIRE(fourth.recycled);
+    mirror.CommitWrite(4);
+    DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == host_of[0]);  // promoted, not evicted
+    SX_REQUIRE(mirror.HostSlot(1) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(4) == host_of[1]);
+    const std::vector<uint32_t> clears = mirror.TakeClears();
+    SX_REQUIRE(clears.size() == 1u);
+    SX_REQUIRE(clears[0] == host_of[1]);
+
+    // The promoted slot moved to the shard tail: the next two evictions take the
+    // fresh slots 2 and 3 before the promoted slot is reached again.
+    const DescriptorMirror::WriteTarget fifth = mirror.BeginWrite(5);
+    SX_REQUIRE(fifth.host_slot == host_of[2]);
+    mirror.CommitWrite(5);
+    const DescriptorMirror::WriteTarget sixth = mirror.BeginWrite(6);
+    SX_REQUIRE(sixth.host_slot == host_of[3]);
+    mirror.CommitWrite(6);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.evictions == 3u);
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == host_of[0]);
+
+    // The next pass reaches the promoted slot with no new ask: it is evicted and
+    // counted as a re-eviction.
+    const DescriptorMirror::WriteTarget seventh = mirror.BeginWrite(7);
+    SX_REQUIRE(seventh.host_slot == host_of[0]);
+    SX_REQUIRE(seventh.recycled);
+    mirror.CommitWrite(7);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.evictions == 4u);
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.re_evictions == 1u);
+    SX_REQUIRE(stats.pool_exhaustions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(7) == host_of[0]);
+}
+
+// Issue #773: when every candidate of the shard was asked for again, the pass
+// promotes them all and the second pass in the same call evicts one of them.
+void SecondChanceSecondPassEvictsWhenEveryCandidateWasReAsked() {
+    DescriptorMirror mirror(16, 2, 1);
+    uint32_t host_of[2] = {};
+    for (uint32_t slot = 0; slot < 2; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        host_of[slot] = target.host_slot;
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.BeginWrite(0).resident);
+    SX_REQUIRE(mirror.BeginWrite(1).resident);
+
+    const DescriptorMirror::WriteTarget third = mirror.BeginWrite(2);
+    SX_REQUIRE(third.host_slot == host_of[0]);
+    SX_REQUIRE(third.recycled);
+    mirror.CommitWrite(2);
+    DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.second_chance_promotions == 2u);
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(stats.re_evictions == 1u);
+    SX_REQUIRE(stats.pool_exhaustions == 0u);
+    SX_REQUIRE(mirror.HostSlot(0) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.HostSlot(1) == host_of[1]);  // the other promoted slot stays
+
+    // The remaining promoted slot is evicted on the next pass without a re-ask.
+    const DescriptorMirror::WriteTarget fourth = mirror.BeginWrite(3);
+    SX_REQUIRE(fourth.host_slot == host_of[1]);
+    mirror.CommitWrite(3);
+    stats = mirror.Stats();
+    SX_REQUIRE(stats.second_chance_promotions == 2u);
+    SX_REQUIRE(stats.evictions == 2u);
+    SX_REQUIRE(stats.re_evictions == 2u);
+    SX_REQUIRE(mirror.HostSlot(1) == kInvalidDescriptorSlot);
+}
+
+// Issue #773: a pinned window is skipped before its second-chance mark is read,
+// so a pinned slot is never promoted, never evicted and the counters stay put.
+void SecondChanceLeavesPinnedSlotsAsBefore() {
+    DescriptorMirror mirror(32, 4, 1);
+    uint32_t host_base = kInvalidDescriptorSlot;
+    SX_REQUIRE(mirror.EnsureWindow(10, 2, host_base));
+    SX_REQUIRE(mirror.HostSlot(10) == host_base);
+    SX_REQUIRE(mirror.HostSlot(11) == host_base + 1u);
+    // Re-ask both pinned slots: a pinned candidate still spends no second chance.
+    SX_REQUIRE(mirror.BeginWrite(10).resident);
+    SX_REQUIRE(mirror.BeginWrite(11).resident);
+    const DescriptorMirror::WriteTarget first_free = mirror.BeginWrite(20);
+    const DescriptorMirror::WriteTarget second_free = mirror.BeginWrite(21);
+    SX_REQUIRE(first_free.host_slot != kInvalidDescriptorSlot);
+    SX_REQUIRE(second_free.host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(20);
+    mirror.CommitWrite(21);
+
+    const DescriptorMirror::WriteTarget evicted = mirror.BeginWrite(22);
+    SX_REQUIRE(evicted.host_slot == first_free.host_slot);
+    SX_REQUIRE(evicted.recycled);
+    mirror.CommitWrite(22);
+    const DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.windows_pinned == 1u);
+    SX_REQUIRE(stats.second_chance_promotions == 0u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(mirror.HostSlot(10) == host_base);
+    SX_REQUIRE(mirror.HostSlot(11) == host_base + 1u);
+    SX_REQUIRE(mirror.HostSlot(20) == kInvalidDescriptorSlot);
+    mirror.ReleaseWindow(10, 2);
+}
+
+// Issue #773: a promotion keeps the twin pair, the slot kind and the resource
+// token of the slot it saves, while the evicted slot keeps the landed recycle
+// clear contract and the next sync still names the promoted slot's pair.
+void SecondChanceKeepsTwinAndSideTableContracts() {
+    DescriptorMirror mirror(64, 8, 1, true);
+    SX_REQUIRE(mirror.twin_slots());  // 4 pairs: read 0..3, twins 4..7
+    uint32_t read_of[4] = {};
+    const uint64_t kToken0 = 0x773000ull + 0u;
+    const uint64_t kToken1 = 0x773000ull + 1u;
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        const DescriptorMirror::WriteTarget target = mirror.BeginWrite(slot);
+        SX_REQUIRE(target.host_slot != kInvalidDescriptorSlot);
+        read_of[slot] = target.read_slot;
+        SX_REQUIRE(target.host_slot == target.read_slot + 4u);
+        mirror.NoteSlotKind(slot, slot == 0 ? DescriptorSlotKind::ShaderResource
+                                            : DescriptorSlotKind::ConstantBuffer);
+        mirror.NoteBinding(slot, slot == 0 ? kToken0 : kToken1, DescriptorUavKind::None);
+        mirror.CommitWrite(slot);
+    }
+    SX_REQUIRE(mirror.BeginWrite(0).resident);  // re-ask slot 0
+    mirror.CommitWrite(0);
+
+    // Slot 0 is promoted, slot 1 is evicted and its pair goes to console slot 4.
+    const DescriptorMirror::WriteTarget fifth = mirror.BeginWrite(4);
+    SX_REQUIRE(fifth.read_slot == read_of[1]);
+    SX_REQUIRE(fifth.host_slot == read_of[1] + 4u);
+    SX_REQUIRE(fifth.recycled);
+    mirror.CommitWrite(4);
+    const DescriptorMirrorStats stats = mirror.Stats();
+    SX_REQUIRE(stats.second_chance_promotions == 1u);
+    SX_REQUIRE(stats.evictions == 1u);
+    SX_REQUIRE(stats.re_evictions == 0u);
+    SX_REQUIRE(stats.kind_clears >= 1u);
+
+    // The promoted slot keeps its read slot, write twin, kind and token; the
+    // evicted slot's kind is cleared and its token is reported for release.
+    SX_REQUIRE(mirror.HostSlot(0) == read_of[0]);
+    SX_REQUIRE(mirror.TwinSlot(0) == read_of[0] + 4u);
+    SX_REQUIRE(mirror.SlotKind(0) == DescriptorSlotKind::ShaderResource);
+    SX_REQUIRE(mirror.ResourceToken(0) == kToken0);
+    SX_REQUIRE(mirror.HostSlot(1) == kInvalidDescriptorSlot);
+    SX_REQUIRE(mirror.SlotKindForHostSlot(read_of[1]) == DescriptorSlotKind::Unknown);
+    const std::vector<uint64_t> released = mirror.TakeReleasedResources();
+    SX_REQUIRE(released.size() == 1u);
+    SX_REQUIRE(released[0] == kToken1);
+
+    // The promoted slot is still resident on its pair, so the next sync names it.
+    const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+    bool saw_promoted = false;
+    for (const DescriptorMirrorSync& entry : pass.slots) {
+        if (entry.console_slot == 0u) {
+            SX_REQUIRE(entry.read_slot == read_of[0]);
+            SX_REQUIRE(entry.twin_slot == read_of[0] + 4u);
+            saw_promoted = true;
+        }
+    }
+    SX_REQUIRE(saw_promoted);
+}
+
+// A copy with a null callback is refused and nothing is called.
+void CopySyncedSlotRefusesAMissingCallback() {
+    DescriptorMirror mirror(64, 4, 1, true);
+    SX_REQUIRE(mirror.BeginWrite(1).host_slot != kInvalidDescriptorSlot);
+    mirror.CommitWrite(1);
+    const DescriptorMirrorSyncPass pass = mirror.SyncBeforeExecute();
+    SX_REQUIRE(pass.slots.size() == 1u);
+    SX_REQUIRE(!mirror.CopySyncedSlot(pass.slots[0], nullptr, nullptr));
+}
+
 // F56: the device-free arithmetic behind the shim's per-thread RTV/DSV staging
 // heaps. One ring per thread and per heap type, so `Allocate` never races
 // another thread's cursor; these checks pin the wrap and the counters.
@@ -536,6 +1196,21 @@ int main() {
     TypedNullKindsAreKeptAndCleared();
     SlotKindSideTableRecordsWritesCopiesAndRecycle();
     ASlotInFlightIsRecycledOnlyAfterTheFencePasses();
+    TwinsAreOffByDefault();
+    TwinWritesNeverChangeTheReadSlot();
+    TheNextExecuteResyncsOnlyTheChangedSlot();
+    ADestroyedResourceMarksTheSlotStaleAndTheNextSyncRemakesIt();
+    ThePristinePathEmitsNoSync();
+    ASyncIsRefusedWhileAnotherOneRuns();
+    TwoThreadsWritingDifferentShardsDoNotBlock();
+    AnUnarmedMirrorAllocatesNoTwinArraysAndDoesNoSyncWork();
+    SyncNeverStoresAStaleGenerationIntoARecycledPair();
+    CopySyncedSlotRefusesAPairThatChangedLifeOrGeneration();
+    SecondChancePromotesAReAskedSlotToTheShardTail();
+    SecondChanceSecondPassEvictsWhenEveryCandidateWasReAsked();
+    SecondChanceLeavesPinnedSlotsAsBefore();
+    SecondChanceKeepsTwinAndSideTableContracts();
+    CopySyncedSlotRefusesAMissingCallback();
     TheStagingRingWrapsAndCounts();
     std::cout << "[test_d3d12_descriptor_mirror] all checks passed\n";
     return 0;

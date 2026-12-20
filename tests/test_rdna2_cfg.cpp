@@ -5,6 +5,8 @@
 // nesting the lifter emits from, the refusal a graph it cannot follow earns, and
 // the DXIL module a nested loop and a nested divergent region lower to.
 
+#include "blackwall/gpu/dxil_bitcode.h"
+#include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/rdna2_cfg.h"
 #include "blackwall/gpu/rdna2_ir.h"
@@ -39,6 +41,9 @@ constexpr uint32_t kSoppCbranchScc0 = 0x004;
 constexpr uint32_t kSoppCbranchScc1 = 0x005;
 constexpr uint32_t kSoppCbranchVccz = 0x006;
 constexpr uint32_t kSoppCbranchExecz = 0x008;
+constexpr uint32_t kSoppCbranchExecnz = 0x009;
+constexpr uint32_t kSoppBarrier = 0x00A;
+constexpr uint32_t kSoppTrap = 0x012;
 constexpr uint32_t kSop1MovB32 = 0x003;
 constexpr uint32_t kSop1AndSaveexecB32 = 0x03C;
 constexpr uint32_t kSop1GetpcB64 = 0x01F;
@@ -53,7 +58,15 @@ constexpr uint32_t kSopcCmpLgU64 = 0x013;
 constexpr uint32_t kSop2AddU32 = 0x000;
 constexpr uint32_t kSop2AddI32 = 0x002;
 constexpr uint32_t kSop2AddcU32 = 0x004;
+constexpr uint32_t kSop2SubbU32 = 0x005;
+constexpr uint32_t kSop2CselectB32 = 0x00A;
+constexpr uint32_t kSop2CselectB64 = 0x00B;
 constexpr uint32_t kSop2AndB32 = 0x00E;
+constexpr uint32_t kSop2OrB64 = 0x011;
+constexpr uint32_t kSop2Andn2B32 = 0x014;
+constexpr uint32_t kSop2Andn2B64 = 0x015;
+constexpr uint32_t kSopkAddI32 = 0x00F;
+constexpr uint32_t kSopkCmpkGtI32 = 0x005;
 constexpr uint32_t kVop1MovB32 = 0x001;
 constexpr uint32_t kVop2AddF32 = 0x003;
 // An inline constant: 128 + n is the integer n, so 128 is zero and 193 is -1.
@@ -83,6 +96,12 @@ struct Asm {
     }
     void sop2(uint32_t op, uint32_t sdst, uint32_t ssrc0, uint32_t ssrc1) {
         word((0x2u << 30) | (op << 23) | (sdst << 16) | (ssrc1 << 8) | ssrc0);
+    }
+    /// `s_cmpk_* sdst/ssrc0, <imm16>` or `s_addk_i32 sdst, <imm16>`: the
+    /// SOPK form, whose 16-bit immediate sits in the low half of the word.
+    void sopk(uint32_t op, uint32_t sdst, uint32_t imm) {
+        word((0b1011u << 28) | ((op & 0x1Fu) << 23) | ((sdst & 0x7Fu) << 16) |
+             (imm & 0xFFFFu));
     }
     /// `s_add_u32 sdst, ssrc0, <32-bit literal>`: the second source word carries
     /// the literal, named by the 0xFF source code in the high byte.
@@ -209,6 +228,289 @@ blackwall::rdna2::NativeProgram HullProgram(const std::vector<uint8_t>& code) {
     program.sgprs = 32;
     program.code = code;
     return program;
+}
+
+/// A compute program whose wave is the full 64 lanes, for a mask shape that
+/// keeps both EXEC dwords.
+blackwall::rdna2::NativeProgram Wave64ComputeProgram(const std::vector<uint8_t>& code) {
+    blackwall::rdna2::NativeProgram program = ComputeProgram(code);
+    program.wave64 = true;
+    program.threads = {64u, 1u, 1u};
+    return program;
+}
+
+/// A counted loop whose exit compare is read through a lane mask: the immediate
+/// compare selects an all-ones or zero 32-bit mask, the mask clears EXEC, and
+/// the back-edge branch leaves when EXEC is empty.  The header is its own
+/// latch.
+///
+///   s0 = 0
+/// header:
+///   s0 += 1                    ; s_addk_i32
+///   scc = (s0 > 9)             ; s_cmpk_gt_i32
+///   s2 = scc ? -1 : 0          ; s_cselect_b32
+///   exec_lo &= ~s2             ; s_andn2_b32
+///   if (exec_lo != 0) goto header   ; s_cbranch_execnz
+///   v0 = s0; exp mrt0, v0, v0; endpgm
+std::vector<uint8_t> LaneMaskCountedLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sopk(kSopkAddI32, 0u, 1u);
+    a.sopk(kSopkCmpkGtI32, 0u, 9u);
+    a.sop2(kSop2CselectB32, 2u, 193u, 128u);   // s2 = scc ? -1 : 0
+    a.sop2(kSop2Andn2B32, 126u, 252u, 2u);     // exec_lo &= ~s2
+    const Asm::Branch repeat = a.sopp(kSoppCbranchExecnz);
+    a.vop1(kVop1MovB32, 0u, 0u);               // v0 = s0
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The same lane-mask exit where the mask is built arithmetically from the
+/// compare result: `s_subb_u32 s2, 0, 0` is -1 when SCC is set and 0 when it is
+/// clear, and the borrow it leaves in SCC is the same SCC value.
+///
+///   s0 = 0
+/// header:
+///   s0 += 1
+///   scc = (s0 > 3)             ; s_cmpk_gt_i32
+///   s2 = 0 - 0 - scc           ; s_subb_u32 s2, 0, 0
+///   exec_lo &= ~s2
+///   if (exec_lo != 0) goto header
+///   v0 = s0; exp mrt0, v0, v0; endpgm
+std::vector<uint8_t> LaneMaskArithmeticLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    a.sopk(kSopkCmpkGtI32, 0u, 3u);
+    a.sop2(kSop2SubbU32, 2u, 128u, 128u);      // s2 = 0 - 0 - scc
+    a.sop2(kSop2Andn2B32, 126u, 252u, 2u);     // exec_lo &= ~s2
+    const Asm::Branch repeat = a.sopp(kSoppCbranchExecnz);
+    a.vop1(kVop1MovB32, 0u, 0u);
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The lane-mask shape on a 64-lane wave: the mask is a pair, combined with
+/// another mask by `s_or_b64` and applied to both EXEC dwords by
+/// `s_andn2_b64`; the loop leaves on `s_cbranch_execnz`.
+///
+///   s0 = 0
+/// header:
+///   s0 += 1                    ; s_addk_i32
+///   scc = (s0 > 9999)          ; s_cmpk_gt_i32
+///   s[14:15] = scc ? -1 : 0    ; s_cselect_b64
+///   s[14:15] |= s[12:13]       ; s_or_b64
+///   exec &= ~s[14:15]          ; s_andn2_b64
+///   if (exec != 0) goto header
+///   endpgm
+std::vector<uint8_t> LaneMaskWave64CountedLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sopk(kSopkAddI32, 0u, 1u);
+    a.sopk(kSopkCmpkGtI32, 0u, 9999u);
+    a.sop2(kSop2CselectB64, 14u, 193u, 128u);  // s[14:15] = scc ? -1 : 0
+    a.sop2(kSop2OrB64, 14u, 14u, 12u);         // s[14:15] |= s[12:13]
+    a.sop2(kSop2Andn2B64, 126u, 252u, 14u);    // exec &= ~s[14:15]
+    const Asm::Branch repeat = a.sopp(kSoppCbranchExecnz);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The same lane-mask exit with the mask built by an add-carry spelling:
+/// `s_addc_u32 s2, 0, -1` is 0 when SCC is set and -1 when it is clear, so the
+/// loop leaves on the compare's false outcome.
+///
+///   s0 = 0
+/// header:
+///   s0 += 1
+///   scc = (s0 < 8)            ; s_cmp_lt_u32 with a literal bound
+///   s2 = 0 + -1 + scc         ; s_addc_u32 s2, 0, -1
+///   exec_lo &= ~s2
+///   if (exec_lo != 0) goto header
+///   v0 = s0; exp mrt0, v0, v0; endpgm
+std::vector<uint8_t> LaneMaskAddcLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    a.sopc_literal(kSopcCmpLtU32, 0u, 8u);
+    a.sop2(kSop2AddcU32, 2u, 128u, 193u);      // s2 = 0 + -1 + scc
+    a.sop2(kSop2Andn2B32, 126u, 252u, 2u);     // exec_lo &= ~s2
+    const Asm::Branch repeat = a.sopp(kSoppCbranchExecnz);
+    a.vop1(kVop1MovB32, 0u, 0u);
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A lane-mask loop whose mask is built from a different compare than the
+/// counted counter's: the counter compare is literal-counted, yet the exit
+/// mask does not depend on it, so the loop must keep its guard.
+///
+///   s0 = 0
+/// header:
+///   s0 += 1
+///   scc = (s0 < 8)
+///   scc = (s1 == 0)          ; another compare, s1 is an input
+///   s2 = scc ? -1 : 0
+///   exec_lo &= ~s2
+///   if (exec_lo != 0) goto header
+///   v0 = s0; exp mrt0, v0, v0; endpgm
+std::vector<uint8_t> LaneMaskUnrelatedLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    a.sopc_literal(kSopcCmpLtU32, 0u, 8u);
+    a.sopc(kSopcCmpEqU32, 1u, Inline(0));       // scc = s1 == 0
+    a.sop2(kSop2CselectB32, 2u, 193u, 128u);
+    a.sop2(kSop2Andn2B32, 126u, 252u, 2u);
+    const Asm::Branch repeat = a.sopp(kSoppCbranchExecnz);
+    a.vop1(kVop1MovB32, 0u, 0u);
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// The lane-mask shape with the compare bound read from a scalar input: nothing
+/// proves the iteration count, so the loop must keep its stage-scaled guard.
+///
+///   s0 = 0
+/// header:
+///   s0 += 1
+///   scc = (s0 > s1)            ; s1 is an input
+///   s2 = scc ? -1 : 0
+///   exec_lo &= ~s2
+///   if (exec_lo != 0) goto header
+///   v0 = s0; exp mrt0, v0, v0; endpgm
+std::vector<uint8_t> LaneMaskNonCountedLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    a.sopc(kSopcCmpGtU32, 0u, 1u);             // scc = s0 > s1
+    a.sop2(kSop2CselectB32, 2u, 193u, 128u);
+    a.sop2(kSop2Andn2B32, 126u, 252u, 2u);
+    const Asm::Branch repeat = a.sopp(kSoppCbranchExecnz);
+    a.vop1(kVop1MovB32, 0u, 0u);
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A compute loop whose body holds a group barrier and whose bound is a scalar
+/// input, so the loop is guarded: the guard's increment and exit test must be
+/// emitted ahead of the barrier.
+///
+///   s0 = 0
+/// header:
+///   scc = (s0 < s1); if (!scc) goto exit
+/// body:
+///   s_barrier
+///   s0 += 1; goto header
+/// exit: endpgm
+std::vector<uint8_t> BarrierLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 1u);
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.sopp_imm(kSoppBarrier, 0u);
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A compute loop whose single block is both header and latch and holds the
+/// barrier before its back edge: the guard's bound still lands ahead of it.
+///
+///   s0 = 0
+/// header:
+///   s_barrier
+///   s0 += 1
+///   scc = (s0 < s1); if (scc) goto header
+/// exit: endpgm
+std::vector<uint8_t> BarrierSelfLatchLoopCode() {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    const size_t header = a.pc();
+    a.sopp_imm(kSoppBarrier, 0u);
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    a.sopc(kSopcCmpLtU32, 0u, 1u);
+    const Asm::Branch repeat = a.sopp(kSoppCbranchScc1);
+    a.stop();
+    a.bind(repeat, header);
+    return a.code;
+}
+
+/// A loop with a side-entered join tail: the branch in `body` has two arms that
+/// meet at `join`, and `side` enters the same join without passing `body`; the
+/// loop's own latch follows the join.
+///
+///   s0 = 0; s1 = 4
+/// header: scc = s0 < s1; if (!scc) goto exit
+///   scc = s0 < 2; if (scc) goto body ; else goto side
+/// side:  s7 = s0; goto join
+/// body:  scc = s0 == 3; if (scc) goto arm_a ; else goto arm_b
+/// arm_b: s6 = s0; goto join
+/// arm_a: s5 = s0; goto join
+/// join:  s8 = s0; goto latch
+/// latch: s0 += 1; goto header
+/// exit:  v0 = s0; exp mrt0, v0, v0; endpgm
+std::vector<uint8_t> SideEnteredTailLoopCode(size_t* out_join_offset = nullptr) {
+    Asm a;
+    a.sop1(kSop1MovB32, 0u, Inline(0));
+    a.sop1(kSop1MovB32, 1u, Inline(4));
+    const size_t header = a.pc();
+    a.sopc(kSopcCmpLtU32, 0u, 1u);
+    const Asm::Branch leave = a.sopp(kSoppCbranchScc0);
+    a.sopc(kSopcCmpLtU32, 0u, Inline(2));
+    const Asm::Branch to_body = a.sopp(kSoppCbranchScc1);
+    a.sop1(kSop1MovB32, 7u, 0u);
+    const Asm::Branch side_to_join = a.sopp(kSoppBranch);
+    const size_t body = a.pc();
+    a.sopc(kSopcCmpEqU32, 0u, Inline(3));
+    const Asm::Branch to_arm_a = a.sopp(kSoppCbranchScc1);
+    a.sop1(kSop1MovB32, 6u, 0u);
+    const Asm::Branch arm_b_to_join = a.sopp(kSoppBranch);
+    const size_t arm_a = a.pc();
+    a.sop1(kSop1MovB32, 5u, 0u);
+    const Asm::Branch arm_a_to_join = a.sopp(kSoppBranch);
+    const size_t join = a.pc();
+    a.sop1(kSop1MovB32, 8u, 0u);
+    const Asm::Branch join_to_latch = a.sopp(kSoppBranch);
+    const size_t latch = a.pc();
+    a.sop2(kSop2AddI32, 0u, 0u, Inline(1));
+    const Asm::Branch repeat = a.sopp(kSoppBranch);
+    const size_t exit = a.pc();
+    a.vop1(kVop1MovB32, 0u, 0u);
+    a.export_mrt0(0u, 0u);
+    a.stop();
+    a.bind(leave, exit);
+    a.bind(to_body, body);
+    a.bind(side_to_join, join);
+    a.bind(to_arm_a, arm_a);
+    a.bind(arm_b_to_join, join);
+    a.bind(arm_a_to_join, join);
+    a.bind(join_to_latch, latch);
+    a.bind(repeat, header);
+    if (out_join_offset != nullptr) *out_join_offset = join;
+    return a.code;
 }
 
 bool Contains(const std::string& haystack, const char* needle) {
@@ -1044,6 +1346,10 @@ struct LiftedBlock {
     bool ret_terminator = false;
     std::vector<uint64_t> term_ops;
     std::vector<std::string> calls;
+    // Issue #840: the body instructions this test orders against each other,
+    // in the order the writer emitted them: "add" for an i32 add and
+    // "barrier" for a dx.op.barrier call.
+    std::vector<std::string> body_ops;
 };
 
 struct LiftedLayout {
@@ -1233,6 +1539,10 @@ bool ReadLiftedLayout(const std::vector<uint8_t>& dxbc, LiftedLayout& out) {
         bool produces_value = true;
         if (rec.code == 44u) produces_value = false;  // store writes no value
         if (rec.code == 19u) block.alloca = true;
+        if (rec.code == 2u && rec.ops.size() > 2u &&
+            rec.ops[2] == static_cast<uint64_t>(blackwall::dxil::Bin::Add)) {
+            block.body_ops.push_back("add");
+        }
         if (rec.code == 34u && rec.ops.size() > 3u) {
             // Call: operand 3 is the callee as a relative value id.
             const uint64_t rel = rec.ops[3];
@@ -1240,6 +1550,7 @@ bool ReadLiftedLayout(const std::vector<uint8_t>& dxbc, LiftedLayout& out) {
             const uint64_t fi = abs >= num_globals ? abs - num_globals : funcs.size();
             if (fi < funcs.size()) {
                 block.calls.push_back(func_names[fi]);
+                if (func_names[fi] == "dx.op.barrier") block.body_ops.push_back("barrier");
                 const uint32_t fty = funcs[fi].ty;
                 if (fty < type_kind.size() && type_kind[fty] == 'N') {
                     const uint32_t rt = type_ret[fty];
@@ -1276,6 +1587,25 @@ bool AllocasInModuleEntryOnly(const LiftedLayout& layout) {
         if (layout.blocks[i].alloca) return false;
     }
     return true;
+}
+
+/// Whether the emitted layout holds a group barrier call and at least one
+/// integer add ahead of its first barrier (issue #840: the loop guard's bound).
+bool AddBeforeBarrier(const LiftedLayout& layout) {
+    bool saw_barrier = false;
+    bool any_barrier = false;
+    bool add_before = false;
+    for (const LiftedBlock& block : layout.blocks) {
+        for (const std::string& op : block.body_ops) {
+            if (op == "barrier") {
+                saw_barrier = true;
+                any_barrier = true;
+            } else if (op == "add" && !saw_barrier) {
+                add_before = true;
+            }
+        }
+    }
+    return any_barrier && add_before;
 }
 
 /// Whether the module opens with a prologue: an entry block whose terminator is
@@ -2479,11 +2809,287 @@ int main() {
         SX_CHECK(mesh_restored == mesh_off);
     }
 
+    // 13. Issue #840: lane-mask-ended counted loops, the loop bound ahead of a
+    //     group barrier and a side-entered loop tail copied per entry arm.
+    {
+        using namespace blackwall::rdna2;
+        const LiftOptions optimized{};
+
+        // 13a. A lane-mask-ended counted loop is exempt: the compare result is
+        //      turned into a mask (the select spelling), the mask empties EXEC
+        //      on the exit outcome and the back-edge branch leaves on it.  The
+        //      lookup takes no stage, so the exemption is the same at every
+        //      stage; the pixel and compute lifts below cover both ends of it.
+        {
+            const std::vector<uint8_t> code = LaneMaskCountedLoopCode();
+            IrProgram ir;
+            SX_CHECK(BuildsIr(code, ir));
+            ControlFlow flow;
+            SX_CHECK(AnalyzeControlFlow(ir, flow).ok());
+            SX_CHECK(flow.loops.size() == 1u);
+            SX_CHECK(LoopIsLiteralCounted(ir, flow.loops[0]));
+            LiftReport report;
+            std::vector<uint8_t> module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(code), module, optimized, &report).ok());
+            SX_CHECK(report.loop_guards == 0u);
+            SX_CHECK(report.loop_literal_exempt == 1u);
+            SX_CHECK(ModuleValidates(module, "a lane-mask-ended counted loop"));
+            LiftOptions unoptimized{};
+            unoptimized.optimize = false;
+            LiftReport plain_report;
+            std::vector<uint8_t> plain_module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(code), plain_module, unoptimized,
+                                     &plain_report)
+                         .ok());
+            SX_CHECK(plain_report.loop_guards == 0u);
+            SX_CHECK(plain_report.loop_literal_exempt == 1u);
+            SX_CHECK(ModuleValidates(plain_module,
+                                     "a lane-mask-ended counted loop, unoptimized"));
+        }
+
+        // 13b. The arithmetic-mask spelling (`s_subb_u32 s2, 0, 0` turns SCC
+        //      into the all-ones or zero mask) and the 64-lane mask with both
+        //      EXEC dwords are exempt as well.
+        {
+            LiftReport report;
+            std::vector<uint8_t> module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(LaneMaskArithmeticLoopCode()), module,
+                                     optimized, &report)
+                         .ok());
+            SX_CHECK(report.loop_guards == 0u);
+            SX_CHECK(report.loop_literal_exempt == 1u);
+            SX_CHECK(ModuleValidates(module, "an arithmetic-mask-ended counted loop"));
+
+            LiftReport addc_report;
+            std::vector<uint8_t> addc_module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(LaneMaskAddcLoopCode()), addc_module,
+                                     optimized, &addc_report)
+                         .ok());
+            SX_CHECK(addc_report.loop_guards == 0u);
+            SX_CHECK(addc_report.loop_literal_exempt == 1u);
+            SX_CHECK(ModuleValidates(addc_module, "an add-carry-mask-ended counted loop"));
+
+            LiftReport wide_report;
+            std::vector<uint8_t> wide_module;
+            SX_CHECK(LiftRdna2ToDxil(Wave64ComputeProgram(LaneMaskWave64CountedLoopCode()),
+                                     wide_module, optimized, &wide_report)
+                         .ok());
+            SX_CHECK(wide_report.loop_guards == 0u);
+            SX_CHECK(wide_report.loop_literal_exempt == 1u);
+            SX_CHECK(ModuleValidates(wide_module,
+                                     "a wave64 lane-mask-ended counted loop"));
+        }
+
+        // 13c. A lane-mask loop whose compare cannot empty the mask stays
+        //      capped, and the loop cap report names the exempt count beside
+        //      the capped loop indices.
+        {
+            LiftReport report;
+            std::vector<uint8_t> module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(LaneMaskNonCountedLoopCode()), module,
+                                     optimized, &report)
+                         .ok());
+            SX_CHECK(report.loop_guards == 1u);
+            SX_CHECK(report.loop_literal_exempt == 0u);
+            SX_CHECK(ModuleValidates(module, "a non-counted lane-mask loop"));
+
+            LiftReport unrelated_report;
+            std::vector<uint8_t> unrelated_module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(LaneMaskUnrelatedLoopCode()),
+                                     unrelated_module, optimized, &unrelated_report)
+                         .ok());
+            SX_CHECK(unrelated_report.loop_guards == 1u);
+            SX_CHECK(unrelated_report.loop_literal_exempt == 0u);
+            SX_CHECK(ModuleValidates(unrelated_module,
+                                     "a lane-mask loop whose mask ignores its counter compare"));
+            const std::string exempt_line =
+                blackwall::FormatLoopCapReportLine(0x1122334455667788ull, {}, 1u);
+            SX_CHECK(Contains(exempt_line, "loops none"));
+            SX_CHECK(Contains(exempt_line, "exempt 1"));
+            const std::string capped_line =
+                blackwall::FormatLoopCapReportLine(0x1122334455667788ull, {2u}, 0u);
+            SX_CHECK(Contains(capped_line, "loops 2"));
+            SX_CHECK(Contains(capped_line, "exempt 0"));
+        }
+
+        // 13d. A guarded loop whose body holds a group barrier emits the loop
+        //      bound ahead of the barrier: the increment appears before the
+        //      barrier call in the emitted order, in the two-block shape and
+        //      in the self-latch shape.
+        {
+            LiftReport report;
+            std::vector<uint8_t> module;
+            SX_CHECK(LiftRdna2ToDxil(ComputeProgram(BarrierLoopCode()), module, optimized,
+                                     &report)
+                         .ok());
+            SX_CHECK(report.loop_guards == 1u);
+            SX_CHECK(ModuleValidates(module, "a guarded loop with a barrier in its body"));
+            LiftedLayout layout;
+            SX_CHECK(ReadLiftedLayout(module, layout));
+            SX_CHECK(AddBeforeBarrier(layout));
+
+            LiftReport self_report;
+            std::vector<uint8_t> self_module;
+            SX_CHECK(LiftRdna2ToDxil(ComputeProgram(BarrierSelfLatchLoopCode()), self_module,
+                                     optimized, &self_report)
+                         .ok());
+            SX_CHECK(self_report.loop_guards == 1u);
+            SX_CHECK(ModuleValidates(self_module, "a guarded self-latch loop with a barrier"));
+            LiftedLayout self_layout;
+            SX_CHECK(ReadLiftedLayout(self_module, self_layout));
+            SX_CHECK(AddBeforeBarrier(self_layout));
+        }
+
+        // 13e. A side-entered join tail inside a natural loop is copied once
+        //      per entry arm: three entry arms give three tails, each with one
+        //      predecessor, and the lifted module validates.
+        {
+            size_t join_offset = 0;
+            const std::vector<uint8_t> code = SideEnteredTailLoopCode(&join_offset);
+            IrProgram ir;
+            SX_CHECK(BuildsIr(code, ir));
+            const size_t before = ir.blocks.size();
+            const size_t added = DuplicateSideEnteredLoopTails(ir);
+            SX_CHECK(added == 2u);
+            SX_CHECK(ir.blocks.size() == before + 2u);
+            size_t tails = 0;
+            for (const IrBlock& block : ir.blocks) {
+                if (block.offset != join_offset) continue;
+                ++tails;
+                SX_CHECK(block.preds.size() == 1u);
+            }
+            SX_CHECK(tails == 3u);
+            LiftReport report;
+            std::vector<uint8_t> module;
+            SX_CHECK(LiftRdna2ToDxil(PixelProgram(code), module, optimized, &report).ok());
+            SX_CHECK(report.loop_guards == 0u);
+            SX_CHECK(report.loop_literal_exempt == 1u);
+            SX_CHECK(ModuleValidates(module, "a side-entered loop tail"));
+        }
+    }
+
+    // 14. Issue #639: a wave-ending form in the middle of a block ends the block
+    //     on a branch to the shared trap block, and the block's own exit edges go
+    //     with it.  The program below has a trap in block B whose cbranch exit
+    //     would reach D (taken) and J (not taken); J joins with a value from C as
+    //     well and so carries a phi, and D is reachable only through B.  With the
+    //     switch on, B ends at the trap, J's phi drops the edge from B, and D is
+    //     not laid out at all because the writer emits only blocks reachable from
+    //     the entry.  With the switch off the lift is the one it was, with both
+    //     exports laid out.
+    {
+        using blackwall::rdna2::kShaderModeTrapsEnvVar;
+
+        Asm a;
+        a.sopc(kSopcCmpLtU32, 0u, Inline(2));  // scc = s0 < 2
+        const Asm::Branch to_c = a.sopp(kSoppCbranchScc1);  // taken C, fallthrough B
+        // Block B: the trap sits in the middle of the block.
+        a.sopp_imm(kSoppTrap, 0u);
+        a.sop1(kSop1MovB32, 4u, Inline(9));   // s4 = 9, never reached
+        a.sop1(kSop1MovB32, 5u, Inline(3));   // s5 = 3, never reached
+        const Asm::Branch to_d = a.sopp(kSoppCbranchScc1);  // taken D, fallthrough J
+        // Block J: the join, reached from B's fallthrough and from C.
+        const size_t join_offset = a.pc();
+        a.vop1(kVop1MovB32, 0u, 4u);  // v0 = s4 (phi)
+        a.vop1(kVop1MovB32, 1u, 5u);  // v1 = s5 (phi)
+        a.export_mrt0(0u, 1u);
+        a.stop();
+        // Block C: the other predecessor of J.
+        const size_t c_offset = a.pc();
+        a.sop1(kSop1MovB32, 4u, Inline(2));
+        a.sop1(kSop1MovB32, 5u, Inline(1));
+        const Asm::Branch to_j = a.sopp(kSoppBranch);
+        // Block D: only B's taken edge reached it.
+        const size_t d_offset = a.pc();
+        a.vop1(kVop1MovB32, 1u, Inline(7));
+        a.export_mrt0(1u, 0u);
+        a.stop();
+        a.bind(to_c, c_offset);
+        a.bind(to_d, d_offset);
+        a.bind(to_j, join_offset);
+
+        // The IR shape the test relies on: J has two predecessors and a phi, and
+        // D is a block of its own.
+        IrProgram ir;
+        SX_CHECK(BuildsIr(a.code, ir));
+        size_t join_block = ir.blocks.size();
+        size_t d_block = ir.blocks.size();
+        for (size_t i = 0; i < ir.blocks.size(); ++i) {
+            if (ir.blocks[i].offset == join_offset) join_block = i;
+            if (ir.blocks[i].offset == d_offset) d_block = i;
+        }
+        SX_CHECK(join_block < ir.blocks.size());
+        SX_CHECK(d_block < ir.blocks.size());
+        SX_CHECK(ir.blocks[join_block].preds.size() == 2u);
+        SX_CHECK(!ir.blocks[join_block].phis.empty());
+
+        const auto count_store_outputs = [](const LiftedLayout& layout) {
+            size_t n = 0;
+            for (const LiftedBlock& block : layout.blocks) {
+                for (const std::string& call : block.calls) {
+                    if (call == "dx.op.storeOutput.f32") ++n;
+                }
+            }
+            return n;
+        };
+
+        // Switch off: the old lowering, both exports laid out and no trap count.
+        SetEnvSwitch(kShaderModeTrapsEnvVar, nullptr);
+        std::vector<uint8_t> off_dxbc;
+        LiftReport off_report{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), off_dxbc, UnoptimizedLift(),
+                                 &off_report)
+                     .ok());
+        SX_CHECK(off_report.unsupported_opcodes.empty());
+        SX_CHECK(off_report.mid_block_traps == 0u);
+        SX_CHECK(ModuleValidates(off_dxbc, "mid-block trap with the switch off"));
+        LiftedLayout off_layout;
+        SX_CHECK(ReadLiftedLayout(off_dxbc, off_layout));
+        const size_t off_exports = count_store_outputs(off_layout);
+        SX_CHECK(off_exports == 4u);
+
+        // Switch on: the trap ends block B, J keeps only C's incoming edge and
+        // D, reachable only from B, is not laid out.  The module validates
+        // unoptimized and optimized, and differs from the old bytes.
+        SetEnvSwitch(kShaderModeTrapsEnvVar, "1");
+        std::vector<uint8_t> on_dxbc;
+        LiftReport on_report{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), on_dxbc, UnoptimizedLift(),
+                                 &on_report)
+                     .ok());
+        SX_CHECK(on_report.unsupported_opcodes.empty());
+        SX_CHECK(on_report.mid_block_traps == 1u);
+        SX_CHECK(ModuleValidates(on_dxbc, "mid-block trap, switch on, unoptimized"));
+        SX_CHECK(on_dxbc != off_dxbc);
+        LiftedLayout on_layout;
+        SX_CHECK(ReadLiftedLayout(on_dxbc, on_layout));
+        SX_CHECK(count_store_outputs(on_layout) == 2u);
+
+        std::vector<uint8_t> on_opt_dxbc;
+        LiftReport on_opt_report{};
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), on_opt_dxbc, LiftOptions{},
+                                 &on_opt_report)
+                     .ok());
+        SX_CHECK(on_opt_report.mid_block_traps == 1u);
+        SX_CHECK(ModuleValidates(on_opt_dxbc, "mid-block trap, switch on, optimized"));
+        LiftedLayout on_opt_layout;
+        SX_CHECK(ReadLiftedLayout(on_opt_dxbc, on_opt_layout));
+        SX_CHECK(count_store_outputs(on_opt_layout) == 2u);
+
+        // The switch is read fresh on every lift: turning it off restores the
+        // old module bytes exactly.
+        SetEnvSwitch(kShaderModeTrapsEnvVar, nullptr);
+        std::vector<uint8_t> restored_dxbc;
+        SX_CHECK(LiftRdna2ToDxil(PixelProgram(a.code), restored_dxbc, UnoptimizedLift()).ok());
+        SX_CHECK(restored_dxbc == off_dxbc);
+    }
+
     std::cout << "[PASS] test_rdna2_cfg (CFG structuring, irreducible loops, bounded "
               << "s_setpc_b64 returns, quad helper lanes and discard, pixel heap-index "
               << "scalarization, bounded loop counters with a real exit edge on every "
-              << "natural loop the structuring names, entry-edge phi wiring behind its "
-              << "switch; "
+              << "natural loop the structuring names, lane-mask-ended counted loops, the "
+              << "bound ahead of a group barrier, side-entered loop tails, entry-edge "
+              << "phi wiring and mid-block trap exits behind their switches; "
               << validated_modules << " modules checked by dxil.dll)\n";
     return 0;
 }

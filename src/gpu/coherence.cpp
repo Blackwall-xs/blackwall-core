@@ -4,6 +4,7 @@
 #include "blackwall/gpu/coherence.h"
 
 #include "blackwall/core/memory_hotspots.h"
+#include "blackwall/gpu/xg_layout.h"
 #include "blackwall/kernel/xmemory.h"
 
 #include <algorithm>
@@ -568,6 +569,177 @@ ShadowResidencyDecision DecideShadowResidency(
 }
 
 // ---------------------------------------------------------------------------
+// The opt-in shared-memory spill guard (issue #754)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+uint64_t SpillGuardEffectiveTrigger(const SharedMemorySpillGuardConfig& config) noexcept {
+    if (config.card_budget_bytes == 0) {
+        return 0;
+    }
+    if (config.hold_trigger_bytes == 0 ||
+        config.hold_trigger_bytes > config.card_budget_bytes) {
+        return config.card_budget_bytes;
+    }
+    return config.hold_trigger_bytes;
+}
+
+uint64_t SpillGuardEffectiveRelease(const SharedMemorySpillGuardConfig& config) noexcept {
+    const uint64_t trigger = SpillGuardEffectiveTrigger(config);
+    if (trigger == 0) {
+        return 0;
+    }
+    if (config.release_mark_bytes == 0) {
+        const uint64_t scaled =
+            (trigger / 1000ull) * kSharedMemorySpillReleasePermille +
+            ((trigger % 1000ull) * kSharedMemorySpillReleasePermille) / 1000ull;
+        return std::min(trigger, std::max<uint64_t>(1, scaled));
+    }
+    return std::min(config.release_mark_bytes, trigger);
+}
+
+}  // namespace
+
+const char* SharedMemorySpillDecisionName(SharedMemorySpillDecision decision) noexcept {
+    switch (decision) {
+        case SharedMemorySpillDecision::kAllow: return "allow";
+        case SharedMemorySpillDecision::kHold: return "hold";
+        case SharedMemorySpillDecision::kRefuse: return "refuse";
+    }
+    return "refuse";
+}
+
+bool SharedMemorySpillGuardSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+SharedMemorySpillGuard::SharedMemorySpillGuard(SharedMemorySpillGuardConfig config)
+    : config_(config) {}
+
+void SharedMemorySpillGuard::Configure(const SharedMemorySpillGuardConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_ = config;
+    if (!config_.enabled) {
+        holding_ = false;
+        held_bytes_ = 0;
+        return;
+    }
+    (void)MaybeReleaseLocked();
+}
+
+SharedMemorySpillGuardConfig SharedMemorySpillGuard::GetConfig() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+bool SharedMemorySpillGuard::MaybeReleaseLocked() {
+    if (!holding_) {
+        return false;
+    }
+    if (local_usage_bytes_ >= SpillGuardEffectiveRelease(config_)) {
+        return false;
+    }
+    holding_ = false;
+    held_bytes_ = 0;
+    stats_.releases += 1;
+    return true;
+}
+
+void SharedMemorySpillGuard::SetLocalUsage(uint64_t usage_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    local_usage_bytes_ = usage_bytes;
+    if (config_.enabled) {
+        (void)MaybeReleaseLocked();
+    }
+}
+
+uint64_t SharedMemorySpillGuard::LocalUsage() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return local_usage_bytes_;
+}
+
+SharedMemorySpillDecision SharedMemorySpillGuard::ConsultNewCommit(uint64_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.enabled) {
+        return SharedMemorySpillDecision::kAllow;
+    }
+    if (config_.card_budget_bytes == 0 || bytes == 0) {
+        stats_.refusals += 1;
+        return SharedMemorySpillDecision::kRefuse;
+    }
+    if (holding_) {
+        if (MaybeReleaseLocked()) {
+            // The held allocation has been released; this new allocation is
+            // judged on its own reading now.
+        } else {
+            stats_.refusals += 1;
+            return SharedMemorySpillDecision::kRefuse;
+        }
+    }
+    const uint64_t trigger = SpillGuardEffectiveTrigger(config_);
+    if (local_usage_bytes_ >= trigger) {
+        holding_ = true;
+        held_bytes_ = bytes;
+        stats_.holds += 1;
+        const uint64_t max = std::numeric_limits<uint64_t>::max();
+        stats_.bytes_held = bytes > max - stats_.bytes_held ? max : stats_.bytes_held + bytes;
+        return SharedMemorySpillDecision::kHold;
+    }
+    return SharedMemorySpillDecision::kAllow;
+}
+
+bool SharedMemorySpillGuard::ReleaseIfBelowMark() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!config_.enabled) {
+        return false;
+    }
+    return MaybeReleaseLocked();
+}
+
+bool SharedMemorySpillGuard::Holding() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return holding_;
+}
+
+uint64_t SharedMemorySpillGuard::HeldBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return holding_ ? held_bytes_ : 0;
+}
+
+uint64_t SharedMemorySpillGuard::EffectiveHoldTriggerBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SpillGuardEffectiveTrigger(config_);
+}
+
+uint64_t SharedMemorySpillGuard::EffectiveReleaseMarkBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return SpillGuardEffectiveRelease(config_);
+}
+
+SharedMemorySpillGuardStats SharedMemorySpillGuard::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+void SharedMemorySpillGuard::ResetCounters() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stats_ = SharedMemorySpillGuardStats{};
+}
+
+std::string FormatSharedMemorySpillGuardStats(const SharedMemorySpillGuardStats& stats) {
+    char line[224] = {};
+    std::snprintf(line, sizeof(line),
+                  "spillguard_holds=%llu spillguard_refusals=%llu "
+                  "spillguard_bytes_held=%llu spillguard_releases=%llu",
+                  static_cast<unsigned long long>(stats.holds),
+                  static_cast<unsigned long long>(stats.refusals),
+                  static_cast<unsigned long long>(stats.bytes_held),
+                  static_cast<unsigned long long>(stats.releases));
+    return std::string(line);
+}
+
+// ---------------------------------------------------------------------------
 // Pooled VRAM slabs (stage F38)
 // ---------------------------------------------------------------------------
 
@@ -668,6 +840,22 @@ Status VramSlabPool::Allocate(uint64_t bytes, VramSlabBlock& out) {
             stats_.refusals += 1;
             return Status::Error(StatusCode::OutOfMemory,
                                  "vram slab: the pool's byte budget is spent");
+        }
+        if (spill_guard_ != nullptr) {
+            const SharedMemorySpillDecision decision =
+                spill_guard_->ConsultNewCommit(slab_bytes);
+            if (decision == SharedMemorySpillDecision::kHold) {
+                stats_.refusals += 1;
+                return Status::Error(
+                    StatusCode::OutOfMemory,
+                    "vram slab: the shared-memory spill guard holds the new committed slab");
+            }
+            if (decision == SharedMemorySpillDecision::kRefuse) {
+                stats_.refusals += 1;
+                return Status::Error(
+                    StatusCode::OutOfMemory,
+                    "vram slab: the shared-memory spill guard refused the new committed slab");
+            }
         }
         NewSlab(size_class);
     }
@@ -793,6 +981,16 @@ void VramSlabPool::set_max_bytes(uint64_t max_bytes) {
 VramSlabPoolStats VramSlabPool::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+void VramSlabPool::SetSpillGuard(SharedMemorySpillGuard* guard) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    spill_guard_ = guard;
+}
+
+SharedMemorySpillGuard* VramSlabPool::GetSpillGuard() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return spill_guard_;
 }
 
 size_t VramSlabPool::SlabSlots() const {
@@ -984,6 +1182,99 @@ Status DecodeConsoleSampler(const uint32_t words[27], bool aniso_point_mip, Host
     return Status::Ok();
 }
 
+namespace {
+
+std::atomic<uint64_t> g_console_sampler_decoded{0};
+std::atomic<uint64_t> g_console_sampler_fallback{0};
+
+}  // namespace
+
+ConsoleSamplerSlotCounters GetConsoleSamplerSlotCounters() {
+    ConsoleSamplerSlotCounters counters;
+    counters.decoded = g_console_sampler_decoded.load(std::memory_order_relaxed);
+    counters.fallback = g_console_sampler_fallback.load(std::memory_order_relaxed);
+    return counters;
+}
+
+void ResetConsoleSamplerSlotCounters() {
+    g_console_sampler_decoded.store(0, std::memory_order_relaxed);
+    g_console_sampler_fallback.store(0, std::memory_order_relaxed);
+}
+
+void AddConsoleSamplerSlotDecoded() {
+    g_console_sampler_decoded.fetch_add(1, std::memory_order_relaxed);
+}
+
+void AddConsoleSamplerSlotFallback() {
+    g_console_sampler_fallback.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool ConsoleSamplerBlockValid(const uint32_t words[27]) {
+    if (!words) {
+        return false;
+    }
+    // Filter words (magnification, minification, mip): the four console values.
+    if (words[1] > 3u || words[2] > 3u || words[3] > 3u) return false;
+    // Reduction mode: plain, minimum or maximum.
+    if (words[5] > 2u) return false;
+    // Address U, V, W: the console default (0) to mirror once (5).
+    for (size_t i = 6u; i <= 8u; ++i) {
+        if (words[i] > 5u) return false;
+    }
+    // Comparison function: 0 to 8 (never is the plain sampler).
+    return words[16] <= 8u;
+}
+
+HostSamplerDesc ConsoleLinearWrapSampler() {
+    HostSamplerDesc desc;
+    desc.filter = 0x15u;  // D3D12_FILTER_MIN_MAG_MIP_LINEAR
+    desc.address_u = 1u;  // D3D12_TEXTURE_ADDRESS_MODE_WRAP
+    desc.address_v = 1u;
+    desc.address_w = 1u;
+    desc.max_anisotropy = 1u;
+    desc.comparison_func = 8u;  // D3D12_COMPARISON_FUNC_NEVER
+    desc.min_lod = 0.0f;
+    desc.max_lod = 3.402823466e+38f;  // D3D12_FLOAT32_MAX
+    return desc;
+}
+
+ConsoleSamplerSlotPlan PlanConsoleSamplerSlot(const uint32_t* words,
+                                               uint64_t readable_bytes,
+                                               bool aniso_point_mip) {
+    ConsoleSamplerSlotPlan plan;
+    plan.desc = ConsoleLinearWrapSampler();
+    if (words == nullptr || readable_bytes < kConsoleSamplerBlockBytes) {
+        return plan;
+    }
+    // Copy exactly the 27 dwords the guard confirmed, never past them.
+    uint32_t block[27] = {};
+    std::memcpy(block, words, sizeof(block));
+    if (!ConsoleSamplerBlockValid(block)) {
+        return plan;
+    }
+    HostSamplerDesc decoded{};
+    if (!DecodeConsoleSampler(block, aniso_point_mip, decoded).ok()) {
+        return plan;
+    }
+    plan.desc = decoded;
+    plan.decoded = true;
+    return plan;
+}
+
+uint32_t StaticBorderColorOfHostSampler(const HostSamplerDesc& desc) {
+    const float r = desc.border_color[0];
+    const float g = desc.border_color[1];
+    const float b = desc.border_color[2];
+    const float a = desc.border_color[3];
+    if (r == r && g == g && b == b && r >= 0.5f && g >= 0.5f && b >= 0.5f) {
+        return 2u;  // D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE
+    }
+    if (a == a && a < 0.5f) {
+        return 0u;  // D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK
+    }
+    return 1u;  // D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK
+}
+
 // ---------------------------------------------------------------------------
 // The host's views of the console's descriptors
 // ---------------------------------------------------------------------------
@@ -1081,6 +1372,113 @@ Status PlanConsoleBufferSrv(
         out.first_element = 0;
         out.num_elements = 0;
     }
+    return Status::Ok();
+}
+
+Status PlanConsoleAddressSrv(
+    const void* record,
+    size_t record_bytes,
+    const ConsoleAddressRange* ranges,
+    size_t range_count,
+    HostAddressSrvPlan& out) {
+    out = HostAddressSrvPlan{};
+    if (!record || record_bytes != kConsoleAddressViewBytes) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A console address view record is 64 bytes");
+    }
+    const auto* raw = static_cast<const uint8_t*>(record);
+    uint32_t format = 0;
+    uint32_t dimension = 0;
+    uint32_t stride = 0;
+    uint32_t reserved = 0;
+    uint64_t size = 0;
+    uint64_t address = 0;
+    std::memcpy(&format, raw + 0x00, 4);
+    std::memcpy(&dimension, raw + 0x04, 4);
+    std::memcpy(&stride, raw + 0x08, 4);
+    std::memcpy(&reserved, raw + 0x0C, 4);
+    std::memcpy(&size, raw + 0x10, 8);
+    std::memcpy(&address, raw + 0x28, 8);
+    out.address = address;
+    // The record's shape is part of the contract: an unknown dimension or a
+    // reserved word that is not zero is not a record this tree can read.
+    if (dimension > 2u || reserved != 0u) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "A console address view record states a known dimension");
+    }
+    out.view_dimension = dimension;
+    out.raw = dimension == 2u;
+    uint64_t element_bytes = 4;
+    if (dimension == 2u) {
+        // A raw buffer is R32_TYPELESS with no stride, as the console
+        // descriptor writer spells it.
+        out.format = kConsoleAddressSrvFormatR32Typeless;
+        out.structure_stride = 0;
+        element_bytes = 4;
+    } else if (dimension == 1u) {
+        if (stride == 0 || (stride % 4u) != 0u || stride > 2048u) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "A structured address view stride is a multiple of four below 2048");
+        }
+        out.format = 0;  // DXGI_FORMAT_UNKNOWN
+        out.structure_stride = stride;
+        element_bytes = stride;
+    } else {
+        if (format == 0u) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "A typed address view names a format");
+        }
+        out.format = format;
+        out.structure_stride = 0;
+        element_bytes = xg::FormatBytesPerElement(format);
+        if (element_bytes == 0) element_bytes = 4;
+    }
+    // Address zero names no memory, and so does an address no range holds.
+    if (address == 0 || ranges == nullptr || range_count == 0) {
+        out.outcome = ConsoleAddressSrvOutcome::kUnbacked;
+        return Status::Ok();
+    }
+    // Resolve against every range: a host-backed range wins, and among equals
+    // the smallest one wins, so a sub-range carving is preferred over a parent
+    // covering the same bytes. A page pool without host backing is still a
+    // range, but it cannot become a host view.
+    bool found = false;
+    size_t best_index = kNoConsoleAddressRange;
+    uint64_t best_size = 0;
+    for (size_t i = 0; i < range_count; ++i) {
+        const ConsoleAddressRange& range = ranges[i];
+        if (range.base == 0 || range.size == 0 || address < range.base) continue;
+        const uint64_t offset = address - range.base;
+        if (offset >= range.size) continue;
+        if (!range.host_backed) continue;
+        if (!found || range.size < best_size) {
+            found = true;
+            best_index = i;
+            best_size = range.size;
+        }
+    }
+    if (!found) {
+        out.outcome = ConsoleAddressSrvOutcome::kUnbacked;
+        return Status::Ok();
+    }
+    const ConsoleAddressRange& range = ranges[best_index];
+    const uint64_t offset = address - range.base;
+    const uint64_t remaining = range.size - offset;
+    uint64_t view_bytes = size == 0 ? remaining : (size < remaining ? size : remaining);
+    const uint64_t aligned_offset = offset - (offset % element_bytes);
+    const uint64_t first_element = aligned_offset / element_bytes;
+    const uint64_t num_elements = view_bytes / element_bytes;
+    if (first_element > 0xFFFFFFFFull) {
+        out.outcome = ConsoleAddressSrvOutcome::kUnbacked;
+        return Status::Ok();
+    }
+    out.outcome = ConsoleAddressSrvOutcome::kCreated;
+    out.range_index = best_index;
+    out.range_offset = offset;
+    out.size_in_bytes = view_bytes;
+    out.first_element = static_cast<uint32_t>(first_element);
+    out.num_elements =
+        static_cast<uint32_t>(num_elements > 0xFFFFFFFFull ? 0xFFFFFFFFull : num_elements);
     return Status::Ok();
 }
 
@@ -1730,6 +2128,8 @@ const char* TexturePoolOutcomeName(TexturePoolOutcome outcome) noexcept {
         case TexturePoolOutcome::Invalid: return "invalid";
         case TexturePoolOutcome::OutOfMemory: return "out-of-memory";
         case TexturePoolOutcome::DuplicateId: return "duplicate-id";
+        case TexturePoolOutcome::Held: return "held";
+        case TexturePoolOutcome::GuardRefused: return "guard-refused";
     }
     return "invalid";
 }
@@ -2282,6 +2682,17 @@ TexturePoolOutcome TexturePoolAllocator::AllocateLocked(const TexturePoolRequest
         return TexturePoolOutcome::OutOfMemory;
     }
 
+    if (spill_guard_ != nullptr) {
+        const SharedMemorySpillDecision decision =
+            spill_guard_->ConsultNewCommit(block_bytes);
+        if (decision == SharedMemorySpillDecision::kHold) {
+            return TexturePoolOutcome::Held;
+        }
+        if (decision == SharedMemorySpillDecision::kRefuse) {
+            return TexturePoolOutcome::GuardRefused;
+        }
+    }
+
     Block fresh;
     fresh.bytes = block_bytes;
     Extent whole;
@@ -2506,6 +2917,16 @@ uint64_t TexturePoolAllocator::BlockBytes() const {
 TexturePoolAllocator::Stats TexturePoolAllocator::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+void TexturePoolAllocator::SetSpillGuard(SharedMemorySpillGuard* guard) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    spill_guard_ = guard;
+}
+
+SharedMemorySpillGuard* TexturePoolAllocator::GetSpillGuard() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return spill_guard_;
 }
 
 bool UavDiffVectorizedPathAvailable() noexcept {
@@ -2875,219 +3296,143 @@ ShardedWriteWatchJournal::Stats ShardedWriteWatchJournal::GetStats() const {
 }
 
 // ---------------------------------------------------------------------------
-// The placed shadow-buffer slabs (stage F80, the `ownedslab` shape)
+// Issue #765: the small shadow and streamed range wiring behind one switch
 // ---------------------------------------------------------------------------
 
-const char* ShadowSlabOutcomeName(ShadowSlabOutcome outcome) noexcept {
-    switch (outcome) {
-        case ShadowSlabOutcome::Placed:
-            return "placed";
-        case ShadowSlabOutcome::Standalone:
-            return "standalone";
-        case ShadowSlabOutcome::Refused:
-            return "refused";
-    }
-    return "unknown";
+namespace {
+
+constexpr const char* kShadowSlabAllocatorEnvVar = "BLACKWALL_SHADOW_SLAB_ALLOCATOR";
+
+bool ShadowSlabSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
 }
 
-ShadowSlabPool::ShadowSlabPool(uint64_t slab_bytes, uint64_t max_block_bytes, uint64_t alignment,
-                               uint64_t slack_floor_bytes)
-    : slab_bytes_(slab_bytes ? slab_bytes : kShadowSlabBytes),
-      max_block_bytes_(max_block_bytes),
-      alignment_(alignment),
-      slack_floor_bytes_(slack_floor_bytes) {
-    // An alignment of zero means the host's own default; the mask arithmetic
-    // below needs a power of two, and a caller that named neither gets the
-    // console's 64 KiB placement.
-    if (alignment_ == 0 || (alignment_ & (alignment_ - 1)) != 0) {
-        alignment_ = kShadowSlabPlacementAlignment;
+}  // namespace
+
+bool ShadowSlabAllocatorEnabled() noexcept {
+    // Read fresh on every decision rather than cached, so a test that flips
+    // the variable in its own process sees the flip.
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kShadowSlabAllocatorEnvVar) != 0) {
+        value = nullptr;
     }
+    const bool enabled = ShadowSlabSwitchIsOn(value);
+    std::free(value);
+    return enabled;
+#else
+    return ShadowSlabSwitchIsOn(std::getenv(kShadowSlabAllocatorEnvVar));
+#endif
 }
 
-const ShadowSlabPool::Slab* ShadowSlabPool::FindSlab(uint32_t slot) const {
-    if (slot >= slabs_.size()) {
-        return nullptr;
-    }
-    const Slab& slab = slabs_[slot];
-    return slab.trimmed ? nullptr : &slab;
-}
+ShadowSlabWiring::ShadowSlabWiring(std::size_t slab_bytes, std::size_t alignment)
+    : allocator_(slab_bytes, alignment) {}
 
-bool ShadowSlabPool::PlaceInSlab(Slab& slab, uint64_t reserved, uint64_t& out_offset) {
-    for (auto it = slab.free.begin(); it != slab.free.end(); ++it) {
-        const uint64_t aligned =
-            (it->offset + alignment_ - 1) & ~(alignment_ - 1);
-        const uint64_t end = aligned + reserved;
-        if (aligned < it->offset || end > it->offset + it->bytes) {
-            continue;
-        }
-        out_offset = aligned;
-        // Split the hole around the placement: the bytes before the aligned
-        // offset stay free, and so do the bytes past its end.
-        Extent head{it->offset, aligned - it->offset};
-        Extent tail{end, it->offset + it->bytes - end};
-        it = slab.free.erase(it);
-        if (tail.bytes != 0) {
-            it = slab.free.insert(it, tail);
-            ++it;
-        }
-        if (head.bytes != 0) {
-            it = slab.free.insert(it, head);
-        }
-        return true;
-    }
-    return false;
-}
-
-void ShadowSlabPool::ReturnExtent(Slab& slab, uint64_t offset, uint64_t bytes) {
-    slab.ever_released = true;
-    auto it = slab.free.begin();
-    while (it != slab.free.end() && it->offset < offset) {
-        ++it;
-    }
-    it = slab.free.insert(it, Extent{offset, bytes});
-    // Coalesce with the neighbours the release joined.
-    auto next = std::next(it);
-    if (next != slab.free.end() && next->offset == it->offset + it->bytes) {
-        it->bytes += next->bytes;
-        next = slab.free.erase(next);
-    }
-    if (it != slab.free.begin()) {
-        auto previous = std::prev(it);
-        if (previous->offset + previous->bytes == it->offset) {
-            previous->bytes += it->bytes;
-            slab.free.erase(it);
-        }
-    }
-}
-
-ShadowSlabOutcome ShadowSlabPool::Allocate(uint64_t bytes, ShadowSlabPlacement& out) {
-    out = ShadowSlabPlacement{};
-    if (bytes == 0 || bytes > max_block_bytes_) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        stats_.refusals += 1;
-        return ShadowSlabOutcome::Refused;
-    }
-    const uint64_t reserved = (bytes + alignment_ - 1) & ~(alignment_ - 1);
-    std::lock_guard<std::mutex> lock(mutex_);
-    // First fit over the slabs the pool already keeps, in the order they were
-    // opened: a run of small shadow buffers packs into the slab it opened
-    // first instead of spreading.
-    for (size_t index = 0; index < slabs_.size(); ++index) {
-        Slab& slab = slabs_[index];
-        if (slab.trimmed) {
-            continue;
-        }
-        uint64_t offset = 0;
-        if (PlaceInSlab(slab, reserved, offset)) {
-            live_placements_.push_back(Live{static_cast<uint32_t>(index), offset, reserved});
-            live_bytes_ += reserved;
-            stats_.live_bytes = live_bytes_;
-            stats_.peak_live_bytes = std::max<uint64_t>(stats_.peak_live_bytes, live_bytes_);
-            stats_.allocations += 1;
-            if (slab.ever_released) {
-                // The hole this placement took was opened by a release.
-                stats_.reuses += 1;
-            }
-            out = ShadowSlabPlacement{ShadowSlabOutcome::Placed,
-                                      static_cast<uint32_t>(index), offset, reserved};
-            return ShadowSlabOutcome::Placed;
-        }
-    }
-    // No hole anywhere. Opening a slab is the pool's own slack: the cap is
-    // what bounds it. `kept` is what the slabs hold, `live` what the
-    // placements hold, and the cap is `2 * live + slack_floor` - the issue's
-    // `2 * live + 64 MiB` on the defaults. Past it, the fragmentation the
-    // pool is holding is worth more than the kernel call the next standalone
-    // resource costs, so the request falls back and the pool's accounting
-    // does not move.
-    const uint64_t cap = 2 * live_bytes_ + slack_floor_bytes_;
-    if (stats_.kept_bytes + slab_bytes_ <= cap) {
-        Slab slab;
-        slab.bytes = slab_bytes_;
-        slab.free.push_back(Extent{0, slab_bytes_});
-        slabs_.push_back(std::move(slab));
-        const uint32_t slot = static_cast<uint32_t>(slabs_.size() - 1);
-        stats_.slabs += 1;
-        stats_.kept_bytes += slab_bytes_;
-        uint64_t offset = 0;
-        if (PlaceInSlab(slabs_.back(), reserved, offset)) {
-            live_placements_.push_back(Live{slot, offset, reserved});
-            live_bytes_ += reserved;
-            stats_.live_bytes = live_bytes_;
-            stats_.peak_live_bytes = std::max<uint64_t>(stats_.peak_live_bytes, live_bytes_);
-            stats_.allocations += 1;
-            out = ShadowSlabPlacement{ShadowSlabOutcome::Placed, slot, offset, reserved};
-            return ShadowSlabOutcome::Placed;
-        }
-    }
-    stats_.standalone += 1;
-    // The standalone answer names no slab and no offset: the caller owns the
-    // whole resource it now has to create itself.
-    out = ShadowSlabPlacement{ShadowSlabOutcome::Standalone, 0, 0, 0};
-    return ShadowSlabOutcome::Standalone;
-}
-
-bool ShadowSlabPool::Release(const ShadowSlabPlacement& placement) {
-    if (placement.outcome != ShadowSlabOutcome::Placed) {
+bool ShadowSlabWiring::Allocate(std::size_t bytes, std::size_t alignment,
+                                SlabAllocation& out) {
+    out = SlabAllocation{};
+    if (bytes == 0 || bytes > kShadowSlabStagingMaxBytes) {
+        ++fallbacks_;
         return false;
     }
-    std::lock_guard<std::mutex> lock(mutex_);
-    auto it = std::find_if(live_placements_.begin(), live_placements_.end(),
-                           [&](const Live& live) {
-                               return live.slab == placement.slab && live.offset == placement.offset &&
-                                      live.bytes == placement.bytes;
-                           });
-    if (it == live_placements_.end()) {
+    SlabAllocation allocation;
+    const Status status = allocator_.Allocate(bytes, alignment, &allocation);
+    if (!status.ok()) {
+        ++fallbacks_;
         return false;
     }
-    Slab* slab = const_cast<Slab*>(FindSlab(placement.slab));
-    if (!slab) {
-        // A trimmed slab cannot hold a live placement; the record is stale.
-        live_placements_.erase(it);
+    if (allocation.kind != AllocationKind::SlabAllocation) {
+        // The retention cap turned the request into a standalone commit: the
+        // caller keeps its per-buffer path, so give the standalone record back
+        // and count the fallback.
+        (void)allocator_.Free(allocation);
+        ++fallbacks_;
         return false;
     }
-    live_placements_.erase(it);
-    ReturnExtent(*slab, placement.offset, placement.bytes);
-    live_bytes_ -= placement.bytes;
-    stats_.live_bytes = live_bytes_;
+    ++carves_;
+    out = allocation;
     return true;
 }
 
-uint64_t ShadowSlabPool::Trim() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    uint64_t bytes = 0;
-    for (Slab& slab : slabs_) {
-        if (slab.trimmed || !slab.idle()) {
-            continue;
+bool ShadowSlabWiring::Free(const SlabAllocation& alloc) {
+    return allocator_.Free(alloc).ok();
+}
+
+std::size_t ShadowSlabWiring::RetireUnusedSlabs() {
+    return allocator_.RetireUnusedSlabs();
+}
+
+bool ShadowSlabWiring::HasSlab(std::int64_t slab_id) const {
+    return allocator_.HasSlab(slab_id);
+}
+
+ShadowSlabWiringStats ShadowSlabWiring::Stats() const noexcept {
+    const SlabAllocatorStats allocator = allocator_.Stats();
+    ShadowSlabWiringStats stats;
+    stats.slabs = allocator.slab_count;
+    stats.slab_bytes = allocator.kept_slab_bytes;
+    stats.live_bytes = allocator.live_slab_bytes;
+    stats.carves = carves_;
+    stats.fallbacks = fallbacks_;
+    return stats;
+}
+
+StreamedRangeWiring::StreamedRangeWiring(StreamedBufferPoolConfig config) {
+    auto create = std::move(config.create_slab);
+    auto destroy = std::move(config.destroy_slab);
+    config.create_slab = [this, create = std::move(create)](
+                             uint64_t slab_id, StreamedBufferSlabHandle& out) {
+        const bool ok = create && create(slab_id, out);
+        if (ok) {
+            slabs_.fetch_add(1, std::memory_order_relaxed);
+            slab_bytes_.fetch_add(out.size_bytes, std::memory_order_relaxed);
+            slab_creates_.fetch_add(1, std::memory_order_relaxed);
         }
-        slab.trimmed = true;
-        bytes += slab.bytes;
-        stats_.slabs -= 1;
-        stats_.kept_bytes -= slab.bytes;
-        stats_.trimmed_slabs += 1;
-        stats_.trimmed_bytes += slab.bytes;
+        return ok;
+    };
+    config.destroy_slab = [this, destroy = std::move(destroy)](
+                              const StreamedBufferSlabHandle& handle) {
+        if (destroy) {
+            destroy(handle);
+        }
+        slab_releases_.fetch_add(1, std::memory_order_relaxed);
+        slab_bytes_.fetch_sub(handle.size_bytes, std::memory_order_relaxed);
+        slabs_.fetch_sub(1, std::memory_order_relaxed);
+    };
+    pool_ = std::make_unique<StreamedBufferRangePool>(std::move(config));
+}
+
+StreamedRangeWiring::~StreamedRangeWiring() = default;
+
+Status StreamedRangeWiring::Allocate(uint64_t bytes, uint64_t alignment,
+                                     StreamedBufferRange& out) {
+    const Status status = pool_->Allocate(bytes, alignment, out);
+    if (status.ok()) {
+        carves_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        fallbacks_.fetch_add(1, std::memory_order_relaxed);
     }
-    return bytes;
+    return status;
 }
 
-void ShadowSlabPool::Reset() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    slabs_.clear();
-    live_placements_.clear();
-    live_bytes_ = 0;
-    stats_.slabs = 0;
-    stats_.kept_bytes = 0;
-    stats_.live_bytes = 0;
+Status StreamedRangeWiring::Free(const StreamedBufferRange& range, uint64_t fence_value) {
+    return pool_->Free(range, fence_value);
 }
 
-ShadowSlabStats ShadowSlabPool::GetStats() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+void StreamedRangeWiring::RetireCompleted(uint64_t completed_fence) {
+    pool_->RetireCompleted(completed_fence);
 }
 
-size_t ShadowSlabPool::SlabSlots() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return slabs_.size();
+StreamedRangeWiringStats StreamedRangeWiring::Stats() const {
+    StreamedRangeWiringStats stats;
+    stats.slabs = slabs_.load(std::memory_order_relaxed);
+    stats.slab_bytes = slab_bytes_.load(std::memory_order_relaxed);
+    stats.carves = carves_.load(std::memory_order_relaxed);
+    stats.fallbacks = fallbacks_.load(std::memory_order_relaxed);
+    stats.slab_creates = slab_creates_.load(std::memory_order_relaxed);
+    stats.slab_releases = slab_releases_.load(std::memory_order_relaxed);
+    return stats;
 }
 
 // ---------------------------------------------------------------------------
@@ -3224,6 +3569,97 @@ size_t DeferredReleaseQueue::PendingCount() const {
 DeferredReleaseStats DeferredReleaseQueue::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
+}
+
+// ---------------------------------------------------------------------------
+// The deferred release wiring (issue #581)
+// ---------------------------------------------------------------------------
+
+bool DeferredReleaseSwitchIsOn(const char* value) noexcept {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
+bool DeferredReleaseQueueEnabled() noexcept {
+    // Read fresh on every decision rather than cached, so a test that flips
+    // the variable in its own process sees the flip.
+#if defined(_MSC_VER)
+    char* value = nullptr;
+    size_t value_bytes = 0;
+    if (_dupenv_s(&value, &value_bytes, kDeferredReleaseQueueEnvVar) != 0) {
+        value = nullptr;
+    }
+    const bool enabled = DeferredReleaseSwitchIsOn(value);
+    std::free(value);
+    return enabled;
+#else
+    return DeferredReleaseSwitchIsOn(std::getenv(kDeferredReleaseQueueEnvVar));
+#endif
+}
+
+uint64_t DeferredReleaseWiring::Retire(DestroyAction destroy, uint64_t current_fence_value,
+                                      uint64_t flights) {
+    if (!destroy) return 0;
+    const uint64_t id = next_id_.fetch_add(1, std::memory_order_relaxed);
+    {
+        // The action is in the table before the queue can name the id, so a
+        // concurrent poll that finds the id ready always finds its action.
+        std::lock_guard<std::mutex> lock(actions_mutex_);
+        actions_[id] = std::move(destroy);
+    }
+    queue_.Retire(id, current_fence_value, flights);
+    return id;
+}
+
+size_t DeferredReleaseWiring::RunActions(const std::vector<uint64_t>& ids) {
+    if (ids.empty()) return 0;
+    std::vector<DestroyAction> run;
+    run.reserve(ids.size());
+    {
+        // The actions leave the table under the lock and run after it is
+        // dropped: a destroy may retire another resource without meeting a
+        // lock this object holds.
+        std::lock_guard<std::mutex> lock(actions_mutex_);
+        for (const uint64_t id : ids) {
+            auto it = actions_.find(id);
+            if (it == actions_.end()) continue;
+            run.push_back(std::move(it->second));
+            actions_.erase(it);
+        }
+    }
+    for (DestroyAction& action : run) {
+        if (action) action();
+    }
+    return run.size();
+}
+
+size_t DeferredReleaseWiring::Poll(uint64_t completed_fence_value, bool under_submission_lock) {
+    // Nothing runs while the caller holds the submission lock: the ids stay in
+    // the queue and a later poll outside the lock releases them.
+    if (under_submission_lock) return 0;
+    return RunActions(queue_.Poll(completed_fence_value));
+}
+
+size_t DeferredReleaseWiring::DrainAll(bool under_submission_lock) {
+    if (under_submission_lock) return 0;
+    return RunActions(queue_.Poll(std::numeric_limits<uint64_t>::max()));
+}
+
+size_t DeferredReleaseWiring::PendingCount() const {
+    return queue_.PendingCount();
+}
+
+DeferredReleaseStats DeferredReleaseWiring::GetStats() const {
+    return queue_.GetStats();
+}
+
+std::string FormatDeferredReleaseStats(const DeferredReleaseStats& stats) {
+    char line[160];
+    std::snprintf(line, sizeof(line),
+                  "defrel_queued=%llu defrel_released=%llu defrel_peak_pending=%llu",
+                  static_cast<unsigned long long>(stats.retired),
+                  static_cast<unsigned long long>(stats.released),
+                  static_cast<unsigned long long>(stats.pending_peak));
+    return line;
 }
 
 // ---------------------------------------------------------------------------
@@ -3503,6 +3939,295 @@ CommitValvePlan CommitValve::Consult(uint64_t commit_bytes,
 }
 
 CommitValveStats CommitValve::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+
+// ---------------------------------------------------------------------------
+// Memory budget metrics and generic VRAM-band budgets (issue #582)
+// ---------------------------------------------------------------------------
+
+const char* VramBandName(VramBand band) noexcept {
+    switch (band) {
+        case VramBand::kUnder4GiB: return "under-4gib";
+        case VramBand::k4To6GiB: return "4to6gib";
+        case VramBand::k6To10GiB: return "6to10gib";
+        case VramBand::k10To16GiB: return "10to16gib";
+        case VramBand::k16GiBPlus: return "16gib-plus";
+    }
+    return "under-4gib";
+}
+
+VramBand ClassifyVramBand(uint64_t dedicated_vram_bytes) noexcept {
+    if (dedicated_vram_bytes >= kMemoryBudgetBand16GiB) {
+        return VramBand::k16GiBPlus;
+    }
+    if (dedicated_vram_bytes >= kMemoryBudgetBand10GiB) {
+        return VramBand::k10To16GiB;
+    }
+    if (dedicated_vram_bytes >= kMemoryBudgetBand6GiB) {
+        return VramBand::k6To10GiB;
+    }
+    if (dedicated_vram_bytes >= kMemoryBudgetBand4GiB) {
+        return VramBand::k4To6GiB;
+    }
+    return VramBand::kUnder4GiB;
+}
+
+const char* MemoryBudgetStatusName(MemoryBudgetStatus status) noexcept {
+    switch (status) {
+        case MemoryBudgetStatus::kPass: return "pass";
+        case MemoryBudgetStatus::kWarn: return "warn";
+        case MemoryBudgetStatus::kFail: return "fail";
+    }
+    return "fail";
+}
+
+MemoryBudgetPolicy MemoryBudgetPolicyForBand(VramBand band) noexcept {
+    MemoryBudgetPolicy policy;
+    policy.band = band;
+    policy.warn_permille = kMemoryBudgetWarnPermille;
+    switch (band) {
+        case VramBand::kUnder4GiB:
+            policy.limits = {2ull * kMemoryBudgetGiB, 3ull * kMemoryBudgetGiB,
+                             1ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k4To6GiB:
+            policy.limits = {3ull * kMemoryBudgetGiB, 4ull * kMemoryBudgetGiB,
+                             2ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k6To10GiB:
+            policy.limits = {4ull * kMemoryBudgetGiB, 6ull * kMemoryBudgetGiB,
+                             4ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k10To16GiB:
+            policy.limits = {6ull * kMemoryBudgetGiB, 8ull * kMemoryBudgetGiB,
+                             8ull * kMemoryBudgetGiB};
+            break;
+        case VramBand::k16GiBPlus:
+            policy.limits = {8ull * kMemoryBudgetGiB, 12ull * kMemoryBudgetGiB,
+                             12ull * kMemoryBudgetGiB};
+            break;
+    }
+    return policy;
+}
+
+MemoryBudgetPolicy MemoryBudgetPolicyForDevice(uint64_t dedicated_vram_bytes) noexcept {
+    return MemoryBudgetPolicyForBand(ClassifyVramBand(dedicated_vram_bytes));
+}
+
+MemoryBudgetStatus ClassifyMemoryBudget(uint64_t used_bytes, uint64_t limit_bytes,
+                                        uint32_t warn_permille) noexcept {
+    if (limit_bytes == 0) {
+        return used_bytes == 0 ? MemoryBudgetStatus::kPass : MemoryBudgetStatus::kFail;
+    }
+    if (warn_permille > 1000) {
+        warn_permille = 1000;
+    }
+    // Integer arithmetic that cannot overflow the product of two 64-bit values:
+    // the whole part and the remainder are scaled separately.
+    const uint64_t warn_limit = (limit_bytes / 1000ull) * warn_permille +
+                                ((limit_bytes % 1000ull) * warn_permille) / 1000ull;
+    if (used_bytes > limit_bytes) {
+        return MemoryBudgetStatus::kFail;
+    }
+    if (used_bytes > warn_limit) {
+        return MemoryBudgetStatus::kWarn;
+    }
+    return MemoryBudgetStatus::kPass;
+}
+
+MemoryBudgetMeasurement EvaluateMemoryBudget(const MemoryBudgetUsage& usage,
+                                             const MemoryBudgetPolicy& policy) noexcept {
+    MemoryBudgetMeasurement measurement;
+    measurement.band = policy.band;
+    measurement.limits = policy.limits;
+    measurement.rss_bytes = std::max(usage.rss_bytes, usage.peak_rss_bytes);
+    measurement.commit_bytes = std::max(usage.commit_bytes, usage.peak_commit_bytes);
+    measurement.tracked_gpu_bytes =
+        std::max(usage.tracked_gpu_bytes, usage.peak_tracked_gpu_bytes);
+    measurement.rss =
+        ClassifyMemoryBudget(measurement.rss_bytes, policy.limits.rss_bytes, policy.warn_permille);
+    measurement.commit = ClassifyMemoryBudget(measurement.commit_bytes, policy.limits.commit_bytes,
+                                              policy.warn_permille);
+    measurement.gpu = ClassifyMemoryBudget(measurement.tracked_gpu_bytes, policy.limits.gpu_bytes,
+                                           policy.warn_permille);
+    measurement.overall = std::max({measurement.rss, measurement.commit, measurement.gpu});
+    return measurement;
+}
+
+// ---------------------------------------------------------------------------
+// The spare-heap trimmer (issue #752)
+// ---------------------------------------------------------------------------
+
+const char* SpareHeapPoolName(SpareHeapPool pool) noexcept {
+    switch (pool) {
+        case SpareHeapPool::kVramSlabs: return "vram-slabs";
+        case SpareHeapPool::kTextureBlocks: return "texture-blocks";
+        case SpareHeapPool::kShadowSlabs: return "shadow-slabs";
+        case SpareHeapPool::kConstantBuffers: return "constant-buffers";
+    }
+    return "vram-slabs";
+}
+
+bool SpareHeapTrimSwitchIsOn(const char* value) noexcept {
+    if (!value) return false;
+    return value[0] == '1' && value[1] == '\0';
+}
+
+uint64_t SpareHeapTrimCardTargetBytes(uint64_t dedicated_vram_bytes) noexcept {
+    const MemoryBudgetPolicy policy = MemoryBudgetPolicyForDevice(dedicated_vram_bytes);
+    const uint64_t limit = policy.limits.gpu_bytes;
+    const uint64_t permille = policy.warn_permille;
+    // The same integer form ClassifyMemoryBudget uses for its warn threshold,
+    // so the target and the warn status are the same figure.
+    return (limit / 1000ull) * permille + ((limit % 1000ull) * permille) / 1000ull;
+}
+
+const char* SpareHeapTrimGateName(SpareHeapTrimGate gate) noexcept {
+    switch (gate) {
+        case SpareHeapTrimGate::kRan: return "ran";
+        case SpareHeapTrimGate::kDisabled: return "disabled";
+        case SpareHeapTrimGate::kInterval: return "interval";
+        case SpareHeapTrimGate::kBelowTarget: return "below-target";
+    }
+    return "disabled";
+}
+
+std::string FormatSpareHeapTrimLine(const SpareHeapTrimResult& result,
+                                    const SpareHeapTrimStats& stats, uint64_t usage_bytes,
+                                    uint64_t card_target_bytes) {
+    const auto u = [](uint64_t value) { return static_cast<unsigned long long>(value); };
+    const auto per_pool = [&result](SpareHeapPool pool) {
+        return static_cast<unsigned long long>(
+            result.bytes_returned[static_cast<size_t>(pool)]);
+    };
+    char line[400];
+    std::snprintf(
+        line, sizeof(line),
+        "gate=%s usage=%llu target=%llu vram=%llu texture=%llu shadow=%llu cbv=%llu "
+        "total=%llu trimmed=%llu active=%llu passes=%llu skipped=%llu "
+        "skipped_target=%llu skipped_interval=%llu skipped_off=%llu",
+        SpareHeapTrimGateName(result.gate), u(usage_bytes), u(card_target_bytes),
+        per_pool(SpareHeapPool::kVramSlabs), per_pool(SpareHeapPool::kTextureBlocks),
+        per_pool(SpareHeapPool::kShadowSlabs), per_pool(SpareHeapPool::kConstantBuffers),
+        u(result.bytes_total), u(result.pools_trimmed), u(result.pools_skipped_active),
+        u(stats.passes), u(stats.passes_skipped), u(stats.skipped_below_target),
+        u(stats.skipped_interval), u(stats.skipped_disabled));
+    return std::string(line);
+}
+
+SpareHeapTrimmer::SpareHeapTrimmer(const SpareHeapTrimConfig& config) : config_(config) {}
+
+void SpareHeapTrimmer::Configure(const SpareHeapTrimConfig& config) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    config_ = config;
+}
+
+SpareHeapTrimConfig SpareHeapTrimmer::GetConfig() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return config_;
+}
+
+void SpareHeapTrimmer::SetLogSink(LogSink sink) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sink_ = std::move(sink);
+}
+
+void SpareHeapTrimmer::NotePoolTouched(SpareHeapPool pool, uint64_t now_ms) {
+    const size_t index = static_cast<size_t>(pool);
+    if (index >= kSpareHeapPoolCount) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    last_touched_ms_[index] = now_ms;
+    pool_touched_[index] = true;
+}
+
+SpareHeapTrimResult SpareHeapTrimmer::Tick(uint64_t now_ms, uint64_t usage_bytes,
+                                           const std::vector<SpareHeapPoolProbe>& pools) {
+    SpareHeapTrimResult result;
+    std::string line;
+    LogSink sink;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.ticks += 1;
+        if (!config_.enabled) {
+            result.gate = SpareHeapTrimGate::kDisabled;
+        } else if (has_ticked_ && now_ms >= last_tick_ms_ &&
+                   now_ms - last_tick_ms_ < config_.tick_interval_ms) {
+            result.gate = SpareHeapTrimGate::kInterval;
+        } else {
+            // The interval gate opened, so this tick sets the cadence whether
+            // or not the card is at its target.
+            has_ticked_ = true;
+            last_tick_ms_ = now_ms;
+            if (config_.card_target_bytes == 0 || usage_bytes < config_.card_target_bytes) {
+                result.gate = SpareHeapTrimGate::kBelowTarget;
+            } else {
+                result.gate = SpareHeapTrimGate::kRan;
+                result.ran = true;
+                stats_.passes += 1;
+                for (const SpareHeapPoolProbe& probe : pools) {
+                    const size_t index = static_cast<size_t>(probe.pool);
+                    if (index >= kSpareHeapPoolCount) continue;
+                    const bool idle =
+                        !pool_touched_[index] ||
+                        (now_ms >= last_touched_ms_[index] &&
+                         now_ms - last_touched_ms_[index] >= config_.idle_age_ms);
+                    if (!idle) {
+                        result.pools_skipped_active += 1;
+                        stats_.pools_skipped_active += 1;
+                        continue;
+                    }
+                    const uint64_t spare =
+                        probe.spare_reading ? probe.spare_reading() : probe.spare_bytes;
+                    if (spare == 0 || !probe.trim) continue;
+                    const uint64_t returned = probe.trim();
+                    result.bytes_returned[index] += returned;
+                    result.bytes_total += returned;
+                    result.pools_trimmed += 1;
+                    stats_.bytes_returned[index] += returned;
+                    stats_.bytes_total += returned;
+                    stats_.pools_trimmed += 1;
+                }
+            }
+        }
+        switch (result.gate) {
+            case SpareHeapTrimGate::kDisabled:
+                stats_.skipped_disabled += 1;
+                stats_.passes_skipped += 1;
+                break;
+            case SpareHeapTrimGate::kInterval:
+                stats_.skipped_interval += 1;
+                stats_.passes_skipped += 1;
+                break;
+            case SpareHeapTrimGate::kBelowTarget:
+                stats_.skipped_below_target += 1;
+                stats_.passes_skipped += 1;
+                break;
+            case SpareHeapTrimGate::kRan:
+                break;
+        }
+        if (result.gate == SpareHeapTrimGate::kRan &&
+            (result.bytes_total != 0 || result.pools_skipped_active != 0)) {
+            line = FormatSpareHeapTrimLine(result, stats_, usage_bytes,
+                                           config_.card_target_bytes);
+        }
+        sink = sink_;
+    }
+    // The line is emitted outside the lock so a sink may call back into the
+    // trimmer or block on its own I/O without holding anything.
+    if (!line.empty()) {
+        if (sink) {
+            sink(line);
+        } else {
+            std::fprintf(stderr, "[Blackwall][spare-trim] %s\n", line.c_str());
+        }
+    }
+    return result;
+}
+
+SpareHeapTrimStats SpareHeapTrimmer::GetStats() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stats_;
 }

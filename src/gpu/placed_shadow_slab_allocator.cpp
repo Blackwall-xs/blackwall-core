@@ -40,11 +40,39 @@ PlacedShadowSlabAllocator::PlacedShadowSlabAllocator(
 
 std::int64_t PlacedShadowSlabAllocator::NewSlab() {
     Slab slab;
-    slab.slab_id = next_slab_id_++;
+    slab.slab_id = next_slab_id_;
     slab.size_bytes = slab_bytes_;
     slab.free_blocks.push_back(Slab::FreeBlock{0, slab_bytes_});
     slabs_.push_back(std::move(slab));
+    // Only consume the id once the push succeeded, so a throw leaves the
+    // id counter unchanged.
+    ++next_slab_id_;
     return slabs_.back().slab_id;
+}
+
+Status PlacedShadowSlabAllocator::AllocateStandalone(
+    std::size_t aligned_size, std::size_t alignment, SlabAllocation* out) {
+    if (aligned_size > std::size_t(-1) - live_standalone_bytes_) {
+        return Status::Error(StatusCode::OutOfMemory,
+                             "Allocate: standalone byte accounting would "
+                             "overflow");
+    }
+    const std::size_t token = next_standalone_token_;
+    // Push the live record before touching any accounting: if the vector
+    // grows and throws, no state has changed.
+    live_standalones_.push_back(
+        StandaloneRecord{token, aligned_size, alignment});
+    next_standalone_token_ = token + 1;
+    live_standalone_bytes_ += aligned_size;
+    ++standalone_count_;
+    ++fallback_count_;
+    out->kind = AllocationKind::StandaloneCommit;
+    out->slab_id = kNullSlabId;
+    out->offset = 0;
+    out->size_bytes = aligned_size;
+    out->alignment = alignment;
+    out->standalone_token = token;
+    return Status::Ok();
 }
 
 std::optional<PlacedShadowSlabAllocator::Fit>
@@ -117,28 +145,7 @@ Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
 
     // Anything larger than the small-shadow threshold is a standalone commit.
     if (aligned_size > kSmallShadowThresholdBytes) {
-        out->kind = AllocationKind::StandaloneCommit;
-        out->slab_id = kNullSlabId;
-        out->offset = 0;
-        out->size_bytes = aligned_size;
-        out->alignment = alignment;
-        ++standalone_count_;
-        live_standalone_bytes_ += aligned_size;
-        ++fallback_count_;
-        return Status::Ok();
-    }
-
-    // Finding 4: an allocation that cannot fit in a slab cannot be slab-served.
-    if (aligned_size > slab_bytes_) {
-        out->kind = AllocationKind::StandaloneCommit;
-        out->slab_id = kNullSlabId;
-        out->offset = 0;
-        out->size_bytes = aligned_size;
-        out->alignment = alignment;
-        ++standalone_count_;
-        live_standalone_bytes_ += aligned_size;
-        ++fallback_count_;
-        return Status::Ok();
+        return AllocateStandalone(aligned_size, alignment, out);
     }
 
     // First-fit over the existing slabs' free blocks, splitting the head-prefix
@@ -146,32 +153,32 @@ Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
     if (const std::optional<Fit> fit = FindFit(aligned_size, alignment);
         fit.has_value()) {
         Slab& slab = slabs_[fit->slab_index];
-        Slab::FreeBlock& block = slab.free_blocks[fit->free_block_index];
-        const std::size_t aligned_offset = AlignUp(block.offset, alignment);
-        out->kind = AllocationKind::SlabAllocation;
-        out->slab_id = slab.slab_id;
-        out->offset = aligned_offset;
-        out->size_bytes = aligned_size;
-        out->alignment = alignment;
-
-        // Split the head prefix (bytes before the aligned offset) stays free.
-        const std::size_t head = aligned_offset - block.offset;
-        // Tail starts after the allocation.
+        const std::size_t block_index = fit->free_block_index;
+        // Capture the block fields before erase: the reference returned by the
+        // vector is invalidated by erase and by the inserts that follow.
+        const std::size_t block_offset = slab.free_blocks[block_index].offset;
+        const std::size_t block_size = slab.free_blocks[block_index].size;
+        const std::size_t aligned_offset = AlignUp(block_offset, alignment);
+        const std::size_t head = aligned_offset - block_offset;
         const std::size_t tail_start = aligned_offset + aligned_size;
         const std::size_t tail_size =
-            (block.offset + block.size) - tail_start;
+            (block_offset + block_size) - tail_start;
 
-        slab.free_blocks.erase(slab.free_blocks.begin() +
-                               fit->free_block_index);
+        // Reserve both tables before any mutation, so the inserts and the live
+        // record push cannot throw after the free list has changed.
+        const std::size_t inserts =
+            (tail_size != 0 ? 1u : 0u) + (head != 0 ? 1u : 0u);
+        slab.free_blocks.reserve(slab.free_blocks.size() - 1 + inserts);
+        live_allocations_.reserve(live_allocations_.size() + 1);
+
+        slab.free_blocks.erase(slab.free_blocks.begin() + block_index);
         if (tail_size != 0) {
-            slab.free_blocks.insert(slab.free_blocks.begin() +
-                                    fit->free_block_index,
+            slab.free_blocks.insert(slab.free_blocks.begin() + block_index,
                                     Slab::FreeBlock{tail_start, tail_size});
         }
         if (head != 0) {
-            slab.free_blocks.insert(slab.free_blocks.begin() +
-                                    fit->free_block_index,
-                                    Slab::FreeBlock{block.offset, head});
+            slab.free_blocks.insert(slab.free_blocks.begin() + block_index,
+                                    Slab::FreeBlock{block_offset, head});
         }
         Coalesce(slab);
 
@@ -179,45 +186,50 @@ Status PlacedShadowSlabAllocator::Allocate(std::size_t size_bytes,
                                                    aligned_offset,
                                                    aligned_size});
         live_slab_bytes_ += aligned_size;
+
+        out->kind = AllocationKind::SlabAllocation;
+        out->slab_id = slab.slab_id;
+        out->offset = aligned_offset;
+        out->size_bytes = aligned_size;
+        out->alignment = alignment;
         return Status::Ok();
     }
 
     // No existing slab has space. Create a new one while the retention cap
-    // allows it; otherwise fall back to a standalone commit.
-    const std::size_t kept_slab_bytes = slabs_.size() * slab_bytes_;
+    // allows it; otherwise fall back to a standalone commit. The cap check is
+    // written without adding kept bytes to slab_bytes_ so it cannot overflow;
+    // a kept-byte count that would overflow already exceeds any real cap.
     const std::size_t cap = RetainedSlabCapBytes(live_slab_bytes_);
-    if (kept_slab_bytes + slab_bytes_ <= cap) {
+    const bool kept_overflow = slabs_.size() > (std::size_t(-1) / slab_bytes_);
+    const std::size_t kept_slab_bytes =
+        kept_overflow ? std::size_t(-1) : slabs_.size() * slab_bytes_;
+    if (!kept_overflow && kept_slab_bytes <= cap &&
+        slab_bytes_ <= cap - kept_slab_bytes) {
+        // Reserve the live record before NewSlab so the only remaining
+        // allocation (the slab table push) happens before any state changes.
+        live_allocations_.reserve(live_allocations_.size() + 1);
         const std::int64_t new_id = NewSlab();
         Slab& slab = slabs_.back();
         Slab::FreeBlock& block = slab.free_blocks.front();
-        out->kind = AllocationKind::SlabAllocation;
-        out->slab_id = new_id;
-        out->offset = block.offset;  // block starts at 0; aligned below
-        out->size_bytes = aligned_size;
-        out->alignment = alignment;
-        const std::size_t aligned_offset = AlignUp(block.offset, alignment);
-        out->offset = aligned_offset;
-        block.offset = aligned_offset + aligned_size;
-        block.size = slab_bytes_ - block.offset;
+        // A fresh slab starts at offset 0, which is aligned to every power of
+        // two, so the first allocation is placed at 0 and the tail stays free.
+        block.offset = aligned_size;
+        block.size = slab_bytes_ - aligned_size;
         if (block.size == 0) {
             slab.free_blocks.clear();
         }
-        live_allocations_.push_back(LiveAllocation{new_id,
-                                                   aligned_offset,
-                                                   aligned_size});
+        live_allocations_.push_back(LiveAllocation{new_id, 0, aligned_size});
         live_slab_bytes_ += aligned_size;
+
+        out->kind = AllocationKind::SlabAllocation;
+        out->slab_id = new_id;
+        out->offset = 0;
+        out->size_bytes = aligned_size;
+        out->alignment = alignment;
         return Status::Ok();
     }
 
-    out->kind = AllocationKind::StandaloneCommit;
-    out->slab_id = kNullSlabId;
-    out->offset = 0;
-    out->size_bytes = aligned_size;
-    out->alignment = alignment;
-    ++standalone_count_;
-    live_standalone_bytes_ += aligned_size;
-    ++fallback_count_;
-    return Status::Ok();
+    return AllocateStandalone(aligned_size, alignment, out);
 }
 
 Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) {
@@ -226,12 +238,32 @@ Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) {
             return Status::Error(StatusCode::InvalidArgument,
                                  "Free: standalone allocation has zero size");
         }
-        if (live_standalone_bytes_ < alloc.size_bytes ||
-            standalone_count_ == 0) {
+        if (alloc.slab_id != kNullSlabId || alloc.offset != 0) {
             return Status::Error(StatusCode::InvalidArgument,
-                                 "Free: standalone allocation not tracked");
+                                 "Free: standalone allocation has slab fields");
         }
-        live_standalone_bytes_ -= alloc.size_bytes;
+        // Exact match against a live standalone record, so a double free of A
+        // cannot consume B's record and a forged size is rejected before any
+        // accounting moves.
+        auto record_it = std::find_if(
+            live_standalones_.begin(), live_standalones_.end(),
+            [&](const StandaloneRecord& record) {
+                return record.token == alloc.standalone_token &&
+                       record.size_bytes == alloc.size_bytes &&
+                       record.alignment == alloc.alignment;
+            });
+        if (record_it == live_standalones_.end()) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "Free: no live standalone allocation matches "
+                                 "(standalone_token, size_bytes, alignment)");
+        }
+        const std::size_t size_bytes = record_it->size_bytes;
+        if (live_standalone_bytes_ < size_bytes || standalone_count_ == 0) {
+            return Status::Error(StatusCode::InvalidArgument,
+                                 "Free: standalone accounting underflow");
+        }
+        live_standalones_.erase(record_it);
+        live_standalone_bytes_ -= size_bytes;
         --standalone_count_;
         return Status::Ok();
     }
@@ -268,12 +300,21 @@ Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) {
                              "Free: allocation range outside the slab");
     }
 
-    // Remove the live record before mutating free lists (atomicity of the
-    // free: if anything below threw we'd have already removed, but nothing
-    // below throws).
+    // The accounting guard runs before any mutation; once the live record
+    // matched it is an internal invariant check, not a reachable error path.
+    if (live_slab_bytes_ < alloc.size_bytes) {
+        return Status::Error(StatusCode::InvalidArgument,
+                             "Free: live slab bytes underflow");
+    }
+
+    // Reserve the free-list slot before mutating the live table or the free
+    // list, so a throw leaves the slab and the live table as they were.
+    slab.free_blocks.reserve(slab.free_blocks.size() + 1);
+
+    // Remove the live record, then return the block and coalesce adjacent free
+    // blocks. Neither step can throw now.
     live_allocations_.erase(live_it);
 
-    // Return the block and coalesce adjacent free blocks.
     Slab::FreeBlock freed{alloc.offset, alloc.size_bytes};
     slab.free_blocks.push_back(freed);
     std::sort(slab.free_blocks.begin(), slab.free_blocks.end(),
@@ -281,11 +322,6 @@ Status PlacedShadowSlabAllocator::Free(const SlabAllocation& alloc) {
                   return a.offset < b.offset;
               });
     Coalesce(slab);
-
-    if (live_slab_bytes_ < alloc.size_bytes) {
-        return Status::Error(StatusCode::InvalidArgument,
-                             "Free: live slab bytes underflow");
-    }
     live_slab_bytes_ -= alloc.size_bytes;
     return Status::Ok();
 }
@@ -305,7 +341,11 @@ std::size_t PlacedShadowSlabAllocator::RetireUnusedSlabs() {
             ++retired;
             continue;
         }
-        slabs_[write] = std::move(slabs_[read]);
+        // Never self-move-assign: on the first kept slab write == read, and a
+        // self-move of the free_blocks vector can empty it.
+        if (write != read) {
+            slabs_[write] = std::move(slabs_[read]);
+        }
         ++write;
     }
     slabs_.resize(write);
@@ -323,6 +363,10 @@ PlacedShadowSlabAllocator::FindSlabIndex(std::int64_t slab_id) const {
         }
     }
     return std::nullopt;
+}
+
+bool PlacedShadowSlabAllocator::HasSlab(std::int64_t slab_id) const {
+    return FindSlabIndex(slab_id).has_value();
 }
 
 SlabAllocatorStats PlacedShadowSlabAllocator::Stats() const noexcept {

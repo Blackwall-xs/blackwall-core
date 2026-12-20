@@ -11,10 +11,23 @@
 #include <thread>
 #include <vector>
 
+#if defined(__linux__)
+#include <sys/mman.h>
+// Linux gained MAP_FIXED_NOREPLACE in 4.17; older headers do not define it.
+#if !defined(MAP_FIXED_NOREPLACE)
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+#endif
+
 #include "blackwall/core/config.h"
+#include "blackwall/kernel/xmem_dirty_watch.h"
 #include "blackwall/kernel/xmem_mapping.h"
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include "blackwall/gpu/d3d12_backend.h"
 // The runner itself is Windows-only (src/runtime/emulator.cpp is not part of the
 // standalone host build), so the opt-in assertions below compile only there.
@@ -25,10 +38,61 @@ namespace {
 
 using namespace blackwall;
 
+#if !defined(__linux__)
 // Reserved-but-unused identity addresses, all well outside the host arena.
 constexpr uintptr_t kHint64K = 0x0000013000000000ull;
 constexpr uintptr_t kHint64KSecond = 0x0000013100000000ull;
 constexpr uintptr_t kHint2MB = 0x0000014000000000ull;
+#else
+// Issue #806: a fixed synthetic hint is only free where the host has not
+// already reserved it. AddressSanitizer keeps its shadow and its shadow gap
+// mapped across much of the low address space, so a constant that is free on a
+// plain host is taken there and a fixed-address reservation at it fails. Each
+// hint is probed once with the same fixed-address mapping a reservation makes,
+// and the probe gives the range back so the test still reserves it. The
+// candidates start above the sanitizer shadow region, step one tebibyte at a
+// time and stay below the top-down mappings of the upper address space.
+uintptr_t ProbeIdentityHint(uintptr_t start, uint64_t alignment, size_t size) {
+    constexpr uintptr_t kStep = 0x0000010000000000ull;
+    constexpr uintptr_t kLimit = 0x0000600000000000ull;
+    for (uintptr_t candidate = start; candidate < kLimit; candidate += kStep) {
+        if (candidate % alignment != 0) {
+            continue;
+        }
+        void* got = mmap(reinterpret_cast<void*>(candidate), size, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (got == MAP_FAILED) {
+            continue;
+        }
+        munmap(got, size);
+        if (reinterpret_cast<uintptr_t>(got) != candidate) {
+            continue;
+        }
+        return candidate;
+    }
+    return 0;
+}
+
+const uintptr_t kHint64K =
+    ProbeIdentityHint(0x0000100000000000ull, kXMemPageBytes, static_cast<size_t>(kXMemClusterBytes));
+const uintptr_t kHint64KSecond =
+    ProbeIdentityHint(0x0000140000000000ull, kXMemPageBytes, static_cast<size_t>(kXMemClusterBytes));
+const uintptr_t kHint2MB =
+    ProbeIdentityHint(0x0000180000000000ull, kXMemClusterBytes, static_cast<size_t>(kXMemClusterBytes));
+#endif
+
+// The synthetic identity hints every hinted reservation below uses have to be
+// distinct and aligned before any test runs. A function takes them as values
+// so a constant hint on the fixed-constant hosts is not a constant condition.
+void RequireValidIdentityHints(uintptr_t hint64k, uintptr_t hint64k_second, uintptr_t hint2mb) {
+    SX_REQUIRE(hint64k != 0);
+    SX_REQUIRE(hint64k_second != 0);
+    SX_REQUIRE(hint2mb != 0);
+    SX_REQUIRE(hint64k != hint64k_second);
+    SX_REQUIRE(hint64k % kXMemPageBytes == 0);
+    SX_REQUIRE(hint64k_second % kXMemPageBytes == 0);
+    SX_REQUIRE(hint2mb % kXMemClusterBytes == 0);
+}
 
 XMemPageSize Page64K() { return XMemPageSize::Page64KB; }
 
@@ -36,6 +100,22 @@ void FillPattern(uint8_t* dst, size_t bytes, uint8_t seed) {
     for (size_t i = 0; i < bytes; ++i) {
         dst[i] = static_cast<uint8_t>(seed + i);
     }
+}
+
+// The one frame the store holds beyond the invalid PFN 0. A test that leaves a
+// single allocated frame reads its PFN here, including on the copy-fallback
+// path, where DescribeSpan (exact-view pages only) cannot name it.
+XMemPfn SoleAllocatedPfn(const XMemPhysicalPageStore& store) {
+    XMemPfn found = kXMemInvalidPfn;
+    size_t count = 0;
+    for (XMemPfn pfn = 1; pfn < store.CapacityPages(); ++pfn) {
+        if (store.IsAllocated(pfn)) {
+            found = pfn;
+            ++count;
+        }
+    }
+    SX_REQUIRE(count == 1);
+    return found;
 }
 
 // ---------------------------------------------------------------------------
@@ -261,6 +341,45 @@ void TestConcurrentCopyAndClusterRelease() {
 // Virtual allocator
 // ---------------------------------------------------------------------------
 
+#if defined(__linux__)
+// Issue #806: a hintless reservation must not depend on the fixed arena base
+// being free. With the allocator's retry window occupied, it has to place the
+// reservation at an address the host hands it and keep it aligned.
+void TestHintlessReservationEscapesBlockedArena() {
+    XMemPhysicalPageStore store(8ull * 1024ull * 1024ull);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    // The first hintless 64 KiB candidate is the fixed arena base and the
+    // eight failed attempts advance it by one page each. Occupy that window
+    // so every fixed candidate fails; if the host has already mapped it (a
+    // sanitizer shadow does), that is the same situation and there is nothing
+    // of ours to unmap afterwards.
+    constexpr uintptr_t kArenaBase = 0x0000010000000000ull;
+    constexpr size_t kArenaWindow = static_cast<size_t>(8 * kXMemPageBytes);
+    void* blocked = mmap(reinterpret_cast<void*>(kArenaBase), kArenaWindow, PROT_NONE,
+                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (blocked != MAP_FAILED && reinterpret_cast<uintptr_t>(blocked) != kArenaBase) {
+        munmap(blocked, kArenaWindow);
+        blocked = MAP_FAILED;
+    }
+    const bool owned_block = blocked != MAP_FAILED;
+
+    void* base = nullptr;
+    const Status st = allocator.Reserve(nullptr, kXMemPageBytes, Page64K(), &base);
+    if (owned_block) {
+        munmap(blocked, kArenaWindow);
+    }
+    SX_REQUIRE(st.ok());
+    SX_REQUIRE(base != nullptr);
+    const uintptr_t placed = reinterpret_cast<uintptr_t>(base);
+    SX_REQUIRE(placed % kXMemPageBytes == 0);
+    SX_REQUIRE(placed < kArenaBase || placed >= kArenaBase + kArenaWindow);
+    SX_REQUIRE(allocator.Release(base, kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+#endif
+
 // Defect: a misaligned reservation hint used to be rounded up to the next
 // aligned address and reported as a success at the wrong address.
 void TestReserveHintContracts() {
@@ -397,9 +516,12 @@ void TestIdentityAllocator() {
     SX_REQUIRE(snapshot.page_ops >= 7);
 }
 
-// Defect: PFN aliasing was untracked, so tearing down one alias freed a frame
-// that another address still used.
-void TestPfnBoundAtMostOnce() {
+// Issue #771: one physical frame at two game addresses. The binding table keys
+// on frame and view with an alias count, so a second bind of one frame adds a
+// view instead of being refused. Before this change the table refused the
+// second bind because no alias count existed, and tearing down one alias would
+// have freed a frame another address still used.
+void TestFrameAliasMapping() {
     XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
     XMemMetrics metrics;
     XMemVirtualAllocator allocator(store, metrics);
@@ -411,46 +533,274 @@ void TestPfnBoundAtMostOnce() {
 
     std::vector<XMemPfn> frame;
     SX_REQUIRE(store.AllocatePages(1, frame).ok());
-    const size_t used = store.UsedPageCount();
+    const size_t baseline = store.UsedPageCount();
 
-    // The same frame at two addresses is refused, and nothing stays bound.
-    SX_REQUIRE(!allocator.MapScatter({{base, frame[0]},
-                                      {static_cast<uint8_t*>(base) + kXMemPageBytes, frame[0]}})
-                    .ok());
-    SX_REQUIRE(allocator.MappedPageCount() == 0);
-
-    // The same frame twice in one Map call is refused as well.
-    SX_REQUIRE(!allocator.Map(base, {frame[0], frame[0]}).ok());
-    SX_REQUIRE(allocator.MappedPageCount() == 0);
-
-    // A PFN that is not allocated at all is refused.
+    // A PFN that is not allocated at all is still refused.
     SX_REQUIRE(!allocator.Map(base, {kXMemInvalidPfn}).ok());
-    SX_REQUIRE(!allocator.MapScatter({{base, frame[0] + 1}}).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 0);
 
-    // Distinct frames still map, and binding a frame that is already bound is
-    // refused even through a second call.
-    std::vector<XMemPfn> extra;
-    SX_REQUIRE(store.AllocatePages(1, extra).ok());
-    SX_REQUIRE(allocator.MapScatter({{base, frame[0]}, {other, extra[0]}}).ok());
+    // The same frame at two addresses succeeds: one frame, two views.
+    SX_REQUIRE(allocator.MapScatter({{base, frame[0]},
+                                     {static_cast<uint8_t*>(base) + kXMemPageBytes, frame[0]}})
+                   .ok());
     SX_REQUIRE(allocator.MappedPageCount() == 2);
-    SX_REQUIRE(!allocator.Map(reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(other) + kXMemPageBytes),
-                              {frame[0]})
-                    .ok());
+    SX_REQUIRE(allocator.IsMapped(base));
+    SX_REQUIRE(allocator.IsMapped(static_cast<uint8_t*>(base) + kXMemPageBytes));
+    // A second bind at an address that already holds a view is still refused.
+    SX_REQUIRE(!allocator.Map(base, {frame[0]}).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 2);
 
-    // Frames bound by Map stay the caller's: Decommit unbinds but does not free.
-    SX_REQUIRE(allocator.Decommit(base, 2 * kXMemPageBytes).ok());
+    // Metrics carry the alias count: one frame is aliased across two views.
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(snapshot.max_frame_aliases == 2);
+    SX_REQUIRE(snapshot.alias_bindings_total == 1);
+
+    if (XMemVirtualAllocator::ExactHostVaSupported()) {
+        // Two views of one frame share its pages: a write through one is
+        // visible through the other.
+        auto* first = static_cast<uint8_t*>(base);
+        auto* second = first + kXMemPageBytes;
+        FillPattern(first, 4096, 0x41);
+        SX_REQUIRE(second[0] == 0x41);
+        SX_REQUIRE(second[255] == static_cast<uint8_t>(0x41 + 255));
+        second[kXMemPageBytes - 1] = 0x5E;
+        SX_REQUIRE(first[kXMemPageBytes - 1] == 0x5E);
+    }
+
+    // Freeing one view leaves the other view mapped and valid.
+    SX_REQUIRE(allocator.Decommit(base, kXMemPageBytes).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 1);
-    SX_REQUIRE(store.UsedPageCount() == used + 1);
+    SX_REQUIRE(!allocator.IsMapped(base));
+    SX_REQUIRE(allocator.IsMapped(static_cast<uint8_t*>(base) + kXMemPageBytes));
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+    SX_REQUIRE(snapshot.max_frame_aliases == 2);
+    // Caller-owned frame: not freed while a view is mapped, nor after.
+    SX_REQUIRE(store.UsedPageCount() == baseline);
     SX_REQUIRE(store.IsAllocated(frame[0]));
-    // extra[0] is still bound at other, so it may not go back to the store yet:
-    // unbind that page first, then free both caller-owned frames.
-    SX_REQUIRE(allocator.Decommit(other, 2 * kXMemPageBytes).ok());
+
+    // The last view goes: one frame, no views left.
+    SX_REQUIRE(allocator.Unmap(static_cast<uint8_t*>(base) + kXMemPageBytes, kXMemPageBytes).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 0);
-    SX_REQUIRE(store.FreePages({frame[0], extra[0]}).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+    SX_REQUIRE(store.IsAllocated(frame[0]));
+    SX_REQUIRE(store.FreePages(frame).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+
+    // The same frame twice in one Map call is two views as well, and a third
+    // view at another reservation adds one more alias.
+    std::vector<XMemPfn> shared_frame;
+    SX_REQUIRE(store.AllocatePages(1, shared_frame).ok());
+    const size_t shared_baseline = store.UsedPageCount();
+    SX_REQUIRE(allocator.Map(other, {shared_frame[0], shared_frame[0]}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(allocator.Map(base, {shared_frame[0]}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 3);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(snapshot.max_frame_aliases == 3);
+    SX_REQUIRE(snapshot.alias_bindings_total == 3);
+    if (XMemVirtualAllocator::ExactHostVaSupported()) {
+        auto* at_base = static_cast<uint8_t*>(base);
+        auto* at_other = static_cast<uint8_t*>(other);
+        at_base[7] = 0xB3;
+        SX_REQUIRE(at_other[7] == 0xB3);
+        SX_REQUIRE(at_other[kXMemPageBytes + 7] == 0xB3);
+        at_other[kXMemPageBytes * 2 - 1] = 0x4C;
+        SX_REQUIRE(at_base[kXMemPageBytes - 1] == 0x4C);
+    }
+    // Dropping one view leaves two views of the frame alive; unmap of the
+    // other reservation drops both of its views in one batch and leaves none.
+    SX_REQUIRE(allocator.Decommit(base, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(allocator.Unmap(other, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+    SX_REQUIRE(store.UsedPageCount() == shared_baseline);
+    SX_REQUIRE(store.FreePages(shared_frame).ok());
     SX_REQUIRE(allocator.Release(other, 2 * kXMemPageBytes).ok());
     SX_REQUIRE(allocator.Release(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Issue #771: a frame allocated by Commit and bound at a second address by Map.
+// The frame belongs to the allocator through every view, so the second view
+// keeps its contents when one view goes and the frame returns to the store only
+// when the last view is dropped. Dropping two views of the frame in one Unmap
+// batch frees the frame once, not zero and not twice.
+void TestCommittedFrameAliasReleasesOnLastView() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    XMemVirtualAllocator allocator(store, metrics);
+
+    void* base = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), 2 * kXMemPageBytes, Page64K(), &base).ok());
+    void* other = nullptr;
+    SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64KSecond), kXMemPageBytes, Page64K(), &other).ok());
+    const size_t baseline = store.UsedPageCount();
+
+    SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    const XMemPfn committed = SoleAllocatedPfn(store);
+
+    // Second view over the committed frame at another reservation, third view
+    // one page into the committed reservation.
+    SX_REQUIRE(allocator.Map(other, {committed}).ok());
+    SX_REQUIRE(allocator.Map(static_cast<uint8_t*>(base) + kXMemPageBytes, {committed}).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 3);
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 1);
+    SX_REQUIRE(snapshot.max_frame_aliases == 3);
+    SX_REQUIRE(snapshot.alias_bindings_total == 2);
+
+    if (XMemVirtualAllocator::ExactHostVaSupported()) {
+        auto* committed_bytes = static_cast<uint8_t*>(base);
+        auto* other_bytes = static_cast<uint8_t*>(other);
+        committed_bytes[3] = 0x6A;
+        SX_REQUIRE(other_bytes[3] == 0x6A);
+        SX_REQUIRE(committed_bytes[kXMemPageBytes + 3] == 0x6A);
+        other_bytes[kXMemPageBytes - 1] = 0xD1;
+        SX_REQUIRE(committed_bytes[kXMemPageBytes - 1] == 0xD1);
+    }
+
+    // Freeing the second view leaves the committed frame allocated and mapped.
+    SX_REQUIRE(allocator.Unmap(other, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(allocator.IsMapped(base));
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+
+    // One Unmap drops both remaining views of the committed frame in a single
+    // batch: the last alias returns the frame to the store exactly once.
+    SX_REQUIRE(allocator.Unmap(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+    snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+
+    // The same through Decommit: one view dropped, frame held; last view
+    // dropped, frame returns to the store.
+    SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+    const XMemPfn recommitted = SoleAllocatedPfn(store);
+    SX_REQUIRE(allocator.Map(other, {recommitted}).ok());
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    SX_REQUIRE(allocator.Decommit(base, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 1);
+    SX_REQUIRE(allocator.IsMapped(other));
+    SX_REQUIRE(store.UsedPageCount() == baseline + 1);
+    SX_REQUIRE(allocator.Decommit(other, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.MappedPageCount() == 0);
+    SX_REQUIRE(store.UsedPageCount() == baseline);
+
+    SX_REQUIRE(allocator.Release(other, kXMemPageBytes).ok());
+    SX_REQUIRE(allocator.Release(base, 2 * kXMemPageBytes).ok());
+    SX_REQUIRE(store.UsedPageCount() == 1);
+}
+
+// Issue #771: the copy-fallback path keeps working for both views of an aliased
+// frame. Each fallback view is a private identity page seeded from the store on
+// bind and copied back to the store on unbind, so the frame alias count tracks
+// the two views and the last unbind returns an owned frame to the store.
+void TestFrameAliasCopyFallback() {
+    XMemPhysicalPageStore store(4ull * kXMemClusterBytes);
+    XMemMetrics metrics;
+    std::vector<XMemPfn> frame;
+    SX_REQUIRE(store.AllocatePages(1, frame).ok());
+    const size_t baseline = store.UsedPageCount();
+
+    std::vector<uint8_t> seed(kXMemPageBytes);
+    FillPattern(seed.data(), seed.size(), 0x33);
+    SX_REQUIRE(store.CopyPageToStore(frame[0], seed.data(), seed.size()).ok());
+
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(true);
+    {
+        XMemVirtualAllocator allocator(store, metrics);
+        void* base = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64K), kXMemPageBytes, Page64K(), &base).ok());
+        void* other = nullptr;
+        SX_REQUIRE(allocator.Reserve(reinterpret_cast<void*>(kHint64KSecond), kXMemPageBytes, Page64K(), &other).ok());
+
+        // Two views of one caller-owned frame; each bind copies the store page
+        // into its own private identity page.
+        SX_REQUIRE(allocator.Map(base, {frame[0]}).ok());
+        SX_REQUIRE(allocator.Map(other, {frame[0]}).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 2);
+        auto* first = static_cast<uint8_t*>(base);
+        auto* second = static_cast<uint8_t*>(other);
+        SX_REQUIRE(first[0] == 0x33);
+        SX_REQUIRE(second[0] == 0x33);
+        XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.aliased_frames == 1);
+        SX_REQUIRE(snapshot.max_frame_aliases == 2);
+        SX_REQUIRE(snapshot.alias_bindings_total == 1);
+        SX_REQUIRE(snapshot.bytes_copied_total == 2 * kXMemPageBytes);
+
+        // Each view writes its own private page; freeing one view copies its
+        // page back to the store and leaves the other view mapped and valid.
+        FillPattern(first, 4096, 0x71);
+        FillPattern(second, 4096, 0x92);
+        SX_REQUIRE(second[0] == 0x92);
+        SX_REQUIRE(allocator.Unmap(base, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 1);
+        SX_REQUIRE(allocator.IsMapped(other));
+        SX_REQUIRE(second[0] == 0x92);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.aliased_frames == 0);
+        SX_REQUIRE(snapshot.bytes_copied_total == 3 * kXMemPageBytes);
+        uint8_t probe[8] = {};
+        SX_REQUIRE(store.CopyPageFromStore(frame[0], probe, sizeof(probe)).ok());
+        SX_REQUIRE(probe[0] == 0x71);
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+
+        // Dropping the last view copies its page back as well; the frame stays
+        // the caller's to free.
+        SX_REQUIRE(allocator.Unmap(other, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 0);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.bytes_copied_total == 4 * kXMemPageBytes);
+        SX_REQUIRE(store.CopyPageFromStore(frame[0], probe, sizeof(probe)).ok());
+        SX_REQUIRE(probe[0] == 0x92);
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+        SX_REQUIRE(store.FreePages(frame).ok());
+        SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+
+        // A committed frame aliased at a second address in fallback mode: the
+        // first view dropping leaves the frame allocated, the last returns it.
+        SX_REQUIRE(allocator.Commit(base, kXMemPageBytes, Page64K()).ok());
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+        const XMemPfn committed = SoleAllocatedPfn(store);
+        SX_REQUIRE(allocator.Map(other, {committed}).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 2);
+        snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+        SX_REQUIRE(snapshot.aliased_frames == 1);
+        SX_REQUIRE(snapshot.alias_bindings_total == 2);
+        SX_REQUIRE(allocator.Unmap(other, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 1);
+        SX_REQUIRE(store.UsedPageCount() == baseline);
+        SX_REQUIRE(allocator.Unmap(base, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.MappedPageCount() == 0);
+        SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+        SX_REQUIRE(allocator.Release(other, kXMemPageBytes).ok());
+        SX_REQUIRE(allocator.Release(base, kXMemPageBytes).ok());
+
+        // Teardown with two views of one committed frame: the destructor drops
+        // both fallback views, copies both back, and returns the frame once.
+        {
+            XMemVirtualAllocator torn_down(store, metrics);
+            void* range = nullptr;
+            SX_REQUIRE(torn_down.Reserve(nullptr, 2 * kXMemPageBytes, Page64K(), &range).ok());
+            SX_REQUIRE(torn_down.Commit(range, kXMemPageBytes, Page64K()).ok());
+            SX_REQUIRE(store.UsedPageCount() == baseline);
+            const XMemPfn torn_pfn = SoleAllocatedPfn(store);
+            SX_REQUIRE(torn_down.Map(static_cast<uint8_t*>(range) + kXMemPageBytes, {torn_pfn}).ok());
+            SX_REQUIRE(torn_down.MappedPageCount() == 2);
+        }
+        SX_REQUIRE(store.UsedPageCount() == baseline - 1);
+    }
+    XMemVirtualAllocator::SetForceCopyFallbackForTest(false);
     SX_REQUIRE(store.UsedPageCount() == 1);
 }
 
@@ -614,10 +964,12 @@ void TestReleaseByInteriorAddress() {
 // address reported mapped pages for a call that failed.
 //
 // The rollback is reached here through Map, where a bind can be made to fail on
-// demand (the second frame is already bound elsewhere). Map and MapScatter roll
-// their bound pages back through the same RollbackBinding that Commit uses, but
-// their frames are caller-owned, so this call exercises the unbind half of the
-// decision and frees nothing. The frame-ownership half that Commit adds on top
+// demand (the second entry names a frame that is not allocated). Map and
+// MapScatter roll their bound pages back through the same RollbackBinding that
+// Commit uses, but their frames are caller-owned, so this call exercises the
+// unbind half of the decision and frees nothing. The first entry is an alias of
+// a frame another address already holds, so the rollback also has to drop only
+// the alias it added. The frame-ownership half that Commit adds on top
 // is where a frame could be handed back while an address still holds it, and it
 // is covered separately by TestFramesToFree, which drives
 // blackwall::detail::FramesToFree over every combination of bound and
@@ -638,17 +990,26 @@ void TestFailedMapRollsBackBindings() {
     SX_REQUIRE(store.AllocatePages(2, frames).ok());
     const size_t used = store.UsedPageCount();
 
-    // The second frame is bound at other, so binding it again must be refused.
-    SX_REQUIRE(allocator.Map(other, {frames[1]}).ok());
+    // One frame at two addresses is legal now, so the bind is made to fail on
+    // demand with a frame that is not allocated at all: the first entry binds
+    // frames[0], itself an alias of the view at other, and the second entry is
+    // refused.
+    SX_REQUIRE(allocator.Map(other, {frames[0]}).ok());
     SX_REQUIRE(allocator.MappedPageCount() == 1);
 
-    const Status failed = allocator.Map(base, {frames[0], frames[1]});
+    const Status failed = allocator.Map(base, {frames[0], kXMemInvalidPfn});
     SX_REQUIRE(!failed.ok());
     SX_REQUIRE(failed.code == StatusCode::InvalidArgument);
     // The first page was bound before the failure and had to be rolled back.
     SX_REQUIRE(!allocator.IsMapped(base));
     SX_REQUIRE(allocator.MappedPageCount() == 1);
     SX_REQUIRE(allocator.IsMapped(other));
+    // The rollback dropped the alias it added and left the frame's first view
+    // with its own count, so the frame is no longer aliased.
+    XMemMetricsSnapshot snapshot = metrics.Snapshot(allocator.MappedPageCount(), store.UsedPageCount());
+    SX_REQUIRE(snapshot.aliased_frames == 0);
+    SX_REQUIRE(snapshot.max_frame_aliases == 2);
+    SX_REQUIRE(snapshot.alias_bindings_total == 1);
     // Nothing was freed: the frames are caller-owned, and the rollback did not
     // touch the store.
     SX_REQUIRE(store.UsedPageCount() == used);
@@ -658,9 +1019,9 @@ void TestFailedMapRollsBackBindings() {
     // The rolled-back frame is not wedged: it can be bound again, which is
     // exactly what a stale binding (or a frame returned to the store while still
     // bound) would prevent.
-    SX_REQUIRE(allocator.Map(base, {frames[0]}).ok());
+    SX_REQUIRE(allocator.Map(base, {frames[0], frames[1]}).ok());
     SX_REQUIRE(allocator.IsMapped(base));
-    SX_REQUIRE(allocator.MappedPageCount() == 2);
+    SX_REQUIRE(allocator.MappedPageCount() == 3);
 
     SX_REQUIRE(allocator.Decommit(base, 2 * kXMemPageBytes).ok());
     SX_REQUIRE(allocator.Decommit(other, kXMemPageBytes).ok());
@@ -692,6 +1053,11 @@ void TestFramesToFree() {
         o.owned = owned;
         o.bound = bound;
         o.unbound = unbound;
+        return o;
+    };
+    const auto kept = [&outcome](XMemPfn pfn, bool owned, bool bound, bool unbound) {
+        detail::XMemFrameOutcome o = outcome(pfn, owned, bound, unbound);
+        o.keep_allocated = true;
         return o;
     };
 
@@ -761,6 +1127,20 @@ void TestFramesToFree() {
                                      outcome(58, true, false, false),
                                      outcome(59, true, true, true),
                                      outcome(58, true, true, true)}) == (std::vector<XMemPfn>{59, 58}));
+
+    // Issue #771: a frame another live view or a retained frame table entry
+    // still holds stays allocated even when this view's unbind succeeded.
+    SX_REQUIRE(detail::FramesToFree({kept(61, true, true, true)}).empty());
+    SX_REQUIRE(detail::FramesToFree({kept(62, true, false, false)}).empty());
+    // Two views of one owned frame dropped in the same batch and both unbound:
+    // the frame comes back once, in its first position.
+    SX_REQUIRE(detail::FramesToFree({outcome(63, true, true, true),
+                                     outcome(64, true, true, true),
+                                     outcome(63, true, true, true)}) == (std::vector<XMemPfn>{63, 64}));
+    // One kept occurrence vetoes the PFN for the whole batch, so a frame one
+    // remaining view still holds is never freed while that view lives.
+    SX_REQUIRE(detail::FramesToFree({outcome(65, true, true, true),
+                                     kept(65, true, true, true)}).empty());
 
     // Exhaustive over three allocator-owned frames, every combination of bound
     // and unbound, compared against a list built from the rule stated above.
@@ -1089,11 +1469,30 @@ void TestMetricsFrames() {
     SX_REQUIRE(rolled.bytes_copied_frame == 0);
     SX_REQUIRE(rolled.bytes_copied_total == 12288);
 
+    // Frame alias counters: three views over one frame, then dropped back to
+    // one and to none. Two binds added an alias, the peak was three views.
+    metrics.RecordFrameAlias(1);
+    metrics.RecordFrameAlias(2);
+    metrics.RecordFrameAlias(3);
+    const XMemMetricsSnapshot aliased = metrics.Snapshot(3, 1);
+    SX_REQUIRE(aliased.aliased_frames == 1);
+    SX_REQUIRE(aliased.max_frame_aliases == 3);
+    SX_REQUIRE(aliased.alias_bindings_total == 2);
+    metrics.RecordFrameAliasReleased(2);
+    SX_REQUIRE(metrics.Snapshot(3, 1).aliased_frames == 1);
+    metrics.RecordFrameAliasReleased(1);
+    SX_REQUIRE(metrics.Snapshot(3, 1).aliased_frames == 0);
+    metrics.RecordFrameAliasReleased(0);
+    SX_REQUIRE(metrics.Snapshot(3, 1).aliased_frames == 0);
+
     metrics.Reset();
     const XMemMetricsSnapshot cleared = metrics.Snapshot(0, 0);
     SX_REQUIRE(cleared.page_ops == 0);
     SX_REQUIRE(cleared.bytes_copied_total == 0);
     SX_REQUIRE(cleared.failed_copies_total == 0);
+    SX_REQUIRE(cleared.aliased_frames == 0);
+    SX_REQUIRE(cleared.max_frame_aliases == 0);
+    SX_REQUIRE(cleared.alias_bindings_total == 0);
 }
 
 void TestHeapPlanSelection() {
@@ -1560,6 +1959,571 @@ void TestRuntimeRangePolicy() {
     SX_REQUIRE(!XMemRungGpuReadsIdentityPages(XMemRung::Refused));
 }
 
+// ---------------------------------------------------------------------------
+// Issue #638 - guest XMem allocations routed through the range policy
+// ---------------------------------------------------------------------------
+
+XMemGuestHeapOpenFn AcceptingProbe(int* calls, XMemRangeDescriptor* seen,
+                                   uintptr_t heap_token = 0xABCD1234u) {
+    return [calls, seen, heap_token](const XMemRangeDescriptor& range,
+                                     XMemGuestHeapPlacement& placement) {
+        if (calls) {
+            ++*calls;
+        }
+        if (seen) {
+            *seen = range;
+        }
+        placement.base = range.base;
+        placement.size = range.size;
+        placement.heap = reinterpret_cast<void*>(heap_token);
+        return XMemProbeOutcome::Ok;
+    };
+}
+
+void TestGuestRouteSwitch() {
+    SX_REQUIRE(!XMemOpenHeapSwitchIsOn(nullptr));
+    SX_REQUIRE(!XMemOpenHeapSwitchIsOn(""));
+    SX_REQUIRE(!XMemOpenHeapSwitchIsOn("0"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("1"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("true"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("yes"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn("00"));
+    SX_REQUIRE(XMemOpenHeapSwitchIsOn(" 0"));
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::Unchanged)) == "unchanged");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::OpenedHeap)) == "opened-heap");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::CustomUmaHeap)) ==
+               "custom-uma-heap");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::StagingCopy)) ==
+               "staging-copy");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::Refused)) == "refused");
+    SX_REQUIRE(std::string(XMemGuestRouteActionName(XMemGuestRouteAction::FellThrough)) ==
+               "fell-through");
+}
+
+void TestGuestRouteSwitchOff() {
+    // With the switch off nothing changes: no policy decision, no counter, no
+    // probe call and no refusal line, even with a probe installed.
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    SX_REQUIRE(!router.IsEnabled());
+    int probe_calls = 0;
+    router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+    SX_REQUIRE(router.HasHeapOpener());
+
+    XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    range.allocation_base = 0;
+    range.allocation_size = 0;
+    const XMemGuestAllocationRoute route = router.Route(range);
+    SX_REQUIRE(!route.observed);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::Unchanged);
+    SX_REQUIRE(probe_calls == 0);
+    const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+    SX_REQUIRE(stats.observed == 0);
+    SX_REQUIRE(stats.opened_heap == 0);
+    SX_REQUIRE(stats.probe_ok == 0);
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.refused_ranges == 0);
+    SX_REQUIRE(snapshot.bytes_copied_total == 0);
+    for (size_t rung = 0; rung < 4; ++rung) {
+        for (size_t cls = 0; cls < static_cast<size_t>(XMemRangeClass::Count); ++cls) {
+            SX_REQUIRE(snapshot.ranges_by_rung[rung][cls] == 0);
+        }
+    }
+    SX_REQUIRE(policy.RefusalLog().empty());
+}
+
+void TestGuestRouteOpenedHeap() {
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    router.SetEnabled(true);
+    SX_REQUIRE(router.IsEnabled());
+
+    // A synthetic guest allocation whose size and alignment match an openable
+    // heap: a whole 2 MiB cluster at a 64 KiB aligned base.
+    XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    range.gpu_writes = true;
+    range.allocation_base = 0;  // the router completes the whole allocation
+    range.allocation_size = 0;
+    int probe_calls = 0;
+    XMemRangeDescriptor seen{};
+    router.SetHeapOpener(AcceptingProbe(&probe_calls, &seen));
+
+    const XMemGuestAllocationRoute route = router.Route(range);
+    SX_REQUIRE(route.observed);
+    SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::OpenedHeap);
+    SX_REQUIRE(route.probe_outcome == XMemProbeOutcome::Ok);
+    SX_REQUIRE(route.placement.base == range.base);
+    SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+    SX_REQUIRE(route.placement.heap != nullptr);
+    SX_REQUIRE(probe_calls == 1);
+    SX_REQUIRE(seen.base == range.base);
+    SX_REQUIRE(seen.size == kXMemClusterBytes);
+    SX_REQUIRE(seen.allocation_base == range.base);
+    SX_REQUIRE(seen.allocation_size == kXMemClusterBytes);
+    SX_REQUIRE(seen.committed);
+    SX_REQUIRE(seen.one_protection);
+    SX_REQUIRE(seen.cross_adapter_flag);
+    SX_REQUIRE(seen.base % kXMemPageBytes == 0);
+    SX_REQUIRE(seen.size % kXMemPageBytes == 0);
+
+    XMemGuestAllocationRouter::Stats stats = router.GetStats();
+    SX_REQUIRE(stats.observed == 1);
+    SX_REQUIRE(stats.opened_heap == 1);
+    SX_REQUIRE(stats.opened_heap_bytes == kXMemClusterBytes);
+    SX_REQUIRE(stats.probe_ok == 1);
+    SX_REQUIRE(stats.fell_through == 0);
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+    SX_REQUIRE(snapshot.bytes_copied_by_class[static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 0);
+
+    // On an integrated adapter the same openable range takes rung 1 and no
+    // heap is opened, so the probe is not asked.
+    XMemMetrics uma_metrics;
+    XMemRangePolicy uma_policy(uma_metrics, IntegratedAdapterInfo());
+    XMemGuestAllocationRouter uma_router(uma_policy);
+    uma_router.SetEnabled(true);
+    int uma_probe_calls = 0;
+    uma_router.SetHeapOpener(AcceptingProbe(&uma_probe_calls, nullptr));
+    const XMemGuestAllocationRoute uma_route = uma_router.Route(
+        MakeXMemGuestAllocationDescriptor(0x0000015100000000ull, kXMemClusterBytes,
+                                          XMemRangeClass::R2CpuAndGpu));
+    SX_REQUIRE(uma_route.observed);
+    SX_REQUIRE(uma_route.served.rung == XMemRung::CustomUmaHeap);
+    SX_REQUIRE(uma_route.action == XMemGuestRouteAction::CustomUmaHeap);
+    SX_REQUIRE(uma_probe_calls == 0);
+    stats = uma_router.GetStats();
+    SX_REQUIRE(stats.custom_uma_heap == 1);
+    SX_REQUIRE(stats.probe_ok == 0);
+    SX_REQUIRE(stats.probe_skipped == 0);
+    SX_REQUIRE(uma_metrics.Snapshot(0, 0).ranges_by_rung[0][static_cast<size_t>(
+                  XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
+void TestGuestRouteStagingCopy() {
+    // A range that cannot open a heap stays on rung 2 and is counted: the copy
+    // bytes land in its class, the probe is never asked and the shim path is
+    // unchanged.
+    const auto expect_staging = [](const XMemRangeDescriptor& input, const char* clause) {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+        const XMemGuestAllocationRoute route = router.Route(input);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::StagingCopy);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::StagingCopy);
+        SX_REQUIRE(HasReason(route.reason, clause));
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(probe_calls == 0);
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.observed == 1);
+        SX_REQUIRE(stats.staging_copy == 1);
+        SX_REQUIRE(stats.opened_heap == 0);
+        SX_REQUIRE(stats.fell_through == 0);
+        SX_REQUIRE(stats.probe_ok == 0);
+        SX_REQUIRE(stats.probe_skipped == 0);
+        const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+        const size_t cls = static_cast<size_t>(input.range_class);
+        SX_REQUIRE(snapshot.ranges_by_rung[1][cls] == 1);
+        SX_REQUIRE(snapshot.bytes_copied_by_class[cls] == 2 * input.size);
+    };
+
+    // Ceiling: 4 GiB openable, one 64 KiB page over it takes rung 2.
+    XMemRangeDescriptor over_ceiling = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemExistingHeapCeilingBytes + kXMemPageBytes,
+        XMemRangeClass::R2CpuAndGpu);
+    expect_staging(over_ceiling, "P8-ceiling");
+
+    // Alignment: an unaligned size or base is refused by P2.
+    XMemRangeDescriptor unaligned_size = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes + 4096, XMemRangeClass::R1GpuReadOnce);
+    expect_staging(unaligned_size, "P2-own-allocation");
+    XMemRangeDescriptor unaligned_base = MakeXMemGuestAllocationDescriptor(
+        0x0000015000001000ull, kXMemClusterBytes, XMemRangeClass::R1GpuReadOnce);
+    expect_staging(unaligned_base, "P2-own-allocation");
+    XMemRangeDescriptor empty = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, 0, XMemRangeClass::R1GpuReadOnce);
+    XMemMetrics empty_metrics;
+    XMemRangePolicy empty_policy(empty_metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter empty_router(empty_policy);
+    empty_router.SetEnabled(true);
+    const XMemGuestAllocationRoute empty_route = empty_router.Route(empty);
+    SX_REQUIRE(empty_route.served.rung == XMemRung::StagingCopy);
+    SX_REQUIRE(empty_route.action == XMemGuestRouteAction::StagingCopy);
+    SX_REQUIRE(empty_router.GetStats().staging_copy == 1);
+
+    // A range that is not committed and a bound GPU write target.
+    XMemRangeDescriptor not_committed = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    not_committed.committed = false;
+    expect_staging(not_committed, "P3-committed");
+    XMemRangeDescriptor write_target = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    write_target.gpu_write_target = true;
+    expect_staging(write_target, "P7-not-a-gpu-write-target");
+
+    // R4 takes rung 2 regardless of the predicate.
+    XMemRangeDescriptor render_target = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R4RenderTarget);
+    expect_staging(render_target, "write-target-needs-vram");
+
+    // The exact ceiling is still openable and takes rung 3.
+    XMemMetrics ceiling_metrics;
+    XMemRangePolicy ceiling_policy(ceiling_metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter ceiling_router(ceiling_policy);
+    ceiling_router.SetEnabled(true);
+    int ceiling_probe_calls = 0;
+    ceiling_router.SetHeapOpener(AcceptingProbe(&ceiling_probe_calls, nullptr));
+    XMemRangeDescriptor at_ceiling = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemExistingHeapCeilingBytes, XMemRangeClass::R2CpuAndGpu);
+    const XMemGuestAllocationRoute at_ceiling_route = ceiling_router.Route(at_ceiling);
+    SX_REQUIRE(at_ceiling_route.served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(at_ceiling_route.action == XMemGuestRouteAction::OpenedHeap);
+    SX_REQUIRE(ceiling_probe_calls == 1);
+    SX_REQUIRE(ceiling_router.GetStats().opened_heap == 1);
+    SX_REQUIRE(ceiling_metrics.Snapshot(0, 0)
+                   .ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
+void TestGuestRouteProbeOutcomes() {
+    // A rung 3 decision where the probe does not accept falls through to the
+    // current path and is counted under the outcome the probe returned.
+    struct Row {
+        XMemProbeOutcome outcome;
+        const char* reason_tag;
+    };
+    const Row rows[] = {
+        {XMemProbeOutcome::Refused, "probe=refused"},
+        {XMemProbeOutcome::Unsupported, "probe=unsupported"},
+        {XMemProbeOutcome::Skipped, "probe=skipped"},
+        {XMemProbeOutcome::Failed, "probe=failed"},
+    };
+    for (const Row& row : rows) {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        const XMemProbeOutcome outcome = row.outcome;
+        router.SetHeapOpener([outcome](const XMemRangeDescriptor&,
+                                       XMemGuestHeapPlacement& placement) {
+            placement.heap = nullptr;
+            return outcome;
+        });
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+        SX_REQUIRE(route.probe_outcome == row.outcome);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(HasReason(route.reason, row.reason_tag));
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.fell_through == 1);
+        SX_REQUIRE(stats.opened_heap == 0);
+        SX_REQUIRE(stats.opened_heap_bytes == 0);
+        SX_REQUIRE(stats.probe_ok == 0);
+        SX_REQUIRE(metrics.Snapshot(0, 0)
+                       .ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+    }
+
+    // No probe installed: the rung 3 decision is still recorded and the range
+    // falls through, counted as a skipped probe.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        SX_REQUIRE(!router.HasHeapOpener());
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+        SX_REQUIRE(route.probe_outcome == XMemProbeOutcome::Skipped);
+        SX_REQUIRE(HasReason(route.reason, "probe=missing"));
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.fell_through == 1);
+        SX_REQUIRE(stats.probe_skipped == 1);
+    }
+
+    // R6 is refused and logged by the policy; the opener is never asked.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R6Other));
+        SX_REQUIRE(route.served.rung == XMemRung::Refused);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::Refused);
+        SX_REQUIRE(probe_calls == 0);
+        SX_REQUIRE(router.GetStats().refused == 1);
+        const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+        SX_REQUIRE(snapshot.refused_ranges == 1);
+        SX_REQUIRE(snapshot.refused_distinct_ranges == 1);
+        SX_REQUIRE(policy.RefusalLog().size() == 1);
+    }
+}
+
+void TestGuestRouteLiveOpenerWithoutDevice() {
+    // Issue #767: the live opener with no registered process device answers
+    // Skipped at the rung 3 decision and leaves the current shim path alone.
+    XMemSetProcessDevice(nullptr);
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    router.SetEnabled(true);
+    router.SetHeapOpener(MakeXMemLiveHeapOpener());
+    SX_REQUIRE(router.HasHeapOpener());
+    const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+    SX_REQUIRE(route.observed);
+    SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+    SX_REQUIRE(route.probe_outcome == XMemProbeOutcome::Skipped);
+    SX_REQUIRE(route.placement.heap == nullptr);
+    const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+    SX_REQUIRE(stats.probe_skipped == 1);
+    SX_REQUIRE(stats.fell_through == 1);
+    SX_REQUIRE(stats.opened_heap == 0);
+    const XMemMetricsSnapshot snapshot = metrics.Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
+void TestGuestRouteRuntimeOwned() {
+    XMemRuntime runtime(32ull * 1024ull * 1024ull);
+    SX_REQUIRE(runtime.Initialize(DiscreteAdapterInfo()).ok());
+    XMemGuestAllocationRouter& router = runtime.GuestAllocations();
+    SX_REQUIRE(!router.IsEnabled());
+    XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+        0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    SX_REQUIRE(!router.Route(range).observed);
+
+    router.SetEnabled(true);
+    int probe_calls = 0;
+    router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr, 0x5A5Aull));
+    const XMemGuestAllocationRoute route = router.Route(range);
+    SX_REQUIRE(route.action == XMemGuestRouteAction::OpenedHeap);
+    SX_REQUIRE(route.placement.heap == reinterpret_cast<void*>(static_cast<uintptr_t>(0x5A5Aull)));
+    SX_REQUIRE(probe_calls == 1);
+    SX_REQUIRE(router.GetStats().opened_heap == 1);
+    const XMemMetricsSnapshot snapshot = runtime.Metrics().Snapshot(0, 0);
+    SX_REQUIRE(snapshot.ranges_by_rung[2][static_cast<size_t>(XMemRangeClass::R2CpuAndGpu)] == 1);
+}
+
+void TestGuestRoutePlacementOnEveryRung() {
+    // Issue #847: a router driven with rungs 1, 2, 3 and 4 records the rung,
+    // the placement and the action on every observed call, and a refused range
+    // falls through to the page table with a count.
+    const uint64_t base = 0x0000015400000000ull;
+
+    // Rung 1: integrated adapter, no heap opened, the range's own placement.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, IntegratedAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr));
+        const XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+        const XMemGuestAllocationRoute route = router.Route(range);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::CustomUmaHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::CustomUmaHeap);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(probe_calls == 0);
+        SX_REQUIRE(router.GetStats().custom_uma_heap == 1);
+    }
+
+    // Rung 2: the range cannot open a heap, the page table serves its own
+    // base and size and the copy bytes are counted in the class.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+        range.committed = false;
+        const XMemGuestAllocationRoute route = router.Route(range);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::StagingCopy);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::StagingCopy);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(router.GetStats().staging_copy == 1);
+    }
+
+    // Rung 3: the probe's opened placement is the one recorded.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        int probe_calls = 0;
+        router.SetHeapOpener(AcceptingProbe(&probe_calls, nullptr, 0x8470ull));
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::OpenedHeap);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == reinterpret_cast<void*>(static_cast<uintptr_t>(0x8470ull)));
+        SX_REQUIRE(probe_calls == 1);
+        SX_REQUIRE(router.GetStats().opened_heap == 1);
+    }
+
+    // Rung 3 refused by the probe: the placement returns to the range's own
+    // base and size and the fall-through is counted.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        router.SetHeapOpener([](const XMemRangeDescriptor&, XMemGuestHeapPlacement& placement) {
+            placement = {};
+            return XMemProbeOutcome::Refused;
+        });
+        const XMemGuestAllocationRoute route = router.Route(MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+        SX_REQUIRE(route.served.rung == XMemRung::OpenedHeap);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::FellThrough);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        const XMemGuestAllocationRouter::Stats stats = router.GetStats();
+        SX_REQUIRE(stats.fell_through == 1);
+        SX_REQUIRE(stats.probe_refused == 1);
+    }
+
+    // Rung 4: refused and logged, the page table serves the range unchanged
+    // and both the router and the policy count the refusal.
+    {
+        XMemMetrics metrics;
+        XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter router(policy);
+        router.SetEnabled(true);
+        const XMemRangeDescriptor range = MakeXMemGuestAllocationDescriptor(
+            base, kXMemClusterBytes, XMemRangeClass::R6Other);
+        const XMemGuestAllocationRoute route = router.Route(range);
+        SX_REQUIRE(route.observed);
+        SX_REQUIRE(route.served.rung == XMemRung::Refused);
+        SX_REQUIRE(route.action == XMemGuestRouteAction::Refused);
+        SX_REQUIRE(route.placement.base == base);
+        SX_REQUIRE(route.placement.size == kXMemClusterBytes);
+        SX_REQUIRE(route.placement.heap == nullptr);
+        SX_REQUIRE(router.GetStats().refused == 1);
+        SX_REQUIRE(metrics.Snapshot(0, 0).refused_ranges == 1);
+        SX_REQUIRE(!policy.RefusalLog().empty());
+    }
+}
+
+void TestGuestRouteDescriptorOptions() {
+    // Issue #847: the switch parser and the descriptor flags. The descriptor
+    // carries the watch and file-backed options only when the switches set
+    // them; the default empty options leave both off.
+    SX_REQUIRE(!XMemSwitchIsOn(nullptr));
+    SX_REQUIRE(!XMemSwitchIsOn(""));
+    SX_REQUIRE(!XMemSwitchIsOn("0"));
+    SX_REQUIRE(XMemSwitchIsOn("1"));
+    SX_REQUIRE(XMemSwitchIsOn("true"));
+    SX_REQUIRE(XMemSwitchIsOn("00"));
+
+    const XMemRangeDescriptor plain = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+    SX_REQUIRE(!plain.dirty_page_watch);
+    SX_REQUIRE(!plain.file_backed_sections);
+
+    XMemSectionOptions watch_on;
+    watch_on.dirty_page_tracking = true;
+    const XMemRangeDescriptor watched = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu, watch_on);
+    SX_REQUIRE(watched.dirty_page_watch);
+    SX_REQUIRE(!watched.file_backed_sections);
+
+    XMemSectionOptions file_on;
+    file_on.file_backed_sections = true;
+    const XMemRangeDescriptor file_backed = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu, file_on);
+    SX_REQUIRE(!file_backed.dirty_page_watch);
+    SX_REQUIRE(file_backed.file_backed_sections);
+
+    XMemSectionOptions both;
+    both.dirty_page_tracking = true;
+    both.file_backed_sections = true;
+    const XMemRangeDescriptor armed = MakeXMemGuestAllocationDescriptor(
+        0x0000015500000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu, both);
+    SX_REQUIRE(armed.dirty_page_watch);
+    SX_REQUIRE(armed.file_backed_sections);
+}
+
+void TestGuestRouteArmedWatch() {
+    // Issue #847: an armed guest allocation registers its range with the dirty
+    // watch and reports a watched range on the existing router stats. A
+    // descriptor without the options arms nothing.
+    XMemDirtyPageWatch& watch = XMemDirtyPageWatch::Instance();
+    XMemMetrics metrics;
+    XMemRangePolicy policy(metrics, DiscreteAdapterInfo());
+    XMemGuestAllocationRouter router(policy);
+    router.SetEnabled(true);
+
+    const uint64_t armed_base = 0x0000015600000000ull;
+    const uint64_t armed_size = kXMemClusterBytes;
+    const size_t registered_before = watch.RegisteredRangeCount();
+    XMemSectionOptions options;
+    options.dirty_page_tracking = true;
+    options.file_backed_sections = true;
+    XMemRangeDescriptor armed_range = MakeXMemGuestAllocationDescriptor(
+        armed_base, armed_size, XMemRangeClass::R2CpuAndGpu, options);
+    armed_range.committed = false;  // rung 2, so the shim path serves the range
+    const XMemGuestAllocationRoute armed_route = router.Route(armed_range);
+    SX_REQUIRE(armed_route.observed);
+    SX_REQUIRE(armed_route.served.rung == XMemRung::StagingCopy);
+    SX_REQUIRE(armed_route.action == XMemGuestRouteAction::StagingCopy);
+    SX_REQUIRE(armed_route.placement.base == armed_base);
+    SX_REQUIRE(armed_route.placement.size == armed_size);
+    SX_REQUIRE(router.IsRangeWatched(armed_base, armed_size));
+    SX_REQUIRE(router.WatchedRangeCount() == 1);
+    SX_REQUIRE(watch.IsRangeRegistered(armed_base, armed_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before + 1);
+    const XMemGuestAllocationRouter::Stats armed_stats = router.GetStats();
+    SX_REQUIRE(armed_stats.armed_dirty_page_watch == 1);
+    SX_REQUIRE(armed_stats.armed_file_backed == 1);
+    SX_REQUIRE(armed_stats.watched_ranges == 1);
+    SX_REQUIRE(armed_stats.watched_range_bytes == armed_size);
+
+    // A descriptor with the options off arms nothing and counts nothing.
+    const uint64_t plain_base = 0x0000015700000000ull;
+    const XMemGuestAllocationRoute plain_route = router.Route(MakeXMemGuestAllocationDescriptor(
+        plain_base, armed_size, XMemRangeClass::R2CpuAndGpu));
+    SX_REQUIRE(plain_route.observed);
+    SX_REQUIRE(!router.IsRangeWatched(plain_base, armed_size));
+    SX_REQUIRE(router.WatchedRangeCount() == 1);
+    SX_REQUIRE(!watch.IsRangeRegistered(plain_base, armed_size));
+    const XMemGuestAllocationRouter::Stats plain_stats = router.GetStats();
+    SX_REQUIRE(plain_stats.armed_dirty_page_watch == 1);
+    SX_REQUIRE(plain_stats.armed_file_backed == 1);
+    SX_REQUIRE(plain_stats.watched_ranges == 1);
+    SX_REQUIRE(plain_stats.watched_range_bytes == armed_size);
+
+    watch.UnregisterRange(armed_base, armed_size);
+    SX_REQUIRE(!watch.IsRangeRegistered(armed_base, armed_size));
+    SX_REQUIRE(watch.RegisteredRangeCount() == registered_before);
+}
+
 void TestRuntimeSelfTest() {
     XMemAdapterMemoryInfo adapter{};
     adapter.description = "synthetic";
@@ -1614,6 +2578,74 @@ void TestD3D12HeapPlanOnAdapter() {
     const XMemAdapterMemoryInfo dxgi_only = QueryXMemAdapterMemoryInfo();
     SX_REQUIRE(!dxgi_only.uma);
 
+    // Issue #767: the live existing-heaps probe caches its support answer per
+    // device and opens over a committed range when the adapter reports the
+    // feature. A refused range leaves the router on the shim path.
+    void* device = backend.NativeDevice();
+    XMemClearProcessDevice(device);
+    XMemSetProcessDevice(device);
+    SX_REQUIRE(XMemProcessDevice() == device);
+    const XMemLiveProbeStats probe_before = XMemLiveProbeStatsSnapshot();
+    XMemExistingHeapSupport support{};
+    const XMemProbeOutcome support_outcome = XMemProbeExistingHeapSupport(device, &support);
+    const XMemLiveProbeStats probe_after = XMemLiveProbeStatsSnapshot();
+    SX_REQUIRE(probe_after.device_probes == probe_before.device_probes + 1);
+    SX_REQUIRE(support_outcome == support.outcome);
+    SX_REQUIRE(support_outcome == XMemProbeOutcome::Ok ||
+               support_outcome == XMemProbeOutcome::Unsupported);
+    XMemExistingHeapSupport cached{};
+    SX_REQUIRE(XMemProbeExistingHeapSupport(device, &cached) == support_outcome);
+    const XMemLiveProbeStats probe_cached = XMemLiveProbeStatsSnapshot();
+    SX_REQUIRE(probe_cached.device_probes == probe_after.device_probes);
+    SX_REQUIRE(probe_cached.device_cache_hits == probe_after.device_cache_hits + 1);
+
+    void* region = VirtualAlloc(nullptr, static_cast<size_t>(kXMemClusterBytes),
+                                MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    SX_REQUIRE(region != nullptr);
+    {
+        XMemMetrics live_metrics;
+        XMemRangePolicy live_policy(live_metrics, DiscreteAdapterInfo());
+        XMemGuestAllocationRouter live_router(live_policy);
+        live_router.SetEnabled(true);
+        live_router.SetHeapOpener(MakeXMemLiveHeapOpener());
+        XMemRangeDescriptor live_range = MakeXMemGuestAllocationDescriptor(
+            reinterpret_cast<uint64_t>(region), kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu);
+        live_range.gpu_writes = true;
+        const XMemGuestAllocationRoute live_route = live_router.Route(live_range);
+        SX_REQUIRE(live_route.served.rung == XMemRung::OpenedHeap);
+        const XMemLiveProbeStats after_route = XMemLiveProbeStatsSnapshot();
+        SX_REQUIRE(after_route.device_probes == probe_cached.device_probes);
+        if (support_outcome == XMemProbeOutcome::Ok) {
+            SX_REQUIRE(live_route.action == XMemGuestRouteAction::OpenedHeap);
+            SX_REQUIRE(live_route.probe_outcome == XMemProbeOutcome::Ok);
+            SX_REQUIRE(live_route.placement.heap != nullptr);
+            SX_REQUIRE(after_route.opens_ok == probe_cached.opens_ok + 1);
+        } else {
+            SX_REQUIRE(live_route.action == XMemGuestRouteAction::FellThrough);
+            SX_REQUIRE(live_route.probe_outcome == XMemProbeOutcome::Unsupported);
+            SX_REQUIRE(live_route.placement.heap == nullptr);
+        }
+        const XMemGuestAllocationRouter::Stats live_stats = live_router.GetStats();
+        SX_REQUIRE(live_stats.opened_heap + live_stats.fell_through == 1);
+        SX_REQUIRE(live_stats.fell_through == 1 || live_stats.probe_ok == 1);
+
+        if (support_outcome == XMemProbeOutcome::Ok) {
+            const XMemGuestAllocationRoute refused = live_router.Route(MakeXMemGuestAllocationDescriptor(
+                0x0000015000000000ull, kXMemClusterBytes, XMemRangeClass::R2CpuAndGpu));
+            SX_REQUIRE(refused.served.rung == XMemRung::OpenedHeap);
+            SX_REQUIRE(refused.action == XMemGuestRouteAction::FellThrough);
+            SX_REQUIRE(refused.probe_outcome == XMemProbeOutcome::Refused);
+            SX_REQUIRE(refused.placement.heap == nullptr);
+            SX_REQUIRE(live_router.GetStats().probe_refused == 1);
+            const XMemLiveProbeStats after_refusal = XMemLiveProbeStatsSnapshot();
+            SX_REQUIRE(after_refusal.opens_refused == after_route.opens_refused + 1);
+            SX_REQUIRE(after_refusal.device_probes == probe_cached.device_probes);
+        }
+    }
+    XMemClearProcessDevice(device);
+    SX_REQUIRE(XMemProcessDevice() == nullptr);
+    VirtualFree(region, 0, MEM_RELEASE);
+
     const XMemHeapPlan plan = SelectXMemHeapPlan(info);
     std::string detail;
     const Status st = backend.ValidateXMemHeapPlan(plan, kXMemClusterBytes, detail);
@@ -1642,6 +2674,7 @@ void TestD3D12HeapPlanOnAdapter() {
 
 int main(int argc, char** argv) {
     std::printf("xmem mapping mode: %s\n", XMemVirtualAllocator::MappingModeName());
+    RequireValidIdentityHints(kHint64K, kHint64KSecond, kHint2MB);
     const struct {
         const char* name;
         void (*run)();
@@ -1652,7 +2685,9 @@ int main(int argc, char** argv) {
         {"concurrent-copy", TestConcurrentCopyAndClusterRelease},
         {"reserve-hint", TestReserveHintContracts},
         {"identity-allocator", TestIdentityAllocator},
-        {"pfn-bound-once", TestPfnBoundAtMostOnce},
+        {"frame-alias-mapping", TestFrameAliasMapping},
+        {"committed-frame-alias", TestCommittedFrameAliasReleasesOnLastView},
+        {"frame-alias-copy-fallback", TestFrameAliasCopyFallback},
         {"unmap-returns-frames", TestUnmapReturnsCommittedFrames},
         {"decommit-bounds", TestDecommitStaysInsideReservation},
         {"unmap-bounds", TestUnmapStaysInsideReservation},
@@ -1660,6 +2695,9 @@ int main(int argc, char** argv) {
         {"failed-map-rollback", TestFailedMapRollsBackBindings},
         {"frames-to-free", TestFramesToFree},
         {"hintless-2mb-reservation", TestHintless2MBReservationIsCommittable},
+#if defined(__linux__)
+        {"hintless-arena-blocked", TestHintlessReservationEscapesBlockedArena},
+#endif
         {"reservation-modes", TestReservationModesAndCopyFallback},
         {"destructor-teardown", TestDestructorReturnsOwnedFrames},
         {"destructor-copies-fallback", TestDestructorCopiesFallbackPagesToStore},
@@ -1673,6 +2711,16 @@ int main(int argc, char** argv) {
         {"refusal-is-visible", TestRefusalIsVisible},
         {"copy-bytes-by-class", TestCopyBytesByClass},
         {"runtime-range-policy", TestRuntimeRangePolicy},
+        {"guest-route-switch", TestGuestRouteSwitch},
+        {"guest-route-switch-off", TestGuestRouteSwitchOff},
+        {"guest-route-opened-heap", TestGuestRouteOpenedHeap},
+        {"guest-route-staging-copy", TestGuestRouteStagingCopy},
+        {"guest-route-probe-outcomes", TestGuestRouteProbeOutcomes},
+        {"guest-route-live-opener-no-device", TestGuestRouteLiveOpenerWithoutDevice},
+        {"guest-route-runtime-owned", TestGuestRouteRuntimeOwned},
+        {"guest-route-placement-every-rung", TestGuestRoutePlacementOnEveryRung},
+        {"guest-route-descriptor-options", TestGuestRouteDescriptorOptions},
+        {"guest-route-armed-watch", TestGuestRouteArmedWatch},
         {"runtime-selftest", TestRuntimeSelfTest},
         {"runtime-is-opt-in", TestRuntimeIsOptIn},
 #if defined(_WIN32)

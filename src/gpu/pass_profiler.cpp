@@ -99,6 +99,48 @@ std::vector<PassInterval> ListPassJournal::TakeClosed() {
     return taken;
 }
 
+// Issue #757: the device-free half of the per-frame GPU execution time pair.
+// The ticks are injected, so the conversion and the bounded pair are tested
+// with no device and no clock.
+std::optional<uint64_t> ResolveFrameGpuUs(uint64_t begin_ticks, uint64_t end_ticks,
+                                          uint64_t frequency_hz) {
+    if (frequency_hz == 0 || end_ticks <= begin_ticks) return std::nullopt;
+    const uint64_t delta = end_ticks - begin_ticks;
+    // A whole-second span is refused before any multiplication can overflow.
+    const uint64_t seconds = delta / frequency_hz;
+    if (seconds >= kFrameGpuMaxUs / 1000000) return std::nullopt;
+    const uint64_t remainder = delta % frequency_hz;
+    uint64_t remainder_us = 0;
+    if (remainder <= UINT64_MAX / 1000000) {
+        remainder_us = (remainder * 1000000) / frequency_hz;
+    } else {
+        remainder_us = static_cast<uint64_t>((static_cast<long double>(remainder) * 1000000.0L) /
+                                             static_cast<long double>(frequency_hz));
+    }
+    const uint64_t us = seconds * 1000000 + remainder_us;
+    if (us >= kFrameGpuMaxUs) return std::nullopt;
+    return us;
+}
+
+bool FrameGpuTimestampPair::Begin(const FrameGpuTicks& tick) {
+    if (open_ || tick.frequency_hz == 0) return false;
+    SlotPair pair{};
+    if (!ring_.Allocate(&pair)) return false;
+    pair_ = pair;
+    begin_ = tick;
+    open_ = true;
+    return true;
+}
+
+std::optional<uint64_t> FrameGpuTimestampPair::End(const FrameGpuTicks& tick) {
+    if (!open_) return std::nullopt;
+    open_ = false;
+    ring_.Release(pair_);
+    pair_ = SlotPair{};
+    if (tick.frequency_hz != begin_.frequency_hz) return std::nullopt;
+    return ResolveFrameGpuUs(begin_.ticks, tick.ticks, tick.frequency_hz);
+}
+
 namespace {
 
 // A pass whose edges did not both come back is untimed, never a guess.

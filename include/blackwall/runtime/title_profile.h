@@ -5,11 +5,31 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
+#include <vector>
 
 #include "blackwall/core/config.h"
 #include "blackwall/core/status.h"
 
 namespace blackwall {
+
+// Issue #588: the title profile schema version. The file carries an optional
+// integer `version` key. Version 1 is current; version 0 is the legacy
+// unversioned file (and the explicit `"version": 0`) and stays accepted.
+// Both accepted versions are validated against the version 1 key set, so an
+// older accepted file takes the same key precedence as a version 1 file:
+// explicit CLI flag > process environment > profile key > default. Any other
+// version is refused with the version and the accepted range named.
+inline constexpr int kTitleProfileMinVersion = 0;
+inline constexpr int kTitleProfileVersion = 1;
+
+// Issue #860: the title profile document tag. A profile file carries the
+// integer `version` key instead of the shared `schema` string member, so the
+// tag names the version 1 document shape in docs/SCHEMAS.md section 10 and the
+// schema drift test: `version` 1 is this tag, `version` 0 (explicit or absent)
+// is the legacy unversioned shape accepted under the same key set. The tag is
+// never written to a profile file and is not a profile key.
+inline constexpr char kTitleProfileSchema[] = "blackwall.title-profile/1";
 
 // Safe per-title runtime knobs loaded from an external, user-supplied
 // `profiles/<title_id>.json` file. blackwall-core carries no bundled profiles
@@ -17,6 +37,10 @@ namespace blackwall {
 // default". CLI flags and environment variables take precedence over profile
 // values, which take precedence over compiled-in defaults.
 struct TitleProfile {
+    // The schema version the loaded file declared: kTitleProfileVersion when
+    // the file carries `"version": 1`, and kTitleProfileMinVersion for a
+    // legacy unversioned file or an explicit `"version": 0`.
+    int schema_version = kTitleProfileMinVersion;
     std::optional<bool> prefer_warp;           // BLACKWALL_PREFER_WARP
     std::optional<std::string> gpu_backend;    // BLACKWALL_GPU_BACKEND
     std::optional<std::string> shader_override_dir;  // BLACKWALL_SHADER_OVERRIDE_DIR
@@ -35,22 +59,98 @@ struct TitleProfile {
     // mapped refuses the boot instead of picking a free one.
     std::optional<char> package_drive;         // BLACKWALL_PACKAGE_DRIVE
     std::optional<bool> require_drive;         // --require-drive
+    // Issue #588: the safe-mode key. Precedence for the resolved value is
+    // explicit CLI override > BLACKWALL_SAFE_MODE > this key > off.
+    std::optional<bool> safe_mode;             // BLACKWALL_SAFE_MODE
+    // Issue #750: the console-parity class B switches. Each key is optional,
+    // defaults to off, and publishes to its environment switch only when the
+    // environment does not already set it. Precedence for each is explicit CLI
+    // flag > existing environment value > profile key > off. Safe mode wins
+    // over a key that arms a switch in the safe-mode disabled set: the runner
+    // publishes 0 to that switch after the profile is published.
+    std::optional<bool> d3d12x_translate;      // BLACKWALL_D3D12X_TRANSLATE
+    std::optional<bool> d3d12x_extended_slots; // BLACKWALL_D3D12X_EXTENDED_SLOTS
+    std::optional<bool> d3d12x_format_parity;  // BLACKWALL_D3D12X_FORMAT_PARITY
+    std::optional<bool> descriptor_mirror;     // BLACKWALL_DESCRIPTOR_MIRROR
+    std::optional<bool> gpu_state_shadow;      // BLACKWALL_GPU_STATE_SHADOW
+    std::optional<bool> pso_evict;             // BLACKWALL_PSO_EVICT
+    std::optional<bool> shader_heap_ceiling;   // BLACKWALL_SHADER_HEAP_CEILING
+    std::optional<bool> spill_arena;           // BLACKWALL_SPILL_ARENA
+    std::optional<bool> split_submissions;     // BLACKWALL_SPLIT_SUBMISSIONS
+    std::optional<bool> thread_placement;      // BLACKWALL_THREAD_PLACEMENT
+    std::optional<bool> vram_slabs;            // BLACKWALL_VRAM_SLABS
+    std::optional<bool> xmem_open_heap;        // BLACKWALL_XMEM_OPEN_HEAP
 };
 
+// Issue #750: one console-parity class B profile key beside the environment
+// switch it publishes to. The profile key is the switch name without the
+// BLACKWALL_ prefix, lowercased; the list follows the docs/ENV_SWITCHES.md
+// runner table order.
+struct ClassBProfileKey {
+    const char* profile_key;
+    const char* env_switch;
+};
+
+const std::vector<ClassBProfileKey>& ClassBProfileKeys();
+
+// Issue #750: resolves one class B switch with the documented precedence:
+// explicit CLI override > existing BLACKWALL_* environment value > title
+// profile key > default. The environment spellings are 1/on/true/yes and
+// 0/off/false/no, case-insensitive; an empty or unrecognised value falls
+// through to the next source.
+bool ResolveClassBSwitch(const std::optional<bool>& explicit_value,
+                         const std::optional<bool>& profile_value,
+                         const char* env_name, bool default_value);
+
 // Parses a profile file at `path`. Missing file is not an error (the profile
-// is optional); malformed JSON is. Unknown keys are ignored so the file can
-// carry future knobs without breaking older runners.
+// is optional); malformed JSON is. The schema is versioned: the `version` key
+// accepts kTitleProfileMinVersion (legacy, also the value when the key is
+// absent) through kTitleProfileVersion, an unknown version is refused naming
+// it, an unknown key is refused naming the key, and a duplicate key is refused.
 Status LoadTitleProfile(const std::string& path, TitleProfile& out);
+
+// Issue #860: parses one profile JSON document through the one profile parser
+// (the parser LoadTitleProfile uses), so an offline validation and a boot read
+// the same key set and refusals. `schema_version` (optional) receives the
+// accepted schema version on success.
+Status ParseTitleProfileJson(std::string_view json, TitleProfile& out,
+                             int* schema_version);
+
+// Issue #860: validates one profile file for the offline `blackwall profile
+// validate` verb. The file is read and parsed through the one parser. Unlike
+// LoadTitleProfile, a file that cannot be opened is refused by name, because
+// the verb states whether a profile is valid before a launcher saves it.
+// `schema_version` (optional) receives the accepted schema version on success.
+Status ValidateTitleProfileFile(const std::string& path, int* schema_version);
+
+// Issue #860: the `blackwall profile validate <path>` CLI handler. `argv[0]`
+// is the `profile` command word. Prints one result line (stdout when valid,
+// stderr with the parser reason when refused, stderr with the usage on a
+// usage error) and returns 0 valid, 1 refused, 2 usage error. It calls the one
+// parser, never boots and never reads a package.
+int RunProfileValidateCli(int argc, char** argv, std::string* out, std::string* err);
+
+// Issue #777: the same load, and `loaded` is set to true only when a profile
+// file was opened and parsed; a missing file leaves the profile untouched and
+// answers Ok with `loaded` false.
+Status LoadTitleProfile(const std::string& path, TitleProfile& out, bool* loaded);
 
 // Resolves `profiles/<title_id>.json` under the user config/data dir
 // (%LOCALAPPDATA%\Blackwall\profiles on Windows, ~/.config/blackwall/profiles
 // elsewhere) and loads it. Missing file is not an error.
 Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out);
 
+// Issue #777: the same default lookup, and `loaded` is set to true only when a
+// profile file was opened and parsed. The lookup path itself is never
+// returned, so a caller that prints a resolved plan prints no user path.
+Status LoadTitleProfileForTitleId(const std::string& title_id, TitleProfile& out,
+                                  bool* loaded);
+
 // Publishes any profile field that is not already set in the process
 // environment, so CLI flags and existing environment variables keep
 // precedence over profile values. Called before the CLI's own set_env calls
-// so the CLI still wins.
+// so the CLI still wins. A class B key publishes "1" or "0" to its switch
+// (issue #750).
 void PublishProfileEnvironment(const TitleProfile& profile) noexcept;
 
 // Resolves the four boot-mode switches with the documented precedence:

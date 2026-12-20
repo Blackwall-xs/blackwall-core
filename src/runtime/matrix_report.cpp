@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -227,6 +228,13 @@ bool SelectMatrixConfigs(const std::vector<std::string>& ids, std::vector<Matrix
     return true;
 }
 
+std::string MatrixBootReportPath(const MatrixOptions& options,
+                                 const MatrixConfig& config) {
+    if (options.output_dir.empty()) return std::string();
+    const std::filesystem::path directory(options.output_dir);
+    return (directory / config.id / "boot-report.json").generic_string();
+}
+
 std::vector<std::string> BuildMatrixBootArgs(const MatrixOptions& options,
                                              const MatrixConfig& config) {
     const char* backend = "--gpu";
@@ -235,17 +243,30 @@ std::vector<std::string> BuildMatrixBootArgs(const MatrixOptions& options,
     // The same bounded headless boot the diagnose command runs, with the one
     // configuration's backend selected. Environment toggles travel through the
     // child's environment, never through the command line.
-    return {"boot",
-            options.package,
-            "--headless",
-            "--in-process",
-            backend,
-            "--boot-trace",
-            "--import-routing",
-            "--tls-slot0-redirect",
-            "--trace",
-            "--frames",
-            std::to_string(options.frames)};
+    std::vector<std::string> args = {"boot",
+                                     options.package,
+                                     "--headless",
+                                     "--in-process",
+                                     backend,
+                                     "--boot-trace",
+                                     "--import-routing",
+                                     "--tls-slot0-redirect",
+                                     "--trace",
+                                     "--frames",
+                                     std::to_string(options.frames)};
+    // Issue #769: the launch flags the caller chose reach every configuration's
+    // boot. Absent flags append nothing, so the list is unchanged.
+    diagnose::AppendBootLaunchFlags(options.safe_mode, options.profile_path,
+                                    options.package_drive, &args);
+    // Issue #848: each configuration writes its own boot report beside its
+    // artifacts, the input the diagnose aggregation prefers over the log
+    // scrape. No artifact directory named, so the list stays unchanged.
+    const std::string report_path = MatrixBootReportPath(options, config);
+    if (!report_path.empty()) {
+        args.push_back("--report");
+        args.push_back(report_path);
+    }
+    return args;
 }
 
 MatrixRunResult BuildMatrixRunResult(const MatrixConfig& config,
@@ -262,6 +283,9 @@ MatrixRunResult BuildMatrixRunResult(const MatrixConfig& config,
     diagnose_options.sample_interval_ms = options.sample_interval_ms;
     diagnose_options.frames = options.frames;
     diagnose_options.prefer_warp = config.prefer_warp;
+    diagnose_options.safe_mode = options.safe_mode;
+    diagnose_options.profile_path = options.profile_path;
+    diagnose_options.package_drive = options.package_drive;
     const diagnose::DiagnoseReport report =
         diagnose::BuildDiagnoseReport(log_text, diagnose_options, boot,
                                       diagnose::ArtifactSummary{});
@@ -350,6 +374,14 @@ std::string FormatMatrixJson(const MatrixOptions& options,
     root.Set("sample_interval_ms",
              Json::MakeNumber(static_cast<double>(options.sample_interval_ms)));
     root.Set("frames", Json::MakeNumber(static_cast<double>(options.frames)));
+    // Issue #769: the launch flags every configuration's boot ran with, always
+    // present with their defaults when no flag was given.
+    Json boot_flags = Json::MakeObject();
+    boot_flags.Set("safe_mode", Json::MakeBool(options.safe_mode));
+    boot_flags.Set("profile", Json::MakeString(options.profile_path));
+    boot_flags.Set("package_drive", Json::MakeString(options.package_drive));
+    boot_flags.Set("frames", Json::MakeNumber(static_cast<double>(options.frames)));
+    root.Set("boot_flags", std::move(boot_flags));
     const std::string baseline = BaselineId(results);
     root.Set("baseline", Json::MakeString(baseline));
 
@@ -419,6 +451,9 @@ std::string FormatMatrixText(const MatrixOptions& options,
     out << "package: " << options.package << "\n";
     out << "timeout: " << options.timeout_seconds << " s per configuration, sample interval: "
         << options.sample_interval_ms << " ms, frames budget: " << options.frames << "\n";
+    out << "boot flags: safe mode " << yes_no(options.safe_mode) << ", profile "
+        << Cell(DisplayOrDash(options.profile_path)) << ", package drive "
+        << Cell(DisplayOrDash(options.package_drive)) << ", frames " << options.frames << "\n";
     out << "baseline: " << DisplayOrDash(BaselineId(results)) << "\n\n";
     out << "| config | toggle | exit code | timed out | wall ms | frames | failure mode | fault | "
            "fault rva | trap rva | vs baseline |\n";

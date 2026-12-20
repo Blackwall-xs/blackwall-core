@@ -103,6 +103,17 @@ struct BootWarmCacheStats {
     double coverage_pct = 0.0;
 };
 
+// Issue #768: the silent XAudio2 output fallback fact. `occurred` is true when
+// the run created a silent null output engine (no host audio device, or the
+// switch forced silence), and `count` is how many silent engines were created.
+// The formatter reads the process-wide flag and counter the xaudio2_9 shim
+// exports and emits the member only when a fallback occurred, so a run with no
+// fallback keeps the pre-#768 document. A reader tolerates the member absent.
+struct BootAudioSilentFallback {
+    bool occurred = false;
+    uint64_t count = 0;
+};
+
 // One timed stage of the boot, in whole milliseconds.
 struct BootStageTiming {
     std::string stage;  // "inspect", "prepare", "map", "guest", "spawn", "wait"
@@ -134,12 +145,30 @@ struct BootSwitches {
     std::string guest_cpu_topology;
 };
 
+// Issue #759: the unclean-end marker the boot found when it started, from the
+// documented marker directory (BLACKWALL_UNCLEAN_END_DIR). `marker_found` is
+// true when a marker file from a previous run existed; `boot_id` and
+// `started_unix_ms` are that marker's own values (empty and zero when none was
+// found or it was refused); `safe_mode_retry_armed` is true when the marker
+// armed this boot's one-time safe-mode retry. A token, a count and booleans
+// only: never a title, a path or an address.
+struct BootUncleanEnd {
+    bool marker_found = false;
+    std::string boot_id;
+    uint64_t started_unix_ms = 0;
+    bool safe_mode_retry_armed = false;
+};
+
 // One boot, as the report carries it.
 struct BootReport {
     std::string schema = kBootReportSchema;
     std::string runner_version;  // blackwall::kVersionString
     BootExitClass exit_class = BootExitClass::BootError;
     BootFrameCounts frames;
+    // Issue #834: how many times the published maximum-frames cap stopped the
+    // run cleanly in the shim present path. Emitted as `max_frames_stops` only
+    // when non-zero, so an uncapped run keeps the same document.
+    uint64_t max_frames_stops = 0;
     std::string fault_class = "none";  // BootFaultClassName
     // The first fault line, empty when no fault was recorded (written as null).
     std::string fault;
@@ -147,6 +176,10 @@ struct BootReport {
     std::string fault_code;
     bool device_lost = false;
     std::string device_lost_reason = "none";  // BootDeviceLostReasonName
+    // Issue #768: emitted as `audio_silent_fallback` only when a fallback
+    // occurred; absent from the document when no silent engine was created.
+    BootAudioSilentFallback audio_silent_fallback;
+    BootUncleanEnd unclean_end;               // issue #759
     BootWarmCacheStats warm_cache;
     std::vector<BootStageTiming> stages;
     BootSwitches switches;
@@ -171,6 +204,12 @@ BootReport MakeBootReport(const EmulatorConfig& config,
 // exception code. The address is compared and never stored, so no guest
 // address reaches the document.
 void ApplyBootFault(BootReport* report, uint32_t code, uint64_t fault_address);
+
+// Issue #837: applies a device removal the shim's removal latch published:
+// sets device_lost true, maps the HRESULT to the report's device_lost_reason,
+// and moves a clean report to HostFault so the evidence states a non-clean exit
+// class. A zero HRESULT (no removal) leaves every field unchanged.
+void ApplyBootDeviceRemoval(BootReport* report, int32_t hresult);
 
 // Applies an exception code a child-process guest left behind as its exit
 // code: the exit class becomes GuestFault and the fault fields are filled from
@@ -197,6 +236,13 @@ Status WriteBootReportJson(const std::string& path, const BootReport& report);
 // wrong type; tolerates members it does not know, so a newer writer still
 // opens on an older reader. On refusal answers false and names the reason.
 bool ParseBootReportJson(const std::string& text, BootReport* out, std::string* error);
+
+// Issue #848: the exception code the `fault_code` text of a boot report names,
+// in the `0x%08X` spelling FormatBootReportJson writes (a `0x` prefix and up to
+// eight hex digits, surrounding spaces allowed). Answers false and leaves
+// `out` untouched when the text is empty, is another spelling or names a code
+// wider than 32 bits, so a reader never mistakes a crafted line for a code.
+bool ParseBootReportFaultCode(const std::string& text, uint32_t* out) noexcept;
 
 // Arms the report the last-chance crash filter writes when the process faults
 // while a boot is in flight. `pending` is the report as it stands; a fault

@@ -14,8 +14,11 @@
 // bounded sample buffer and full-length window above 273 presented fps, first
 // present slot run start, unstated budget; a non-zero exit never recorded as
 // `clean` (explicit finish, destructor fallback and runner-published class);
-// the `blackwall run-evidence` CLI exit codes driven in-process; and the built
-// `blackwall_playability_verify` tool run over the writer's own output.
+// the `blackwall run-evidence` CLI exit codes driven in-process; the built
+// `blackwall_playability_verify` tool run over the writer's own output; and
+// issue #836: an absent av-sync.json is an honest audio absence and the
+// run-evidence directory emitter's run manifest and memory documents parse
+// without a path.
 
 #include <algorithm>
 #include <cstdint>
@@ -53,6 +56,13 @@ using blackwall::RunEvidenceWindow;
 using blackwall::RunRunEvidenceCli;
 using blackwall::RunEvidenceSession;
 using blackwall::BuildRunEvidenceRecordFromDirectory;
+using blackwall::PrepareRunEvidenceDirectory;
+using blackwall::RunEvidenceDirectoryPath;
+using blackwall::RunEvidenceMemoryJson;
+using blackwall::RunEvidenceRunManifestJson;
+using blackwall::WriteRunEvidenceMemoryJson;
+using blackwall::WriteRunEvidenceRunManifest;
+using blackwall::kRunEvidenceAudioAbsentReason;
 using blackwall::kRunEvidenceAvSyncFile;
 using blackwall::kRunEvidenceAvSyncSchema;
 using blackwall::kRunEvidenceBootReportFile;
@@ -65,6 +75,8 @@ using blackwall::kRunEvidenceMaxWindowSamples;
 using blackwall::kRunEvidenceMemoryFile;
 using blackwall::kRunEvidenceMemorySchema;
 using blackwall::kRunEvidenceRunFile;
+using blackwall::kRunEvidenceSaveFile;
+using blackwall::kRunEvidenceSaveSchema;
 using blackwall::kRunEvidenceSchema;
 using blackwall::bench::kPlayabilityEvidenceSchema;
 using blackwall::bench::PlayabilityCriterion;
@@ -152,6 +164,22 @@ std::string FrameLogText(uint32_t frames, uint64_t period_us, uint32_t drop_ever
     return text;
 }
 
+// A frame log of `periods` frames, one per period in microseconds, written
+// with the real frame-log formatter.
+std::string FrameLogTextFromPeriods(const std::vector<uint64_t>& periods) {
+    std::string text = FrameLogHeaderLine() + "\n";
+    for (size_t i = 0; i < periods.size(); ++i) {
+        FrameLogSample sample;
+        sample.frame = i;
+        sample.cpu_us = periods[i];
+        sample.gpu_wait_us = 0;
+        sample.pacing_target_us = static_cast<uint32_t>(periods[i]);
+        sample.present_mode = blackwall::FramePresentMode::SoftwareTimer;
+        text += FormatFrameLogSample(sample) + "\n";
+    }
+    return text;
+}
+
 std::string BootReportText(const std::string& exit_class, uint64_t frames_presented,
                            bool device_lost, const std::string& fault) {
     std::string json = "{\"schema\":\"" + std::string(kRunEvidenceBootReportSchema) +
@@ -176,12 +204,27 @@ std::string InputText(bool present) {
            (present ? "true" : "false") + "}";
 }
 
-std::string MemoryText(bool measured, uint64_t peak, uint64_t budget) {
+std::string SaveEvidenceText(bool present, bool readback_ok, bool restart_ok) {
+    return std::string("{\"schema\":\"") + kRunEvidenceSaveSchema +
+           "\",\"key\":\"save-0123456789abcdef\",\"present\":" +
+           (present ? "true" : "false") +
+           ",\"write_count\":1,\"readback_count\":2,\"bytes_written\":4096,"
+           "\"sequence\":4,\"readback_ok\":" +
+           (readback_ok ? "true" : "false") + ",\"restart_ok\":" +
+           (restart_ok ? "true" : "false") + "}";
+}
+
+std::string MemoryText(bool measured, uint64_t peak, uint64_t budget,
+                       uint64_t dedicated_vram = 16ull * 1024ull * 1024ull * 1024ull) {
     std::string json = std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
                        "\",\"measured\":" + (measured ? "true" : "false");
     if (measured) {
         json += ",\"peak_commit_bytes\":" + std::to_string(peak);
         json += ",\"budget_bytes\":" + std::to_string(budget);
+        // Issue #756: the fixture states a 16 GiB adapter so the generic
+        // VRAM-band commit ceiling (12 GiB) gives a passing budget_status
+        // around the 8 GiB explicit budget.
+        json += ",\"dedicated_video_memory_bytes\":" + std::to_string(dedicated_vram);
     }
     json += "}";
     return json;
@@ -200,6 +243,7 @@ struct RunFixture {
     std::string frame_log = FrameLogText(3700, 16500);
     std::string av_sync = AvSyncText(true);
     std::string input = InputText(true);
+    std::string save = SaveEvidenceText(true, true, true);
     std::string memory = MemoryText(true, 3435973836ull, 8589934592ull);
 };
 
@@ -209,6 +253,7 @@ void WriteFixture(const TempDirectory& temp, const RunFixture& fixture) {
     WriteFile(temp.file(kRunEvidenceFrameLogFile), fixture.frame_log);
     WriteFile(temp.file(kRunEvidenceAvSyncFile), fixture.av_sync);
     WriteFile(temp.file(kRunEvidenceInputFile), fixture.input);
+    WriteFile(temp.file(kRunEvidenceSaveFile), fixture.save);
     WriteFile(temp.file(kRunEvidenceMemoryFile), fixture.memory);
 }
 
@@ -258,12 +303,25 @@ void TestPassFixtureAcceptedAt60Fps() {
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
     SX_REQUIRE(verdict.ExitCode() == 0);
-    SX_REQUIRE(verdict.criteria.size() == 8);
+    SX_REQUIRE(verdict.criteria.size() == 10);
     SX_REQUIRE(verdict.missing_fields.empty());
     SX_REQUIRE(verdict.tier == "60fps");
     SX_REQUIRE(verdict.title_id == "synthetic-playable-run");
     const auto* sustained = verdict.Find(PlayabilityCriterion::SustainedFrameRate);
     SX_REQUIRE(sustained != nullptr && sustained->passed);
+    const auto* pacing = verdict.Find(PlayabilityCriterion::FramePacing);
+    SX_REQUIRE(pacing != nullptr && pacing->passed);
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::SavePresent));
+    // The save.json document travels whole as the record's save member.
+    SX_REQUIRE(Contains(first.record_json,
+                        "\"save\":{\"schema\":\"blackwall.save-evidence/1\",\"key\":"
+                        "\"save-0123456789abcdef\",\"present\":true,"
+                        "\"write_count\":1,\"readback_count\":2,\"bytes_written\":4096,"
+                        "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true}"));
+    // The frame log's period statistics fill the record's pacing object.
+    SX_REQUIRE(Contains(first.record_json,
+                        "\"pacing\":{\"p95_us\":16500,\"p99_us\":16500,\"hitches\":0,"
+                        "\"frames\":3700,\"seconds\":61.050}"));
 
     // The produced document carries no path, no directory separator and no
     // address (the schema tags' own `/1` suffix is not a path).
@@ -299,6 +357,66 @@ void TestSlowFixturePassesAt30FpsOnly() {
     SX_REQUIRE(at30.status == PlayabilityStatus::kPass);
     SX_REQUIRE(at30.tier == "30fps");
     SX_REQUIRE(at30.ExitCode() == 0);
+}
+
+void TestPacingDerivedFromFrameLog() {
+    // 100 frames: 90 at 16 ms, 9 at 20 ms and 1 at 30 ms. Sum 1.65 s; nearest
+    // rank p95 and p99 are both the 20 ms band; no period is over 50 ms.
+    TempDirectory temp("bw-run-evidence-pacing");
+    RunFixture fixture;
+    std::vector<uint64_t> periods(90, 16000);
+    periods.insert(periods.end(), 9, 20000);
+    periods.push_back(30000);
+    fixture.frame_log = FrameLogTextFromPeriods(periods);
+    fixture.boot_report = BootReportText("clean", 100, false, "");
+    WriteFixture(temp, fixture);
+    const RunEvidenceBuildResult result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(result.ok);
+    SX_REQUIRE(Contains(result.record_json,
+                        "\"pacing\":{\"p95_us\":20000,\"p99_us\":20000,\"hitches\":0,"
+                        "\"frames\":100,\"seconds\":1.650}"));
+    const PlayabilityVerdict verdict = VerifyBuilt(result);
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::FramePacing));
+    // The 1.65 s window still fails the 60 s sustained criterion.
+    SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::SustainedFrameRate));
+
+    // A log with no frame records carries no period statistics: pacing stays
+    // absent honestly and the verifier names the missing fields.
+    TempDirectory empty("bw-run-evidence-pacing-empty");
+    RunFixture empty_fixture;
+    empty_fixture.frame_log = FrameLogHeaderLine() + "\n";
+    empty_fixture.boot_report = BootReportText("clean", 0, false, "");
+    WriteFixture(empty, empty_fixture);
+    const RunEvidenceBuildResult empty_result =
+        BuildRunEvidenceRecordFromDirectory(empty.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(empty_result.ok);
+    SX_REQUIRE(!Contains(empty_result.record_json, "\"pacing\""));
+    const PlayabilityVerdict empty_verdict = VerifyBuilt(empty_result);
+    SX_REQUIRE(!CriterionPassed(empty_verdict, PlayabilityCriterion::FramePacing));
+    bool names_p95 = false;
+    for (const std::string& field : empty_verdict.missing_fields) {
+        if (field == "pacing.p95_us") names_p95 = true;
+    }
+    SX_REQUIRE(names_p95);
+
+    // 4 of 100 periods over 50 ms: a hitch count over the 1 percent budget,
+    // reported by the built record at the 30 fps tier where p95 and p99 pass.
+    TempDirectory hitched("bw-run-evidence-pacing-hitched");
+    RunFixture hitched_fixture;
+    std::vector<uint64_t> hitched_periods(96, 16000);
+    hitched_periods.insert(hitched_periods.end(), 4, 60000);
+    hitched_fixture.frame_log = FrameLogTextFromPeriods(hitched_periods);
+    hitched_fixture.boot_report = BootReportText("clean", 100, false, "");
+    WriteFixture(hitched, hitched_fixture);
+    const PlayabilityVerdict hitched_verdict = VerifyBuilt(
+        BuildRunEvidenceRecordFromDirectory(hitched.path(), PlayabilityTier::k30Fps));
+    SX_REQUIRE(!CriterionPassed(hitched_verdict, PlayabilityCriterion::FramePacing));
+    const auto* hitched_row = hitched_verdict.Find(PlayabilityCriterion::FramePacing);
+    SX_REQUIRE(hitched_row != nullptr);
+    SX_REQUIRE(Contains(hitched_row->detail, "pacing.hitches"));
+    SX_REQUIRE(!Contains(hitched_row->detail, "pacing.p95_us"));
+    SX_REQUIRE(!Contains(hitched_row->detail, "pacing.p99_us"));
 }
 
 void TestDegradedBootFailsBoot() {
@@ -388,6 +506,104 @@ void TestDegradedInputAndAudio() {
     ExpectOnlyFailure(audio_verdict, PlayabilityCriterion::AudioPresent);
 }
 
+void TestDegradedSaveEvidence() {
+    TempDirectory temp("bw-run-evidence-save-degraded");
+    RunFixture no_activity;
+    no_activity.save = SaveEvidenceText(false, false, false);
+    WriteFixture(temp, no_activity);
+    const PlayabilityVerdict absent_verdict =
+        VerifyBuilt(BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps));
+    ExpectOnlyFailure(absent_verdict, PlayabilityCriterion::SavePresent);
+    const auto* absent_row = absent_verdict.Find(PlayabilityCriterion::SavePresent);
+    SX_REQUIRE(absent_row != nullptr && Contains(absent_row->detail, "no save activity"));
+
+    RunFixture no_readback;
+    no_readback.save = SaveEvidenceText(true, false, true);
+    WriteFixture(temp, no_readback);
+    const PlayabilityVerdict readback_verdict =
+        VerifyBuilt(BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps));
+    ExpectOnlyFailure(readback_verdict, PlayabilityCriterion::SavePresent);
+    const auto* readback_row = readback_verdict.Find(PlayabilityCriterion::SavePresent);
+    SX_REQUIRE(readback_row != nullptr && Contains(readback_row->detail, "not read back"));
+
+    RunFixture no_restart;
+    no_restart.save = SaveEvidenceText(true, true, false);
+    WriteFixture(temp, no_restart);
+    const PlayabilityVerdict restart_verdict =
+        VerifyBuilt(BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps));
+    ExpectOnlyFailure(restart_verdict, PlayabilityCriterion::SavePresent);
+    const auto* restart_row = restart_verdict.Find(PlayabilityCriterion::SavePresent);
+    SX_REQUIRE(restart_row != nullptr && Contains(restart_row->detail, "fresh provider"));
+}
+
+// Issue #835: the additive restart_scope and ledger_ignored members of the
+// save evidence document. An older save.json without them still parses (the
+// passing fixture above proves it); a document that carries them passes
+// through whole; an unknown restart_scope value or a non-count ledger_ignored
+// is refused naming save.json.
+void TestSaveEvidenceAdditiveMembers() {
+    {
+        TempDirectory temp("bw-run-evidence-save-ledger");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":0,\"readback_count\":1,\"bytes_written\":0,"
+            "\"sequence\":2,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"restart_scope\":\"cross_process\",\"ledger_ignored\":1}";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        const PlayabilityVerdict verdict = VerifyBuilt(result);
+        SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+        SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::SavePresent));
+        SX_REQUIRE(Contains(result.record_json, "\"restart_scope\":\"cross_process\""));
+        SX_REQUIRE(Contains(result.record_json, "\"ledger_ignored\":1"));
+    }
+    {
+        TempDirectory temp("bw-run-evidence-save-process-scope");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":4,"
+            "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"restart_scope\":\"process\",\"ledger_ignored\":0}";
+        WriteFixture(temp, fixture);
+        const PlayabilityVerdict verdict =
+            VerifyBuilt(BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps));
+        SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
+    }
+    {
+        TempDirectory temp("bw-run-evidence-save-scope-bad");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":4,"
+            "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"restart_scope\":\"global\"}";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(Contains(result.error, "save.json"));
+        SX_REQUIRE(Contains(result.error, "restart_scope"));
+    }
+    {
+        TempDirectory temp("bw-run-evidence-save-ledger-bad");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":4,"
+            "\"sequence\":4,\"readback_ok\":true,\"restart_ok\":true,"
+            "\"ledger_ignored\":\"one\"}";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(Contains(result.error, "save.json"));
+        SX_REQUIRE(Contains(result.error, "ledger_ignored"));
+    }
+}
+
 void TestDegradedMemoryOverBudgetAndUnmeasured() {
     TempDirectory temp("bw-run-evidence-memory");
     RunFixture over;
@@ -429,8 +645,8 @@ void TestMissingArtifactNamesFileAndCriterion() {
         {kRunEvidenceRunFile, "evidence_completeness"},
         {kRunEvidenceBootReportFile, "first_frame"},
         {kRunEvidenceFrameLogFile, "sustained_frame_rate"},
-        {kRunEvidenceAvSyncFile, "audio_present"},
         {kRunEvidenceInputFile, "input_present"},
+        {kRunEvidenceSaveFile, "save_present"},
         {kRunEvidenceMemoryFile, "memory_headroom"},
     };
     for (const Case& item : cases) {
@@ -448,6 +664,91 @@ void TestMissingArtifactNamesFileAndCriterion() {
     }
 }
 
+// Issue #836: no boot audio evidence producer exists yet, so the emitter skips
+// av-sync.json with a named reason. The builder accepts its absence as audio
+// absent (the record's audio member states present false, never an invented
+// audio document) and the verifier fails only audio_present naming it.
+void TestAbsentAudioEvidenceIsAudioAbsentNotRefused() {
+    TempDirectory temp("bw-run-evidence-audio-absent");
+    WriteFixture(temp, RunFixture{});
+    std::error_code ec;
+    std::filesystem::remove(temp.file(kRunEvidenceAvSyncFile), ec);
+    SX_REQUIRE(!ec);
+    const RunEvidenceBuildResult result =
+        BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+    SX_REQUIRE(result.ok);
+    SX_REQUIRE(Contains(result.record_json, "\"audio\":{\"present\":false}"));
+    const PlayabilityVerdict verdict = VerifyBuilt(result);
+    SX_REQUIRE(verdict.status == PlayabilityStatus::kCriteriaFailed);
+    ExpectOnlyFailure(verdict, PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::EvidenceCompleteness));
+    const auto* row = verdict.Find(PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(row != nullptr && Contains(row->detail, "no audio"));
+    SX_REQUIRE(Contains(verdict.summary, "audio_present"));
+    SX_REQUIRE(std::string(kRunEvidenceAudioAbsentReason) == "no-audio-evidence-document");
+}
+
+// Issue #836: the emitter's run manifest and memory documents. The run manifest
+// carries only the schema and the title id and refuses a path-like id; the
+// memory document states measured false rather than zero-filling, and takes the
+// generic VRAM-band commit ceiling when no budget was stated.
+void TestRunEvidenceDirectoryEmitterDocuments() {
+    TempDirectory temp("bw-run-evidence-dir-emitter");
+    const std::string nested = (std::filesystem::path(temp.path()) / "nested" / "run").string();
+    std::string error = "unset";
+    SX_REQUIRE(PrepareRunEvidenceDirectory(nested, &error));
+    SX_REQUIRE(std::filesystem::is_directory(nested));
+    SX_REQUIRE(error.empty());
+
+    error.clear();
+    const std::string manifest = RunEvidenceRunManifestJson("synthetic-playable-run", &error);
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(manifest == std::string("{\"schema\":\"") + kRunEvidenceDirectorySchema +
+                               "\",\"title_id\":\"synthetic-playable-run\"}");
+    SX_REQUIRE(!Contains(manifest, temp.path()));
+    error.clear();
+    SX_REQUIRE(RunEvidenceRunManifestJson("../leak/title", &error).empty());
+    SX_REQUIRE(Contains(error, "title_id"));
+    error.clear();
+    SX_REQUIRE(WriteRunEvidenceRunManifest(nested, "synthetic-playable-run", &error));
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(ReadFile(std::filesystem::path(nested) / kRunEvidenceRunFile) == manifest + "\n");
+
+    MemoryTelemetry telemetry;
+    telemetry.rss_bytes = 1000;
+    telemetry.peak_rss_bytes = 2000;
+    telemetry.commit_bytes = 500;
+    telemetry.peak_commit_bytes = 4000;
+    telemetry.tracked_gpu_bytes = 300;
+    const std::string measured = RunEvidenceMemoryJson(telemetry, 8000, 0);
+    SX_REQUIRE(Contains(measured, std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+                                          "\",\"measured\":true"));
+    SX_REQUIRE(Contains(measured, "\"peak_commit_bytes\":4000"));
+    SX_REQUIRE(Contains(measured, "\"budget_bytes\":8000"));
+    SX_REQUIRE(Contains(measured, "\"rss_bytes\":1000"));
+    SX_REQUIRE(Contains(measured, "\"peak_rss_bytes\":2000"));
+    SX_REQUIRE(Contains(measured, "\"commit_bytes\":500"));
+    SX_REQUIRE(Contains(measured, "\"tracked_gpu_bytes\":300"));
+    // No stated budget takes the generic policy commit ceiling for the band:
+    // 6to10gib commits up to 6 GiB.
+    const std::string policy_budget =
+        RunEvidenceMemoryJson(telemetry, 0, 6ull * 1024ull * 1024ull * 1024ull);
+    SX_REQUIRE(Contains(policy_budget, "\"budget_bytes\":6442450944"));
+    SX_REQUIRE(Contains(policy_budget, "\"dedicated_video_memory_bytes\":6442450944"));
+    const MemoryTelemetry empty;
+    const std::string unmeasured = RunEvidenceMemoryJson(empty, 8000, 0);
+    SX_REQUIRE(unmeasured == std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+                                     "\",\"measured\":false}");
+    error.clear();
+    SX_REQUIRE(WriteRunEvidenceMemoryJson(nested, telemetry, 8000, 0, &error));
+    SX_REQUIRE(error.empty());
+    SX_REQUIRE(ReadFile(std::filesystem::path(nested) / kRunEvidenceMemoryFile) ==
+               measured + "\n");
+    SX_REQUIRE(!Contains(measured, temp.path()));
+    SX_REQUIRE(RunEvidenceDirectoryPath(nested, kRunEvidenceRunFile) ==
+               (std::filesystem::path(nested) / kRunEvidenceRunFile).string());
+}
+
 void TestWrongSchemaTagsAndFieldsRefused() {
     struct Case {
         const char* file;
@@ -463,6 +764,10 @@ void TestWrongSchemaTagsAndFieldsRefused() {
          "{\"schema\":\"blackwall.av-sync.evidence/9\",\"present\":true}"},
         {kRunEvidenceInputFile,
          "{\"schema\":\"blackwall.input-evidence/9\",\"present\":true}"},
+        {kRunEvidenceSaveFile,
+         "{\"schema\":\"blackwall.save-evidence/9\",\"key\":\"save-0123456789abcdef\","
+         "\"present\":true,\"write_count\":1,\"readback_count\":1,\"bytes_written\":1,"
+         "\"sequence\":1,\"readback_ok\":true,\"restart_ok\":true}"},
         {kRunEvidenceMemoryFile,
          "{\"schema\":\"blackwall.run-memory/9\",\"measured\":true,\"peak_commit_bytes\":1,"
          "\"budget_bytes\":2}"},
@@ -492,6 +797,33 @@ void TestWrongSchemaTagsAndFieldsRefused() {
             BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
         SX_REQUIRE(!result.ok);
         SX_REQUIRE(Contains(result.error, "peak_commit_bytes"));
+    }
+    // A truncated or member-invalid save.json is refused naming the artifact
+    // and the criterion, never read as an empty save.
+    {
+        TempDirectory temp("bw-run-evidence-save-truncated");
+        RunFixture fixture;
+        fixture.save = "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\"";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(Contains(result.error, "save.json"));
+        SX_REQUIRE(Contains(result.error, "invalid artifact"));
+    }
+    {
+        TempDirectory temp("bw-run-evidence-save-fields");
+        RunFixture fixture;
+        fixture.save =
+            "{\"schema\":\"blackwall.save-evidence/1\",\"key\":\"save-0123456789abcdef\","
+            "\"present\":true,\"write_count\":\"two\",\"readback_count\":1,"
+            "\"bytes_written\":1,\"sequence\":1,\"readback_ok\":true,\"restart_ok\":true}";
+        WriteFixture(temp, fixture);
+        const RunEvidenceBuildResult result =
+            BuildRunEvidenceRecordFromDirectory(temp.path(), PlayabilityTier::k60Fps);
+        SX_REQUIRE(!result.ok);
+        SX_REQUIRE(Contains(result.error, "save.json"));
+        SX_REQUIRE(Contains(result.error, "required member"));
     }
     {
         TempDirectory temp("bw-run-evidence-title-path");
@@ -530,6 +862,7 @@ void ArmPassingRun(RunEvidenceAccumulator* acc) {
     acc->SetExitClass("clean");
     acc->SetInputPresent(true);
     acc->SetAudioPresent(true);
+    acc->SetSaveEvidenceJson(SaveEvidenceText(true, true, true));
     acc->SampleMemoryBytes(128ull * kMiB, 2048ull * kMiB);
 }
 
@@ -715,6 +1048,7 @@ void TestAccumulatorInventsNoZeroFilledFields() {
     SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::SustainedFrameRate));
     SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::InputPresent));
     SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::AudioPresent));
+    SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::SavePresent));
     SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::MemoryHeadroom));
 
     // Measured with no budget: the peak travels, the budget is not invented.
@@ -730,6 +1064,7 @@ void TestAccumulatorInventsNoZeroFilledFields() {
     const PlayabilityVerdict measured_verdict = VerifyPlayabilityEvidence(measured_json);
     SX_REQUIRE(CriterionPassed(measured_verdict, PlayabilityCriterion::AudioPresent));
     SX_REQUIRE(CriterionPassed(measured_verdict, PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(!CriterionPassed(measured_verdict, PlayabilityCriterion::SavePresent));
     SX_REQUIRE(!CriterionPassed(measured_verdict, PlayabilityCriterion::MemoryHeadroom));
 }
 
@@ -852,6 +1187,286 @@ void TestSessionFirstFrameTimingUsesFirstSlot() {
     SX_REQUIRE(session.Finish(blackwall::kRunEvidenceExitClean));
 }
 
+// Issue #744: one short synthetic session finished cleanly, with optional
+// device-lost and fault arguments. Each call writes `out_path`.
+bool RunLiveSession(const std::string& out_path, bool device_lost = false,
+                    const std::string& fault = {}) {
+    RunEvidenceSession session(PassConfig(), out_path);
+    session.MarkRunStart(0);
+    for (int i = 0; i <= 30; ++i) {
+        session.OnPresent(static_cast<int64_t>(i) * 1000000 / 60, true);
+    }
+    return session.Finish(blackwall::kRunEvidenceExitClean, device_lost, fault);
+}
+
+// Issue #744: at session finish the armed input evidence document is read and
+// folded into `input.present` and the input object; an unset switch leaves the
+// record as it was, and a missing or malformed document never breaks the
+// record.
+void TestSessionFoldsArmedInputEvidence() {
+    TempDirectory temp("bw-run-evidence-live-input");
+    const std::string input_path = temp.file("input-live.json").string();
+    const std::string out_path = temp.file("record.json").string();
+    WriteFile(input_path,
+              std::string("{\"schema\":\"") + kRunEvidenceInputSchema +
+                  "\",\"present\":true,\"counts\":{\"gamepad\":{\"polls\":24}},"
+                  "\"latency_sample_count\":1}");
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", input_path.c_str());
+    SX_REQUIRE(RunLiveSession(out_path));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+    const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"input\":{\"schema\":\"blackwall.input-evidence/1\""));
+    SX_REQUIRE(Contains(written, "\"present\":true"));
+    SX_REQUIRE(Contains(written, "\"polls\":24"));
+    SX_REQUIRE(Contains(written, "\"latency_sample_count\":1"));
+    SX_REQUIRE(!Contains(written, input_path));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+    SX_REQUIRE(verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::InputPresent));
+
+    // The input switch unset writes today's minimal member.
+    const std::string unset_path = temp.file("unset.json").string();
+    SX_REQUIRE(RunLiveSession(unset_path));
+    const std::string unset_written = ReadFile(unset_path);
+    SX_REQUIRE(Contains(unset_written, "\"input\":{\"present\":false}"));
+    SX_REQUIRE(!Contains(unset_written, "blackwall.input-evidence/1"));
+    const PlayabilityVerdict unset_verdict = VerifyPlayabilityEvidence(unset_written);
+    SX_REQUIRE(unset_verdict.error.empty());
+    SX_REQUIRE(!CriterionPassed(unset_verdict, PlayabilityCriterion::InputPresent));
+
+    // A valid document whose present is false is folded whole and still fails
+    // input_present.
+    const std::string false_path = temp.file("input-false.json").string();
+    WriteFile(false_path, InputText(false));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", false_path.c_str());
+    const std::string false_out = temp.file("false.json").string();
+    SX_REQUIRE(RunLiveSession(false_out));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+    const std::string false_written = ReadFile(false_out);
+    SX_REQUIRE(Contains(false_written, "\"input\":{\"schema\":\"blackwall.input-evidence/1\""));
+    const PlayabilityVerdict false_verdict = VerifyPlayabilityEvidence(false_written);
+    SX_REQUIRE(false_verdict.error.empty());
+    SX_REQUIRE(!CriterionPassed(false_verdict, PlayabilityCriterion::InputPresent));
+
+    // A missing file and every malformed shape leave input.present false and a
+    // record the verifier still parses.
+    const std::string missing = (std::filesystem::path(temp.path()) / "no-such.json").string();
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", missing.c_str());
+    const std::string missing_out = temp.file("missing.json").string();
+    SX_REQUIRE(RunLiveSession(missing_out));
+    SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+    {
+        const std::string missing_written = ReadFile(missing_out);
+        SX_REQUIRE(Contains(missing_written, "\"input\":{\"present\":false}"));
+        const PlayabilityVerdict missing_verdict = VerifyPlayabilityEvidence(missing_written);
+        SX_REQUIRE(missing_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(missing_verdict, PlayabilityCriterion::InputPresent));
+    }
+    const char* const bad_documents[] = {
+        "{\"schema\":\"blackwall.input-evidence/1\",\"present\":true",
+        "not json",
+        "[]",
+        "{\"schema\":\"blackwall.input-evidence/9\",\"present\":true}",
+        "{\"schema\":\"blackwall.input-evidence/1\",\"present\":\"yes\"}",
+        "{\"schema\":\"blackwall.input-evidence/1\"}",
+    };
+    int bad_index = 0;
+    for (const char* bad : bad_documents) {
+        const std::string bad_path =
+            temp.file(("input-bad-" + std::to_string(bad_index++) + ".json").c_str()).string();
+        WriteFile(bad_path, bad);
+        SetEnvText("BLACKWALL_INPUT_EVIDENCE", bad_path.c_str());
+        const std::string bad_out =
+            temp.file(("bad-" + std::to_string(bad_index) + ".json").c_str()).string();
+        SX_REQUIRE(RunLiveSession(bad_out));
+        SetEnvText("BLACKWALL_INPUT_EVIDENCE", "");
+        const std::string bad_written = ReadFile(bad_out);
+        SX_REQUIRE(Contains(bad_written, "\"input\":{\"present\":false}"));
+        const PlayabilityVerdict bad_verdict = VerifyPlayabilityEvidence(bad_written);
+        SX_REQUIRE(bad_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(bad_verdict, PlayabilityCriterion::InputPresent));
+    }
+}
+
+// Issue #744: the audio evidence document named by BLACKWALL_AUDIO_EVIDENCE is
+// folded the same way, and a bad document leaves audio.present false.
+void TestSessionFoldsArmedAudioEvidence() {
+    TempDirectory temp("bw-run-evidence-live-audio");
+    const std::string audio_path = temp.file("audio-live.json").string();
+    WriteFile(audio_path, AvSyncText(true));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", audio_path.c_str());
+    const std::string out_path = temp.file("record.json").string();
+    SX_REQUIRE(RunLiveSession(out_path));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    const std::string written = ReadFile(out_path);
+    SX_REQUIRE(Contains(written, "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\""));
+    SX_REQUIRE(Contains(written, "\"within_budget\":true"));
+    SX_REQUIRE(Contains(written, "\"worst_drift_samples\":1"));
+    SX_REQUIRE(!Contains(written, audio_path));
+    const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+    SX_REQUIRE(verdict.error.empty());
+    SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::AudioPresent));
+
+    // Unset: the minimal audio member of today.
+    const std::string unset_path = temp.file("unset.json").string();
+    SX_REQUIRE(RunLiveSession(unset_path));
+    const std::string unset_written = ReadFile(unset_path);
+    SX_REQUIRE(Contains(unset_written, "\"audio\":{\"present\":false}"));
+    SX_REQUIRE(!Contains(unset_written, "blackwall.av-sync.evidence/1"));
+    const PlayabilityVerdict unset_verdict = VerifyPlayabilityEvidence(unset_written);
+    SX_REQUIRE(unset_verdict.error.empty());
+    SX_REQUIRE(!CriterionPassed(unset_verdict, PlayabilityCriterion::AudioPresent));
+
+    // A valid document whose present is false is folded whole and still fails.
+    const std::string false_path = temp.file("audio-false.json").string();
+    WriteFile(false_path, AvSyncText(false));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", false_path.c_str());
+    const std::string false_out = temp.file("false.json").string();
+    SX_REQUIRE(RunLiveSession(false_out));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    {
+        const std::string false_written = ReadFile(false_out);
+        SX_REQUIRE(Contains(false_written, "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\""));
+        const PlayabilityVerdict false_verdict = VerifyPlayabilityEvidence(false_written);
+        SX_REQUIRE(false_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(false_verdict, PlayabilityCriterion::AudioPresent));
+    }
+
+    // Missing and malformed documents never crash and never write invalid JSON.
+    const std::string missing = (std::filesystem::path(temp.path()) / "no-such.json").string();
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", missing.c_str());
+    const std::string missing_out = temp.file("missing.json").string();
+    SX_REQUIRE(RunLiveSession(missing_out));
+    SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+    {
+        const std::string missing_written = ReadFile(missing_out);
+        SX_REQUIRE(Contains(missing_written, "\"audio\":{\"present\":false}"));
+        const PlayabilityVerdict missing_verdict = VerifyPlayabilityEvidence(missing_written);
+        SX_REQUIRE(missing_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(missing_verdict, PlayabilityCriterion::AudioPresent));
+    }
+    const char* const bad_documents[] = {
+        "{\"schema\":\"blackwall.av-sync.evidence/1\",\"present\":true",
+        "{oops",
+        "42",
+        "{\"schema\":\"blackwall.input-evidence/1\",\"present\":true}",
+        "{\"schema\":\"blackwall.av-sync.evidence/1\",\"present\":1}",
+        "{\"schema\":\"blackwall.av-sync.evidence/1\"}",
+    };
+    int bad_index = 0;
+    for (const char* bad : bad_documents) {
+        const std::string bad_path =
+            temp.file(("audio-bad-" + std::to_string(bad_index++) + ".json").c_str()).string();
+        WriteFile(bad_path, bad);
+        SetEnvText("BLACKWALL_AUDIO_EVIDENCE", bad_path.c_str());
+        const std::string bad_out =
+            temp.file(("bad-" + std::to_string(bad_index) + ".json").c_str()).string();
+        SX_REQUIRE(RunLiveSession(bad_out));
+        SetEnvText("BLACKWALL_AUDIO_EVIDENCE", "");
+        const std::string bad_written = ReadFile(bad_out);
+        SX_REQUIRE(Contains(bad_written, "\"audio\":{\"present\":false}"));
+        const PlayabilityVerdict bad_verdict = VerifyPlayabilityEvidence(bad_written);
+        SX_REQUIRE(bad_verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(bad_verdict, PlayabilityCriterion::AudioPresent));
+    }
+}
+
+// Issue #744: a session finished with a device-lost state writes
+// device_lost true and fails no_fatal_fault, with the fault line carried in
+// the record; the process-wide flag the trap and the present path set reaches
+// Finish the same way, and a reset clears it.
+void TestSessionDeviceLostFlagAndFault() {
+    TempDirectory temp("bw-run-evidence-live-lost");
+
+    // Device-lost state passed straight into Finish.
+    const std::string explicit_path = temp.file("explicit.json").string();
+    const std::string explicit_fault = "device lost: present returned 0x887A0005";
+    SX_REQUIRE(RunLiveSession(explicit_path, true, explicit_fault));
+    {
+        const std::string written = ReadFile(explicit_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":true"));
+        SX_REQUIRE(Contains(written, "\"fault\":\"" + explicit_fault + "\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+        const auto* row = verdict.Find(PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr);
+        SX_REQUIRE(Contains(row->detail, "device was lost"));
+    }
+
+    // A fault line alone also fails no_fatal_fault.
+    const std::string fault_path = temp.file("fault.json").string();
+    SX_REQUIRE(RunLiveSession(fault_path, false, "host fault line"));
+    {
+        const std::string written = ReadFile(fault_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":false"));
+        SX_REQUIRE(Contains(written, "\"fault\":\"host fault line\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+        const auto* row = verdict.Find(PlayabilityCriterion::NoFatalFault);
+        SX_REQUIRE(row != nullptr);
+        SX_REQUIRE(Contains(row->detail, "a fault was recorded"));
+    }
+
+    // The process-wide flag and fault line the device-lost trap and the present
+    // path set reach a clean Finish in this process.
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", temp.file("armed.json").string().c_str());
+    blackwall::ResetRunEvidenceDeviceLost();
+    SX_REQUIRE(!blackwall::RunEvidenceDeviceLostObserved());
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine().empty());
+    blackwall::NoteRunEvidenceDeviceLost("device lost trap: removing device");
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostObserved());
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine() == "device lost trap: removing device");
+    const std::string process_path = temp.file("process.json").string();
+    SX_REQUIRE(RunLiveSession(process_path));
+    {
+        const std::string written = ReadFile(process_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":true"));
+        SX_REQUIRE(Contains(written, "\"fault\":\"device lost trap: removing device\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+
+    // The first recorded line is kept and a long line is bounded; the record it
+    // reaches is still valid JSON.
+    blackwall::ResetRunEvidenceDeviceLost();
+    blackwall::NoteRunEvidenceDeviceLost("first line");
+    blackwall::NoteRunEvidenceDeviceLost("second line");
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine() == "first line");
+    blackwall::ResetRunEvidenceDeviceLost();
+    const std::string long_line(400, 'x');
+    blackwall::NoteRunEvidenceDeviceLost(long_line.c_str());
+    const std::string bounded = blackwall::RunEvidenceDeviceLostFaultLine();
+    SX_REQUIRE(bounded.size() == blackwall::kRunEvidenceFaultLineCapacity - 1);
+    const std::string bounded_path = temp.file("bounded.json").string();
+    SX_REQUIRE(RunLiveSession(bounded_path));
+    {
+        const std::string written = ReadFile(bounded_path);
+        SX_REQUIRE(Contains(written, "\"fault\":\"" + bounded + "\""));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(!CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+
+    // Reset clears the flag: a fresh session is clean again.
+    blackwall::ResetRunEvidenceDeviceLost();
+    SX_REQUIRE(!blackwall::RunEvidenceDeviceLostObserved());
+    SX_REQUIRE(blackwall::RunEvidenceDeviceLostFaultLine().empty());
+    const std::string clean_path = temp.file("clean.json").string();
+    SX_REQUIRE(RunLiveSession(clean_path));
+    SetEnvText("BLACKWALL_EVIDENCE_OUT", "");
+    {
+        const std::string written = ReadFile(clean_path);
+        SX_REQUIRE(Contains(written, "\"device_lost\":false"));
+        SX_REQUIRE(Contains(written, "\"fault\":null"));
+        const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(written);
+        SX_REQUIRE(verdict.error.empty());
+        SX_REQUIRE(CriterionPassed(verdict, PlayabilityCriterion::NoFatalFault));
+    }
+}
+
 void TestExitClassForBootStatus() {
     using blackwall::Status;
     using blackwall::StatusCode;
@@ -961,12 +1576,25 @@ void TestCliExitCodes() {
         TempDirectory missing("bw-run-evidence-cli-missing");
         WriteFixture(missing, RunFixture{});
         std::error_code ec;
-        std::filesystem::remove(missing.file(kRunEvidenceAvSyncFile), ec);
+        std::filesystem::remove(missing.file(kRunEvidenceInputFile), ec);
         SX_REQUIRE(!ec);
         SX_REQUIRE(RunCliProcess({missing.path(), "--tier", "60fps", "--out", out_path}, &out,
                                  &err) == 2);
-        SX_REQUIRE(Contains(err, "av-sync.json"));
-        SX_REQUIRE(Contains(err, "audio_present"));
+        SX_REQUIRE(Contains(err, "input.json"));
+        SX_REQUIRE(Contains(err, "input_present"));
+    }
+    {
+        // Issue #836: an absent av-sync.json is audio absence, not a refusal:
+        // the verb accepts the directory and writes the record failing audio.
+        TempDirectory absent_audio("bw-run-evidence-cli-audio-absent");
+        RunFixture fixture;
+        WriteFixture(absent_audio, fixture);
+        std::error_code ec;
+        std::filesystem::remove(absent_audio.file(kRunEvidenceAvSyncFile), ec);
+        SX_REQUIRE(!ec);
+        SX_REQUIRE(RunCliProcess({absent_audio.path(), "--tier", "60fps", "--out", out_path},
+                                 &out, &err) == 0);
+        SX_REQUIRE(Contains(ReadFile(out_path), "\"audio\":{\"present\":false}"));
     }
     {
         TempDirectory wrong_schema("bw-run-evidence-cli-schema");
@@ -1018,14 +1646,19 @@ void TestBuiltVerifierAcceptsWriterOutput() {
 
 int main() {
     TestPassFixtureAcceptedAt60Fps();
+    TestPacingDerivedFromFrameLog();
     TestSlowFixturePassesAt30FpsOnly();
     TestDegradedBootFailsBoot();
     TestDegradedFirstFrameFailsFirstFrame();
     TestDegradedShortWindowFailsSustainedByName();
     TestDegradedFaultFailsNoFatalFault();
     TestDegradedInputAndAudio();
+    TestDegradedSaveEvidence();
+    TestSaveEvidenceAdditiveMembers();
     TestDegradedMemoryOverBudgetAndUnmeasured();
     TestMissingArtifactNamesFileAndCriterion();
+    TestAbsentAudioEvidenceIsAudioAbsentNotRefused();
+    TestRunEvidenceDirectoryEmitterDocuments();
     TestWrongSchemaTagsAndFieldsRefused();
     TestAccumulatorSynthetic60sPassesAt60Fps();
     TestAccumulatorShortRunFailsSustained();
@@ -1038,6 +1671,9 @@ int main() {
     TestSessionNonZeroExitDoesNotClaimClean();
     TestSessionDestructorFallbackNeverClaimsClean();
     TestSessionFirstFrameTimingUsesFirstSlot();
+    TestSessionFoldsArmedInputEvidence();
+    TestSessionFoldsArmedAudioEvidence();
+    TestSessionDeviceLostFlagAndFault();
     TestExitClassForBootStatus();
     TestCliExitCodes();
     TestBuiltVerifierAcceptsWriterOutput();

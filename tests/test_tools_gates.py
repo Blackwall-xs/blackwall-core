@@ -6,9 +6,14 @@
 Standard library only: unittest + tempfile. No tracked files are mutated.
 """
 
+import fnmatch
 import json
 import os
 import pathlib
+import platform
+import posixpath
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +23,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 sys.path.insert(0, TOOLS_DIR)
 
+import check_ctest_skips  # noqa: E402
 import check_gates  # noqa: E402
 import generate_status  # noqa: E402
 import preflight_doctor  # noqa: E402
@@ -237,7 +243,73 @@ class TestGenerateStatus(unittest.TestCase):
         self.assertIsInstance(facts.tests_passed, int)
         self.assertIsInstance(facts.tests_total, int)
         self.assertGreaterEqual(facts.tests_total, facts.tests_passed)
+        self.assertIsInstance(facts.tests_skipped, int)
+        self.assertGreaterEqual(facts.tests_skipped, 0)
         self.assertIsInstance(facts.stages, dict)
+
+    def test_read_tracker_parses_skip_figure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(
+                directory,
+                "TIER3_PROGRESS.md",
+                tracker_document(5, skipped=2),
+            )
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+        self.assertEqual(facts.tests_skipped, 2)
+        self.assertIn("3 passed, 2 skipped on WARP", facts.tests_figure)
+        self.assertIn("`3` passed, `2` skipped on WARP", facts.tests_markdown)
+
+    def test_read_tracker_without_skip_line_reads_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(directory, "TIER3_PROGRESS.md", tracker_document(5))
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+        self.assertEqual(facts.tests_skipped, 0)
+        self.assertEqual(facts.tests_figure, "5/5 passing")
+
+    def test_read_ctest_results_counts_skips(self):
+        log = (
+            "Start testing: today\n"
+            "----------------------------------------------------------\n"
+            "1/3 Testing: test_pass\n"
+            "1/3 Test: test_pass\n"
+            "Output:\n"
+            "----------------------------------------------------------\n"
+            "ok\n"
+            "<end of output>\n"
+            "Test Passed.\n"
+            "----------------------------------------------------------\n"
+            "2/3 Testing: test_skip\n"
+            "2/3 Test: test_skip\n"
+            "Output:\n"
+            "----------------------------------------------------------\n"
+            "[blackwall-skip] test=test_skip reason=no device\n"
+            "<end of output>\n"
+            "Test Passed.\n"
+            "----------------------------------------------------------\n"
+            "3/3 Testing: test_fail\n"
+            "3/3 Test: test_fail\n"
+            "Output:\n"
+            "----------------------------------------------------------\n"
+            "boom\n"
+            "<end of output>\n"
+            "Test Failed.\n"
+            "----------------------------------------------------------\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(directory, os.path.join("Testing", "Temporary", "LastTest.log"), log)
+            results = generate_status.read_ctest_results(pathlib.Path(directory))
+        self.assertEqual(results, (1, ["test_fail"], ["test_skip"]))
+        self.assertEqual(generate_status.tests_label(3, results), "1 passed, 1 skipped of 3")
+        self.assertEqual(
+            generate_status.tests_markdown(3, results),
+            "`1` passed, `1` skipped of `3` (failing: `test_fail`)",
+        )
+
+    def test_read_ctest_results_none_when_log_missing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertIsNone(
+                generate_status.read_ctest_results(pathlib.Path(directory))
+            )
 
 
 class TestRegisteredTargetCount(unittest.TestCase):
@@ -273,11 +345,411 @@ class TestRegisteredTargetCount(unittest.TestCase):
         )
 
 
-def tracker_document(total):
-    return (
+def tracker_document(total, skipped=None):
+    text = (
         "468 of the 468 GFX10 opcodes the tracker counts\n"
         "CTest baseline: **%d/%d**\n" % (total, total)
     )
+    if skipped is not None:
+        text += (
+            "CTest skips on the default run (WARP preferred): **%d**\n" % skipped
+        )
+    return text
+
+
+class TestSkipContract(unittest.TestCase):
+    """Issue #634: the CTest skip contract registration in CMakeLists.txt."""
+
+    SKIP_TESTS = (
+        "test_bcpack_gpu",
+        "test_f70_validation_matrix",
+        "test_f70_torture_harness",
+        "test_rdna2_gpu_conformance",
+        "test_d3d12_pipeline_library",
+        "test_d3d12_xs_linkage",
+    )
+
+    def test_skip_return_code_registered_for_every_test_that_can_skip(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+            text = handle.read()
+        match = re.search(
+            r"set_tests_properties\(([^)]*?)PROPERTIES\s+SKIP_RETURN_CODE\s+77\s*\)",
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        for name in self.SKIP_TESTS:
+            self.assertIn(name, match.group(1).split())
+
+    def test_every_skipping_test_uses_the_shared_helper(self):
+        for name in self.SKIP_TESTS:
+            source = os.path.join(REPO_ROOT, "tests", name + ".cpp")
+            with open(source, "r", encoding="utf-8") as handle:
+                text = handle.read()
+            self.assertIn("skip_report.h", text, name)
+        for relative in ("tests/skip_report.h", "tests/test_skip_contract.cpp"):
+            self.assertTrue(os.path.isfile(os.path.join(REPO_ROOT, relative)), relative)
+
+    def test_skip_contract_test_is_registered_as_a_cpu_target(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+            text = handle.read()
+        self.assertIn("blackwall_add_test(test_skip_contract", text)
+        self.assertIn(
+            'set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")', text
+        )
+
+
+class TestCtestSkipBudget(unittest.TestCase):
+    """Issue #858: the Windows CTest skip budget and duration evidence."""
+
+    MATCHING = (
+        (
+            "test_bcpack_gpu",
+            "[blackwall-skip] test=test_bcpack_gpu reason=software adapter (WARP): "
+            "BC decode and untile parity need a real hardware adapter",
+            4.0,
+        ),
+        (
+            "test_d3d12_pipeline_library",
+            "[blackwall-skip] test=test_d3d12_pipeline_library reason=the lifted COM "
+            "state creation needs a 32-lane wave this device does not answer",
+            8.0,
+        ),
+        (
+            "test_rdna2_gpu_conformance",
+            "[blackwall-skip-summary] test=test_rdna2_gpu_conformance ran=0 skipped=22\n"
+            "[blackwall-skip] test=test_rdna2_gpu_conformance reason=no adapter ran a "
+            "live dispatch: the lift half is all this host could conformance-check",
+            5.0,
+        ),
+        ("test_pass", "[test_pass] ok", 0.5),
+    )
+
+    @staticmethod
+    def _log(blocks):
+        lines = ["Start testing: today", "-" * 58]
+        total = len(blocks)
+        for index, (name, output, seconds) in enumerate(blocks, start=1):
+            lines += [
+                "%d/%d Testing: %s" % (index, total, name),
+                "%d/%d Test: %s" % (index, total, name),
+                "Output:",
+                "-" * 58,
+                output,
+                "<end of output>",
+                "Test time = %6.2f sec" % seconds,
+                "-" * 58,
+                "Test Passed.",
+                '"%s" time elapsed: 00:00:%02d' % (name, int(seconds)),
+                "-" * 58,
+            ]
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    def test_matching_skip_set_passes_and_writes_report(self):
+        report, summary = check_ctest_skips.check(
+            [("ctest.log", self._log(self.MATCHING))]
+        )
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(
+            [entry["test"] for entry in report["skips"]],
+            ["test_bcpack_gpu", "test_d3d12_pipeline_library",
+             "test_rdna2_gpu_conformance"],
+        )
+        self.assertEqual(len(report["summaries"]), 1)
+        self.assertEqual(summary["count"], 4)
+        self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
+        with tempfile.TemporaryDirectory() as directory:
+            log = make_file(directory, "ctest.log", self._log(self.MATCHING))
+            report_path = os.path.join(directory, "skip-report.json")
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "check_ctest_skips.py"),
+                 "--log", log, "--report", report_path],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("ctest skips: PASS", result.stdout)
+            with open(report_path, "r", encoding="utf-8") as handle:
+                written = json.load(handle)
+        self.assertEqual(written["verdict"], "pass")
+        self.assertEqual(len(written["skips"]), 3)
+
+    def test_unexpected_skip_fails_with_test_name_and_reason(self):
+        blocks = self.MATCHING + (
+            ("test_new_skip",
+             "[blackwall-skip] test=test_new_skip reason=no adapter arrived", 1.0),
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            report["unexpected"],
+            [{"test": "test_new_skip", "reason": "no adapter arrived"}],
+        )
+        failure = [f for f in report["failures"] if "unexpected skip" in f][0]
+        self.assertIn("test_new_skip", failure)
+        self.assertIn("no adapter arrived", failure)
+
+    def test_removed_known_skip_fails(self):
+        blocks = tuple(
+            block for block in self.MATCHING
+            if block[0] != "test_d3d12_pipeline_library"
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            [entry["test"] for entry in report["missing"]],
+            ["test_d3d12_pipeline_library"],
+        )
+        self.assertTrue(
+            any("missing known skip: test_d3d12_pipeline_library" in f
+                for f in report["failures"])
+        )
+
+    def test_malformed_or_empty_log_fails_rather_than_passing(self):
+        for name, text, fragment in (
+            ("empty.log", "", "log is empty"),
+            ("blank.log", " \n\t\n", "log is empty"),
+            ("garbage.log", "not a ctest log\n", "malformed CTest log"),
+            ("missing.log", None, "log file missing or unreadable"),
+            ("bad_marker.log",
+             self._log((("test_pass", "[blackwall-skip] test=test_pass", 1.0),)),
+             "malformed skip marker"),
+            ("bad_summary.log",
+             self._log((("test_pass",
+                         "[blackwall-skip-summary] test=test_pass ran=x skipped=1",
+                         1.0),)),
+             "malformed skip summary"),
+        ):
+            with self.subTest(name=name):
+                report, _ = check_ctest_skips.check([(name, text)])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertTrue(
+                    any(fragment in f for f in report["failures"]),
+                    report["failures"],
+                )
+
+    def test_changed_skip_reason_fails_and_partial_allows_missing_expected(self):
+        blocks = (
+            ("test_bcpack_gpu",
+             "[blackwall-skip] test=test_bcpack_gpu reason=no D3D12 device for the "
+             "compute decoders", 4.0),
+            self.MATCHING[1],
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            [entry["test"] for entry in report["reason_mismatches"]],
+            ["test_bcpack_gpu"],
+        )
+        cpu_only = (("test_pass", "[test_pass] ok", 0.5),)
+        partial, _ = check_ctest_skips.check(
+            [("cpu.log", self._log(cpu_only))], partial=True
+        )
+        self.assertEqual(partial["verdict"], "pass")
+        self.assertEqual(len(partial["missing"]), 3)
+        unexpected = cpu_only + (
+            ("test_extra",
+             "[blackwall-skip] test=test_extra reason=unexpected on cpu", 1.0),
+        )
+        failed, _ = check_ctest_skips.check(
+            [("cpu.log", self._log(unexpected))], partial=True
+        )
+        self.assertEqual(failed["verdict"], "fail")
+
+    def test_duration_summary_prints_slowest_and_flags_factor(self):
+        baseline = {"test_pass": 0.5, "test_d3d12_pipeline_library": 1.0}
+        report, summary = check_ctest_skips.check(
+            [("ctest.log", self._log(self.MATCHING))],
+            baseline=baseline, baseline_name="baseline.json",
+            factor=3.0, floor=5.0,
+        )
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
+        self.assertEqual(
+            [(entry["test"], entry["ratio"]) for entry in summary["regressions"]],
+            [("test_d3d12_pipeline_library", 8.0)],
+        )
+        text = check_ctest_skips.format_report(report, summary)
+        self.assertIn("duration flag: test_d3d12_pipeline_library", text)
+        self.assertIn("slowest", text)
+
+    @staticmethod
+    def _logical_commands(script):
+        commands = []
+        current = []
+        for raw in script.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("\\"):
+                current.append(line[:-1].strip())
+            else:
+                current.append(line)
+                commands.append(" ".join(current))
+                current = []
+        if current:
+            commands.append(" ".join(current))
+        return commands
+
+    @classmethod
+    def _upload_paths(cls, block):
+        lines = block.splitlines()
+        name_index = next(
+            (index for index, line in enumerate(lines)
+             if line.strip() == "name: windows-ctest-evidence"),
+            None,
+        )
+        if name_index is None:
+            return []
+        path_indent = None
+        paths = []
+        for line in lines[name_index + 1:]:
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip(" "))
+            if path_indent is None:
+                if stripped == "path: |":
+                    path_indent = indent
+                continue
+            if not stripped:
+                continue
+            if indent <= path_indent:
+                break
+            paths.append(stripped)
+        return paths
+
+    @classmethod
+    def _produced_evidence_paths(cls, block):
+        commands = cls._logical_commands(block)
+        copies = {}
+        for command in commands:
+            match = re.search(
+                r"(?:^|\s)cp\s+(\"[^\"]+\"|'[^']+'|\S+)\s+"
+                r"(\"[^\"]+\"|'[^']+'|\S+)",
+                command,
+            )
+            if match:
+                copies[match.group(1).strip("\"'")] = match.group(2).strip("\"'")
+        produced = []
+        for command in commands:
+            if not re.search(r"(?:^|[\s;&|])ctest\s", command):
+                continue
+            target_match = re.search(
+                r"--output-junit\s+(\"[^\"]+\"|'[^']+'|\S+)", command
+            )
+            if not target_match:
+                continue
+            target = target_match.group(1).strip("\"'")
+            testdir_match = re.search(
+                r"--test-dir\s+(\"[^\"]+\"|'[^']+'|\S+)", command
+            )
+            testdir = testdir_match.group(1).strip("\"'") if testdir_match else "."
+            if (target.startswith("/") or re.match(r"^[A-Za-z]:", target)
+                    or target.startswith("$")):
+                resolved = target
+            else:
+                resolved = posixpath.normpath(posixpath.join(testdir, target))
+            produced.append(copies.get(resolved, resolved))
+        return produced
+
+    def test_workflow_junit_evidence_resolves_to_uploaded_paths(self):
+        block = self._workflow_block("build-and-test")
+        uploads = self._upload_paths(block)
+        produced = [path for path in self._produced_evidence_paths(block)
+                    if path.endswith(".xml")]
+        self.assertIn("ctest-cpu.xml", produced)
+        self.assertIn("ctest-gpu.xml", produced)
+        self.assertIn("ctest-cpu-repeat-${run}.xml", produced)
+        for path in produced:
+            self.assertTrue(
+                any(fnmatch.fnmatchcase(path, glob) for glob in uploads),
+                "produced JUnit XML %r is not matched by the upload paths %r"
+                % (path, uploads),
+            )
+
+    def test_workflow_check_flags_junit_left_under_build(self):
+        # The pre-fix layout: a relative --output-junit resolves into build/
+        # and the uploader only looks at the workspace root. The resolver must
+        # report the mismatch instead of letting a substring check pass.
+        broken = (
+            "      - name: Run CTest\n"
+            "        run: |\n"
+            "          ctest --test-dir build -L cpu --output-on-failure "
+            "--output-junit ctest-cpu.xml\n"
+            "      - name: Keep the CTest evidence\n"
+            "        with:\n"
+            "          name: windows-ctest-evidence\n"
+            "          path: |\n"
+            "            ctest-cpu.xml\n"
+        )
+        uploads = self._upload_paths(broken)
+        produced = self._produced_evidence_paths(broken)
+        self.assertEqual(produced, ["build/ctest-cpu.xml"])
+        self.assertFalse(
+            any(fnmatch.fnmatchcase(path, glob)
+                for path in produced for glob in uploads)
+        )
+
+    def test_live_tree_registers_the_expected_skips_and_ci_keeps_evidence(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r",
+                  encoding="utf-8") as handle:
+            cmake = handle.read()
+        match = re.search(
+            r"set_tests_properties\(([^)]*?)PROPERTIES\s+SKIP_RETURN_CODE\s+77\s*\)",
+            cmake, re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        registered = match.group(1).split()
+        for name in check_ctest_skips.EXPECTED_SKIPS:
+            self.assertIn(name, registered)
+        block = self._workflow_block("build-and-test")
+        for needle in (
+            "--output-junit ctest-cpu.xml",
+            "--output-junit ctest-gpu.xml",
+            "--report ctest-skip-report.json",
+            "--durations ctest-durations.json",
+            "name: windows-ctest-evidence",
+            "if: always()",
+            "ctest-cpu.xml",
+            "ctest-gpu.xml",
+            "ctest-skip-report.json",
+            "ctest-durations.json",
+            "inputs.ctest_repeat_sweep",
+            "--partial",
+            "ctest-durations.json",
+        ):
+            self.assertIn(needle, block)
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertIn("ctest_repeat_sweep:", workflow)
+        self.assertIn("default: false", workflow)
+        with open(os.path.join(REPO_ROOT, "docs", "TESTING.md"), "r",
+                  encoding="utf-8") as handle:
+            testing = handle.read()
+        for needle in (
+            "tools/check_ctest_skips.py",
+            "test_bcpack_gpu",
+            "test_d3d12_pipeline_library",
+            "windows-ctest-evidence",
+            "ctest_repeat_sweep",
+            "software adapter (WARP)",
+            "32-lane wave",
+            "no adapter ran a live dispatch",
+        ):
+            self.assertIn(needle, testing)
 
 
 class TestGateG4RegisteredTargets(unittest.TestCase):
@@ -315,6 +787,1271 @@ class TestGateG4RegisteredTargets(unittest.TestCase):
         self.assertEqual(failures, [])
 
 
+class TestGateG7Wording(unittest.TestCase):
+    # The forbidden label is assembled from parts so this file's own string
+    # literals stay clean for G7.
+    OLD_BANNER = (
+        '      const char* banner = "Blackwall - Xbox Series X|S (Scarlett) '
+        + "HLE "
+        + 'Emulator\\n";\n'
+    )
+
+    def test_old_usage_banner_string_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "main.cpp", self.OLD_BANNER)
+            failures = check_gates.gate_g7_hits([path])
+        self.assertGreaterEqual(len(failures), 1)
+        self.assertIn("G7: product-identity wording", failures[0])
+        self.assertIn("main.cpp:1", failures[0])
+
+    def test_mechanism_phrase_and_module_path_pass(self):
+        content = (
+            '#include "blackwall/runtime/emulator.h"\n'
+            "// the VEH emulator inside this console CPU instruction emulator\n"
+            "blackwall::EmulatorConfig cfg;\n"
+            'const char* a = "an instruction decoder";\n'
+            'const char* b = "a VEH handler";\n'
+            'const char* c = "an API layer";\n'
+            'const char* d = "Zen 2 console CPU instruction emulator";\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "mechanisms.cpp", content)
+            self.assertEqual(check_gates.gate_g7_hits([path]), [])
+
+    def test_char_literal_quote_does_not_hide_a_later_banner(self):
+        content = (
+            "if (c == '\"') return;\n"
+            'const char* banner = "a plain title runner banner\\\\n";\n'
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "quote.cpp", content)
+            self.assertEqual(check_gates.gate_g7_hits([path]), [])
+            stale = content + self.OLD_BANNER
+            path = make_file(directory, "stale.cpp", stale)
+            failures = check_gates.gate_g7_hits([path])
+        self.assertGreaterEqual(len(failures), 1)
+        self.assertIn("stale.cpp:3", failures[0])
+
+    def test_raw_string_literal_is_scanned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            good = make_file(
+                directory,
+                "shader.cpp",
+                'const char* source = R"hlsl(// a raw shader, no labels here)hlsl";\n',
+            )
+            self.assertEqual(check_gates.gate_g7_hits([good]), [])
+            bad = make_file(
+                directory,
+                "message.cpp",
+                'const char* note = R"(' + self.OLD_BANNER + ')";\n',
+            )
+            failures = check_gates.gate_g7_hits([bad])
+        self.assertGreaterEqual(len(failures), 1)
+        self.assertIn("message.cpp:1", failures[0])
+
+    def test_allowlisted_file_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "main.cpp", self.OLD_BANNER)
+            failures = check_gates.gate_g7_hits(
+                [path], allowlist={path: "states the wording rule"}
+            )
+        self.assertEqual(failures, [])
+
+    def test_markdown_prose_hit_fails_and_inline_code_path_passes(self):
+        label = "HLE " + "emulator"
+        with tempfile.TemporaryDirectory() as directory:
+            bad = make_file(
+                directory,
+                "doc.md",
+                "Blackwall is an " + label + " today.\n",
+            )
+            failures = check_gates.gate_g7_hits([bad])
+            self.assertGreaterEqual(len(failures), 1)
+            for failure in failures:
+                self.assertIn("G7: product-identity wording", failure)
+            good = make_file(
+                directory,
+                "clean.md",
+                "Blackwall reads `src/runtime/emulator.cpp` and runs the title.\n",
+            )
+            self.assertEqual(check_gates.gate_g7_hits([good]), [])
+
+    def test_current_tree_passes(self):
+        previous = os.getcwd()
+        os.chdir(REPO_ROOT)
+        try:
+            files = check_gates.tracked_files()
+            failures = check_gates.gate_g7_hits(files)
+            reader_failures, reader_sites = check_gates.gate_g7_reader_sites()
+        finally:
+            os.chdir(previous)
+        self.assertGreater(len(files), 0)
+        self.assertEqual(failures, [])
+        self.assertEqual(reader_failures, [])
+        self.assertGreater(reader_sites, 100)
+
+    def _switch_doc(self, reader_cell):
+        return (
+            "# Switches\n\n"
+            "## Runner switches\n\n"
+            "| Name | Default | Effect | Where read |\n"
+            "| :--- | :--- | :--- | :--- |\n"
+            "| `BLACKWALL_DEMO` | off | Demo switch. | " + reader_cell + " |\n\n"
+            "## Test and synthetic-title switches\n\n"
+            "| Name | Default | Effect | Where read |\n"
+        )
+
+    def test_missing_reader_site_path_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = "src/runtime/" + "missing_reader.cpp"
+            doc = make_file(directory, "ENV_SWITCHES.md", self._switch_doc("`" + missing + "`"))
+            failures, sites = check_gates.gate_g7_reader_sites(doc_path=doc)
+        self.assertEqual(sites, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("does not exist", failures[0])
+
+    def test_existing_reader_site_path_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(directory, "reader.cpp", "// reader\n")
+            doc = make_file(directory, "ENV_SWITCHES.md", self._switch_doc("`reader.cpp`"))
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                failures, sites = check_gates.gate_g7_reader_sites(doc_path=doc)
+            finally:
+                os.chdir(previous)
+        self.assertEqual(failures, [])
+        self.assertEqual(sites, 1)
+
+    def test_switch_doc_without_headings_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            doc = make_file(directory, "ENV_SWITCHES.md", "# Switches only\n")
+            failures, sites = check_gates.gate_g7_reader_sites(doc_path=doc)
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(sites, 0)
+        self.assertIn("headings", failures[0])
+
+
+class TestGateG7ReverseSwitchDrift(unittest.TestCase):
+    DEMO_SOURCE = (
+        "#include <cstdlib>\n"
+        'const char* kDemoSwitch = "BLACKWALL_DEMO";\n'
+    )
+
+    def _doc(self, runner_rows, test_rows=()):
+        lines = [
+            "# Switches",
+            "",
+            "## Runner switches",
+            "",
+            "| Name | Default | Effect | Where read |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        for name in runner_rows:
+            lines.append("| `%s` | off | Demo switch. | `reader.cpp` |" % name)
+        lines.extend(
+            [
+                "",
+                "## Test and synthetic-title switches",
+                "",
+                "| Name | Default | Effect | Where read |",
+                "| :--- | :--- | :--- | :--- |",
+            ]
+        )
+        for name in test_rows:
+            lines.append("| `%s` | off | Demo test switch. | `reader.cpp` |" % name)
+        return "\n".join(lines) + "\n"
+
+    def _catalog(self, names):
+        rows = "".join(
+            '    { "%s", "bool", "off", "demo", "none", "read at use", '
+            '"reader.cpp" },\n' % name
+            for name in names
+        )
+        return "const SettingsCatalogRow kCatalogRows[] = {\n" + rows + "};\n"
+
+    def _warm(self, names):
+        rows = "".join(
+            '        {"%s", WarmEnvCacheClass::kRuntimeOnly},\n' % name
+            for name in names
+        )
+        return (
+            "const std::vector<WarmEnvSwitchClass>& WarmEnvSwitchClassifications() {\n"
+            "    static const std::vector<WarmEnvSwitchClass> kClasses = {\n"
+            + rows
+            + "    };\n    return kClasses;\n}\n"
+        )
+
+    def _tree(
+        self,
+        directory,
+        sources,
+        runner_rows,
+        catalog_rows,
+        warm_rows,
+        test_rows=(),
+    ):
+        doc = make_file(directory, "ENV_SWITCHES.md", self._doc(runner_rows, test_rows))
+        catalog = make_file(directory, "settings_catalog.cpp", self._catalog(catalog_rows))
+        warm = make_file(directory, "warm_manifest.cpp", self._warm(warm_rows))
+        paths = [
+            make_file(directory, rel, text) for rel, text in sources.items()
+        ]
+        return paths, doc, catalog, warm
+
+    def _run(self, tree, **kwargs):
+        sources, doc, catalog, warm = tree
+        return check_gates.gate_g7_reverse_switch_drift(
+            sources,
+            doc_path=doc,
+            catalog_path=catalog,
+            warm_path=warm,
+            **kwargs
+        )
+
+    def test_clean_tree_passes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            failures, checked = self._run(tree)
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 1)
+
+    def test_include_header_is_scanned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            header = (
+                "inline constexpr const char* kHeaderSwitch = "
+                '"BLACKWALL_HEADER_SWITCH";\n'
+            )
+            tree = self._tree(
+                directory,
+                {"include/demo.h": header},
+                ["BLACKWALL_HEADER_SWITCH"],
+                ["BLACKWALL_HEADER_SWITCH"],
+                ["BLACKWALL_HEADER_SWITCH"],
+            )
+            failures, checked = self._run(tree)
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 1)
+
+    def test_missing_doc_row_fails_with_source_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            self.assertEqual(self._run(tree)[0], [])
+            make_file(directory, "ENV_SWITCHES.md", self._doc([]))
+            failures, checked = self._run(tree)
+        self.assertEqual(checked, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("src/demo.cpp:2", failures[0])
+        self.assertIn("has no row in", failures[0])
+        self.assertIn("ENV_SWITCHES.md", failures[0])
+
+    def test_missing_catalog_row_fails_with_source_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            self.assertEqual(self._run(tree)[0], [])
+            make_file(directory, "settings_catalog.cpp", self._catalog([]))
+            failures, checked = self._run(tree)
+        self.assertEqual(checked, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("src/demo.cpp:2", failures[0])
+        self.assertIn("no settings catalog row", failures[0])
+        self.assertIn("settings_catalog.cpp", failures[0])
+
+    def test_missing_warm_classification_fails_with_source_location(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/demo.cpp": self.DEMO_SOURCE},
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+                ["BLACKWALL_DEMO"],
+            )
+            self.assertEqual(self._run(tree)[0], [])
+            make_file(directory, "warm_manifest.cpp", self._warm([]))
+            failures, checked = self._run(tree)
+        self.assertEqual(checked, 1)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("BLACKWALL_DEMO", failures[0])
+        self.assertIn("src/demo.cpp:2", failures[0])
+        self.assertIn("no warm cache classification", failures[0])
+        self.assertIn("warm_manifest.cpp", failures[0])
+
+    def test_allowlisted_test_only_name_passes(self):
+        hook_source = 'const char* kHook = "BLACKWALL_TEST_HOOK";\n'
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/hook.cpp": hook_source},
+                [],
+                [],
+                [],
+                test_rows=["BLACKWALL_TEST_HOOK"],
+            )
+            failures, checked = self._run(
+                tree, allowlist={"BLACKWALL_TEST_HOOK": "test hook read only in tests"}
+            )
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 0)
+
+    def test_test_switch_table_name_is_excluded(self):
+        test_source = 'const char* kTestSwitch = "BLACKWALL_TEST_ONLY";\n'
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/test_hook.cpp": test_source},
+                [],
+                [],
+                [],
+                test_rows=["BLACKWALL_TEST_ONLY"],
+            )
+            failures, checked = self._run(tree, allowlist={})
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 0)
+
+    def test_literal_that_is_not_a_switch_passes(self):
+        content = (
+            '// const char* commented = "BLACKWALL_COMMENTED";\n'
+            'const char* prefix = "BLACKWALL_";\n'
+            'const char* sentence = "set BLACKWALL_DEMO to 1";\n'
+            'const char* suffix = "BLACKWALL_DEMO=1";\n'
+            'const char* lower = "blackwall_demo";\n'
+            '#include "blackwall/demo.h"\n'
+            'const char* path = "src/BLACKWALL_DEMO.cpp";\n'
+            "const char* empty = \"\";\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            tree = self._tree(
+                directory,
+                {"src/not_switches.cpp": content},
+                [],
+                [],
+                [],
+            )
+            failures, checked = self._run(tree, allowlist={})
+        self.assertEqual(failures, [])
+        self.assertEqual(checked, 0)
+
+    def test_current_tree_passes(self):
+        previous = os.getcwd()
+        os.chdir(REPO_ROOT)
+        try:
+            files = check_gates.tracked_files()
+            failures, checked = check_gates.gate_g7_reverse_switch_drift(files)
+            doc_text = check_gates.read_text("docs/ENV_SWITCHES.md")
+            runner_names, test_names = check_gates.switch_table_names(doc_text)
+            catalog_names = check_gates.settings_catalog_names(
+                check_gates.read_text("src/runtime/settings_catalog.cpp")
+            )
+            warm_names = check_gates.warm_classified_names(
+                check_gates.read_text("src/gpu/warm_manifest.cpp")
+            )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(failures, [])
+        self.assertGreater(checked, 100)
+        self.assertEqual(len(runner_names), len(set(runner_names)))
+        self.assertEqual(set(runner_names), set(catalog_names))
+        self.assertEqual(set(runner_names), set(warm_names))
+        self.assertLessEqual(
+            set(check_gates.REVERSE_SWITCH_ALLOWLIST), set(test_names)
+        )
+
+
+BASELINE_CMAKE_FIXTURE = (
+    "function(blackwall_add_test name src)\n"
+    "    add_test(NAME ${name} COMMAND ${name})\n"
+    '    set_tests_properties(${name} PROPERTIES LABELS "win32;gpu")\n'
+    "endfunction()\n"
+    "blackwall_add_test(test_alpha tests/test_alpha.cpp)\n"
+    "blackwall_add_test(test_beta tests/test_beta.cpp)\n"
+    "    add_test(NAME test_literal COMMAND test_literal)\n"
+    'set_tests_properties(test_literal PROPERTIES LABELS "win32;gpu")\n'
+    "add_test(NAME test_host COMMAND test_host)\n"
+    'set_tests_properties(test_host PROPERTIES LABELS "linux-safe;cpu")\n'
+)
+
+
+def baseline_doc(body=""):
+    return (
+        "# Tracker\n\n"
+        + generate_status.BASELINE_START
+        + "\n"
+        + generate_status.BASELINE_END
+        + "\n\n"
+        + body
+    )
+
+
+class TestGeneratedBaselineHeader(unittest.TestCase):
+    def test_counts_recomputed_from_cmake_fixture(self):
+        counts = generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        self.assertEqual(counts["registered"], 3)
+        self.assertEqual(counts["helper_names"], 2)
+        self.assertEqual(counts["literal_blocks"], 1)
+        self.assertEqual(counts["targets"], 4)
+        self.assertEqual(counts["win32"], 3)
+        self.assertEqual(counts["linux-safe"], 1)
+        self.assertEqual(counts["cpu"], 1)
+        self.assertEqual(counts["gpu"], 3)
+        self.assertEqual(counts["vulkan"], 0)
+
+    def test_block_states_counted_figures_and_no_branch_sha(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        lines = block.splitlines()
+        self.assertEqual(lines[0], generate_status.BASELINE_START)
+        self.assertEqual(lines[-1], generate_status.BASELINE_END)
+        line = lines[1]
+        self.assertIn("CTest baseline: **3/3**", line)
+        self.assertIn("2 `blackwall_add_test` names plus 1 literal `add_test` blocks", line)
+        self.assertIn("4 managed targets", line)
+        self.assertIn("3 `win32`, 1 `linux-safe`, 1 `cpu`, 3 `gpu`, 0 `vulkan`", line)
+        # The shared header no longer carries a branch commit or a date.
+        self.assertIsNone(re.search(r"`[0-9a-f]{7,40}`", block))
+        self.assertIsNone(re.search(r"\d{4}-\d{2}-\d{2}", block))
+
+    def test_label_contract_failure_refuses_to_render(self):
+        broken = BASELINE_CMAKE_FIXTURE + (
+            "add_test(NAME test_bare COMMAND test_bare)\n"
+        )
+        with self.assertRaises(SystemExit) as raised:
+            generate_status.read_cmake_baseline(broken)
+        self.assertIn("label contract", str(raised.exception))
+
+    def test_counter_disagreement_refuses_to_render(self):
+        # A helper target relabelled linux-safe: the registered counter still
+        # counts it as a Windows target, the label contract does not.
+        broken = (
+            "function(blackwall_add_test name src)\n"
+            "    add_test(NAME ${name} COMMAND ${name})\n"
+            "endfunction()\n"
+            "blackwall_add_test(test_alpha tests/test_alpha.cpp)\n"
+            'set_tests_properties(test_alpha PROPERTIES LABELS "linux-safe;cpu")\n'
+        )
+        with self.assertRaises(SystemExit) as raised:
+            generate_status.read_cmake_baseline(broken)
+        self.assertIn("the two must agree", str(raised.exception))
+
+    def test_empty_cmake_lists_zero(self):
+        counts = generate_status.read_cmake_baseline("")
+        self.assertEqual(counts["registered"], 0)
+        block = generate_status.render_baseline_block(counts)
+        self.assertIn("CTest baseline: **0/0**", block)
+
+    def test_insert_after_heading_and_replace_idempotent(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        plain_doc = "# Doc\n\nBody text.\n"
+        once = generate_status.apply_baseline_block(plain_doc, block)
+        self.assertTrue(once.startswith("# Doc\n\n" + generate_status.BASELINE_START))
+        self.assertIn("Body text.\n", once)
+        twice = generate_status.apply_baseline_block(once, block)
+        self.assertEqual(once, twice)
+
+    def test_insert_without_heading_prepends(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        doc = "plain text\n"
+        updated = generate_status.apply_baseline_block(doc, block)
+        self.assertTrue(updated.startswith(generate_status.BASELINE_START))
+        self.assertTrue(updated.endswith("plain text\n"))
+
+    def test_unbalanced_markers_rejected(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        with self.assertRaises(ValueError):
+            generate_status.apply_baseline_block(
+                "# Doc\n\n" + generate_status.BASELINE_START + "\n", block
+            )
+
+    def test_clean_docs_pass_and_hand_edit_fails(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        clean_doc = generate_status.apply_baseline_block(baseline_doc("checklist\n"), block)
+        with tempfile.TemporaryDirectory() as directory:
+            clean = [
+                make_file(directory, name, clean_doc) for name in ("a.md", "b.md")
+            ]
+            self.assertEqual(generate_status.check_baseline_docs(clean, block=block), [])
+            hand_edited = make_file(
+                directory, "c.md", clean_doc.replace("**3/3**", "**4/4**")
+            )
+            problems = generate_status.check_baseline_docs([hand_edited], block=block)
+            self.assertEqual(len(problems), 1)
+            self.assertIn("c.md", problems[0])
+            self.assertIn("differs from a fresh render", problems[0])
+
+    def test_missing_duplicate_and_branch_line_reported(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        one_block = generate_status.apply_baseline_block("# Doc\n\nbody\n", block)
+        with tempfile.TemporaryDirectory() as directory:
+            no_block = make_file(directory, "none.md", "# Doc\n\nno block\n")
+            problems = generate_status.check_baseline_docs([no_block], block=block)
+            self.assertTrue(any("expected one generated baseline block" in p for p in problems))
+
+            twice = make_file(directory, "twice.md", one_block + "\n" + one_block)
+            problems = generate_status.check_baseline_docs([twice], block=block)
+            self.assertTrue(any("found 2" in p for p in problems))
+
+            missing = os.path.join(directory, "absent.md")
+            problems = generate_status.check_baseline_docs([missing], block=block)
+            self.assertTrue(any("missing generated baseline block" in p for p in problems))
+
+            branch_line = make_file(
+                directory,
+                "branch.md",
+                one_block
+                + "\n**Base Branch:** `main` at `19eb0098` as this branch's merged base\n",
+            )
+            problems = generate_status.check_baseline_docs([branch_line], block=block)
+            self.assertTrue(any("hand-maintained baseline line" in p for p in problems))
+
+    def test_current_tree_docs_carry_fresh_block(self):
+        counts = generate_status.read_cmake_baseline()
+        block = generate_status.render_baseline_block(counts)
+        self.assertEqual(counts["registered"], counts["win32"])
+        self.assertIn(
+            "CTest baseline: **%d/%d**" % (counts["registered"], counts["registered"]),
+            block,
+        )
+        self.assertEqual(generate_status.check_baseline_docs(), [])
+        for path in generate_status.baseline_doc_paths():
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(
+                generate_status.BASELINE_BLOCK_PATTERN.findall(text), [block], str(path)
+            )
+
+    def test_read_tracker_without_baseline_sentence_uses_cmake_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tracker = make_file(
+                directory,
+                "TIER3_PROGRESS.md",
+                "468 of the 468 GFX10 opcodes the tracker counts\n",
+            )
+            facts = generate_status.read_tracker(pathlib.Path(tracker))
+        counted = generate_status.read_cmake_baseline()["registered"]
+        self.assertEqual(facts.tests_total, counted)
+        self.assertEqual(facts.tests_passed, counted)
+
+    @unittest.skipUnless(shutil.which("git"), "git is needed for the merge check")
+    def test_two_branches_adding_entries_merge_without_baseline_conflict(self):
+        block = generate_status.render_baseline_block(
+            generate_status.read_cmake_baseline(BASELINE_CMAKE_FIXTURE)
+        )
+        base_doc = generate_status.apply_baseline_block(
+            "# TIER3\n\n## Checklist\n- [x] base entry\n\n"
+            "## Session Log\n- [x] base session\n",
+            block,
+        )
+        branch_a = base_doc.replace(
+            "- [x] base entry\n", "- [x] base entry\n- [x] entry A\n"
+        )
+        branch_b = base_doc + "- [x] entry B\n"
+        branch_a = generate_status.apply_baseline_block(branch_a, block)
+        branch_b = generate_status.apply_baseline_block(branch_b, block)
+        self.assertEqual(
+            generate_status.BASELINE_BLOCK_PATTERN.findall(branch_a),
+            generate_status.BASELINE_BLOCK_PATTERN.findall(branch_b),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            base_path = make_file(directory, "base.md", base_doc)
+            a_path = make_file(directory, "a.md", branch_a)
+            b_path = make_file(directory, "b.md", branch_b)
+            result = subprocess.run(
+                ["git", "merge-file", "-p", b_path, base_path, a_path],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("<<<<<<<", result.stdout)
+        self.assertIn("entry A", result.stdout)
+        self.assertIn("entry B", result.stdout)
+        self.assertEqual(result.stdout.count(generate_status.BASELINE_START), 1)
+
+    def test_gate_g4_surfaces_generator_check_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(
+                directory,
+                "tools/generate_status.py",
+                "import sys\nprint('[generate_status] stale: docs/TIER3_PROGRESS.md')\nsys.exit(1)\n",
+            )
+            with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+                make_file(directory, "CMakeLists.txt", handle.read())
+            make_file(
+                directory,
+                "docs/AAA_READINESS.md",
+                "**Current Overall Progress:** **100.0%**\n",
+            )
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                failures, _ = check_gates.gate_g4_hits([])
+            finally:
+                os.chdir(previous)
+        self.assertTrue(failures)
+        self.assertTrue(all(f.startswith("G4:") for f in failures))
+
+
+class TestGateG4CurrentStateFigures(unittest.TestCase):
+    FACTS = generate_status.TrackerFacts(
+        opcodes_tracked=468,
+        opcodes_total=468,
+        tests_passed=215,
+        tests_total=215,
+        tests_skipped=0,
+        stages={},
+    )
+    PROFILE = {
+        "windows": 215,
+        "helper": 211,
+        "literal": 4,
+        "managed": 223,
+        "win32": 215,
+        "linux-safe": 8,
+        "cpu": 52,
+        "gpu": 171,
+        "vulkan": 9,
+    }
+    PROFILE_TAIL = (
+        "(215 Windows CTest targets: 211 `blackwall_add_test` names plus "
+        "4 literal `add_test(NAME ...)` blocks; 223 managed targets: 215 `win32`, "
+        "8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`)"
+    )
+
+    def _failures(self, rel, line):
+        return check_gates.gate_g4_current_state_failures(
+            rel, 4, line, self.FACTS, self.PROFILE
+        )
+
+    def test_current_state_baseline_and_profile_pass(self):
+        line = (
+            "**Test Baseline:** **215/215** CTest targets (215 passed; the "
+            "merged tree baseline is 215/215 "
+            + self.PROFILE_TAIL
+            + ");"
+        )
+        self.assertEqual(self._failures("docs/AAA_READINESS.md", line), [])
+        passing = (
+            "**Test Baseline:** **215/215** CTest tests passing (`100%` with "
+            "`BLACKWALL_PREFER_WARP=1`)"
+        )
+        self.assertEqual(self._failures("docs/AAA_READINESS.md", passing), [])
+
+    def test_stale_test_baseline_line_fails(self):
+        line = (
+            "**Test Baseline:** **214/214** CTest tests passing (`100%` with "
+            "`BLACKWALL_PREFER_WARP=1`)"
+        )
+        failures = self._failures("docs/AAA_READINESS.md", line)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("docs/AAA_READINESS.md:4", failures[0])
+        self.assertIn("214/214", failures[0])
+        self.assertIn("215/215", failures[0])
+
+    def test_stale_tier3_merged_tree_baseline_fails(self):
+        line = "Branch: `main` at `56d289fd`; so the merged tree baseline is 214/214;"
+        failures = self._failures("docs/TIER3_PROGRESS.md", line)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("docs/TIER3_PROGRESS.md:4", failures[0])
+        self.assertIn("214/214", failures[0])
+        self.assertIn("215/215", failures[0])
+
+    def test_stale_tier3_merged_tree_profile_fails(self):
+        stale = self.PROFILE_TAIL.replace(
+            "223 managed targets: 215", "222 managed targets: 214"
+        )
+        line = (
+            "Branch: `main` at `56d289fd`; so the merged tree baseline is "
+            "215/215 " + stale + ";"
+        )
+        failures = self._failures("docs/TIER3_PROGRESS.md", line)
+        self.assertEqual(len(failures), 1)
+        self.assertIn("current-state target profile", failures[0])
+        self.assertIn("222/214", failures[0])
+        self.assertIn("223/215", failures[0])
+
+    def test_stale_target_count_in_current_state_doc_fails(self):
+        line = "the suite registers 214 Windows CTest targets and 222 managed targets today"
+        failures = self._failures("docs/TESTING.md", line)
+        self.assertEqual(len(failures), 2)
+        self.assertIn("docs/TESTING.md:4", failures[0])
+        self.assertIn("214 Windows CTest targets", failures[0])
+        self.assertIn("215", failures[0])
+        self.assertIn("222 managed targets", failures[1])
+        self.assertIn("223", failures[1])
+
+    def test_frozen_baseline_history_is_not_checked_as_current(self):
+        frozen = (
+            "**Base Branch:** `main` at `19eb0098` as this branch's merged base "
+            "(214 Windows CTest targets and 222 managed targets); the merged tree "
+            "baseline is 215/215 (215 Windows CTest targets: 211 `blackwall_add_test` "
+            "names plus 4 literal `add_test(NAME ...)` blocks; 223 managed targets: "
+            "215 `win32`, 8 `linux-safe`, 52 `cpu`, 171 `gpu`, 9 `vulkan`);"
+        )
+        line = "some historical sentence with Test Baseline: 214/214 CTest targets"
+        self.assertEqual(
+            self._failures(check_gates.FROZEN_BASELINE_HISTORY, frozen), []
+        )
+        self.assertEqual(
+            self._failures(check_gates.FROZEN_BASELINE_HISTORY, line), []
+        )
+
+    def test_gate_g4_hits_surfaces_stale_figure_in_a_doc(self):
+        with tempfile.TemporaryDirectory() as directory:
+            make_file(
+                directory,
+                "tools/generate_status.py",
+                "import sys\nprint('[generate_status] up to date')\nsys.exit(0)\n",
+            )
+            with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+                make_file(directory, "CMakeLists.txt", handle.read())
+            make_file(
+                directory,
+                "docs/AAA_READINESS.md",
+                "**Current Overall Progress:** **100.0%**\n",
+            )
+            make_file(
+                directory,
+                "docs/TESTING.md",
+                "the suite registers 1 Windows CTest targets and 2 managed targets today\n",
+            )
+            previous = os.getcwd()
+            os.chdir(directory)
+            try:
+                failures, _ = check_gates.gate_g4_hits(["docs/TESTING.md"])
+            finally:
+                os.chdir(previous)
+        stale = [f for f in failures if "docs/TESTING.md:1" in f]
+        self.assertEqual(len(stale), 2, failures)
+        self.assertTrue(all(f.startswith("G4:") for f in stale))
+
+    def test_current_docs_current_state_figures_pass(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r", encoding="utf-8") as handle:
+            cmake_text = handle.read()
+        profile = check_gates.expected_target_profile(cmake_text)
+        facts = generate_status.read_tracker()
+        self.assertEqual(profile["windows"], profile["helper"] + profile["literal"])
+        self.assertEqual(profile["windows"], facts.tests_total)
+        self.assertEqual(profile["win32"], profile["windows"])
+        self.assertEqual(profile["managed"], profile["win32"] + profile["linux-safe"])
+        for rel in (
+            "README.md",
+            "CONTRIBUTING.md",
+            "docs/README.md",
+            "docs/ARCHITECTURE.md",
+            "docs/TESTING.md",
+            "docs/AAA_READINESS.md",
+            "docs/TIER3_PROGRESS.md",
+            "docs/HANDOFF.md",
+        ):
+            with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+                lines = handle.read().splitlines()
+            for number, line in enumerate(lines, start=1):
+                self.assertEqual(
+                    check_gates.gate_g4_current_state_failures(
+                        rel, number, line, facts, profile
+                    ),
+                    [],
+                    "%s:%d" % (rel, number),
+                )
+
+
+class TestFrameLogCiBaseline(unittest.TestCase):
+    """Issue #652: the checked-in frame-log baseline and the CI step that gates it."""
+
+    BASELINE = "tests/fixtures/frame-log-baseline.log"
+    WORKFLOW = ".github/workflows/ci.yml"
+    RECORD_KEYS = ("frame", "cpu_us", "gpu_wait_us", "present_mode", "pacing_target_us", "flags")
+    SESSION_KEYS = (
+        "frames",
+        "period_mean_us",
+        "period_p95_us",
+        "period_p99_us",
+        "period_low1_us",
+        "period_max_us",
+        "hitches",
+        "hitch_threshold_us",
+    )
+    PRESENT_MODES = ("unpaced", "software", "vblank")
+    FLAGS = ("none", "dropped", "timeout", "dropped+timeout")
+
+    @staticmethod
+    def _nearest_rank(values, numerator):
+        rank = (numerator * len(values) + 99) // 100
+        return values[max(rank, 1) - 1]
+
+    @classmethod
+    def _baseline_text(cls):
+        # git may check the fixture out with CRLF on Windows; the reader
+        # accepts both line endings, so the check normalizes them.
+        with open(os.path.join(REPO_ROOT, cls.BASELINE), "rb") as handle:
+            raw = handle.read()
+        normalized = raw.replace(b"\r\n", b"")
+        assert b"\r" not in normalized, "stray carriage return in baseline log"
+        return raw.decode("ascii").replace("\r\n", "\n")
+
+    def _parse_baseline(self, text):
+        """Parse a baseline log with the reader rules of docs/FRAME_LOG.md."""
+        lines = [line for line in text.split("\n") if line]
+        self.assertTrue(lines, "baseline log is empty")
+        self.assertEqual(lines[0], "blackwall-frame-log v2")
+        self.assertFalse(any(line.startswith("#") for line in lines[1:]),
+                         "baseline log carries a comment line")
+        samples = []
+        session = None
+        for line in lines[1:]:
+            if line.startswith("session "):
+                self.assertIsNone(session, "baseline log has two session summaries")
+                tokens = line.split(" ")
+                self.assertEqual(tokens[0], "session")
+                session = {}
+                for token in tokens[1:]:
+                    self.assertIn("=", token)
+                    key, value = token.split("=", 1)
+                    self.assertIn(key, self.SESSION_KEYS)
+                    self.assertNotIn(key, session)
+                    self.assertTrue(value.isdigit(), token)
+                    session[key] = int(value)
+                self.assertEqual(set(session), set(self.SESSION_KEYS))
+                continue
+            self.assertIsNone(session, "frame record follows the session summary")
+            fields = {}
+            for token in line.split(" "):
+                self.assertIn("=", token)
+                key, value = token.split("=", 1)
+                self.assertIn(key, self.RECORD_KEYS)
+                self.assertNotIn(key, fields)
+                fields[key] = value
+            self.assertEqual(set(fields), set(self.RECORD_KEYS))
+            for key in ("frame", "cpu_us", "gpu_wait_us", "pacing_target_us"):
+                self.assertTrue(fields[key].isdigit(), line)
+            self.assertIn(fields["present_mode"], self.PRESENT_MODES)
+            self.assertIn(fields["flags"], self.FLAGS)
+            frame = int(fields["frame"])
+            if samples:
+                self.assertGreater(frame, samples[-1]["frame"])
+            samples.append({
+                "frame": frame,
+                "cpu_us": int(fields["cpu_us"]),
+                "gpu_wait_us": int(fields["gpu_wait_us"]),
+                "pacing_target_us": int(fields["pacing_target_us"]),
+                "flags": fields["flags"],
+            })
+        self.assertIsNotNone(session, "baseline log has no session summary")
+        self.assertEqual(session["frames"], len(samples))
+        self.assertEqual(session["hitch_threshold_us"], 50000)
+        periods = sorted(s["cpu_us"] + s["gpu_wait_us"] for s in samples)
+        tail = max(1, (len(periods) + 99) // 100)
+        self.assertEqual(session["period_mean_us"], sum(periods) // len(periods))
+        self.assertEqual(session["period_p95_us"], self._nearest_rank(periods, 95))
+        self.assertEqual(session["period_p99_us"], self._nearest_rank(periods, 99))
+        self.assertEqual(session["period_low1_us"], sum(periods[-tail:]) // tail)
+        self.assertEqual(session["period_max_us"], periods[-1])
+        self.assertEqual(
+            session["hitches"],
+            sum(1 for p in periods if p > session["hitch_threshold_us"]),
+        )
+        return samples, session
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    def test_baseline_is_parseable_and_plain_text(self):
+        text = self._baseline_text()
+        samples, session = self._parse_baseline(text)
+        self.assertGreaterEqual(session["frames"], 100)
+        for forbidden in (
+            "Blackwall.Synthetic",
+            "default_boot_probe",
+            "TitleId",
+            "MicrosoftGame",
+            "5CA80006",
+            "blackwall-frame-log session",
+        ):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual(check_gates.gate_g1_hits([self.BASELINE]), [])
+        self.assertEqual(check_gates.gate_g5_hits([self.BASELINE]), [])
+        self.assertTrue(samples)
+
+    def test_workflow_gates_the_baseline_after_ctest(self):
+        block = self._workflow_block("build-and-test")
+        for needle in (
+            "blackwall_frame_log_compare",
+            "--baseline " + self.BASELINE,
+            "--candidate frame-log-probe.log",
+            "--max-period-p95-delta-us",
+            "--max-hitch-delta",
+            "--max-gpu-p95-delta-us 20000",
+            "--json frame-log-report.json",
+            "--quiet",
+            "BLACKWALL_FRAME_LOG: \"1\"",
+            "BLACKWALL_FRAME_LOG_PATH",
+            "BLACKWALL_FRAME_LOG_GPU_US: \"1\"",
+            "upload-artifact",
+            "name: frame-log-report",
+            "windows-latest",
+        ):
+            self.assertIn(needle, block)
+        ctest_at = block.index("Run CTest")
+        probe_at = block.index("blackwall_frame_log_compare")
+        self.assertLess(ctest_at, probe_at)
+        self.assertIn("runs-on: windows-latest", block)
+        match = re.search(r"--frames (\d+)", block)
+        self.assertIsNotNone(match, "workflow step names no fixed frame count")
+        frames = int(match.group(1))
+        _, session = self._parse_baseline(self._baseline_text())
+        self.assertEqual(session["frames"], frames)
+        # Issue #855: the GPU p95 budget sits on the same gate step and the boot
+        # step arms the GPU timestamp switch, so the candidate is a v3 log with
+        # the GPU path on. The baseline records no gpu_us, so the gate reports
+        # the GPU row as not compared with a named reason until one does.
+        self.assertIn("--max-gpu-p95-delta-us 20000", block)
+        probe_step = block.index("Boot the probe with the frame log armed")
+        gate_step = block.index("Gate the frame log against the baseline")
+        self.assertLess(probe_step, gate_step)
+        self.assertIn("BLACKWALL_FRAME_LOG_GPU_US: \"1\"",
+                      block[probe_step:gate_step])
+
+
+class TestSanitizerCiLane(unittest.TestCase):
+    """Issue #775: the optional ASan and UBSan lane for the portable Linux host targets."""
+
+    HOST_TARGETS = (
+        "test_xmem_mapping_host",
+        "test_rdna2_cpu_host",
+        "test_rdna2_cfg_host",
+        "test_rdna2_isa_coverage_host",
+        "test_vulkan_quirks_host",
+        "test_vulkan_descriptor_heap_host",
+        "test_udmabuf_host",
+        "test_vulkan_bridge_host",
+        "test_placed_shadow_slab_allocator_host",
+    )
+    CONFIGURE_FLAGS = (
+        "-B build-sanitize",
+        "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+        "-DBLACKWALL_WARNINGS_AS_ERRORS=ON",
+        "-DCMAKE_C_FLAGS=\"-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all\"",
+        "-DCMAKE_CXX_FLAGS=\"-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all\"",
+        "-DCMAKE_EXE_LINKER_FLAGS=\"-fsanitize=address,undefined\"",
+    )
+    RUNTIME_OPTIONS = (
+        "ASAN_OPTIONS: \"detect_leaks=1:abort_on_error=1\"",
+        "UBSAN_OPTIONS: \"print_stacktrace=1:halt_on_error=1\"",
+    )
+
+    @classmethod
+    def _workflow_block(cls, job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    @staticmethod
+    def _doc(rel):
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def test_job_configures_builds_and_runs_the_portable_hosts_under_sanitizers(self):
+        block = self._workflow_block("sanitizers-linux")
+        self.assertIn("name: Linux ASan and UBSan (portable host targets)", block)
+        self.assertIn("runs-on: ubuntu-latest", block)
+        for needle in self.CONFIGURE_FLAGS:
+            self.assertIn(needle, block)
+        for target in self.HOST_TARGETS:
+            self.assertIn(target, block)
+        for needle in self.RUNTIME_OPTIONS:
+            self.assertIn(needle, block)
+        self.assertIn("DISPLAY: \"\"", block)
+        self.assertIn("WAYLAND_DISPLAY: \"\"", block)
+        self.assertIn("set -o pipefail", block)
+        self.assertIn("ctest --test-dir build-sanitize -L linux-safe -R '_host$'", block)
+        self.assertIn("--output-on-failure --verbose", block)
+        self.assertIn("./build-sanitize/test_placed_shadow_slab_allocator_host", block)
+        self.assertIn("if: always()", block)
+        self.assertIn("name: linux-sanitizers-log", block)
+        self.assertIn("path: linux-sanitizers-ctest.log", block)
+        # The sanitizer lane keeps its own build directory, so the three
+        # non-sanitizer Linux jobs keep their configure flags and timing.
+        for unchanged in ("cpu-shader-linux", "xmem-mapping-linux", "vulkan-portable-linux"):
+            self.assertNotIn("build-sanitize", self._workflow_block(unchanged))
+            self.assertNotIn("-fsanitize=address,undefined", self._workflow_block(unchanged))
+
+    def test_existing_linux_jobs_keep_their_behaviour(self):
+        cpu = self._workflow_block("cpu-shader-linux")
+        for needle in (
+            "-DCMAKE_BUILD_TYPE=Release -DBLACKWALL_WARNINGS_AS_ERRORS=ON",
+            "test_rdna2_cpu_host test_rdna2_cfg_host test_rdna2_isa_coverage_host test_placed_shadow_slab_allocator_host",
+            "ctest --test-dir build -R '^test_rdna2_(cpu|cfg|isa_coverage)_host$' --output-on-failure",
+            "./build/test_placed_shadow_slab_allocator_host",
+        ):
+            self.assertIn(needle, cpu)
+        xmem = self._workflow_block("xmem-mapping-linux")
+        for needle in (
+            "cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release\n",
+            "cmake --build build --target test_xmem_mapping_host",
+            "ctest --test-dir build -R test_xmem_mapping_host --output-on-failure",
+        ):
+            self.assertIn(needle, xmem)
+        self.assertNotIn("WARNINGS_AS_ERRORS", xmem)
+        vulkan = self._workflow_block("vulkan-portable-linux")
+        for needle in (
+            "test_vulkan_quirks_host test_vulkan_descriptor_heap_host test_udmabuf_host test_vulkan_bridge_host",
+            "ctest --test-dir build -L vulkan -R '_host$' --output-on-failure --verbose",
+            "name: vulkan-portable-linux-log",
+        ):
+            self.assertIn(needle, vulkan)
+
+    def test_docs_describe_the_lane_and_the_exact_options(self):
+        testing = self._doc("docs/TESTING.md")
+        for needle in (
+            "sanitizers-linux",
+            "Linux ASan and UBSan (portable host targets)",
+            "-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all",
+            "-DCMAKE_BUILD_TYPE=RelWithDebInfo",
+            "ASAN_OPTIONS",
+            "detect_leaks=1:abort_on_error=1",
+            "UBSAN_OPTIONS",
+            "print_stacktrace=1:halt_on_error=1",
+            "linux-sanitizers-log",
+            "#806",
+        ):
+            self.assertIn(needle, testing)
+        handoff = self._doc("docs/HANDOFF.md")
+        for needle in (
+            "sanitizers-linux",
+            "Linux ASan and UBSan (portable host targets)",
+            "detect_leaks=1:abort_on_error=1",
+            "print_stacktrace=1:halt_on_error=1",
+            "#806",
+        ):
+            self.assertIn(needle, handoff)
+        self.assertIn("Issue #775", self._doc("docs/AAA_READINESS.md"))
+
+
+class TestHardwareGpuStage4Lane(unittest.TestCase):
+    """Issue #743: the Stage 4 benchmark on the manual hardware GPU lane."""
+
+    WORKFLOW = ".github/workflows/ci.yml"
+    REPORT = "stage4-hw-30fps.json"
+    FRAME_LOG = "stage4-hw-frame-log.log"
+    DOCTOR = "live-gpu-adapter.json"
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    @staticmethod
+    def _doc(rel):
+        with open(os.path.join(REPO_ROOT, rel), "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    @staticmethod
+    def _step_block(block, name):
+        marker = "      - name: " + name
+        start = block.index(marker)
+        end = block.find("\n      - ", start + 1)
+        if end == -1:
+            end = len(block)
+        return block[start:end]
+
+    def test_lane_builds_and_runs_the_stage4_benchmark_with_the_required_flags(self):
+        block = self._workflow_block("live-gpu-windows")
+        self.assertIn("runs-on: [self-hosted, windows, x64, gpu]", block)
+        for needle in (
+            "--target blackwall blackwall_bench default_boot_probe",
+            "./build/blackwall.exe --doctor --json > " + self.DOCTOR,
+            "--present-swapchain",
+            "--budget-tier 30fps",
+            "--require-targets",
+            "--json " + self.REPORT,
+            "set -o pipefail",
+        ):
+            self.assertIn(needle, block)
+        bench_at = block.index("--present-swapchain")
+        build_at = block.index("--target blackwall blackwall_bench")
+        self.assertLess(build_at, bench_at)
+
+    def test_lane_arms_the_frame_log_and_writes_the_log_file(self):
+        block = self._workflow_block("live-gpu-windows")
+        for needle in (
+            'BLACKWALL_FRAME_LOG: "1"',
+            "BLACKWALL_FRAME_LOG_PATH: " + self.FRAME_LOG,
+            "boot ./build/packages/default_boot_probe --gpu --frames 120",
+            "test -s " + self.FRAME_LOG,
+        ):
+            self.assertIn(needle, block)
+
+    def test_lane_runs_the_perf_gate_report_only_and_uploads_the_three_artifacts(self):
+        block = self._workflow_block("live-gpu-windows")
+        for needle in (
+            "python tools/stage4_perf_gate.py",
+            "--report " + self.REPORT,
+            "--baseline tools/stage4_baseline.json",
+            "--expect-budget-tier 30fps",
+            "--report-only",
+            "--json-summary stage4-hw-gate-summary.json",
+        ):
+            self.assertIn(needle, block)
+        upload = block[block.index("Keep the Windows GPU evidence"):]
+        self.assertIn("if: always()", upload)
+        self.assertIn("name: live-gpu-windows-evidence", upload)
+        for artifact in (self.REPORT, self.FRAME_LOG, self.DOCTOR):
+            self.assertIn(artifact, upload.split("if-no-files-found")[0])
+
+    def test_evidence_steps_run_always_after_a_failed_gpu_or_bench_step(self):
+        """Round 1 review of PR #886: a failed gpu CTest or bench must not skip
+        the report and frame log. The evidence steps carry if: always() while
+        their own failure still fails the job (no continue-on-error)."""
+        block = self._workflow_block("live-gpu-windows")
+        steps = (
+            "Run the Stage 4 benchmark with the swapchain at the 30 fps tier",
+            "Boot the probe on the hardware adapter with the frame log armed",
+            "Report the Stage 4 performance gate for the hardware report",
+            "Keep the Windows GPU evidence",
+        )
+        positions = []
+        for name in steps:
+            step = self._step_block(block, name)
+            self.assertIn("        if: always()", step)
+            positions.append(block.index("      - name: " + name))
+        self.assertEqual(positions, sorted(positions))
+        self.assertNotIn("continue-on-error", block)
+        upload = self._step_block(block, "Keep the Windows GPU evidence")
+        self.assertIn("name: live-gpu-windows-evidence", upload)
+        for artifact in (self.REPORT, self.FRAME_LOG, self.DOCTOR):
+            self.assertIn(artifact, upload.split("if-no-files-found")[0])
+
+    def test_lane_baseline_keeps_the_warp_row_unchanged(self):
+        with open(os.path.join(REPO_ROOT, "tools", "stage4_baseline.json"),
+                  "r", encoding="utf-8") as handle:
+            shipped = json.load(handle)
+        self.assertEqual(len(shipped["host_classes"]), 1)
+        row = shipped["host_classes"][0]
+        self.assertEqual(row["name"], "windows-latest / Microsoft Basic Render Driver")
+        self.assertEqual(row["adapter_pattern"], "Microsoft Basic Render Driver*")
+        self.assertEqual(row["metrics"]["frame_time_mean_ms"]["target"], 27.0)
+        self.assertEqual(row["metrics"]["frame_time_p99_ms"]["target"], 45.0)
+
+    def test_docs_describe_the_lane_the_labels_and_the_report_only_state(self):
+        bench = self._doc("docs/BENCHMARKS.md")
+        for needle in (
+            "live-gpu-windows",
+            "[self-hosted, windows, x64, gpu]",
+            "--present-swapchain",
+            "--budget-tier 30fps",
+            "--require-targets",
+            "--report-only",
+            "REPORT-ONLY",
+            self.REPORT,
+            self.FRAME_LOG,
+            "#743",
+        ):
+            self.assertIn(needle, bench)
+        testing = self._doc("docs/TESTING.md")
+        for needle in (
+            "live-gpu-windows",
+            "self-hosted",
+            "windows",
+            "x64",
+            "gpu",
+            "--present-swapchain",
+            "--budget-tier 30fps",
+            "--require-targets",
+            "--report-only",
+            "report-only",
+            self.REPORT,
+            self.FRAME_LOG,
+            "#743",
+        ):
+            self.assertIn(needle, testing)
+        self.assertIn("Issue #743", self._doc("docs/AAA_READINESS.md"))
+
+
+SCHEMAS_DOC = os.path.join(REPO_ROOT, "docs", "SCHEMAS.md")
+
+
+def doctor_schema_members():
+    """Reads the blackwall.doctor/1 Windows member table from docs/SCHEMAS.md."""
+    with open(SCHEMAS_DOC, encoding="utf-8") as handle:
+        text = handle.read()
+    section = text.split("## 1. `blackwall.doctor/1`", 1)[1]
+    section = section.split("### Non-Windows output", 1)[0]
+    rows = {}
+    for line in section.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 3 or cells[1] != "object":
+            continue
+        rows[cells[0].strip("`")] = tuple(re.findall(r"`([^`]+)`", cells[2]))
+    return rows
+
+
+def minimal_doctor_document():
+    document = {"schema": preflight_doctor.DOCTOR_SCHEMA}
+    for section, members in preflight_doctor.DOCTOR_SECTION_MEMBERS.items():
+        document[section] = {
+            member: ([] if member in ("warnings", "errors") else False)
+            for member in members
+        }
+    document["summary"] = {"overall_pass": True, "has_warnings": False, "has_errors": False}
+    return document
+
+
 class TestPreflightDoctor(unittest.TestCase):
     def test_instantiation(self):
         doctor = preflight_doctor.PreflightDoctor()
@@ -330,12 +2067,99 @@ class TestPreflightDoctor(unittest.TestCase):
             text=True,
         )
         report = json.loads(result.stdout)
-        self.assertIn("gpu", report)
-        self.assertIn("agility_sdk", report)
-        self.assertIn("os_memory", report)
-        self.assertIn("tdr", report)
-        self.assertIn("summary", report)
-        self.assertIsInstance(report["summary"], dict)
+        self.assertEqual(next(iter(report)), "schema")
+        self.assertEqual(report["schema"], preflight_doctor.DOCTOR_SCHEMA)
+        if platform.system() == "Windows":
+            self.assertEqual(
+                list(report),
+                ["schema", "gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+            )
+            self.assertIsInstance(report["summary"], dict)
+            self.assertIsInstance(report["summary"]["has_warnings"], bool)
+            self.assertIsInstance(report["summary"]["has_errors"], bool)
+        else:
+            self.assertEqual(list(report), ["schema", "error"])
+            self.assertEqual(report["error"], preflight_doctor.DOCTOR_NON_WINDOWS_ERROR)
+
+    def test_schema_members_match_native_doctor_schema(self):
+        expected = doctor_schema_members()
+        self.assertEqual(
+            list(expected),
+            ["gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+        )
+        doctor = preflight_doctor.PreflightDoctor()
+        doctor.collect_sections()
+        document = doctor.build_report_document()
+        self.assertEqual(
+            list(document),
+            ["schema", "gpu", "agility_sdk", "os_memory", "tdr", "summary"],
+        )
+        for section, members in expected.items():
+            self.assertEqual(tuple(document[section]), members, section)
+        self.assertIsInstance(document["summary"]["overall_pass"], bool)
+        self.assertIsInstance(document["summary"]["has_warnings"], bool)
+        self.assertIsInstance(document["summary"]["has_errors"], bool)
+        self.assertIs(preflight_doctor.validate_doctor_report(document), document)
+
+    def test_unknown_schema_tag_is_refused_with_named_error(self):
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.parse_doctor_report_json(json.dumps({"schema": "blackwall.doctor/99"}))
+        message = str(ctx.exception)
+        self.assertIn("doctor report refused", message)
+        self.assertIn("unknown schema tag", message)
+        self.assertIn("blackwall.doctor/99", message)
+
+    def test_missing_schema_tag_is_refused(self):
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.parse_doctor_report_json(json.dumps({"gpu": {}}))
+        self.assertIn("unknown schema tag missing", str(ctx.exception))
+
+    def test_missing_section_member_is_refused(self):
+        document = minimal_doctor_document()
+        del document["gpu"]["adapter_description"]
+        with self.assertRaises(preflight_doctor.DoctorReportError) as ctx:
+            preflight_doctor.validate_doctor_report(document)
+        self.assertIn("section gpu is missing members adapter_description", str(ctx.exception))
+
+    def test_failed_feature_probe_records_named_error(self):
+        errors = []
+        self.assertFalse(
+            preflight_doctor.interpret_probe_result(0x80004005, "D3D12_FEATURE_SHADER_MODEL", errors)
+        )
+        self.assertEqual(
+            errors,
+            ["CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL) failed: HRESULT 0x80004005"],
+        )
+        self.assertTrue(
+            preflight_doctor.interpret_probe_result(0, "D3D12_FEATURE_SHADER_MODEL", errors)
+        )
+        self.assertEqual(len(errors), 1)
+
+    def test_native_json_cli_refuses_unknown_schema_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "report.json", json.dumps({"schema": "blackwall.doctor/99"}))
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "preflight_doctor.py"),
+                 "--native-json", path, "--json"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, preflight_doctor.DOCTOR_REFUSED_EXIT)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("unknown schema tag", result.stderr)
+
+    def test_native_json_cli_accepts_valid_report(self):
+        document = minimal_doctor_document()
+        with tempfile.TemporaryDirectory() as directory:
+            path = make_file(directory, "report.json", json.dumps(document))
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "preflight_doctor.py"),
+                 "--native-json", path, "--json"],
+                capture_output=True,
+                text=True,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), document)
 
     def test_format_bytes(self):
         self.assertEqual(preflight_doctor.format_bytes(0), "0.00 B")
@@ -360,6 +2184,130 @@ class TestPreflightDoctor(unittest.TestCase):
         self.assertEqual(preflight_doctor.mesh_shader_tier_name(1), "tier 1")
         self.assertEqual(preflight_doctor.mesh_shader_tier_name(2), "tier 2")
         self.assertEqual(preflight_doctor.mesh_shader_tier_name(5), "unknown (5)")
+
+
+class TestConformanceFindingsBaseline(unittest.TestCase):
+    """Issue #857: the checked-in conformance findings fixture contract."""
+
+    FIXTURES = (
+        "baseline.json",
+        "run-known.json",
+        "run-new-finding.json",
+        "run-fixed.json",
+        "run-other-adapter.json",
+    )
+    OUTCOMES = ("pass", "skip", "finding", "fail")
+
+    def load(self, name):
+        path = os.path.join(REPO_ROOT, "tests", "fixtures", "conformance", name)
+        with open(path, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+
+    def test_every_fixture_is_generic_and_follows_the_schema(self):
+        for name in self.FIXTURES:
+            doc = self.load(name)
+            self.assertEqual(list(doc.keys()), ["schema", "adapters"], name)
+            self.assertEqual(doc["schema"], "blackwall.conformance-findings/1", name)
+            self.assertIsInstance(doc["adapters"], list, name)
+            self.assertGreaterEqual(len(doc["adapters"]), 1, name)
+            for adapter in doc["adapters"]:
+                self.assertEqual(
+                    list(adapter.keys()),
+                    ["vendor", "device_family_class", "driver_version_class", "cases"],
+                    name,
+                )
+                self.assertRegex(adapter["vendor"], r"^0x[0-9a-f]{4}$", name)
+                self.assertTrue(adapter["device_family_class"], name)
+                self.assertRegex(
+                    adapter["driver_version_class"], r"^(n/a|[0-9]+\.[0-9]+)$", name
+                )
+                self.assertIsInstance(adapter["cases"], list, name)
+                for case in adapter["cases"]:
+                    self.assertEqual(list(case.keys()), ["case", "outcome"], name)
+                    self.assertIn(case["outcome"], self.OUTCOMES, name)
+            text = json.dumps(doc)
+            self.assertNotIn("title", text.lower(), name)
+            self.assertNotIn("rva", text.lower(), name)
+
+    def test_baseline_records_the_development_host_class_and_findings(self):
+        doc = self.load("baseline.json")
+        self.assertEqual(len(doc["adapters"]), 2)
+        adapter = doc["adapters"][0]
+        self.assertEqual(
+            (
+                adapter["vendor"],
+                adapter["device_family_class"],
+                adapter["driver_version_class"],
+            ),
+            ("0x1002", "RDNA 2", "32.0"),
+        )
+        outcomes = {case["case"]: case["outcome"] for case in adapter["cases"]}
+        # Issue #572 fixed lds_atomics and global_atomic, and issue #573 fixed
+        # cfg_divergence and wave_reduce_u32 on the discrete adapter, so the
+        # baseline records them as passes. Issue #592 added the six
+        # driver-miscompile shapes, with driver_signed_zero and
+        # driver_nan_compare as findings on this host; trig_preop_f64 is the
+        # one lifted finding still open.
+        self.assertEqual(
+            sorted(name for name, outcome in outcomes.items() if outcome == "finding"),
+            [
+                "driver_nan_compare",
+                "driver_signed_zero",
+                "trig_preop_f64",
+            ],
+        )
+        self.assertEqual(outcomes["cfg_divergence"], "pass")
+        self.assertEqual(outcomes["wave_reduce_u32"], "pass")
+        self.assertEqual(outcomes["descriptor_table"], "skip")
+        self.assertEqual(outcomes["driver_fma_contraction"], "pass")
+        self.assertEqual(outcomes["driver_i32_signed_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_unsigned_div"], "pass")
+        self.assertEqual(outcomes["driver_i64_loop_carry"], "pass")
+        self.assertEqual(len(adapter["cases"]), 17)
+        self.assertNotIn("fail", outcomes.values())
+        warp = doc["adapters"][1]
+        self.assertEqual(
+            (warp["vendor"], warp["device_family_class"], warp["driver_version_class"]),
+            ("0x1414", "warp", "10.0"),
+        )
+        self.assertEqual(
+            sorted({case["outcome"] for case in warp["cases"]}), ["skip"]
+        )
+
+
+class TestWerLocalDumpsRunbook(unittest.TestCase):
+    """Issue #862: docs/CRASH_EVIDENCE.md documents tools/wer_localdumps.ps1 and its three modes."""
+
+    DOC = os.path.join(REPO_ROOT, "docs", "CRASH_EVIDENCE.md")
+    SCRIPT = os.path.join(REPO_ROOT, "tools", "wer_localdumps.ps1")
+
+    @staticmethod
+    def _read(path):
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read()
+
+    def _header_usage(self):
+        usage = []
+        for line in self._read(self.SCRIPT).splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#") and "tools/wer_localdumps.ps1" in stripped:
+                usage.append(re.sub(r"\s+", " ", stripped.lstrip("#").strip()))
+        return usage
+
+    def test_runbook_names_the_script_path(self):
+        text = self._read(self.DOC)
+        self.assertIn("tools/wer_localdumps.ps1", text)
+
+    def test_runbook_carries_the_enable_disable_and_check_modes(self):
+        text = self._read(self.DOC)
+        doc = re.sub(r"\s+", " ", text)
+        usage = self._header_usage()
+        self.assertEqual(len(usage), 3, usage)
+        self.assertIn("tools/wer_localdumps.ps1 # enable", usage)
+        for line in usage:
+            self.assertIn(line, doc)
+        self.assertIn("-Disable", text)
+        self.assertIn("-Check", text)
 
 
 if __name__ == "__main__":

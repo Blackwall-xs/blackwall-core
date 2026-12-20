@@ -65,16 +65,20 @@ below, judged at one of the two generic performance budget tiers (`30fps` or
 | `boot` | The run wrote a boot report under the `blackwall.boot-report/1` schema with an exit class |
 | `first_frame` | At least one frame was presented |
 | `sustained_frame_rate` | The presented frame rate held the selected tier's floor over a window of at least 60 s |
+| `frame_pacing` | The pacing sample's p95 and p99 frame periods stayed inside the selected tier's ceilings and its hitch count stayed inside the 1 percent hitch budget |
 | `no_fatal_fault` | Clean exit class, no device loss, no fault recorded |
 | `input_present` | Input evidence is present |
 | `audio_present` | Audio evidence is present |
-| `memory_headroom` | Measured peak commit stayed inside the run's memory budget |
+| `save_present` | Save evidence is present and both the read-back and restart round-trip checks passed |
+| `memory_headroom` | Measured peak commit stayed inside the run's memory budget, the VRAM band `budget_status` is not `fail`, a growth report at or above 3 samples does not flag growth, and a run longer than 300 s carries `memory.growth` |
 | `evidence_completeness` | Every required evidence field is present and valid |
 
 The tier thresholds are defined by issue #567 (the Stage 4 budget tiers of
 [BENCHMARKS.md](../BENCHMARKS.md) section 6.3.1, merged on `main` as PR #596); the
 verifier reads the tier by id and the sustained criterion uses the tier's nominal
-rate without restating the thresholds. The boot report schema is the
+rate without restating the thresholds; the frame-pacing criterion reads the
+tier's p95 and p99 frame-time ceilings and its own documented hitch budget from
+[TITLE_BRINGUP.md](../TITLE_BRINGUP.md) section 9. The boot report schema is the
 `blackwall.boot-report/1` contract of
 [LAUNCHER_REQUIREMENTS.md](../LAUNCHER_REQUIREMENTS.md) section 4 (issue #569)
 and is written by `blackwall boot --report <path>`. The tier ids `30fps` and `60fps` and the

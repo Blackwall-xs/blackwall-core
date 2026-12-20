@@ -9,10 +9,15 @@
 // comparison.
 // Issue #589: the optional session metadata comment line written after the
 // version header, compared by the offline tool on mismatch.
+// Issue #757: schema v3 adds the optional per-frame `gpu_us` field, fed from
+// a bounded per-frame timestamp query pair behind `BLACKWALL_FRAME_LOG_GPU_US`.
+// Issue #855: the comparison takes a GPU p95 delta budget and an optional GPU
+// hitch threshold over `gpu_us`, and reports the GPU rows as not compared with
+// a named reason when either log carries no GPU time.
 //
-// The log is a header line, one line per presented frame and (in schema v2) one
-// session summary line when the writer closes, written only when the run asks
-// for it (`BLACKWALL_FRAME_LOG=1`, with the file named by
+// The log is a header line, one line per presented frame and (in schema v2 and
+// later) one session summary line when the writer closes, written only when the
+// run asks for it (`BLACKWALL_FRAME_LOG=1`, with the file named by
 // `BLACKWALL_FRAME_LOG_PATH`). With the switch off nothing is opened and
 // nothing is written. The schema is documented in docs/FRAME_LOG.md.
 //
@@ -23,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,8 +36,10 @@ namespace blackwall {
 
 // Schema version of the header line this build writes. A reader accepts this
 // version and every version from kFrameLogMinReadVersion up to it, so a v1 log
-// written before issue #568 still reads; any other version is refused.
-inline constexpr uint32_t kFrameLogVersion = 2;
+// written before issue #568 still reads, and a v2 log written before issue
+// #757 still reads with its records carrying no `gpu_us`; any other version is
+// refused.
+inline constexpr uint32_t kFrameLogVersion = 3;
 inline constexpr uint32_t kFrameLogMinReadVersion = 1;
 // Schema version of the optional session metadata comment line (#589), carried
 // in its `schema=` token. It is independent of the log file schema above: a v2
@@ -41,6 +49,10 @@ inline constexpr uint32_t kFrameLogSessionMetadataVersion = 1;
 inline constexpr char kFrameLogHeaderPrefix[] = "blackwall-frame-log";
 inline constexpr char kFrameLogSwitchName[] = "BLACKWALL_FRAME_LOG";
 inline constexpr char kFrameLogPathName[] = "BLACKWALL_FRAME_LOG_PATH";
+// Issue #757: class B switch (off by default) that arms the bounded per-frame
+// GPU timestamp query pair the optional `gpu_us` field is fed from. Exact `1`
+// arms it; the frame log itself still needs BLACKWALL_FRAME_LOG=1.
+inline constexpr char kFrameLogGpuUsSwitchName[] = "BLACKWALL_FRAME_LOG_GPU_US";
 
 // Default frame-period threshold above which a frame counts as a hitch: 50 ms,
 // the 20 frames-per-second line. The comparison tool and the statistics
@@ -83,10 +95,15 @@ bool FramePresentModeFromName(const std::string& name, FramePresentMode* out) no
 // `dropped` is a present the host refused; `timeout` is the pacer's own
 // per-frame timed-out flag: a present or fence wait that hit its bound, passed
 // to `EndFrame`, and the shim passes it for a refused present too.
+// `gpu_us` (schema v3, issue #757) is the optional GPU execution time of the
+// frame, reported beside the CPU and wait fields and never part of the frame
+// period (`cpu_us + gpu_wait_us`). It is absent (nullopt) for a v1 or v2 log
+// and for a v3 frame whose timestamp pair was not captured.
 struct FrameLogSample {
     uint64_t frame = 0;
     uint64_t cpu_us = 0;
     uint64_t gpu_wait_us = 0;
+    std::optional<uint64_t> gpu_us;
     uint32_t pacing_target_us = 0;
     FramePresentMode present_mode = FramePresentMode::Unpaced;
     bool dropped = false;
@@ -111,6 +128,14 @@ struct FramePeriodStatistics {
     uint64_t max_us = 0;
     size_t hitches = 0;
     uint64_t hitch_threshold_us = kFrameLogHitchThresholdUs;
+    // Issue #757: the optional GPU execution time, summarized over the records
+    // that carry `gpu_us` only. It is reported separately and never redefines
+    // the frame period above. `gpu_frames` is 0 (and the figures are zero) when
+    // no record carried a GPU time.
+    size_t gpu_frames = 0;
+    uint64_t gpu_mean_us = 0;
+    uint64_t gpu_p95_us = 0;
+    uint64_t gpu_max_us = 0;
 };
 
 // The per-session line a closed v2 log ends with. `present` is false for a v1
@@ -121,7 +146,112 @@ struct FrameLogSessionSummary {
     FramePeriodStatistics period;
 };
 
-// "blackwall-frame-log v2"
+// Issue #645: the bottleneck verdict. One pure function over a summarized run
+// names the limiter that owned the run. The fixed thresholds are chosen here
+// and documented in docs/FRAME_LOG.md; no sampling is added.
+inline constexpr size_t kFrameLogBottleneckMinFrames = 60;
+inline constexpr uint64_t kFrameLogBottleneckSlowPeriodUs = 20000;  // 50 fps line
+inline constexpr uint64_t kFrameLogBottleneckTitleCpuUs = 16667;    // one 60 Hz interval
+inline constexpr uint64_t kFrameLogBottleneckCompileBurstCount = 2;
+inline constexpr uint64_t kFrameLogBottleneckDrawsPerFrame = 500;
+inline constexpr uint64_t kFrameLogBottleneckFlagPercent = 1;
+
+// Nine ordered rules, evaluated top to bottom; every rule whose condition holds
+// is recorded in order and the first is the primary verdict.
+enum class BottleneckRule : uint8_t {
+    CompileBurst = 0,
+    PresentTimeout = 1,
+    PresentDropped = 2,
+    RunnerWait = 3,
+    TitleWait = 4,
+    PeriodBound = 5,
+    TitleCpuBound = 6,
+    DrawBound = 7,
+    SlowFrame = 8,
+};
+
+inline constexpr size_t kFrameLogBottleneckRuleCount = 9;
+
+const char* BottleneckRuleName(BottleneckRule rule) noexcept;
+bool BottleneckRuleFromName(const std::string& name, BottleneckRule* out) noexcept;
+
+// Which side of the boundary the limiting thread belongs to: a title thread or
+// a runner thread.
+enum class BottleneckThreadRole : uint8_t {
+    Unknown = 0,
+    TitleThread = 1,
+    RunnerThread = 2,
+};
+
+const char* BottleneckThreadRoleName(BottleneckThreadRole role) noexcept;
+bool BottleneckThreadRoleFromName(const std::string& name,
+                                  BottleneckThreadRole* out) noexcept;
+
+// The summarized run the pure verdict function reads. Only `frame_period_us`
+// is required. `frame_cpu_us` and `frame_compiles`, when present, must align
+// one-to-one with `frame_period_us` (a mismatched length is ignored). Wait
+// times come from the wait-time evidence record (I1) when present, draw counts
+// from the draw telemetry when present; neither is sampled here.
+struct BottleneckRunSummary {
+    std::vector<uint64_t> frame_period_us;
+    std::vector<uint64_t> frame_cpu_us;
+    std::vector<uint32_t> frame_compiles;
+    size_t dropped_frames = 0;
+    size_t timeout_frames = 0;
+    bool has_wait_evidence = false;
+    uint64_t runner_wait_us = 0;
+    uint64_t title_wait_us = 0;
+    bool has_draw_count = false;
+    uint64_t draw_calls = 0;
+};
+
+// One rule that fired, carrying the compact evidence that justified it
+// (`key=value` pairs joined by commas, no spaces).
+struct BottleneckRuleHit {
+    BottleneckRule rule = BottleneckRule::PeriodBound;
+    std::string evidence;
+};
+
+// One verdict over a summarized run. `present` is false for a log without a
+// verdict record; `insufficient_evidence` is true for a series below the
+// minimum window, where no rule fires and no thread is named.
+struct BottleneckVerdict {
+    bool present = false;
+    bool insufficient_evidence = false;
+    bool has_rule = false;
+    BottleneckRule rule = BottleneckRule::PeriodBound;
+    std::vector<BottleneckRuleHit> rules;
+    std::string thread_name;
+    BottleneckThreadRole thread_role = BottleneckThreadRole::Unknown;
+    size_t frames = 0;
+    size_t min_frames = kFrameLogBottleneckMinFrames;
+    uint64_t p95_period_us = 0;
+    uint64_t max_period_us = 0;
+    size_t slow_frames = 0;
+    uint64_t compile_count = 0;
+    bool compile_burst = false;
+    bool has_attributed_frame = false;
+    uint64_t attributed_frame = 0;
+    uint64_t attributed_period_us = 0;
+    BottleneckThreadRole attributed_role = BottleneckThreadRole::Unknown;
+};
+
+// The pure verdict over a summarized run. Fixed thresholds, ordered rules, no
+// I/O and no clock; a series below kFrameLogBottleneckMinFrames answers
+// `insufficient_evidence` and never guesses.
+BottleneckVerdict EvaluateBottleneckVerdict(const BottleneckRunSummary& run);
+// Builds the summarized run from frame records: period, CPU split and the
+// dropped/timeout flags. The optional evidence fields stay unset.
+BottleneckRunSummary SummarizeBottleneckRun(const std::vector<FrameLogSample>& samples);
+// "verdict insufficient=0 rule=... thread=... role=... frames=... ... rules=..."
+std::string FormatFrameLogBottleneckVerdict(const BottleneckVerdict& verdict);
+// Parses one optional verdict record line. Returns false (leaving *out
+// unchanged) on an unknown key, a repeated key, a missing key, a bad number,
+// an unknown rule or role, or a rule list that disagrees with `rule`.
+bool ParseFrameLogVerdict(const std::string& line, BottleneckVerdict* out,
+                          std::string* error);
+
+// "blackwall-frame-log v3"
 std::string FrameLogHeaderLine();
 // The optional session metadata comment line (#589), or empty when
 // `metadata.present` is false. Written immediately after the version header,
@@ -157,23 +287,37 @@ bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* sam
 // the log carries one. A log without metadata leaves `metadata->present` false.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionMetadata* metadata, std::string* error);
-// The combined read: one pass fills both the metadata comment line (#589) and
-// the v2 session summary record (#568). Either output may be null.
+// The same read, also answering the optional bottleneck verdict record (#645).
+// A log without the line leaves `verdict->present` false.
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       BottleneckVerdict* verdict, std::string* error);
+// The combined read: one pass fills the metadata comment line (#589), the v2
+// session summary record (#568) and the optional verdict record (#645). Either
+// output may be null.
 bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
                        FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
                        std::string* error);
+bool ParseFrameLogText(const std::string& text, std::vector<FrameLogSample>* samples,
+                       FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
+                       BottleneckVerdict* verdict, std::string* error);
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       std::string* error);
 // Same as above, but also captures the optional session metadata header when the
 // log carries one. Older logs that lack metadata leave `metadata` unchanged.
 bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
                       FrameLogSessionMetadata* metadata, std::string* error);
+// Same as above, also answering the session summary and the optional verdict.
+bool ReadFrameLogFile(const std::string& path, std::vector<FrameLogSample>* samples,
+                      FrameLogSessionSummary* summary, FrameLogSessionMetadata* metadata,
+                      BottleneckVerdict* verdict, std::string* error);
 
 FramePeriodStatistics SummarizeFramePeriods(
     const std::vector<FrameLogSample>& samples,
     uint64_t hitch_threshold_us = kFrameLogHitchThresholdUs);
 // "session frames=N period_mean_us=N period_p95_us=N period_p99_us=N
-//  period_low1_us=N period_max_us=N hitches=N hitch_threshold_us=N"
+//  period_low1_us=N period_max_us=N hitches=N hitch_threshold_us=N" and, when
+// the period statistics carry GPU frames, " gpu_frames=N gpu_mean_us=N
+// gpu_p95_us=N gpu_max_us=N" after it (schema v3, issue #757).
 std::string FormatFrameLogSessionSummary(const FramePeriodStatistics& period);
 
 // The switch is exact "1"; absent, empty or any other value leaves the log off.
@@ -217,9 +361,9 @@ private:
     bool opened_ = false;
     bool failed_ = false;
     bool finished_ = false;
-    // Frame periods (cpu_us + gpu_wait_us) of the records written, for the
-    // session summary the close appends.
-    std::vector<uint64_t> periods_;
+    // Records written, for the session summary and the verdict the close
+    // appends.
+    std::vector<FrameLogSample> samples_;
 };
 
 // Nearest-rank percentiles over `cpu_us` (the post-slot work), using the same
@@ -277,6 +421,17 @@ struct FrameLogComparisonOptions {
     int64_t max_period_low1_delta_us = 0;
     bool check_hitch_delta = false;
     int64_t max_hitch_delta = 0;
+    // GPU duration thresholds (issue #855). The GPU series is over the records
+    // that carried `gpu_us` only. A GPU budget is evaluated only when both logs
+    // carry GPU time; when either log carries none the GPU rows are reported as
+    // not compared with a named reason and no violation is raised, so a log
+    // without GPU time never passes the GPU gate silently. `check_gpu_p95` is
+    // the one-sided regression budget on the GPU p95 delta, like the frame
+    // period budget above. `gpu_hitch_threshold_us`, when set, counts a record
+    // whose `gpu_us` is strictly above the threshold as a GPU hitch.
+    bool check_gpu_p95 = false;
+    int64_t max_gpu_p95_delta_us = 0;
+    std::optional<uint64_t> gpu_hitch_threshold_us;
 };
 
 struct FrameLogComparison {
@@ -286,6 +441,20 @@ struct FrameLogComparison {
     // hitch threshold the options name.
     FramePeriodStatistics baseline_period;
     FramePeriodStatistics candidate_period;
+    // Bottleneck verdicts (#645) recomputed from each log's records; the tool
+    // replaces either with the log's recorded verdict when it carries one.
+    BottleneckVerdict baseline_verdict;
+    BottleneckVerdict candidate_verdict;
+    // Issue #855: the GPU comparison rows. `gpu_compared` is true only when
+    // both logs carry `gpu_us` records, so the GPU p95 delta and the GPU hitch
+    // counts exist; when it is false, `gpu_not_compared_reason` names the side
+    // that carried no GPU time and no GPU budget is evaluated.
+    bool gpu_compared = false;
+    std::string gpu_not_compared_reason;
+    // GPU hitches per log (records whose `gpu_us` is strictly above the
+    // requested threshold); both stay zero when no threshold is set.
+    size_t baseline_gpu_hitches = 0;
+    size_t candidate_gpu_hitches = 0;
     std::vector<FrameTimingWindow> windows;
     // One line per threshold the comparison exceeded; empty when none was.
     std::vector<std::string> violations;

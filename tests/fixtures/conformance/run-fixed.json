@@ -1,0 +1,23 @@
+{
+  "schema": "blackwall.conformance-findings/1",
+  "adapters": [
+    {
+      "vendor": "0x1002",
+      "device_family_class": "RDNA 2",
+      "driver_version_class": "32.0",
+      "cases": [
+        {"case": "alu_i32", "outcome": "pass"},
+        {"case": "alu_f32_exact", "outcome": "pass"},
+        {"case": "i64_alu", "outcome": "pass"},
+        {"case": "trig_preop_f64", "outcome": "pass"},
+        {"case": "lds_atomics", "outcome": "pass"},
+        {"case": "global_atomic", "outcome": "pass"},
+        {"case": "quad_swizzle", "outcome": "pass"},
+        {"case": "crosslane_bpermute", "outcome": "pass"},
+        {"case": "wave_reduce_u32", "outcome": "pass"},
+        {"case": "cfg_divergence", "outcome": "pass"},
+        {"case": "descriptor_table", "outcome": "pass"}
+      ]
+    }
+  ]
+}

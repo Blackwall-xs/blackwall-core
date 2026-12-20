@@ -36,6 +36,8 @@ namespace {
 
 using blackwall::bench::kPlayabilityBootReportSchema;
 using blackwall::bench::kPlayabilityEvidenceSchema;
+using blackwall::bench::kPlayabilityMemoryGrowthMinSamples;
+using blackwall::bench::kPlayabilityMemoryGrowthRequiredSeconds;
 using blackwall::bench::kPlayabilitySustainedWindowSeconds;
 using blackwall::bench::kPlayabilityVerdictSchema;
 using blackwall::bench::ParsePlayabilityTier;
@@ -110,14 +112,33 @@ struct Evidence {
     bool include_sustained = true;
     double presented_fps = 60.2;
     double sustained_seconds = kPlayabilitySustainedWindowSeconds;
+    bool include_pacing = true;
+    double pacing_p95_us = 16500.0;
+    double pacing_p99_us = 18000.0;
+    double pacing_hitches = 0.0;
+    double pacing_frames = 3600.0;
+    double pacing_seconds = kPlayabilitySustainedWindowSeconds;
     bool include_input = true;
     bool input_present = true;
     bool include_audio = true;
     bool audio_present = true;
+    bool include_save = true;
+    bool save_present = true;
+    bool save_readback_ok = true;
+    bool save_restart_ok = true;
     bool include_memory = true;
     bool memory_measured = true;
     double peak_commit_bytes = 3435973836.0;
     double budget_bytes = 8589934592.0;
+    bool include_memory_budget_status = true;
+    std::string memory_budget_status = "pass";
+    bool include_memory_growth = false;
+    bool memory_growth_raw = false;
+    std::string memory_growth_literal = "null";
+    bool include_growth_samples = true;
+    double growth_samples = 0.0;
+    bool include_growth_detected = true;
+    bool growth_detected = false;
 
     std::string Build() const {
         std::string json = "{\"schema\":\"" + schema + "\"";
@@ -149,6 +170,13 @@ struct Evidence {
             json += ",\"sustained\":{\"presented_fps\":" + Number(presented_fps) +
                     ",\"seconds\":" + Number(sustained_seconds) + "}";
         }
+        if (include_pacing) {
+            json += ",\"pacing\":{\"p95_us\":" + Number(pacing_p95_us) +
+                    ",\"p99_us\":" + Number(pacing_p99_us) +
+                    ",\"hitches\":" + Number(pacing_hitches) +
+                    ",\"frames\":" + Number(pacing_frames) +
+                    ",\"seconds\":" + Number(pacing_seconds) + "}";
+        }
         if (include_input) {
             json += std::string(",\"input\":{\"present\":") +
                     (input_present ? "true" : "false") + "}";
@@ -157,11 +185,44 @@ struct Evidence {
             json += std::string(",\"audio\":{\"present\":") +
                     (audio_present ? "true" : "false") + "}";
         }
+        if (include_save) {
+            json += std::string(",\"save\":{\"schema\":\"blackwall.save-evidence/1\",") +
+                    "\"key\":\"save-0123456789abcdef\",\"present\":" +
+                    (save_present ? "true" : "false") +
+                    ",\"write_count\":2,\"readback_count\":2,\"bytes_written\":4096," +
+                    "\"sequence\":6,\"readback_ok\":" +
+                    (save_readback_ok ? "true" : "false") + ",\"restart_ok\":" +
+                    (save_restart_ok ? "true" : "false") + "}";
+        }
         if (include_memory) {
             json += std::string(",\"memory\":{\"measured\":") +
                     (memory_measured ? "true" : "false") +
                     ",\"peak_commit_bytes\":" + Number(peak_commit_bytes) +
-                    ",\"budget_bytes\":" + Number(budget_bytes) + "}";
+                    ",\"budget_bytes\":" + Number(budget_bytes);
+            if (include_memory_budget_status) {
+                json += ",\"budget_status\":\"" + memory_budget_status + "\"";
+            }
+            if (include_memory_growth) {
+                if (memory_growth_raw) {
+                    json += ",\"growth\":" + memory_growth_literal;
+                } else {
+                    json += ",\"growth\":{";
+                    bool wrote = false;
+                    if (include_growth_samples) {
+                        json += "\"samples\":" + Number(growth_samples);
+                        wrote = true;
+                    }
+                    if (include_growth_detected) {
+                        if (wrote) {
+                            json += ",";
+                        }
+                        json += std::string("\"growth_detected\":") +
+                                (growth_detected ? "true" : "false");
+                    }
+                    json += "}";
+                }
+            }
+            json += "}";
         }
         json += "}";
         return json;
@@ -234,7 +295,7 @@ void TestPassingFixture() {
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
     SX_REQUIRE(verdict.ExitCode() == 0);
-    SX_REQUIRE(verdict.criteria.size() == 8);
+    SX_REQUIRE(verdict.criteria.size() == 10);
     SX_REQUIRE(verdict.missing_fields.empty());
     SX_REQUIRE(verdict.title_id == "synthetic-playable-run");
     SX_REQUIRE(verdict.tier == "60fps");
@@ -244,9 +305,11 @@ void TestPassingFixture() {
         PlayabilityCriterion::Boot,
         PlayabilityCriterion::FirstFrame,
         PlayabilityCriterion::SustainedFrameRate,
+        PlayabilityCriterion::FramePacing,
         PlayabilityCriterion::NoFatalFault,
         PlayabilityCriterion::InputPresent,
         PlayabilityCriterion::AudioPresent,
+        PlayabilityCriterion::SavePresent,
         PlayabilityCriterion::MemoryHeadroom,
         PlayabilityCriterion::EvidenceCompleteness,
     };
@@ -264,6 +327,8 @@ void TestPassingFixture() {
     const std::string text = PlayabilityVerdictText(verdict);
     SX_REQUIRE(Contains(text, "playability verdict: PASS"));
     SX_REQUIRE(Contains(text, "boot: PASS"));
+    SX_REQUIRE(Contains(text, "frame_pacing: PASS"));
+    SX_REQUIRE(Contains(text, "save_present: PASS"));
     SX_REQUIRE(Contains(text, "evidence_completeness: PASS"));
     SX_REQUIRE(Contains(text, "tier: 60fps"));
 }
@@ -487,6 +552,159 @@ void TestFailingMemoryHeadroom() {
     SX_REQUIRE(Contains(Row(negative_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
                         "missing a measured peak or budget"));
     SX_REQUIRE(!RowPassed(negative_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // Issue #756: a passing fixture with a passing band status and no growth
+    // object passes memory_headroom and names the status in its detail.
+    const PlayabilityVerdict passing = VerifyPlayabilityEvidence(Evidence{}.Build());
+    SX_REQUIRE(passing.passed());
+    SX_REQUIRE(RowPassed(passing, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Row(passing, PlayabilityCriterion::MemoryHeadroom).name == "memory_headroom");
+    SX_REQUIRE(Contains(Row(passing, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status=pass"));
+    SX_REQUIRE(Contains(Row(passing, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth absent"));
+
+    // A band status of warn passes; only fail fails the criterion.
+    Evidence warn;
+    warn.memory_budget_status = "warn";
+    const PlayabilityVerdict warn_verdict = VerifyPlayabilityEvidence(warn.Build());
+    SX_REQUIRE(warn_verdict.passed());
+    SX_REQUIRE(RowPassed(warn_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Contains(Row(warn_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status=warn"));
+
+    // A band status of fail fails naming memory_headroom and the field.
+    Evidence band_fail;
+    band_fail.memory_budget_status = "fail";
+    const PlayabilityVerdict band_fail_verdict = VerifyPlayabilityEvidence(band_fail.Build());
+    SX_REQUIRE(band_fail_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Row(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom).name ==
+               "memory_headroom");
+    SX_REQUIRE(Contains(Row(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status"));
+    SX_REQUIRE(Contains(Row(band_fail_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "fail"));
+    SX_REQUIRE(Contains(band_fail_verdict.summary, "memory_headroom"));
+    SX_REQUIRE(RowPassed(band_fail_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // An unknown band status is invalid, not silently accepted.
+    Evidence bad_status;
+    bad_status.memory_budget_status = "unknown";
+    const PlayabilityVerdict bad_status_verdict = VerifyPlayabilityEvidence(bad_status.Build());
+    SX_REQUIRE(!RowPassed(bad_status_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(bad_status_verdict, "memory.budget_status"));
+    SX_REQUIRE(Contains(Row(bad_status_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status"));
+    SX_REQUIRE(!RowPassed(bad_status_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // An old record without a band status fails naming the field, never passes.
+    Evidence old_record;
+    old_record.include_memory_budget_status = false;
+    const PlayabilityVerdict old_verdict = VerifyPlayabilityEvidence(old_record.Build());
+    SX_REQUIRE(old_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(old_verdict.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(old_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(old_verdict, "memory.budget_status"));
+    SX_REQUIRE(Contains(Row(old_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.budget_status"));
+    SX_REQUIRE(!RowPassed(old_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(old_verdict.summary, "memory_headroom"));
+
+    // A growth report at or above the minimum sample count fails memory_headroom
+    // naming the criterion and the growth fields, even on a short run.
+    Evidence growth;
+    growth.include_memory_growth = true;
+    growth.growth_samples = static_cast<double>(kPlayabilityMemoryGrowthMinSamples);
+    growth.growth_detected = true;
+    const PlayabilityVerdict growth_verdict = VerifyPlayabilityEvidence(growth.Build());
+    SX_REQUIRE(growth_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(growth_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Contains(Row(growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth.growth_detected"));
+    SX_REQUIRE(Contains(Row(growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth.samples"));
+    SX_REQUIRE(Contains(growth_verdict.summary, "memory_headroom"));
+    SX_REQUIRE(growth_verdict.missing_fields.empty());
+    SX_REQUIRE(RowPassed(growth_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // Below the minimum sample count the flag is not a growth report; a report
+    // with growth_detected false also passes.
+    Evidence below_min;
+    below_min.include_memory_growth = true;
+    below_min.growth_samples =
+        static_cast<double>(kPlayabilityMemoryGrowthMinSamples - 1);
+    below_min.growth_detected = true;
+    const PlayabilityVerdict below_min_verdict = VerifyPlayabilityEvidence(below_min.Build());
+    SX_REQUIRE(RowPassed(below_min_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(below_min_verdict.passed());
+    Evidence no_growth_flag;
+    no_growth_flag.include_memory_growth = true;
+    no_growth_flag.growth_samples = 120.0;
+    no_growth_flag.growth_detected = false;
+    const PlayabilityVerdict no_growth_verdict =
+        VerifyPlayabilityEvidence(no_growth_flag.Build());
+    SX_REQUIRE(no_growth_verdict.passed());
+    SX_REQUIRE(Contains(Row(no_growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "growth_detected=false"));
+
+    // A run longer than the documented threshold requires a growth object and
+    // names every missing growth field. The exact threshold boundary is not a
+    // long run.
+    Evidence long_run;
+    long_run.sustained_seconds = kPlayabilityMemoryGrowthRequiredSeconds;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(long_run.Build()),
+                         PlayabilityCriterion::MemoryHeadroom));
+    Evidence long_run_missing;
+    long_run_missing.sustained_seconds = kPlayabilityMemoryGrowthRequiredSeconds + 1.0;
+    const PlayabilityVerdict long_missing_verdict =
+        VerifyPlayabilityEvidence(long_run_missing.Build());
+    SX_REQUIRE(long_missing_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(!RowPassed(long_missing_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(long_missing_verdict, "memory.growth"));
+    SX_REQUIRE(HasMissing(long_missing_verdict, "memory.growth.samples"));
+    SX_REQUIRE(HasMissing(long_missing_verdict, "memory.growth.growth_detected"));
+    SX_REQUIRE(Contains(Row(long_missing_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "requires memory.growth"));
+    SX_REQUIRE(Contains(Row(long_missing_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "300.000"));
+    SX_REQUIRE(!RowPassed(long_missing_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // A long run with a valid growth report passes when no growth is flagged,
+    // and fails on growth when the tracker flags it.
+    Evidence long_report;
+    long_report.sustained_seconds = kPlayabilityMemoryGrowthRequiredSeconds + 1.0;
+    long_report.include_memory_growth = true;
+    long_report.growth_samples = 3.0;
+    long_report.growth_detected = false;
+    SX_REQUIRE(VerifyPlayabilityEvidence(long_report.Build()).passed());
+    long_report.growth_detected = true;
+    const PlayabilityVerdict long_growth_verdict =
+        VerifyPlayabilityEvidence(long_report.Build());
+    SX_REQUIRE(!RowPassed(long_growth_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(Contains(Row(long_growth_verdict, PlayabilityCriterion::MemoryHeadroom).detail,
+                        "memory.growth.growth_detected"));
+
+    // A present growth member of the wrong type, or a growth object missing a
+    // field, is named as an invalid or missing field instead of passing.
+    Evidence growth_not_object;
+    growth_not_object.include_memory_growth = true;
+    growth_not_object.memory_growth_raw = true;
+    growth_not_object.memory_growth_literal = "[]";
+    const PlayabilityVerdict growth_type_verdict =
+        VerifyPlayabilityEvidence(growth_not_object.Build());
+    SX_REQUIRE(!RowPassed(growth_type_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(growth_type_verdict, "memory.growth"));
+    SX_REQUIRE(!RowPassed(growth_type_verdict, PlayabilityCriterion::EvidenceCompleteness));
+    Evidence growth_missing_field;
+    growth_missing_field.include_memory_growth = true;
+    growth_missing_field.include_growth_samples = false;
+    growth_missing_field.growth_detected = false;
+    const PlayabilityVerdict growth_missing_verdict =
+        VerifyPlayabilityEvidence(growth_missing_field.Build());
+    SX_REQUIRE(!RowPassed(growth_missing_verdict, PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(HasMissing(growth_missing_verdict, "memory.growth.samples"));
+    SX_REQUIRE(!RowPassed(growth_missing_verdict, PlayabilityCriterion::EvidenceCompleteness));
 }
 
 void TestEvidenceCompleteness() {
@@ -498,6 +716,7 @@ void TestEvidenceCompleteness() {
     SX_REQUIRE(HasMissing(memory_verdict, "memory.measured"));
     SX_REQUIRE(HasMissing(memory_verdict, "memory.peak_commit_bytes"));
     SX_REQUIRE(HasMissing(memory_verdict, "memory.budget_bytes"));
+    SX_REQUIRE(HasMissing(memory_verdict, "memory.budget_status"));
     SX_REQUIRE(Contains(Row(memory_verdict, PlayabilityCriterion::EvidenceCompleteness).detail,
                         "memory.measured"));
     SX_REQUIRE(Contains(PlayabilityVerdictText(memory_verdict), "missing: memory.measured"));
@@ -536,8 +755,216 @@ void TestUnknownMembersIgnored() {
     const PlayabilityVerdict verdict = VerifyPlayabilityEvidence(json);
     SX_REQUIRE(verdict.status == PlayabilityStatus::kPass);
     SX_REQUIRE(verdict.passed());
-    SX_REQUIRE(verdict.criteria.size() == 8);
+    SX_REQUIRE(verdict.criteria.size() == 10);
     SX_REQUIRE(verdict.missing_fields.empty());
+}
+
+void TestSavePresentCriterion() {
+    // The passing default record passes save_present and names the criterion.
+    const PlayabilityVerdict passing = VerifyPlayabilityEvidence(Evidence{}.Build());
+    SX_REQUIRE(passing.passed());
+    SX_REQUIRE(RowPassed(passing, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Row(passing, PlayabilityCriterion::SavePresent).name == "save_present");
+    SX_REQUIRE(
+        Contains(Row(passing, PlayabilityCriterion::SavePresent).detail, "restart round trip"));
+
+    // An older record without the member parses and fails save_present naming
+    // every field it needed, never refusing the record.
+    Evidence no_save;
+    no_save.include_save = false;
+    const PlayabilityVerdict old_record = VerifyPlayabilityEvidence(no_save.Build());
+    SX_REQUIRE(old_record.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(old_record.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(
+        Contains(Row(old_record, PlayabilityCriterion::SavePresent).detail, "missing or invalid"));
+    SX_REQUIRE(HasMissing(old_record, "save.present"));
+    SX_REQUIRE(HasMissing(old_record, "save.readback_ok"));
+    SX_REQUIRE(HasMissing(old_record, "save.restart_ok"));
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(old_record.summary, "save_present"));
+
+    // Present false fails with the no-activity detail.
+    Evidence absent;
+    absent.save_present = false;
+    const PlayabilityVerdict absent_verdict = VerifyPlayabilityEvidence(absent.Build());
+    SX_REQUIRE(!RowPassed(absent_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(absent_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "no save activity"));
+
+    // A failed read-back check fails even with the restart verdict true.
+    Evidence no_readback;
+    no_readback.save_readback_ok = false;
+    const PlayabilityVerdict readback_verdict = VerifyPlayabilityEvidence(no_readback.Build());
+    SX_REQUIRE(!RowPassed(readback_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(readback_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "not read back"));
+
+    // A failed restart check fails with the read-back passed.
+    Evidence no_restart;
+    no_restart.save_restart_ok = false;
+    const PlayabilityVerdict restart_verdict = VerifyPlayabilityEvidence(no_restart.Build());
+    SX_REQUIRE(!RowPassed(restart_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(restart_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "fresh provider"));
+
+    // Both checks false: named as no identical read-back.
+    Evidence neither;
+    neither.save_readback_ok = false;
+    neither.save_restart_ok = false;
+    const PlayabilityVerdict neither_verdict = VerifyPlayabilityEvidence(neither.Build());
+    SX_REQUIRE(!RowPassed(neither_verdict, PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(Contains(Row(neither_verdict, PlayabilityCriterion::SavePresent).detail,
+                        "no written save was read back identically"));
+
+    // A save member that is not an object names all three fields.
+    std::string json = Evidence{}.Build();
+    const std::string needle = "\"save\":{";
+    const size_t at = json.find(needle);
+    SX_REQUIRE(at != std::string::npos);
+    const size_t end = json.find("},\"memory\"", at);
+    SX_REQUIRE(end != std::string::npos);
+    json.replace(at, end + 1 - at, "\"save\":null");
+    const PlayabilityVerdict raw_verdict = VerifyPlayabilityEvidence(json);
+    SX_REQUIRE(raw_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(HasMissing(raw_verdict, "save.present"));
+    SX_REQUIRE(HasMissing(raw_verdict, "save.readback_ok"));
+    SX_REQUIRE(HasMissing(raw_verdict, "save.restart_ok"));
+}
+
+void TestFramePacingCriterion() {
+    // The passing default record passes frame_pacing and names the criterion.
+    const PlayabilityVerdict passing = VerifyPlayabilityEvidence(Evidence{}.Build());
+    SX_REQUIRE(passing.passed());
+    SX_REQUIRE(RowPassed(passing, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Row(passing, PlayabilityCriterion::FramePacing).name == "frame_pacing");
+    SX_REQUIRE(Contains(Row(passing, PlayabilityCriterion::FramePacing).detail, "within the 60fps tier"));
+
+    // A p95 breach fails naming the criterion and the field, with the p99 still
+    // inside the tier ceiling and the evidence complete.
+    Evidence p95_breach;
+    p95_breach.pacing_p95_us = 26000.0;
+    p95_breach.pacing_p99_us = 26000.0;
+    const PlayabilityVerdict p95_verdict = VerifyPlayabilityEvidence(p95_breach.Build());
+    SX_REQUIRE(p95_verdict.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(p95_verdict.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(p95_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Row(p95_verdict, PlayabilityCriterion::FramePacing).name == "frame_pacing");
+    SX_REQUIRE(Contains(Row(p95_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p95_us"));
+    SX_REQUIRE(!Contains(Row(p95_verdict, PlayabilityCriterion::FramePacing).detail,
+                         "pacing.p99_us"));
+    SX_REQUIRE(Contains(p95_verdict.summary, "frame_pacing"));
+    SX_REQUIRE(RowPassed(p95_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // A p99 breach fails naming the field with the p95 inside its ceiling.
+    Evidence p99_breach;
+    p99_breach.pacing_p95_us = 20000.0;
+    p99_breach.pacing_p99_us = 33400.0;
+    const PlayabilityVerdict p99_verdict = VerifyPlayabilityEvidence(p99_breach.Build());
+    SX_REQUIRE(!RowPassed(p99_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(p99_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p99_us"));
+    SX_REQUIRE(!Contains(Row(p99_verdict, PlayabilityCriterion::FramePacing).detail,
+                         "pacing.p95_us"));
+    SX_REQUIRE(Contains(p99_verdict.summary, "frame_pacing"));
+    SX_REQUIRE(RowPassed(p99_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // The hitch budget is at most 1 percent of the sampled frames, rounded
+    // down: 1000 frames allow 10 hitches, 11 breach it.
+    Evidence hitch_edge;
+    hitch_edge.pacing_frames = 1000.0;
+    hitch_edge.pacing_hitches = 10.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(hitch_edge.Build()),
+                         PlayabilityCriterion::FramePacing));
+    Evidence hitch_breach = hitch_edge;
+    hitch_breach.pacing_hitches = 11.0;
+    const PlayabilityVerdict hitch_verdict =
+        VerifyPlayabilityEvidence(hitch_breach.Build());
+    SX_REQUIRE(!RowPassed(hitch_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(hitch_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.hitches"));
+    SX_REQUIRE(Contains(Row(hitch_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "hitch budget of 10"));
+    SX_REQUIRE(Contains(hitch_verdict.summary, "frame_pacing"));
+    SX_REQUIRE(RowPassed(hitch_verdict, PlayabilityCriterion::EvidenceCompleteness));
+
+    // The selected tier sets the ceilings: the same sample passes at 30fps and
+    // fails at 60fps, and the exact ceiling boundary is inclusive.
+    Evidence at_30;
+    at_30.tier = "30fps";
+    at_30.presented_fps = 30.2;
+    at_30.pacing_p95_us = 40000.0;
+    at_30.pacing_p99_us = 60000.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(at_30.Build()),
+                         PlayabilityCriterion::FramePacing));
+    Evidence at_60 = at_30;
+    at_60.tier = "60fps";
+    at_60.presented_fps = 60.2;
+    const PlayabilityVerdict at_60_verdict = VerifyPlayabilityEvidence(at_60.Build());
+    SX_REQUIRE(!RowPassed(at_60_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(at_60_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p95_us"));
+    SX_REQUIRE(Contains(Row(at_60_verdict, PlayabilityCriterion::FramePacing).detail,
+                        "pacing.p99_us"));
+
+    Evidence p95_edge;
+    p95_edge.pacing_p95_us = 25000.0;
+    p95_edge.pacing_p99_us = 33000.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(p95_edge.Build()),
+                         PlayabilityCriterion::FramePacing));
+    Evidence p99_edge = p95_edge;
+    p99_edge.pacing_p99_us = 33333.0;
+    SX_REQUIRE(RowPassed(VerifyPlayabilityEvidence(p99_edge.Build()),
+                         PlayabilityCriterion::FramePacing));
+    p99_edge.pacing_p99_us = 33334.0;
+    SX_REQUIRE(!RowPassed(VerifyPlayabilityEvidence(p99_edge.Build()),
+                          PlayabilityCriterion::FramePacing));
+
+    // An older record without the member parses and fails frame_pacing naming
+    // the missing field, never refusing the record.
+    Evidence no_pacing;
+    no_pacing.include_pacing = false;
+    const PlayabilityVerdict old_record = VerifyPlayabilityEvidence(no_pacing.Build());
+    SX_REQUIRE(old_record.status == PlayabilityStatus::kCriteriaFailed);
+    SX_REQUIRE(old_record.ExitCode() == 1);
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(Contains(Row(old_record, PlayabilityCriterion::FramePacing).detail,
+                        "missing or invalid"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.p95_us"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.p99_us"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.hitches"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.frames"));
+    SX_REQUIRE(HasMissing(old_record, "pacing.seconds"));
+    SX_REQUIRE(!RowPassed(old_record, PlayabilityCriterion::EvidenceCompleteness));
+    SX_REQUIRE(Contains(old_record.summary, "frame_pacing"));
+
+    // Invalid pacing values are named as invalid fields instead of passing.
+    Evidence zero_frames;
+    zero_frames.pacing_frames = 0.0;
+    const PlayabilityVerdict zero_frames_verdict =
+        VerifyPlayabilityEvidence(zero_frames.Build());
+    SX_REQUIRE(!RowPassed(zero_frames_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(zero_frames_verdict, "pacing.frames"));
+    Evidence fractional;
+    fractional.pacing_p95_us = 16500.5;
+    const PlayabilityVerdict fractional_verdict =
+        VerifyPlayabilityEvidence(fractional.Build());
+    SX_REQUIRE(!RowPassed(fractional_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(fractional_verdict, "pacing.p95_us"));
+    Evidence zero_seconds;
+    zero_seconds.pacing_seconds = 0.0;
+    const PlayabilityVerdict zero_seconds_verdict =
+        VerifyPlayabilityEvidence(zero_seconds.Build());
+    SX_REQUIRE(!RowPassed(zero_seconds_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(zero_seconds_verdict, "pacing.seconds"));
+    Evidence hitches_over_frames;
+    hitches_over_frames.pacing_frames = 100.0;
+    hitches_over_frames.pacing_hitches = 101.0;
+    const PlayabilityVerdict over_frames_verdict =
+        VerifyPlayabilityEvidence(hitches_over_frames.Build());
+    SX_REQUIRE(!RowPassed(over_frames_verdict, PlayabilityCriterion::FramePacing));
+    SX_REQUIRE(HasMissing(over_frames_verdict, "pacing.hitches"));
 }
 
 void TestMalformedAndRefusals() {
@@ -662,6 +1089,8 @@ int main() {
     TestFailingFaultCriteria();
     TestFailingInputAndAudio();
     TestFailingMemoryHeadroom();
+    TestFramePacingCriterion();
+    TestSavePresentCriterion();
     TestEvidenceCompleteness();
     TestUnknownMembersIgnored();
     TestMalformedAndRefusals();

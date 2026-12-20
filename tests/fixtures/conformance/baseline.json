@@ -1,0 +1,53 @@
+{
+  "schema": "blackwall.conformance-findings/1",
+  "adapters": [
+    {
+      "vendor": "0x1002",
+      "device_family_class": "RDNA 2",
+      "driver_version_class": "32.0",
+      "cases": [
+        {"case": "alu_i32", "outcome": "pass"},
+        {"case": "alu_f32_exact", "outcome": "pass"},
+        {"case": "i64_alu", "outcome": "pass"},
+        {"case": "trig_preop_f64", "outcome": "finding"},
+        {"case": "lds_atomics", "outcome": "pass"},
+        {"case": "global_atomic", "outcome": "pass"},
+        {"case": "quad_swizzle", "outcome": "pass"},
+        {"case": "crosslane_bpermute", "outcome": "pass"},
+        {"case": "wave_reduce_u32", "outcome": "pass"},
+        {"case": "cfg_divergence", "outcome": "pass"},
+        {"case": "descriptor_table", "outcome": "skip"},
+        {"case": "driver_fma_contraction", "outcome": "pass"},
+        {"case": "driver_signed_zero", "outcome": "finding"},
+        {"case": "driver_nan_compare", "outcome": "finding"},
+        {"case": "driver_i32_signed_div", "outcome": "pass"},
+        {"case": "driver_i64_unsigned_div", "outcome": "pass"},
+        {"case": "driver_i64_loop_carry", "outcome": "pass"}
+      ]
+    },
+    {
+      "vendor": "0x1414",
+      "device_family_class": "warp",
+      "driver_version_class": "10.0",
+      "cases": [
+        {"case": "alu_i32", "outcome": "skip"},
+        {"case": "alu_f32_exact", "outcome": "skip"},
+        {"case": "i64_alu", "outcome": "skip"},
+        {"case": "trig_preop_f64", "outcome": "skip"},
+        {"case": "lds_atomics", "outcome": "skip"},
+        {"case": "global_atomic", "outcome": "skip"},
+        {"case": "quad_swizzle", "outcome": "skip"},
+        {"case": "crosslane_bpermute", "outcome": "skip"},
+        {"case": "wave_reduce_u32", "outcome": "skip"},
+        {"case": "cfg_divergence", "outcome": "skip"},
+        {"case": "descriptor_table", "outcome": "skip"},
+        {"case": "driver_fma_contraction", "outcome": "skip"},
+        {"case": "driver_signed_zero", "outcome": "skip"},
+        {"case": "driver_nan_compare", "outcome": "skip"},
+        {"case": "driver_i32_signed_div", "outcome": "skip"},
+        {"case": "driver_i64_unsigned_div", "outcome": "skip"},
+        {"case": "driver_i64_loop_carry", "outcome": "skip"}
+      ]
+    }
+  ]
+}

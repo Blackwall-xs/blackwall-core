@@ -39,13 +39,48 @@ not hold is reported as damaged and no entry in it is trusted.
 The manifest is created only from what Blackwall itself wrote. A file in the
 cache directory is covered only when its name is one of the runner's own
 cache names: `shader-<16 hex>.bin`, `psoblob-<16 hex>.bin` or
-`<16 hex>.dxilcache`. The book, journal and manifest names are Blackwall's
-too, but they are bookkeeping and are not listed as artifacts.
+`<16 hex>.dxilcache`. The book, journal, faulted-pipeline list (`pipeline-faulted.txt`)
+and manifest names are Blackwall's too, but they are bookkeeping and are not
+listed as artifacts.
 
 Any other file in the directory is ignored, never listed, never hashed into
 an entry and never removed. A book record that names a blob outside the
 runner's shader blob names, or a blob that is absent, is skipped instead of
 being covered.
+
+## Compute pipeline states (issue #746)
+
+A compute state created through either compute entry of the `d3d12_xs` shim
+(`ID3D12Device::CreateComputePipelineState` and
+`D3D12XboxCreateComputePipelineState`) is recorded in the same pipeline book
+once its build succeeds. A compute state has no vertex or pixel stage: it
+carries one translated shader blob, written in the compute slot of the book
+line, the additive `cs` and `cs_blob` members:
+
+```
+{"v":1,...,"kind":"compute",...,"cs":"<hex>","cs_blob":"shader-<hex>.bin"}
+```
+
+A graphics line has no `cs` or `cs_blob` member, so it is the line earlier
+builds wrote and an older reader keeps reading every graphics entry. One
+`kind: compute` entry is written per distinct compute state digest per book
+directory; a state built again or on a second device is not appended a second
+time. The warm loop translates every shader slot a record carries, so
+`warm-pipeline-cache <dir>` counts the compute entry in `entries` and `unique`
+and translates its shader in a non-dry run. The compute blob is an ordinary
+`shader-<hex>.bin` artifact in the manifest, its `p` record carries the two
+additive `cs` fields, and warm-cache coverage counts it like a graphics state.
+
+With `BLACKWALL_PSO_HOTSET_DIR` set, a compute dispatch bind records the
+compute state's digest in the drawn hot set the same way a draw bind records
+a graphics state, in the same `drawn-pipelines.txt` format, so hot-set
+coverage counts the compute states a run dispatched with. The line carries
+the state's digest as its hash and, since issue #852, the manifest pipeline
+key beside it; for a compute state the digest the book records is that
+manifest pipeline key, so the two columns hold the same value. The handle
+compute path names the state by the library digest that folds the translated
+module and the root signature blob digest, which is the same key the COM
+compute proxy carries as its manifest pipeline key.
 
 ## Verify mode
 
@@ -73,6 +108,7 @@ Each warm start logs one summary line before any translation:
 
 ```
 blackwall prepare-shaders <book_dir> [--verify] [--workers N] [--wait-ms N] [--dry-run]
+                          [--coverage-json PATH] [--hotset PATH]
 ```
 
 The subcommand is the pre-run stage a future launcher can call without
@@ -99,6 +135,141 @@ One strict summary line is printed on every outcome:
 ```
 [prepare-shaders] result=<word> exit=<code> expected=N loaded=N mismatched=N skipped=N warmed=N failed=N
 ```
+
+## In-run preload at device creation
+
+Issue #576. `BLACKWALL_PIPELINE_WARMUP` (exact `1`, off by default) wires the
+recorded pipeline book into device creation. With the switch armed and
+`BLACKWALL_PIPELINE_BOOK` naming a directory, device creation reads the book,
+plans the recorded states (`PlanPipelinePreload`) against the frame pipeline
+worker pool's bad set (read only), admits them through the same warm-start
+preload ceiling the offline warm-up uses (`BLACKWALL_PRELOAD_CARD_TENTHS`,
+`BLACKWALL_PRELOAD_RAM_FLOOR_MB`) and submits each admitted state to a preload
+worker pool the run owns (`PipelinePreloadRun::Start`). That pool is separate
+from every frame pool and has the persistent faulted store disabled, so a
+preload that succeeds or fails can neither answer a frame's pooled compile for
+the same key, push that compile onto the title thread, mark the key bad in the
+frame pool nor write it to `pipeline-faulted.txt`. Each worker reads the
+recorded shader blobs from the book directory, refuses a blob whose digest does
+not match the digest the book recorded for it, holds one compile-job gate slot
+and lifts the blob into the device's lifted-DXIL cache under the book's root
+signature digest as the lift contract. Device creation returns while the
+workers run, so the lift is off the frame critical path.
+
+The lift contract digest is one value across all three surfaces: the handle
+root signature entry records `lift_contract_digest` = `HashShaderBytes` over the
+serialized signature bytes, the pipeline book records that value as
+`root_signature_digest`, the preload lifts under it, the handle graphics and
+compute PSO paths look up under it, and the COM device proxy paths key their
+lifts with `HashShaderBytes` over the root signature blob the title passed to
+`CreateRootSignature`. A state the preload lifted is therefore answered from
+the cache on the handle paths and on a real-title COM device proxy, with no
+second lift.
+
+Each device (synthetic, guest proxy or real-title proxy) keeps its own preload
+run and its own lift cache, so a second device or a guest device fills its own
+cache instead of treating another device's completed lifts as its own. Device
+teardown waits on its run before releasing the cache.
+
+One line is logged at device creation:
+
+```
+[Blackwall][d3d12_xs] pipeline preload: entries=N unique=N admitted=N submitted=N preloaded=N deferred=N refused=N cancelled=N admitted_mb=N stop=<none|card-budget|ram-headroom|commit-headroom>
+```
+
+`D3D12XboxGetPipelineCacheStats` reports this device's own run in the
+`PsoPreloadEntries`, `PsoPreloadUnique`, `PsoPreloadAdmitted`,
+`PsoPreloadSubmitted`, `PsoPreloaded`, `PsoPreloadDeferred`,
+`PsoPreloadRefused`, `PsoPreloadCancelled`, `PsoPreloadAdmittedBytes` and
+`PsoPreloadStopReason` fields, plus the device lift cache's `LiftCacheHits` and
+`LiftCacheMisses`. A state refused by the ceiling or by a bad record is left to
+on-demand loading and never fails the device creation. The synthetic harness API
+`BlackwallGetProxyLiftCacheStats` exposes a COM device proxy's lift cache hit
+and miss counts to the tests.
+
+Limits: the preload lifts recorded shader modules; it does not build host
+pipeline states at device creation, because the book records shader blobs and
+root signature digests, not the full pipeline description. A host whose widest
+wave is narrower than the lifted module's wave refuses the driver compile of
+that state, as the Gen9 bring-up harness records. The book-to-device identity
+check is the recorded blob digest and the root signature contract digest; the
+book carries no adapter or driver identity.
+
+## Shader-family pre-request on first submission
+
+Issue #642. `BLACKWALL_PIPELINE_FAMILY_PREFETCH` (exact `1`, off by default,
+class B) arms a family index on the frame pipeline worker pool. A pipeline key
+seen in the recorded pipeline book (from `BLACKWALL_PIPELINE_BOOK`) or in the
+live pipeline record is filed under its shader identity, the vertex shader's
+console digest for a graphics state (the book's `vs_digest`), capped at 64 keys
+per family. The first accepted submission of a family queues the recorded
+siblings through the same pool with the compile the caller's family factory
+answers; the shim's factory lifts a sibling's recorded shader blobs from the
+book directory into that device's lift cache, so the state's own creation later
+answers its stage lifts from the cache instead of lifting on the title thread.
+A 65th family key is counted (`family_cap_spilled`) and dropped from the lookup;
+a sibling already queued, finished, remembered bad or excluded by device loss
+is refused and counted (`family_queue_refused`), never queued; `family_hits`
+and `family_queued` count first submissions that found siblings and siblings
+queued. Each queued sibling lift job is tracked under a salted job key of its
+own, so the sibling's later submission under its manifest key is accepted and
+compiled by a worker. A failed sibling lift is logged and answered Ok, so the
+frame pool's bad set and the faulted store are never touched by a pre-request.
+No wait is added or changed, and a run with no book has no recorded siblings to
+pre-request. The book snapshot is read once per run, so a sibling recorded live
+after that snapshot is selected, refused for having no recorded blobs and
+counted in `family_queue_refused` rather than queued. The switch is
+runtime-only: it leaves the warm cache identity and cached bytes unchanged.
+
+## Asynchronous PSO blob writer and read-ahead prefetch
+
+Issue #577. The per-state driver blob cache (`blackwall::gpu::PsoBlobCache`,
+`src/gpu/pipeline_pool.cpp`) writes a blob inline on the calling thread and reads
+each blob from disk when a state is created. Two optional paths sit behind
+switches, both off by default (class B), so with them unset the cache behaves as
+it did before.
+
+`BLACKWALL_PSO_BLOB_ASYNC=1` (exact `1`) arms the asynchronous writer. Each
+store is copied into a bounded queue and written by one writer thread through
+the same temporary file and atomic replace the inline path uses. The queue is
+FIFO and capped by pending bytes (64 MiB by default, header and payload of every
+queued or writing store). A store the cap cannot hold is dropped, counted and
+answers false immediately; the caller never waits for the writer to make room.
+`PsoBlobCache::FlushPending(bound_ms)` waits at most the bound (2000 ms by
+default) for the queue to drain and reports the pending count, pending bytes,
+cumulative dropped count and whether the queue was empty. Device teardown calls
+it, and the cache destructor waits the same bound before dropping what is left
+and joining the writer. Pointing the cache at another directory drops its queued
+stores; a write already running for the old directory is ignored when it
+finishes.
+
+`BLACKWALL_PSO_BLOB_PREFETCH=1` (exact `1`) arms the read-ahead prefetch. When
+the device's blob cache is first pointed at its directory, the per-state blob
+entries of that directory's `warm-manifest.txt` (`b psoblob` lines) are selected
+in manifest order up to a budget of recorded file bytes (16 MiB by default) and
+read into a buffer. Each entry must pass the manifest's recorded size and
+content digest and the blob's own header version, header checksum, key and
+current scope; an entry that fails any check is refused, counted and left out of
+the buffer, and its file is left for the normal load refusal path to delete. A
+load the buffer holds is answered without touching the disk; a load it does not
+hold falls through to the file. A new store of the same state drops its buffered
+copy.
+
+The counters are on `PsoBlobCacheStats` and on `D3D12XBOX_PIPELINE_CACHE_STATS`
+(`D3D12XboxGetPipelineCacheStats`): `PsoBlobPending`, `PsoBlobPendingBytes`,
+`PsoBlobDropped`, `PsoPrefetchHits`, `PsoPrefetchMisses`, `PsoPrefetchedBytes`
+(payload bytes read ahead and validated) and `PsoPrefetchRefused`. All are zero
+while the two switches are off. The warm manifest read-ahead plan is a plain
+device-free function, `PlanWarmPsoBlobPrefetch` (`include/blackwall/gpu/warm_manifest.h`),
+which selects the entries in manifest order within the byte budget and optional
+entry count and reports a missing or damaged manifest without failing.
+
+Limits: the prefetch reads only what the manifest records, so it needs a manifest
+built for the current directory; the byte budget is counted on recorded file
+sizes and the buffer holds whole payloads; the writer's drop path favours never
+stalling the caller over keeping every store, so a store can be lost under
+sustained pressure and is reported as `PsoBlobDropped`; and no retail title was
+run, so the evidence is the unit tests (`test_i532_warm_manifest`).
 
 ## Cache classification of the runner switches
 
@@ -167,6 +338,104 @@ document `blackwall.warm-cache-coverage/1` names:
 `FormatWarmCacheCoverageJson` of the verified manifest coverage to `<path>`
 beside the manifest, and prints one coverage summary line
 (`coverage=NN% (hit/recorded states, missing, corrupt, blob bytes)`).
+
+### Drawn hot set coverage
+
+Issue #654. Manifest coverage alone can report a high hit rate while the states
+the last run actually drew with are missing or corrupt. `ComputeHotsetCoverage`
+(declared in `include/blackwall/gpu/warm_manifest.h`) is pure: it takes the
+`WarmCacheCoverageReport` and the `HotsetEntry` list read from
+`drawn-pipelines.txt` (`LoadDrawnHotsetFile` in
+`include/blackwall/gpu/drawn_pso_hotset.h`) and answers which drawn states are
+backed by a hit. The report carries its own per-state validity
+(`WarmCacheCoverageReport::states`, one key and `WarmCacheStateStatus` per
+manifest pipeline record) so the coverage counts and the hot set intersection
+are made from the same judgement.
+
+#### Hot set line format and key reconciliation
+
+Issue #852. A `drawn-pipelines.txt` line is
+`<16 hex hash>[ dropped][ manifest <16 hex>]`. The hash is the draw-time state
+digest the shim records when a state is bound; the `dropped` mark is the F57
+release mark; and the `manifest` column, an additive column written when the
+runner knows the state's warm-manifest pipeline key, is the 64-bit key the
+manifest's `p` records are keyed by (the pipeline book's key: both translated
+module hashes, the colour format, the sample count and the root signature
+digest the book records). The optional fields parse in either order. A
+single-hash line written before this column parses unchanged and reads with
+`manifest_key == 0`; a zero manifest key is refused like a zero hash.
+
+`ComputeHotsetCoverage` matches each drawn state on either identity: a state
+is covered when its draw-time digest or its manifest pipeline key names a hit
+record, and its uncovered reason is taken from the best status across the
+records either identity matches (hit over corrupt over miss). A line whose two
+keys are both present and differ raises `key_mismatch_drawn_states` by one, so
+a draw path that records a different key than the manifest no longer reports
+every drawn state absent with the divergence silent: the state is covered
+through its manifest key and the mismatch is counted.
+
+`HotsetCoverageReport` carries the schema
+`blackwall.warm-cache-hotset-coverage/1`:
+
+- `drawn_states` - distinct non-zero hashes in the hot set. A repeated line is
+  one state and a zero hash is not a state.
+- `covered_drawn_states` - drawn states matched on either identity (the
+  draw-time digest or the manifest pipeline key) to a recorded state that is a
+  hit.
+- `uncovered_drawn_states` - `drawn_states - covered_drawn_states`.
+- `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states` - the
+  uncovered drawn states split by why: neither identity names a manifest
+  record, the recorded state is corrupt, or the recorded state is missing a
+  blob. A hash with several manifest records is judged by its best record (hit
+  over corrupt over miss).
+- `key_mismatch_drawn_states` - drawn states whose line carried both a
+  draw-time digest and a manifest pipeline key and the two differ. Equal keys
+  and single-hash lines raise no mismatch.
+- `coverage_pct` - `covered_drawn_states / drawn_states` as a percentage, zero
+  when nothing was drawn.
+- `uncovered_hashes` - up to 64 uncovered hashes, ascending, as sixteen
+  lower-case hex digits. The list is bounded so a large hot set cannot grow the
+  report without limit; the counts still cover every drawn state.
+
+`FormatHotsetCoverageJson` renders the standalone document. The coverage
+document carries the same fields as an additive `hotset_coverage` member when
+`FormatWarmCacheCoverageJson` is given a hot set report, and omits the member
+when no hot set was measured.
+
+`prepare-shaders` measures the hot set coverage over
+`<book_dir>/drawn-pipelines.txt` when that file is present, and `--hotset
+<path>` names a hot set path explicitly (a named path that cannot be read is
+an error, exit 1). When a hot set is measured the command prints one extra line:
+
+```
+[prepare-shaders] hotset-coverage=NN% (covered/drawn drawn states, uncovered, key mismatches, unparsed lines)
+```
+
+A fixture cache, manifest, blob table and hot set live under
+`tests/fixtures/warm-cache/`. `tests/test_warm_cache_coverage.cpp`
+materialises the fixture (the blob table becomes the `.bin` files the manifest
+names, so no binary file is tracked) and asserts the hand-computed floor: 4
+recorded states, 4 hits, 4 drawn states, 3 covered, 75%, with the one absent
+hash uncovered. One corrupt blob lowers the drawn coverage to 50% and names
+the corrupt hash, and a missing blob does the same through the missing count.
+`drawn-pipelines-mismatch.txt` is the issue #852 fixture: three drawn states,
+two of them matched only through the `manifest` column and one single-hash
+line, for 3 covered of 3 drawn (100%) and 2 key mismatches reported instead of
+two states silently absent. The same unit test runs in CI, so a regression in
+manifest parsing fails the build.
+
+Issue #841 gates the fixture in the CI `stage4-bench` job as well: the job
+materialises `tests/fixtures/warm-cache/` into `stage4-warm-cache/`, runs
+`blackwall prepare-shaders stage4-warm-cache --verify --coverage-json
+warm-cache-coverage.json`, validates that document with `python
+tools/stage4_perf_gate.py --coverage-json warm-cache-coverage.json` against
+the `warm_cache.hotset_floor_pct` floor of 75 in
+`tools/stage4_baseline.json`, and uploads the JSON as the
+`stage4-warm-cache-coverage` artifact. The Stage 4 bench report itself carries
+the additive `shader_cache` and `pso_cache` sub-objects in its `cache` block,
+measured over the same four generic synthetic shader blob identities (exposed
+as `SyntheticShaderBlobSet` in `include/blackwall/gpu/warm_manifest.h` so the
+bench does not read the test tree) and driven by the existing `--cache-mode`.
 
 ## Translator identity, cache retirement and ownership
 
@@ -238,3 +507,101 @@ Verified in `tests/test_i585_translator_cache_retirement.cpp` (translator
 identity change, a core version change moving the key, the stale disk sweep,
 device binding and teardown, the backend owner path, and concurrent lookups
 and lifts beside a teardown). There is no environment switch for this stage.
+
+## Warm cache identity and the faulted-pipeline list
+
+Issue #753. `WarmCacheIdentity` (`include/blackwall/gpu/warm_manifest.h`,
+`src/gpu/warm_manifest.cpp`) is one 64-bit FNV-1a digest over the fixed format
+string `blackwall.warm.identity/1` and the name and current environment value
+of every cache-affecting switch in `WarmEnvSwitchClassifications`, in table
+order. Runtime-only switches leave it unchanged, and unset reads the same as
+an empty value. `WarmCacheFaultedListPath` names `pipeline-faulted.txt` beside
+the manifest and the pipeline book.
+
+The faulted-pipeline store is a fixed-size list of pipeline keys, at most 256
+by default, in insertion order (oldest first), stamped with the warm cache
+identity digest. Its file is a versioned text document:
+
+```
+# Blackwall faulted pipeline list v1
+identity 0000000000000000
+entries 2 34
+0000000000000001
+0000000000000002
+checksum 0000000000000000
+```
+
+The header names the format, `identity` repeats the warm cache identity digest,
+`entries` states the key count and the total key-line bytes, each key is
+sixteen lower-case hex digits, and `checksum` is the FNV-1a digest over the
+lines between the header and the checksum line. A load validates the header,
+the checksum, the key count, the key byte length, the cap and the identity; a
+torn, truncated, checksum-failed, over-cap or other-identity file is refused,
+counted as `skipped`, and nothing in it is loaded. A changed warm identity
+therefore drops the list. `FaultedPipelineStore::Add` appends a new key,
+evicts the oldest when the list is at the cap, and replaces the file atomically
+(a temporary beside the target, moved over it with the shared retry policy),
+counting `written`; the file never holds more than the cap.
+
+`PipelineWorkerPool` (`include/blackwall/gpu/pipeline_pool.h`,
+`src/gpu/pipeline_pool.cpp`) loads the list at construction into its bad set
+when the class B switch `BLACKWALL_PIPELINE_FAULTED_LIST` is exact `1` and a
+warm cache directory is known: the book directory a warm-up passes, otherwise
+the `BLACKWALL_PIPELINE_BOOK` directory. A loaded key is answered bad at
+`Await` without a compile, refused by `Submit`, and refused by `CompileNow`.
+Every key that becomes bad afterwards (a failed compile contained by the pool,
+or an explicit `MarkBad`) is appended and written; a clean compile is never
+added. The pool exposes the `loaded`, `skipped` and `written` counters through
+`FaultedListStats` and the same three on `PipelinePoolStats`. With the switch
+unset the pool reads no list and writes none.
+
+The store is verified in `tests/test_i753_pipeline_faulted_list.cpp`: the
+switch parsing and classification, the warm identity moving with a
+cache-affecting switch and not with a runtime-only one, the file round trip,
+the cap and oldest eviction, torn, truncated, bad-checksum and over-cap files
+refused and counted, a changed identity dropping the list, the pool answering
+a faulted key bad at `Await` with zero compile calls on the next run instance,
+a clean pipeline never added, and the loaded, skipped and written counters
+across the scripted sequence.
+
+### Device-lost compile failure attribution
+
+Issue #838 makes the failure accounting device-lost aware. A pooled compile
+carries a device-lost query, which the `d3d12_xs` shim fills with
+`GetDeviceRemovedReason() != S_OK` for the device the compile runs on. The pool
+asks it once, only after the compile fails
+(`ClassifyPipelineCompileFailure`): an answered removal is a device-lost
+failure and any other failure is a pipeline fault. A device-lost failure
+records no strike, keeps the key out of the bad set and writes nothing to
+`pipeline-faulted.txt`; the key is marked excluded for the rest of that run by
+device loss only, so `Submit` and `CompileNow` refuse it until the run ends.
+Because nothing was written under the current warm identity, the next run
+retries the key once, and a genuine fault on that retry excludes it as today.
+A pipeline fault marks only the key being compiled, so another compile in
+flight stays clean. The pool names the paths in `PipelinePoolStats`:
+`pipeline_faults` for failures charged to the pipeline, `device_lost_failures`
+for failures attributed to a lost device, `device_lost_excluded` for the keys
+marked excluded by device loss only, and `device_lost_skips` for the
+submissions and caller compiles refused by that mark. The clean path never
+asks the query and keeps its existing answer, and a run whose compiles are all
+clean or all genuine faults reads and writes the faulted store as it did.
+
+### Device-removed wait wake
+
+Issue #839 makes the wait answer a device removal while the compile is still in
+flight. `PipelineWorkerPool::Await` takes an optional device-removed predicate
+(`PipelineDeviceRemovedPredicate`) and a poll interval (25 ms by default,
+`kDefaultPipelineDevicePollMs`); while the call waits on an unfinished compile
+it asks the predicate outside the pool's lock at most once per interval, never
+past the wait bound and never when no thread is waiting. An answered removal
+wakes every waiter parked on the pool at that moment with
+`PipelineWait::kDeviceLost`, so a waiting key no longer sits out the compile
+timeout while the device is gone. The shim's pooled graphics compile passes
+`GetDeviceRemovedReason() != S_OK` for its device and answers the removal
+reason on that status instead of compiling the state on a removed device. The
+removal is not latched for later waits: an await that starts afterwards waits
+on its own predicate. A clean compile that finishes first answers `kReady`
+exactly as it did, a wait with no predicate is the single bounded wait it was,
+and a key with no compile in flight polls nothing. `PipelinePoolStats` names
+`removal_wakes` for awaits answered with the device-removed status and
+`poll_iterations` for the predicate polls the wait path ran.

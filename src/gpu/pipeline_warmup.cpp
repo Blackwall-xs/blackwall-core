@@ -39,6 +39,27 @@ bool ReadBlob(const std::filesystem::path& path, std::vector<uint8_t>& out) {
 
 }  // namespace
 
+std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
+    const std::string& book_directory,
+    const PipelineWorkerPool& known_bad,
+    const std::function<Status(const PipelineBookEntry&)>& compile,
+    const PreloadMemoryFacts& memory_facts,
+    uint32_t workers) {
+    // Issue #576: the in-run preload reads the same ceiling switches the
+    // offline warm-up does, so a boot and an offline warm-up stop at the same
+    // place on the same machine.
+    const std::string tenths_name(kPreloadCardTenthsEnvVar);
+    const std::string floor_name(kPreloadRamFloorEnvVar);
+    PreloadCeilingLimits limits;
+    limits.card_tenths = PreloadCardTenthsFromValue(std::getenv(tenths_name.c_str()));
+    limits.ram_floor_bytes = PreloadRamFloorBytesFromValue(std::getenv(floor_name.c_str()));
+    WarmStartPreloadCeiling ceiling(limits, memory_facts);
+    const std::filesystem::path directory(book_directory);
+    const std::vector<PipelineBookEntry> book =
+        ReadPipelineBook((directory / std::string(kPipelineBookFileName)).string());
+    return PipelinePreloadRun::Start(book, known_bad, compile, &ceiling, {}, workers);
+}
+
 WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     WarmupSummary summary;
     const std::filesystem::path directory(options.book_directory);
@@ -81,7 +102,10 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     std::fprintf(stderr, "[Blackwall][warmup] %s\n",
                  DescribeWarmStartManifestLine(summary.manifest).c_str());
     std::fflush(stderr);
-    PipelineWorkerPool pool(plan.workers, options.wait_ms);
+    // Issue #753: the faulted list sits beside the warm manifest in the book
+    // directory this warm-up was given, so the pool loads it at construction.
+    PipelineWorkerPool pool(plan.workers, options.wait_ms, kDefaultSlowPipelineMicros,
+                            kDefaultBadPipelineStrikes, options.book_directory);
     // The journal a previous run wrote is loaded first, so a state it already
     // found bad is skipped before this process pays to find out again.
     pool.LoadJournal(
@@ -101,13 +125,16 @@ WarmupSummary WarmPipelineBook(const WarmupOptions& options) {
     const std::function<Status(const PipelineBookEntry&)> compile =
         [&directory, &skipped_no_blob, &shaders, &bytes, &unsupported](
             const PipelineBookEntry& entry) -> Status {
-        if (entry.vs_blob.empty() && entry.ps_blob.empty()) {
+        if (entry.vs_blob.empty() && entry.ps_blob.empty() && entry.cs_blob.empty()) {
             // A lift record names a module the book does not carry the bytes of;
             // there is nothing to translate for it here.
             skipped_no_blob.fetch_add(1, std::memory_order_relaxed);
             return Status::Ok();
         }
-        const std::string* blobs[2] = {&entry.vs_blob, &entry.ps_blob};
+        // Issue #746: a compute entry records its one translated shader blob in
+        // the compute slot (cs_blob); a graphics entry records a vertex and a
+        // pixel blob. Every recorded slot the entry carries is translated.
+        const std::string* blobs[3] = {&entry.vs_blob, &entry.ps_blob, &entry.cs_blob};
         for (const std::string* blob : blobs) {
             if (blob->empty()) continue;
             std::vector<uint8_t> console;

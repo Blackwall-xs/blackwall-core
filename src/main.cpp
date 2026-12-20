@@ -20,10 +20,13 @@
 #include "blackwall/gpu/vulkan_backend.h"
 #include "blackwall/kernel/xmem_existing_heaps.h"
 #include "blackwall/kernel/xmem_mapping.h"
+#include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/console_reservation.h"
+#include "blackwall/runtime/safe_mode.h"
 #include "blackwall/runtime/preflight_doctor.h"
 #include "blackwall/runtime/run_evidence.h"
 #include "blackwall/runtime/settings_catalog.h"
+#include "blackwall/runtime/title_profile.h"
 #include "blackwall/runtime/emulator.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/diagnose_report.h"
@@ -35,27 +38,36 @@ namespace {
 
 void PrintUsage() {
     std::cout << blackwall::kVersionBanner << "\n"
-              << "Blackwall - Xbox Series X|S (Scarlett) HLE Emulator\n"
+              << "Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner\n"
               << "Usage:\n"
               << "  blackwall --version\n"
               << "  blackwall --doctor [--json]\n"
               << "  blackwall settings-catalog\n"
+              << "  blackwall profile validate <path>\n"
+              << "    Validates one title profile file offline through the title profile\n"
+              << "    parser and prints one result line: 0 valid, 1 refused with the parser\n"
+              << "    reason, 2 usage error. Never boots and reads no package.\n"
               << "  blackwall inspect <package_dir>\n"
               << "  blackwall diagnose <package_dir> [--timeout S] [--out DIR] [--warp]\n"
-              << "         [--sample-ms N] [--frames N]\n"
+              << "         [--sample-ms N] [--frames N] [--safe-mode] [--profile PATH]\n"
+              << "         [--package-drive L]\n"
               << "    Runs one bounded headless boot with the start-up trace, the shim-result\n"
               << "    ring, the sync trace, the thread sampler, the DXIL dump and DRED armed,\n"
               << "    then writes one JSON document and one Markdown report derived from it.\n"
               << "    --timeout bounds the boot (default 120 s); --out names the artifact\n"
               << "    directory; --warp runs the boot on WARP instead of the host adapter.\n"
+              << "    --safe-mode, --profile PATH and --package-drive L pass the boot's own\n"
+              << "    safe-mode switch, title profile file and package drive letter through.\n"
               << "  blackwall matrix <package_dir> [--timeout S] [--out DIR] [--sample-ms N]\n"
-              << "         [--frames N] [--only a,b] [--list]\n"
+              << "         [--frames N] [--only a,b] [--list] [--safe-mode] [--profile PATH]\n"
+              << "         [--package-drive L]\n"
               << "    Runs one bounded headless boot per safe subsystem isolation toggle\n"
               << "    (baseline, --warp, --vulkan, BLACKWALL_SKIP_BINK=1,\n"
               << "    BLACKWALL_XAUDIO2_SILENT=1, BLACKWALL_GPU_SKIP_DISPATCH=1) and writes a\n"
               << "    JSON and text comparison of exit code, wall time, fault/trap RVA and frames\n"
-              << "    rendered, naming which toggle changes the failure mode.\n"
-              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--report path.json] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N]\n"
+              << "    rendered, naming which toggle changes the failure mode. --safe-mode,\n"
+              << "    --profile PATH and --package-drive L reach every configuration's boot.\n"
+              << "  blackwall boot <package_dir> [--mode interactive|child] [--headless|--window] [--in-process|--child-process] [--gpu|--warp] [--vulkan] [--trace] [--boot-trace] [--stats] [--fcap N] [--force-relocate] [--frames N] [--xmem-mapping] [--readiness-gate] [--shader-heap-ceiling] [--import-routing|--no-import-routing] [--tls-slot0-redirect|--no-tls-slot0-redirect] [--thread-placement] [--cores spec] [--safe-mode|--no-safe-mode] [--report path.json] [--run-dir DIR] [--run-report path.json] [--rt-dump path.ppm] [--raster-dump path.ppm] [--evidence-out PATH] [--evidence-tier 30fps|60fps] [--evidence-memory-budget-bytes N] [--print-plan]\n"
               << "    The default mode is interactive: in-process mapping, import routing, TLS\n"
               << "      slot-0 redirection and a visible window. Explicit flags override the\n"
               << "      profile; --mode child (or --child-process) selects the child-process path.\n"
@@ -77,9 +89,13 @@ void PrintUsage() {
     << "    --shader-heap-ceiling puts the N7 ceiling in front of every graphics pipeline\n"
               << "      compile (off by default): a compile that would cross it is refused as\n"
               << "      shader-heap-exhausted with the limit, built, free and peak bytes.\n"
-              << "    --import-routing classifies every import into the E1 routing buckets (off by default);\n"
+              << "    --import-routing classifies every import into the E1 routing buckets; on by\n"
+              << "      default in the interactive mode. --no-import-routing opts out and\n"
+              << "      --import-routing forces it on;\n"
               << "    --tls-slot0-redirect rewrites the title's gs:[0x58] TLS loads to a per-thread\n"
-              << "      guest array instead of shadowing host TLS slot 0 (off by default);\n"
+              << "      guest array instead of shadowing host TLS slot 0; on by default in the\n"
+              << "      interactive mode. --no-tls-slot0-redirect opts out and\n"
+              << "      --tls-slot0-redirect forces it on;\n"
               << "    --thread-placement turns on F52 CPU P-core/CCD placement for the runner's\n"
               << "      own threads and for console affinity masks remapped by the HLE shims.\n"
               << "    --cores spec applies BLACKWALL_CORES: empty/auto = every processor, off = no\n"
@@ -112,14 +128,32 @@ void PrintUsage() {
     << "      --evidence-memory-budget-bytes N states the memory budget the record is\n"
     << "      judged against. Both of those need --evidence-out; with --evidence-out\n"
     << "      unset no record is written.\n"
+    << "    --run-dir DIR arms the run evidence directory emitter (off by default):\n"
+    << "      the boot creates DIR and writes the artifacts it produced under the\n"
+    << "      builder's exact names (run.json, boot-report.json, frame-log.txt,\n"
+    << "      input.json, save.json, memory.json) so blackwall run-evidence DIR is\n"
+    << "      reachable from a real run; av-sync.json is skipped with a named reason\n"
+    << "      when no audio evidence document exists. Documents carry the title id\n"
+    << "      contract only and no path. With --run-dir unset no directory or file\n"
+    << "      is created.\n"
     << "    --profile path applies an optional user-supplied per-title runtime\n"
     << "      profile (profiles/<title_id>.json by default): safe runtime knobs\n"
     << "      such as prefer_warp, gpu_backend, shader_override_dir, skip_bink,\n"
     << "      frame_rate, hdr10, present_vsync, guest_cpu_topology, in_process,\n"
-    << "      import_routing, tls_slot0_redirect, headless, package_drive and\n"
-    << "      require_drive. CLI flags and\n"
-    << "      environment\n"
-    << "      variables take precedence over profile values.\n"
+    << "      import_routing, tls_slot0_redirect, headless, package_drive,\n"
+    << "      require_drive and safe_mode. The profile carries an optional schema\n"
+    << "      version key (1 current, 0 legacy unversioned, both accepted); an\n"
+    << "      unknown version, unknown key or duplicate key is refused. CLI flags\n"
+    << "      and environment variables take precedence over profile values.\n"
+    << "    --safe-mode turns off the enumerated risky class B mechanisms listed\n"
+    << "      in docs/ENV_SWITCHES.md (safe-mode set); --no-safe-mode turns the\n"
+    << "      switch back off. Precedence: explicit flag > BLACKWALL_SAFE_MODE >\n"
+    << "      profile key safe_mode > off.\n"
+    << "    --print-plan resolves the boot plan (title profile, mode flags, the\n"
+    << "      safe-mode set, the requested and available package drive and the\n"
+    << "      effective switches), prints one blackwall.boot-plan/1 JSON document\n"
+    << "      and exits 0 without mapping the image or creating a window. A\n"
+    << "      profile path is printed only when --profile was given explicitly.\n"
     << "  blackwall --diag-mcp\n"
               << "    serves the built-in diagnostic tool on stdin/stdout: JSON-RPC 2.0, one\n"
               << "    request per line, one response per line. Tools: boot_trace_scan, symbolize,\n"
@@ -132,7 +166,7 @@ void PrintUsage() {
               << "    N child processes, one per shard; --dry-run plans the shard and compiles\n"
               << "    nothing. The book is written by a run with BLACKWALL_PIPELINE_BOOK set.\n"
               << "  blackwall prepare-shaders <book_dir> [--verify] [--workers N] [--wait-ms N]\n"
-              << "         [--dry-run]\n"
+              << "         [--dry-run] [--coverage-json PATH] [--hotset PATH]\n"
               << "    Offline shader preparation for a launcher pre-run stage: warms the shader\n"
               << "    cache from the book and writes the warm pipeline manifest; --verify checks\n"
               << "    the manifest and the cache without translating or deleting anything.\n"
@@ -141,8 +175,9 @@ void PrintUsage() {
               << "    missing.\n"
               << "  blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]\n"
               << "    Builds one blackwall.playability.evidence/1 record from a run evidence\n"
-              << "    directory (boot-report.json, frame-log.txt, av-sync.json, input.json,\n"
-              << "    memory.json, run.json) and writes it to PATH; --json also prints the record.\n"
+              << "    directory (boot-report.json, frame-log.txt, av-sync.json when an audio\n"
+              << "    document exists, input.json, save.json, memory.json, run.json) and\n"
+              << "    writes it to PATH; --json also prints the record.\n"
               << "    Exit codes: 0 written, 1 usage, 2 missing or invalid input, 3 the output\n"
               << "    file could not be written.\n"
               << "  blackwall xmem-selftest [--gpu] [--existing-heaps] [--large]\n"
@@ -167,9 +202,20 @@ int main(int argc, char** argv) {
         // the environment the boot resolver reads; a title profile that turns
         // in-process off is seen when the boot resolves, and the reservation is
         // released before the child process is created.
+        // Issue #588: safe mode is resolved from the same argv slice and the
+        // environment the entry step can see (explicit flag > BLACKWALL_SAFE_MODE
+        // > off) so an inherited BLACKWALL_CONSOLE_RESERVATION=1 does not
+        // reserve on a safe-mode run. A profile-only safe_mode is not visible
+        // yet; Emulator::BootPackage releases the entry reservation when the
+        // profile resolves safe mode on.
         bool explicit_in_process = false;
         bool explicit_child = false;
         std::string mode;
+        std::optional<bool> entry_safe_mode;
+        // Issue #777: a --print-plan run reserves nothing, because it maps
+        // no image and creates no window; the range reservation is a boot
+        // side effect and the plan stays free of side effects.
+        bool entry_print_plan = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--in-process") {
@@ -178,11 +224,23 @@ int main(int argc, char** argv) {
                 explicit_child = true;
             } else if (arg == "--mode" && i + 1 < argc) {
                 mode = argv[++i];
+            } else if (arg == "--safe-mode") {
+                entry_safe_mode = true;
+            } else if (arg == "--no-safe-mode") {
+                entry_safe_mode = false;
+            } else if (arg == "--print-plan") {
+                entry_print_plan = true;
             }
         }
-        const bool in_process = blackwall::runtime::EntrySelectsInProcessFromEnvironment(
-            explicit_in_process, explicit_child, mode);
-        blackwall::runtime::ReserveConsoleRangesAtEntry(in_process);
+        if (!entry_print_plan) {
+            const bool in_process = blackwall::runtime::EntrySelectsInProcessFromEnvironment(
+                explicit_in_process, explicit_child, mode);
+            blackwall::EmulatorConfig entry_config;
+            entry_config.safe_mode = entry_safe_mode;
+            const bool safe_mode =
+                blackwall::ResolveSafeMode(entry_config, blackwall::TitleProfile{});
+            blackwall::runtime::ReserveConsoleRangesAtEntry(in_process, safe_mode);
+        }
     }
     if (cmd == "--version" || cmd == "-v" || cmd == "version") {
         std::cout << blackwall::kVersionBanner << "\n";
@@ -599,6 +657,8 @@ int main(int argc, char** argv) {
                 options.dry_run = true;
             } else if (arg == "--coverage-json" && i + 1 < argc) {
                 options.coverage_json_path = argv[++i];
+            } else if (arg == "--hotset" && i + 1 < argc) {
+                options.hotset_path = argv[++i];
             } else {
                 std::cerr << "[prepare-shaders] unknown option: " << arg << "\n";
                 PrintUsage();
@@ -648,6 +708,25 @@ int main(int argc, char** argv) {
         }
         const blackwall::gpu::WarmCacheCoverageReport coverage =
             blackwall::gpu::ComputeWarmCacheCoverage(options.book_directory);
+        // Issue #654: drawn hot set coverage. A named --hotset path that cannot
+        // be read is an error; the default drawn-pipelines.txt is measured only
+        // when it is present in the book directory.
+        const std::string hotset_file =
+            options.hotset_path.empty()
+                ? options.book_directory + "/" +
+                      std::string(blackwall::gpu::kDrawnPipelinesFileName)
+                : options.hotset_path;
+        std::vector<blackwall::gpu::HotsetEntry> hotset_entries;
+        std::uint64_t hotset_unparsed = 0;
+        bool have_hotset = blackwall::gpu::LoadDrawnHotsetFile(
+            hotset_file, &hotset_entries, &hotset_unparsed);
+        if (!have_hotset && !options.hotset_path.empty()) {
+            std::cerr << "[prepare-shaders] could not read hotset " << hotset_file << "\n";
+            return 1;
+        }
+        const blackwall::gpu::HotsetCoverageReport hotset_coverage =
+            have_hotset ? blackwall::gpu::ComputeHotsetCoverage(coverage, hotset_entries)
+                        : blackwall::gpu::HotsetCoverageReport{};
         if (!options.coverage_json_path.empty()) {
             std::ofstream out(options.coverage_json_path, std::ios::binary | std::ios::trunc);
             if (!out) {
@@ -655,7 +734,8 @@ int main(int argc, char** argv) {
                           << options.coverage_json_path << "\n";
                 return 1;
             }
-            out << blackwall::gpu::FormatWarmCacheCoverageJson(coverage);
+            out << blackwall::gpu::FormatWarmCacheCoverageJson(
+                coverage, have_hotset ? &hotset_coverage : nullptr);
             out.put('\n');
         }
         std::cout << "[prepare-shaders] coverage="
@@ -664,6 +744,15 @@ int main(int argc, char** argv) {
                   << coverage.miss_count << " missing, "
                   << coverage.corrupt_count << " corrupt, "
                   << coverage.blob_bytes << " blob bytes)\n";
+        if (have_hotset) {
+            std::cout << "[prepare-shaders] hotset-coverage="
+                      << hotset_coverage.coverage_pct << "% ("
+                      << hotset_coverage.covered_drawn_states << "/"
+                      << hotset_coverage.drawn_states << " drawn states, "
+                      << hotset_coverage.uncovered_drawn_states << " uncovered, "
+                      << hotset_coverage.key_mismatch_drawn_states << " key mismatches, "
+                      << hotset_unparsed << " unparsed lines)\n";
+        }
         return report("ok", 0, verify, warmed, failed);
     }
 
@@ -706,6 +795,17 @@ int main(int argc, char** argv) {
         return code;
     }
 
+    if (cmd == "profile") {
+        // Issue #860: the offline title profile validation verb. It calls the
+        // one profile parser and returns before any package or boot code runs.
+        std::string out;
+        std::string err;
+        const int code = blackwall::RunProfileValidateCli(argc - 1, argv + 1, &out, &err);
+        std::cout << out << std::flush;
+        std::cerr << err << std::flush;
+        return code;
+    }
+
     if (cmd == "boot" && argc >= 3) {
         blackwall::EmulatorConfig cfg;
         std::optional<blackwall::BootMode> selected_mode;
@@ -713,6 +813,11 @@ int main(int argc, char** argv) {
         std::optional<bool> cli_in_process;
         std::optional<bool> cli_import_routing;
         std::optional<bool> cli_tls_slot0_redirect;
+        // Issue #777: --vulkan is published to the environment only for a real
+        // boot; a --print-plan run reports the backend in the plan and
+        // publishes nothing.
+        bool print_plan = false;
+        bool cli_vulkan = false;
         for (int i = 3; i < argc; ++i) {
             const std::string arg = argv[i];
             if (arg == "--mode" && i + 1 < argc) {
@@ -738,8 +843,11 @@ int main(int argc, char** argv) {
             } else if (arg == "--vulkan") {
                 // The shim reads the backend from the process environment when
                 // it creates the device, and a title reaches the shim long
-                // before it reaches this flag, so the switch is published here.
-                blackwall::gpu::PublishGpuBackendSwitch("vulkan");
+                // before it reaches this flag, so the switch is published
+                // before the boot starts (see below the argument loop).
+                cli_vulkan = true;
+            } else if (arg == "--print-plan") {
+                print_plan = true;
             } else if (arg == "--trace") {
                 cfg.trace = true;
             } else if (arg == "--boot-trace") {
@@ -798,6 +906,10 @@ int main(int argc, char** argv) {
                 cfg.package_drive = letter;
             } else if (arg == "--require-drive") {
                 cfg.require_package_drive = true;
+            } else if (arg == "--safe-mode") {
+                cfg.safe_mode = true;
+            } else if (arg == "--no-safe-mode") {
+                cfg.safe_mode = false;
             } else if (arg == "--profile" && i + 1 < argc) {
                 cfg.profile_path = argv[++i];
             } else if (arg == "--report") {
@@ -813,6 +925,18 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 cfg.report_path = report_path;
+            } else if (arg == "--run-dir") {
+                // Issue #836: a missing or empty path fails loudly before the boot.
+                if (i + 1 >= argc) {
+                    std::cerr << "[boot] --run-dir needs a path\n";
+                    return 1;
+                }
+                const std::string run_dir = argv[++i];
+                if (run_dir.empty()) {
+                    std::cerr << "[boot] --run-dir needs a non-empty path\n";
+                    return 1;
+                }
+                cfg.run_dir = run_dir;
             } else if (arg == "--run-report" && i + 1 < argc) {
                 cfg.run_report_path = argv[++i];
             } else if (arg == "--rt-dump" && i + 1 < argc) {
@@ -863,11 +987,32 @@ int main(int argc, char** argv) {
         // Issue #618: the evidence tier and budget only tune the record the
         // evidence writer would write, so without --evidence-out they are
         // refused instead of validated and silently ignored.
-        if (cfg.evidence_out_path.empty() &&
+        if (cfg.evidence_out_path.empty() && cfg.run_dir.empty() &&
             (!cfg.evidence_tier.empty() || !cfg.evidence_memory_budget_bytes.empty())) {
             std::cerr << "[boot] --evidence-tier and --evidence-memory-budget-bytes need "
-                         "--evidence-out\n";
+                         "--evidence-out or --run-dir\n";
             return 1;
+        }
+        if (cli_vulkan && !print_plan) {
+            blackwall::gpu::PublishGpuBackendSwitch("vulkan");
+        }
+        if (print_plan) {
+            // Issue #777: resolve the plan and print it, then exit before any
+            // boot side effect: no shader-heap or backend switch is published,
+            // no console range is reserved, no package drive is mapped, no
+            // window is created and no report file is written.
+            blackwall::runtime::BootPlan plan;
+            const blackwall::Status plan_status =
+                blackwall::runtime::ResolveBootPlan(argv[2], cfg, cli_vulkan, &plan);
+            if (!plan_status.ok()) {
+                std::cerr << "[boot] Error: " << plan_status.message << "\n";
+                return 1;
+            }
+            std::vector<std::string> command_line;
+            command_line.reserve(static_cast<size_t>(argc - 1));
+            for (int i = 1; i < argc; ++i) command_line.push_back(argv[i]);
+            std::cout << blackwall::runtime::FormatBootPlanJson(plan, command_line);
+            return 0;
         }
         // N7: the shim is a DLL with its own copy of the core library, so the
         // switch and the limit are published in the process environment before the
@@ -890,7 +1035,20 @@ int main(int argc, char** argv) {
         if (blackwall::RunEvidenceSession* session =
                 blackwall::RunEvidenceSession::FromEnvironment()) {
             if (session->observed()) {
-                session->Finish(blackwall::RunEvidenceExitClassForBootStatus(st));
+                // Issue #744: pass the device-lost state and the fault line the
+                // boot observed into Finish, so a live record states them.
+                // Issue #837: a device loss the removal latch recorded states
+                // the device_lost class, never a clean one.
+                const blackwall::runtime::BootReport& boot_report = emu.LastBootReport();
+                std::string fault_line = boot_report.fault;
+                if (fault_line.empty() && boot_report.device_lost) {
+                    fault_line = "device lost: " + boot_report.device_lost_reason;
+                }
+                const char* exit_class =
+                    boot_report.device_lost
+                        ? blackwall::kRunEvidenceExitDeviceLost
+                        : blackwall::RunEvidenceExitClassForBootStatus(st);
+                session->Finish(exit_class, boot_report.device_lost, fault_line);
             }
         }
         if (!st.ok()) {

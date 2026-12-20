@@ -5,6 +5,12 @@
 // streamed textures. Device-free and portable: no graphics adapter, no WARP,
 // no `dxil.dll`, no host API behind it.
 //
+// Issue #764 - the streamed texture residency wiring of that guard behind the
+// off-by-default switch BLACKWALL_MIP_RESIDENCY_GUARD: one guard per tracked
+// streamed texture, promotion and demotion routed through it with a host
+// allocator hook, and the promotions, demotions and out-of-memory refusals
+// counted for the shim stats and the pressure report.
+//
 // The test is not a tautology. The guard is driven through an injected
 // allocator and release hook that record every call in order with its exact
 // handles, and every check reads values the guard produced (the hook event
@@ -12,16 +18,22 @@
 // the generation and the statistics). A guard that swapped the chain before
 // every allocation succeeded, released the previous chain during a failed
 // promotion or leaked a staged allocation fails the checks; the successful
-// promotion paths show the same checks responding to a committed swap.
+// promotion paths show the same checks responding to a committed swap. The
+// wiring checks drive the same hook through StreamedMipResidency: switch off,
+// promotion, no-op, growth, an injected allocator failure on a promotion with
+// the previous resident chain kept and the refusal counted, demotion under
+// pressure, malformed requests and forget.
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <vector>
 
 #include "sx_check.h"
 
 #include "blackwall/gpu/mip_residency_guard.h"
+#include "blackwall/gpu/texture_stream_pressure.h"
 
 namespace {
 
@@ -33,6 +45,11 @@ using blackwall::gpu::MipLevelAllocation;
 using blackwall::gpu::MipRange;
 using blackwall::gpu::MipResidencyGuard;
 using blackwall::gpu::MipResidencySnapshot;
+using blackwall::gpu::MipResidencyCounters;
+using blackwall::gpu::MipResidencyDecision;
+using blackwall::gpu::MipResidencyOutcome;
+using blackwall::gpu::MipResidencyPressureReport;
+using blackwall::gpu::StreamedMipResidency;
 
 enum class EventKind { kAllocate, kRelease };
 
@@ -560,6 +577,370 @@ void TestUntrackReleasesResidentChain() {
     SX_REQUIRE(rig.guard.GetStats().released_mips == 3);
 }
 
+// ---------------------------------------------------------------------------
+// Issue #764: the streamed texture residency wiring
+// ---------------------------------------------------------------------------
+
+void SetMipSwitch(const char* value) {
+#if defined(_MSC_VER)
+    _putenv_s(blackwall::gpu::kMipResidencyGuardEnvVar, value == nullptr ? "" : value);
+#else
+    if (value == nullptr) {
+        unsetenv(blackwall::gpu::kMipResidencyGuardEnvVar);
+    } else {
+        setenv(blackwall::gpu::kMipResidencyGuardEnvVar, value, 1);
+    }
+#endif
+}
+
+// The host allocator hook the wiring binds for a test: every successful
+// allocation takes unique handles, and an absolute call index can inject an
+// allocator refusal or a malformed zero-handle answer.
+struct HostRig {
+    std::vector<MipAllocationRequest> requests;
+    std::vector<uint64_t> granted_resources;
+    std::vector<MipLevelAllocation> releases;
+    uint64_t next_handle = 1;
+    int alloc_calls = 0;
+    int fail_on_alloc = -1;
+    int zero_on_alloc = -1;
+
+    void Bind(StreamedMipResidency& residency) {
+        residency.SetHostAllocator(
+            [this](const MipAllocationRequest& request) {
+                requests.push_back(request);
+                const int index = alloc_calls++;
+                MipAllocationResult result;
+                if (index == fail_on_alloc) {
+                    return result;  // ok false: a host allocation failure
+                }
+                result.ok = true;
+                result.resource_id = next_handle++;
+                result.view_id = index == zero_on_alloc ? 0 : next_handle++;
+                if (result.view_id != 0) {
+                    granted_resources.push_back(result.resource_id);
+                }
+                return result;
+            },
+            [this](uint64_t, const MipLevelAllocation& allocation) {
+                releases.push_back(allocation);
+            });
+    }
+
+    bool ReleasedSince(size_t from, uint64_t resource_id) const {
+        for (size_t i = from; i < releases.size(); ++i) {
+            if (releases[i].resource_id == resource_id) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+void TestResidencySwitchAndOffPath() {
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn(nullptr));
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn(""));
+    SX_REQUIRE(blackwall::gpu::MipResidencyGuardSwitchIsOn("1"));
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn("0"));
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn("true"));
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn("on"));
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn(" 1"));
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn("1 "));
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardSwitchIsOn("11"));
+
+    SetMipSwitch(nullptr);
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardEnabled());
+    SetMipSwitch("0");
+    SX_REQUIRE(!blackwall::gpu::MipResidencyGuardEnabled());
+    SetMipSwitch("1");
+    SX_REQUIRE(blackwall::gpu::MipResidencyGuardEnabled());
+
+    // Switch off: every residency request answers kDisabled, nothing is
+    // tracked, no host hook is called and every counter stays at zero.
+    SetMipSwitch(nullptr);
+    StreamedMipResidency residency;
+    HostRig rig;
+    rig.Bind(residency);
+    SX_REQUIRE(!residency.ObserveSwitch());
+    SX_REQUIRE(!residency.Enabled());
+    const MipResidencyDecision off =
+        residency.RequestResidency(100, kSixMipBytes, {0, 1}, false);
+    SX_REQUIRE(off.outcome == MipResidencyOutcome::kDisabled);
+    SX_REQUIRE(off.resident.mip_count == 0);
+    SX_REQUIRE(!off.promoted && !off.demoted);
+    SX_REQUIRE(residency.TrackedTextureCount() == 0);
+    SX_REQUIRE(rig.requests.empty());
+    SX_REQUIRE(rig.releases.empty());
+    MipResidencyCounters counters = residency.GetCounters();
+    SX_REQUIRE(counters.promotions == 0);
+    SX_REQUIRE(counters.demotions == 0);
+    SX_REQUIRE(counters.oom_refusals == 0);
+    SX_REQUIRE(counters.invalid_refusals == 0);
+    SX_REQUIRE(!residency.ForgetTexture(100));
+    blackwall::gpu::MipRange range{};
+    SX_REQUIRE(!residency.ResidentRange(100, &range));
+
+    // Switching on arms the same object; switching off releases what it
+    // tracked and leaves the residency path unchanged again.
+    SetMipSwitch("1");
+    SX_REQUIRE(residency.ObserveSwitch());
+    const MipResidencyDecision on =
+        residency.RequestResidency(100, kSixMipBytes, {0, 1}, false);
+    SX_REQUIRE(on.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(on.promoted);
+    SX_REQUIRE(residency.TrackedTextureCount() == 1);
+    SX_REQUIRE(rig.requests.size() == 2);
+    SX_REQUIRE(rig.granted_resources.size() == 2);
+    SetMipSwitch(nullptr);
+    SX_REQUIRE(!residency.ObserveSwitch());
+    SX_REQUIRE(residency.TrackedTextureCount() == 0);
+    SX_REQUIRE(rig.releases.size() == 2);
+    SX_REQUIRE(rig.releases[0].mip == 0);
+    SX_REQUIRE(rig.releases[0].resource_id == rig.granted_resources[0]);
+    SX_REQUIRE(rig.releases[1].mip == 1);
+    SX_REQUIRE(rig.releases[1].resource_id == rig.granted_resources[1]);
+    counters = residency.GetCounters();
+    SX_REQUIRE(counters.promotions == 1);  // the counters stay cumulative
+    SX_REQUIRE(!residency.ResidentRange(100, &range));
+    SetMipSwitch(nullptr);
+}
+
+void TestResidencyPromotionAndInjectedOom() {
+    SetMipSwitch("1");
+    StreamedMipResidency residency;
+    HostRig rig;
+    rig.Bind(residency);
+    SX_REQUIRE(residency.ObserveSwitch());
+
+    // First promotion: mips 0..2 are staged through the host allocator hook.
+    MipResidencyDecision d =
+        residency.RequestResidency(300, kSixMipBytes, {0, 1, 2}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.promoted && !d.demoted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 3);
+    SX_REQUIRE(rig.requests.size() == 3);
+    for (uint32_t mip = 0; mip < 3; ++mip) {
+        SX_REQUIRE(rig.requests[mip].texture_id == 300);
+        SX_REQUIRE(rig.requests[mip].mip == mip);
+        SX_REQUIRE(rig.requests[mip].mip_levels == 6);
+        SX_REQUIRE(rig.requests[mip].bytes == kSixMipBytes[mip]);
+    }
+    SX_REQUIRE(rig.releases.empty());
+    SX_REQUIRE(residency.GetCounters().promotions == 1);
+
+    // A write inside the resident range is an un-counted no-op with no hook
+    // call and no new allocation.
+    d = residency.RequestResidency(300, kSixMipBytes, {1}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(!d.promoted && !d.demoted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 3);
+    SX_REQUIRE(rig.requests.size() == 3);
+    SX_REQUIRE(rig.releases.empty());
+    SX_REQUIRE(residency.GetCounters().promotions == 1);
+
+    // Growth to mips 0..4: the whole target chain is staged, then the previous
+    // three resident mips are released with their own handles after the swap.
+    const uint64_t chain_a[3] = {rig.granted_resources[0], rig.granted_resources[1],
+                                 rig.granted_resources[2]};
+    d = residency.RequestResidency(300, kSixMipBytes, {3, 4}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.promoted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 5);
+    SX_REQUIRE(rig.requests.size() == 8);
+    SX_REQUIRE(rig.releases.size() == 3);
+    for (uint32_t mip = 0; mip < 3; ++mip) {
+        SX_REQUIRE(rig.releases[mip].mip == mip);
+        SX_REQUIRE(rig.releases[mip].resource_id == chain_a[mip]);
+        SX_REQUIRE(rig.releases[mip].bytes == kSixMipBytes[mip]);
+    }
+    SX_REQUIRE(residency.GetCounters().promotions == 2);
+    const uint64_t chain_b[5] = {rig.granted_resources[3], rig.granted_resources[4],
+                                 rig.granted_resources[5], rig.granted_resources[6],
+                                 rig.granted_resources[7]};
+
+    // Injected allocator failure on the third allocation of the promotion to
+    // mips 0..5: the two staged allocations are rolled back, the previous five
+    // resident mips keep their range, handles, bytes and generation, and the
+    // refusal is counted as an out-of-memory refusal.
+    rig.fail_on_alloc = rig.alloc_calls + 2;
+    const size_t requests_before = rig.requests.size();
+    const size_t releases_before = rig.releases.size();
+    d = residency.RequestResidency(300, kSixMipBytes, {5}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kRefusedOutOfMemory);
+    SX_REQUIRE(!d.promoted && !d.demoted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 5);
+    SX_REQUIRE(rig.requests.size() == requests_before + 3);
+    SX_REQUIRE(rig.requests[requests_before].mip == 0);
+    SX_REQUIRE(rig.requests[requests_before + 1].mip == 1);
+    SX_REQUIRE(rig.requests[requests_before + 2].mip == 2);
+    SX_REQUIRE(rig.releases.size() == releases_before + 2);
+    SX_REQUIRE(rig.releases[releases_before].mip == 1);
+    SX_REQUIRE(rig.releases[releases_before + 1].mip == 0);
+    SX_REQUIRE(rig.releases[releases_before].resource_id == rig.granted_resources[9]);
+    SX_REQUIRE(rig.releases[releases_before + 1].resource_id == rig.granted_resources[8]);
+    for (uint32_t mip = 0; mip < 5; ++mip) {
+        SX_REQUIRE(!rig.ReleasedSince(releases_before, chain_b[mip]));
+    }
+    MipResidencyCounters counters = residency.GetCounters();
+    SX_REQUIRE(counters.promotions == 2);
+    SX_REQUIRE(counters.demotions == 0);
+    SX_REQUIRE(counters.oom_refusals == 1);
+    blackwall::gpu::MipRange range{};
+    SX_REQUIRE(residency.ResidentRange(300, &range));
+    SX_REQUIRE(range.min_mip == 0 && range.mip_count == 5);
+
+    // The retained chain is still owned and usable: the same write with a
+    // healthy allocator promotes to mips 0..5 and releases the old chain.
+    rig.fail_on_alloc = -1;
+    const size_t allocs_before = rig.requests.size();
+    const size_t releases_before_retry = rig.releases.size();
+    d = residency.RequestResidency(300, kSixMipBytes, {5}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.promoted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 6);
+    SX_REQUIRE(rig.requests.size() == allocs_before + 6);
+    SX_REQUIRE(rig.releases.size() == releases_before_retry + 5);
+    for (uint32_t mip = 0; mip < 5; ++mip) {
+        SX_REQUIRE(rig.releases[releases_before_retry + mip].resource_id == chain_b[mip]);
+    }
+    counters = residency.GetCounters();
+    SX_REQUIRE(counters.promotions == 3);
+    SX_REQUIRE(counters.oom_refusals == 1);
+    SetMipSwitch(nullptr);
+}
+
+void TestResidencyDemotionAndPressureReport() {
+    SetMipSwitch("1");
+    StreamedMipResidency residency;
+    HostRig rig;
+    rig.Bind(residency);
+    SX_REQUIRE(residency.ObserveSwitch());
+
+    MipResidencyDecision d = residency.RequestResidency(400, kSixMipBytes, {0, 1, 2, 3}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 4);
+    const uint64_t chain[4] = {rig.granted_resources[0], rig.granted_resources[1],
+                               rig.granted_resources[2], rig.granted_resources[3]};
+    const size_t requests_before = rig.requests.size();
+    const size_t releases_before = rig.releases.size();
+
+    // Under pressure (allow_demote) a write to mip 2 demotes the chain to that
+    // mip: mips 0, 1 and 3 are released with their active handles, mip 2 keeps
+    // its handle, and the demotion allocates nothing.
+    d = residency.RequestResidency(400, kSixMipBytes, {2}, true);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.demoted && !d.promoted);
+    SX_REQUIRE(d.resident.min_mip == 2 && d.resident.mip_count == 1);
+    SX_REQUIRE(rig.requests.size() == requests_before);
+    SX_REQUIRE(rig.releases.size() == releases_before + 3);
+    SX_REQUIRE(rig.releases[releases_before].mip == 0);
+    SX_REQUIRE(rig.releases[releases_before].resource_id == chain[0]);
+    SX_REQUIRE(rig.releases[releases_before + 1].mip == 1);
+    SX_REQUIRE(rig.releases[releases_before + 1].resource_id == chain[1]);
+    SX_REQUIRE(rig.releases[releases_before + 2].mip == 3);
+    SX_REQUIRE(rig.releases[releases_before + 2].resource_id == chain[3]);
+    SX_REQUIRE(!rig.ReleasedSince(releases_before, chain[2]));
+    SX_REQUIRE(residency.GetCounters().demotions == 1);
+
+    // Without allow_demote a write that adds mips promotes from the retained
+    // chain instead of narrowing it.
+    d = residency.RequestResidency(400, kSixMipBytes, {0, 1}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.promoted && !d.demoted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 3);
+    SX_REQUIRE(rig.requests.size() == requests_before + 3);
+    SX_REQUIRE(residency.GetCounters().promotions == 2);
+    SX_REQUIRE(residency.GetCounters().demotions == 1);
+    SX_REQUIRE(residency.GetCounters().oom_refusals == 0);
+
+    // The pressure report carries the promotions, demotions and out-of-memory
+    // refusals the wiring counted.
+    MipResidencyPressureReport report;
+    report.active = true;
+    report.level = blackwall::gpu::VramPressureLevel::kHigh;
+    report.promotions = residency.GetCounters().promotions;
+    report.demotions = residency.GetCounters().demotions;
+    report.out_of_memory_refusals = residency.GetCounters().oom_refusals;
+    SX_REQUIRE(blackwall::gpu::FormatMipResidencyPressureReport(report) ==
+               "active=1 level=high promotions=2 demotions=1 oom_refusals=0");
+    MipResidencyPressureReport idle;
+    SX_REQUIRE(blackwall::gpu::FormatMipResidencyPressureReport(idle) ==
+               "active=0 level=none promotions=0 demotions=0 oom_refusals=0");
+    SetMipSwitch(nullptr);
+}
+
+void TestResidencyInvalidRefusalsAndForget() {
+    SetMipSwitch("1");
+    StreamedMipResidency residency;
+    HostRig rig;
+    rig.Bind(residency);
+    SX_REQUIRE(residency.ObserveSwitch());
+
+    // Malformed requests are refused with no hook call and nothing tracked.
+    SX_REQUIRE(residency.RequestResidency(0, kSixMipBytes, {0}, false).outcome ==
+               MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(residency.RequestResidency(500, {}, {0}, false).outcome ==
+               MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(residency.RequestResidency(500, kSixMipBytes, {}, false).outcome ==
+               MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(residency.RequestResidency(500, kSixMipBytes, {6}, false).outcome ==
+               MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(residency.RequestResidency(500, {1024, 0, 64}, {0}, false).outcome ==
+               MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(rig.requests.empty());
+    SX_REQUIRE(residency.TrackedTextureCount() == 0);
+    SX_REQUIRE(residency.GetCounters().invalid_refusals == 5);
+    SX_REQUIRE(residency.GetCounters().promotions == 0);
+
+    // Track and promote; a changed footprint for the tracked texture is refused
+    // and the resident chain stays whole.
+    MipResidencyDecision d = residency.RequestResidency(500, kSixMipBytes, {0, 1}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 2);
+    const size_t requests_before = rig.requests.size();
+    d = residency.RequestResidency(500, {1024, 512, 256, 128, 64, 32}, {2}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(rig.requests.size() == requests_before);
+    SX_REQUIRE(residency.GetCounters().invalid_refusals == 6);
+    blackwall::gpu::MipRange range{};
+    SX_REQUIRE(residency.ResidentRange(500, &range));
+    SX_REQUIRE(range.min_mip == 0 && range.mip_count == 2);
+
+    // A malformed host answer (ok with a zero view handle) fails the promotion
+    // closed: the staged allocation is rolled back and nothing stays resident.
+    rig.zero_on_alloc = rig.alloc_calls + 1;
+    const size_t releases_before = rig.releases.size();
+    d = residency.RequestResidency(600, kSixMipBytes, {0, 1}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(d.resident.mip_count == 0);
+    SX_REQUIRE(rig.releases.size() == releases_before + 1);
+    SX_REQUIRE(residency.GetCounters().invalid_refusals == 7);
+    rig.zero_on_alloc = -1;
+
+    // Unbinding the host hooks makes a later promotion fail closed too.
+    residency.SetHostAllocator(nullptr, nullptr);
+    d = residency.RequestResidency(501, kSixMipBytes, {0}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kRefusedInvalid);
+    SX_REQUIRE(residency.ResidentRange(501, &range));
+    SX_REQUIRE(range.mip_count == 0);
+
+    // Forgetting a texture releases its resident chain through the hook; a
+    // later request tracks it fresh.
+    rig.Bind(residency);
+    SX_REQUIRE(residency.ForgetTexture(500));
+    SX_REQUIRE(residency.TrackedTextureCount() == 2);  // 501 and 600, no resident
+    SX_REQUIRE(!residency.ResidentRange(500, &range));
+    SX_REQUIRE(!residency.ForgetTexture(999));
+    const size_t promotions_before = residency.GetCounters().promotions;
+    d = residency.RequestResidency(500, kSixMipBytes, {0}, false);
+    SX_REQUIRE(d.outcome == MipResidencyOutcome::kAdmitted);
+    SX_REQUIRE(d.promoted);
+    SX_REQUIRE(d.resident.min_mip == 0 && d.resident.mip_count == 1);
+    SX_REQUIRE(residency.GetCounters().promotions == promotions_before + 1);
+    SX_REQUIRE(residency.TrackedTextureCount() == 3);
+    SetMipSwitch(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -568,6 +949,10 @@ int main() {
     TestPromotionOomKeepsPreviousChain();
     TestInvalidRangeAndOutOfBounds();
     TestUntrackReleasesResidentChain();
+    TestResidencySwitchAndOffPath();
+    TestResidencyPromotionAndInjectedOom();
+    TestResidencyDemotionAndPressureReport();
+    TestResidencyInvalidRefusalsAndForget();
 
     std::printf("[mip-residency] all checks passed\n");
     return 0;

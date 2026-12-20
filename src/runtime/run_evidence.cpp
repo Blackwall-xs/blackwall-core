@@ -12,18 +12,33 @@
 #include "blackwall/runtime/run_evidence.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "blackwall/gpu/coherence.h"
+#include "blackwall/input/input_evidence.h"
 #include "blackwall/runtime/diag_mcp.h"
 #include "blackwall/runtime/frame_log.h"
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace blackwall {
 
@@ -183,6 +198,97 @@ bool IsPathLike(const std::string& text) {
     return false;
 }
 
+// Issue #744: one page every module of the process maps, keyed by the process
+// id, holding the device-lost flag and the first fault line. The writers run
+// inside an exception-dispatch callback, so nothing here allocates after the
+// page is mapped once at boot start.
+struct SharedDeviceLost {
+    std::atomic<uint32_t> claimed;
+    std::atomic<uint32_t> length;
+    std::atomic<uint32_t> lost;
+    char fault[kRunEvidenceFaultLineCapacity];
+};
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "the shared device-lost page needs lock-free 32-bit atomics");
+
+SharedDeviceLost* SharedDeviceLostPage() {
+#if defined(_WIN32)
+    static SharedDeviceLost* page = nullptr;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        wchar_t name[64];
+        std::swprintf(name, 64, L"Local\\BlackwallDeviceLost-%lu",
+                      static_cast<unsigned long>(GetCurrentProcessId()));
+        HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                            sizeof(SharedDeviceLost), name);
+        void* view = nullptr;
+        if (mapping != nullptr && mapping != INVALID_HANDLE_VALUE) {
+            view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(SharedDeviceLost));
+        }
+        // The mapping handle stays open for the life of the process so every
+        // module that maps the same named section reaches the same memory.
+        if (view != nullptr) {
+            page = static_cast<SharedDeviceLost*>(view);
+        }
+    });
+    static SharedDeviceLost local{};
+    return page != nullptr ? page : &local;
+#else
+    static SharedDeviceLost local{};
+    return &local;
+#endif
+}
+
+// Issue #744: reads one armed evidence document and validates it before it is
+// folded into the record. A missing, malformed, wrong-schema or present-less
+// document leaves the member at its default and logs one line naming the
+// switch; the record is never written with invalid JSON. The document is
+// re-serialized through the parser, so only a whole JSON object reaches the
+// record.
+bool FoldArmedEvidenceDocument(const char* switch_name, const char* schema, bool* present,
+                               std::string* json) {
+    const char* path = std::getenv(switch_name);
+    if (path == nullptr || path[0] == '\0') {
+        return false;
+    }
+    std::string text;
+    if (!ReadTextFile(std::filesystem::path(path), &text)) {
+        std::fprintf(stderr,
+                     "[Blackwall][run-evidence] %s not folded: document is missing or unreadable\n",
+                     switch_name);
+        std::fflush(stderr);
+        return false;
+    }
+    Json doc;
+    std::string parse_error;
+    if (!Json::Parse(text, &doc, &parse_error) || doc.type != Json::Type::kObject) {
+        std::fprintf(stderr, "[Blackwall][run-evidence] %s not folded: document is not a JSON object\n",
+                     switch_name);
+        std::fflush(stderr);
+        return false;
+    }
+    std::string tag;
+    if (!StringMember(&doc, "schema", &tag) || tag != schema) {
+        std::fprintf(stderr,
+                     "[Blackwall][run-evidence] %s not folded: schema is not \"%s\"\n",
+                     switch_name, schema);
+        std::fflush(stderr);
+        return false;
+    }
+    bool value = false;
+    if (!BoolMember(&doc, "present", &value)) {
+        std::fprintf(stderr,
+                     "[Blackwall][run-evidence] %s not folded: present is missing or not a boolean\n",
+                     switch_name);
+        std::fflush(stderr);
+        return false;
+    }
+    *present = value;
+    *json = doc.Dump();
+    return true;
+}
+
 bool ParseDecimalUint64(const char* text, uint64_t* out) {
     if (text == nullptr || text[0] == '\0') {
         return false;
@@ -216,13 +322,133 @@ size_t WindowBucketSlot(int64_t bucket, int64_t ring_size) {
 const char* RunEvidenceCliUsage() {
     return "usage: blackwall run-evidence <dir> --tier 30fps|60fps --out PATH [--json]\n"
            "  Reads one run evidence directory (boot-report.json, frame-log.txt,\n"
-           "  av-sync.json, input.json, memory.json, run.json) and writes one\n"
-           "  blackwall.playability.evidence/1 record the verifier reads.\n"
+           "  av-sync.json, input.json, save.json, memory.json, run.json) and\n"
+           "  writes one blackwall.playability.evidence/1 record the verifier\n"
+           "  reads.\n"
            "  Exit codes: 0 written, 1 usage, 2 missing or invalid input,\n"
            "  3 the output file could not be written.\n";
 }
 
 }  // namespace
+
+// ---------------------------------------------------------------------------
+// Issue #836: the run evidence directory emitter behind `--run-dir DIR`
+// ---------------------------------------------------------------------------
+
+bool PrepareRunEvidenceDirectory(const std::string& directory, std::string* error) {
+    if (error != nullptr) error->clear();
+    if (directory.empty()) {
+        if (error != nullptr) *error = "run evidence directory path is empty";
+        return false;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(directory), ec);
+    if (ec || !std::filesystem::is_directory(directory, ec) || ec) {
+        if (error != nullptr) {
+            *error = "cannot create the run evidence directory" +
+                     (ec ? ": " + ec.message() : std::string());
+        }
+        return false;
+    }
+    return true;
+}
+
+std::string RunEvidenceDirectoryPath(const std::string& directory, const char* file) {
+    return (std::filesystem::path(directory) / file).string();
+}
+
+std::string RunEvidenceRunManifestJson(const std::string& title_id, std::string* error) {
+    if (error != nullptr) error->clear();
+    if (IsPathLike(title_id)) {
+        if (error != nullptr) {
+            *error = "title_id is empty or carries a path or whitespace";
+        }
+        return {};
+    }
+    return std::string("{\"schema\":\"") + kRunEvidenceDirectorySchema +
+           "\",\"title_id\":" + Quote(title_id) + "}";
+}
+
+namespace {
+
+bool WriteRunEvidenceTextFile(const std::string& directory, const char* file,
+                              const std::string& text, std::string* error) {
+    if (error != nullptr) error->clear();
+    const std::filesystem::path path = std::filesystem::path(directory) / file;
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (error != nullptr) *error = std::string("cannot write ") + file;
+        return false;
+    }
+    out << text;
+    out.put('\n');
+    out.flush();
+    if (!out) {
+        if (error != nullptr) *error = std::string("error writing ") + file;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool WriteRunEvidenceRunManifest(const std::string& directory, const std::string& title_id,
+                                 std::string* error) {
+    const std::string json = RunEvidenceRunManifestJson(title_id, error);
+    if (json.empty()) return false;
+    return WriteRunEvidenceTextFile(directory, kRunEvidenceRunFile, json, error);
+}
+
+std::string RunEvidenceMemoryJson(const MemoryTelemetry& telemetry, uint64_t budget_bytes,
+                                  uint64_t dedicated_video_memory_bytes) {
+    const uint64_t peak_commit =
+        telemetry.peak_commit_bytes > 0 ? telemetry.peak_commit_bytes : telemetry.commit_bytes;
+    const uint64_t peak_rss =
+        telemetry.peak_rss_bytes > 0 ? telemetry.peak_rss_bytes : telemetry.rss_bytes;
+    const bool measured = peak_commit > 0 || peak_rss > 0 || telemetry.commit_bytes > 0 ||
+                          telemetry.rss_bytes > 0;
+    std::string out = std::string("{\"schema\":\"") + kRunEvidenceMemorySchema +
+                      "\",\"measured\":" + (measured ? "true" : "false");
+    if (!measured) {
+        out += "}";
+        return out;
+    }
+    // A budget the caller stated wins; otherwise the generic VRAM-band policy
+    // of issue #582 states the commit ceiling for the adapter band. Never zero.
+    const uint64_t budget =
+        budget_bytes > 0
+            ? budget_bytes
+            : gpu::MemoryBudgetPolicyForDevice(dedicated_video_memory_bytes).limits.commit_bytes;
+    out += ",\"peak_commit_bytes\":" + std::to_string(peak_commit);
+    out += ",\"budget_bytes\":" + std::to_string(budget);
+    if (telemetry.rss_bytes > 0) {
+        out += ",\"rss_bytes\":" + std::to_string(telemetry.rss_bytes);
+    }
+    if (peak_rss > 0) {
+        out += ",\"peak_rss_bytes\":" + std::to_string(peak_rss);
+    }
+    if (telemetry.commit_bytes > 0) {
+        out += ",\"commit_bytes\":" + std::to_string(telemetry.commit_bytes);
+    }
+    if (telemetry.tracked_gpu_bytes > 0) {
+        out += ",\"tracked_gpu_bytes\":" + std::to_string(telemetry.tracked_gpu_bytes);
+        out += ",\"peak_tracked_gpu_bytes\":" + std::to_string(telemetry.tracked_gpu_bytes);
+    }
+    if (dedicated_video_memory_bytes > 0) {
+        out += ",\"dedicated_video_memory_bytes\":" +
+               std::to_string(dedicated_video_memory_bytes);
+    }
+    out += "}";
+    return out;
+}
+
+bool WriteRunEvidenceMemoryJson(const std::string& directory, const MemoryTelemetry& telemetry,
+                                uint64_t budget_bytes, uint64_t dedicated_video_memory_bytes,
+                                std::string* error) {
+    const std::string json =
+        RunEvidenceMemoryJson(telemetry, budget_bytes, dedicated_video_memory_bytes);
+    return WriteRunEvidenceTextFile(directory, kRunEvidenceMemoryFile, json, error);
+}
 
 // ---------------------------------------------------------------------------
 // The record document
@@ -263,6 +489,20 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
     out += Fixed3(record.sustained_seconds);
     out += "}";
 
+    if (record.has_pacing) {
+        out += ",\"pacing\":{\"p95_us\":";
+        out += std::to_string(record.pacing_p95_us);
+        out += ",\"p99_us\":";
+        out += std::to_string(record.pacing_p99_us);
+        out += ",\"hitches\":";
+        out += std::to_string(record.pacing_hitches);
+        out += ",\"frames\":";
+        out += std::to_string(record.pacing_frames);
+        out += ",\"seconds\":";
+        out += Fixed3(record.pacing_seconds);
+        out += "}";
+    }
+
     out += ",\"input\":";
     if (!record.input_json.empty()) {
         out += record.input_json;
@@ -281,6 +521,11 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
         out += "}";
     }
 
+    if (record.has_save && !record.save_json.empty()) {
+        out += ",\"save\":";
+        out += record.save_json;
+    }
+
     out += ",\"memory\":{\"measured\":";
     out += record.memory_measured ? "true" : "false";
     if (record.has_peak_commit) {
@@ -290,6 +535,48 @@ std::string RunEvidenceRecordJson(const RunEvidenceRecord& record) {
     if (record.has_budget) {
         out += ",\"budget_bytes\":";
         out += std::to_string(record.budget_bytes);
+    }
+    if (record.has_rss) {
+        out += ",\"rss_bytes\":" + std::to_string(record.rss_bytes);
+    }
+    if (record.has_peak_rss) {
+        out += ",\"peak_rss_bytes\":" + std::to_string(record.peak_rss_bytes);
+    }
+    if (record.has_commit) {
+        out += ",\"commit_bytes\":" + std::to_string(record.commit_bytes);
+    }
+    if (record.has_tracked_gpu) {
+        out += ",\"tracked_gpu_bytes\":" + std::to_string(record.tracked_gpu_bytes);
+    }
+    if (record.has_peak_tracked_gpu) {
+        out += ",\"peak_tracked_gpu_bytes\":" + std::to_string(record.peak_tracked_gpu_bytes);
+    }
+    if (record.has_band) {
+        out += ",\"band\":" + Quote(record.band);
+    }
+    if (record.has_budget_status) {
+        out += ",\"budget_status\":" + Quote(record.budget_status);
+        // Issue #582 review B1: a status is emitted only for a metric with a
+        // reading; an absent metric stays missing instead of claiming a pass.
+        if (record.has_rss_status) {
+            out += ",\"rss_status\":" + Quote(record.rss_status);
+        }
+        out += ",\"commit_status\":" + Quote(record.commit_status);
+        if (record.has_gpu_status) {
+            out += ",\"gpu_status\":" + Quote(record.gpu_status);
+        }
+        out += ",\"rss_limit_bytes\":" + std::to_string(record.rss_budget_bytes);
+        out += ",\"commit_limit_bytes\":" + std::to_string(record.commit_budget_bytes);
+        out += ",\"gpu_limit_bytes\":" + std::to_string(record.gpu_budget_bytes);
+    }
+    if (record.has_growth) {
+        out += ",\"growth\":{\"samples\":" + std::to_string(record.growth_samples);
+        out += ",\"growth_detected\":";
+        out += record.growth_detected ? "true" : "false";
+        out += ",\"rss_drift_bytes\":" + std::to_string(record.rss_drift_bytes);
+        out += ",\"commit_drift_bytes\":" + std::to_string(record.commit_drift_bytes);
+        out += ",\"gpu_drift_bytes\":" + std::to_string(record.gpu_drift_bytes);
+        out += "}";
     }
     out += "}}";
     return out;
@@ -314,14 +601,36 @@ RunEvidenceAccumulator::RunEvidenceAccumulator(RunEvidenceConfig config)
 
 void RunEvidenceAccumulator::SampleMemoryBytes(uint64_t working_set_bytes,
                                                uint64_t private_commit_bytes) {
+    SampleMemoryBytes(working_set_bytes, private_commit_bytes, tracked_gpu_bytes_);
+}
+
+void RunEvidenceAccumulator::SampleMemoryBytes(uint64_t working_set_bytes,
+                                               uint64_t private_commit_bytes,
+                                               uint64_t tracked_gpu_bytes) {
     ++memory_samples_;
     memory_measured_ = true;
-    peak_private_commit_bytes_ = std::max(peak_private_commit_bytes_, private_commit_bytes);
+    rss_bytes_ = working_set_bytes;
+    commit_bytes_ = private_commit_bytes;
+    tracked_gpu_bytes_ = tracked_gpu_bytes;
+    peak_rss_bytes_ = std::max(peak_rss_bytes_, working_set_bytes);
     peak_working_set_bytes_ = std::max(peak_working_set_bytes_, working_set_bytes);
+    peak_private_commit_bytes_ = std::max(peak_private_commit_bytes_, private_commit_bytes);
+    peak_tracked_gpu_bytes_ = std::max(peak_tracked_gpu_bytes_, tracked_gpu_bytes);
+    MemoryGrowthSample sample;
+    sample.rss_bytes = working_set_bytes;
+    sample.commit_bytes = private_commit_bytes;
+    sample.tracked_gpu_bytes = tracked_gpu_bytes;
+    growth_.Record(sample);
 }
 
 void RunEvidenceAccumulator::SampleMemory(const MemoryTelemetry& telemetry) {
-    SampleMemoryBytes(telemetry.ram_mb * kBytesPerMiB, telemetry.committed_mb * kBytesPerMiB);
+    const uint64_t rss = telemetry.rss_bytes > 0
+                             ? telemetry.rss_bytes
+                             : telemetry.ram_mb * kBytesPerMiB;
+    const uint64_t commit = telemetry.commit_bytes > 0
+                                ? telemetry.commit_bytes
+                                : telemetry.committed_mb * kBytesPerMiB;
+    SampleMemoryBytes(rss, commit, telemetry.tracked_gpu_bytes);
 }
 
 void RunEvidenceAccumulator::RecordPacerFrame(int64_t timestamp_us, bool presented) {
@@ -396,8 +705,16 @@ void RunEvidenceAccumulator::SetAudioEvidenceJson(std::string json) {
     audio_json_ = std::move(json);
 }
 
+void RunEvidenceAccumulator::SetSaveEvidenceJson(std::string json) {
+    save_json_ = std::move(json);
+}
+
 void RunEvidenceAccumulator::SetMemoryBudgetBytes(uint64_t bytes) {
     config_.memory_budget_bytes = bytes;
+}
+
+void RunEvidenceAccumulator::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
+    config_.dedicated_video_memory_bytes = bytes;
 }
 
 double RunEvidenceAccumulator::first_frame_ms() const noexcept {
@@ -468,15 +785,91 @@ RunEvidenceRecord RunEvidenceAccumulator::BuildRecord() const {
     const RunEvidenceWindow window = SustainedWindow();
     record.presented_fps = window.presented_fps;
     record.sustained_seconds = window.seconds;
+    // Issue #741: the pacing sample over the retained timestamps: the periods
+    // between consecutive retained frames. Absent until two retained frames
+    // span a positive interval.
+    if (window_.size() >= 2u) {
+        std::vector<FrameLogSample> pacing_samples;
+        pacing_samples.reserve(window_.size() - 1u);
+        for (size_t index = 1; index < window_.size(); ++index) {
+            FrameLogSample sample;
+            sample.cpu_us = static_cast<uint64_t>(window_[index] - window_[index - 1]);
+            pacing_samples.push_back(sample);
+        }
+        const FramePeriodStatistics period = SummarizeFramePeriods(pacing_samples);
+        const double pacing_seconds =
+            static_cast<double>(window_.back() - window_.front()) / 1000000.0;
+        if (period.frames > 0u && pacing_seconds > 0.0) {
+            record.has_pacing = true;
+            record.pacing_p95_us = period.p95_us;
+            record.pacing_p99_us = period.p99_us;
+            record.pacing_hitches = period.hitches;
+            record.pacing_frames = static_cast<uint64_t>(period.frames);
+            record.pacing_seconds = pacing_seconds;
+        }
+    }
     record.input_present = input_present_;
     record.input_json = input_json_;
     record.audio_present = audio_present_;
     record.audio_json = audio_json_;
+    if (!save_json_.empty()) {
+        record.has_save = true;
+        record.save_json = save_json_;
+    } else if (save_evidence::SaveEvidenceArmed()) {
+        // The save shim runs in its own module; its counters reach this
+        // snapshot through the process-shared page.
+        record.has_save = true;
+        record.save_json =
+            save_evidence::FormatSaveEvidenceJson(save_evidence::SnapshotSaveEvidence());
+    }
     record.memory_measured = memory_measured_;
     record.has_peak_commit = memory_measured_;
     record.peak_commit_bytes = peak_private_commit_bytes_;
     record.has_budget = config_.memory_budget_bytes > 0;
     record.budget_bytes = config_.memory_budget_bytes;
+    if (memory_measured_) {
+        record.has_rss = true;
+        record.rss_bytes = rss_bytes_;
+        record.has_peak_rss = true;
+        record.peak_rss_bytes = peak_rss_bytes_;
+        record.has_commit = true;
+        record.commit_bytes = commit_bytes_;
+        record.has_tracked_gpu = true;
+        record.tracked_gpu_bytes = tracked_gpu_bytes_;
+        record.has_peak_tracked_gpu = true;
+        record.peak_tracked_gpu_bytes = peak_tracked_gpu_bytes_;
+        const gpu::MemoryBudgetPolicy policy =
+            gpu::MemoryBudgetPolicyForDevice(config_.dedicated_video_memory_bytes);
+        gpu::MemoryBudgetUsage usage;
+        usage.rss_bytes = rss_bytes_;
+        usage.peak_rss_bytes = peak_rss_bytes_;
+        usage.commit_bytes = commit_bytes_;
+        usage.peak_commit_bytes = peak_private_commit_bytes_;
+        usage.tracked_gpu_bytes = tracked_gpu_bytes_;
+        usage.peak_tracked_gpu_bytes = peak_tracked_gpu_bytes_;
+        const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
+        record.has_band = true;
+        record.band = gpu::VramBandName(measured.band);
+        record.has_budget_status = true;
+        record.budget_status = gpu::MemoryBudgetStatusName(measured.overall);
+        record.has_rss_status = true;
+        record.rss_status = gpu::MemoryBudgetStatusName(measured.rss);
+        record.commit_status = gpu::MemoryBudgetStatusName(measured.commit);
+        record.has_gpu_status = true;
+        record.gpu_status = gpu::MemoryBudgetStatusName(measured.gpu);
+        record.rss_budget_bytes = measured.limits.rss_bytes;
+        record.commit_budget_bytes = measured.limits.commit_bytes;
+        record.gpu_budget_bytes = measured.limits.gpu_bytes;
+        if (memory_samples_ >= 2) {
+            const MemoryGrowthReport growth = growth_.Report();
+            record.has_growth = true;
+            record.growth_samples = growth.samples;
+            record.growth_detected = growth.growth_detected;
+            record.rss_drift_bytes = growth.rss.drift_bytes;
+            record.commit_drift_bytes = growth.commit.drift_bytes;
+            record.gpu_drift_bytes = growth.tracked_gpu.drift_bytes;
+        }
+    }
     return record;
 }
 
@@ -501,6 +894,55 @@ const char* RunEvidenceExitClassForBootStatus(const Status& status) {
         }
     }
     return kRunEvidenceExitBootError;
+}
+
+// Issue #744: the process-wide device-lost flag and fault line.
+void NoteRunEvidenceDeviceLost(const char* fault_line) {
+    const char* out_path = std::getenv(kRunEvidenceOutSwitchName);
+    if (out_path == nullptr || out_path[0] == '\0') {
+        return;
+    }
+    SharedDeviceLost* page = SharedDeviceLostPage();
+    const bool first = page->claimed.exchange(1u, std::memory_order_acq_rel) == 0u;
+    if (first) {
+        size_t length = 0;
+        if (fault_line != nullptr) {
+            while (length + 1 < kRunEvidenceFaultLineCapacity && fault_line[length] != '\0') {
+                if (fault_line[length] == '\r' || fault_line[length] == '\n') {
+                    break;
+                }
+                page->fault[length] = fault_line[length];
+                ++length;
+            }
+        }
+        page->fault[length] = '\0';
+        page->length.store(static_cast<uint32_t>(length), std::memory_order_release);
+    }
+    page->lost.store(1u, std::memory_order_release);
+}
+
+bool RunEvidenceDeviceLostObserved() {
+    return SharedDeviceLostPage()->lost.load(std::memory_order_acquire) != 0u;
+}
+
+std::string RunEvidenceDeviceLostFaultLine() {
+    SharedDeviceLost* page = SharedDeviceLostPage();
+    if (page->lost.load(std::memory_order_acquire) == 0u) {
+        return {};
+    }
+    uint32_t length = page->length.load(std::memory_order_acquire);
+    if (length >= kRunEvidenceFaultLineCapacity) {
+        length = static_cast<uint32_t>(kRunEvidenceFaultLineCapacity - 1);
+    }
+    return std::string(page->fault, page->fault + length);
+}
+
+void ResetRunEvidenceDeviceLost() {
+    SharedDeviceLost* page = SharedDeviceLostPage();
+    page->claimed.store(0u, std::memory_order_relaxed);
+    page->length.store(0u, std::memory_order_relaxed);
+    page->fault[0] = '\0';
+    page->lost.store(0u, std::memory_order_release);
 }
 
 RunEvidenceSession::RunEvidenceSession(RunEvidenceConfig config, std::string output_path)
@@ -535,6 +977,23 @@ void RunEvidenceSession::MarkRunStart(int64_t timestamp_us) {
     }
     run_started_ = true;
     accumulator_.MarkRunStart(timestamp_us);
+}
+
+void PublishRunEvidenceDedicatedVideoMemoryBytes(uint64_t bytes) {
+    const char* out_path = std::getenv(kRunEvidenceOutSwitchName);
+    if (out_path == nullptr || out_path[0] == '\0') {
+        return;
+    }
+    const std::string value = std::to_string(bytes);
+#if defined(_WIN32)
+    _putenv_s(kRunEvidenceDedicatedVramSwitchName, value.c_str());
+#else
+    setenv(kRunEvidenceDedicatedVramSwitchName, value.c_str(), 1);
+#endif
+}
+
+void RunEvidenceSession::SetDedicatedVideoMemoryBytes(uint64_t bytes) {
+    accumulator_.SetDedicatedVideoMemoryBytes(bytes);
 }
 
 RunEvidenceSession* RunEvidenceSession::FromEnvironment() {
@@ -574,6 +1033,12 @@ RunEvidenceSession* RunEvidenceSession::FromEnvironment() {
             ParseDecimalUint64(budget_text, &budget)) {
             config.memory_budget_bytes = budget;
         }
+        const char* vram_text = std::getenv(kRunEvidenceDedicatedVramSwitchName);
+        uint64_t dedicated_vram = 0;
+        if (vram_text != nullptr && vram_text[0] != '\0' &&
+            ParseDecimalUint64(vram_text, &dedicated_vram)) {
+            config.dedicated_video_memory_bytes = dedicated_vram;
+        }
         return std::make_unique<RunEvidenceSession>(std::move(config), out_path);
     }();
     return session.get();
@@ -612,9 +1077,35 @@ bool RunEvidenceSession::Finish(const std::string& exit_class, bool device_lost,
     // clean exit the runner did not state.
     accumulator_.SetExitClass(exit_class.empty() ? std::string(kRunEvidenceExitUnknown)
                                                  : exit_class);
-    accumulator_.SetDeviceLost(device_lost);
-    if (!fault.empty()) {
-        accumulator_.SetFault(fault);
+    // Issue #744: a device loss the trap or the present path recorded in the
+    // process-wide state reaches the record from whichever module finishes the
+    // session, and the first recorded fault line fills `fault` when the caller
+    // passed none.
+    const bool lost = device_lost || RunEvidenceDeviceLostObserved();
+    std::string fault_line = fault;
+    if (fault_line.empty()) {
+        fault_line = RunEvidenceDeviceLostFaultLine();
+    }
+    accumulator_.SetDeviceLost(lost);
+    if (!fault_line.empty()) {
+        accumulator_.SetFault(std::move(fault_line));
+    }
+    // Issue #744: fold the armed input and audio evidence documents. A missing
+    // or malformed document leaves the member at its default and never blocks
+    // the record from being written.
+    bool input_present = false;
+    std::string input_json;
+    if (FoldArmedEvidenceDocument(input::kInputEvidenceSwitchName, kRunEvidenceInputSchema,
+                                  &input_present, &input_json)) {
+        accumulator_.SetInputPresent(input_present);
+        accumulator_.SetInputEvidenceJson(std::move(input_json));
+    }
+    bool audio_present = false;
+    std::string audio_json;
+    if (FoldArmedEvidenceDocument(kRunEvidenceAudioEvidenceSwitchName, kRunEvidenceAvSyncSchema,
+                                  &audio_present, &audio_json)) {
+        accumulator_.SetAudioPresent(audio_present);
+        accumulator_.SetAudioEvidenceJson(std::move(audio_json));
     }
     accumulator_.SampleMemory(SampleMemoryTelemetry());
     const std::string json = accumulator_.RecordJson();
@@ -744,22 +1235,48 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     record.presented_fps =
         seconds > 0.0 ? static_cast<double>(presented) / seconds : 0.0;
     record.sustained_seconds = seconds;
+    // Issue #741: derive the frame-pacing statistics from the frame log's
+    // periods. Use the hitch threshold the log's own summary was taken at when
+    // it carries one, the frame log default otherwise. A log with no frame
+    // records has no period statistics, so `pacing` stays absent instead of
+    // being zero-filled.
+    const uint64_t hitch_threshold =
+        session.present ? session.period.hitch_threshold_us : kFrameLogHitchThresholdUs;
+    const FramePeriodStatistics period = SummarizeFramePeriods(samples, hitch_threshold);
+    if (period.frames > 0u && seconds > 0.0) {
+        record.has_pacing = true;
+        record.pacing_p95_us = period.p95_us;
+        record.pacing_p99_us = period.p99_us;
+        record.pacing_hitches = static_cast<uint64_t>(period.hitches);
+        record.pacing_frames = static_cast<uint64_t>(period.frames);
+        record.pacing_seconds = seconds;
+    }
 
     // 4. av-sync.json: the audio and video sync evidence (audio_present),
-    //    passed through whole as the record's audio member.
-    if (!LoadArtifact(root, kRunEvidenceAvSyncFile, "audio_present", &text, &refused)) {
-        return refused;
+    //    passed through whole as the record's audio member. Issue #836: no boot
+    //    producer writes an audio evidence document yet, so the emitter skips
+    //    this artifact with a named reason and the builder accepts its absence:
+    //    the record's audio member states present false and the verifier fails
+    //    audio_present naming audio absence. A present but malformed file is
+    //    still refused.
+    {
+        const std::filesystem::path av_path = root / kRunEvidenceAvSyncFile;
+        if (std::filesystem::exists(av_path, ec) && !ec) {
+            if (!LoadArtifact(root, kRunEvidenceAvSyncFile, "audio_present", &text, &refused)) {
+                return refused;
+            }
+            Json av_doc;
+            if (!ParseTaggedObject(kRunEvidenceAvSyncFile, text, kRunEvidenceAvSyncSchema, &av_doc,
+                                   &refused)) {
+                return refused;
+            }
+            if (!BoolMember(&av_doc, "present", &record.audio_present)) {
+                return Refuse(std::string("invalid artifact ") + kRunEvidenceAvSyncFile +
+                              ": audio.present is missing or not a boolean");
+            }
+            record.audio_json = av_doc.Dump();
+        }
     }
-    Json av_doc;
-    if (!ParseTaggedObject(kRunEvidenceAvSyncFile, text, kRunEvidenceAvSyncSchema, &av_doc,
-                           &refused)) {
-        return refused;
-    }
-    if (!BoolMember(&av_doc, "present", &record.audio_present)) {
-        return Refuse(std::string("invalid artifact ") + kRunEvidenceAvSyncFile +
-                      ": audio.present is missing or not a boolean");
-    }
-    record.audio_json = av_doc.Dump();
 
     // 5. input.json: the input evidence (input_present), passed through whole
     //    as the record's input member.
@@ -777,7 +1294,59 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
     }
     record.input_json = input_doc.Dump();
 
-    // 6. memory.json: the memory measurement (memory_headroom). A measured run
+    // 6. save.json: the save evidence (save_present). Required like every
+    //    other artifact: a missing, truncated or malformed file is refused
+    //    naming the file and the criterion, never zero-filled. The document
+    //    is passed through whole as the record's `save` member.
+    if (!LoadArtifact(root, kRunEvidenceSaveFile, "save_present", &text, &refused)) {
+        return refused;
+    }
+    Json save_doc;
+    if (!ParseTaggedObject(kRunEvidenceSaveFile, text, kRunEvidenceSaveSchema, &save_doc,
+                           &refused)) {
+        return refused;
+    }
+    {
+        const auto refuse_save = [](const char* why) {
+            return Refuse(std::string("invalid artifact ") + kRunEvidenceSaveFile + ": " + why);
+        };
+        std::string save_key;
+        if (!StringMember(&save_doc, "key", &save_key)) {
+            return refuse_save("key is missing or not a string");
+        }
+        if (!save_key.empty() && IsPathLike(save_key)) {
+            return refuse_save("key carries a path or whitespace");
+        }
+        const auto is_bool = [&save_doc](const char* key) {
+            bool value = false;
+            return BoolMember(&save_doc, key, &value);
+        };
+        const auto is_count = [&save_doc](const char* key) {
+            uint64_t value = 0;
+            return CountMember(&save_doc, key, &value);
+        };
+        if (!is_bool("present") || !is_count("write_count") ||
+            !is_count("readback_count") || !is_count("bytes_written") ||
+            !is_count("sequence") || !is_bool("readback_ok") || !is_bool("restart_ok")) {
+            return refuse_save("a required member is missing or has the wrong type");
+        }
+        // Issue #835: additive members an older save.json does not carry. When
+        // present they must hold the documented type and value.
+        if (const Json* scope = Member(&save_doc, "restart_scope")) {
+            if (scope->type != Json::Type::kString ||
+                (scope->text != save_evidence::kSaveRestartScopeProcess &&
+                 scope->text != save_evidence::kSaveRestartScopeCrossProcess)) {
+                return refuse_save("restart_scope is not process or cross_process");
+            }
+        }
+        if (Member(&save_doc, "ledger_ignored") != nullptr && !is_count("ledger_ignored")) {
+            return refuse_save("ledger_ignored is not a whole count");
+        }
+    }
+    record.has_save = true;
+    record.save_json = save_doc.Dump();
+
+    // 7. memory.json: the memory measurement (memory_headroom). A measured run
     //    must carry its peak commit and budget; an unmeasured one states only
     //    that it was not measured, and the verifier names the fields it lacks.
     if (!LoadArtifact(root, kRunEvidenceMemoryFile, "memory_headroom", &text, &refused)) {
@@ -804,6 +1373,69 @@ RunEvidenceBuildResult BuildRunEvidenceRecordFromDirectory(const std::string& di
             return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
                           ": memory.budget_bytes is missing or not a positive count");
         }
+        uint64_t dedicated_vram = 0;
+        const auto optional_count = [&](const char* key, bool* has, uint64_t* value) -> bool {
+            if (Member(&memory_doc, key) == nullptr) {
+                return true;
+            }
+            if (!CountMember(&memory_doc, key, value)) {
+                return false;
+            }
+            *has = true;
+            return true;
+        };
+        if (!optional_count("rss_bytes", &record.has_rss, &record.rss_bytes) ||
+            !optional_count("peak_rss_bytes", &record.has_peak_rss, &record.peak_rss_bytes) ||
+            !optional_count("commit_bytes", &record.has_commit, &record.commit_bytes) ||
+            !optional_count("tracked_gpu_bytes", &record.has_tracked_gpu,
+                            &record.tracked_gpu_bytes) ||
+            !optional_count("peak_tracked_gpu_bytes", &record.has_peak_tracked_gpu,
+                            &record.peak_tracked_gpu_bytes)) {
+            return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
+                          ": an optional memory count has the wrong type");
+        }
+        bool has_dedicated = false;
+        if (!optional_count("dedicated_video_memory_bytes", &has_dedicated, &dedicated_vram)) {
+            return Refuse(std::string("invalid artifact ") + kRunEvidenceMemoryFile +
+                          ": memory.dedicated_video_memory_bytes is not a whole count");
+        }
+        const gpu::MemoryBudgetPolicy policy = gpu::MemoryBudgetPolicyForDevice(dedicated_vram);
+        gpu::MemoryBudgetUsage usage;
+        usage.rss_bytes = record.rss_bytes;
+        usage.peak_rss_bytes = record.peak_rss_bytes;
+        usage.commit_bytes = record.commit_bytes;
+        usage.peak_commit_bytes = record.peak_commit_bytes;
+        usage.tracked_gpu_bytes = record.tracked_gpu_bytes;
+        usage.peak_tracked_gpu_bytes = record.peak_tracked_gpu_bytes;
+        const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
+        record.has_band = true;
+        record.band = gpu::VramBandName(measured.band);
+        // Issue #582 review B1: a pre-#582 memory.json carries only peak
+        // commit, so absent RSS and tracked GPU metrics are not emitted as
+        // pass. The overall status is the worst of the emitted metrics only.
+        const bool rss_present = record.has_rss || record.has_peak_rss;
+        const bool gpu_present = record.has_tracked_gpu || record.has_peak_tracked_gpu;
+        record.has_budget_status = true;
+        record.has_rss_status = rss_present;
+        record.has_gpu_status = gpu_present;
+        if (rss_present) {
+            record.rss_status = gpu::MemoryBudgetStatusName(measured.rss);
+        }
+        record.commit_status = gpu::MemoryBudgetStatusName(measured.commit);
+        if (gpu_present) {
+            record.gpu_status = gpu::MemoryBudgetStatusName(measured.gpu);
+        }
+        gpu::MemoryBudgetStatus overall = measured.commit;
+        if (rss_present) {
+            overall = std::max(overall, measured.rss);
+        }
+        if (gpu_present) {
+            overall = std::max(overall, measured.gpu);
+        }
+        record.budget_status = gpu::MemoryBudgetStatusName(overall);
+        record.rss_budget_bytes = measured.limits.rss_bytes;
+        record.commit_budget_bytes = measured.limits.commit_bytes;
+        record.gpu_budget_bytes = measured.limits.gpu_bytes;
     }
 
     RunEvidenceBuildResult result;

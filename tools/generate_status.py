@@ -22,10 +22,15 @@ Outputs:
   - docs/status.svg   (fixed 900px GitHub-dark purple contribution graph SVG)
   - docs/status.html  (responsive standalone HTML matching the same design DNA)
   - README.md         (auto-updated status section between BLACKWALL_STATUS markers)
+  - the shared baseline header block in docs/AAA_READINESS.md, docs/HANDOFF.md
+    and docs/TIER3_PROGRESS.md (issue #670)
+  - the per-issue note regions of those documents and docs/FRAME_LOG.md, from
+    docs/notes/issue-<n>.md (tools/generate_doc_notes.py)
 
-Run with `--check` to verify the three artifacts are exactly what a fresh render
-produces (`python tools/check_gates.py` runs that check as gate G4) without
-writing anything.
+Run with `--check` to verify the three artifacts, the shared baseline header
+blocks and the per-issue note regions are exactly what a fresh render produces
+(`python tools/check_gates.py` runs that check as gate G4) without writing
+anything.
 """
 
 from __future__ import annotations
@@ -33,10 +38,18 @@ from __future__ import annotations
 import argparse
 import html
 import math
+import os
 import pathlib
 import re
+import sys
 import textwrap
 from dataclasses import dataclass
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import check_test_labels  # noqa: E402  (the label contract the baseline block counts)
+import generate_doc_notes  # noqa: E402  (the per-issue note regions of the living docs)
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TRACKER_PATH = ROOT / "docs/TIER3_PROGRESS.md"
@@ -45,6 +58,27 @@ STATUS_HTML_PATH = ROOT / "docs/status.html"
 README_PATH = ROOT / "README.md"
 STATUS_START = "<!-- BLACKWALL_STATUS_START -->"
 STATUS_END = "<!-- BLACKWALL_STATUS_END -->"
+
+# Shared baseline header (issue #670). Every document that states the tree's
+# current CTest baseline carries the same generated block between these markers.
+# A PR never edits the block by hand: the generator recomputes the target count
+# from CMakeLists.txt and the label counts from the G6 label contract, and gate
+# G4 fails when a committed block differs from a fresh render.
+BASELINE_START = "<!-- BLACKWALL_BASELINE_START -->"
+BASELINE_END = "<!-- BLACKWALL_BASELINE_END -->"
+BASELINE_DOCS = (
+    "docs/AAA_READINESS.md",
+    "docs/HANDOFF.md",
+    "docs/TIER3_PROGRESS.md",
+)
+BASELINE_BLOCK_PATTERN = re.compile(
+    re.escape(BASELINE_START) + r".*?" + re.escape(BASELINE_END), re.DOTALL
+)
+# The old shared baseline header put a branch SHA beside the base marker. A line
+# like that is hand-maintained and fails G4; PRs add entries, never this header.
+HAND_MAINTAINED_BASELINE_LINE = re.compile(
+    r"(?m)^(?:\*\*Base Branch:\*\*|Branch:)\s+`main`\s+at\s+`[0-9a-f]{7,40}`"
+)
 
 # ADR 0003 (`docs/plan/adr/0003-native-runner-no-published-build.md`) fixes what
 # this runner will never do: publish a build, acquire retail content keys, or
@@ -64,6 +98,7 @@ class TrackerFacts:
     opcodes_total: int
     tests_passed: int
     tests_total: int
+    tests_skipped: int
     stages: dict[str, tuple[int, int]]
 
     @property
@@ -78,7 +113,23 @@ class TrackerFacts:
 
     @property
     def tests_figure(self) -> str:
+        if self.tests_skipped:
+            return (
+                f"{self.tests_passed}/{self.tests_total} targets, "
+                f"{self.tests_passed - self.tests_skipped} passed, "
+                f"{self.tests_skipped} skipped on WARP"
+            )
         return f"{self.tests_passed}/{self.tests_total} passing"
+
+    @property
+    def tests_markdown(self) -> str:
+        if self.tests_skipped:
+            return (
+                f"`{self.tests_passed}/{self.tests_total}` targets, "
+                f"`{self.tests_passed - self.tests_skipped}` passed, "
+                f"`{self.tests_skipped}` skipped on WARP"
+            )
+        return f"`{self.tests_passed}/{self.tests_total}` passing"
 
     def stage_counts(self, track: str) -> tuple[int, int]:
         return self.stages.get(track, (0, 0))
@@ -90,6 +141,12 @@ class TrackerFacts:
 
 OPCODE_FIGURE_PATTERN = re.compile(r"(\d+) of the (\d+) GFX10 opcodes the tracker counts")
 TEST_BASELINE_PATTERN = re.compile(r"CTest baseline:.*?\*\*(\d+)/(\d+)\*\*", re.DOTALL)
+# Issue #634: the tracker states how many targets skipped on the default WARP
+# host, so the status artifacts cannot quote the pass figure without it. An
+# older tracker without the line reads as zero skips.
+TEST_SKIP_PATTERN = re.compile(
+    r"CTest skips on the default run \(WARP preferred\):\s*\*\*(\d+)\*\*"
+)
 STAGE_HEADING_PATTERN = re.compile(r"^### (Track \d+)\b[^\n]*$", re.MULTILINE)
 STAGE_ITEM_PATTERN = re.compile(r"^- \[([x ~])\]", re.MULTILINE)
 
@@ -106,10 +163,13 @@ def read_tracker(path: pathlib.Path = TRACKER_PATH) -> TrackerFacts:
         )
     baseline = TEST_BASELINE_PATTERN.search(text)
     if baseline is None:
-        raise SystemExit(
-            f"[generate_status] {path.relative_to(ROOT)} no longer states the CTest baseline "
-            "('CTest baseline: **passed/total**'); restore that sentence or update this reader."
-        )
+        # The generated baseline block owns the sentence; before the first
+        # generation of a tree, or for a caller passing a partial document,
+        # recompute the figure from CMakeLists.txt instead of failing.
+        counted = read_cmake_baseline()["registered"]
+        tests_passed, tests_total = counted, counted
+    else:
+        tests_passed, tests_total = int(baseline.group(1)), int(baseline.group(2))
 
     stages: dict[str, tuple[int, int]] = {}
     sections = STAGE_HEADING_PATTERN.split(text)
@@ -118,13 +178,70 @@ def read_tracker(path: pathlib.Path = TRACKER_PATH) -> TrackerFacts:
         if items:
             stages[sections[index]] = (items.count("x"), len(items))
 
+    skips = TEST_SKIP_PATTERN.search(text)
     return TrackerFacts(
         opcodes_tracked=int(opcodes.group(1)),
         opcodes_total=int(opcodes.group(2)),
-        tests_passed=int(baseline.group(1)),
-        tests_total=int(baseline.group(2)),
+        tests_passed=tests_passed,
+        tests_total=tests_total,
+        tests_skipped=int(skips.group(1)) if skips is not None else 0,
         stages=stages,
     )
+
+
+# Accounting rule for the registered CTest target count (issue #653): a Windows
+# configure registers one target per unique `blackwall_add_test(<name> ...)` call
+# plus every literal `add_test(NAME <name> ...)` line, indented or not, that does
+# not carry the `linux-safe` label. The helper's own `add_test(NAME ${name} ...)`
+# body line is a template for the name it was given, not a target of its own.
+# The eight `linux-safe` host targets are registered only under `if(NOT WIN32)`
+# and are managed separately by the #657 label contract (gate G6).
+HELPER_TEST_CALL = re.compile(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)")
+LITERAL_ADD_TEST = re.compile(
+    r"^[ \t]*add_test\(\s*NAME\s+([A-Za-z0-9_]+)", re.MULTILINE
+)
+LINUX_SAFE_LABEL = re.compile(
+    r'set_tests_properties\(\s*([A-Za-z0-9_]+)\s+PROPERTIES\s+LABELS\s+"[^"]*\blinux-safe\b'
+)
+
+
+def count_registered_test_targets(cmake_text: str) -> int:
+    """Count the CTest targets a Windows configure registers (rule above)."""
+    helper_names = set(HELPER_TEST_CALL.findall(cmake_text))
+    literal_names = set(LITERAL_ADD_TEST.findall(cmake_text))
+    linux_safe = set(LINUX_SAFE_LABEL.findall(cmake_text))
+    return len(helper_names | (literal_names - linux_safe))
+
+
+def read_cmake_baseline(cmake_text: str | None = None) -> dict[str, int]:
+    """Recompute the CTest target and label counts from CMakeLists.txt (issue #670).
+
+    The registered Windows target count and the label contract's `win32` count
+    come from two separate readers; when they disagree, or when the label
+    contract rejects a target, the baseline block must not be written, so this
+    raises SystemExit with the reason.
+    """
+    if cmake_text is None:
+        cmake_text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")
+    label_failures, counts = check_test_labels.audit_cmake_text(cmake_text)
+    if label_failures:
+        raise SystemExit(
+            "[generate_status] CMakeLists.txt breaks the CTest label contract: "
+            + "; ".join(label_failures[:3])
+        )
+    registered = count_registered_test_targets(cmake_text)
+    if counts["win32"] != registered:
+        raise SystemExit(
+            "[generate_status] CMakeLists.txt registers %d Windows CTest targets, "
+            "the label contract counts %d win32 targets; the two must agree"
+            % (registered, counts["win32"])
+        )
+    helper_names = set(HELPER_TEST_CALL.findall(cmake_text))
+    result = dict(counts)
+    result["registered"] = registered
+    result["helper_names"] = len(helper_names)
+    result["literal_blocks"] = registered - len(helper_names)
+    return result
 
 
 FACTS = read_tracker()
@@ -346,31 +463,56 @@ def count_exported_symbols(header: pathlib.Path, macro: str, prefix: str) -> int
     return len(set(pat.findall(text)))
 
 
-def read_ctest_results(build_dir: pathlib.Path) -> tuple[int, list[str]] | None:
-    """Passed count and failed test names of the build tree's last CTest run, if it has one."""
+TEST_BLOCK_HEADING = re.compile(r"^\d+/\d+ Testing: (\S+)\s*$", re.MULTILINE)
+# Issue #634: a test that skips exits 77 and prints the machine-readable skip
+# line from tests/skip_report.h, which CTest copies into the block's output.
+# CTest writes "Test Passed." for that exit code, so the marker is what tells
+# a skipped target from one that ran.
+SKIP_MARKER = re.compile(r"^\[blackwall-skip\] ", re.MULTILINE)
+VERDICT_FAILED = re.compile(r"^Test Failed\.\s*$", re.MULTILINE)
+VERDICT_PASSED = re.compile(r"^Test Passed\.\s*$", re.MULTILINE)
+
+
+def read_ctest_results(build_dir: pathlib.Path) -> tuple[int, list[str], list[str]] | None:
+    """Passed count, failed names and skipped names of the build tree's last CTest run."""
     log = build_dir / "Testing/Temporary/LastTest.log"
     if not log.exists():
         return None
     text = log.read_text(encoding="utf-8", errors="ignore")
-    results = re.findall(r"^\d+/\d+ Test: (\S+)$.*?^Test (Passed|Failed)\.$", text, re.MULTILINE | re.DOTALL)
-    if not results:
+    chunks = TEST_BLOCK_HEADING.split(text)
+    if len(chunks) < 3:
         return None
-    failed = [name for name, outcome in results if outcome == "Failed"]
-    return len(results) - len(failed), failed
+    passed = 0
+    failed: list[str] = []
+    skipped: list[str] = []
+    for index in range(1, len(chunks) - 1, 2):
+        name = chunks[index]
+        block = chunks[index + 1]
+        if VERDICT_FAILED.search(block):
+            failed.append(name)
+        elif SKIP_MARKER.search(block):
+            skipped.append(name)
+        elif VERDICT_PASSED.search(block):
+            passed += 1
+    if passed == 0 and not failed and not skipped:
+        return None
+    return passed, failed, skipped
 
 
-def tests_label(test_count: int, results: tuple[int, list[str]] | None) -> str:
+def tests_label(test_count: int, results: tuple[int, list[str], list[str]] | None) -> str:
     if results is None:
         return f"{test_count} defined, not run"
-    passed, failed = results
-    return f"{passed}/{passed + len(failed)} passing"
+    passed, failed, skipped = results
+    total = passed + len(failed) + len(skipped)
+    return f"{passed} passed, {len(skipped)} skipped of {total}"
 
 
-def tests_markdown(test_count: int, results: tuple[int, list[str]] | None) -> str:
+def tests_markdown(test_count: int, results: tuple[int, list[str], list[str]] | None) -> str:
     if results is None:
         return f"`{test_count}` defined, not run"
-    passed, failed = results
-    text = f"`{passed}/{passed + len(failed)}` passing"
+    passed, failed, skipped = results
+    total = passed + len(failed) + len(skipped)
+    text = f"`{passed}` passed, `{len(skipped)}` skipped of `{total}`"
     if failed:
         text += " (failing: " + ", ".join(f"`{name}`" for name in failed) + ")"
     return text
@@ -393,28 +535,95 @@ def count_def_exports(def_path: pathlib.Path) -> int:
     return count
 
 
-# Accounting rule for the registered CTest target count (issue #653): a Windows
-# configure registers one target per unique `blackwall_add_test(<name> ...)` call
-# plus every literal `add_test(NAME <name> ...)` line, indented or not, that does
-# not carry the `linux-safe` label. The helper's own `add_test(NAME ${name} ...)`
-# body line is a template for the name it was given, not a target of its own.
-# The eight `linux-safe` host targets are registered only under `if(NOT WIN32)`
-# and are managed separately by the #657 label contract (gate G6).
-HELPER_TEST_CALL = re.compile(r"\bblackwall_add_test\(\s*([A-Za-z0-9_]+)")
-LITERAL_ADD_TEST = re.compile(
-    r"^[ \t]*add_test\(\s*NAME\s+([A-Za-z0-9_]+)", re.MULTILINE
-)
-LINUX_SAFE_LABEL = re.compile(
-    r'set_tests_properties\(\s*([A-Za-z0-9_]+)\s+PROPERTIES\s+LABELS\s+"[^"]*\blinux-safe\b'
-)
+def render_baseline_block(counts: dict[str, int]) -> str:
+    """Render the generated shared baseline header block from counted figures."""
+    total = counts["registered"]
+    line = (
+        "CTest baseline: **{p}/{t}** Windows CTest targets counted in `CMakeLists.txt` "
+        "({h} `blackwall_add_test` names plus {l} literal `add_test` blocks); "
+        "{m} managed targets in the label contract ({w} `win32`, {ls} `linux-safe`, "
+        "{cpu} `cpu`, {gpu} `gpu`, {v} `vulkan`). This block is generated by "
+        "`tools/generate_status.py`; PRs do not edit it by hand."
+    ).format(
+        p=total,
+        t=total,
+        h=counts["helper_names"],
+        l=counts["literal_blocks"],
+        m=counts["targets"],
+        w=counts["win32"],
+        ls=counts["linux-safe"],
+        cpu=counts["cpu"],
+        gpu=counts["gpu"],
+        v=counts["vulkan"],
+    )
+    return "\n".join([BASELINE_START, line, BASELINE_END])
 
 
-def count_registered_test_targets(cmake_text: str) -> int:
-    """Count the CTest targets a Windows configure registers (rule above)."""
-    helper_names = set(HELPER_TEST_CALL.findall(cmake_text))
-    literal_names = set(LITERAL_ADD_TEST.findall(cmake_text))
-    linux_safe = set(LINUX_SAFE_LABEL.findall(cmake_text))
-    return len(helper_names | (literal_names - linux_safe))
+def apply_baseline_block(text: str, block: str) -> str:
+    """Replace the marked block in a document, or insert one after its heading."""
+    if BASELINE_START in text or BASELINE_END in text:
+        if len(BASELINE_BLOCK_PATTERN.findall(text)) != 1:
+            raise ValueError("unbalanced BLACKWALL_BASELINE markers")
+        return BASELINE_BLOCK_PATTERN.sub(lambda _: block, text, count=1)
+    lines = text.split("\n")
+    if lines and lines[0].startswith("# "):
+        return "\n".join([lines[0], "", block] + lines[1:])
+    return block + "\n\n" + text
+
+
+def baseline_doc_paths() -> list[pathlib.Path]:
+    return [ROOT / rel for rel in BASELINE_DOCS]
+
+
+def check_baseline_docs(doc_paths=None, block: str | None = None) -> list[str]:
+    """Report a hand-edited, missing or duplicated shared baseline header."""
+    if block is None:
+        block = render_baseline_block(read_cmake_baseline())
+    problems: list[str] = []
+    for raw_path in doc_paths if doc_paths is not None else baseline_doc_paths():
+        path = pathlib.Path(raw_path)
+        try:
+            label = str(path.relative_to(ROOT))
+        except ValueError:
+            label = str(path)
+        if not path.exists():
+            problems.append("%s: missing generated baseline block" % label)
+            continue
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        matches = BASELINE_BLOCK_PATTERN.findall(text)
+        if len(matches) != 1:
+            problems.append(
+                "%s: expected one generated baseline block between the markers, found %d; "
+                "do not hand-edit the shared baseline header, run `python tools/generate_status.py`"
+                % (label, len(matches))
+            )
+        elif matches[0] != block:
+            problems.append(
+                "%s: generated baseline block differs from a fresh render of CMakeLists.txt; "
+                "do not hand-edit it, run `python tools/generate_status.py`" % label
+            )
+        stale_line = HAND_MAINTAINED_BASELINE_LINE.search(text)
+        if stale_line is not None:
+            problems.append(
+                "%s: hand-maintained baseline line '%s' names a branch commit; PRs do not "
+                "edit the shared baseline header" % (label, stale_line.group(0))
+            )
+    return problems
+
+
+def write_baseline_docs(block: str) -> list[pathlib.Path]:
+    """Write the generated block into every shared baseline document."""
+    written: list[pathlib.Path] = []
+    for path in baseline_doc_paths():
+        if path.exists():
+            text = path.read_text(encoding="utf-8")
+        else:
+            text = "# %s\n" % path.stem
+        updated = apply_baseline_block(text, block)
+        if updated != text:
+            path.write_text(updated, encoding="utf-8")
+        written.append(path)
+    return written
 
 
 def collect_metrics() -> tuple[list[Subsystem], int, int]:
@@ -527,6 +736,7 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
         CapabilityCheck("InitializeApiImplEx2 & QueryApiImpl", "src/shims/xgameruntime_shim.cpp", r"\bInitializeApiImplEx2\s*\("),
         CapabilityCheck("XPackage mount/chunk/install-monitor slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageFindChunkAvailability\b"),
         CapabilityCheck("XPackage write stats & mount path (#151)", "src/shims/xgr_api_tables.cpp", r"\bXPackageGetWriteStats\b"),
+        CapabilityCheck("XPackage install-chunk and uninstall slots (#636)", "src/shims/xgr_api_tables.cpp", r"\bPackageInstallChunks\b"),
         CapabilityCheck("XNetworking full slots (#151)", "src/shims/xgr_api_tables.cpp", r"\bXNetworkingQueryPreferredLocalUdpMultiplayerPort\b"),
         CapabilityCheck("typed XWinRT interfaces (#151)", "src/shims/xwinrt_activation.cpp", r"\bXWinRTTypedInterface\b"),
     )
@@ -722,7 +932,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
             target=xsys_target,
             notes=(
                 f"{xruntime_cnt + xsystem_cnt} exports; InitializeApiImplEx2 & 14 QueryApiImpl tables landed; "
-                "XPackage mount/chunk/install-monitor/write-stats slots, every XNetworking slot (#151) and the "
+                "XPackage mount/chunk/install-monitor/write-stats slots, the install-chunk and uninstall slots "
+                "answered from the offline package model (#636), every XNetworking slot (#151) and the "
                 "typed XWinRT projections for the 20 built-in offline classes"
             ),
         ),
@@ -786,7 +997,8 @@ def collect_metrics() -> tuple[list[Subsystem], int, int]:
                 f"{xa_cnt} exports (XAudio2_9 #1, AcpHal, xapu.dll, chad.dll); host XAudio2 2.9 passthrough, "
                 "xaudio2_guest XMA2 voices decoded through xma2_decoder into the host voice's PCM with the "
                 "title's effect chain kept on the voice and executed by the silent output engine on the quiet "
-                "path (#626), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy "
+                "path (#626), a per-engine FIFO XMA2 decode worker with in-order pass completion, the 256-block "
+                "ceiling, queued/peak stats and the sync bisect switch (#627), IAcpHal::SubmitCommand dispatching XMA2 decode/PCM copy "
                 "into APU device memory, and an xapu Opus path that reconstructs frames from the range-coded band "
                 "envelope through an MDCT overlap-add (#152)"
             ),
@@ -1480,7 +1692,7 @@ def build_artifacts(
         # The tracker's baseline is the figure of record, so a render without a build
         # tree is deterministic and gate G4 can compare it byte for byte.
         tests_text = FACTS.tests_figure
-        tests_md = f"`{FACTS.tests_passed}/{FACTS.tests_total}` passing"
+        tests_md = FACTS.tests_markdown
         tests_ok = True
     else:
         test_results = read_ctest_results(build_dir)
@@ -1524,7 +1736,7 @@ def build_artifacts(
 
 
 def check_artifacts() -> int:
-    """Gate G4: the committed artifacts must be exactly what a fresh render produces."""
+    """Gate G4: the committed artifacts and baseline blocks match a fresh render."""
     svg, html_doc, readme, tests_text, exports = build_artifacts(build_dir=None)
     problems: list[str] = []
     for path, rendered in (
@@ -1535,16 +1747,19 @@ def check_artifacts() -> int:
         committed = path.read_text(encoding="utf-8", errors="ignore") if path.exists() else ""
         if committed != rendered:
             problems.append(str(path.relative_to(ROOT)))
+    problems.extend(check_baseline_docs())
+    problems.extend(generate_doc_notes.check_docs())
     if problems:
         print(
             "[generate_status] stale: "
-            + ", ".join(problems)
+            + "; ".join(problems)
             + " (run `python tools/generate_status.py` and commit the result)"
         )
         return 1
     print(
-        "[generate_status] up to date: docs/status.svg, docs/status.html and the README status block "
-        f"match the tracker (opcodes={TIER3_OPCODE_FIGURE}, exports={exports}, tests: {tests_text})"
+        "[generate_status] up to date: docs/status.svg, docs/status.html, the README status block, "
+        "the shared baseline header blocks and the per-issue note regions match the tracker "
+        f"(opcodes={TIER3_OPCODE_FIGURE}, exports={exports}, tests: {tests_text})"
     )
     return 0
 
@@ -1575,15 +1790,17 @@ def main() -> None:
     STATUS_SVG_PATH.write_text(svg, encoding="utf-8")
     STATUS_HTML_PATH.write_text(html_doc, encoding="utf-8")
     README_PATH.write_text(readme, encoding="utf-8")
+    baseline_counts = read_cmake_baseline()
+    write_baseline_docs(render_baseline_block(baseline_counts))
+    note_docs = generate_doc_notes.write_docs()
     print(
         f"[generate_status] Wrote {STATUS_SVG_PATH.relative_to(ROOT)}, "
         f"{STATUS_HTML_PATH.relative_to(ROOT)}, and updated README.md "
-        f"(exports={total_exports}, tests: {tests_text})"
+        f"(exports={total_exports}, tests: {tests_text}); shared baseline header: "
+        f"{baseline_counts['registered']} Windows CTest targets, "
+        f"{baseline_counts['targets']} managed; per-issue note regions refreshed in "
+        f"{len(note_docs)} of {len(generate_doc_notes.DOCS)} document(s)"
     )
-
-
-if __name__ == "__main__":
-    main()
 
 
 if __name__ == "__main__":

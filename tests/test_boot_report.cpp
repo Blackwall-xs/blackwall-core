@@ -1,6 +1,8 @@
 // Blackwall - experimental Xbox Series X|S (Scarlett / Gen9) title runner.
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#define _CRT_SECURE_NO_WARNINGS
+
 // Issue #569: the boot-wide report under the `blackwall.boot-report/1` schema.
 // Covers the report builder, the JSON reader (it refuses an unknown schema tag
 // and tolerates unknown future members), the armed guest-fault writer, a
@@ -10,6 +12,8 @@
 
 #include "sx_check.h"
 
+#include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,11 +24,21 @@
 #include <system_error>
 #include <vector>
 
+#include "blackwall/audio/xaudio2_abi.h"
+#include "blackwall/bench/playability.h"
 #include "blackwall/core/config.h"
+#include "blackwall/runtime/boot_plan.h"
 #include "blackwall/runtime/boot_report.h"
 #include "blackwall/runtime/crash_report.h"
+#include "blackwall/runtime/diag_mcp.h"
+#include "blackwall/runtime/diagnose_report.h"
 #include "blackwall/runtime/emulator.h"
+#include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/frame_stall_watchdog.h"
+#include "blackwall/runtime/run_evidence.h"
+#include "blackwall/runtime/safe_mode.h"
+#include "blackwall/runtime/unclean_end_marker.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -62,6 +76,21 @@ std::string ReplaceOnce(std::string text, const std::string& from, const std::st
     const size_t at = text.find(from);
     SX_REQUIRE(at != std::string::npos);
     return text.replace(at, from.size(), to);
+}
+
+// Reads the unsigned decimal value after `field` in `text`. The field must be
+// present and followed by at least one digit.
+uint64_t UnsignedFieldValue(const std::string& text, const char* field) {
+    const size_t at = text.find(field);
+    SX_REQUIRE(at != std::string::npos);
+    const size_t start = at + std::strlen(field);
+    size_t i = start;
+    uint64_t value = 0;
+    for (; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
+        value = value * 10 + static_cast<uint64_t>(text[i] - '0');
+    }
+    SX_REQUIRE(i > start);
+    return value;
 }
 
 BootReport CleanReportFixture() {
@@ -103,6 +132,7 @@ void TestCleanReportRoundTrip() {
     SX_REQUIRE(Contains(json, "\"frames_refused\": 0"));
     SX_REQUIRE(Contains(json, "\"frames_missed\": 0"));
     SX_REQUIRE(Contains(json, "\"frames_late\": 0"));
+    SX_REQUIRE(!Contains(json, "max_frames_stops"));
     SX_REQUIRE(Contains(json, "\"fault_class\": \"none\""));
     SX_REQUIRE(Contains(json, "\"fault\": null"));
     SX_REQUIRE(Contains(json, "\"fault_code\": null"));
@@ -167,6 +197,21 @@ void TestCleanReportRoundTrip() {
     SX_REQUIRE(parsed.switches.max_frames == 4);
     SX_REQUIRE(parsed.switches.cores == "0-7");
     SX_REQUIRE(parsed.switches.guest_cpu_topology == "smt-off");
+    SX_REQUIRE(parsed.max_frames_stops == 0);
+
+    // Issue #834: the additive maximum-frames stop counter is emitted only when
+    // non-zero and reads back whole and refuses a wrong type.
+    BootReport capped = report;
+    capped.max_frames_stops = 1;
+    const std::string capped_json = blackwall::runtime::FormatBootReportJson(capped);
+    SX_REQUIRE(Contains(capped_json, "\"max_frames_stops\": 1"));
+    BootReport capped_parsed;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(capped_json, &capped_parsed, &error));
+    SX_REQUIRE(capped_parsed.max_frames_stops == 1);
+    const std::string wrong_stop = ReplaceOnce(
+        capped_json, "\"max_frames_stops\": 1", "\"max_frames_stops\": true");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_stop, &capped_parsed, &error));
+    SX_REQUIRE(Contains(error, "max_frames_stops"));
 
     // The writer refuses an empty path and an unwritable destination loudly.
     SX_REQUIRE(!blackwall::runtime::WriteBootReportJson("", report).ok());
@@ -321,12 +366,176 @@ void TestFaultedSyntheticGuest() {
     std::remove(path.c_str());
 }
 
+void TestDeviceRemovalBootReportFields() {
+    // Issue #837: no removal leaves the device-lost flag false, the reason none
+    // and the clean exit class untouched.
+    BootReport healthy = CleanReportFixture();
+    blackwall::runtime::ApplyBootDeviceRemoval(&healthy, 0);
+    SX_REQUIRE(!healthy.device_lost);
+    SX_REQUIRE(healthy.device_lost_reason == "none");
+    SX_REQUIRE(healthy.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(!blackwall::runtime::BootCodeNamesDeviceLost(0));
+
+    // Every host removal reason maps to its report name and a non-clean exit
+    // class, and the document carries both.
+    struct RemovalCase {
+        int32_t hresult;
+        const char* reason;
+    };
+    const RemovalCase cases[] = {
+        {static_cast<int32_t>(0x887A0005u), "removed"},
+        {static_cast<int32_t>(0x887A0006u), "hung"},
+        {static_cast<int32_t>(0x887A0007u), "reset"},
+        {static_cast<int32_t>(0x887A0020u), "driver-internal-error"},
+        {static_cast<int32_t>(0x1234u), "unknown"},
+    };
+    for (const RemovalCase& item : cases) {
+        BootReport report = CleanReportFixture();
+        blackwall::runtime::ApplyBootDeviceRemoval(&report, item.hresult);
+        SX_REQUIRE(report.device_lost);
+        SX_REQUIRE(report.device_lost_reason == item.reason);
+        SX_REQUIRE(report.exit_class == BootExitClass::HostFault);
+        const std::string json = blackwall::runtime::FormatBootReportJson(report);
+        SX_REQUIRE(Contains(json, "\"device_lost\": true"));
+        SX_REQUIRE(Contains(json, "\"device_lost_reason\": \"" + std::string(item.reason) + "\""));
+        SX_REQUIRE(Contains(json, "\"exit_class\": \"host-fault\""));
+    }
+
+    // A report that already carries a non-clean class keeps its class.
+    BootReport guest = CleanReportFixture();
+    guest.exit_class = BootExitClass::GuestFault;
+    blackwall::runtime::ApplyBootDeviceRemoval(&guest, static_cast<int32_t>(0x887A0005u));
+    SX_REQUIRE(guest.device_lost);
+    SX_REQUIRE(guest.device_lost_reason == "removed");
+    SX_REQUIRE(guest.exit_class == BootExitClass::GuestFault);
+}
+
 #if defined(_WIN32)
 struct ProcessResult {
     bool started = false;
     unsigned long exit_code = 1;
     std::string output;
+    std::string leaked_letters;  // mappings the child left behind and the harness removed
 };
+
+std::string LowerAscii(std::string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return text;
+}
+
+std::string TrimTargetEnds(std::string value) {
+    while (value.size() > 3 && (value.back() == '\\' || value.back() == '/')) {
+        value.pop_back();
+    }
+    return value;
+}
+
+// A mapping target has to be compared in canonical absolute form. The package
+// argument built by PackagePath mixes separators (CMAKE_BINARY_DIR uses forward
+// slashes, path appends with backslashes), while QueryDosDeviceA reports the
+// target the runtime mapped, std::filesystem::absolute().string(), which is all
+// backslashes. Resolve the long name and the absolute path, fold every
+// separator to a backslash, drop trailing separators and compare lowercase, so
+// the same folder written two ways compares equal.
+std::string NormalizeMappingTarget(const std::string& target) {
+    if (target.empty()) return std::string();
+    std::error_code ec;
+    std::filesystem::path path = std::filesystem::absolute(std::filesystem::path(target), ec);
+    if (ec) {
+        path = std::filesystem::path(target);
+    } else {
+        std::error_code canonical_ec;
+        const std::filesystem::path canonical =
+            std::filesystem::weakly_canonical(path, canonical_ec);
+        if (!canonical_ec) path = canonical;
+    }
+    std::string value = path.lexically_normal().string();
+    for (char& c : value) {
+        if (c == '/') c = '\\';
+    }
+    return LowerAscii(TrimTargetEnds(value));
+}
+
+bool SameMappingTarget(const std::string& a, const std::string& b) {
+    const std::string left = NormalizeMappingTarget(a);
+    return !left.empty() && left == NormalizeMappingTarget(b);
+}
+
+std::string DriveMarkerPath(char letter) {
+    char temp[MAX_PATH + 1] = {};
+    const DWORD len = GetTempPathA(MAX_PATH, temp);
+    if (len == 0 || len > MAX_PATH) return std::string();
+    return std::string(temp) + "blackwall_drive_" + std::string(1, letter) + ".txt";
+}
+
+unsigned long ReadDriveMarkerPid(char letter) {
+    const std::string marker = DriveMarkerPath(letter);
+    if (marker.empty()) return 0;
+    std::ifstream file(marker);
+    if (!file.good()) return 0;
+    std::string line;
+    if (!std::getline(file, line)) return 0;
+    char* end = nullptr;
+    const unsigned long pid = std::strtoul(line.c_str(), &end, 10);
+    return end != line.c_str() ? pid : 0;
+}
+
+void DeleteDriveMarker(char letter) {
+    const std::string marker = DriveMarkerPath(letter);
+    if (!marker.empty()) std::remove(marker.c_str());
+}
+
+bool QueryMappedTarget(char letter, std::string* target) {
+    const char device[3] = {letter, ':', 0};
+    char buffer[1024] = {};
+    const DWORD len = QueryDosDeviceA(device, buffer, static_cast<DWORD>(sizeof(buffer)));
+    if (len == 0) return false;
+    std::string value(buffer);
+    if (value.size() > 4 && value[0] == '\\' && value[1] == '?' && value[2] == '?' &&
+        value[3] == '\\') {
+        value = value.substr(4);
+    }
+    *target = value;
+    return true;
+}
+
+bool RemoveDosMapping(char letter, const std::string& mapped) {
+    const char device[3] = {letter, ':', 0};
+    if (DefineDosDeviceA(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, device,
+                         mapped.c_str()) == 0) {
+        const std::string prefixed = "\\??\\" + mapped;
+        (void)DefineDosDeviceA(DDD_REMOVE_DEFINITION | DDD_EXACT_MATCH_ON_REMOVE, device,
+                               prefixed.c_str());
+    }
+    std::string still;
+    return !QueryMappedTarget(letter, &still);
+}
+
+// A killed child cannot release its own package drive mapping. Remove every
+// mapping the child left behind (its marker names its pid and the mapping
+// targets the package folder) and return the leaked drive letters, so the test
+// fails visibly but leaves no stale drive on the host.
+std::string ReclaimLeakedChildMappings(const std::string& package_target, unsigned long child_pid) {
+    std::string leaked;
+    const std::string expected = NormalizeMappingTarget(package_target);
+    if (expected.empty() || child_pid == 0) return leaked;
+    for (char letter = 'A'; letter <= 'Z'; ++letter) {
+        std::string mapped;
+        const bool present = QueryMappedTarget(letter, &mapped);
+        if (ReadDriveMarkerPid(letter) != child_pid) continue;
+        if (present && SameMappingTarget(mapped, expected)) {
+            leaked.push_back(letter);
+            RemoveDosMapping(letter, mapped);
+        }
+        std::string still;
+        if (!QueryMappedTarget(letter, &still)) {
+            DeleteDriveMarker(letter);
+        }
+    }
+    return leaked;
+}
 
 ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>& args,
                          const std::string& log_path) {
@@ -353,12 +562,20 @@ ProcessResult RunProcess(const std::string& exe, const std::vector<std::string>&
     CloseHandle(log);
     if (created) {
         result.started = true;
-        WaitForSingleObject(pi.hProcess, 180000);
+        const DWORD wait = WaitForSingleObject(pi.hProcess, 180000);
+        if (wait == WAIT_TIMEOUT) {
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 5000);
+        }
         DWORD exit_code = 1;
         GetExitCodeProcess(pi.hProcess, &exit_code);
         result.exit_code = static_cast<unsigned long>(exit_code);
+        const unsigned long child_pid = static_cast<unsigned long>(pi.dwProcessId);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
+        const std::string package_target =
+            args.size() >= 2 && args[0] == "boot" ? NormalizeMappingTarget(args[1]) : std::string();
+        result.leaked_letters = ReclaimLeakedChildMappings(package_target, child_pid);
     }
     result.output = ReadText(log_path);
     return result;
@@ -494,6 +711,9 @@ void TestCleanSyntheticBootThroughRunner() {
         std::fprintf(stderr, "[test_boot_report] clean boot output:\n%s\n", clean.output.c_str());
     }
     SX_REQUIRE(clean.exit_code == 0);
+    // A clean boot releases its package mapping through the scope guard; the
+    // harness must not have had to remove a leaked letter.
+    SX_REQUIRE(clean.leaked_letters.empty());
     SX_REQUIRE(Contains(clean.output, "Guest exited cleanly"));
     // Issue #617: with BLACKWALL_FRAME_STALL_MS unset the watchdog is off and
     // prints nothing.
@@ -536,6 +756,7 @@ void TestCleanSyntheticBootThroughRunner() {
         log_path);
     SX_REQUIRE(failed.started);
     SX_REQUIRE(failed.exit_code == 2);
+    SX_REQUIRE(failed.leaked_letters.empty());
     SX_REQUIRE(Contains(failed.output, "Boot report not written"));
     SX_REQUIRE(Contains(failed.output, "Guest exited cleanly"));
     SX_REQUIRE(!std::filesystem::exists(unwritable));
@@ -572,6 +793,10 @@ void TestFrameStallWatchdogThroughRunner() {
     SX_REQUIRE(stalled.started);
     SX_REQUIRE(stalled.exit_code ==
                static_cast<unsigned long>(blackwall::runtime::kFrameStallExitCode));
+    // The TerminateProcess stall exit must release the package drive mapping
+    // before the process dies; no stale mapping may remain for the harness to
+    // clean up.
+    SX_REQUIRE(stalled.leaked_letters.empty());
     SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] armed"));
     SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] FRAME STALL"));
     SX_REQUIRE(Contains(stalled.output, "frames_presented="));
@@ -593,11 +818,724 @@ void TestFrameStallWatchdogThroughRunner() {
     SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
     SX_REQUIRE(report.exit_class == BootExitClass::Stall);
     SX_REQUIRE(Contains(text, "\"exit_class\": \"stall\""));
-    SX_REQUIRE(report.frames.presented >= 1);
+    // Issue #794: the watchdog starts before the guest call, so on WARP the
+    // first present can land after the 200 ms stall window; the watchdog then
+    // reports zero frames presented instead of one. The race decides whether
+    // the count is 0 or 1, so do not require at least one. The probe presents
+    // exactly one frame, so neither the watchdog's own block nor the boot
+    // report's frame count can exceed one, and the exit class above is the
+    // field the watchdog owns on every host.
+    const uint64_t block_frames = UnsignedFieldValue(stalled.output, "frames_presented=");
+    SX_REQUIRE(block_frames <= 1);
+    SX_REQUIRE(report.frames.presented <= 1);
     SX_REQUIRE(!report.device_lost);
     SX_REQUIRE(!Contains(text, "stall_probe"));
     SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
     std::remove(report_path.c_str());
+    std::remove(log_path.c_str());
+}
+
+void TestChildRunStatePageThroughRunner() {
+    // Issue #747: the child-process run-state page. A child that presents three
+    // frames reports frames.presented equal to three; a child that loaded the
+    // shim and presented nothing reports a ready page with zero frames; a child
+    // that stops presenting past the armed stall window exits 86 with a stall
+    // boot report and diagnose classifies the run as a stall.
+    const std::string log_path = TempPath("blackwall_boot_report_child_run_state.log");
+    const std::string report_path = TempPath("blackwall_boot_report_child_run_state.json");
+
+    std::remove(report_path.c_str());
+    _putenv_s("BLACKWALL_MAX_FRAMES", "3");
+    const ProcessResult three = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path},
+        log_path);
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    SX_REQUIRE(three.started);
+    if (three.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] child three-frame output:\n%s\n",
+                     three.output.c_str());
+    }
+    SX_REQUIRE(three.exit_code == 0);
+    SX_REQUIRE(Contains(three.output, "[Blackwall][child-run-state] present=yes"));
+    SX_REQUIRE(Contains(three.output, "frames_presented=3"));
+    BootReport three_report;
+    std::string error;
+    const std::string three_text = ReadText(report_path);
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(three_text, &three_report, &error));
+    SX_REQUIRE(three_report.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(three_report.frames.presented == 3);
+    SX_REQUIRE(three_report.frames.refused == 0);
+    SX_REQUIRE(!Contains(three_text, "default_boot_probe"));
+    std::remove(report_path.c_str());
+
+    // A child that created a device and presented nothing is a measured zero.
+    std::remove(report_path.c_str());
+    const ProcessResult silent = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("silent_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path},
+        log_path);
+    SX_REQUIRE(silent.started);
+    SX_REQUIRE(silent.exit_code == 0);
+    SX_REQUIRE(Contains(silent.output, "[Blackwall][child-run-state] present=yes"));
+    SX_REQUIRE(Contains(silent.output, "frames_presented=0"));
+    BootReport silent_report;
+    const std::string silent_text = ReadText(report_path);
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(silent_text, &silent_report, &error));
+    SX_REQUIRE(silent_report.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(silent_report.frames.presented == 0);
+    std::remove(report_path.c_str());
+
+    // A child that stops presenting past the armed stall window exits 86.
+    // Issue #759: the watchdog's controlled exit is a clean exit for the
+    // unclean-end marker in child mode too, so a stale marker is read and the
+    // marker this run writes is deleted by the child stall exit hook.
+    const std::string unclean_dir =
+        (std::filesystem::temp_directory_path() / "blackwall_boot_report_child_unclean_dir")
+            .string();
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(unclean_dir, ec);
+        std::filesystem::create_directories(unclean_dir, ec);
+        SX_REQUIRE(!ec);
+    }
+    const std::string marker_path =
+        (std::filesystem::path(unclean_dir) / blackwall::runtime::kUncleanEndMarkerFileName)
+            .string();
+    {
+        std::ofstream out(marker_path, std::ios::binary | std::ios::trunc);
+        SX_REQUIRE(out.is_open());
+        out << "schema=blackwall.unclean-end/1\n"
+            << "boot_id=0x0011223344556677\n"
+            << "started_unix_ms=1797654000123\n"
+            << "safe_mode=0\n";
+        SX_REQUIRE(out.good());
+    }
+    SX_REQUIRE(std::filesystem::exists(marker_path));
+    const std::string stall_path = TempPath("blackwall_frame_stall_child_report.txt");
+    std::remove(report_path.c_str());
+    std::remove(stall_path.c_str());
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", unclean_dir.c_str());
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "1000");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "0");
+    _putenv_s("BLACKWALL_FRAME_STALL_REPORT", stall_path.c_str());
+    const ProcessResult stalled = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("stall_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path},
+        log_path);
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_REPORT", "");
+    SX_REQUIRE(stalled.started);
+    SX_REQUIRE(stalled.exit_code ==
+               static_cast<unsigned long>(blackwall::runtime::kFrameStallExitCode));
+    // The stall exit terminates the child and releases the package drive
+    // mapping; no stale mapping and no unclean-end marker may remain.
+    SX_REQUIRE(stalled.leaked_letters.empty());
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][unclean-end] previous run ended abnormally"));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] armed"));
+    SX_REQUIRE(Contains(stalled.output, "[Blackwall][frame-stall] FRAME STALL"));
+    const std::string stall_text = ReadText(stall_path);
+    SX_REQUIRE(Contains(stall_text, "[Blackwall][frame-stall] FRAME STALL"));
+    SX_REQUIRE(Contains(stall_text, "[Blackwall][frame-stall] end"));
+    std::remove(stall_path.c_str());
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(unclean_dir, ec);
+    }
+    BootReport stalled_report;
+    const std::string stalled_text = ReadText(report_path);
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(stalled_text, &stalled_report, &error));
+    SX_REQUIRE(stalled_report.exit_class == BootExitClass::Stall);
+    SX_REQUIRE(stalled_report.frames.presented <= 1);
+    SX_REQUIRE(stalled_report.unclean_end.marker_found);
+
+    // diagnose classifies the observed stall exit as a stall while the switch
+    // is armed.
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "1000");
+    blackwall::diagnose::DiagnoseOptions options;
+    options.package = "synthetic";
+    blackwall::diagnose::BootOutcome outcome;
+    outcome.ran = true;
+    outcome.exit_code = static_cast<int>(stalled.exit_code);
+    outcome.wall_ms = 1500;
+    outcome.log_path = "boot.log";
+    const blackwall::diagnose::ArtifactSummary artifacts;
+    const blackwall::diagnose::DiagnoseReport diagnosed =
+        blackwall::diagnose::BuildDiagnoseReport(stalled.output, options, outcome, artifacts);
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+    SX_REQUIRE(diagnosed.boot_exit_class == "stall");
+    bool saw_stall = false;
+    for (const auto& finding : diagnosed.findings) {
+        if (finding.kind == "stall") saw_stall = true;
+    }
+    SX_REQUIRE(saw_stall);
+    std::remove(report_path.c_str());
+    std::remove(log_path.c_str());
+}
+
+// Issue #834: the published maximum-frames cap is enforced by the d3d12_xs
+// present path. An unbounded synthetic title that ignores BLACKWALL_MAX_FRAMES
+// exits cleanly after exactly three presented frames in-process, as a child
+// process and under a bounded diagnose boot, with the boot report carrying
+// three frames, the clean exit class and the max-frames stop counter; a title
+// that still reads the cap works unchanged, and with the switch unset the
+// document carries no stop counter. Issue #834 review adds the same title
+// presenting on a title-created render thread (in-process, diagnose, matrix)
+// and checks the uncapped off-thread run is unchanged, with no unhandled
+// exception on the presenting thread.
+void TestFrameCapThroughRunner() {
+    const std::string report_path = TempPath("blackwall_boot_report_frame_cap.json");
+    const std::string log_path = TempPath("blackwall_boot_report_frame_cap.log");
+    _putenv_s("BLACKWALL_MAX_FRAMES", "");
+    _putenv_s("BLACKWALL_UNBOUNDED_PRESENT_OFF_THREAD", "");
+
+    // In-process: the clean wind-down raises through the guest call and the
+    // runner classifies the run Clean with three presented frames.
+    std::remove(report_path.c_str());
+    const ProcessResult inproc = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--headless", "--warp", "--report",
+         report_path, "--frames", "3"},
+        log_path);
+    SX_REQUIRE(inproc.started);
+    if (inproc.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap in-process output:\n%s\n",
+                     inproc.output.c_str());
+    }
+    SX_REQUIRE(inproc.exit_code == 0);
+    SX_REQUIRE(inproc.leaked_letters.empty());
+    SX_REQUIRE(Contains(inproc.output, "[Blackwall][frame-cap] stop_requested"));
+    SX_REQUIRE(Contains(inproc.output, "max_frames=3 frames_presented=3"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        SX_REQUIRE(Contains(text, "\"max_frames_stops\": 1"));
+        SX_REQUIRE(!report.device_lost);
+        SX_REQUIRE(report.fault_class == "none");
+        SX_REQUIRE(!Contains(text, "unbounded_probe"));
+        SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+    }
+    std::remove(report_path.c_str());
+
+    // Child process: the shim's clean exit code 0 and the run-state page carry
+    // the same three frames and one cap stop.
+    const ProcessResult child = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--mode", "child", "--headless", "--warp",
+         "--report", report_path, "--frames", "3"},
+        log_path);
+    SX_REQUIRE(child.started);
+    if (child.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap child output:\n%s\n",
+                     child.output.c_str());
+    }
+    SX_REQUIRE(child.exit_code == 0);
+    SX_REQUIRE(child.leaked_letters.empty());
+    SX_REQUIRE(Contains(child.output, "[Blackwall][child-run-state] present=yes"));
+    SX_REQUIRE(Contains(child.output, "frames_presented=3"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        SX_REQUIRE(!report.device_lost);
+        SX_REQUIRE(report.fault_class == "none");
+    }
+    std::remove(report_path.c_str());
+
+    // A diagnose bounded boot on the unbounded title completes well inside its
+    // timeout and folds the clean capped boot report into the diagnose output.
+    const std::string diag_dir = TempPath("blackwall_boot_report_frame_cap_diag");
+    std::error_code ec;
+    std::filesystem::remove_all(diag_dir, ec);
+    const auto diag_start = std::chrono::steady_clock::now();
+    const ProcessResult diagnosed = RunProcess(
+        RunnerExe(),
+        {"diagnose", PackagePath("unbounded_probe"), "--frames", "3", "--timeout", "60",
+         "--warp", "--out", diag_dir},
+        log_path);
+    const auto diag_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - diag_start)
+                                  .count();
+    SX_REQUIRE(diagnosed.started);
+    if (diagnosed.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap diagnose output:\n%s\n",
+                     diagnosed.output.c_str());
+    }
+    SX_REQUIRE(diagnosed.exit_code == 0);
+    SX_REQUIRE(diag_elapsed < 30000);
+    {
+        BootReport report;
+        std::string error;
+        const std::string boot_text =
+            ReadText((std::filesystem::path(diag_dir) / "boot-report.json").string());
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(boot_text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        const std::string diag_text =
+            ReadText((std::filesystem::path(diag_dir) / "diagnose.json").string());
+        blackwall::diag::Json doc;
+        SX_REQUIRE(blackwall::diag::Json::Parse(diag_text, &doc, &error));
+        const blackwall::diag::Json* boot_report = doc.Find("boot_report");
+        SX_REQUIRE(boot_report != nullptr);
+        const blackwall::diag::Json* exit_class = boot_report->Find("exit_class");
+        SX_REQUIRE(exit_class != nullptr && exit_class->text == "clean");
+        const blackwall::diag::Json* frames = boot_report->Find("frames_presented");
+        SX_REQUIRE(frames != nullptr && frames->number == 3.0);
+        const blackwall::diag::Json* stops = boot_report->Find("max_frames_stops");
+        SX_REQUIRE(stops != nullptr && stops->number == 1.0);
+    }
+    std::filesystem::remove_all(diag_dir, ec);
+
+    // Issue #834 review: the same unbounded title presenting on a title-created
+    // render thread (the shape a retail title presents in). The in-process stop
+    // must not escape that thread as an unhandled exception; the runner ends the
+    // boot Clean at three presented frames. The monitor adds a short grace, so
+    // the direct run and the bounded diagnose boot both still finish quickly.
+    _putenv_s("BLACKWALL_UNBOUNDED_PRESENT_OFF_THREAD", "1");
+    std::remove(report_path.c_str());
+    const ProcessResult off_inproc = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--headless", "--warp", "--report",
+         report_path, "--frames", "3"},
+        log_path);
+    SX_REQUIRE(off_inproc.started);
+    if (off_inproc.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap off-thread in-process output:\n%s\n",
+                     off_inproc.output.c_str());
+    }
+    SX_REQUIRE(off_inproc.exit_code == 0);
+    SX_REQUIRE(off_inproc.leaked_letters.empty());
+    SX_REQUIRE(!Contains(off_inproc.output, "[Blackwall][crash]"));
+    SX_REQUIRE(Contains(off_inproc.output, "[Blackwall][frame-cap] stop_requested"));
+    SX_REQUIRE(Contains(off_inproc.output, "max_frames=3 frames_presented=3"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        SX_REQUIRE(Contains(text, "\"max_frames_stops\": 1"));
+        SX_REQUIRE(!report.device_lost);
+        SX_REQUIRE(report.fault_class == "none");
+    }
+    std::remove(report_path.c_str());
+
+    // Diagnose bounded boot of the off-thread presenting title: the in-process
+    // builder forces --in-process, and the fold still sees the Clean report.
+    const std::string off_diag_dir = TempPath("blackwall_boot_report_frame_cap_off_diag");
+    std::filesystem::remove_all(off_diag_dir, ec);
+    const auto off_diag_start = std::chrono::steady_clock::now();
+    const ProcessResult off_diagnosed = RunProcess(
+        RunnerExe(),
+        {"diagnose", PackagePath("unbounded_probe"), "--frames", "3", "--timeout", "60",
+         "--warp", "--out", off_diag_dir},
+        log_path);
+    const auto off_diag_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now() - off_diag_start)
+                                      .count();
+    SX_REQUIRE(off_diagnosed.started);
+    if (off_diagnosed.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap off-thread diagnose output:\n%s\n",
+                     off_diagnosed.output.c_str());
+    }
+    SX_REQUIRE(off_diagnosed.exit_code == 0);
+    SX_REQUIRE(off_diag_elapsed < 30000);
+    SX_REQUIRE(!Contains(off_diagnosed.output, "[Blackwall][crash]"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string boot_text =
+            ReadText((std::filesystem::path(off_diag_dir) / "boot-report.json").string());
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(boot_text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+        const std::string diag_text =
+            ReadText((std::filesystem::path(off_diag_dir) / "diagnose.json").string());
+        blackwall::diag::Json doc;
+        SX_REQUIRE(blackwall::diag::Json::Parse(diag_text, &doc, &error));
+        const blackwall::diag::Json* boot_report = doc.Find("boot_report");
+        SX_REQUIRE(boot_report != nullptr);
+        const blackwall::diag::Json* exit_class = boot_report->Find("exit_class");
+        SX_REQUIRE(exit_class != nullptr && exit_class->text == "clean");
+        const blackwall::diag::Json* frames = boot_report->Find("frames_presented");
+        SX_REQUIRE(frames != nullptr && frames->number == 3.0);
+        const blackwall::diag::Json* stops = boot_report->Find("max_frames_stops");
+        SX_REQUIRE(stops != nullptr && stops->number == 1.0);
+    }
+    std::filesystem::remove_all(off_diag_dir, ec);
+
+    // Matrix bounded boot of the off-thread title: one configuration through the
+    // same forced --in-process builder, and the same Clean capped report.
+    const std::string off_matrix_dir = TempPath("blackwall_boot_report_frame_cap_off_matrix");
+    std::filesystem::remove_all(off_matrix_dir, ec);
+    const ProcessResult off_matrix = RunProcess(
+        RunnerExe(),
+        {"matrix", PackagePath("unbounded_probe"), "--only", "warp", "--frames", "3",
+         "--timeout", "60", "--out", off_matrix_dir},
+        log_path);
+    SX_REQUIRE(off_matrix.started);
+    if (off_matrix.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap off-thread matrix output:\n%s\n",
+                     off_matrix.output.c_str());
+    }
+    SX_REQUIRE(off_matrix.exit_code == 0);
+    SX_REQUIRE(!Contains(off_matrix.output, "[Blackwall][crash]"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string boot_text =
+            ReadText((std::filesystem::path(off_matrix_dir) / "warp" / "boot-report.json")
+                         .string());
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(boot_text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+    }
+    std::filesystem::remove_all(off_matrix_dir, ec);
+
+    // --frames 0 leaves the off-thread title uncapped: it runs its own budget
+    // and returns 42, with no stop request, no counter member and no crash.
+    std::remove(report_path.c_str());
+    const ProcessResult off_uncapped = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("unbounded_probe"), "--headless", "--warp", "--report",
+         report_path, "--frames", "0"},
+        log_path);
+    SX_REQUIRE(off_uncapped.started);
+    SX_REQUIRE(off_uncapped.exit_code != 0);
+    SX_REQUIRE(!Contains(off_uncapped.output, "[Blackwall][crash]"));
+    SX_REQUIRE(!Contains(off_uncapped.output, "[Blackwall][frame-cap]"));
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::GuestNonZero);
+        SX_REQUIRE(report.frames.presented >= 1);
+        SX_REQUIRE(report.max_frames_stops == 0);
+        SX_REQUIRE(!Contains(text, "max_frames_stops"));
+    }
+    std::remove(report_path.c_str());
+    _putenv_s("BLACKWALL_UNBOUNDED_PRESENT_OFF_THREAD", "");
+
+    // A synthetic title that reads the cap itself still exits cleanly at three
+    // frames; the runner reports the same clean class and frame count.
+    std::remove(report_path.c_str());
+    const ProcessResult reader = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--report",
+         report_path, "--frames", "3"},
+        log_path);
+    SX_REQUIRE(reader.started);
+    if (reader.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] frame cap synthetic reader output:\n%s\n",
+                     reader.output.c_str());
+    }
+    SX_REQUIRE(reader.exit_code == 0);
+    SX_REQUIRE(Contains(reader.output, "Guest exited cleanly"));
+    {
+        BootReport report;
+        std::string error;
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(ReadText(report_path), &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented == 3);
+        SX_REQUIRE(report.max_frames_stops == 1);
+    }
+    std::remove(report_path.c_str());
+
+    // With the switch unset the probe presents its own single frame and the
+    // boot report carries no stop counter member at all.
+    const ProcessResult uncapped = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--report",
+         report_path},
+        log_path);
+    SX_REQUIRE(uncapped.started);
+    SX_REQUIRE(uncapped.exit_code == 0);
+    {
+        BootReport report;
+        std::string error;
+        const std::string text = ReadText(report_path);
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.frames.presented >= 1);
+        SX_REQUIRE(report.max_frames_stops == 0);
+        SX_REQUIRE(!Contains(text, "max_frames_stops"));
+    }
+    std::remove(report_path.c_str());
+    std::remove(log_path.c_str());
+}
+
+void TestUncleanEndMarkerThroughRunner() {
+    // Issue #759: a forced end leaves one marker; the next boot reports it once
+    // in the boot report, arms one safe-mode retry, and clears it at its own
+    // clean exit; a second boot reports nothing.
+    const std::string dir =
+        (std::filesystem::temp_directory_path() / "blackwall_boot_report_unclean_dir").string();
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+        SX_REQUIRE(!ec);
+    }
+    const std::string marker_path =
+        (std::filesystem::path(dir) / blackwall::runtime::kUncleanEndMarkerFileName).string();
+    const std::string log_path = TempPath("blackwall_boot_report_unclean.log");
+    auto count_files = [&dir]() {
+        size_t count = 0;
+        for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+            (void)entry;
+            ++count;
+        }
+        return count;
+    };
+    auto write_marker = [&marker_path](bool safe_mode) {
+        std::ofstream out(marker_path, std::ios::binary | std::ios::trunc);
+        SX_REQUIRE(out.is_open());
+        out << "schema=blackwall.unclean-end/1\n"
+            << "boot_id=0x0011223344556677\n"
+            << "started_unix_ms=1797654000123\n"
+            << "safe_mode=" << (safe_mode ? "1" : "0") << "\n";
+        SX_REQUIRE(out.good());
+    };
+    auto boot_report_text = [](const std::string& path) {
+        BootReport report;
+        std::string error;
+        SX_REQUIRE(blackwall::runtime::ParseBootReportJson(ReadText(path), &report, &error));
+        return report;
+    };
+
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", dir.c_str());
+
+    // 1) A clean boot writes the marker before the guest and deletes it at its
+    //    clean exit: nothing is left and the report reports no stale marker.
+    const std::string report1 = TempPath("blackwall_boot_report_unclean1.json");
+    std::remove(report1.c_str());
+    const ProcessResult clean =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report1},
+                   log_path);
+    SX_REQUIRE(clean.started);
+    if (clean.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] unclean clean boot output:\n%s\n",
+                     clean.output.c_str());
+    }
+    SX_REQUIRE(clean.exit_code == 0);
+    SX_REQUIRE(!Contains(clean.output, "[Blackwall][unclean-end]"));
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    {
+        const BootReport report = boot_report_text(report1);
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(!report.unclean_end.marker_found);
+        SX_REQUIRE(report.unclean_end.boot_id.empty());
+        SX_REQUIRE(report.unclean_end.started_unix_ms == 0);
+        SX_REQUIRE(!report.unclean_end.safe_mode_retry_armed);
+        // The report names no marker directory path.
+        SX_REQUIRE(!Contains(ReadText(report1), dir));
+    }
+    std::remove(report1.c_str());
+
+    // 2) A faulted boot ends abnormally: exactly one marker stays behind, with
+    //    no title name and no personal path.
+    const std::string fault_report = TempPath("blackwall_boot_report_unclean_fault.json");
+    std::remove(fault_report.c_str());
+    const ProcessResult faulted =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("fault_probe"), "--headless", "--warp", "--report",
+                    fault_report},
+                   log_path);
+    SX_REQUIRE(faulted.started);
+    SX_REQUIRE(faulted.exit_code != 0);
+    SX_REQUIRE(std::filesystem::exists(marker_path));
+    SX_REQUIRE(count_files() == 1);
+    const std::string marker_text = ReadText(marker_path);
+    SX_REQUIRE(Contains(marker_text, "schema=blackwall.unclean-end/1"));
+    SX_REQUIRE(Contains(marker_text, "safe_mode=0"));
+    SX_REQUIRE(!Contains(marker_text, "fault_probe"));
+    SX_REQUIRE(!Contains(marker_text, BLACKWALL_BINARY_DIR));
+    // Only the schema line carries a slash; the rest of the record carries no
+    // drive letter, separator or path punctuation.
+    const size_t schema_line_end = marker_text.find('\n');
+    SX_REQUIRE(schema_line_end != std::string::npos);
+    const std::string marker_rest = marker_text.substr(schema_line_end + 1);
+    SX_REQUIRE(marker_rest.find(':') == std::string::npos);
+    SX_REQUIRE(marker_rest.find('/') == std::string::npos);
+    SX_REQUIRE(marker_rest.find('\\') == std::string::npos);
+    blackwall::runtime::UncleanEndMarker stale;
+    std::string parse_error;
+    SX_REQUIRE(
+        blackwall::runtime::ParseUncleanEndMarker(marker_text, &stale, &parse_error));
+    std::remove(fault_report.c_str());
+
+    // 3) The next boot reports the stale marker once, arms the one-time
+    //    safe-mode retry (safe mode on) and clears the marker at its own clean
+    //    exit.
+    const std::string report2 = TempPath("blackwall_boot_report_unclean2.json");
+    std::remove(report2.c_str());
+    const ProcessResult retry =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report2},
+                   log_path);
+    SX_REQUIRE(retry.started);
+    if (retry.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] unclean retry boot output:\n%s\n",
+                     retry.output.c_str());
+    }
+    SX_REQUIRE(retry.exit_code == 0);
+    SX_REQUIRE(Contains(retry.output, "[Blackwall][unclean-end] previous run ended abnormally"));
+    SX_REQUIRE(Contains(retry.output, "boot_id=" + stale.boot_id));
+    SX_REQUIRE(Contains(retry.output, "safe_mode_retry=armed"));
+    SX_REQUIRE(Contains(retry.output, "[Blackwall][safe-mode] on"));
+    {
+        const std::string text = ReadText(report2);
+        const BootReport report = boot_report_text(report2);
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+        SX_REQUIRE(report.unclean_end.marker_found);
+        SX_REQUIRE(report.unclean_end.boot_id == stale.boot_id);
+        SX_REQUIRE(report.unclean_end.started_unix_ms == stale.started_unix_ms);
+        SX_REQUIRE(report.unclean_end.safe_mode_retry_armed);
+        SX_REQUIRE(!Contains(text, dir));
+        SX_REQUIRE(!Contains(text, "default_boot_probe"));
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report2.c_str());
+
+    // 4) A second boot reports nothing and does not arm safe mode again.
+    const std::string report3 = TempPath("blackwall_boot_report_unclean3.json");
+    std::remove(report3.c_str());
+    const ProcessResult second =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report3},
+                   log_path);
+    SX_REQUIRE(second.started);
+    SX_REQUIRE(second.exit_code == 0);
+    SX_REQUIRE(!Contains(second.output, "[Blackwall][unclean-end]"));
+    SX_REQUIRE(!Contains(second.output, "[Blackwall][safe-mode] on"));
+    {
+        const BootReport report = boot_report_text(report3);
+        SX_REQUIRE(!report.unclean_end.marker_found);
+        SX_REQUIRE(!report.unclean_end.safe_mode_retry_armed);
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report3.c_str());
+
+    // 5) A stale marker whose run already resolved safe mode arms no further
+    //    retry: the retry fires once.
+    write_marker(true);
+    const std::string report4 = TempPath("blackwall_boot_report_unclean4.json");
+    std::remove(report4.c_str());
+    const ProcessResult once =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report4},
+                   log_path);
+    SX_REQUIRE(once.started);
+    SX_REQUIRE(once.exit_code == 0);
+    SX_REQUIRE(Contains(once.output, "[Blackwall][unclean-end]"));
+    SX_REQUIRE(Contains(once.output, "safe_mode_retry=skipped"));
+    SX_REQUIRE(!Contains(once.output, "[Blackwall][safe-mode] on"));
+    {
+        const BootReport report = boot_report_text(report4);
+        SX_REQUIRE(report.unclean_end.marker_found);
+        SX_REQUIRE(!report.unclean_end.safe_mode_retry_armed);
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report4.c_str());
+
+    // 6) An explicit --no-safe-mode still wins over the armed retry.
+    write_marker(false);
+    const std::string report5 = TempPath("blackwall_boot_report_unclean5.json");
+    std::remove(report5.c_str());
+    const ProcessResult no_safe =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--no-safe-mode", "--report", report5},
+                   log_path);
+    SX_REQUIRE(no_safe.started);
+    SX_REQUIRE(no_safe.exit_code == 0);
+    SX_REQUIRE(Contains(no_safe.output, "safe_mode_retry=armed"));
+    SX_REQUIRE(!Contains(no_safe.output, "[Blackwall][safe-mode] on"));
+    {
+        const BootReport report = boot_report_text(report5);
+        SX_REQUIRE(report.unclean_end.marker_found);
+        SX_REQUIRE(report.unclean_end.safe_mode_retry_armed);
+    }
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+    std::remove(report5.c_str());
+
+    // 7) The frame-stall watchdog's controlled exit deletes the marker too.
+    write_marker(false);
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "200");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "0");
+    const ProcessResult stalled =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("stall_probe"), "--headless", "--warp"}, log_path);
+    _putenv_s("BLACKWALL_FRAME_STALL_MS", "");
+    _putenv_s("BLACKWALL_FRAME_STALL_GRACE_MS", "");
+    SX_REQUIRE(stalled.started);
+    SX_REQUIRE(stalled.exit_code ==
+               static_cast<unsigned long>(blackwall::runtime::kFrameStallExitCode));
+    SX_REQUIRE(!std::filesystem::exists(marker_path));
+
+    // 8) A marker that cannot be written or deleted is logged and never aborts
+    //    the boot: a handle on the stale marker that denies delete sharing
+    //    makes the replace and the delete fail, and the boot still exits
+    //    cleanly.
+    write_marker(false);
+    HANDLE holder = CreateFileA(marker_path.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    SX_REQUIRE(holder != INVALID_HANDLE_VALUE);
+    const std::string report6 = TempPath("blackwall_boot_report_unclean6.json");
+    std::remove(report6.c_str());
+    const ProcessResult locked =
+        RunProcess(RunnerExe(),
+                   {"boot", PackagePath("default_boot_probe"), "--headless", "--warp",
+                    "--report", report6},
+                   log_path);
+    SX_REQUIRE(locked.started);
+    if (locked.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] unclean locked boot output:\n%s\n",
+                     locked.output.c_str());
+    }
+    SX_REQUIRE(locked.exit_code == 0);
+    SX_REQUIRE(Contains(locked.output, "[Blackwall][unclean-end] marker not written"));
+    SX_REQUIRE(Contains(locked.output, "[Blackwall][unclean-end] marker not deleted on clean exit"));
+    {
+        const BootReport report = boot_report_text(report6);
+        SX_REQUIRE(report.exit_class == BootExitClass::Clean);
+    }
+    CloseHandle(holder);
+    std::remove(marker_path.c_str());
+    std::remove(report6.c_str());
+
+    _putenv_s("BLACKWALL_UNCLEAN_END_DIR", "");
+    {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
     std::remove(log_path.c_str());
 }
 
@@ -653,13 +1591,610 @@ void TestFaultedSyntheticGuestThroughRunner() {
     SX_REQUIRE(child_report.exit_class == BootExitClass::GuestFault);
     SX_REQUIRE(child_report.fault_class == "access-violation");
     SX_REQUIRE(child_report.fault == "guest access-violation (0xC0000005)");
+    // Issue #747: this child never loads the shim, so the run-state page is
+    // reported absent and the frames stay zero rather than a measured zero.
+    SX_REQUIRE(Contains(child.output, "[Blackwall][child-run-state] present=no"));
+    SX_REQUIRE(child_report.frames.presented == 0);
+    SX_REQUIRE(child_report.frames.refused == 0);
     SX_REQUIRE(!Contains(child_text, "fault_probe"));
     SX_REQUIRE(!Contains(child_text, "140000000"));
     SX_REQUIRE(!Contains(child_text, "0x14"));
     std::remove(child_path.c_str());
     std::remove(log_path.c_str());
 }
+
+// Issue #777: an environment variable that is unset for one test and restored
+// afterwards, so the plan resolution sees a known environment and leaves the
+// test process as it found it.
+class ScopedEnvVar {
+public:
+    explicit ScopedEnvVar(const char* name) : name_(name) {
+        const char* value = std::getenv(name);
+        if (value != nullptr) {
+            present_ = true;
+            value_ = value;
+        }
+        Unset();
+    }
+    ~ScopedEnvVar() {
+        if (!present_) {
+            Unset();
+            return;
+        }
+        SetEnvironmentVariableA(name_, value_.c_str());
+        _putenv_s(name_, value_.c_str());
+    }
+
+private:
+    void Unset() {
+        SetEnvironmentVariableA(name_, nullptr);
+        _putenv_s(name_, "");
+    }
+    const char* name_;
+    bool present_ = false;
+    std::string value_;
+};
+
+bool EnvVarIsSet(const char* name) { return std::getenv(name) != nullptr; }
+
+void WriteTextFile(const std::string& path, const std::string& content) {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    SX_REQUIRE(out.good());
+    out << content;
+    SX_REQUIRE(out.good());
+}
+
+void TestBootPlanInProcess() {
+    // Issue #777: the resolved plan, in process. The environment is cleared so
+    // the resolved values come from the configuration and the profile only.
+    ScopedEnvVar env_gpu_backend("BLACKWALL_GPU_BACKEND");
+    ScopedEnvVar env_safe_mode("BLACKWALL_SAFE_MODE");
+    ScopedEnvVar env_package_drive("BLACKWALL_PACKAGE_DRIVE");
+    ScopedEnvVar env_headless("BLACKWALL_HEADLESS");
+    ScopedEnvVar env_in_process("BLACKWALL_IN_PROCESS");
+    ScopedEnvVar env_import_routing("BLACKWALL_IMPORT_ROUTING");
+    ScopedEnvVar env_tls_redirect("BLACKWALL_TLS_SLOT0_REDIRECT");
+
+    const uint32_t in_use_before = blackwall::vfs::PackageDriveLettersInUse();
+    const char free_letter = blackwall::vfs::PickPackageDriveLetter('G', in_use_before);
+    SX_REQUIRE(free_letter != 0);
+    // A letter a real host volume already holds, for the collision check: the
+    // system volume letter when it is present, else the first used letter. It
+    // stays busy for the whole run, unlike a free letter another parallel test
+    // can map for a moment.
+    char busy_letter = 0;
+    if ((in_use_before & (1u << ('C' - 'A'))) != 0) {
+        busy_letter = 'C';
+    } else {
+        for (char c = 'A'; c <= 'Z'; ++c) {
+            if ((in_use_before & (1u << (c - 'A'))) != 0) {
+                busy_letter = c;
+                break;
+            }
+        }
+    }
+    SX_REQUIRE(busy_letter != 0);
+
+    const std::string profile_path = TempPath("blackwall_boot_plan_profile.json");
+    WriteTextFile(profile_path,
+                  std::string("{\"version\": 1, \"safe_mode\": true, \"headless\": false, ") +
+                      "\"import_routing\": false, \"package_drive\": \"" + free_letter +
+                      "\"}");
+
+    blackwall::EmulatorConfig config;
+    config.profile_path = profile_path;
+    config.headless = true;    // explicit flag beats the profile's false
+    config.safe_mode = false;  // explicit --no-safe-mode beats the profile's true
+    blackwall::runtime::BootPlan plan;
+    const blackwall::Status status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), config, true, &plan);
+    if (!status.ok()) {
+        std::fprintf(stderr, "[test_boot_report] boot plan: %s\n", status.message.c_str());
+    }
+    SX_REQUIRE(status.ok());
+    SX_REQUIRE(plan.stage == "play");
+    SX_REQUIRE(!plan.title_id.empty());
+    SX_REQUIRE(plan.profile_source == "explicit");
+    SX_REQUIRE(plan.profile_path_given);
+    SX_REQUIRE(plan.profile_path == profile_path);
+    SX_REQUIRE(plan.profile_loaded);
+    SX_REQUIRE(plan.profile_schema_version == 1);
+    SX_REQUIRE(plan.mode.headless);
+    SX_REQUIRE(plan.mode.in_process);
+    SX_REQUIRE(!plan.mode.import_routing);
+    SX_REQUIRE(plan.mode.tls_slot0_redirect);
+    SX_REQUIRE(!plan.safe_mode);
+    SX_REQUIRE(plan.safe_mode_set.size() == blackwall::SafeModeDisabledSwitches().size());
+    SX_REQUIRE(!plan.safe_mode_set.empty());
+    SX_REQUIRE(plan.safe_mode_set.front() == "BLACKWALL_COMMIT_VALVE");
+    SX_REQUIRE(plan.safe_mode_set.back() == "BLACKWALL_XMEM_OPEN_HEAP");
+    SX_REQUIRE(plan.requested_drive == free_letter);
+    SX_REQUIRE(plan.available_drive >= 'A' && plan.available_drive <= 'Z');
+    SX_REQUIRE(plan.drive_collision == (plan.available_drive != free_letter));
+    SX_REQUIRE(!plan.require_drive);
+    SX_REQUIRE(!plan.would_refuse);
+    SX_REQUIRE(plan.switches.gpu_backend == "vulkan");
+    SX_REQUIRE(plan.switches.headless);
+    SX_REQUIRE(plan.switches.in_process);
+    SX_REQUIRE(!plan.switches.import_routing);
+    // No side effects: --vulkan was reported, not published to the process
+    // environment.
+    SX_REQUIRE(!EnvVarIsSet("BLACKWALL_GPU_BACKEND"));
+
+    const std::string json = blackwall::runtime::FormatBootPlanJson(
+        plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
+    SX_REQUIRE(Contains(json, "\"schema\": \"blackwall.boot-plan/1\""));
+    SX_REQUIRE(Contains(json, "\"stage\": \"play\""));
+    SX_REQUIRE(Contains(json, "\"source\": \"explicit\""));
+    SX_REQUIRE(Contains(json, "\"loaded\": true"));
+    SX_REQUIRE(Contains(json, "\"schema_version\": 1"));
+    SX_REQUIRE(Contains(json, "blackwall_boot_plan_profile.json"));
+    SX_REQUIRE(Contains(json, "\"requested\": \"" + std::string(1, free_letter) + "\""));
+    SX_REQUIRE(Contains(json, "\"available\": \""));
+    SX_REQUIRE(Contains(json, "\"safe_mode\": false"));
+    SX_REQUIRE(Contains(json, "\"gpu_backend\": \"vulkan\""));
+    SX_REQUIRE(Contains(json, "\"command_line\": \"blackwall boot "));
+    // A requested letter the host already holds collides: the available letter
+    // is a different one, and --require-drive would refuse the boot. The
+    // explicit --package-drive letter beats the profile key.
+    blackwall::EmulatorConfig busy_config = config;
+    busy_config.package_drive = busy_letter;
+    busy_config.require_package_drive = true;
+    blackwall::runtime::BootPlan busy_plan;
+    const blackwall::Status busy_status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), busy_config, false, &busy_plan);
+    SX_REQUIRE(busy_status.ok());
+    SX_REQUIRE(busy_plan.requested_drive == busy_letter);
+    SX_REQUIRE(busy_plan.available_drive >= 'A' && busy_plan.available_drive <= 'Z');
+    SX_REQUIRE(busy_plan.available_drive != busy_letter);
+    SX_REQUIRE(busy_plan.drive_collision);
+    SX_REQUIRE(busy_plan.require_drive);
+    SX_REQUIRE(busy_plan.would_refuse);
+    const std::string busy_json = blackwall::runtime::FormatBootPlanJson(
+        busy_plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
+    SX_REQUIRE(Contains(busy_json, "\"requested\": \"" + std::string(1, busy_letter) + "\""));
+    SX_REQUIRE(Contains(busy_json, "\"collision\": true"));
+    SX_REQUIRE(Contains(busy_json, "\"would_refuse\": true"));
+    std::remove(profile_path.c_str());
+
+    // Without --profile the default per-title lookup is named by source and no
+    // profile path is printed. With --vulkan absent the backend defaults to
+    // D3D12 because the environment was cleared.
+    blackwall::EmulatorConfig implicit_config;
+    blackwall::runtime::BootPlan implicit_plan;
+    const blackwall::Status implicit_status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), implicit_config, false, &implicit_plan);
+    SX_REQUIRE(implicit_status.ok());
+    SX_REQUIRE(implicit_plan.profile_source == "title-id");
+    SX_REQUIRE(!implicit_plan.profile_path_given);
+    SX_REQUIRE(implicit_plan.profile_path.empty());
+    SX_REQUIRE(implicit_plan.switches.gpu_backend == "d3d12");
+    const std::string implicit_json = blackwall::runtime::FormatBootPlanJson(
+        implicit_plan, {"boot", PackagePath("default_boot_probe"), "--print-plan"});
+    SX_REQUIRE(Contains(implicit_json, "\"source\": \"title-id\""));
+    SX_REQUIRE(!Contains(implicit_json, "\"path\""));
+    SX_REQUIRE(!Contains(implicit_json, "profiles"));
+
+    // A profile that the schema refuses is refused here with the boot's own
+    // message.
+    const std::string bad_profile_path = TempPath("blackwall_boot_plan_bad_profile.json");
+    WriteTextFile(bad_profile_path, "{\"version\": 1, \"unknown_key\": true}");
+    blackwall::EmulatorConfig bad_config;
+    bad_config.profile_path = bad_profile_path;
+    blackwall::runtime::BootPlan bad_plan;
+    const blackwall::Status bad_status = blackwall::runtime::ResolveBootPlan(
+        PackagePath("default_boot_probe"), bad_config, false, &bad_plan);
+    SX_REQUIRE(!bad_status.ok());
+    SX_REQUIRE(Contains(bad_status.message, "title profile rejected:"));
+    SX_REQUIRE(Contains(bad_status.message, "unknown title profile key 'unknown_key'"));
+    std::remove(bad_profile_path.c_str());
+}
+
+void TestBootPrintPlanThroughRunner() {
+    // Issue #777: the built runner prints the resolved plan and exits 0 without
+    // mapping the image: no package drive outcome line, no guest exit and no
+    // boot report member. The requested letter is one the host already holds,
+    // so the plan reports a collision and a different available letter without
+    // mapping anything.
+    const std::string log_path = TempPath("blackwall_boot_plan_runner.log");
+    const uint32_t in_use_before = blackwall::vfs::PackageDriveLettersInUse();
+    char busy_letter = 0;
+    if ((in_use_before & (1u << ('C' - 'A'))) != 0) {
+        busy_letter = 'C';
+    } else {
+        for (char c = 'A'; c <= 'Z'; ++c) {
+            if ((in_use_before & (1u << (c - 'A'))) != 0) {
+                busy_letter = c;
+                break;
+            }
+        }
+    }
+    SX_REQUIRE(busy_letter != 0);
+    const std::string letter(1, busy_letter);
+    const std::string package = PackagePath("default_boot_probe");
+    const std::string profile_path = TempPath("blackwall_boot_plan_runner_profile.json");
+    WriteTextFile(profile_path,
+                  std::string("{\"version\": 1, \"safe_mode\": true, ") +
+                      "\"package_drive\": \"G\"}");
+
+    const ProcessResult ok = RunProcess(
+        RunnerExe(),
+        {"boot", package, "--print-plan", "--profile", profile_path, "--mode", "interactive",
+         "--headless", "--in-process", "--import-routing", "--tls-slot0-redirect",
+         "--safe-mode", "--gpu", "--vulkan", "--package-drive", letter, "--thread-placement",
+         "--cores", "0-3", "--reserved-cores", "1", "--cpu-topology", "8c16t", "--fcap", "60",
+         "--frames", "12", "--xmem-mapping", "--readiness-gate", "--shader-heap-ceiling",
+         "--trace", "--boot-trace", "--stats", "--force-relocate"},
+        log_path);
+    SX_REQUIRE(ok.started);
+    if (ok.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] print-plan output:\n%s\n", ok.output.c_str());
+    }
+    SX_REQUIRE(ok.exit_code == 0);
+    // The output is the one JSON document and starts at its opening brace.
+    SX_REQUIRE(!ok.output.empty() && ok.output.front() == '{');
+    SX_REQUIRE(ok.output.back() == '\n');
+    SX_REQUIRE(Contains(ok.output, "\"schema\": \"blackwall.boot-plan/1\""));
+    SX_REQUIRE(Contains(ok.output, "\"runner_version\":"));
+    SX_REQUIRE(Contains(ok.output, "\"stage\": \"play\""));
+    SX_REQUIRE(Contains(ok.output, "\"source\": \"explicit\""));
+    SX_REQUIRE(Contains(ok.output, "\"loaded\": true"));
+    SX_REQUIRE(Contains(ok.output, "blackwall_boot_plan_runner_profile.json"));
+    SX_REQUIRE(Contains(ok.output, "\"headless\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"in_process\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"import_routing\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"tls_slot0_redirect\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"safe_mode\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"BLACKWALL_COMMIT_VALVE\""));
+    SX_REQUIRE(Contains(ok.output, "\"BLACKWALL_XMEM_OPEN_HEAP\""));
+    SX_REQUIRE(Contains(ok.output, "\"requested\": \"" + letter + "\""));
+    SX_REQUIRE(Contains(ok.output, "\"collision\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"require_drive\": false"));
+    SX_REQUIRE(Contains(ok.output, "\"would_refuse\": false"));
+    const std::string available_marker = "\"available\": \"";
+    const size_t available_at = ok.output.find(available_marker);
+    SX_REQUIRE(available_at != std::string::npos);
+    SX_REQUIRE(available_at + available_marker.size() < ok.output.size());
+    const char available_letter = ok.output[available_at + available_marker.size()];
+    SX_REQUIRE(available_letter >= 'A' && available_letter <= 'Z');
+    SX_REQUIRE(available_letter != busy_letter);
+    SX_REQUIRE(Contains(ok.output, "\"prefer_warp\": false"));
+    SX_REQUIRE(Contains(ok.output, "\"gpu_backend\": \"vulkan\""));
+    SX_REQUIRE(Contains(ok.output, "\"trace\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"boot_trace\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"stats\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"fps_cap\": 60"));
+    SX_REQUIRE(Contains(ok.output, "\"max_frames\": 12"));
+    SX_REQUIRE(Contains(ok.output, "\"force_relocate\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"xmem_mapping\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"readiness_gate\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"shader_heap_ceiling\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"thread_placement\": true"));
+    SX_REQUIRE(Contains(ok.output, "\"cores\": \"0-3\""));
+    SX_REQUIRE(Contains(ok.output, "\"reserved_cores\": \"1\""));
+    SX_REQUIRE(Contains(ok.output, "\"guest_cpu_topology\": \"8c16t\""));
+    SX_REQUIRE(Contains(ok.output, "\"command_line\": \"blackwall boot "));
+    // No map stage ran: no package drive outcome line, no guest exit line and
+    // no boot report member.
+    SX_REQUIRE(!Contains(ok.output, "[Blackwall][vfs]"));
+    SX_REQUIRE(!Contains(ok.output, "status=mapped"));
+    SX_REQUIRE(!Contains(ok.output, "Guest exited"));
+    SX_REQUIRE(!Contains(ok.output, "\"exit_class\""));
+    SX_REQUIRE(!Contains(ok.output, "\"stages\""));
+
+    // A second run without --profile names the default lookup by source and
+    // prints no profile path at all.
+    const ProcessResult implicit =
+        RunProcess(RunnerExe(), {"boot", package, "--print-plan", "--gpu"}, log_path);
+    SX_REQUIRE(implicit.started);
+    SX_REQUIRE(implicit.exit_code == 0);
+    SX_REQUIRE(Contains(implicit.output, "\"schema\": \"blackwall.boot-plan/1\""));
+    SX_REQUIRE(Contains(implicit.output, "\"source\": \"title-id\""));
+    SX_REQUIRE(!Contains(implicit.output, "\"path\""));
+    SX_REQUIRE(!Contains(implicit.output, "profiles"));
+
+    // An unknown switch value is still refused with the normal error.
+    const ProcessResult refused = RunProcess(
+        RunnerExe(), {"boot", package, "--print-plan", "--mode", "bogus"}, log_path);
+    SX_REQUIRE(refused.started);
+    SX_REQUIRE(refused.exit_code == 1);
+    SX_REQUIRE(Contains(refused.output, "--mode needs interactive or child"));
+    SX_REQUIRE(!Contains(refused.output, "blackwall.boot-plan/1"));
+
+    // A malformed profile is refused with the boot's own error and prints no
+    // plan.
+    const std::string bad_profile_path = TempPath("blackwall_boot_plan_runner_bad.json");
+    WriteTextFile(bad_profile_path, "{\"version\": 1, \"unknown_key\": true}");
+    const ProcessResult bad_profile = RunProcess(
+        RunnerExe(),
+        {"boot", package, "--print-plan", "--profile", bad_profile_path}, log_path);
+    SX_REQUIRE(bad_profile.started);
+    SX_REQUIRE(bad_profile.exit_code == 1);
+    SX_REQUIRE(Contains(bad_profile.output, "title profile rejected:"));
+    SX_REQUIRE(!Contains(bad_profile.output, "blackwall.boot-plan/1"));
+
+    std::remove(profile_path.c_str());
+    std::remove(bad_profile_path.c_str());
+    std::remove(log_path.c_str());
+}
 #endif  // _WIN32
+
+// Issue #768: the silent XAudio2 output fallback is an additive boot-report
+// member. Absent when no fallback occurred (the document is unchanged), read
+// back when present, and emitted from the shim's process-wide fact when the
+// device-free hook drives a mastering voice onto the silent engine.
+void TestBootReportAudioSilentFallback() {
+    BootReport clean = CleanReportFixture();
+    const std::string clean_json = blackwall::runtime::FormatBootReportJson(clean);
+    SX_REQUIRE(!Contains(clean_json, "audio_silent_fallback"));
+    BootReport parsed;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(clean_json, &parsed, &error));
+    SX_REQUIRE(!parsed.audio_silent_fallback.occurred);
+    SX_REQUIRE(parsed.audio_silent_fallback.count == 0);
+
+    // A report that carries the fact formats and reads back; the member sits
+    // before warm_cache.
+    BootReport fact = CleanReportFixture();
+    fact.audio_silent_fallback.occurred = true;
+    fact.audio_silent_fallback.count = 2;
+    const std::string fact_json = blackwall::runtime::FormatBootReportJson(fact);
+    SX_REQUIRE(Contains(fact_json, "\"audio_silent_fallback\": {"));
+    SX_REQUIRE(Contains(fact_json, "\"occurred\": true"));
+    SX_REQUIRE(Contains(fact_json, "\"count\": 2"));
+    SX_REQUIRE(fact_json.find("audio_silent_fallback") < fact_json.find("warm_cache"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(fact_json, &parsed, &error));
+    SX_REQUIRE(parsed.audio_silent_fallback.occurred);
+    SX_REQUIRE(parsed.audio_silent_fallback.count == 2);
+
+    // A wrong-typed member is refused like every other known member.
+    const std::string wrong_type = ReplaceOnce(
+        clean_json, "\"device_lost\": false",
+        "\"device_lost\": false,\n  \"audio_silent_fallback\": true");
+    SX_REQUIRE(!blackwall::runtime::ParseBootReportJson(wrong_type, &parsed, &error));
+    SX_REQUIRE(Contains(error, "audio_silent_fallback"));
+
+#if defined(_WIN32)
+    // The live path: the formatter reads the process-wide fact the xaudio2_9
+    // shim exports after the device-free hook forces the silent fallback.
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK", "1");
+    void* guest_engine = nullptr;
+    SX_REQUIRE(XAudio2Create(&guest_engine, 0, 0) == 0);
+    SX_REQUIRE(guest_engine != nullptr);
+    void** vtable = *reinterpret_cast<void***>(guest_engine);
+    using CreateMasteringFn = int32_t (WINAPI*)(void*, void**, uint32_t, uint32_t, uint32_t,
+                                                const wchar_t*, const void*, uint32_t);
+    using ReleaseFn = uint32_t (WINAPI*)(void*);
+    void* mastering = nullptr;
+    SX_REQUIRE(reinterpret_cast<CreateMasteringFn>(vtable[7])(guest_engine, &mastering, 2u, 48000u,
+                                                              0u, nullptr, nullptr, 6u) == 0);
+    SX_REQUIRE(mastering != nullptr);
+    const std::string live_json = blackwall::runtime::FormatBootReportJson(clean);
+    SX_REQUIRE(Contains(live_json, "\"audio_silent_fallback\": {"));
+    SX_REQUIRE(Contains(live_json, "\"occurred\": true"));
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(live_json, &parsed, &error));
+    SX_REQUIRE(parsed.audio_silent_fallback.occurred);
+    SX_REQUIRE(parsed.audio_silent_fallback.count >= 1);
+    reinterpret_cast<ReleaseFn>(vtable[2])(guest_engine);
+    _putenv_s("BLACKWALL_XAUDIO2_TEST_FORCE_FALLBACK", "0");
+#endif
+}
+
+// Issue #836: one synthetic boot with --run-dir leaves the run-evidence
+// directory the offline builder accepts. Every emitted artifact parses, keeps
+// the title id contract only (no user or directory path), and lacks
+// av-sync.json because no audio evidence document exists; the emitter logs the
+// named skip reason, and blackwall run-evidence turns the directory into a
+// record that fails only the criteria the synthetic run did not satisfy,
+// naming audio absence. With the flag absent no directory or file is created.
+void TestRunEvidenceDirectoryThroughRunner() {
+    const std::string run_dir =
+        (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_run").string();
+    const std::string record_path = TempPath("blackwall_boot_report_run_evidence_record.json");
+    const std::string log_path = TempPath("blackwall_boot_report_run_evidence_dir.log");
+    std::error_code ec;
+    std::filesystem::remove_all(run_dir, ec);
+    std::remove(record_path.c_str());
+
+    const ProcessResult boot = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--run-dir",
+         run_dir, "--frames", "2"},
+        log_path);
+    SX_REQUIRE(boot.started);
+    if (boot.exit_code != 0) {
+        std::fprintf(stderr, "[test_boot_report] run-dir boot output:\n%s\n",
+                     boot.output.c_str());
+    }
+    SX_REQUIRE(boot.exit_code == 0);
+    SX_REQUIRE(boot.leaked_letters.empty());
+    SX_REQUIRE(Contains(boot.output, "[Blackwall][run-evidence-dir]"));
+    SX_REQUIRE(Contains(boot.output, "skipped av-sync.json"));
+    SX_REQUIRE(Contains(boot.output, blackwall::kRunEvidenceAudioAbsentReason));
+    SX_REQUIRE(Contains(boot.output, "artifacts=6/7"));
+
+    const char* required[] = {
+        blackwall::kRunEvidenceRunFile,        blackwall::kRunEvidenceBootReportFile,
+        blackwall::kRunEvidenceFrameLogFile,   blackwall::kRunEvidenceInputFile,
+        blackwall::kRunEvidenceSaveFile,       blackwall::kRunEvidenceMemoryFile,
+    };
+    for (const char* file : required) {
+        const std::filesystem::path path = std::filesystem::path(run_dir) / file;
+        SX_REQUIRE(std::filesystem::exists(path));
+        const std::string text = ReadText(path.string());
+        // No emitted document carries the run directory, the build directory,
+        // a directory separator or a user home path.
+        SX_REQUIRE(!Contains(text, run_dir));
+        SX_REQUIRE(!Contains(text, BLACKWALL_BINARY_DIR));
+        SX_REQUIRE(!Contains(text, "Users"));
+        SX_REQUIRE(text.find('\\') == std::string::npos);
+    }
+    SX_REQUIRE(!std::filesystem::exists(std::filesystem::path(run_dir) /
+                                        blackwall::kRunEvidenceAvSyncFile));
+
+    // Every emitted JSON document parses.
+    blackwall::diag::Json doc;
+    std::string parse_error;
+    for (const char* file : {blackwall::kRunEvidenceRunFile,
+                             blackwall::kRunEvidenceBootReportFile,
+                             blackwall::kRunEvidenceInputFile,
+                             blackwall::kRunEvidenceSaveFile,
+                             blackwall::kRunEvidenceMemoryFile}) {
+        const std::string text =
+            ReadText((std::filesystem::path(run_dir) / file).string());
+        SX_REQUIRE(blackwall::diag::Json::Parse(text, &doc, &parse_error));
+    }
+    BootReport parsed_report;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(
+        ReadText((std::filesystem::path(run_dir) / blackwall::kRunEvidenceBootReportFile)
+                     .string()),
+        &parsed_report, &parse_error));
+    SX_REQUIRE(parsed_report.exit_class == BootExitClass::Clean);
+    SX_REQUIRE(parsed_report.frames.presented == 2);
+    SX_REQUIRE(Contains(ReadText((std::filesystem::path(run_dir) /
+                                 blackwall::kRunEvidenceFrameLogFile)
+                                    .string()),
+                        blackwall::kFrameLogHeaderPrefix));
+
+    // The run-evidence verb accepts the directory and writes one record.
+    const ProcessResult verb = RunProcess(
+        RunnerExe(),
+        {"run-evidence", run_dir, "--tier", "30fps", "--out", record_path, "--json"},
+        log_path);
+    SX_REQUIRE(verb.started);
+    SX_REQUIRE(verb.exit_code == 0);
+    SX_REQUIRE(Contains(verb.output, "[run-evidence] wrote "));
+    const std::string record = ReadText(record_path);
+    SX_REQUIRE(!Contains(record, run_dir));
+    const blackwall::bench::PlayabilityVerdict verdict =
+        blackwall::bench::VerifyPlayabilityEvidence(record);
+    SX_REQUIRE(verdict.status == blackwall::bench::PlayabilityStatus::kCriteriaFailed);
+    const auto passed = [&verdict](blackwall::bench::PlayabilityCriterion criterion) {
+        const auto* row = verdict.Find(criterion);
+        return row != nullptr && row->passed;
+    };
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::Boot));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::FirstFrame));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::NoFatalFault));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::MemoryHeadroom));
+    SX_REQUIRE(passed(blackwall::bench::PlayabilityCriterion::EvidenceCompleteness));
+    // The synthetic probe presents two frames and never reads input or writes a
+    // save; those criteria fail from the run's own evidence, and audio fails
+    // naming the absent audio evidence document.
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::SustainedFrameRate));
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::InputPresent));
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::SavePresent));
+    SX_REQUIRE(!passed(blackwall::bench::PlayabilityCriterion::AudioPresent));
+    const auto* audio_row = verdict.Find(blackwall::bench::PlayabilityCriterion::AudioPresent);
+    SX_REQUIRE(audio_row != nullptr && Contains(audio_row->detail, "no audio"));
+    SX_REQUIRE(Contains(record, "\"audio\":{\"present\":false}"));
+
+    // When an audio evidence document exists in the directory the emitter
+    // keeps it, reports the directory complete and the builder passes audio
+    // evidence through whole.
+    {
+        std::ofstream av_doc(std::filesystem::path(run_dir) /
+                                 blackwall::kRunEvidenceAvSyncFile,
+                             std::ios::binary | std::ios::trunc);
+        SX_REQUIRE(static_cast<bool>(av_doc));
+        av_doc << "{\"schema\":\"blackwall.av-sync.evidence/1\",\"present\":true}";
+        av_doc.flush();
+        SX_REQUIRE(static_cast<bool>(av_doc));
+    }
+    const ProcessResult with_audio = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp", "--run-dir",
+         run_dir, "--frames", "2"},
+        log_path);
+    SX_REQUIRE(with_audio.started);
+    SX_REQUIRE(with_audio.exit_code == 0);
+    SX_REQUIRE(Contains(with_audio.output, "av-sync.json present"));
+    SX_REQUIRE(Contains(with_audio.output, "artifacts=7/7"));
+    const ProcessResult audio_verb = RunProcess(
+        RunnerExe(),
+        {"run-evidence", run_dir, "--tier", "30fps", "--out", record_path, "--json"},
+        log_path);
+    SX_REQUIRE(audio_verb.started);
+    SX_REQUIRE(audio_verb.exit_code == 0);
+    SX_REQUIRE(Contains(ReadText(record_path),
+                        "\"audio\":{\"schema\":\"blackwall.av-sync.evidence/1\","
+                        "\"present\":true}"));
+    std::filesystem::remove(std::filesystem::path(run_dir) /
+                            blackwall::kRunEvidenceAvSyncFile, ec);
+
+    // With the flag absent no run-directory line is printed and no directory
+    // is created.
+    const std::string absent_dir =
+        (std::filesystem::path(BLACKWALL_BINARY_DIR) / "bw_run_evidence_dir_absent").string();
+    std::filesystem::remove_all(absent_dir, ec);
+    const ProcessResult plain = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("default_boot_probe"), "--headless", "--warp"},
+        log_path);
+    SX_REQUIRE(plain.started);
+    SX_REQUIRE(plain.exit_code == 0);
+    SX_REQUIRE(!Contains(plain.output, "[Blackwall][run-evidence-dir]"));
+    SX_REQUIRE(!std::filesystem::exists(absent_dir));
+
+    // A --run-dir with no path is a usage error before the boot starts.
+    const ProcessResult missing = RunProcess(
+        RunnerExe(), {"boot", PackagePath("default_boot_probe"), "--run-dir"}, log_path);
+    SX_REQUIRE(missing.started);
+    SX_REQUIRE(missing.exit_code == 1);
+    SX_REQUIRE(Contains(missing.output, "--run-dir needs a path"));
+
+    std::filesystem::remove_all(run_dir, ec);
+    std::filesystem::remove_all(absent_dir, ec);
+    std::remove(record_path.c_str());
+    std::remove(log_path.c_str());
+}
+
+void TestDeviceRemovalProbeThroughRunner() {
+    // Issue #837: a synthetic guest removes its own device and reports it
+    // through a present call, with the debug-print trap unset, then exits zero.
+    // The removal latch publishes the reason and the runner's boot report and
+    // live evidence record state the loss with a non-clean exit class.
+    const std::string report_path = TempPath("blackwall_boot_report_device_lost.json");
+    const std::string evidence_path = TempPath("blackwall_boot_report_device_lost_evidence.json");
+    const std::string log_path = TempPath("blackwall_boot_report_device_lost.log");
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+    ScopedEnvVar trap("BLACKWALL_D3D_LOST_TRAP");
+    const ProcessResult lost = RunProcess(
+        RunnerExe(),
+        {"boot", PackagePath("device_lost_probe"), "--headless", "--warp", "--report", report_path,
+         "--evidence-out", evidence_path, "--evidence-tier", "30fps"},
+        log_path);
+    SX_REQUIRE(lost.started);
+    if (lost.exit_code != 1) {
+        std::fprintf(stderr, "[test_boot_report] device-lost boot output:\n%s\n",
+                     lost.output.c_str());
+    }
+    SX_REQUIRE(lost.exit_code == 1);
+    SX_REQUIRE(Contains(lost.output, "Device lost during the guest run"));
+    SX_REQUIRE(!Contains(lost.output, "[Blackwall][device-lost] trap installed"));
+    const std::string text = ReadText(report_path);
+    BootReport report;
+    std::string error;
+    SX_REQUIRE(blackwall::runtime::ParseBootReportJson(text, &report, &error));
+    SX_REQUIRE(report.device_lost);
+    SX_REQUIRE(report.device_lost_reason == "removed");
+    SX_REQUIRE(report.exit_class == BootExitClass::HostFault);
+    SX_REQUIRE(Contains(text, "\"exit_class\": \"host-fault\""));
+    SX_REQUIRE(Contains(text, "\"device_lost\": true"));
+    SX_REQUIRE(Contains(text, "\"device_lost_reason\": \"removed\""));
+    SX_REQUIRE(!Contains(text, "device_lost_probe"));
+    SX_REQUIRE(std::filesystem::exists(evidence_path));
+    if (std::filesystem::exists(evidence_path)) {
+        const std::string record = ReadText(evidence_path);
+        SX_REQUIRE(Contains(record, "\"device_lost\":true"));
+        SX_REQUIRE(Contains(record, "\"exit_class\":\"device_lost\""));
+        SX_REQUIRE(!Contains(record, "\"exit_class\":\"clean\""));
+    }
+    std::remove(report_path.c_str());
+    std::remove(evidence_path.c_str());
+    std::remove(log_path.c_str());
+}
 
 }  // namespace
 
@@ -667,15 +2202,24 @@ int main() {
     TestCleanReportRoundTrip();
     TestReaderRefusesUnknownSchemaAndToleratesFutureMembers();
     TestFaultedSyntheticGuest();
+    TestDeviceRemovalBootReportFields();
 #if defined(_WIN32)
     TestUnwritablePathKeepsBootResult();
     TestBootErrorReportCarriesRequestedSwitches();
     TestCleanSyntheticBootThroughRunner();
     TestFrameStallWatchdogThroughRunner();
+    TestChildRunStatePageThroughRunner();
+    TestFrameCapThroughRunner();
+    TestUncleanEndMarkerThroughRunner();
     TestFaultedSyntheticGuestThroughRunner();
+    TestDeviceRemovalProbeThroughRunner();
+    TestRunEvidenceDirectoryThroughRunner();
+    TestBootPlanInProcess();
+    TestBootPrintPlanThroughRunner();
 #else
     std::printf("[test_boot_report] runner boots are Windows-only; builder and reader tested\n");
 #endif
+    TestBootReportAudioSilentFallback();
     std::printf("[test_boot_report] PASSED\n");
     return 0;
 }

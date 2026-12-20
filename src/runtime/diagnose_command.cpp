@@ -10,6 +10,8 @@
 
 #include "blackwall/runtime/diagnose_report.h"
 
+#include "blackwall/runtime/virtual_drive.h"
+
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
@@ -28,6 +30,7 @@ using blackwall::runtime::LocalTimestampName;
 using blackwall::runtime::ReadWholeFile;
 using blackwall::runtime::RunBoundedBoot;
 using blackwall::runtime::WriteWholeFile;
+using blackwall::vfs::ParsePackageDriveLetter;
 
 // Issue #624: the newest `blackwall-crash-evidence-<pid>-<tick>-<phase>.json`
 // the fault path left in the dump folder, by the tick in its own name. Empty
@@ -96,7 +99,12 @@ void PrintUsage() {
         << "  --out DIR       artifact directory (default: a new directory under the temp dir)\n"
         << "  --warp          run the boot on WARP instead of the host adapter\n"
         << "  --sample-ms N   thread sample interval (default 1000)\n"
-        << "  --frames N      frames the boot may run (default 1)\n";
+        << "  --frames N      frames the boot may run (default 1)\n"
+        << "  --safe-mode     pass --safe-mode to the boot\n"
+        << "  --profile PATH  pass --profile PATH to the boot (a title profile file)\n"
+        << "  --package-drive L  pass --package-drive with one letter A-Z to the boot\n"
+        << "  The bounded boot also writes boot-report.json beside the other artifacts;\n"
+        << "  the report reads it as the crash classifier's preferred input.\n";
 }
 
 bool ParsePositive(unsigned* out, const char* text, unsigned maximum) {
@@ -112,17 +120,7 @@ BoundedBootOutcome RunDiagnoseBoot(const DiagnoseOptions& options,
                                    const std::string& log_path) {
     BoundedBootRequest request;
     request.executable = CurrentExecutablePath();
-    request.args = {"boot",
-                    options.package,
-                    "--headless",
-                    "--in-process",
-                    options.prefer_warp ? "--warp" : "--gpu",
-                    "--boot-trace",
-                    "--import-routing",
-                    "--tls-slot0-redirect",
-                    "--trace",
-                    "--frames",
-                    std::to_string(options.frames)};
+    request.args = BuildDiagnoseBootArgs(options);
     request.timeout_seconds = options.timeout_seconds;
     request.log_path = log_path;
     request.label = "diagnose";
@@ -172,6 +170,26 @@ int RunDiagnoseCommand(int argc, char** argv) {
                 std::cerr << "[diagnose] --frames needs a positive number\n";
                 return 2;
             }
+        } else if (arg == "--safe-mode") {
+            options.safe_mode = true;
+        } else if (arg == "--profile") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                std::cerr << "[diagnose] --profile needs a file path\n";
+                return 2;
+            }
+            options.profile_path = argv[++i];
+        } else if (arg == "--package-drive") {
+            if (i + 1 >= argc) {
+                std::cerr << "[diagnose] --package-drive needs one letter A-Z\n";
+                return 2;
+            }
+            const char letter = ParsePackageDriveLetter(argv[++i]);
+            if (letter == 0) {
+                std::cerr << "[diagnose] --package-drive needs one letter A-Z, got '"
+                          << argv[i] << "'\n";
+                return 2;
+            }
+            options.package_drive.assign(1, letter);
         } else if (arg == "--warp") {
             options.prefer_warp = true;
         } else if (arg == "--gpu") {
@@ -200,6 +218,9 @@ int RunDiagnoseCommand(int argc, char** argv) {
     const std::string log_path = (out / "boot.log").generic_string();
     const std::string json_path = (out / "diagnose.json").generic_string();
     const std::string markdown_path = (out / "diagnose.md").generic_string();
+    // Issue #848: the bounded boot writes its own report beside the artifacts,
+    // the input the classifier prefers over the log scrape.
+    options.report_path = (out / "boot-report.json").generic_string();
     if (!EnsureDirectory(out.generic_string()) || !EnsureDirectory(dxil_dir) ||
         !EnsureDirectory(pso_dir) || !EnsureDirectory(dump_dir)) {
         std::cerr << "[diagnose] cannot create the artifact directory " << out.generic_string()
@@ -221,6 +242,7 @@ int RunDiagnoseCommand(int argc, char** argv) {
     artifacts.pso_states = CountFiles(pso_dir, nullptr);
     artifacts.minidumps = CountFiles(dump_dir, ".dmp");
     artifacts.crash_evidence = ReadNewestCrashEvidence(dump_dir);
+    artifacts.boot_report = ReadWholeFile(options.report_path);
 
     const std::string log = ReadWholeFile(log_path);
     const DiagnoseReport report = BuildDiagnoseReport(log, options, outcome, artifacts);

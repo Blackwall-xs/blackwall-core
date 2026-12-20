@@ -28,6 +28,7 @@
 #endif
 
 #include "blackwall/gpu/descriptor_mirror.h"
+#include "blackwall/gpu/device_class.h"
 #include "blackwall/gpu/dxil_bitcode.h"
 #include "blackwall/gpu/dxil_lifted_dump.h"
 #include "blackwall/gpu/pipeline_pool.h"
@@ -37,6 +38,7 @@
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_wave.h"
 #include "blackwall/gpu/rdna2_waterfall.h"
+#include "blackwall/gpu/shader_ir.h"
 
 namespace blackwall::rdna2 {
 
@@ -1526,6 +1528,17 @@ bool LoopReportEnabled() noexcept { return ExactOneEnv(kLoopReportEnvVar); }
 
 bool LoopShapeEnabled() noexcept { return ExactOneEnv(kLoopShapeEnvVar); }
 
+bool ShaderModeTrapsEnabled() noexcept { return ExactOneEnv(kShaderModeTrapsEnvVar); }
+
+bool HazardCountTestFoldEnabled(const LiftOptions& options) noexcept {
+    // Issue #644: the repeated-count test fold is an AMD-class gate. The gate
+    // bit must be set and the device class tag must carry the AMD vendor bit,
+    // so another vendor's class (tag 0) and the RDNA 2 bit on its own answer
+    // false and the fold never fires there.
+    return (options.hazard_gates & static_cast<uint32_t>(HazardGate::kCountTestFold)) != 0u &&
+           (options.host_device_class_tag & blackwall::gpu::kDeviceClassAmdBit) != 0u;
+}
+
 LiftReport ReportFromLiftedModule(const std::vector<uint8_t>& dxbc) {
     LiftReport report{};
     // The container is a DXBC one, so its chunk offset table is at a fixed place:
@@ -1703,6 +1716,11 @@ Status LiftRdna2ToDxil(
         program.sgprs);
     if (!st.ok()) return st;
 
+    // Issue #840: a join tail inside a natural loop that a branch enters from
+    // the side is copied once per entry arm before the structuring runs, so
+    // every arm owns its own tail rather than sharing one merged tail.
+    (void)DuplicateSideEnteredLoopTails(ir);
+
     // The structuring comes before any lowering: it names the order the blocks
     // are emitted in and refuses a graph the lowering could not follow, so a
     // caller sees a stated reason instead of a module the validator rejects.
@@ -1748,6 +1766,20 @@ Status LiftRdna2ToDxil(
         if (!st.ok()) return st;
     }
     const bool metadata_driven = resource_plan.metadata_driven;
+
+    // Issue #644: the RDNA 2 driver hazard gates this lift runs, one flag per
+    // gate. Every one of them is off unless `LiftOptions::hazard_gates` names
+    // it; the count-test fold also needs the AMD device class bit, so it can
+    // never fire on another vendor's class. The counters are what `LiftReport`
+    // and the process-wide hazard counter table report.
+    const bool hazard_discards =
+        (options.hazard_gates & static_cast<uint32_t>(HazardGate::kDiscardExitBlock)) != 0u;
+    const bool hazard_count_fold = HazardCountTestFoldEnabled(options);
+    const bool hazard_read_mask =
+        (options.hazard_gates & static_cast<uint32_t>(HazardGate::kWaveReadMask)) != 0u;
+    uint32_t pixel_discard_exits = 0;
+    uint32_t count_test_edges_folded = 0;
+    uint32_t wave_lane_reads_masked = 0;
 
     dxil::BitcodeModule mod;
     const dxil::Ty void_t = mod.Void();
@@ -2924,12 +2956,128 @@ Status LiftRdna2ToDxil(
         }
     };
 
+    // Issue #639: the switch that records the mode register's effect on the
+    // float operations after a write and gives a wave-ending form in the middle
+    // of a block its own exit.  With the switch off the lift is the one it was.
+    const bool shader_mode_traps = ShaderModeTrapsEnabled();
+    // Which IR blocks ended at a wave-ending form before their own exit, so the
+    // exit edges the IR named are not edges of the module any more.  The phi and
+    // loop counter wiring below drop the incoming entries these blocks would
+    // have contributed, and a successor nothing else reaches is never laid out
+    // because the writer emits only the blocks reachable from the entry.
+    std::vector<uint8_t> trap_ended(ir.blocks.size(), 0u);
+    size_t trap_block = SIZE_MAX;
+    auto ensure_trap_block = [&]() -> size_t {
+        if (trap_block == SIZE_MAX) {
+            trap_block = mod.NewBlock();
+            mod.Terminate(trap_block, dxil::Term::Ret());
+        }
+        return trap_block;
+    };
+    uint32_t mid_block_traps = 0;
+    uint32_t float_mode_writes = 0;
+    // A form whose name carries a float width token is a float operation for the
+    // mode register's rule: every float arithmetic, conversion, compare and
+    // packet form of the GFX10 table names `_f16`, `_f32` or `_f64`.
+    auto is_float_form_name = [](std::string_view form) {
+        if (form.empty()) return false;
+        return form.find("_f16") != std::string_view::npos ||
+               form.find("_f32") != std::string_view::npos ||
+               form.find("_f64") != std::string_view::npos;
+    };
+    std::vector<uint8_t> block_has_float(ir.blocks.size(), 0u);
+    bool program_has_float = false;
+    for (size_t i = 0; i < ir.blocks.size(); ++i) {
+        for (const IrInst& inst : ir.blocks[i].insts) {
+            const std::string_view form =
+                inst.machine.name ? std::string_view(inst.machine.name) : std::string_view{};
+            if (!is_float_form_name(form)) continue;
+            block_has_float[i] = 1u;
+            program_has_float = true;
+        }
+    }
+    auto append_block_successors = [&](size_t b, std::vector<size_t>& out) {
+        if (b >= ir.blocks.size()) return;
+        const IrBlock& blk = ir.blocks[b];
+        switch (blk.exit.kind) {
+            case Exit::Kind::Jump:
+                out.push_back(blk.exit.taken);
+                break;
+            case Exit::Kind::Branch:
+                out.push_back(blk.exit.taken);
+                out.push_back(blk.exit.not_taken);
+                break;
+            case Exit::Kind::Indirect:
+                out.insert(out.end(), blk.exit.targets.begin(), blk.exit.targets.end());
+                break;
+            case Exit::Kind::End:
+                break;
+        }
+    };
+    // Whether a float operation can run after the instruction at `inst_index` of
+    // block `b`: later in the same block, or in a block reachable from it.  A
+    // block reached again from one of its own successors runs after the write,
+    // so any float operation in it counts, those ahead of the write included.
+    auto float_can_follow = [&](size_t b, size_t inst_index) -> bool {
+        const auto& insts = ir.blocks[b].insts;
+        for (size_t k = inst_index + 1u; k < insts.size(); ++k) {
+            const std::string_view form = insts[k].machine.name
+                                              ? std::string_view(insts[k].machine.name)
+                                              : std::string_view{};
+            if (is_float_form_name(form)) return true;
+        }
+        std::vector<size_t> work;
+        append_block_successors(b, work);
+        std::vector<uint8_t> seen(ir.blocks.size(), 0u);
+        while (!work.empty()) {
+            const size_t at = work.back();
+            work.pop_back();
+            if (at >= ir.blocks.size() || seen[at] != 0u) continue;
+            seen[at] = 1u;
+            if (block_has_float[at] != 0u) return true;
+            append_block_successors(at, work);
+        }
+        return false;
+    };
+    // The mode register's float fields: rounding in bits 0..3, denormal
+    // flushing in bits 4..7.  A write to another field changes no float answer.
+    auto mode_write_touches_float_fields = [](const HwRegField& field) {
+        if (field.id != static_cast<uint32_t>(HwReg::kMode)) return false;
+        if (field.offset >= 8u || field.size == 0u) return false;
+        return true;
+    };
+    // Whether a write of `value` to `field` leaves the float fields in a state
+    // other than the register's reset state.  A run-time value (no constant to
+    // read) may be anything, so it counts as a change.
+    auto mode_write_changes_float_fields = [&](const HwRegField& field, uint32_t value,
+                                               bool value_is_known) {
+        const uint32_t reset =
+            InitialHwReg(HwReg::kMode, program.sgprs, program.vgprs, program.lds_bytes);
+        if (!value_is_known) return true;
+        const uint32_t after = WriteHwRegField(reset, field, value);
+        return (after & 0xFFu) != (reset & 0xFFu);
+    };
+    // Flags one mode-register write that can change the rounding or flushing of
+    // a float operation after it.  The write's form name joins the unsupported
+    // list (so kReject refuses the program instead of emitting a numeric path
+    // with the wrong rounding) and `float_mode_writes` counts the write.
+    auto flag_float_mode_write = [&](std::string_view form, size_t b, size_t inst_index) {
+        if (!shader_mode_traps || !program_has_float) return;
+        if (!float_can_follow(b, inst_index)) return;
+        record_unsupported(form);
+        ++float_mode_writes;
+    };
+
     // Stage F45: what the lift decided about the program's lane predicates and
     // its loops, counted as it emits them.
     uint32_t mask_branches_proven = 0;
     uint32_t mask_writes_elided = static_cast<uint32_t>(masks.writes_elided);
     uint32_t barriers_elided = 0;
     uint32_t wave_reductions_applied = 0;
+    // Issue #573: how many recovered whole-wave reductions had their latch back
+    // edge emitted as the constant false, so the loop runs its body at most
+    // once and the exit carries the header's intrinsic answer.
+    uint32_t wave_reduction_back_edges_elided = 0;
     // Stage F65: the LDS wave fences emitted after a plain group-shared store,
     // counted only when the caller asked for them.
     uint32_t lds_fences_emitted = 0;
@@ -4495,6 +4643,15 @@ Status LiftRdna2ToDxil(
             // wave the destination lane is in, so the host's own lane number is
             // the low five bits.
             src = mod.EmitBin(b, dxil::Bin::And, src, mod.I32(kWave64HalfLanes - 1u));
+            if (hazard_read_mask) ++wave_lane_reads_masked;
+        } else if (hazard_read_mask) {
+            // Issue #644: the RDNA 2 wave-lane read mask rule. The read index is
+            // masked to the guest wave's lane mask before `dx.op.waveReadLaneAt`,
+            // the rule the ISA states for `v_readlane_b32`; the other read sites
+            // already carry the mask. Off by default, so the module is the one
+            // the tree emitted before the gate existed.
+            src = mod.EmitBin(b, dxil::Bin::And, src, mod.I32(guest_lane_mask));
+            ++wave_lane_reads_masked;
         }
         const dxil::V value = read_op(b, inst, v.src[0]);
         const dxil::V own = read_op(b, inst, *v.dst);
@@ -6962,8 +7119,19 @@ Status LiftRdna2ToDxil(
                     // The same field written back.  What the write does to the
                     // modelled value is exact; a mode change that would alter the
                     // rounding of the float operations after it is not carried
-                    // into the DXIL those operations are lowered to (stage F39).
+                    // into the DXIL those operations are lowered to (stage F39),
+                    // and issue #639's switch records that write in the report
+                    // (and refuses it under kReject) where a float operation can
+                    // follow it.
                     const HwRegField field = DecodeHwRegField(*sop->imm);
+                    if (shader_mode_traps && mode_write_touches_float_fields(field)) {
+                        const std::optional<uint32_t> constant =
+                            ConstantOperandValue(inst.machine, sop->src[0]);
+                        if (mode_write_changes_float_fields(field, constant.value_or(0u),
+                                                            constant.has_value())) {
+                            flag_float_mode_write(name, b, inst_index);
+                        }
+                    }
                     hwreg_write(field.id, b,
                                 hwreg_field_write(hwreg_read(field.id, b), field,
                                                   read_op(cur, inst, sop->src[0])));
@@ -9367,8 +9535,13 @@ Status LiftRdna2ToDxil(
                             }
                         }
                     } else if (flat->dst.has_value()) {
-                        record_binding(4u, 11u, kGlobalSlot);  // SRV
-                        const dxil::V h = make_handle(cur, 0, kGlobalSlot, nullptr, nullptr);
+                        // The console's global memory is one raw buffer at
+                        // register 0 of the UAV class, the same resource the
+                        // global stores and atomics write: a load through the
+                        // read-only view would miss a store or atomic the
+                        // same program made (issue #572).
+                        record_binding(7u, 11u, kGlobalSlot);  // UAV
+                        const dxil::V h = make_handle(cur, 1, kGlobalSlot, nullptr, nullptr);
                         const dxil::V at = address();
                         uint32_t count = 1;
                         if (name.find("dwordx2") != std::string_view::npos) count = 2;
@@ -10484,20 +10657,21 @@ Status LiftRdna2ToDxil(
                            name == "ds_bvh_stack_push4_pop1_rtn_b32" ||
                            name == "ds_bvh_stack_push8_pop1_rtn_b32" ||
                            name == "ds_bvh_stack_push8_pop2_rtn_b64") {
-                    // Issue #461: the four LDS BVH stack forms.  The model is
-                    // the one `DsBvhStackStep` states over plain integers and
-                    // `rdna2_isa.h` documents: decode the stack address in the
-                    // layout its generation uses, push the valid DATA1 dwords
-                    // in order, then return the last DATA1 dword when it is
-                    // valid or pop the stack, and write the updated address
-                    // back into the in-out ADDR VGPR.  The two-pop form makes
-                    // a second pop when the next slot holds a valid entry.  A
-                    // slot at or past the declared LDS block answers zero on a
-                    // read and is dropped on a write, the rule `rdna2_isa.h`
-                    // states: an out-of-range address never lands in dword 0.
-                    // The short-stack wrap at the configured size and the
-                    // RDNA4 status fields other than the rolling slot are
-                    // deferred, as `rdna2_isa.h` names them.
+                    // Issue #461: the four LDS BVH stack forms, completed by
+                    // issue #640.  The model is the one `DsBvhStackStep`
+                    // states over plain integers and `rdna2_isa.h` documents:
+                    // decode the stack address in the layout its generation
+                    // uses, wrap the ring at the short-stack size the
+                    // instruction's OFFSET field carries, push the valid DATA1
+                    // dwords in order, then return the last DATA1 dword when it
+                    // is valid or pop the stack, rewrite the RDNA4 status
+                    // fields from the updated state, and write the updated
+                    // address back into the in-out ADDR VGPR.  The two-pop
+                    // form makes a second pop when the next slot holds a valid
+                    // entry.  A slot at or past the declared LDS block answers
+                    // zero on a read and is dropped on a write, the rule
+                    // `rdna2_isa.h` states: an out-of-range address never lands
+                    // in dword 0.
                     if (!ds->addr.has_value() || ds->data.size() < 2u) {
                         record_unsupported(name);
                         for (const auto& [r, sv] : inst.writes) {
@@ -10512,6 +10686,15 @@ Status LiftRdna2ToDxil(
                                                     : 7u;
                         const uint32_t data1_count =
                             (name == "ds_bvh_stack_push8_pop1_rtn_b32" || pop2) ? 8u : 4u;
+                        // The short-stack size the OFFSET field carries:
+                        // OFFSET0[4:0] entries on RDNA4 (zero selects the full
+                        // 32-slot ring), OFFSET1[5:4] on RDNA3 (0 to 3 for 8,
+                        // 16, 32 and 64 dwords).
+                        const uint32_t rdna4_size = static_cast<uint32_t>(ds->offset0) & 0x1Fu;
+                        const uint32_t capacity =
+                            rdna4 ? ((rdna4_size == 0u) ? 32u : rdna4_size)
+                                  : (8u << ((static_cast<uint32_t>(ds->offset1) >> 4u) & 0x3u));
+                        const uint32_t valid_limit = (capacity > 31u) ? 31u : capacity;
                         const dxil::V invalid = mod.I32(kDsBvhInvalidNode);
                         const dxil::V addr = read_op(cur, inst, *ds->addr);
                         const dxil::V data0 = read_vgpr_n(ds->data[0], 0u);
@@ -10549,6 +10732,30 @@ Status LiftRdna2ToDxil(
                                                 mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(2u)),
                                                 mod.I32(0x3FFFu));
                         }
+                        // The ring keeps its index inside [0, capacity).
+                        index = mod.EmitBin(cur, dxil::Bin::URem, index, mod.I32(capacity));
+
+                        dxil::V valid_entries{};
+                        dxil::V entries_to_tlas{};
+                        dxil::V has_overflowed{};
+                        dxil::V blas_to_tlas_pop{};
+                        if (rdna4) {
+                            valid_entries =
+                                mod.EmitBin(cur, dxil::Bin::And, addr, mod.I32(0x1Fu));
+                            entries_to_tlas = mod.EmitBin(
+                                cur, dxil::Bin::And,
+                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(5u)),
+                                mod.I32(0x1Fu));
+                            has_overflowed = mod.EmitBin(
+                                cur, dxil::Bin::And,
+                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(30u)),
+                                mod.I32(1u));
+                            blas_to_tlas_pop = mod.EmitBin(
+                                cur, dxil::Bin::And,
+                                mod.EmitBin(cur, dxil::Bin::LShr, addr, mod.I32(31u)),
+                                mod.I32(1u));
+                        }
+
                         const auto valid_of = [&](const dxil::V& value) -> dxil::V {
                             const dxil::V not_invalid =
                                 mod.EmitCmp(cur, dxil::pred::kNe, value, invalid);
@@ -10564,25 +10771,43 @@ Status LiftRdna2ToDxil(
                                 mod.Bool(false));
                         };
                         const auto advance = [&](const dxil::V& slot) -> dxil::V {
-                            const dxil::V next = mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(1u));
-                            return mod.EmitBin(cur, dxil::Bin::And, next,
-                                               mod.I32(rdna4 ? 0x1Fu : 0x3FFFu));
+                            const dxil::V next =
+                                mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(1u));
+                            const dxil::V wrapped = mod.EmitCmp(
+                                cur, dxil::pred::kUgeI, next, mod.I32(capacity));
+                            return mod.EmitSelect(cur, wrapped, mod.I32(0u), next);
                         };
-                        const auto retreat = [&](dxil::V& slot) -> dxil::V {
-                            if (rdna4) {
-                                slot = mod.EmitBin(cur, dxil::Bin::And,
-                                                   mod.EmitBin(cur, dxil::Bin::Add, slot, mod.I32(0x1Fu)),
-                                                   mod.I32(0x1Fu));
-                                return mod.Bool(true);
-                            }
-                            const dxil::V can =
-                                mod.EmitCmp(cur, dxil::pred::kUgtI, slot, mod.I32(0u));
+                        const auto retreat = [&](dxil::V& slot) {
+                            const dxil::V at_zero =
+                                mod.EmitCmp(cur, dxil::pred::kEq, slot, mod.I32(0u));
                             const dxil::V down =
-                                mod.EmitBin(cur, dxil::Bin::And,
-                                            mod.EmitBin(cur, dxil::Bin::Sub, slot, mod.I32(1u)),
-                                            mod.I32(0x3FFFu));
-                            slot = mod.EmitSelect(cur, can, down, slot);
-                            return can;
+                                mod.EmitBin(cur, dxil::Bin::Sub, slot, mod.I32(1u));
+                            slot = mod.EmitSelect(cur, at_zero, mod.I32(capacity - 1u), down);
+                        };
+                        const auto note_pop_status = [&](const dxil::V& cond) {
+                            if (!rdna4) return;
+                            const dxil::V v_more =
+                                mod.EmitCmp(cur, dxil::pred::kUgtI, valid_entries, mod.I32(0u));
+                            const dxil::V v_down = mod.EmitBin(
+                                cur, dxil::Bin::Sub, valid_entries, mod.I32(1u));
+                            valid_entries = mod.EmitSelect(
+                                cur, cond,
+                                mod.EmitSelect(cur, v_more, v_down, valid_entries),
+                                valid_entries);
+                            const dxil::V t_more =
+                                mod.EmitCmp(cur, dxil::pred::kUgtI, entries_to_tlas, mod.I32(0u));
+                            const dxil::V t_was_one =
+                                mod.EmitCmp(cur, dxil::pred::kEq, entries_to_tlas, mod.I32(1u));
+                            const dxil::V t_down = mod.EmitBin(
+                                cur, dxil::Bin::Sub, entries_to_tlas, mod.I32(1u));
+                            entries_to_tlas = mod.EmitSelect(
+                                cur, cond,
+                                mod.EmitSelect(cur, t_more, t_down, entries_to_tlas),
+                                entries_to_tlas);
+                            blas_to_tlas_pop = mod.EmitSelect(
+                                cur, cond,
+                                mod.EmitSelect(cur, t_was_one, mod.I32(1u), mod.I32(0u)),
+                                blas_to_tlas_pop);
                         };
                         const auto addr_of = [&](const dxil::V& slot) -> dxil::V {
                             return mod.EmitBin(cur, dxil::Bin::Add, base, slot);
@@ -10615,6 +10840,24 @@ Status LiftRdna2ToDxil(
                             const dxil::V valid = valid_of(value);
                             const dxil::V push =
                                 mod.EmitSelect(cur, keep, valid, mod.Bool(false));
+                            if (rdna4) {
+                                // A push on a full ring overwrites the oldest
+                                // entry and sets the sticky overflow bit; a
+                                // push with room adds one valid entry.
+                                const dxil::V full = mod.EmitCmp(
+                                    cur, dxil::pred::kUgeI, valid_entries,
+                                    mod.I32(valid_limit));
+                                const dxil::V plus = mod.EmitBin(
+                                    cur, dxil::Bin::Add, valid_entries, mod.I32(1u));
+                                valid_entries = mod.EmitSelect(
+                                    cur, push,
+                                    mod.EmitSelect(cur, full, valid_entries, plus),
+                                    valid_entries);
+                                const dxil::V overflow_set = mod.EmitSelect(
+                                    cur, full, mod.I32(1u), has_overflowed);
+                                has_overflowed = mod.EmitSelect(
+                                    cur, push, overflow_set, has_overflowed);
+                            }
                             store_if(push, index, value);
                             index = mod.EmitSelect(cur, push, advance(index), index);
                             // An entry equal to the last visited node ends the
@@ -10633,39 +10876,74 @@ Status LiftRdna2ToDxil(
                         const dxil::V do_pop =
                             mod.EmitSelect(cur, last_valid, mod.Bool(false), mod.Bool(true));
                         dxil::V pop_slot = index;
-                        const dxil::V pop_ok = retreat(pop_slot);
+                        retreat(pop_slot);
                         const dxil::V pop_value = lds_load_dw(addr_of(pop_slot));
-                        const dxil::V pop_cond =
-                            mod.EmitSelect(cur, do_pop, pop_ok, mod.Bool(false));
                         const dxil::V returned0 =
-                            mod.EmitSelect(cur, last_valid, last,
-                                           mod.EmitSelect(cur, pop_ok, pop_value, invalid));
+                            mod.EmitSelect(cur, last_valid, last, pop_value);
                         index = mod.EmitSelect(cur, do_pop, pop_slot, index);
-                        store_if(pop_cond, pop_slot, invalid);
+                        note_pop_status(do_pop);
+                        store_if(do_pop, pop_slot, invalid);
 
                         dxil::V returned1 = invalid;
                         if (pop2) {
                             dxil::V candidate = index;
-                            const dxil::V candidate_ok = retreat(candidate);
+                            retreat(candidate);
                             const dxil::V candidate_value = lds_load_dw(addr_of(candidate));
                             const dxil::V candidate_valid = valid_of(candidate_value);
-                            const dxil::V pop2_cond = mod.EmitSelect(
-                                cur, candidate_ok, candidate_valid, mod.Bool(false));
-                            index = mod.EmitSelect(cur, pop2_cond, candidate, index);
+                            index = mod.EmitSelect(cur, candidate_valid, candidate, index);
                             returned1 =
-                                mod.EmitSelect(cur, pop2_cond, candidate_value, invalid);
-                            store_if(pop2_cond, candidate, invalid);
+                                mod.EmitSelect(cur, candidate_valid, candidate_value, invalid);
+                            note_pop_status(candidate_valid);
+                            store_if(candidate_valid, candidate, invalid);
                         }
 
                         dxil::V new_addr{};
                         if (rdna4) {
-                            const dxil::V cleared = mod.EmitBin(
-                                cur, dxil::Bin::And, addr, mod.I32(~(0x1Fu << 10u)));
-                            const dxil::V field = mod.EmitBin(
+                            const dxil::V too_many = mod.EmitCmp(
+                                cur, dxil::pred::kUgtI, entries_to_tlas, valid_entries);
+                            entries_to_tlas = mod.EmitSelect(
+                                cur, too_many, valid_entries, entries_to_tlas);
+                            const dxil::V has_tlas = mod.EmitCmp(
+                                cur, dxil::pred::kNe, entries_to_tlas, mod.I32(0u));
+                            const dxil::V has_tlas_i = mod.EmitSelect(
+                                cur, has_tlas, mod.I32(1u), mod.I32(0u));
+                            // Keep the stack base at ADDR[28:15]; the ring,
+                            // the TLAS countdown, the valid count and the
+                            // three status bits are rewritten.
+                            dxil::V fields = mod.EmitBin(
+                                cur, dxil::Bin::And, addr, mod.I32(0x1FFF8000u));
+                            const dxil::V ring_field = mod.EmitBin(
                                 cur, dxil::Bin::Shl,
                                 mod.EmitBin(cur, dxil::Bin::And, index, mod.I32(0x1Fu)),
                                 mod.I32(10u));
-                            new_addr = mod.EmitBin(cur, dxil::Bin::Or, cleared, field);
+                            fields = mod.EmitBin(cur, dxil::Bin::Or, fields, ring_field);
+                            const dxil::V tlas_field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, entries_to_tlas,
+                                            mod.I32(0x1Fu)),
+                                mod.I32(5u));
+                            fields = mod.EmitBin(cur, dxil::Bin::Or, fields, tlas_field);
+                            fields = mod.EmitBin(
+                                cur, dxil::Bin::Or, fields,
+                                mod.EmitBin(cur, dxil::Bin::And, valid_entries, mod.I32(0x1Fu)));
+                            const dxil::V overflow_field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, has_overflowed, mod.I32(1u)),
+                                mod.I32(30u));
+                            const dxil::V tlas_pop_field = mod.EmitBin(
+                                cur, dxil::Bin::Shl,
+                                mod.EmitBin(cur, dxil::Bin::And, blas_to_tlas_pop,
+                                            mod.I32(1u)),
+                                mod.I32(31u));
+                            const dxil::V flags = mod.EmitBin(
+                                cur, dxil::Bin::Or,
+                                mod.EmitBin(
+                                    cur, dxil::Bin::Or,
+                                    mod.EmitBin(cur, dxil::Bin::Shl, has_tlas_i,
+                                                mod.I32(29u)),
+                                    overflow_field),
+                                tlas_pop_field);
+                            new_addr = mod.EmitBin(cur, dxil::Bin::Or, fields, flags);
                         } else {
                             const dxil::V cleared = mod.EmitBin(
                                 cur, dxil::Bin::And, addr, mod.I32(0xFFFF0000u));
@@ -11108,20 +11386,40 @@ Status LiftRdna2ToDxil(
                     // module; the halt variant still halts the wave it was
                     // issued on, which is the wave end below.
                     if (name == "s_sendmsghalt") {
-                        mod.Terminate(cur, dxil::Term::Ret());
-                        block_ended = true;
+                        if (shader_mode_traps) {
+                            // Issue #639: the halt is a wave end wherever it
+                            // sits, so it leaves the block through the shared
+                            // trap exit and the block's own exit edges go.
+                            mod.Terminate(cur, dxil::Term::Br(ensure_trap_block()));
+                            block_ended = true;
+                            trap_ended[b] = 1u;
+                            if (inst_index + 1u < block.insts.size()) ++mid_block_traps;
+                        } else {
+                            mod.Terminate(cur, dxil::Term::Ret());
+                            block_ended = true;
+                        }
                     }
                 } else if (name == "s_sethalt" || name == "s_setkill" ||
                            name == "s_trap") {
                     // The three ways a program ends a wave before its own end:
                     // halting it, killing it, and trapping it.  DXIL's thread
-                    // end is the only exit a module has, so a form that closes
-                    // its block ends this thread there and the rest of the block
-                    // is not emitted.  One that sits in the middle of a block
-                    // leaves the block whole: ending it would leave the phis of
-                    // the blocks that follow it with an entry for an edge that no
-                    // longer branches, which the validator refuses (stage F39).
-                    if (&inst == &block.insts.back()) {
+                    // end is the only exit a module has, so with issue #639's
+                    // switch off a form that closes its block ends this thread
+                    // there and one in the middle of a block leaves the block
+                    // whole (stage F39).  With the switch on a form in the middle
+                    // of a block ends it too: the block branches to one shared
+                    // trap block that returns, the block's own exit edges are
+                    // gone, and the phi and loop wiring below drop the incoming
+                    // entries that named those edges, so no phi is left with a
+                    // dead edge.  A block that only this trap block reached is
+                    // never laid out because the writer emits only blocks
+                    // reachable from the entry.
+                    if (shader_mode_traps) {
+                        mod.Terminate(cur, dxil::Term::Br(ensure_trap_block()));
+                        block_ended = true;
+                        trap_ended[b] = 1u;
+                        if (inst_index + 1u < block.insts.size()) ++mid_block_traps;
+                    } else if (&inst == &block.insts.back()) {
                         mod.Terminate(cur, dxil::Term::Ret());
                         block_ended = true;
                     }
@@ -11130,12 +11428,19 @@ Status LiftRdna2ToDxil(
                     // The value is recorded in the model so a `s_getreg_b32` of
                     // the same field reads back what the program wrote, but the
                     // float operations after it keep the rounding the DXIL module
-                    // was compiled with (stage F39).
+                    // was compiled with (stage F39).  With issue #639's switch on
+                    // a write that changes either field and can be followed by a
+                    // float operation is recorded in the report and refused under
+                    // kReject instead of staying silent.
                     const uint32_t id = static_cast<uint32_t>(HwReg::kMode);
                     const HwRegField field = name == "s_round_mode"
                                                  ? HwRegField{id, 0u, 4u, false}
                                                  : HwRegField{id, 4u, 4u, false};
                     const uint32_t value = sopp->imm;
+                    if (shader_mode_traps && mode_write_touches_float_fields(field) &&
+                        mode_write_changes_float_fields(field, value, true)) {
+                        flag_float_mode_write(name, b, inst_index);
+                    }
                     hwreg_write(id, b, hwreg_field_write(hwreg_read(id, b), field,
                                                          mod.I32(value)));
                 } else {
@@ -11388,9 +11693,15 @@ Status LiftRdna2ToDxil(
         // carries out.  The body is still lowered: its blocks stay reachable from
         // the header the program wrote, so the module keeps the shape the IR
         // named and no value is left without a block that defines it.
+        // The recovered reduction this block belongs to, header and latch both:
+        // the header emits the intrinsic and the latch must never take its back
+        // edge. Issue #573: the lookup was the header's alone, so at the latch
+        // it found nothing, the back edge stayed live, and the exit phi carried
+        // the intrinsic from the loop's last iteration instead of the answer the
+        // header computed on the value the loop entered with.
         const WaveReduction* reduction =
-            collapse_reductions ? wave_reductions.ReductionOfHeader(b) : nullptr;
-        if (reduction != nullptr && !block_ended &&
+            collapse_reductions ? wave_reductions.ReductionOfBlock(b) : nullptr;
+        if (reduction != nullptr && reduction->header == b && !block_ended &&
             reduction->shape == WaveReductionShape::kWholeWave) {
             const dxil::V carried = get_val(reduction->carried, i32_t);
             const bool bits_form = reduction->kind == WaveReductionKind::kBitAnd ||
@@ -11422,9 +11733,11 @@ Status LiftRdna2ToDxil(
         if (block_ended) {
             // The block ended inside an instruction; its terminator is already
             // written.
-        } else if (reduction != nullptr && reduction->latch == b) {
+        } else if (reduction != nullptr && reduction->latch == b &&
+                   reduction->shape == WaveReductionShape::kWholeWave) {
             // The back edge of a recovered reduction is never taken: the
             // intrinsic already answered what the loop would have accumulated.
+            ++wave_reduction_back_edges_elided;
             mod.Terminate(cur, dxil::Term::CondBr(mod.Bool(false),
                                                  dxil_blocks[block.exit.taken],
                                                  dxil_blocks[block.exit.not_taken]));
@@ -11589,6 +11902,9 @@ Status LiftRdna2ToDxil(
     std::vector<uint32_t> guarded_loop_indices;
     std::vector<size_t> guarded_headers;
     std::map<size_t, dxil::V> loop_counter;
+    // Issue #840: for a loop whose body holds a group barrier the increment is
+    // emitted in the guard block ahead of the body, and this is that value.
+    std::map<size_t, dxil::V> loop_ahead;
     std::map<size_t, std::vector<size_t>> loop_latches;
     // A block whose terminator the guard moved into a continuation: the edge the
     // block used to carry is the continuation's now, so a phi that names the
@@ -11605,16 +11921,68 @@ Status LiftRdna2ToDxil(
     // First the guards, so a header that is also a latch of another loop has
     // already moved its edge when the counters below are wired.
     LiteralCountedLookup literal_counted(ir);
+    auto loop_has_group_barrier = [&](const LoopRegion& loop) {
+        for (size_t b : loop.blocks) {
+            if (b >= ir.blocks.size()) continue;
+            for (const IrInst& inst : ir.blocks[b].insts) {
+                const std::string_view name = inst.machine.name != nullptr
+                                                  ? std::string_view(inst.machine.name)
+                                                  : std::string_view{};
+                if (name == "s_barrier" || name.rfind("ds_gws", 0) == 0) return true;
+            }
+        }
+        return false;
+    };
     for (size_t loop_index = 0; loop_index < control_flow.loops.size(); ++loop_index) {
         const LoopRegion& loop = control_flow.loops[loop_index];
         const size_t header = loop.header;
         if (header >= ir.blocks.size()) continue;
         if (ir.blocks[header].preds.empty()) continue;
+        // Issue #639: a loop carrying a block whose own exit was replaced by a
+        // trap still has a real exit edge (the trap block), so it needs no
+        // guard, and the counter phi below must not name the edges the trap took
+        // away.
+        bool loop_has_trap_exit = false;
+        for (size_t member : loop.blocks) {
+            if (member < trap_ended.size() && trap_ended[member] != 0u) {
+                loop_has_trap_exit = true;
+                break;
+            }
+        }
+        if (loop_has_trap_exit) continue;
         // Issue #527: a loop that counts itself to a literal constant has a
         // finite iteration count the program states, so it keeps its own exit
         // and no stage-scaled guard is put on it.
         if (literal_counted.Qualifies(loop)) {
             ++loop_literal_exempt;
+            continue;
+        }
+        const size_t hb = dxil_blocks[header];
+        if (loop_has_group_barrier(loop) && block_end[header] == hb &&
+            mod.Terminator(hb).has_value()) {
+            // Issue #840: the loop body holds a group barrier, so the bound
+            // goes in front of the body rather than at the back edge: the
+            // header's body and its own terminator move to a continuation
+            // block, and the header keeps its phis and the edges that enter it
+            // as the guard block.  The increment and the exit test are then
+            // emitted before the first instruction of the body, hence before
+            // any group barrier in it.
+            const size_t body = mod.NewBlock();
+            mod.MoveBody(hb, body);
+            loop_counter[header] = mod.EmitPhi(hb, i32_t);
+            loop_ahead[header] = mod.EmitBin(hb, dxil::Bin::Add, loop_counter[header],
+                                             mod.I32(1u));
+            loop_latches[header] = loop.latches;
+            guarded_headers.push_back(header);
+            const size_t abort_block = mod.NewBlock();
+            mod.Terminate(abort_block, dxil::Term::Ret());
+            const dxil::V within = mod.EmitCmp(hb, dxil::pred::kUltI, loop_counter[header],
+                                              mod.I32(loop_counter_cap));
+            mod.Terminate(hb, dxil::Term::CondBr(within, body, abort_block));
+            moved_terminator[hb] = body;
+            block_end[header] = body;
+            guarded_loop_indices.push_back(static_cast<uint32_t>(loop_index));
+            ++loop_guards;
             continue;
         }
         const size_t base = carried_edge_block(block_end[header]);
@@ -11649,9 +12017,9 @@ Status LiftRdna2ToDxil(
             program.code.empty()
                 ? kLiftCacheFnvOffsetBasis
                 : LiftCacheChecksum(program.code.data(), program.code.size());
-        if (report_sink.Record(program_hash, guarded_loop_indices)) {
+        if (report_sink.Record(program_hash, guarded_loop_indices, loop_literal_exempt)) {
             const std::string line =
-                FormatLoopCapReportLine(program_hash, guarded_loop_indices);
+                FormatLoopCapReportLine(program_hash, guarded_loop_indices, loop_literal_exempt);
             std::lock_guard<std::mutex> lock(report_print_mutex);
             std::fprintf(stderr, "[Blackwall][d3d12_xs] %s\n", line.c_str());
         }
@@ -11664,12 +12032,22 @@ Status LiftRdna2ToDxil(
         std::vector<std::pair<dxil::V, size_t>> incoming;
         incoming.reserve(header_ir.preds.size());
         std::map<size_t, dxil::V> increments;
+        const auto ahead = loop_ahead.find(header);
         for (size_t pred : header_ir.preds) {
+            // Issue #639: a predecessor whose block ended on a trap no longer
+            // branches to the header, so the counter phi must not name it.
+            if (pred < trap_ended.size() && trap_ended[pred] != 0u) continue;
             const auto edge = edge_end.find({pred, header});
             const size_t edge_block = carried_edge_block(
                 edge != edge_end.end() ? edge->second : block_end[pred]);
             if (std::find(latches.begin(), latches.end(), pred) == latches.end()) {
                 incoming.emplace_back(mod.I32(0u), edge_block);
+                continue;
+            }
+            if (ahead != loop_ahead.end()) {
+                // The increment was emitted in the guard block ahead of the
+                // body; every back edge carries it.
+                incoming.emplace_back(ahead->second, edge_block);
                 continue;
             }
             auto known = increments.find(edge_block);
@@ -11708,6 +12086,10 @@ Status LiftRdna2ToDxil(
                 inc.reserve(phi.args.size());
                 for (size_t k = 0; k < phi.args.size(); ++k) {
                     const size_t pred = block.preds[k];
+                    // Issue #639: a predecessor whose block ended on a trap no
+                    // longer branches here, so its incoming entry is dropped
+                    // rather than left naming an edge the module does not have.
+                    if (pred < trap_ended.size() && trap_ended[pred] != 0u) continue;
                     const auto edge = edge_end.find({pred, b});
                     // i354: a predecessor whose terminator the loop guard moved
                     // behind its own exit edge reaches this block from the
@@ -12322,6 +12704,18 @@ Status LiftRdna2ToDxil(
     // writer, behind its own default-off switch, so the module it rewrites is
     // the one the optimizer and the validator see.
     if (LoopShapeEnabled()) (void)mod.NormalizeLoopShape();
+    // Issue #644: the RDNA 2 driver hazard gates that rewrite the module. The
+    // pixel discard gate runs on the module the translator built, so one pixel
+    // program exits through one block; the repeated-count fold runs ahead of
+    // the optimizer (which cleans up behind it) and only on an AMD host class.
+    // Neither runs unless its gate bit is set, so every gate off leaves the
+    // module byte for byte what it was.
+    if (hazard_discards && program.stage == HwStage::Ps) {
+        pixel_discard_exits = static_cast<uint32_t>(mod.UnifyPixelDiscardExits());
+    }
+    if (options.optimize && hazard_count_fold) {
+        count_test_edges_folded = static_cast<uint32_t>(mod.FoldRepeatedCountTest());
+    }
     if (options.optimize) (void)mod.Optimize();
     const bool module_int64 = use_int64 && mod.UsesInt64();
     const bool module_doubles = use_doubles && mod.UsesDouble();
@@ -12852,6 +13246,8 @@ Status LiftRdna2ToDxil(
     out_dxbc = dxil::BuildDxbcContainer(container_parts);
     if (report != nullptr) {
         report->unsupported_opcodes = unsupported_opcodes;
+        report->mid_block_traps = mid_block_traps;
+        report->float_mode_writes = float_mode_writes;
         // The spill arena is the UAV at register 1: a module that reached it is a
         // module whose `scratch_*` accesses have somewhere to go only once the
         // runtime binds that register.
@@ -12877,6 +13273,7 @@ Status LiftRdna2ToDxil(
         report->mask_writes_elided = mask_writes_elided;
         report->barriers_elided = barriers_elided;
         report->wave_reductions = wave_reductions_applied;
+        report->wave_reduction_back_edges_elided = wave_reduction_back_edges_elided;
         // Stage F65: the fences the Intel Arc path asked for.
         report->lds_fences_emitted = lds_fences_emitted;
         // Issue #403: the early-depth declaration and the buffer-load
@@ -12893,6 +13290,10 @@ Status LiftRdna2ToDxil(
         report->loop_literal_exempt = loop_literal_exempt;
         // Issue #531: the computed view indices the lift clamped.
         report->view_index_clamps = view_index_clamps;
+        // Issue #644: what the RDNA 2 driver hazard gates did to this module.
+        report->pixel_discard_exits = pixel_discard_exits;
+        report->count_test_edges_folded = count_test_edges_folded;
+        report->wave_lane_reads_masked = wave_lane_reads_masked;
         // Stage F26: the export a library container carries.
         report->is_dxr_library = is_library;
         if (is_library) {
@@ -13079,6 +13480,9 @@ uint64_t LiftOptionsDigest(
     // choices, so a module lifted under one device class is never served for
     // another.
     h = Fold(h, options.host_device_class_tag);
+    // Issue #644: the RDNA 2 driver hazard gates change what a lift emits, so
+    // a changed gate set is a different entry and never answers for this one.
+    h = Fold(h, options.hazard_gates);
     // Issue #211: the fences change what a lift emits, so they are part of
     // what the option digest signs.
     h = Fold(h, options.lds_wave_fences ? 1u : 0u);
@@ -13088,6 +13492,10 @@ uint64_t LiftOptionsDigest(
     h = Fold(h, LoopCounterCap(program.stage));
     h = Fold(h, LoopReportEnabled() ? 1u : 0u);
     h = Fold(h, LoopShapeEnabled() ? 1u : 0u);
+    // Issue #639: the mode-register rule and the mid-block trap lowering change
+    // what a lift emits and what it refuses, so a run with the switch flipped
+    // never reuses an entry made under the other state.
+    h = Fold(h, ShaderModeTrapsEnabled() ? 1u : 0u);
     // Issue #531: the probed host view-heap limit decides the null slot a
     // computed view index is clamped to, so a run under another limit never
     // reuses an entry made under this one.

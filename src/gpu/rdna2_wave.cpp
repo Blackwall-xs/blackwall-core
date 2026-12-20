@@ -33,6 +33,21 @@ bool WritesExec(const IrInst& inst) {
     return false;
 }
 
+// Whether a register is a general scalar register that can hold a copy of a
+// mask. VCC (106/107) holds a compare's outcome, M0 (124) a memory offset, 125
+// is the null operand and EXEC (126/127) is the mask itself: none of them is a
+// copy of EXEC. Issue #573: an instruction that reads EXEC and writes VCC (every
+// v_cmp) used to record its VCC result as a saved copy of the mask, so a later
+// read of VCC, like the source of an s_and_saveexec_b32, was answered with the
+// whole-wave mask instead of the compare's own term and the divergence
+// predicate was proved away.
+bool IsMaskCopyDestination(const Reg& reg) {
+    if (reg.kind != Reg::Kind::S) return false;
+    if (reg.index >= kRegM0) return false;
+    if (reg.index == kOperandVcc || reg.index == kOperandVcc + 1u) return false;
+    return true;
+}
+
 bool ReadsExec(const IrInst& inst) {
     for (const auto& [reg, value] : inst.reads) {
         (void)value;
@@ -249,8 +264,13 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
         // The inline constants 193 to 208 are -1 to -16, so 193 is the all-ones
         // word a whole-wave section enables the mask with.
         if (op.kind == Operand::Kind::Const && op.code == 193u) return BddTable::kTrue;
-        if (op.kind == Operand::Kind::Scalar) {
-            const Value value = ReadValueOf(inst, Reg::S(op.code));
+        // VCC holds a compare's outcome whether a form spells it as the scalar
+        // register or as the special operand (code 251, which the IR maps to
+        // the same VCC registers), so both name one term of that outcome.
+        const bool vcc_const = op.kind == Operand::Kind::Const && op.code == 251u;
+        if (op.kind == Operand::Kind::Scalar || vcc_const) {
+            const uint8_t code = vcc_const ? kOperandVcc : op.code;
+            const Value value = ReadValueOf(inst, Reg::S(code));
             if (value != kNoValue) {
                 const auto it = saved.find(value);
                 if (it != saved.end()) return it->second;
@@ -387,7 +407,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                     // function is the one the form found.
                     if (SavesExec(name)) {
                         for (const auto& [reg, value] : inst.writes) {
-                            if (IsExec(reg)) continue;
+                            if (!IsMaskCopyDestination(reg)) continue;
                             saved[value] = mask;
                         }
                     }
@@ -399,7 +419,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                 // is what a restore puts back.
                 if (SavesExec(name)) {
                     for (const auto& [reg, value] : inst.writes) {
-                        if (IsExec(reg)) continue;
+                        if (!IsMaskCopyDestination(reg)) continue;
                         saved[value] = mask;
                     }
                     continue;
@@ -408,7 +428,7 @@ Status StructuriseMasks(const IrProgram& program, const ControlFlow& control_flo
                 // the mask it read: `s_mov_b64 sdst, exec` is the same statement.
                 if (ReadsExec(inst)) {
                     for (const auto& [reg, value] : inst.writes) {
-                        if (IsExec(reg)) continue;
+                        if (!IsMaskCopyDestination(reg)) continue;
                         saved[value] = mask;
                     }
                 }

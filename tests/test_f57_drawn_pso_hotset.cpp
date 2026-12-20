@@ -146,12 +146,62 @@ int main() {
         HotsetEntry entry;
         SX_REQUIRE(HotsetLineFromText(HotsetLine(HotsetEntry{0xDEADBEEF, false}), entry));
         SX_REQUIRE(entry.hash == 0xDEADBEEF && !entry.dropped_once);
+        SX_REQUIRE(entry.manifest_key == 0u);
         SX_REQUIRE(HotsetLineFromText(HotsetLine(HotsetEntry{0xDEADBEEF, true}), entry));
         SX_REQUIRE(entry.hash == 0xDEADBEEF && entry.dropped_once);
         SX_REQUIRE(!HotsetLineFromText("0", entry));
         SX_REQUIRE(!HotsetLineFromText(std::string(16, '0'), entry));  // zero is not a state
         SX_REQUIRE(!HotsetLineFromText("0123456789abcdeg", entry));    // not hex
         SX_REQUIRE(!HotsetLineFromText("0123456789abcdef extra", entry));
+    }
+
+    // Issue #852: the manifest pipeline key is an additive column behind the
+    // hash; a single-hash line answers it as zero, the column round-trips with
+    // and without the dropped mark, and a malformed column is refused.
+    {
+        SX_REQUIRE(HotsetLine(HotsetEntry{0xDEADBEEF, false, 0x1234567890ABCDEFull}) ==
+                   "00000000deadbeef manifest 1234567890abcdef");
+        SX_REQUIRE(HotsetLine(HotsetEntry{0xDEADBEEF, true, 0x1234567890ABCDEFull}) ==
+                   "00000000deadbeef dropped manifest 1234567890abcdef");
+        HotsetEntry entry;
+        SX_REQUIRE(HotsetLineFromText(
+            HotsetLine(HotsetEntry{0xDEADBEEF, true, 0x1234567890ABCDEFull}), entry));
+        SX_REQUIRE(entry.hash == 0xDEADBEEF && entry.dropped_once);
+        SX_REQUIRE(entry.manifest_key == 0x1234567890ABCDEFull);
+        // Either order of the two optional fields parses.
+        SX_REQUIRE(HotsetLineFromText(
+            "00000000deadbeef manifest 0000000000009999 dropped", entry));
+        SX_REQUIRE(entry.hash == 0xDEADBEEF && entry.dropped_once);
+        SX_REQUIRE(entry.manifest_key == 0x9999ull);
+        SX_REQUIRE(!HotsetLineFromText("00000000deadbeef manifest 0000000000000000", entry));
+        SX_REQUIRE(!HotsetLineFromText("00000000deadbeef manifest", entry));
+        SX_REQUIRE(!HotsetLineFromText("00000000deadbeef manifest 0000000000009999 manifest 1",
+                                       entry));
+        SX_REQUIRE(!HotsetLineFromText("00000000deadbeef dropped dropped", entry));
+        SX_REQUIRE(!HotsetLineFromText("00000000deadbeef manifest 0000000000009999 extra",
+                                       entry));
+
+        const std::string directory = TemporaryDirectory();
+        const std::string path = (std::filesystem::path(directory) /
+                                  std::string(kDrawnPipelinesFileName)).string();
+        DrawnPsoHotset writer;
+        writer.RecordDrawn(0x1111ull, 0x9999ull);
+        writer.RecordDrawn(0x2222ull);
+        // A hash recorded first without a key and then with one keeps the key.
+        writer.RecordDrawn(0x3333ull);
+        writer.RecordDrawn(0x3333ull, 0x7777ull);
+        SX_REQUIRE(writer.DrainIntoHotset().size() == 3);
+        SX_REQUIRE(writer.ManifestKey(0x1111ull) == 0x9999ull);
+        SX_REQUIRE(writer.ManifestKey(0x2222ull) == 0u);
+        SX_REQUIRE(writer.ManifestKey(0x3333ull) == 0x7777ull);
+        SX_REQUIRE(writer.Save(path));
+        DrawnPsoHotset reader;
+        SX_REQUIRE(reader.Load(path));
+        SX_REQUIRE(reader.IsHot(0x1111ull) && reader.IsHot(0x2222ull) && reader.IsHot(0x3333ull));
+        SX_REQUIRE(reader.ManifestKey(0x1111ull) == 0x9999ull);
+        SX_REQUIRE(reader.ManifestKey(0x2222ull) == 0u);
+        SX_REQUIRE(reader.ManifestKey(0x3333ull) == 0x7777ull);
+        SX_REQUIRE(reader.unparsed_lines() == 0);
     }
 
     // The release the flush drives: a graphics state the window did not draw

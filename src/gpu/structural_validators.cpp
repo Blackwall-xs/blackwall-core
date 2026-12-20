@@ -1773,4 +1773,70 @@ StructuralReport ValidatePipelineCacheInputSignatureStructure(const uint8_t* dat
     return report;
 }
 
+// Issue #831: the fixed-function block's structural rules.  The block is a
+// plain little-endian word table; the header names the block, its size, its
+// version and which state groups the words carry.  A block that fails a rule
+// here still reaches the decoder under the default diagnose policy, which
+// applies its own strict header checks and keeps the defaults when they fail.
+StructuralReport ValidatePipelineCacheFixedFunctionStructure(const uint8_t* data,
+                                                              size_t bytes) {
+    StructuralReport report;
+    if (data == nullptr || bytes < kCacheFixedFunctionHeaderBytes ||
+        bytes > kCacheFixedFunctionMaxBytes || (bytes % 4u) != 0u) {
+        report.Add("cache.fx.shape",
+                   "the fixed-function block holds " + std::to_string(bytes) +
+                       " bytes, not a whole number of words between 16 and 1024");
+        return report;
+    }
+    const uint32_t tag = ReadU32(data);
+    const uint32_t declared_size = ReadU32(data + 4u);
+    const uint32_t version = ReadU32(data + 8u);
+    const uint32_t group_mask = ReadU32(data + 12u);
+    if (tag != kCacheFixedFunctionTag) {
+        report.Add("cache.fx.tag",
+                   "the fixed-function header tag word reads " + std::to_string(tag) +
+                       ", not the block's tag");
+    }
+    if (declared_size != bytes) {
+        report.Add("cache.fx.size",
+                   "the fixed-function header size word names " +
+                       std::to_string(declared_size) + " bytes, the block holds " +
+                       std::to_string(bytes));
+    }
+    if (version != kCacheFixedFunctionVersion) {
+        report.Add("cache.fx.version",
+                   "the fixed-function header version word reads " +
+                       std::to_string(version));
+    }
+    if ((group_mask & ~kCacheFixedFunctionGroupMask) != 0u) {
+        report.Add("cache.fx.group_mask",
+                   "the fixed-function group mask " + std::to_string(group_mask) +
+                       " sets a bit outside the six defined groups");
+    }
+    struct GroupSpan {
+        uint32_t bit;
+        const char* name;
+        size_t end;
+    };
+    const GroupSpan groups[] = {
+        {kCacheFixedFunctionGroupRasterizer, "rasterizer", kCacheFixedFunctionDepthStencilOffset},
+        {kCacheFixedFunctionGroupDepthStencil, "depth-stencil",
+         kCacheFixedFunctionBlendOffset},
+        {kCacheFixedFunctionGroupBlend, "blend", kCacheFixedFunctionRenderTargetsOffset},
+        {kCacheFixedFunctionGroupRenderTargets, "render-targets",
+         kCacheFixedFunctionSampleOffset},
+        {kCacheFixedFunctionGroupSample, "sample", kCacheFixedFunctionTopologyOffset},
+        {kCacheFixedFunctionGroupTopology, "topology", kCacheFixedFunctionBytes},
+    };
+    for (const GroupSpan& group : groups) {
+        if ((group_mask & group.bit) != 0u && bytes < group.end) {
+            report.Add("cache.fx.group_bounds",
+                       std::string("the ") + group.name + " group ends at " +
+                           std::to_string(group.end) + ", the block ends at " +
+                           std::to_string(bytes));
+        }
+    }
+    return report;
+}
+
 }  // namespace blackwall::gpu

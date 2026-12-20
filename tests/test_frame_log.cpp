@@ -3,6 +3,8 @@
 
 // Issue #529: the versioned frame log and the offline comparison tool.
 // Issue #568: frame-period statistics, hitch counts and period thresholds.
+// Issue #757: schema v3, the optional per-frame `gpu_us` field, the bounded
+// timestamp pair and the GPU duration reported beside the frame period.
 //
 // What has to hold, all device-free and deterministic:
 //   * the header carries the version; a reader accepts v1 and v2 and refuses
@@ -32,6 +34,7 @@
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/pass_profiler.h"
 #include "blackwall/gpu/present_pacing.h"
 #include "blackwall/runtime/frame_log.h"
 #include "blackwall/runtime/frame_log_session.h"
@@ -56,10 +59,19 @@ std::string g_self_exe;
         }                                                                            \
     } while (0)
 
+using blackwall::BottleneckRule;
+using blackwall::BottleneckRuleHit;
+using blackwall::BottleneckRunSummary;
+using blackwall::BottleneckThreadRole;
+using blackwall::BottleneckVerdict;
 using blackwall::BuildSessionMetadata;
 using blackwall::CompareFrameLogs;
 using blackwall::CompareFrameLogSessionMetadata;
+using blackwall::EvaluateBottleneckVerdict;
+using blackwall::FormatFrameLogBottleneckVerdict;
 using blackwall::FormatFrameLogComparison;
+using blackwall::ParseFrameLogVerdict;
+using blackwall::SummarizeBottleneckRun;
 using blackwall::FormatFrameLogComparisonJson;
 using blackwall::FormatFrameLogSample;
 using blackwall::FormatFrameLogSessionSummary;
@@ -82,6 +94,10 @@ using blackwall::SessionBuildId;
 using blackwall::SessionStartUtc;
 using blackwall::SummarizeFrameLog;
 using blackwall::SummarizeFramePeriods;
+using blackwall::gpu::passes::FrameGpuTicks;
+using blackwall::gpu::passes::FrameGpuTimestampPair;
+using blackwall::gpu::passes::kFrameGpuMaxUs;
+using blackwall::gpu::passes::ResolveFrameGpuUs;
 
 FrameLogSample MakeSample(uint64_t frame, uint64_t cpu_us) {
     FrameLogSample sample{};
@@ -172,17 +188,19 @@ int RunToolCapture(const std::string& exe, const std::vector<std::string>& args,
 #endif
 }
 
-// The writer emits v2; a reader accepts v1 and v2 and refuses any other
+// The writer emits v3; a reader accepts v1, v2 and v3 and refuses any other
 // version.
 void TestHeaderAndVersion() {
-    CHECK(FrameLogHeaderLine() == "blackwall-frame-log v2");
+    CHECK(FrameLogHeaderLine() == "blackwall-frame-log v3");
     std::vector<FrameLogSample> samples;
     std::string error;
     CHECK(ParseFrameLogText("blackwall-frame-log v1\n", &samples, &error));
     CHECK(samples.empty() && error.empty());
     CHECK(ParseFrameLogText("blackwall-frame-log v2\n", &samples, &error));
     CHECK(samples.empty() && error.empty());
-    CHECK(!ParseFrameLogText("blackwall-frame-log v3\n", &samples, &error));
+    CHECK(ParseFrameLogText("blackwall-frame-log v3\n", &samples, &error));
+    CHECK(samples.empty() && error.empty());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v4\n", &samples, &error));
     CHECK(!error.empty());
     CHECK(!ParseFrameLogText("blackwall-frame-log v0\n", &samples, &error));
     CHECK(!error.empty());
@@ -360,7 +378,10 @@ void TestSessionSummaryRecord() {
     std::ifstream in(path, std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(in)),
                            std::istreambuf_iterator<char>());
-    CHECK(text.rfind("blackwall-frame-log v2\n", 0) == 0);
+    CHECK(text.rfind("blackwall-frame-log v3\n", 0) == 0);
+    // No record carried gpu_us: the v3 summary line keeps the v2 shape and no
+    // gpu block is written.
+    CHECK(text.find(" gpu_frames=") == std::string::npos);
     std::vector<FrameLogSample> samples;
     std::string error;
     FrameLogSessionSummary summary;
@@ -1047,6 +1068,173 @@ void TestSessionMetadata() {
     CHECK(CompareFrameLogSessionMetadata(baseline, candidate).empty());
 }
 
+// Issue #757: the schema v3 optional gpu_us field, its session summary block,
+// the refusals and the GPU duration summarized beside the frame period.
+void TestGpuUsRecordAndSummary() {
+    // A v3 record with gpu_us round trips; a record without it keeps the v2
+    // line shape and reads back with the field absent.
+    FrameLogSample sample = MakeSample(3, 9000);
+    sample.gpu_us = 4200;
+    const std::string line = FormatFrameLogSample(sample);
+    CHECK(line == "frame=3 cpu_us=9000 gpu_wait_us=2250 gpu_us=4200 present_mode=software "
+                  "pacing_target_us=16667 flags=none");
+    FrameLogSample plain = MakeSample(4, 9000);
+    const std::string plain_line = FormatFrameLogSample(plain);
+    CHECK(plain_line == "frame=4 cpu_us=9000 gpu_wait_us=2250 present_mode=software "
+                        "pacing_target_us=16667 flags=none");
+    std::vector<FrameLogSample> samples;
+    std::string error;
+    CHECK(ParseFrameLogText("blackwall-frame-log v3\n" + line + "\n" + plain_line + "\n",
+                            &samples, &error));
+    CHECK(error.empty() && samples.size() == 2);
+    CHECK(samples.size() == 2 && samples[0].gpu_us.has_value() && *samples[0].gpu_us == 4200 &&
+          samples[1].frame == 4 && !samples[1].gpu_us.has_value());
+
+    // A v2 log is accepted and treats the field as absent; a v2 or v1 record
+    // that carries gpu_us is refused rather than silently dropped.
+    CHECK(ParseFrameLogText("blackwall-frame-log v2\n" + plain_line + "\n", &samples, &error));
+    CHECK(samples.size() == 1 && !samples[0].gpu_us.has_value());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v2\n" + line + "\n", &samples, &error));
+    CHECK(!error.empty() && samples.empty());
+    CHECK(!ParseFrameLogText("blackwall-frame-log v1\n" + line + "\n", &samples, &error));
+    CHECK(!error.empty() && samples.empty());
+
+    // Malformed values, a repeated key and a non-decimal value are refused.
+    const std::vector<std::string> bad_records = {
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=x present_mode=software pacing_target_us=1 flags=none",
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=-5 present_mode=software pacing_target_us=1 flags=none",
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=99999999999999999999999 present_mode=software "
+        "pacing_target_us=1 flags=none",
+        "frame=0 cpu_us=1 gpu_wait_us=0 gpu_us=1 gpu_us=2 present_mode=software "
+        "pacing_target_us=1 flags=none",
+    };
+    for (const std::string& record : bad_records) {
+        std::string record_error;
+        CHECK(!ParseFrameLogText("blackwall-frame-log v3\n" + record + "\n", &samples,
+                                 &record_error));
+        CHECK(!record_error.empty() && samples.empty());
+    }
+
+    // The GPU summary is its own series beside the frame period: the period
+    // rules over cpu_us + gpu_wait_us do not move when gpu_us changes.
+    std::vector<FrameLogSample> series;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample frame = MakeSample(i, 10000);
+        frame.gpu_wait_us = 6667;  // 16667 us period
+        frame.gpu_us = 2000 + i;   // 2000 .. 2099 us GPU
+        series.push_back(frame);
+    }
+    const FramePeriodStatistics period = SummarizeFramePeriods(series);
+    CHECK(period.frames == 100 && period.mean_us == 16667 && period.p95_us == 16667 &&
+          period.max_us == 16667 && period.hitches == 0);
+    CHECK(period.gpu_frames == 100);
+    CHECK(period.gpu_mean_us == 2049);
+    CHECK(period.gpu_p95_us == 2094);
+    CHECK(period.gpu_max_us == 2099);
+    // A series without gpu_us reports zero GPU frames and zero figures.
+    std::vector<FrameLogSample> no_gpu = series;
+    for (FrameLogSample& frame : no_gpu) frame.gpu_us.reset();
+    const FramePeriodStatistics absent = SummarizeFramePeriods(no_gpu);
+    CHECK(absent.frames == 100 && absent.gpu_frames == 0 && absent.gpu_mean_us == 0 &&
+          absent.gpu_p95_us == 0 && absent.gpu_max_us == 0);
+
+    // The writer's v3 session summary carries the GPU block only when records
+    // carried gpu_us, and the reader checks the block against the records.
+    const std::string path = TempPath("test_frame_log_gpu_summary.txt");
+    std::remove(path.c_str());
+    {
+        blackwall::FrameLogWriter writer(path);
+        CHECK(writer.ok());
+        for (const FrameLogSample& frame : series) writer.Record(frame);
+        writer.Finish();
+    }
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.rfind("blackwall-frame-log v3\n", 0) == 0);
+    CHECK(text.find(" gpu_frames=100 gpu_mean_us=2049 gpu_p95_us=2094 gpu_max_us=2099") !=
+          std::string::npos);
+    FrameLogSessionSummary summary;
+    CHECK(ParseFrameLogText(text, &samples, &summary, &error));
+    CHECK(samples.size() == 100 && summary.present);
+    CHECK(summary.period.gpu_frames == 100 && summary.period.gpu_mean_us == 2049 &&
+          summary.period.gpu_p95_us == 2094 && summary.period.gpu_max_us == 2099);
+    CHECK(FormatFrameLogSessionSummary(summary.period) ==
+          "session frames=100 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+          "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000 "
+          "gpu_frames=100 gpu_mean_us=2049 gpu_p95_us=2094 gpu_max_us=2099");
+    std::remove(path.c_str());
+
+    // Refusals: a GPU block in a v2 summary, a partial group, a zero gpu frame
+    // count and a gpu_frames count that disagrees with the records.
+    const std::string one = FormatFrameLogSample(series[0]);
+    const std::string gpu_block = " gpu_frames=1 gpu_mean_us=2000 gpu_p95_us=2000 gpu_max_us=2000";
+    const std::string gpu_session =
+        "session frames=1 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+        "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000" + gpu_block;
+    const std::string zero_gpu_session =
+        "session frames=1 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+        "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000 "
+        "gpu_frames=0 gpu_mean_us=0 gpu_p95_us=0 gpu_max_us=0";
+    const std::string partial_gpu_session =
+        "session frames=1 period_mean_us=16667 period_p95_us=16667 period_p99_us=16667 "
+        "period_low1_us=16667 period_max_us=16667 hitches=0 hitch_threshold_us=50000 "
+        "gpu_frames=1 gpu_mean_us=2000 gpu_p95_us=2000";
+    const std::vector<std::string> bad_logs = {
+        "blackwall-frame-log v2\n" + one + "\n" + gpu_session + "\n",
+        "blackwall-frame-log v3\n" + one + "\n" + gpu_session + " gpu_max_us=2000\n",
+        "blackwall-frame-log v3\n" + one + "\n" + partial_gpu_session + "\n",
+        "blackwall-frame-log v3\n" + one + "\n" + zero_gpu_session + "\n",
+        "blackwall-frame-log v3\n" + plain_line + "\n" + gpu_session + "\n",
+    };
+    for (const std::string& bad : bad_logs) {
+        std::string bad_error;
+        CHECK(!ParseFrameLogText(bad, &samples, &summary, &bad_error));
+        CHECK(!bad_error.empty() && samples.empty());
+    }
+}
+
+// Issue #757: the tick path of the bounded per-frame timestamp pair, tested
+// with injected ticks and no device.
+void TestFrameGpuTimestampPair() {
+    // Tick pairs become integer microseconds (rounded down).
+    CHECK(ResolveFrameGpuUs(1000, 2000, 1000000).has_value());
+    CHECK(ResolveFrameGpuUs(1000, 2000, 1000000).value() == 1000);
+    CHECK(ResolveFrameGpuUs(0, 15, 10000000).value() == 1);  // 1.5 us floors to 1
+    // Refusals: zero frequency, a non-advancing pair, and a span at or over
+    // the bound; never a negative or clamped duration.
+    CHECK(!ResolveFrameGpuUs(1000, 2000, 0).has_value());
+    CHECK(!ResolveFrameGpuUs(2000, 2000, 1000000).has_value());
+    CHECK(!ResolveFrameGpuUs(2000, 1000, 1000000).has_value());
+    CHECK(!ResolveFrameGpuUs(0, kFrameGpuMaxUs, 1000000).has_value());
+    CHECK(ResolveFrameGpuUs(0, kFrameGpuMaxUs - 1, 1000000).has_value());
+
+    // The bounded pair: one pair of two query slots, one frame in flight.
+    FrameGpuTimestampPair pair;
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    FrameGpuTicks begin{1000, 1000000};
+    CHECK(pair.Begin(begin));
+    CHECK(pair.open() && pair.used_queries() == 2);
+    CHECK(!pair.Begin(begin));  // a second frame cannot start before the first ends
+    const std::optional<uint64_t> us = pair.End(FrameGpuTicks{3500, 1000000});
+    CHECK(us.has_value() && *us == 2500);
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    // An end with no open begin is untimed; the pair stays ready.
+    CHECK(!pair.End(FrameGpuTicks{4000, 1000000}).has_value());
+    CHECK(!pair.Begin(FrameGpuTicks{0, 0}));  // zero frequency refused
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    // A frequency that changes between the two ticks is refused and the slots
+    // are still returned.
+    CHECK(pair.Begin(begin));
+    CHECK(!pair.End(FrameGpuTicks{2000, 2000000}).has_value());
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    // A disjoint pair is refused as untimed and the pair is reusable.
+    CHECK(pair.Begin(begin));
+    CHECK(!pair.End(FrameGpuTicks{500, 1000000}).has_value());
+    CHECK(!pair.open() && pair.used_queries() == 0);
+    CHECK(pair.Begin(begin) && pair.End(FrameGpuTicks{2000, 1000000}).value() == 1000);
+}
+
 // The pacer appends a record per closed frame when the switch is armed.
 void TestPacerEmission() {
     using blackwall::gpu::PacingConfig;
@@ -1063,6 +1251,15 @@ void TestPacerEmission() {
     });
     pacer.SetSpinWait([&now_us](int64_t deadline_us) {
         if (deadline_us > now_us) now_us = deadline_us;
+    });
+    // Issue #757: the injected GPU tick source returns one 1000-tick span per
+    // closed frame at 1 MHz, so each frame's gpu_us is 1000 us.
+    uint64_t gpu_tick = 0;
+    pacer.SetGpuTicks([&gpu_tick](FrameGpuTicks* tick) {
+        gpu_tick += 1000;
+        tick->ticks = gpu_tick;
+        tick->frequency_hz = 1000000;
+        return true;
     });
 
     // The pacer's even schedule holds each target one interval after the last.
@@ -1145,6 +1342,9 @@ void TestPacerEmission() {
         CHECK(samples[5].pacing_target_us == 18400);  // smooth limiter interval
         for (const FrameLogSample& sample : samples) {
             CHECK(sample.present_mode == FramePresentMode::SoftwareTimer);
+            // Issue #757: the record carries the resolved GPU time, separate
+            // from the period (cpu_us + gpu_wait_us) it never changes.
+            CHECK(sample.gpu_us.has_value() && *sample.gpu_us == 1000);
         }
     }
     CHECK(FrameLogSwitchOn("1"));
@@ -1152,6 +1352,30 @@ void TestPacerEmission() {
           !FrameLogSwitchOn("true"));
     // The writer stays open for the life of the process, so the emitted file is
     // left in the build tree rather than deleted under an open handle.
+}
+
+// Issue #757: with BLACKWALL_FRAME_LOG=1 but BLACKWALL_FRAME_LOG_GPU_US off, a
+// tick source installed on the pacer writes no gpu_us. The switch is cached
+// per process, so the check runs in a child process.
+void TestGpuUsSwitchOff() {
+    const std::string path = TempPath("test_frame_log_gpu_switch_off.txt");
+    std::remove(path.c_str());
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG", "1"));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_PATH", path.c_str()));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "0"));
+    const int rc = RunTool(g_self_exe, {"--gpu-switch-off-child", path});
+    CHECK(rc == 0);
+    std::vector<FrameLogSample> samples;
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &error));
+    CHECK(samples.size() == 1 && !samples[0].gpu_us.has_value());
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    CHECK(text.find("gpu_us=") == std::string::npos);
+    CHECK(text.find("gpu_frames=") == std::string::npos);
+    std::remove(path.c_str());
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "1"));
 }
 
 // With the switch off, the pacer closes frames without opening the log. The
@@ -1395,12 +1619,375 @@ void TestToolCli() {
     std::remove(json_path.c_str());
 }
 
+// Issue #645: the pure bottleneck verdict, its nine ordered rules, its
+// insufficient-evidence guard and its optional frame-log record.
+void TestBottleneckVerdict() {
+    std::vector<FrameLogSample> period_bound;
+    for (uint64_t i = 0; i < 120; ++i) {
+        FrameLogSample sample = MakeSample(i, 8000);
+        sample.gpu_wait_us = 26667;  // period 34667 us, over the 20 ms line
+        period_bound.push_back(sample);
+    }
+    const BottleneckVerdict base =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(period_bound));
+    CHECK(base.present && !base.insufficient_evidence && base.has_rule);
+    CHECK(base.rule == BottleneckRule::PeriodBound);
+    CHECK(base.thread_name == "runner-pacing");
+    CHECK(base.thread_role == BottleneckThreadRole::RunnerThread);
+    CHECK(base.rules.size() == 1);
+    CHECK(base.rules.size() == 1 && base.rules[0].rule == BottleneckRule::PeriodBound);
+    CHECK(base.rules.size() == 1 &&
+          base.rules[0].evidence.find("p95_period_us=34667") != std::string::npos);
+    CHECK(base.frames == 120 && base.min_frames == 60);
+    CHECK(base.p95_period_us == 34667 && base.max_period_us == 34667);
+    CHECK(base.slow_frames == 120);
+    CHECK(base.has_attributed_frame && base.attributed_frame == 0);
+    CHECK(base.attributed_period_us == 34667);
+    CHECK(base.attributed_role == BottleneckThreadRole::RunnerThread);
+    CHECK(base.compile_count == 0 && !base.compile_burst);
+
+    // A compile spike in the same slow window fires compile-burst ahead of
+    // period-bound per the documented order, and both carry their evidence.
+    BottleneckRunSummary compiled = SummarizeBottleneckRun(period_bound);
+    compiled.frame_compiles.assign(compiled.frame_period_us.size(), 0);
+    compiled.frame_compiles[5] = 1;
+    compiled.frame_compiles[6] = 1;
+    const BottleneckVerdict burst = EvaluateBottleneckVerdict(compiled);
+    CHECK(burst.has_rule && burst.rule == BottleneckRule::CompileBurst);
+    CHECK(burst.compile_count == 2 && burst.compile_burst);
+    CHECK(burst.thread_name == "runner-compile");
+    CHECK(burst.thread_role == BottleneckThreadRole::RunnerThread);
+    CHECK(burst.rules.size() == 2);
+    CHECK(burst.rules.size() == 2 && burst.rules[0].rule == BottleneckRule::CompileBurst &&
+          burst.rules[1].rule == BottleneckRule::PeriodBound);
+    CHECK(burst.rules.size() == 2 &&
+          burst.rules[0].evidence.find("compiles_in_slow_frames=2") != std::string::npos);
+    // One compile below the burst threshold does not fire.
+    compiled.frame_compiles[6] = 0;
+    const BottleneckVerdict one_compile = EvaluateBottleneckVerdict(compiled);
+    CHECK(!one_compile.compile_burst);
+    CHECK(one_compile.rule == BottleneckRule::PeriodBound);
+
+    // Below the minimum window the verdict is insufficient evidence and never
+    // guesses; the boundary itself evaluates.
+    std::vector<FrameLogSample> short_series(period_bound.begin(), period_bound.begin() + 59);
+    const BottleneckVerdict insufficient =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(short_series));
+    CHECK(insufficient.present && insufficient.insufficient_evidence);
+    CHECK(!insufficient.has_rule && insufficient.rules.empty());
+    CHECK(insufficient.thread_name == "none" &&
+          insufficient.thread_role == BottleneckThreadRole::Unknown);
+    CHECK(!insufficient.has_attributed_frame);
+    const BottleneckVerdict empty = EvaluateBottleneckVerdict(BottleneckRunSummary{});
+    CHECK(empty.present && empty.insufficient_evidence && empty.frames == 0);
+    CHECK(empty.rules.empty() && !empty.has_attributed_frame);
+    std::vector<FrameLogSample> minimum(period_bound.begin(), period_bound.begin() + 60);
+    const BottleneckVerdict at_minimum =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(minimum));
+    CHECK(!at_minimum.insufficient_evidence && at_minimum.has_rule);
+
+    // Steady 60 Hz paced frames are within budget: no rule fires.
+    std::vector<FrameLogSample> steady;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample sample = MakeSample(i, 8000);
+        sample.gpu_wait_us = 8667;
+        steady.push_back(sample);
+    }
+    const BottleneckVerdict quiet = EvaluateBottleneckVerdict(SummarizeBottleneckRun(steady));
+    CHECK(!quiet.insufficient_evidence && !quiet.has_rule && quiet.rules.empty());
+    CHECK(quiet.thread_name == "none" && quiet.thread_role == BottleneckThreadRole::Unknown);
+    CHECK(quiet.has_attributed_frame && quiet.attributed_period_us == 16667);
+
+    // Each remaining rule fires on its own input.
+    BottleneckRunSummary timeout_run = SummarizeBottleneckRun(steady);
+    timeout_run.timeout_frames = 1;
+    const BottleneckVerdict timeout = EvaluateBottleneckVerdict(timeout_run);
+    CHECK(timeout.rule == BottleneckRule::PresentTimeout);
+    CHECK(timeout.thread_name == "runner-present");
+    CHECK(timeout.rules.size() == 1 &&
+          timeout.rules[0].evidence.find("timeout_frames=1") != std::string::npos);
+    BottleneckRunSummary dropped_run = SummarizeBottleneckRun(steady);
+    dropped_run.dropped_frames = 1;
+    const BottleneckVerdict dropped = EvaluateBottleneckVerdict(dropped_run);
+    CHECK(dropped.rule == BottleneckRule::PresentDropped);
+    CHECK(dropped.thread_role == BottleneckThreadRole::RunnerThread);
+    const uint64_t total = 16667 * 100;
+    BottleneckRunSummary runner_wait = SummarizeBottleneckRun(steady);
+    runner_wait.has_wait_evidence = true;
+    runner_wait.runner_wait_us = total;
+    const BottleneckVerdict wait = EvaluateBottleneckVerdict(runner_wait);
+    CHECK(wait.rule == BottleneckRule::RunnerWait);
+    CHECK(wait.thread_name == "runner-wait");
+    BottleneckRunSummary title_wait = SummarizeBottleneckRun(steady);
+    title_wait.has_wait_evidence = true;
+    title_wait.title_wait_us = total;
+    const BottleneckVerdict wait_title = EvaluateBottleneckVerdict(title_wait);
+    CHECK(wait_title.rule == BottleneckRule::TitleWait);
+    CHECK(wait_title.thread_name == "title-main");
+    CHECK(wait_title.thread_role == BottleneckThreadRole::TitleThread);
+
+    std::vector<FrameLogSample> cpu_bound;
+    for (uint64_t i = 0; i < 100; ++i) {
+        FrameLogSample sample = MakeSample(i, 20000);
+        sample.gpu_wait_us = 1000;
+        cpu_bound.push_back(sample);
+    }
+    const BottleneckVerdict cpu = EvaluateBottleneckVerdict(SummarizeBottleneckRun(cpu_bound));
+    CHECK(cpu.rule == BottleneckRule::TitleCpuBound);
+    CHECK(cpu.thread_name == "title-main");
+    CHECK(cpu.thread_role == BottleneckThreadRole::TitleThread);
+    CHECK(cpu.rules.size() == 1 &&
+          cpu.rules[0].evidence.find("p95_cpu_us=20000") != std::string::npos);
+
+    // Regression (issue #645 review): a 120-frame log with p95 period 25000 us
+    // (40 fps) and the title CPU share as the larger half at or under 16667 us
+    // must still fire a rule, and a writer-produced log of that series must
+    // record period-bound instead of rule=none.
+    std::vector<FrameLogSample> title_half_slow;
+    for (uint64_t i = 0; i < 120; ++i) {
+        FrameLogSample sample = MakeSample(i, 14000);
+        sample.gpu_wait_us = 11000;  // period 25000 us, title CPU the larger half
+        title_half_slow.push_back(sample);
+    }
+    const BottleneckVerdict title_half =
+        EvaluateBottleneckVerdict(SummarizeBottleneckRun(title_half_slow));
+    CHECK(title_half.present && !title_half.insufficient_evidence && title_half.has_rule);
+    CHECK(title_half.frames == 120 && title_half.p95_period_us == 25000);
+    CHECK(title_half.max_period_us == 25000 && title_half.slow_frames == 120);
+    CHECK(title_half.rule == BottleneckRule::PeriodBound);
+    CHECK(title_half.thread_name == "runner-pacing");
+    CHECK(title_half.thread_role == BottleneckThreadRole::RunnerThread);
+    CHECK(title_half.rules.size() == 1 && title_half.rules[0].rule == BottleneckRule::PeriodBound);
+    CHECK(title_half.rules.size() == 1 &&
+          title_half.rules[0].evidence.find("p95_period_us=25000") != std::string::npos);
+    CHECK(title_half.attributed_period_us == 25000 && title_half.attributed_frame == 0);
+    CHECK(title_half.attributed_role == BottleneckThreadRole::TitleThread);
+    const std::string title_half_line = FormatFrameLogBottleneckVerdict(title_half);
+    CHECK(title_half_line.rfind("verdict insufficient=0 rule=period-bound thread=runner-pacing ", 0) ==
+          0);
+    const std::string title_half_writer_path = TempPath("test_frame_log_title_half_slow.txt");
+    std::remove(title_half_writer_path.c_str());
+    {
+        blackwall::FrameLogWriter writer(title_half_writer_path);
+        CHECK(writer.ok());
+        for (const FrameLogSample& sample : title_half_slow) writer.Record(sample);
+        writer.Finish();
+        CHECK(writer.ok());
+    }
+    std::ifstream title_half_in(title_half_writer_path, std::ios::binary);
+    const std::string title_half_written((std::istreambuf_iterator<char>(title_half_in)),
+                                         std::istreambuf_iterator<char>());
+    std::vector<FrameLogSample> title_half_samples;
+    BottleneckVerdict title_half_log_verdict;
+    std::string title_half_error;
+    CHECK(ParseFrameLogText(title_half_written, &title_half_samples, &title_half_log_verdict,
+                            &title_half_error));
+    CHECK(title_half_samples.size() == 120 && title_half_log_verdict.present);
+    CHECK(title_half_log_verdict.rule == BottleneckRule::PeriodBound);
+    CHECK(title_half_log_verdict.p95_period_us == 25000 && title_half_log_verdict.has_rule);
+    std::remove(title_half_writer_path.c_str());
+
+    BottleneckRunSummary draws = SummarizeBottleneckRun(steady);
+    draws.has_draw_count = true;
+    draws.draw_calls = 100 * 499;
+    CHECK(!EvaluateBottleneckVerdict(draws).has_rule);
+    draws.draw_calls = 100 * 500;
+    const BottleneckVerdict draw = EvaluateBottleneckVerdict(draws);
+    CHECK(draw.rule == BottleneckRule::DrawBound);
+    CHECK(draw.thread_name == "title-render");
+    CHECK(draw.thread_role == BottleneckThreadRole::TitleThread);
+
+    std::vector<FrameLogSample> slow_frame = steady;
+    slow_frame[50].cpu_us = 50000;
+    slow_frame[50].gpu_wait_us = 40000;  // one 90000 us isolated spike
+    const BottleneckVerdict slow = EvaluateBottleneckVerdict(SummarizeBottleneckRun(slow_frame));
+    CHECK(slow.rule == BottleneckRule::SlowFrame);
+    CHECK(slow.p95_period_us <= 20000 && slow.max_period_us == 90000);
+    CHECK(slow.has_attributed_frame && slow.attributed_frame == 50);
+    CHECK(slow.attributed_period_us == 90000);
+    CHECK(slow.attributed_role == BottleneckThreadRole::TitleThread);
+    CHECK(slow.thread_name == "title-main");
+    CHECK(slow.rules.size() == 1 &&
+          slow.rules[0].evidence.find("frame=50") != std::string::npos);
+
+    // Rule order: the first eight rules fire together in documented order.
+    BottleneckRunSummary all{};
+    all.frame_period_us.assign(120, 34667);
+    all.frame_cpu_us.assign(120, 17000);
+    all.frame_compiles.assign(120, 0);
+    all.frame_compiles[0] = 2;
+    all.timeout_frames = 2;
+    all.dropped_frames = 2;
+    all.has_wait_evidence = true;
+    all.runner_wait_us = 1200000;
+    all.title_wait_us = 1200000;
+    all.has_draw_count = true;
+    all.draw_calls = 120 * 500;
+    const BottleneckVerdict ordered = EvaluateBottleneckVerdict(all);
+    CHECK(ordered.rules.size() == 8);
+    if (ordered.rules.size() == 8) {
+        CHECK(ordered.rules[0].rule == BottleneckRule::CompileBurst);
+        CHECK(ordered.rules[1].rule == BottleneckRule::PresentTimeout);
+        CHECK(ordered.rules[2].rule == BottleneckRule::PresentDropped);
+        CHECK(ordered.rules[3].rule == BottleneckRule::RunnerWait);
+        CHECK(ordered.rules[4].rule == BottleneckRule::TitleWait);
+        CHECK(ordered.rules[5].rule == BottleneckRule::PeriodBound);
+        CHECK(ordered.rules[6].rule == BottleneckRule::TitleCpuBound);
+        CHECK(ordered.rules[7].rule == BottleneckRule::DrawBound);
+    }
+    CHECK(ordered.rule == BottleneckRule::CompileBurst);
+    CHECK(ordered.thread_name == "runner-compile");
+
+    // Format and parse round trip, including the fired-rule evidence.
+    const std::string base_line = FormatFrameLogBottleneckVerdict(base);
+    CHECK(base_line.rfind("verdict insufficient=0 rule=period-bound thread=runner-pacing ", 0) == 0);
+    CHECK(base_line.find("rules=period-bound[") != std::string::npos);
+    BottleneckVerdict parsed{};
+    std::string error;
+    CHECK(ParseFrameLogVerdict(base_line, &parsed, &error));
+    CHECK(error.empty() && parsed.present && parsed.has_rule);
+    CHECK(parsed.rule == BottleneckRule::PeriodBound);
+    CHECK(parsed.thread_name == "runner-pacing");
+    CHECK(parsed.rules.size() == 1 && parsed.rules[0].evidence == base.rules[0].evidence);
+    CHECK(parsed.frames == 120 && parsed.p95_period_us == 34667);
+    CHECK(parsed.has_attributed_frame && parsed.attributed_frame == 0);
+    const std::string burst_line = FormatFrameLogBottleneckVerdict(burst);
+    CHECK(ParseFrameLogVerdict(burst_line, &parsed, &error));
+    CHECK(parsed.rule == BottleneckRule::CompileBurst && parsed.rules.size() == 2);
+    CHECK(parsed.compile_count == 2 && parsed.compile_burst);
+    const std::string insufficient_line = FormatFrameLogBottleneckVerdict(insufficient);
+    CHECK(ParseFrameLogVerdict(insufficient_line, &parsed, &error));
+    CHECK(parsed.insufficient_evidence && !parsed.has_rule && parsed.rules.empty());
+    CHECK(parsed.thread_role == BottleneckThreadRole::Unknown);
+
+    // A log with a verdict record parses it; an old log without the line parses
+    // as before with `present == false` and the same frames and summary.
+    const std::string old_log =
+        LogText(period_bound) + FormatFrameLogSessionSummary(SummarizeFramePeriods(period_bound)) +
+        "\n";
+    std::vector<FrameLogSample> samples;
+    FrameLogSessionSummary summary;
+    blackwall::FrameLogSessionMetadata metadata;
+    BottleneckVerdict log_verdict;
+    CHECK(ParseFrameLogText(old_log, &samples, &summary, &metadata, &log_verdict, &error));
+    CHECK(samples.size() == 120 && summary.present && !log_verdict.present);
+    CHECK(ParseFrameLogText(old_log, &samples, &log_verdict, &error));
+    CHECK(samples.size() == 120 && !log_verdict.present);
+    const std::string new_log =
+        LogText(period_bound) + base_line + "\n" +
+        FormatFrameLogSessionSummary(SummarizeFramePeriods(period_bound)) + "\n";
+    CHECK(ParseFrameLogText(new_log, &samples, &summary, &metadata, &log_verdict, &error));
+    CHECK(samples.size() == 120 && summary.present && log_verdict.present);
+    CHECK(log_verdict.rule == BottleneckRule::PeriodBound);
+
+    // The writer emits the verdict line before the session summary.
+    const std::string writer_path = TempPath("test_frame_log_verdict_writer.txt");
+    std::remove(writer_path.c_str());
+    {
+        blackwall::FrameLogWriter writer(writer_path);
+        CHECK(writer.ok());
+        for (const FrameLogSample& sample : period_bound) writer.Record(sample);
+        writer.Finish();
+        CHECK(writer.ok());
+    }
+    std::ifstream in(writer_path, std::ios::binary);
+    const std::string written((std::istreambuf_iterator<char>(in)),
+                              std::istreambuf_iterator<char>());
+    const size_t verdict_pos = written.find("verdict ");
+    const size_t session_pos = written.find("session ");
+    CHECK(verdict_pos != std::string::npos && session_pos != std::string::npos);
+    CHECK(verdict_pos < session_pos);
+    CHECK(ParseFrameLogText(written, &samples, &summary, &metadata, &log_verdict, &error));
+    CHECK(samples.size() == 120 && summary.present && log_verdict.present);
+    CHECK(log_verdict.rule == BottleneckRule::PeriodBound);
+    std::remove(writer_path.c_str());
+
+    // Malformed verdict records and misplaced lines are refused.
+    const std::vector<std::string> bad_lines = {
+        "verdict",
+        base_line + " extra=1",
+        "verdict insufficient=0 rule=period-bound thread=runner-pacing role=runner frames=1",
+        FormatFrameLogBottleneckVerdict(base) + " frames=1",
+        "verdict insufficient=0 rule=made-up thread=runner-pacing role=runner frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown rules=none",
+        "verdict insufficient=1 rule=period-bound thread=none role=unknown frames=0 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown rules=none",
+        "verdict insufficient=0 rule=period-bound thread=none role=unknown frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown rules=none",
+        "verdict insufficient=0 rule=none thread=none role=unknown frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown "
+        "rules=period-bound[x=1]",
+        "verdict insufficient=0 rule=period-bound thread=none role=sideways frames=1 "
+        "min_frames=60 p95_period_us=0 max_period_us=0 slow_frames=0 compiles=0 "
+        "compile_burst=0 attr_frame=none attr_period_us=0 attr_role=unknown "
+        "rules=period-bound[x=1]",
+    };
+    for (const std::string& bad : bad_lines) {
+        std::string bad_error;
+        BottleneckVerdict rejected{};
+        CHECK(!ParseFrameLogVerdict(bad, &rejected, &bad_error));
+        CHECK(!bad_error.empty());
+    }
+    const std::string one = FormatFrameLogSample(period_bound[0]);
+    const std::string session_line = FormatFrameLogSessionSummary(SummarizeFramePeriods(period_bound));
+    const std::vector<std::string> bad_logs = {
+        "blackwall-frame-log v1\n" + one + "\n" + base_line + "\n",
+        "blackwall-frame-log v2\n" + one + "\n" + base_line + "\n" + base_line + "\n",
+        "blackwall-frame-log v2\n" + one + "\n" + session_line + "\n" + base_line + "\n",
+        "blackwall-frame-log v2\n" + one + "\n" + base_line + "\n" + one + "\n",
+    };
+    for (const std::string& bad : bad_logs) {
+        std::string bad_error;
+        samples.assign(1, period_bound[0]);
+        log_verdict = base;
+        CHECK(!ParseFrameLogText(bad, &samples, &log_verdict, &bad_error));
+        CHECK(!bad_error.empty() && samples.empty() && !log_verdict.present);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     // Child mode for the switch-off check: the parent cleared the switch in
     // the environment it handed over, so closing frames here must not open the
     // log or create the file.
+    if (argc >= 3 && std::strcmp(argv[1], "--gpu-switch-off-child") == 0) {
+        // Issue #757: BLACKWALL_FRAME_LOG=1 with BLACKWALL_FRAME_LOG_GPU_US=0
+        // and a tick source installed: the log is written and the record
+        // carries no gpu_us because the switch is off.
+        using blackwall::gpu::PacingConfig;
+        using blackwall::gpu::PacingMode;
+        using blackwall::gpu::PresentPacer;
+        int64_t now_us = 0;
+        PresentPacer pacer;
+        pacer.SetClock([&now_us] { return now_us; });
+        pacer.SetTimerWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetSpinWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        uint64_t gpu_tick = 0;
+        pacer.SetGpuTicks([&gpu_tick](FrameGpuTicks* tick) {
+            gpu_tick += 1000;
+            tick->ticks = gpu_tick;
+            tick->frequency_hz = 1000000;
+            return true;
+        });
+        PacingConfig config{};
+        config.interval_us = 16667;
+        config.mode = PacingMode::Even;
+        pacer.Configure(config);
+        pacer.BeginFrame();
+        now_us += 500;
+        pacer.EndFrame(true);
+        if (blackwall::FrameLogWriter::FromEnvironment() == nullptr) return 1;
+        return 0;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--unarmed-child") == 0) {
 
         using blackwall::gpu::PacingConfig;
@@ -1436,6 +2023,7 @@ int main(int argc, char** argv) {
     const std::string emitted = TempPath("test_frame_log_emitted.txt");
     CHECK(SetEnv("BLACKWALL_FRAME_LOG", "1"));
     CHECK(SetEnv("BLACKWALL_FRAME_LOG_PATH", emitted.c_str()));
+    CHECK(SetEnv("BLACKWALL_FRAME_LOG_GPU_US", "1"));
 
     TestHeaderAndVersion();
     TestRecordRoundTrip();
@@ -1447,14 +2035,18 @@ int main(int argc, char** argv) {
     TestSessionWriterLine();
     TestCompareExits3OnMismatch();
     TestWriterFinishedBeforeMetadata();
+    TestGpuUsRecordAndSummary();
+    TestFrameGpuTimestampPair();
     TestSessionMetadata();
     TestSummary();
     TestFramePeriodStatistics();
     TestSessionSummaryRecord();
     TestPeriodComparison();
+    TestBottleneckVerdict();
     TestTimingWindows();
     TestThresholdsAndReports();
     TestPacerEmission();
+    TestGpuUsSwitchOff();
     TestSwitchOff();
     TestWriterOpenFailure();
     TestWriterRoundTrip();

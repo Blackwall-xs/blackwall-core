@@ -188,6 +188,155 @@ right-skewed (mean above median, occasional outliers on a shared desktop), so
 the median over the 35 runs is quoted. The harness adds no CTest target and is
 not in the tree.
 
+### 1.4 Read/write twin slots and the execute-time re-sync (issue #647)
+
+A console shader-visible heap is title memory, and a title may write a
+descriptor into a slot that a submitted command list still reads: a descriptor
+table it rebuilds, or a view it rewrites between submissions. The mirror
+published every write straight into the slot a list names. With the mirror
+switch armed, `DescriptorMirror` now splits its host pool into a read half and
+a write half at one fixed offset (`twin_slots` in its constructor, twin offset
+`host_slots / 2`), so read slot `i` and write twin `i + offset` are two host
+slots of the same pool:
+
+- **Read view and write twin.** `BeginWrite` answers the write twin
+  (`WriteTarget::host_slot`) and the pair's read slot
+  (`WriteTarget::read_slot`), while `HostSlot` and `EnsureWindow` keep naming
+  the read slot, which is what a submitted list and a root table see. A write
+  never changes the read slot, so a list that holds it reads the descriptor it
+  was submitted with. One qualification for the COM proxy: its root descriptor
+  table call passes the title's descriptor handle through without translation,
+  and with twins the host pool's upper half is write twins, so a title handle
+  computed in that half names a write twin while the lower-half read slot is
+  the one named here (see the limits below).
+- **Generation bump on write.** Each pair keeps a write generation, bumped by
+  every `CommitWrite` and reset when the pair is recycled, and a life epoch
+  bumped on every recycle. A slot is stale while its generation is ahead of the
+  generation last copied into its read view (`SlotStale`, `SlotGeneration`,
+  `LastSyncedGeneration`).
+- **One sync before an execute, producing the minimal set.** The shim's
+  execute call site (`QueueProxyExecuteCommandLists`) calls
+  `SyncMirroredHeapsBeforeExecute` once per submission, before any list of it
+  is submitted. For each twinned mirrored heap `SyncBeforeExecute` drains the
+  dirty bitset once and keeps only the slots whose write generation differs
+  from the generation last synced, answering `DescriptorMirrorSync` entries
+  (console slot, read slot, twin slot, generation, life epoch). The generation
+  compare, the entry and the synced mark are taken under the owning shard's
+  mutex, the mutex a recycle runs under, so a pair recycled by a concurrent
+  `BeginWrite` cannot receive a synced mark from its previous life. The shim
+  copies each entry's twin into its read slot with one `CopyDescriptorsSimple`
+  through `CopySyncedSlot`, which holds the shard's mutex across the copy and
+  refuses an entry whose pair no longer belongs to its console slot, has a new
+  life epoch, or no longer holds the entry's generation, leaving that slot
+  stale for the next sync. A slot nobody wrote since the last sync is not
+  copied, and a mirror nobody wrote emits no sync at all.
+- **One at a time.** `TryBeginSync`/`EndSync` gate the sync. A call that
+  arrives while another sync is running is refused whole and counted in
+  `refused_double_sync`, and `SyncBeforeExecute` answers `refused` with an
+  empty set.
+- **Stale on resource destroy.** A view that names a resource records its
+  opaque token with `NoteBinding`, and `MarkResourceStale(token)` marks every
+  resident slot holding that token stale by bumping its generation and marking
+  it dirty, so the next sync copies it again. A write that names no resource (a
+  CBV, a sampler, a null SRV or UAV) still records the null token, clearing the
+  token the slot held before. The shim calls `MarkResourceStale` from the
+  resource proxy's release path only when a twinned mirror exists (one atomic
+  count checked before the registry mutex); with no token held anywhere the
+  call answers 0 without scanning the pool. A stale mark re-copies the twin's
+  bytes; when the title did not rewrite the twin, the read view still names
+  the released resource.
+- **Counters.** `DescriptorMirrorStats::synced_slots`, `refused_double_sync`
+  and `stale_marks` are exported as `SyncedSlots`, `RefusedDoubleSync` and
+  `StaleMarks` in `D3D12XBOX_DESCRIPTOR_MIRROR_STATS`.
+
+The switch is the existing mirror switch, so twins are a class B change. With
+`BLACKWALL_DESCRIPTOR_MIRROR` unset the shim builds its mirror untwinned, and
+an untwinned mirror is the shared baseline plus four no-ops: the pair arrays
+(generation, synced mark, life epoch) are not allocated at all, the generation,
+stale and sync accessors answer the untwinned value, `MarkResourceStale`
+answers 0 at once, and `SyncBeforeExecute` returns an empty pass without
+draining, counting or taking the gate. The shim gates the resource-token
+`NoteBinding` call on `twin_slots()`, leaves the resource release path on one
+atomic load when no twinned mirror exists, and the execute call site answers
+the same atomic load when no twinned mirror exists, so an unarmed run does no
+lock, token or release work beyond `origin/main`. A pool of fewer than two host
+slots cannot form a pair and stays untwinned too. The typed-UAV probe and
+handoff to the translator is a separate follow-up and is not part of this
+slice.
+
+### 1.5 The console sampler description at the device sampler-create slot (issue #833)
+
+Device vtable slot 61 (`CreateSamplerX`) is the console's sampler creation:
+title start-up calls it with a 27-dword console sampler description and the
+descriptor slot the sampler belongs to. The slot used to answer every call with
+a linear-wrap stand-in. With `BLACKWALL_CONSOLE_SAMPLER_DECODE=1` (exact `1`,
+off by default, read at use) the slot decodes the description into the host
+sampler instead:
+
+- **Readable-length guard.** The block is 108 bytes (27 dwords). The shim asks
+  `IsReadableHostSpan` for all 108 bytes before reading a single word, so a
+  short or stale pointer cannot fault the shim.
+- **Domain guard and fallback.** `PlanConsoleSamplerSlot`
+  (`include/blackwall/gpu/coherence.h`, `src/gpu/coherence.cpp`) decodes only a
+  block whose enumerated fields are inside the console's domains:
+  `words[1]`, `words[2]` and `words[3]` (magnification, minification and mip
+  filter) at most 3, `words[5]` (reduction mode) at most 2, `words[6]` to
+  `words[8]` (address U, V, W) at most 5, and `words[16]` (comparison
+  function) at most 8. Any block that is short, unreadable or out of domain
+  stages the linear-wrap stand-in (`ConsoleLinearWrapSampler`) unchanged and
+  moves the named `fallback` counter; a valid block moves `decoded`. The
+  process-wide counters are `ConsoleSamplerSlotCounters`
+  (`GetConsoleSamplerSlotCounters`), exported as
+  `D3D12XboxGetConsoleSamplerSlotStats` (`D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS`,
+  `Decoded` and `Fallback`), and while the switch is armed the shim `[STATS]`
+  line carries `sampler_decoded=` and `sampler_fallback=`.
+- **The mapping.** `DecodeConsoleSampler` maps the console fields to the host
+  sampler description:
+
+  | Console words | Field | Host field | Mapping |
+  | :--- | :--- | :--- | :--- |
+  | `words[1]`, `words[2]` | magnification, minification filter | `Filter` bits 2 and 4 | 1 or 3 is linear, 0 or 2 is point; 2 or 3 on either axis makes the sampler anisotropic |
+  | `words[3]` | mip filter | `Filter` bit 0 (or the anisotropic mip bit) | 2 is linear mip, any other value is point mip |
+  | `words[5]` | reduction mode | `Filter` bits 7-8 (mask `0x180`), `ComparisonFunc` | 1 is minimum (`0x100`), 2 is maximum (`0x180`), any other value compares (`0x80`) when `words[16]` is 2 to 7 and is plain otherwise |
+  | `words[6]`, `words[7]`, `words[8]` | address U, V, W | `AddressU`, `AddressV`, `AddressW` | 1 to 5 kept as the host mode, 0 or any other value becomes 3 (clamp) |
+  | `words[9]` | min LOD | `MinLOD` | float; a NaN becomes 0, an infinity is clamped to the finite float range |
+  | `words[10]` | max LOD | `MaxLOD` | float; a NaN becomes the min LOD, clamped up to at least the min LOD, and without a mip filter the max LOD is the min LOD |
+  | `words[11]` | mip LOD bias | `MipLODBias` | float; a NaN becomes 0, clamped to plus or minus 15.99609375 |
+  | `words[13]` | max anisotropy | `MaxAnisotropy` | anisotropic: clamped to 1 to 16; otherwise 1 |
+  | `words[16]` | comparison function | `ComparisonFunc` | when the sampler compares, the console value; otherwise 8 (the host ignores `ComparisonFunc` without the comparison bit) |
+  | `words[17]` to `words[20]` | border colour RGBA | `BorderColor[0..3]` | float bits taken as written |
+
+  The reduction type occupies `Filter` bits 7-8 (mask `0x180`: comparison
+  `0x80`, minimum `0x100`, maximum `0x180`), so the host filter word is
+  `(reduction << 7)` over the four filter bits; this slot takes the anisotropic
+  filter with linear mips (0x55), since its fourth argument is not interpreted.
+- **Runtime-coverage static samplers.** An extended root signature's appended
+  runtime-coverage static samplers keep their linear-wrap stand-in unless the
+  switch is armed and a console sampler description has been decoded (by this
+  slot or by `D3D12XboxWriteConsoleSampler`); then each coverage sampler is
+  built from the most recently decoded description, with the static border
+  enum nearest its border colour (`StaticBorderColorOfHostSampler`: opaque
+  white when all three colour channels are at least 0.5, transparent black
+  when the alpha is below 0.5, opaque black otherwise).
+  `tests/test_d3d12_xs_abi.cpp` checks the appended samplers through the
+  serialized twin: with the switch armed after a decoded description the
+  sampler carries the remembered filter, address modes, anisotropy, comparison
+  function, border colour enum, LOD bias and LOD clamps, and with the switch
+  off or nothing decoded it is the stand-in.
+- **The switch-off path.** With the switch unset or any value other than `1`,
+  the slot stages the linear-wrap stand-in, moves no counter, adds no `[STATS]`
+  field and the coverage samplers keep their stand-in. A record no registered
+  heap owns is refused before the decode in both states, as before.
+- **Limits.** The block layout is the reading `DecodeConsoleSampler` already
+  carries, not a measurement of a title binary; the slot's fourth argument is
+  not interpreted; the coverage samplers share one most recently decoded
+  description because the console's sampler block is not carried in a
+  serialized root signature; a negative min LOD word is passed through
+  unclamped (the decoder only maps NaN to zero and clamps the magnitude to the
+  finite float range); and no retail title was run. The mapping and the guard
+  are covered device free and through the live COM device proxy in
+  `tests/test_d3d12_xs_abi.cpp`.
+
 ## 2. The pipeline worker pool
 
 The pool is **armed by default** (i378): a graphics pipeline compile is submitted
@@ -224,6 +373,41 @@ across runs instead of stalling each one.
 The pool is not combined with the N7 shader-heap ceiling: a compile that may be
 refused has to be the caller's own, so a run that arms the ceiling keeps the
 synchronous path.
+
+**Shader-family pre-request (issue #642).** `BLACKWALL_PIPELINE_FAMILY_PREFETCH`
+(exact `1`, off by default, class B) adds a family index to the pool,
+`PipelineFamilyIndex` (`include/blackwall/gpu/pipeline_pool.h`), keyed by a
+shader identity: the vertex shader's console digest for a graphics state, the
+same value the pipeline book records as `vs_digest`. The index files every
+pipeline key seen in the recorded pipeline book (`ReadPipelineBook`) and in the
+live pipeline record (the shim's graphics creation paths record their manifest
+pipeline key under that identity). A family holds at most 64 keys: a 65th key
+is counted as `family_cap_spilled` and dropped from the index and the lookup.
+`PipelineWorkerPool::SubmitWithFamily` behaves as `Submit` and, on the first
+accepted submission of a shader family, looks up the recorded siblings other
+than the submitted key and queues each one still needed on the same worker
+pool through the caller's family compile factory. The shim's factory lifts a
+sibling's recorded shader blobs from the book directory into that device's
+lift cache, so the state's own later creation answers its stage lifts from the
+cache instead of lifting them on the title thread; a lift that is refused is
+logged and answered Ok, so a prefetch never marks the state bad in the frame
+pool. A sibling already queued, finished, remembered bad or excluded by device
+loss is not queued and is counted as `family_queue_refused`; `family_hits` and
+`family_queued` count first submissions that found siblings and siblings
+queued. The family is marked looked at on its first accepted submission, so the
+same siblings are never queued twice. Each queued sibling lift job is tracked
+under a salted job key of its own, so the sibling's own later pool submission
+under its manifest key is accepted and compiled by a worker. No wait is added
+or changed: a sibling is an ordinary job on the same workers and the title's
+own bounded wait is the one it was. `PipelinePoolStats` exposes `family_hits`, `family_queued`,
+`family_queue_refused` and `family_cap_spilled`. With the switch off the pool
+never reads the index, queues no sibling and moves no family counter. A run
+with no book still records its live states, but the sibling compiler has no
+recorded blobs to lift, so nothing is queued from a family that has only live
+states. The book snapshot is read once per run, so a sibling recorded live
+after that snapshot is selected, refused by the factory for having no recorded
+blobs, and counted in `family_queue_refused` instead of queued. The switch is
+classified runtime-only: it changes no cached bytes and no cache identity.
 
 ## 3. The pipeline book and the offline warm-up
 
@@ -287,6 +471,21 @@ that owns the device (stage C3).
   every kind recorded, a kind change overwriting the record, a copy carrying the
   source kind and clearing a stale one, a recycle clearing the entry and
   reporting the kind the clear owes.
+- `tests/test_d3d12_descriptor_mirror.cpp` (issue #647): the read/write twin and
+  the execute-time re-sync: twins off by default, a write while a list holds its
+  read view answering the same write twin and leaving the read slot and its
+  synced generation untouched, the next sync carrying only the slot written
+  since the last one, a resource destroy marking the slot stale and the next
+  sync remaking it on the same pair, a sync while another is in progress
+  refused and counted without draining the bitset, the pristine path emitting
+  no sync, and two threads writing different shards with a concurrent sync
+  completing with every resident slot inside its own shard's read and twin
+  range. Fix2 adds the switch-off case (no pair arrays allocated, no generation,
+  no stale scan, no sync drain and no copy), the recycled-pair case (a hook
+  recycles the pair between the drain and the shard-locked re-read and the new
+  owner's first commit is returned by the next sync), and the copy protection
+  (an entry whose pair was rewritten or recycled is refused without calling the
+  copy, and a null callback is refused).
 - `tests/test_d3d12_pipeline_worker_pool.cpp` — a worker compile answered
   without the caller compiling, the bounded wait-once (a 60 ms compile timed out
   after 5 ms, and the second wait did not wait), a bad state never submitted or
@@ -324,3 +523,18 @@ that owns the device (stage C3).
   single-thread microbenchmark of the mirror calls. No GPU-side frame time,
   driver cost, multi-thread contention or retail title workload was measured
   with the side table.
+- A twin pool is half the size of the untwinned one (`host_slots / 2` read/write
+  pairs), because the twins live inside the same pool. Only the COM descriptor
+  heap proxy mirror is built with twins and drained by the execute call site,
+  and only while `BLACKWALL_DESCRIPTOR_MIRROR=1` arms the mirror; the
+  handle-based heap mirror stays untwinned. The stale mark on resource destroy
+  matches the resource proxy pointer recorded on the shim's COM view writes,
+  and the execute-time descriptor copy needs a live device, so the suite
+  exercises the mirror calls device-free and the shim wiring is built and read,
+  not driven through a submitted command list, by the tests. A title GPU handle
+  computed in the pool's upper half is not translated by the COM heap proxy, so
+  a root table naming such a handle names a write twin; translating those
+  handles is a follow-up. `EnsureWindow` on a twinned mirror carries the slot
+  kind but not the generation or synced state, and no current caller builds a
+  twinned mirror it moves; that is a follow-up too. The shim's released-resource
+  list has no drain in the COM mirror path yet.

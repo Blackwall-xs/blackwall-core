@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdio>
 
 #include "blackwall/gdk/xgameruntime_abi.h"
 
@@ -276,6 +277,111 @@ BLACKWALL_D3D12_API void* BlackwallGetNativeDevice5(void* xbox_device);
 // one behind unreleased. The reset lets a test start from a known count.
 BLACKWALL_D3D12_API uint64_t BlackwallGraphicsCompileCount();
 BLACKWALL_D3D12_API void BlackwallResetGraphicsCompileCount();
+// Issue #830: how many host exceptions the guest-call boundary has contained in
+// this process, a reset for a test that starts from a known count, and a probe
+// that runs a caller-supplied step (an intptr_t-returning body with a context)
+// through the same boundary the pipeline-state creation and pipeline-cache
+// description callbacks use. A null body answers E_INVALIDARG; a throwing step
+// answers E_FAIL and increments the count once.
+BLACKWALL_D3D12_API uint64_t BlackwallContainedHostExceptionCount();
+BLACKWALL_D3D12_API void BlackwallResetContainedHostExceptionCount();
+BLACKWALL_D3D12_API intptr_t BlackwallRunGuestCallBoundary(
+    const char* call_name,
+    intptr_t (*body)(void* context),
+    void* context);
+// Issue #832: the pipeline-cache description path counters, process-wide (the
+// records seen, the states created, the records refused, the vertex-only
+// depth-only states, the record structure blocks skipped and the DXIL and
+// signature counters), and a reset for a test that starts from a known count.
+// A diagnostic for the shim tests (NOT retail Xbox ABI).
+typedef struct D3D12XBOX_PIPELINE_CACHE_DESC_STATS {
+    uint64_t Seen;
+    uint64_t Created;
+    uint64_t Refused;
+    uint64_t DepthOnly;
+    uint64_t StructBlocks;
+    uint64_t DxilRefused;
+    uint64_t DxilCallFailed;
+    uint64_t DxilPolicyRefused;
+    uint64_t DxilUnvalidated;
+    uint64_t SigUnderbound;
+    uint64_t SigCoverage;
+} D3D12XBOX_PIPELINE_CACHE_DESC_STATS;
+BLACKWALL_D3D12_API int32_t BlackwallGetPipelineCacheDescStats(
+    D3D12XBOX_PIPELINE_CACHE_DESC_STATS* out_stats);
+BLACKWALL_D3D12_API void BlackwallResetPipelineCacheDescStats();
+// Issue #576: the lift cache hit and miss counts of a COM device proxy (the
+// real-title device or a guest device). Returns 0 and writes the counts, or -1
+// for a pointer that is not a device proxy this shim made.
+BLACKWALL_D3D12_API int32_t BlackwallGetProxyLiftCacheStats(
+    void* xbox_device,
+    uint64_t* out_hits,
+    uint64_t* out_misses);
+// Issue #831: the fixed-function state the pipeline-cache description callback
+// last built into its host graphics description, plus that callback's decoded
+// and defaulted record counters, so a harness can assert that a record's own
+// fixed-function fields reached the description. A synthetic test harness probe
+// (NOT retail Xbox ABI). The enum-valued members carry the host's numeric
+// D3D12_* values, and the blend/format members are indexed by render target.
+// Returns 0 and writes the snapshot, or -1 on a host without a D3D12 device.
+typedef struct D3D12XBOX_CACHE_DESC_FIXED_FUNCTION {
+    uint32_t FillMode;
+    uint32_t CullMode;
+    uint32_t FrontCounterClockwise;
+    uint32_t DepthClipEnable;
+    uint32_t MultisampleEnable;
+    uint32_t AntialiasedLineEnable;
+    uint32_t ForcedSampleCount;
+    uint32_t ConservativeRaster;
+    uint32_t DepthEnable;
+    uint32_t DepthWriteMask;
+    uint32_t DepthFunc;
+    uint32_t StencilEnable;
+    uint32_t StencilReadMask;
+    uint32_t StencilWriteMask;
+    uint32_t FrontFaceStencilFailOp;
+    uint32_t FrontFaceStencilDepthFailOp;
+    uint32_t FrontFaceStencilPassOp;
+    uint32_t FrontFaceStencilFunc;
+    uint32_t BackFaceStencilFailOp;
+    uint32_t BackFaceStencilDepthFailOp;
+    uint32_t BackFaceStencilPassOp;
+    uint32_t BackFaceStencilFunc;
+    uint32_t IndependentBlendEnable;
+    uint32_t BlendEnable[8];
+    uint32_t SrcBlend[8];
+    uint32_t DestBlend[8];
+    uint32_t BlendOp[8];
+    uint32_t SrcBlendAlpha[8];
+    uint32_t DestBlendAlpha[8];
+    uint32_t BlendOpAlpha[8];
+    uint32_t RenderTargetWriteMask[8];
+    uint32_t NumRenderTargets;
+    uint32_t RTVFormats[8];
+    uint32_t DSVFormat;
+    uint32_t SampleCount;
+    uint32_t SampleQuality;
+    uint32_t PrimitiveTopologyType;
+    uint32_t DecodedFields;
+    uint32_t DefaultedFields;
+    uint32_t DecodedRecords;
+    uint32_t DefaultedRecords;
+} D3D12XBOX_CACHE_DESC_FIXED_FUNCTION;
+BLACKWALL_D3D12_API int32_t BlackwallGetLastCacheDescFixedFunction(
+    D3D12XBOX_CACHE_DESC_FIXED_FUNCTION* out_state);
+// Issue #751: the counters of the ray tracing unbuilt-structure policy,
+// process-wide (drops, clears and build generations seen) and a reset that
+// zeroes the counters, the build generation record and the one-time log flag.
+// A diagnostic for the shim tests; a run reads the same numbers from the
+// `[Blackwall][rt-unbuilt]` line the first drop logs.
+typedef struct D3D12XBOX_RT_UNBUILT_COUNTERS {
+    uint64_t Drops;
+    uint64_t Clears;
+    uint64_t BuildsSeen;
+} D3D12XBOX_RT_UNBUILT_COUNTERS;
+BLACKWALL_D3D12_API int32_t D3D12XboxGetRtUnbuiltPolicyCounters(
+    D3D12XBOX_RT_UNBUILT_COUNTERS* out_counters);
+BLACKWALL_D3D12_API void D3D12XboxResetRtUnbuiltPolicyState();
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateSyntheticDevice(
     const D3D12XBOX_CREATE_DEVICE_PARAMETERS* params,
     uint64_t* out_device_handle);
@@ -289,6 +395,12 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetNativeDevice(
 // it through its own vtable (slot 2).
 BLACKWALL_D3D12_API int32_t D3D12XboxCreateGuestDevice(
     uint64_t device_handle,
+    void** out_guest_device);
+// Issue #846: a title-facing device proxy with no host adapter, so a harness can
+// drive the null-device paths on the guest COM surface. A command-allocator
+// creation on it answers success with the inert allocator. Reference counted;
+// release it through its own vtable (slot 2).
+BLACKWALL_D3D12_API int32_t D3D12XboxCreateNullHostGuestDevice(
     void** out_guest_device);
 BLACKWALL_D3D12_API int32_t D3D12XboxQueryCapabilities(
     uint64_t device_handle,
@@ -388,6 +500,63 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetPresentPacingStats(
 // Clears the counters. The schedule itself is not restarted: the next frame is
 // still measured from the slot the frame before it took.
 BLACKWALL_D3D12_API int32_t D3D12XboxResetPresentPacingStats(void);
+
+// Issue #834: the published maximum-frames cap (BLACKWALL_MAX_FRAMES) as the
+// present path applied it. MaxFrames is the resolved limit (0 when unset or
+// invalid), FramesPresented counts presented frames while the cap is set and
+// MaxFramesStops counts the stop requests the cap raised. A run with the
+// switch unset keeps every counter at zero.
+typedef struct D3D12XBOX_FRAME_CAP_STATS {
+    uint32_t MaxFrames;
+    uint32_t Reserved;
+    uint64_t FramesPresented;
+    uint64_t MaxFramesStops;
+} D3D12XBOX_FRAME_CAP_STATS;
+BLACKWALL_D3D12_API int32_t D3D12XboxGetFrameCapStats(
+    D3D12XBOX_FRAME_CAP_STATS* out_stats);
+// Test-only: clears the cached switch answer and the cap counters so a test
+// can exercise a second cap value in the same process.
+BLACKWALL_D3D12_API void BlackwallResetFrameCapForTest(void);
+// Issue #834: the runner states which thread entered the guest so the present
+// path can tell a stop on the guest entry thread (unwound through the guest
+// call's SEH frame) from one on a title-created thread (held at the stop point
+// until the runner observes the stop and ends the boot cleanly). Called once
+// after the shim module loads; zero means the thread is unknown.
+BLACKWALL_D3D12_API void BlackwallSetFrameCapGuestThread(uint32_t thread_id);
+
+// Issue #625: the diagnostic HUD the present path feeds at frame end behind the
+// class B switch BLACKWALL_HUD. Armed is 1 while the switch is armed and
+// EveryFrames the parsed cadence; FramesSeen counts presented frames offered to
+// the HUD, FramesLogged the frames whose lines went to stderr and ImagesWritten
+// the coverage images written to BLACKWALL_HUD_IMAGE. LastFrameIndex and
+// LastLineCount describe the last offered frame, LastPsoCreated and
+// LastPsoRefused the pipeline-state counters it carried, and LastCostUs,
+// MaxCostUs and TotalCostUs are the measured cost of the feed in microseconds.
+// A run with the switch unset keeps every counter at zero.
+typedef struct D3D12XBOX_DIAGNOSTIC_HUD_STATS {
+    uint32_t Armed;
+    uint32_t EveryFrames;
+    uint64_t FramesSeen;
+    uint64_t FramesLogged;
+    uint64_t ImagesWritten;
+    uint32_t LastFrameIndex;
+    uint32_t LastLineCount;
+    uint64_t LastCostUs;
+    uint64_t MaxCostUs;
+    uint64_t TotalCostUs;
+    uint32_t LastPsoCreated;
+    uint32_t LastPsoRefused;
+} D3D12XBOX_DIAGNOSTIC_HUD_STATS;
+BLACKWALL_D3D12_API int32_t BlackwallGetDiagnosticHudStats(
+    D3D12XBOX_DIAGNOSTIC_HUD_STATS* out_stats);
+// Copies the HUD lines of the last offered frame into `buffer`, one per line
+// separated by a newline and NUL-terminated: returns the bytes written, or -1
+// for a null buffer or zero capacity. A capacity too small truncates the text
+// and still NUL-terminates.
+BLACKWALL_D3D12_API int32_t BlackwallGetDiagnosticHudLines(char* buffer, uint32_t capacity);
+// Test-only: re-reads BLACKWALL_HUD and BLACKWALL_HUD_IMAGE and clears the
+// counters so a test can arm and disarm the HUD in one process.
+BLACKWALL_D3D12_API void BlackwallResetDiagnosticHudForTest(void);
 
 BLACKWALL_D3D12_API int32_t D3D12XboxSuspendX(
     uint64_t device_handle,
@@ -490,10 +659,46 @@ typedef struct D3D12XBOX_SHADOW_SYNC_STATS {
     uint64_t GpuUploadFlushes;
     uint64_t GpuUploadFlushRanges;
     uint64_t GpuUploadFlushBytes;
+    // Issue #765: the small shadow staging buffers carved from the placed
+    // shadow slab allocator and the packed readback staging ranges carved from
+    // the streamed buffer range pool, behind the class B switch
+    // BLACKWALL_SHADOW_SLAB_ALLOCATOR. `ShadowSlabCarves` and
+    // `StreamedRangeCarves` are the requests served from a slab; `*Fallbacks`
+    // are the requests that kept the per-buffer committed path (oversized,
+    // refused or slab exhausted); `*SlabBytes` is the bytes the live slabs
+    // hold; `*Slabs` is the live slab count; `*SlabCreates` and
+    // `*SlabReleases` count slabs created and freed once at teardown.
+    uint64_t ShadowSlabCarves;
+    uint64_t ShadowSlabFallbacks;
+    uint64_t ShadowSlabBytes;
+    uint64_t ShadowSlabs;
+    uint64_t ShadowSlabCreates;
+    uint64_t ShadowSlabReleases;
+    uint64_t StreamedRangeCarves;
+    uint64_t StreamedRangeFallbacks;
+    uint64_t StreamedRangeSlabBytes;
+    uint64_t StreamedRangeSlabs;
+    uint64_t StreamedRangeSlabCreates;
+    uint64_t StreamedRangeSlabReleases;
 } D3D12XBOX_SHADOW_SYNC_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetShadowSyncStats(
     D3D12XBOX_SHADOW_SYNC_STATS* out_stats);
+
+// Issue #581: the deferred release wiring of retired resource proxies, behind
+// the class B switch BLACKWALL_DEFERRED_RELEASE_QUEUE. `Queued` is the
+// resources retired into the wiring, `Released` the ones a poll or the
+// teardown drain has destroyed, `PendingPeak` the most the wiring held at once
+// and `Pending` the ones it holds now. With the switch off every field is 0.
+typedef struct D3D12XBOX_DEFERRED_RELEASE_STATS {
+    uint64_t Queued;
+    uint64_t Released;
+    uint64_t PendingPeak;
+    uint64_t Pending;
+} D3D12XBOX_DEFERRED_RELEASE_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetDeferredReleaseStats(
+    D3D12XBOX_DEFERRED_RELEASE_STATS* out_stats);
 
 // Issue #147 (stage F30): the host heaps the console's `CreateHeap` became, and
 // the resources placed in them.
@@ -568,6 +773,22 @@ typedef struct D3D12XBOX_HEAP_PLACEMENT_STATS {
     uint64_t GpuVaSpecHits;
     uint64_t GpuVaSpecPreps;
     uint64_t GpuVaBackfills;
+    // Issue #765: the placed shadow slab allocator and streamed range pool
+    // counters mirrored onto the memory stats line: slab carves, per-buffer
+    // fallbacks and slab bytes for both paths.
+    uint64_t ShadowSlabCarves;
+    uint64_t ShadowSlabFallbacks;
+    uint64_t ShadowSlabBytes;
+    uint64_t StreamedRangeCarves;
+    uint64_t StreamedRangeFallbacks;
+    uint64_t StreamedRangeSlabBytes;
+    // Issue #767: the placed-resource path over an opened XMem heap. A resource
+    // placed over the opened heap is counted once it succeeds, a refusal on
+    // that path is counted when it happens, and a fallback to the existing
+    // copy path is counted each time it is taken.
+    uint64_t OpenedHeapPlacedResources;
+    uint64_t OpenedHeapPlacementRefusals;
+    uint64_t OpenedHeapPlacementFallbacks;
 } D3D12XBOX_HEAP_PLACEMENT_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetHeapPlacementStats(
@@ -739,6 +960,33 @@ typedef struct D3D12XBOX_BARRIER_STATS {
 BLACKWALL_D3D12_API int32_t D3D12XboxGetBarrierStats(
     D3D12XBOX_BARRIER_STATS* out_stats);
 
+// Issue #578: the card-memory residency priority policy counters. With the
+// class B switch BLACKWALL_RESIDENCY_PRIORITY_POLICY off every field stays
+// zero. Applied counts every priority application the policy recorded
+// (creation, a title SetResidencyPriority request and a frame boundary);
+// Demotions counts the budget-pressure demotions and DemotedBytes the bytes
+// those resources cover; Refused counts requests refused as invalid input and
+// HostFailures the host SetResidencyPriority calls that failed.
+typedef struct D3D12XBOX_RESIDENCY_PRIORITY_STATS {
+    uint64_t Requests;
+    uint64_t Applied;
+    uint64_t Demotions;
+    uint64_t Restorations;
+    uint64_t Refused;
+    uint64_t HostFailures;
+    uint64_t PressureFrames;
+    uint64_t DemotedBytes;
+    uint64_t AppliedRenderTarget;
+    uint64_t AppliedDepthStencil;
+    uint64_t AppliedFrameConstant;
+    uint64_t AppliedStreaming;
+    uint64_t AppliedOther;
+} D3D12XBOX_RESIDENCY_PRIORITY_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetResidencyPriorityStats(
+    D3D12XBOX_RESIDENCY_PRIORITY_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetResidencyPriorityStats(void);
+
 // Issue #144 (stage F27): what a mirrored COM descriptor heap did. A console
 // heap larger than the host's view limit is made at the limit and its console
 // slots are placed in that pool by `DescriptorMirror`; these are the counters that
@@ -781,6 +1029,12 @@ typedef struct D3D12XBOX_DESCRIPTOR_MIRROR_STATS {
     // stale kinds cleared when a host slot was recycled.
     uint64_t KindUpdates;
     uint64_t KindClears;
+    // Issue #647: slots an execute-time sync copied from their write twin into
+    // their read view, sync calls refused because another sync was in progress,
+    // and slots a resource destroy marked stale.
+    uint64_t SyncedSlots;
+    uint64_t RefusedDoubleSync;
+    uint64_t StaleMarks;
 } D3D12XBOX_DESCRIPTOR_MIRROR_STATS;
 
 // The counters of the mirrored COM descriptor heap `guest_heap` is, or -1 when
@@ -828,12 +1082,15 @@ typedef enum D3D12XBOX_VTABLE_INTERFACE_KIND {
     D3D12XBOX_VTABLE_INTERFACE_DEVICE = 0,
     D3D12XBOX_VTABLE_INTERFACE_COMMAND_QUEUE = 1,
     D3D12XBOX_VTABLE_INTERFACE_GRAPHICS_COMMAND_LIST = 2,
-    D3D12XBOX_VTABLE_INTERFACE_COUNT = 3
+    // Issue #844: the other proxy tables that carry a written slot map.
+    D3D12XBOX_VTABLE_INTERFACE_DMA_COMMAND_LIST = 3,
+    D3D12XBOX_VTABLE_INTERFACE_DXGI_DEVICE = 4,
+    D3D12XBOX_VTABLE_INTERFACE_PIPELINE_LIBRARY = 5,
+    D3D12XBOX_VTABLE_INTERFACE_COUNT = 6
 } D3D12XBOX_VTABLE_INTERFACE_KIND;
 
-// The widest vtable any of the three proxies carries: the device's is 136 and
-// the later command list's is 150, so the telemetry counts a probe on any
-// slot of either.
+// The widest vtable any of the mapped proxies carries: the later command
+// list's is 150, so the telemetry counts a probe on any slot of them.
 #define D3D12XBOX_VTABLE_SLOT_LIMIT 160u
 
 // One slot that was probed and the number of times it was. `LastSequence` is the
@@ -855,11 +1112,68 @@ BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotTelemetry(
     uint32_t* out_count);
 BLACKWALL_D3D12_API int32_t D3D12XboxResetVtableSlotTelemetry(void);
 
+// Issue #635: the written slot map of the device and graphics command-list
+// vtables. Issue #844 extends it to the DMA command-list table, the IDXGI
+// device proxy and the pipeline-library proxy. Every slot is either wired to a
+// named method or an intentional probe that answers E_NOTIMPL and is counted in
+// the telemetry above.
+typedef enum D3D12XBOX_VTABLE_SLOT_STATE {
+    D3D12XBOX_VTABLE_SLOT_STATE_WIRED = 0,
+    D3D12XBOX_VTABLE_SLOT_STATE_PROBE = 1
+} D3D12XBOX_VTABLE_SLOT_STATE;
+
+#define D3D12XBOX_VTABLE_SLOT_NAME_MAX 64u
+
+typedef struct D3D12XBOX_VTABLE_SLOT_MAP_ENTRY {
+    uint32_t Slot;                              // the vtable slot index
+    uint32_t State;                             // D3D12XBOX_VTABLE_SLOT_STATE
+    char Name[D3D12XBOX_VTABLE_SLOT_NAME_MAX];  // the method name, or "probe"
+} D3D12XBOX_VTABLE_SLOT_MAP_ENTRY;
+
+// Answers the written slot map of `interface_kind` (device, graphics command
+// list, DMA command list, DXGI device or pipeline library) in slot order.
+// `out_count` is the whole table's slot count whether or not every entry fits in
+// `capacity`. A null `out_entries` asks only for the count. Returns -1 when the
+// map and the built table disagree (a slot was added without a name or an
+// explicit probe entry), -2 when the interface kind has no map, and 0 on
+// success.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotMap(
+    uint32_t interface_kind,
+    D3D12XBOX_VTABLE_SLOT_MAP_ENTRY* out_entries,
+    uint32_t capacity,
+    uint32_t* out_count);
+
+// The handler the built vtable installs at `slot`. Returns -1 for an unknown
+// interface kind, a slot past the end, a null out pointer or a map that failed
+// its live validation; 0 on success.
+BLACKWALL_D3D12_API int32_t D3D12XboxGetVtableSlotHandler(
+    uint32_t interface_kind,
+    uint32_t slot,
+    void** out_handler);
+
+// Issue #635: counters of the device proxy's shared-handle trio (slots 31 to 33).
+// Created counts handles the host created, Opened counts successful opens and
+// NamedOpened counts OpenSharedHandleByName answers. Refusals counts calls the
+// host or the proxy refused, including a host with no shared-handle support.
+typedef struct D3D12XBOX_SHARED_HANDLE_STATS {
+    uint32_t Created;
+    uint32_t Opened;
+    uint32_t NamedOpened;
+    uint32_t Refusals;
+} D3D12XBOX_SHARED_HANDLE_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetSharedHandleStats(
+    D3D12XBOX_SHARED_HANDLE_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetSharedHandleStats(void);
+
 // The commands a submission carries, as the software ring records them. A
 // breadcrumb names the command, the command list it was recorded on, the
 // pipeline state and root signature that were bound, and the command's own first
 // argument (a vertex, index or group count), so what the GPU was last asked to do
-// survives a device removal.
+// survives a device removal. Issue #846: a title-facing command-allocator
+// creation a present host device refused is recorded in the same ring, with
+// `CREATE_COMMAND_ALLOCATOR_REFUSED`: `ArgumentCount` then holds the list type
+// the title asked for and `Reserved` holds the HRESULT the host answered.
 typedef enum D3D12XBOX_COMMAND_KIND {
     D3D12XBOX_COMMAND_KIND_SET_PIPELINE_STATE = 0,
     D3D12XBOX_COMMAND_KIND_SET_GRAPHICS_ROOT_SIGNATURE = 1,
@@ -868,7 +1182,8 @@ typedef enum D3D12XBOX_COMMAND_KIND {
     D3D12XBOX_COMMAND_KIND_DRAW_INDEXED_INSTANCED = 4,
     D3D12XBOX_COMMAND_KIND_DISPATCH = 5,
     D3D12XBOX_COMMAND_KIND_EXECUTE_INDIRECT = 6,
-    D3D12XBOX_COMMAND_KIND_SUBMIT = 7
+    D3D12XBOX_COMMAND_KIND_SUBMIT = 7,
+    D3D12XBOX_COMMAND_KIND_CREATE_COMMAND_ALLOCATOR_REFUSED = 8
 } D3D12XBOX_COMMAND_KIND;
 
 // The ring keeps the newest entries; a long frame overwrites its own oldest ones.
@@ -881,7 +1196,7 @@ typedef struct D3D12XBOX_COMMAND_BREADCRUMB {
     uint64_t PipelineStateHandle;  // the state that was bound
     uint64_t RootSignatureHandle;  // the signature that was bound
     uint32_t ArgumentCount;        // the command's first count argument
-    uint32_t Reserved;
+    uint32_t Reserved;             // the host failure code for a refused allocator creation, 0 otherwise
 } D3D12XBOX_COMMAND_BREADCRUMB;
 
 // What a device's removal diagnostics hold. `DeviceRemovedReason` is the host's
@@ -925,12 +1240,25 @@ typedef struct D3D12XBOX_TDR_DIAGNOSTICS {
     // is zero learned nothing, which is the honest state of a run with no removal.
     uint32_t LearnedPixelShaderEntries;
     uint32_t LearnedPixelShadersRecorded;
+    // Issue #837: the removal latch's DRED capture counters. `DredCaptured` is
+    // 1 once the first removal captured, `DredSkippedAlreadyCaptured` counts
+    // later removal reports that found the capture already taken and queried
+    // nothing, and `DredFailed` is 1 when the first capture found no DRED
+    // output to read. A healthy device leaves all three zero.
+    uint32_t DredCaptured;
+    uint32_t DredSkippedAlreadyCaptured;
+    uint32_t DredFailed;
+    // Issue #846: the reserved word of the newest ring entry. It holds the host
+    // failure code when the newest entry is a refused allocator creation.
+    uint32_t LastCommandReserved;
+    uint32_t Reserved2;
 } D3D12XBOX_TDR_DIAGNOSTICS;
 
-// What a device's diagnostics hold right now, captured again on this call: the
-// host's removal reason, DRED's own output when the device is removed, and the
-// last commands the ring recorded. A device that is still healthy answers
-// `DeviceRemoved` 0 with the reason `S_OK`.
+// What a device's diagnostics hold: the host's removal reason, the DRED capture
+// the removal latch stored at the first removal report, and the last commands
+// the ring recorded. A read after a removal returns that stored copy and asks
+// DRED nothing again. A device that is still healthy answers `DeviceRemoved` 0
+// with the reason `S_OK`.
 BLACKWALL_D3D12_API int32_t D3D12XboxGetTdrDiagnostics(
     uint64_t device_handle,
     D3D12XBOX_TDR_DIAGNOSTICS* out_diagnostics);
@@ -959,6 +1287,24 @@ BLACKWALL_D3D12_API int32_t D3D12XboxFormatTdrDiagnostics(
 // device and its removal reason. A harness uses it to separate one phase's
 // commands from the next one's.
 BLACKWALL_D3D12_API int32_t D3D12XboxResetTdrDiagnostics(uint64_t device_handle);
+
+// Issue #846: counters of the title-facing command-allocator creation proxy.
+// `Created` counts host allocators the host made, `NullDeviceFallbacks` counts
+// the inert allocators handed to a device with no host adapter (the null-device
+// case, answered S_OK), `HostRefusals` counts the creations a present host
+// device refused (answered with that failure code and a null out pointer), and
+// `LastRefusalCode` is the most recent host refusal code (0 before any).
+typedef struct D3D12XBOX_COMMAND_ALLOCATOR_STATS {
+    uint64_t Created;
+    uint64_t NullDeviceFallbacks;
+    uint64_t HostRefusals;
+    int32_t LastRefusalCode;
+    uint32_t Reserved;
+} D3D12XBOX_COMMAND_ALLOCATOR_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetCommandAllocatorStats(
+    D3D12XBOX_COMMAND_ALLOCATOR_STATS* out_stats);
+BLACKWALL_D3D12_API int32_t D3D12XboxResetCommandAllocatorStats(void);
 
 // ---------------------------------------------------------------------------
 // Milestone 6: Shader Inspection, Root Signatures, Descriptor Heaps & PSOs
@@ -1052,6 +1398,46 @@ typedef struct D3D12XBOX_PIPELINE_CACHE_STATS {
     uint64_t PsoColdEvictions;
     uint64_t PsoHostResidentGraphics;
     uint64_t PsoCompilerFaults;
+    // Issue #576: the in-run preload of the recorded pipeline book at device
+    // creation. `PsoPreloaded` counts the recorded states whose lift finished
+    // (or was already held by the pool), `PsoPreloadDeferred` counts the ones
+    // the warm-start ceiling left for on-demand loading, and `PsoPreloadRefused`
+    // counts the ones refused (no recorded blob, remembered bad, a blob that
+    // does not match the book, or a failed lift). `PsoPreloadAdmitted`,
+    // `PsoPreloadSubmitted`, `PsoPreloadCancelled`, `PsoPreloadEntries`,
+    // `PsoPreloadUnique`, `PsoPreloadAdmittedBytes` and
+    // `PsoPreloadStopReason` (a PreloadStopReason value) complete the counter
+    // set, and `LiftCacheHits` and `LiftCacheMisses` are the device lift
+    // cache's own counts, so a frame that reuses a preloaded module shows a hit
+    // and no second miss.
+    uint64_t PsoPreloadEntries;
+    uint64_t PsoPreloadUnique;
+    uint64_t PsoPreloadAdmitted;
+    uint64_t PsoPreloadSubmitted;
+    uint64_t PsoPreloaded;
+    uint64_t PsoPreloadDeferred;
+    uint64_t PsoPreloadRefused;
+    uint64_t PsoPreloadCancelled;
+    uint64_t PsoPreloadAdmittedBytes;
+    uint64_t PsoPreloadStopReason;
+    uint64_t LiftCacheHits;
+    uint64_t LiftCacheMisses;
+    // Issue #577: the per-state blob cache's asynchronous writer and read-ahead
+    // prefetch. `PsoBlobPending` and `PsoBlobPendingBytes` are the stores queued
+    // for the writer or being written at this moment, `PsoBlobDropped` the
+    // stores the pending-bytes cap refused; `PsoPrefetchHits` and
+    // `PsoPrefetchMisses` are the loads the read-ahead buffer answered and the
+    // loads it did not hold while it was armed, `PsoPrefetchedBytes` the blob
+    // payload bytes it read ahead and validated, and `PsoPrefetchRefused` the
+    // recorded entries refused by their size, digest or header version check.
+    // All zero while the two switches are off.
+    uint64_t PsoBlobPending;
+    uint64_t PsoBlobPendingBytes;
+    uint64_t PsoBlobDropped;
+    uint64_t PsoPrefetchHits;
+    uint64_t PsoPrefetchMisses;
+    uint64_t PsoPrefetchedBytes;
+    uint64_t PsoPrefetchRefused;
 } D3D12XBOX_PIPELINE_CACHE_STATS;
 
 typedef struct D3D12XBOX_RAYTRACING_PSO_DESC {
@@ -1165,6 +1551,19 @@ BLACKWALL_D3D12_API int32_t D3D12XboxInspectConsoleSampler(
     int32_t aniso_point_mip,
     D3D12XBOX_CONSOLE_SAMPLER_INFO* out_info);
 
+// Issue #833: what the device sampler-create slot did with console sampler
+// blocks while BLACKWALL_CONSOLE_SAMPLER_DECODE is armed: blocks decoded into
+// a host sampler and blocks refused by the readable-length or domain guard
+// and staged as the linear-wrap stand-in. Both stay zero while the switch is
+// off. Process wide, cumulative since process start.
+typedef struct D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS {
+    uint64_t Decoded;
+    uint64_t Fallback;
+} D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS;
+
+BLACKWALL_D3D12_API int32_t D3D12XboxGetConsoleSamplerSlotStats(
+    D3D12XBOX_CONSOLE_SAMPLER_SLOT_STATS* out_stats);
+
 // Writes the view a console descriptor names into `heap_handle` at
 // `descriptor_index`. `dxgi_format` is the host format the caller resolved
 // for the resource the descriptor names (0 for a buffer view that is
@@ -1187,6 +1586,35 @@ BLACKWALL_D3D12_API int32_t D3D12XboxWriteConsoleSampler(
     uint32_t descriptor_index,
     const uint32_t words[27],
     int32_t aniso_point_mip);
+
+// Issue #833 test harness probe (NOT retail Xbox ABI): the static samplers of
+// the runtime-coverage twin built for a guest root-signature blob under the
+// live BLACKWALL_CONSOLE_SAMPLER_DECODE state and the remembered console sampler
+// description. It serializes the twin exactly as the twin builder does and
+// reads the samplers back out of the serialized form, so a test can assert the
+// appended static samplers device free. Writes up to `capacity` samplers
+// starting at the first one and answers the twin's total static sampler count,
+// or -1 on a host without D3D12 or a blob the twin refuses.
+typedef struct D3D12XBOX_RUNTIME_COVERAGE_SAMPLER {
+    uint32_t Filter;
+    uint32_t AddressU;
+    uint32_t AddressV;
+    uint32_t AddressW;
+    float MipLodBias;
+    uint32_t MaxAnisotropy;
+    uint32_t ComparisonFunc;
+    uint32_t BorderColor;  // D3D12_STATIC_BORDER_COLOR
+    float MinLod;
+    float MaxLod;
+    uint32_t ShaderRegister;
+    uint32_t RegisterSpace;
+    uint32_t ShaderVisibility;
+} D3D12XBOX_RUNTIME_COVERAGE_SAMPLER;
+BLACKWALL_D3D12_API int32_t BlackwallGetRuntimeCoverageStaticSamplers(
+    const void* guest_blob,
+    size_t guest_bytes,
+    D3D12XBOX_RUNTIME_COVERAGE_SAMPLER* out_samplers,
+    uint32_t capacity);
 
 // ---------------------------------------------------------------------------
 // Bindless descriptor tables and root signature remapping (stage C2)
@@ -1395,6 +1823,11 @@ typedef struct D3D12XBOX_ROOT_BINDING_STATS {
     // process wide while the counters above are per device.
     uint64_t GuestTablesRepublished;
     uint64_t GuestTablesDropped;
+    // Issue #772: table-indirection metadata buffers written and recorded at a
+    // table bind, and table binds whose metadata the plan or the host refused.
+    // Both stay zero while BLACKWALL_TABLE_INDIRECTION_METADATA is off.
+    uint64_t TableMetadataBound;
+    uint64_t TableMetadataRefused;
 } D3D12XBOX_ROOT_BINDING_STATS;
 
 BLACKWALL_D3D12_API int32_t D3D12XboxGetRootBindingStats(
@@ -1631,3 +2064,17 @@ BLACKWALL_BVH_API int32_t XboxBvhDestroy(uint64_t handle);
 //     Drops a structure the builder kept for the title, with its resources.
 
 }  // extern "C"
+
+// Issue #846: formats the two command-allocator outcome fields the shim [STATS]
+// line carries ("cmdalloc_null_device=<n> cmdalloc_host_refused=<n> "), so the
+// stats line and the device-free test read the same text.
+inline void FormatCommandAllocatorStatsFields(char* out, size_t capacity,
+                                              uint64_t null_device_fallbacks,
+                                              uint64_t host_refusals) noexcept {
+    if (out == nullptr || capacity == 0) return;
+    const int written = std::snprintf(
+        out, capacity, "cmdalloc_null_device=%llu cmdalloc_host_refused=%llu ",
+        static_cast<unsigned long long>(null_device_fallbacks),
+        static_cast<unsigned long long>(host_refusals));
+    if (written < 0) out[0] = '\0';
+}

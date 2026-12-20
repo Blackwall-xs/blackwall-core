@@ -152,7 +152,23 @@ struct LiftOptions {
     // fields of their own (`host_wave_size`, `pixel_heap_index`,
     // `lds_wave_fences`).
     uint32_t host_device_class_tag = 0;
+
+    // Issue #644: the RDNA 2 driver hazard gates this lift applies, as the bits
+    // `blackwall::HazardGate` (`shader_ir.h`) names. Zero (every gate off, the
+    // default) emits the module bytes the tree emitted before the gates
+    // existed. The count-test fold is the one gate that also reads
+    // `host_device_class_tag`: it fires only when the AMD bit is set, never on
+    // another vendor's class. The mask is folded into the lift key, so a
+    // changed gate set invalidates cached translations.
+    uint32_t hazard_gates = 0;
 };
+
+/// Issue #644: whether the repeated-count test fold runs for a lift under
+/// `options`. The `count-fold` gate bit must be set and the device class tag
+/// must carry the AMD vendor bit, so the fold fires on an AMD host class and
+/// never on another class: a zero tag and the RDNA 2 bit on its own both answer
+/// false.
+bool HazardCountTestFoldEnabled(const LiftOptions& options) noexcept;
 
 /// The iteration cap a guarded loop's counter reaches before the guard takes
 /// its exit edge, for a program of `stage` (stage i354).  The cap is per stage
@@ -183,6 +199,23 @@ inline constexpr const char* kLoopReportEnvVar = "BLACKWALL_LOOP_REPORT";
 inline constexpr const char* kLoopShapeEnvVar = "BLACKWALL_LOOP_SHAPE";
 bool LoopReportEnabled() noexcept;
 bool LoopShapeEnabled() noexcept;
+
+/// Issue #639 switch: the mode register's effect on the float operations after
+/// a write, and the mid-block wave-ending trap forms.  Opt-in, exact "1" only,
+/// and read fresh on every lift so a test can flip it in process.  With the
+/// switch off the lift emits the bytes it emitted before the stage existed:
+/// a mode write only changes what a later register read answers, and a trap in
+/// the middle of a block is left whole.  With it on, a write of the mode
+/// register's rounding or denormal field to a value other than the reset state
+/// is recorded in the lift report and named in `LiftReport::unsupported_opcodes`
+/// when a float operation can follow it, so `kReject` refuses the program
+/// instead of emitting a numeric path with the wrong rounding; and a trap form
+/// ends its block on a branch to a shared trap exit whether or not it is the
+/// last instruction, with the dead successor edges dropped from the successors'
+/// phis.  The switch is folded into the lift key because it changes the emitted
+/// module.
+inline constexpr const char* kShaderModeTrapsEnvVar = "BLACKWALL_SHADER_MODE_TRAPS";
+bool ShaderModeTrapsEnabled() noexcept;
 
 // Issue #564: the prefix the refusal message carries when a lift runs under
 // `LiftOptions::UnsupportedOpcode::kReject` and the program uses forms the
@@ -264,6 +297,17 @@ struct LiftReport {
     // loops.  A loop the recovery left alone - a prefix scan, or a wave reduced
     // by something other than one of those operations - is not counted.
     uint32_t wave_reductions = 0;
+    // How many of those loops had their latch back edge emitted as the
+    // constant false, one per collapsed whole-wave reduction: the header's
+    // intrinsic answered what the loop would have accumulated, so the edge that
+    // would come back for the next iteration is never taken and the exit block
+    // carries the intrinsic's answer on both of its edges.  Issue #573: the
+    // header emitted the intrinsic but the latch kept its back edge, so the
+    // loop still ran every iteration and the value that left it was the
+    // intrinsic of the last iteration's accumulator, not the reduction of the
+    // value the loop entered with.  This field counts the edges that are gone,
+    // so a device-free test can pin the rule.
+    uint32_t wave_reduction_back_edges_elided = 0;
     // Stage i354: how many natural loops the structuring named were bounded with
     // an iteration counter and a guard edge, and the cap they were bounded at.  A
     // loop whose carried value the optimizer folds away - the header phi's
@@ -285,6 +329,15 @@ struct LiftReport {
     // cold lift no longer; that is a cache format change, not this stage's.
     uint32_t loop_guards = 0;
     uint32_t loop_counter_cap = 0;
+    // Issue #644: what the RDNA 2 driver hazard gates did to this module.
+    // `pixel_discard_exits` counts the pixel discard calls moved into the one
+    // exit block (gate 2), `count_test_edges_folded` the join edges the
+    // repeated-count fold bypassed (gate 3) and `wave_lane_reads_masked` the
+    // wave-lane read indices the mask rule covered (gate 4). Each is zero when
+    // its gate is off or the program has nothing for the gate to act on.
+    uint32_t pixel_discard_exits = 0;
+    uint32_t count_test_edges_folded = 0;
+    uint32_t wave_lane_reads_masked = 0;
     // Issue #527: how many natural loops the exemption above took off the cap
     // because the loop is literal-counted (the program states a finite count
     // through its own scalar counter, compare and add).  A loop named here has
@@ -302,6 +355,18 @@ struct LiftReport {
     // counter only: a lift cache hit reports 0, because the counter is not
     // stored in the cached module.
     uint32_t view_index_clamps = 0;
+    // Issue #639: the mid-block wave-ending forms (`s_sethalt`, `s_setkill`,
+    // `s_trap`, and the halt variant of `s_sendmsg`) that ended their block
+    // before the block's last instruction because `BLACKWALL_SHADER_MODE_TRAPS`
+    // was armed.  Zero with the switch off or for a program with no such form.
+    uint32_t mid_block_traps = 0;
+    // Issue #639: how many writes of the mode register's rounding or denormal
+    // field were flagged because a float operation can follow the write and the
+    // written value differs from the register's reset state (or is run-time
+    // unknown).  Each flagged write's form name is also in
+    // `unsupported_opcodes`, so `kReject` refuses the program and `kDiagnose`
+    // reports it while keeping the old module.  Zero with the switch off.
+    uint32_t float_mode_writes = 0;
     // The instructions of the program whose lowering has no DXIL form, by name,
     // sorted and deduplicated.  An empty list is a module that lowered whole;
     // a name here is an instruction that fell through to the conservative

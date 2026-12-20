@@ -8,12 +8,14 @@
 
 #include "blackwall/bench/targets.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <string>
 #include <vector>
 
 #include "blackwall/bench/benchmark.h"
+#include "blackwall/bench/statistics.h"
 #include "report_internal.h"
 
 namespace blackwall::bench {
@@ -52,6 +54,14 @@ bool Positive(double value) noexcept {
     return std::isfinite(value) && value > 0.0;
 }
 
+// A row a frame log produced carries its own missing-reading reasons: the host
+// could have measured copies, memory or a ladder, but the log does not carry
+// them, and a note that says "this host does not report" would name the wrong
+// cause.
+bool FromFrameLog(const AdapterMeasurement& adapter) noexcept {
+    return adapter.source == kReportSourceFrameLog;
+}
+
 // The output resolution a rung was upscaled onto: the rung's own copy of it, or
 // the adapter row's when the rung does not carry one.
 Resolution RungOutput(const ResolutionRungMeasurement& rung, const AdapterMeasurement& adapter) {
@@ -62,14 +72,17 @@ AdapterReading ReadFrameTime(const AdapterMeasurement& adapter, Stage4Metric met
     AdapterReading reading;
     const FrameTimeReport& report = adapter.frame_time;
     if (report.frames == 0) {
-        reading.note = "the frame loop recorded no frame interval";
+        reading.note = FromFrameLog(adapter) ? "the frame log carries no frame record"
+                                             : "the frame loop recorded no frame interval";
         return reading;
     }
     const double value = metric == Stage4Metric::FrameTimeMeanMs     ? report.mean_ms
                          : metric == Stage4Metric::FrameTimeP95Ms    ? report.p95_ms
                                                                      : report.p99_ms;
     if (!Positive(value)) {
-        reading.note = "the frame-time report carries no positive interval";
+        reading.note = FromFrameLog(adapter)
+                           ? "the frame log carries no positive frame period"
+                           : "the frame-time report carries no positive interval";
         return reading;
     }
     reading.measured = true;
@@ -82,13 +95,20 @@ AdapterReading ReadFramerate(const AdapterMeasurement& adapter, Stage4Metric met
     const FramerateReport& report =
         metric == Stage4Metric::RenderedFps ? adapter.rendered : adapter.presented;
     if (report.frames == 0) {
-        reading.note = metric == Stage4Metric::RenderedFps
-                           ? "no rendered frame was recorded"
-                           : "no present was recorded";
+        if (FromFrameLog(adapter)) {
+            reading.note = metric == Stage4Metric::RenderedFps
+                               ? "the frame log carries no frame record"
+                               : "the frame log carries no presented frame";
+        } else {
+            reading.note = metric == Stage4Metric::RenderedFps
+                               ? "no rendered frame was recorded"
+                               : "no present was recorded";
+        }
         return reading;
     }
     if (!Positive(report.fps)) {
-        reading.note = "the framerate report carries no positive rate";
+        reading.note = FromFrameLog(adapter) ? "the frame log carries no positive time span"
+                                             : "the framerate report carries no positive rate";
         return reading;
     }
     reading.measured = true;
@@ -98,6 +118,10 @@ AdapterReading ReadFramerate(const AdapterMeasurement& adapter, Stage4Metric met
 
 AdapterReading ReadCopies(const AdapterMeasurement& adapter) {
     AdapterReading reading;
+    if (FromFrameLog(adapter)) {
+        reading.note = "the frame log records no copy traffic";
+        return reading;
+    }
     if (adapter.copies.frames == 0) {
         reading.note = "no copy sample was taken";
         return reading;
@@ -113,6 +137,10 @@ AdapterReading ReadCopies(const AdapterMeasurement& adapter) {
 AdapterReading ReadMemory(const AdapterMeasurement& adapter, Stage4Metric metric) {
     AdapterReading reading;
     const ProcessMemoryReport& memory = adapter.memory;
+    if (FromFrameLog(adapter)) {
+        reading.note = "the frame log carries no process memory reading";
+        return reading;
+    }
     if (!memory.measured) {
         reading.note = "this host does not report its own process memory";
         return reading;
@@ -130,6 +158,10 @@ AdapterReading ReadMemory(const AdapterMeasurement& adapter, Stage4Metric metric
 
 AdapterReading ReadLadder(const AdapterMeasurement& adapter, Stage4Metric metric) {
     AdapterReading reading;
+    if (FromFrameLog(adapter)) {
+        reading.note = "the frame log carries no resolution ladder";
+        return reading;
+    }
     if (adapter.rungs.empty()) {
         reading.note = "no resolution ladder ran";
         return reading;
@@ -201,6 +233,26 @@ std::string MetricList(const std::vector<const Stage4MetricResult*>& rows) {
         list += row->name;
     }
     return list;
+}
+
+// Issue #755: the band metrics whose status is fail, in one comma list, so a
+// failed memory band says which of its three readings it failed on.
+std::string MemoryBandFailureDetail(const gpu::MemoryBudgetMeasurement& measured) {
+    const struct {
+        gpu::MemoryBudgetStatus status;
+        const char* name;
+    } parts[] = {{measured.rss, "rss"}, {measured.commit, "commit"}, {measured.gpu, "gpu"}};
+    std::string detail;
+    for (const auto& part : parts) {
+        if (part.status != gpu::MemoryBudgetStatus::kFail) {
+            continue;
+        }
+        if (!detail.empty()) {
+            detail += ", ";
+        }
+        detail += part.name;
+    }
+    return detail;
 }
 
 Stage4Targets SyntheticProfile() {
@@ -320,7 +372,54 @@ Status ParseStage4BudgetTier(const std::string& text, Stage4BudgetTier& out) {
                          "unknown budget tier id '" + text + "': known tiers are " + known);
 }
 
+Stage4MemoryBand Stage4MemoryBandForDevice(uint64_t dedicated_video_memory) noexcept {
+    Stage4MemoryBand selection;
+    if (dedicated_video_memory > 0) {
+        selection.has_band = true;
+        selection.band = gpu::ClassifyVramBand(dedicated_video_memory);
+    }
+    return selection;
+}
+
+Status ParseStage4MemoryBand(const std::string& text, Stage4MemoryBand& out) {
+    const gpu::VramBand bands[] = {gpu::VramBand::kUnder4GiB, gpu::VramBand::k4To6GiB,
+                                   gpu::VramBand::k6To10GiB, gpu::VramBand::k10To16GiB,
+                                   gpu::VramBand::k16GiBPlus};
+    for (const gpu::VramBand band : bands) {
+        if (text == gpu::VramBandName(band)) {
+            out.has_band = true;
+            out.band = band;
+            return Status::Ok();
+        }
+    }
+    return Status::Error(
+        StatusCode::InvalidArgument,
+        "unknown memory band '" + text +
+            "': known bands are under-4gib, 4to6gib, 6to10gib, 10to16gib and 16gib-plus");
+}
+
+Stage4MemoryBand Stage4MemoryBandForMeasurement(const TitleMeasurement& measurement,
+                                                const Stage4MemoryBand& option) noexcept {
+    uint64_t narrowest = 0;
+    for (const AdapterMeasurement& adapter : measurement.adapters) {
+        if (adapter.dedicated_video_memory == 0) {
+            continue;
+        }
+        if (narrowest == 0 || adapter.dedicated_video_memory < narrowest) {
+            narrowest = adapter.dedicated_video_memory;
+        }
+    }
+    if (narrowest > 0) {
+        return Stage4MemoryBandForDevice(narrowest);
+    }
+    return option;
+}
+
 Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept {
+    return Stage4TierBudgetFor(tier, Stage4MemoryBand{});
+}
+
+Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier, const Stage4MemoryBand& band) noexcept {
     Stage4TierBudget budget;
     budget.tier = tier;
     budget.id = Stage4BudgetTierName(tier);
@@ -333,14 +432,32 @@ Stage4TierBudget Stage4TierBudgetFor(Stage4BudgetTier tier) noexcept {
     budget.frame_time_p99_ms = kP99BudgetFactor * frame_budget_ms;
     budget.ladder_rungs = kGenericTierLadderRungs;
     budget.ladder_scaled_rungs = kGenericTierLadderScaledRungs;
+    if (band.has_band) {
+        // Issue #755: the three cost ceilings of the band's memory policy: the
+        // copy row takes the tracked GPU ceiling, the two process-memory rows
+        // their own ceilings.
+        const gpu::MemoryBudgetPolicy policy = gpu::MemoryBudgetPolicyForBand(band.band);
+        budget.has_memory_band = true;
+        budget.memory_band = band.band;
+        budget.bytes_copied_per_frame = static_cast<double>(policy.limits.gpu_bytes);
+        budget.peak_rss_bytes = static_cast<double>(policy.limits.rss_bytes);
+        budget.peak_commit_bytes = static_cast<double>(policy.limits.commit_bytes);
+    }
     return budget;
 }
 
 Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier) {
-    const Stage4TierBudget budget = Stage4TierBudgetFor(tier);
+    return Stage4BudgetTierTargets(title_id, tier, Stage4MemoryBand{});
+}
+
+Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetTier tier,
+                                      const Stage4MemoryBand& band) {
+    const Stage4TierBudget budget = Stage4TierBudgetFor(tier, band);
     Stage4Targets targets;
     targets.title_id = title_id;
     targets.budget_tier = budget.id;
+    targets.has_memory_band = budget.has_memory_band;
+    targets.memory_band = budget.memory_band;
     targets.source =
         std::string("The generic ") + budget.id + " performance budget tier: a " +
         detail::FormatFixed(budget.frame_time_mean_ms) + " ms mean frame-time ceiling (the " +
@@ -351,7 +468,20 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
         ", at least " + std::to_string(static_cast<uint32_t>(budget.ladder_rungs)) +
         " ladder rung with " +
         std::to_string(static_cast<uint32_t>(budget.ladder_scaled_rungs)) +
-        " scaled rungs required. The memory and copy rows are measured and carry no tier threshold.";
+        " scaled rungs required. ";
+    if (budget.has_memory_band) {
+        targets.source += std::string("The memory and copy rows take the ") +
+                          gpu::VramBandName(budget.memory_band) +
+                          " VRAM band's memory policy ceilings: " +
+                          std::to_string(static_cast<uint64_t>(budget.bytes_copied_per_frame)) +
+                          " bytes copied per frame (the tracked GPU ceiling), " +
+                          std::to_string(static_cast<uint64_t>(budget.peak_rss_bytes)) +
+                          " bytes peak RSS and " +
+                          std::to_string(static_cast<uint64_t>(budget.peak_commit_bytes)) +
+                          " bytes peak commit.";
+    } else {
+        targets.source += "The memory and copy rows are measured and carry no tier threshold.";
+    }
     targets.targets = {
         {Stage4Metric::FrameTimeMeanMs, budget.frame_time_mean_ms},
         {Stage4Metric::FrameTimeP95Ms, budget.frame_time_p95_ms},
@@ -361,6 +491,12 @@ Stage4Targets Stage4BudgetTierTargets(const std::string& title_id, Stage4BudgetT
         {Stage4Metric::LadderRungs, budget.ladder_rungs},
         {Stage4Metric::LadderScaledRungs, budget.ladder_scaled_rungs},
     };
+    if (budget.has_memory_band) {
+        targets.targets.push_back(
+            {Stage4Metric::BytesCopiedPerFrame, budget.bytes_copied_per_frame});
+        targets.targets.push_back({Stage4Metric::PeakRssBytes, budget.peak_rss_bytes});
+        targets.targets.push_back({Stage4Metric::PeakCommitBytes, budget.peak_commit_bytes});
+    }
     return targets;
 }
 
@@ -383,6 +519,8 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
     verdict.targets_enforced = enforce_targets;
     verdict.profile = targets.title_id;
     verdict.budget_tier = targets.budget_tier;
+    verdict.memory_band =
+        targets.has_memory_band ? gpu::VramBandName(targets.memory_band) : std::string();
     verdict.source = targets.source;
 
     for (const Stage4Metric metric : kAllMetrics) {
@@ -441,7 +579,63 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
     }
 
     verdict.measured_per_title = unmeasured.empty() && !measurement.adapters.empty();
-    verdict.targets_met = !targets.targets.empty() && outside.empty() && verdict.measured_per_title;
+
+    // Issue #582: evaluate every measured adapter against the generic
+    // VRAM-band policy of its own dedicated VRAM and keep the worst reading.
+    // Issue #755: an adapter that publishes no dedicated VRAM is judged at the
+    // band a tier selected, when one was selected, rather than at the lowest
+    // band.
+    for (const AdapterMeasurement& adapter : measurement.adapters) {
+        if (!adapter.memory.measured) {
+            continue;
+        }
+        gpu::MemoryBudgetUsage usage;
+        usage.rss_bytes = adapter.memory.rss_bytes;
+        usage.peak_rss_bytes = adapter.memory.peak_rss_bytes;
+        usage.commit_bytes = adapter.memory.commit_bytes;
+        usage.peak_commit_bytes = adapter.memory.peak_commit_bytes;
+        usage.tracked_gpu_bytes = adapter.memory.tracked_gpu_bytes;
+        usage.peak_tracked_gpu_bytes = adapter.memory.peak_tracked_gpu_bytes;
+        const gpu::MemoryBudgetPolicy policy =
+            adapter.dedicated_video_memory == 0 && targets.has_memory_band
+                ? gpu::MemoryBudgetPolicyForBand(targets.memory_band)
+                : gpu::MemoryBudgetPolicyForDevice(adapter.dedicated_video_memory);
+        const gpu::MemoryBudgetMeasurement measured = gpu::EvaluateMemoryBudget(usage, policy);
+        if (!verdict.has_memory_budget ||
+            static_cast<uint32_t>(measured.overall) >
+                static_cast<uint32_t>(verdict.memory_budget.overall)) {
+            const gpu::MemoryBudgetStatus rss =
+                verdict.has_memory_budget ? std::max(verdict.memory_budget.rss, measured.rss)
+                                          : measured.rss;
+            const gpu::MemoryBudgetStatus commit =
+                verdict.has_memory_budget ? std::max(verdict.memory_budget.commit, measured.commit)
+                                          : measured.commit;
+            const gpu::MemoryBudgetStatus gpu_status =
+                verdict.has_memory_budget ? std::max(verdict.memory_budget.gpu, measured.gpu)
+                                          : measured.gpu;
+            verdict.memory_budget = measured;
+            verdict.memory_budget.rss = rss;
+            verdict.memory_budget.commit = commit;
+            verdict.memory_budget.gpu = gpu_status;
+            verdict.has_memory_budget = true;
+        } else {
+            verdict.memory_budget.rss = std::max(verdict.memory_budget.rss, measured.rss);
+            verdict.memory_budget.commit =
+                std::max(verdict.memory_budget.commit, measured.commit);
+            verdict.memory_budget.gpu = std::max(verdict.memory_budget.gpu, measured.gpu);
+            verdict.memory_budget.overall =
+                std::max(verdict.memory_budget.overall, measured.overall);
+        }
+    }
+
+    // Issue #755: the memory band status is a gate input. A band marked fail is
+    // a run outside its memory budget whatever the metric rows say, so the
+    // targets gate cannot be met.
+    const bool memory_band_failed =
+        verdict.has_memory_budget &&
+        verdict.memory_budget.overall == gpu::MemoryBudgetStatus::kFail;
+    verdict.targets_met = !targets.targets.empty() && outside.empty() &&
+                          verdict.measured_per_title && !memory_band_failed;
 
     std::string summary;
     if (!verdict.measured_per_title) {
@@ -470,9 +664,19 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
                   " Stage 4 metrics were measured; targets: PASS - every metric is inside its "
                   "target";
     } else {
-        summary = "measured per title: PASS; targets: FAIL - " +
-                  std::to_string(outside.size()) + " metric(s) outside target (" +
-                  MetricList(outside) + ")";
+        summary = "measured per title: PASS; targets: FAIL - ";
+        if (memory_band_failed) {
+            summary += "memory band " +
+                       std::string(gpu::VramBandName(verdict.memory_budget.band)) +
+                       " status is fail (" + MemoryBandFailureDetail(verdict.memory_budget) + ")";
+            if (!outside.empty()) {
+                summary += "; " + std::to_string(outside.size()) +
+                           " metric(s) outside target (" + MetricList(outside) + ")";
+            }
+        } else {
+            summary += std::to_string(outside.size()) + " metric(s) outside target (" +
+                       MetricList(outside) + ")";
+        }
         if (!verdict.targets_enforced) {
             summary += ", not enforced on this run";
         }
@@ -482,10 +686,117 @@ Stage4Verdict EvaluateStage4(const TitleMeasurement& measurement, const Stage4Ta
         if (!verdict.budget_tier.empty()) {
             summary += ", budget tier: " + verdict.budget_tier;
         }
+        if (!verdict.memory_band.empty()) {
+            summary += ", memory band: " + verdict.memory_band;
+        }
         summary += ")";
     }
     verdict.summary = summary;
     return verdict;
+}
+
+TitleMeasurement Stage4ReportFromFrameLog(const std::vector<blackwall::FrameLogSample>& samples,
+                                          const std::string& title_id,
+                                          const Stage4Targets& targets, bool enforce_targets) {
+    // The one frame-period rule the frame log's own session summary uses, so
+    // the report and the log cannot disagree about the same records.
+    const FramePeriodStatistics period = SummarizeFramePeriods(samples);
+    uint64_t span_us = 0;
+    size_t presented_records = 0;
+    std::vector<double> periods_ms;
+    periods_ms.reserve(samples.size());
+    for (const blackwall::FrameLogSample& sample : samples) {
+        const uint64_t period_us = sample.cpu_us + sample.gpu_wait_us;
+        span_us += period_us;
+        periods_ms.push_back(static_cast<double>(period_us) / 1000.0);
+        if (!sample.dropped) {
+            ++presented_records;
+        }
+    }
+    const double mean_ms = static_cast<double>(period.mean_us) / 1000.0;
+    const double p99_ms = static_cast<double>(period.p99_us) / 1000.0;
+    // The frame-time row carries the whole series, not only the summary's
+    // percentiles: the smallest period, the nearest-rank median and the
+    // population deviation about the reported mean are the same rules
+    // ComputeFrameTimeReport applies to a harness row, so a frame-log report
+    // leaves no frame-time field at zero for a log that has records.
+    double min_ms = 0.0;
+    double p50_ms = 0.0;
+    double stddev_ms = 0.0;
+    if (!periods_ms.empty()) {
+        std::sort(periods_ms.begin(), periods_ms.end());
+        min_ms = periods_ms.front();
+        p50_ms = NearestRank(periods_ms, 0.50);
+        stddev_ms = PopulationStddev(periods_ms, mean_ms);
+    }
+    const double span_seconds = static_cast<double>(span_us) / 1000000.0;
+    const double rendered_fps =
+        span_us > 0 && period.frames > 0
+            ? static_cast<double>(period.frames) / span_seconds
+            : 0.0;
+    const double presented_fps =
+        span_us > 0 && presented_records > 0
+            ? static_cast<double>(presented_records) / span_seconds
+            : 0.0;
+    const double one_percent_low_fps = p99_ms > 0.0 ? 1000.0 / p99_ms : 0.0;
+
+    AdapterMeasurement adapter{};
+    adapter.description = "frame log";
+    // Nothing was staged and no heap was opened: the row describes a log.
+    adapter.needs_staging_copy = false;
+    adapter.source = kReportSourceFrameLog;
+    adapter.frame_time.frames = period.frames;
+    adapter.frame_time.total_ms = static_cast<double>(span_us) / 1000.0;
+    adapter.frame_time.mean_ms = mean_ms;
+    adapter.frame_time.min_ms = min_ms;
+    // The largest period the summary measured, which is the last of the sorted
+    // series the minimum came from.
+    adapter.frame_time.max_ms = static_cast<double>(period.max_us) / 1000.0;
+    adapter.frame_time.p50_ms = p50_ms;
+    adapter.frame_time.p95_ms = static_cast<double>(period.p95_us) / 1000.0;
+    adapter.frame_time.p99_ms = p99_ms;
+    adapter.frame_time.stddev_ms = stddev_ms;
+    adapter.frame_time.fps = rendered_fps;
+    // The two throughput counters share the period statistics: the log has one
+    // frame period per record, and what separates the counters is whether the
+    // present was refused (the record's `dropped` flag).
+    adapter.rendered.frames = period.frames;
+    adapter.rendered.fps = rendered_fps;
+    adapter.rendered.frame_ms_mean = mean_ms;
+    adapter.rendered.frame_ms_p99 = p99_ms;
+    adapter.rendered.one_percent_low_fps = one_percent_low_fps;
+    adapter.rendered.dropped_presents = period.frames - presented_records;
+    adapter.presented.frames = presented_records;
+    adapter.presented.fps = presented_fps;
+    adapter.presented.frame_ms_mean = mean_ms;
+    adapter.presented.frame_ms_p99 = p99_ms;
+    adapter.presented.one_percent_low_fps = one_percent_low_fps;
+
+    TitleMeasurement measurement{};
+    measurement.title_id = title_id.empty() ? kFrameLogReportTitleId : title_id;
+    measurement.host = "frame log (offline)";
+    measurement.arms = {"frame-log"};
+    measurement.adapters.push_back(adapter);
+    measurement.notes.push_back(
+        "This report was derived from a frame log offline: the frame times are the frame periods "
+        "(cpu_us + gpu_wait_us) of its records, the two rates are the record count and the "
+        "non-dropped record count over the total period span, and no workload ran and no adapter "
+        "was opened.");
+    measurement.notes.push_back(
+        "A frame log carries no copy traffic, no process memory and no resolution ladder, so "
+        "those Stage 4 metrics are reported unmeasured and fail the measured-per-title gate.");
+    // Issue #757: the optional GPU execution time is reported on its own field
+    // when the records carry gpu_us, separately from the frame period and never
+    // as a Stage 4 metric row.
+    if (period.gpu_frames > 0) {
+        measurement.gpu_time.measured = true;
+        measurement.gpu_time.frames = period.gpu_frames;
+        measurement.gpu_time.mean_ms = static_cast<double>(period.gpu_mean_us) / 1000.0;
+        measurement.gpu_time.p95_ms = static_cast<double>(period.gpu_p95_us) / 1000.0;
+        measurement.gpu_time.max_ms = static_cast<double>(period.gpu_max_us) / 1000.0;
+    }
+    measurement.stage4 = EvaluateStage4(measurement, targets, enforce_targets);
+    return measurement;
 }
 
 bool Stage4Passed(const Stage4Verdict& verdict) noexcept {
@@ -502,6 +813,12 @@ std::string Stage4FailureText(const Stage4Verdict& verdict) {
     std::string text = "stage4: ";
     text += Stage4Passed(verdict) ? "PASS" : "FAIL";
     text += " - " + verdict.summary + "\n";
+    if (verdict.has_memory_budget &&
+        verdict.memory_budget.overall == gpu::MemoryBudgetStatus::kFail) {
+        text += "  memory_budget: band " +
+                std::string(gpu::VramBandName(verdict.memory_budget.band)) + " status fail (" +
+                MemoryBandFailureDetail(verdict.memory_budget) + ")\n";
+    }
     for (const Stage4MetricResult& row : verdict.metrics) {
         if (row.measured && (!row.has_target || row.target_met)) {
             continue;

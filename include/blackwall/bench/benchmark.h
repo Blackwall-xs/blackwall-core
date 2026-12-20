@@ -81,10 +81,23 @@ const char* CacheModeName(CacheMode mode) noexcept;
 // A hit is a range whose rung the cache already held; a miss is one the run
 // had to translate through ADR 0004's policy. `entries` is the cache's size at
 // the end of the run, which is how many distinct ranges it covers.
+//
+// Issue #841 adds the additive `shader_cache` and `pso_cache` sub-objects,
+// each with the same three counters, over the harness's synthetic shader blob
+// set. They are driven by the same cache mode: a warm run keeps what its
+// warm-up frames stored, a cold run clears both before the recorded frames.
+struct CacheKindStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    uint64_t entries = 0;
+};
+
 struct CacheStats {
     uint64_t hits = 0;
     uint64_t misses = 0;
     uint64_t entries = 0;
+    CacheKindStats shader_cache;
+    CacheKindStats pso_cache;
 };
 
 // ---------------------------------------------------------------------------
@@ -176,7 +189,10 @@ private:
 // the two never disagree about the drift. `one_percent_low_fps` is the rate the
 // slowest 1% of intervals implies: 1000 divided by `frame_ms_p99`. Two separate
 // recorders feed this struct, one over rendered frames and one over presents,
-// which is why the two can disagree in a run whose present is throttled.
+// which is why the two can disagree in a run whose present is throttled. A
+// frame-log row is the exception: `presented_fps` counts the non-dropped records
+// over the period span while `presented_frame_ms_mean` covers every period, so
+// on that row the two can disagree.
 struct FramerateReport {
     uint64_t frames = 0;
     double fps = 0.0;
@@ -283,6 +299,9 @@ struct ProcessMemorySample {
     uint64_t commit_bytes = 0;
     uint64_t peak_commit_bytes = 0;
     uint64_t page_faults = 0;
+    // Issue #582: GPU allocation bytes the runner tracks through the shared
+    // XMem page registry, and the largest value the sampler has seen.
+    uint64_t tracked_gpu_bytes = 0;
     bool measured = false;
 };
 
@@ -304,6 +323,8 @@ struct ProcessMemoryReport {
     uint64_t observed_peak_rss_bytes = 0;
     uint64_t observed_peak_commit_bytes = 0;
     uint64_t page_faults = 0;
+    uint64_t tracked_gpu_bytes = 0;
+    uint64_t peak_tracked_gpu_bytes = 0;
     bool measured = false;
 };
 
@@ -333,6 +354,8 @@ private:
     uint64_t observed_peak_commit_bytes_ = 0;
     uint64_t peak_rss_bytes_ = 0;
     uint64_t peak_commit_bytes_ = 0;
+    uint64_t tracked_gpu_bytes_ = 0;
+    uint64_t peak_tracked_gpu_bytes_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -484,6 +507,11 @@ struct AdapterMeasurement {
     // mode the run started in.
     Resolution output_resolution;
     std::string cache_mode;
+    // Where this row's numbers came from, written in the report beside
+    // `cache_mode`: `workload` (kReportSourceWorkload) for a harness run and
+    // `frame_log` (kReportSourceFrameLog) for a report derived from a frame log
+    // (issue #650). Empty on a row a caller built by hand and did not mark.
+    std::string source;
     CacheStats cache;
     // The adapter row's own memory reading: the peak and faults of the run that
     // produced `frame_time`, which is the rung that matches the output
@@ -608,6 +636,11 @@ struct TitleMeasurement {
     // `EvaluateStage4`. Empty `stage4.title_id` means the run was not evaluated,
     // and the report then carries no verdict rather than a pass by default.
     Stage4Verdict stage4;
+
+    // Issue #757: the optional per-frame GPU execution time a frame log
+    // carries in `gpu_us`, filled by `Stage4ReportFromFrameLog` when the log
+    // measured it. Reported beside the Stage 4 rows, never in one of them.
+    Stage4GpuTime gpu_time;
 
     // The comparison the writer reports, computed from `adapters`.
     AdapterComparison Compare() const { return CompareAdapters(adapters); }

@@ -11,6 +11,10 @@
 //
 // No title, no package and no game data take part: what is measured is the
 // runner's own frame loop and memory machinery on this host.
+//
+// Issue #650: `--from-frame-log PATH` skips the workload and builds the same
+// report, verdict and exit codes from a run's frame log instead (a device-free
+// read of docs/FRAME_LOG.md's records).
 
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +35,7 @@
 #endif
 
 #include "blackwall/bench/benchmark.h"
+#include "blackwall/runtime/frame_log.h"
 
 namespace {
 
@@ -43,7 +48,16 @@ constexpr uint64_t kStoreCapacityBytes = 1024ull * 1024ull * 1024ull;
 struct CliOptions {
     blackwall::bench::BenchOptions bench{};
     std::string title_id = "blackwall-synthetic";
+    // Whether --title named one: a frame-log report with no --title is filed
+    // under the generic frame-log id, not the synthetic profile id.
+    bool has_title = false;
     std::string json_path;
+    // A frame log to judge instead of the synthetic workload (issue #650).
+    // `has_frame_log` is the flag's presence, not the path: an empty path from
+    // `--from-frame-log ""` is a usage error and must not fall through to the
+    // synthetic workload.
+    std::string frame_log_path;
+    bool has_frame_log = false;
     // M3: whether the run is judged by the Stage 4 gate, and whether the title's
     // thresholds count. The measured-per-title gate is always enforced; only the
     // thresholds are the caller's decision.
@@ -53,6 +67,10 @@ struct CliOptions {
     // wins over any title-id profile, including the synthetic one.
     bool has_budget_tier = false;
     blackwall::bench::Stage4BudgetTier budget_tier = blackwall::bench::Stage4BudgetTier::Fps30;
+    // Issue #755: the VRAM band a budget tier's three memory and copy ceilings
+    // come from when the host publishes no dedicated VRAM. With no band the
+    // three rows stay measured and carry no ceiling.
+    blackwall::bench::Stage4MemoryBand memory_band{};
 };
 
 void PrintUsage() {
@@ -64,6 +82,11 @@ void PrintUsage() {
         "  --pages N                  64 KiB pages a frame's sample range covers (1-512,\n"
         "                             default 32; the ladder derives its own from the rung)\n"
         "  --title ID                 the title id the report is filed under\n"
+        "  --from-frame-log PATH      judge a run's frame log instead of running the\n"
+        "                             synthetic workload: the log's frame periods give\n"
+        "                             the frame times and the rates, the metrics the log\n"
+        "                             cannot carry are reported unmeasured and fail the\n"
+        "                             measured-per-title gate (no adapter is opened)\n"
         "  --json PATH                also write the machine-readable report\n"
         "  --output-resolution WxH    the one output resolution (default 1920x1080)\n"
         "  --internal-resolutions LIST comma-separated WxH rungs, e.g. 1280x720,1920x1080,\n"
@@ -85,6 +108,11 @@ void PrintUsage() {
         "  --budget-tier ID           judge the run against a generic performance budget\n"
         "                             tier, 30fps or 60fps, instead of the title-id profile;\n"
         "                             an unknown or malformed id is refused (default: none)\n"
+        "  --memory-band BAND         the VRAM band a budget tier's three memory and copy\n"
+        "                             ceilings come from: under-4gib, 4to6gib, 6to10gib,\n"
+        "                             10to16gib or 16gib-plus. Used only when no adapter\n"
+        "                             publishes dedicated VRAM (default: none, the three\n"
+        "                             rows stay measured and carry no ceiling)\n"
         "\n"
         "exit status: 0 the run and its gates passed, 1 the run failed, 2 the Stage 4 gate\n"
         "failed\n");
@@ -217,8 +245,12 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
             if (!ParseCount(argv[++index], options.bench.pages_per_frame)) return false;
         } else if (flag == "--title" && has_value) {
             options.title_id = argv[++index];
+            options.has_title = true;
         } else if (flag == "--json" && has_value) {
             options.json_path = argv[++index];
+        } else if (flag == "--from-frame-log" && has_value) {
+            options.frame_log_path = argv[++index];
+            options.has_frame_log = true;
         } else if (flag == "--output-resolution" && has_value) {
             if (!ParseResolution(argv[++index], options.bench.output_resolution)) return false;
         } else if (flag == "--internal-resolutions" && has_value) {
@@ -247,6 +279,13 @@ bool ParseArguments(int argc, char** argv, CliOptions& options, bool& ok_to_run)
                 return false;
             }
             options.has_budget_tier = true;
+        } else if (flag == "--memory-band" && has_value) {
+            const blackwall::Status parsed =
+                blackwall::bench::ParseStage4MemoryBand(argv[++index], options.memory_band);
+            if (!parsed.ok()) {
+                std::fprintf(stderr, "blackwall_bench: %s\n", parsed.message.c_str());
+                return false;
+            }
         } else {
             std::fprintf(stderr, "blackwall_bench: unknown or incomplete argument: %s\n",
                          flag.c_str());
@@ -331,6 +370,51 @@ std::vector<std::string> DefaultNotes(const std::vector<blackwall::XMemAdapterMe
     return notes;
 }
 
+// Writes the readable report and, when the run asked for one, the JSON report,
+// and answers the exit status the Stage 4 gate gives. Shared by the workload
+// path and the frame-log path (issue #650): same forms, same gate, same codes.
+int WriteReportsAndGateStatus(const blackwall::bench::TitleMeasurement& measurement,
+                              const CliOptions& options) {
+    std::string text;
+    blackwall::Status written = blackwall::bench::WriteTitleText(measurement, text);
+    if (!written.ok()) {
+        std::fprintf(stderr, "blackwall_bench: the report was refused: %s\n",
+                     written.message.c_str());
+        return 1;
+    }
+    std::fputs(text.c_str(), stdout);
+
+    if (!options.json_path.empty()) {
+        std::string json;
+        written = blackwall::bench::WriteTitleJson(measurement, json);
+        if (!written.ok()) {
+            std::fprintf(stderr, "blackwall_bench: the JSON report was refused: %s\n",
+                         written.message.c_str());
+            return 1;
+        }
+        std::ofstream file(options.json_path, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            std::fprintf(stderr, "blackwall_bench: cannot write %s\n", options.json_path.c_str());
+            return 1;
+        }
+        file << json;
+        if (!file) {
+            std::fprintf(stderr, "blackwall_bench: %s was not written completely\n",
+                         options.json_path.c_str());
+            return 1;
+        }
+    }
+
+    // M3: the measured-per-title gate always counts, and the thresholds only when
+    // the run asked for them. The report is written first, so a failed gate still
+    // leaves the numbers it failed on.
+    if (!measurement.stage4.Empty() && !blackwall::bench::Stage4Passed(measurement.stage4)) {
+        std::fputs(blackwall::bench::Stage4FailureText(measurement.stage4).c_str(), stderr);
+        return 2;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -342,6 +426,38 @@ int main(int argc, char** argv) {
     }
     if (!ok_to_run) {
         return 0;
+    }
+
+    // Issue #650: a frame log is the whole measurement, so no adapter is
+    // enumerated and no workload runs. The title id is an argument, or the
+    // generic frame-log id judged against the generic profile or a tier.
+    if (options.has_frame_log) {
+        std::vector<blackwall::FrameLogSample> samples;
+        std::string read_error;
+        if (!blackwall::ReadFrameLogFile(options.frame_log_path, &samples, &read_error)) {
+            std::fprintf(stderr, "blackwall_bench: frame log '%s' was not read: %s\n",
+                         options.frame_log_path.c_str(), read_error.c_str());
+            return 1;
+        }
+        const std::string title_id =
+            options.has_title ? options.title_id
+                              : std::string(blackwall::bench::kFrameLogReportTitleId);
+        // A frame log opens no adapter, so the band option is the only band a
+        // budget tier can take its three cost ceilings from.
+        const blackwall::bench::Stage4Targets targets =
+            options.has_budget_tier
+                ? blackwall::bench::Stage4BudgetTierTargets(title_id, options.budget_tier,
+                                                            options.memory_band)
+                : blackwall::bench::DefaultStage4Targets(title_id);
+        blackwall::bench::TitleMeasurement measurement =
+            blackwall::bench::Stage4ReportFromFrameLog(samples, title_id, targets,
+                                                       options.require_targets);
+        measurement.build = BuildDescription();
+        // --no-stage4 skips the verdict (and so its gate) on a frame log too.
+        if (!options.evaluate_stage4) {
+            measurement.stage4 = blackwall::bench::Stage4Verdict{};
+        }
+        return WriteReportsAndGateStatus(measurement, options);
     }
 
     const std::vector<blackwall::XMemAdapterMemoryInfo> adapters =
@@ -424,6 +540,7 @@ int main(int argc, char** argv) {
         measured.shared_system_memory = runtime.Adapter().shared_system_memory;
         measured.output_resolution = options.bench.output_resolution;
         measured.cache_mode = blackwall::bench::CacheModeName(options.bench.cache_mode);
+        measured.source = blackwall::bench::kReportSourceWorkload;
         if (!arm.rungs.empty()) {
             const blackwall::bench::ArmRungMeasurement& candidate = arm.rungs.back();
             measured.r2_rung = candidate.rung;
@@ -445,50 +562,19 @@ int main(int argc, char** argv) {
     if (options.evaluate_stage4) {
         // An explicit budget tier is the acceptance bar even for the synthetic
         // title id: selecting a tier never needs the synthetic ladder profile.
+        // Issue #755: a tier's three cost ceilings come from the narrowest band
+        // among the adapters that publish dedicated VRAM, else from the band
+        // option when none publishes one, else no band.
+        const blackwall::bench::Stage4MemoryBand band =
+            blackwall::bench::Stage4MemoryBandForMeasurement(measurement, options.memory_band);
         const blackwall::bench::Stage4Targets targets =
             options.has_budget_tier
                 ? blackwall::bench::Stage4BudgetTierTargets(options.title_id,
-                                                            options.budget_tier)
+                                                            options.budget_tier, band)
                 : blackwall::bench::DefaultStage4Targets(options.title_id);
         measurement.stage4 =
             blackwall::bench::EvaluateStage4(measurement, targets, options.require_targets);
     }
 
-    std::string text;
-    blackwall::Status written = blackwall::bench::WriteTitleText(measurement, text);
-    if (!written.ok()) {
-        std::fprintf(stderr, "blackwall_bench: the report was refused: %s\n", written.message.c_str());
-        return 1;
-    }
-    std::fputs(text.c_str(), stdout);
-
-    if (!options.json_path.empty()) {
-        std::string json;
-        written = blackwall::bench::WriteTitleJson(measurement, json);
-        if (!written.ok()) {
-            std::fprintf(stderr, "blackwall_bench: the JSON report was refused: %s\n",
-                         written.message.c_str());
-            return 1;
-        }
-        std::ofstream file(options.json_path, std::ios::binary | std::ios::trunc);
-        if (!file) {
-            std::fprintf(stderr, "blackwall_bench: cannot write %s\n", options.json_path.c_str());
-            return 1;
-        }
-        file << json;
-        if (!file) {
-            std::fprintf(stderr, "blackwall_bench: %s was not written completely\n",
-                         options.json_path.c_str());
-            return 1;
-        }
-    }
-
-    // M3: the measured-per-title gate always counts, and the thresholds only when
-    // the run asked for them. The report is written first, so a failed gate still
-    // leaves the numbers it failed on.
-    if (!measurement.stage4.Empty() && !blackwall::bench::Stage4Passed(measurement.stage4)) {
-        std::fputs(blackwall::bench::Stage4FailureText(measurement.stage4).c_str(), stderr);
-        return 2;
-    }
-    return 0;
+    return WriteReportsAndGateStatus(measurement, options);
 }

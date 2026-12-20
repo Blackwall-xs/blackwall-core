@@ -25,6 +25,7 @@
 #endif
 
 #include "blackwall/bench/benchmark.h"
+#include "blackwall/runtime/memory_telemetry.h"
 
 namespace blackwall::bench {
 
@@ -70,6 +71,7 @@ ProcessMemorySample SampleProcessMemory() noexcept {
         }
     }
 #endif
+    sample.tracked_gpu_bytes = blackwall::SampleTrackedGpuAllocationBytes();
     return sample;
 }
 
@@ -107,6 +109,10 @@ void ProcessMemorySampler::Record(const ProcessMemorySample& sample) noexcept {
     if (sample.peak_commit_bytes > peak_commit_bytes_) {
         peak_commit_bytes_ = sample.peak_commit_bytes;
     }
+    tracked_gpu_bytes_ = sample.tracked_gpu_bytes;
+    if (sample.tracked_gpu_bytes > peak_tracked_gpu_bytes_) {
+        peak_tracked_gpu_bytes_ = sample.tracked_gpu_bytes;
+    }
 }
 
 ProcessMemoryReport ProcessMemorySampler::Report() const noexcept {
@@ -117,6 +123,8 @@ ProcessMemoryReport ProcessMemorySampler::Report() const noexcept {
     report.commit_bytes = last_.commit_bytes;
     report.peak_rss_bytes = peak_rss_bytes_;
     report.peak_commit_bytes = peak_commit_bytes_;
+    report.tracked_gpu_bytes = tracked_gpu_bytes_;
+    report.peak_tracked_gpu_bytes = peak_tracked_gpu_bytes_;
     report.observed_peak_rss_bytes = observed_peak_rss_bytes_;
     report.observed_peak_commit_bytes = observed_peak_commit_bytes_;
     report.page_faults = (have_first_ && last_.page_faults >= first_.page_faults)

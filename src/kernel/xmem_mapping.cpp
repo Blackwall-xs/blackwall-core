@@ -155,6 +155,43 @@ void ReleasePlaceholder(uintptr_t address) {
 bool ReservePlaceholder(uintptr_t, size_t) { return false; }
 void ReleasePlaceholder(uintptr_t) {}
 
+// Issue #806: a hintless reservation has no address to honour, and the fixed
+// arena candidate can be blocked over its whole range by the host (a sanitizer
+// keeps its shadow and shadow gap mapped across much of the low address
+// space). Let the host choose a free range and align it to the requested page
+// size by trimming the over-reservation at both ends.
+bool ReserveHostChosenAligned(size_t aligned_size, uint64_t alignment, uintptr_t* out_base) {
+    if (!out_base || alignment == 0) {
+        return false;
+    }
+    if (aligned_size > std::numeric_limits<size_t>::max() - static_cast<size_t>(alignment)) {
+        return false;
+    }
+    const size_t over = aligned_size + static_cast<size_t>(alignment);
+    void* raw = mmap(nullptr, over, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        return false;
+    }
+    const uintptr_t raw_begin = reinterpret_cast<uintptr_t>(raw);
+    const uintptr_t raw_end = raw_begin + over;
+    const uintptr_t begin = AlignUpPtr(raw_begin, alignment);
+    const uintptr_t end = begin + aligned_size;
+    if (begin > raw_begin) {
+        if (munmap(reinterpret_cast<void*>(raw_begin), begin - raw_begin) != 0) {
+            (void)munmap(raw, over);
+            return false;
+        }
+    }
+    if (raw_end > end) {
+        if (munmap(reinterpret_cast<void*>(end), raw_end - end) != 0) {
+            (void)munmap(reinterpret_cast<void*>(begin), end - begin);
+            return false;
+        }
+    }
+    *out_base = begin;
+    return true;
+}
+
 #endif
 
 }  // namespace
@@ -197,6 +234,26 @@ void XMemMetrics::RecordCopiedBytes(uint64_t bytes) {
 void XMemMetrics::RecordFailedCopy() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++failed_copies_total_;
+}
+
+void XMemMetrics::RecordFrameAlias(uint64_t alias_count) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    max_frame_aliases_ = std::max(max_frame_aliases_, alias_count);
+    if (alias_count >= 2) {
+        ++alias_bindings_total_;
+        if (alias_count == 2) {
+            ++aliased_frames_;
+        }
+    }
+}
+
+void XMemMetrics::RecordFrameAliasReleased(uint64_t aliases_remaining) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    // Two views to one: the frame stops being aliased. A single view going to
+    // zero does not touch the count because the frame was never in it.
+    if (aliases_remaining == 1 && aliased_frames_ > 0) {
+        --aliased_frames_;
+    }
 }
 
 void XMemMetrics::RecordRungServed(XMemRung rung, XMemRangeClass range_class) {
@@ -266,6 +323,9 @@ XMemMetricsSnapshot XMemMetrics::Snapshot(uint64_t mapped_pages, uint64_t used_p
     out.frames = frames_;
     out.mapped_pages = mapped_pages;
     out.used_pfns = used_pfns;
+    out.aliased_frames = aliased_frames_;
+    out.max_frame_aliases = max_frame_aliases_;
+    out.alias_bindings_total = alias_bindings_total_;
     for (size_t rung = 0; rung < 4; ++rung) {
         for (size_t cls = 0; cls < static_cast<size_t>(XMemRangeClass::Count); ++cls) {
             out.ranges_by_rung[rung][cls] = ranges_by_rung_[rung][cls];
@@ -288,6 +348,9 @@ void XMemMetrics::Reset() {
     failed_copies_total_ = 0;
     bytes_copied_frame_ = 0;
     frames_ = 0;
+    aliased_frames_ = 0;
+    max_frame_aliases_ = 0;
+    alias_bindings_total_ = 0;
     for (auto& rung : ranges_by_rung_) {
         for (auto& count : rung) {
             count = 0;
@@ -752,12 +815,14 @@ std::vector<XMemPfn> FramesToFree(const std::vector<XMemFrameOutcome>& outcomes)
         if (outcome.pfn == kXMemInvalidPfn) {
             continue;
         }
-        const bool frees = outcome.owned && (!outcome.bound || outcome.unbound);
+        const bool frees =
+            outcome.owned && !outcome.keep_allocated && (!outcome.bound || outcome.unbound);
         if (frees) {
             may_free.insert(outcome.pfn);
         } else {
-            // A frame the allocator does not own, or one whose platform view may
-            // still be mapped at the address it was bound to.
+            // A frame the allocator does not own, one whose platform view may
+            // still be mapped at the address it was bound to, or one another
+            // live view or a retained frame table entry still holds.
             must_keep.insert(outcome.pfn);
         }
     }
@@ -817,6 +882,8 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
     for (const auto& page : pages_) {
         const uintptr_t address = page.first;
         const Binding binding = page.second;
+        auto frame_it = frames_.find(binding.pfn);
+        const bool owned = frame_it != frames_.end() && frame_it->second.owned;
         if (!binding.exact_view && binding.pfn != kXMemInvalidPfn) {
             // Leave the watch before reading the page back, the same order
             // UnbindPage follows; DropPageView also forgets it before the view
@@ -837,9 +904,10 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         }
         detail::XMemFrameOutcome outcome;
         outcome.pfn = binding.pfn;
-        outcome.owned = binding.owned;
+        outcome.owned = owned;
         outcome.bound = true;
         outcome.unbound = DropPageView(address, binding.exact_view);
+        DropFrameAlias(binding.pfn);
         outcomes.push_back(outcome);
     }
 
@@ -861,6 +929,7 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
 #endif
     }
 
+    MarkLingeringFrames(outcomes);
     const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
     if (!to_free.empty()) {
         // A destructor cannot report a failure and nothing is left to retry, so a
@@ -868,9 +937,12 @@ XMemVirtualAllocator::~XMemVirtualAllocator() {
         // the conservative direction: the frame is retained, never reissued.
         (void)store_.FreePages(to_free);
     }
+    // Issue #697: the views and reservations above left the address space, so
+    // any region answer cached for them is stale.
+    InvalidateHostPermissionCache();
 
     pages_.clear();
-    pfn_owners_.clear();
+    frames_.clear();
     regions_.clear();
 }
 
@@ -1005,6 +1077,21 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
     TimedMutexLock lock(mutex_, MemoryStallKind::LockWait);
     ScopedOpTimer timer(metrics_, XMemPageOp::Reserve);
 
+    auto place = [&](uintptr_t base) {
+        Region region{};
+        region.base = base;
+        region.size = aligned_size;
+        region.page_size = page_size;
+        region.exact = exact;
+        regions_[base] = region;
+        if (!hint) {
+            next_va_ = base + aligned_size;
+        }
+        *out_va = reinterpret_cast<void*>(base);
+        InvalidateHostPermissionCache();
+        return Status::Ok();
+    };
+
     for (int attempt = 0; attempt < 8; ++attempt) {
         uintptr_t base = 0;
         if (hint) {
@@ -1062,19 +1149,19 @@ Status XMemVirtualAllocator::Reserve(void* hint, size_t size, XMemPageSize page_
             continue;
         }
 
-        Region region{};
-        region.base = base;
-        region.size = aligned_size;
-        region.page_size = page_size;
-        region.exact = exact;
-        regions_[base] = region;
-        if (!hint) {
-            next_va_ = base + aligned_size;
-        }
-        *out_va = reinterpret_cast<void*>(base);
-        InvalidateHostPermissionCache();
-        return Status::Ok();
+        return place(base);
     }
+#if !defined(_WIN32)
+    // Issue #806: the fixed arena base is only a candidate. When it is blocked
+    // for the whole retry window (a sanitizer shadow, for example), a hintless
+    // reservation still has to succeed at an address the host accepts.
+    if (!hint) {
+        uintptr_t base = 0;
+        if (ReserveHostChosenAligned(aligned_size, alignment, &base)) {
+            return place(base);
+        }
+    }
+#endif
     return Status::Error(StatusCode::OutOfMemory, "Could not reserve an identity range");
 }
 
@@ -1082,14 +1169,13 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
     if (!store_.IsAllocated(pfn)) {
         return Status::Error(StatusCode::InvalidArgument, "PFN is not allocated");
     }
-    if (pfn_owners_.find(pfn) != pfn_owners_.end()) {
-        // One frame, one binding: a second binding would make the first
-        // Unmap or Decommit free a frame that is still live elsewhere.
-        return Status::Error(StatusCode::InvalidArgument, "PFN is already bound at another address");
-    }
     if (pages_.find(address) != pages_.end()) {
         return Status::Error(StatusCode::InvalidArgument, "Address is already mapped");
     }
+    // A frame may be bound at more than one address. Each bind adds a view and
+    // one alias to the frame's count; the views share the frame's pages on the
+    // exact path, so a write through one is visible through every other. The
+    // copy fallback gives each view a private page seeded from the store.
     if (exact) {
         const Status mapped = store_.MapPageAtIdentity(pfn, reinterpret_cast<void*>(address));
         if (!mapped.ok()) {
@@ -1137,11 +1223,60 @@ Status XMemVirtualAllocator::BindPage(uintptr_t address, XMemPfn pfn, bool exact
     Binding binding{};
     binding.pfn = pfn;
     binding.exact_view = exact;
-    binding.owned = owned;
     pages_[address] = binding;
-    pfn_owners_[pfn] = address;
+    auto frame_it = frames_.find(pfn);
+    if (frame_it == frames_.end()) {
+        FrameAliases frame{};
+        frame.alias_count = 1;
+        frame.owned = owned;
+        frames_[pfn] = frame;
+        metrics_.RecordFrameAlias(1);
+    } else {
+        // Ownership belongs to the frame: a view bound over a committed frame
+        // does not take that ownership away.
+        frame_it->second.owned = frame_it->second.owned || owned;
+        ++frame_it->second.alias_count;
+        metrics_.RecordFrameAlias(frame_it->second.alias_count);
+    }
     InvalidateHostPermissionCache();
     return Status::Ok();
+}
+
+size_t XMemVirtualAllocator::DropFrameAlias(XMemPfn pfn) {
+    auto it = frames_.find(pfn);
+    if (it == frames_.end()) {
+        return 0;
+    }
+    if (it->second.alias_count > 1) {
+        --it->second.alias_count;
+        metrics_.RecordFrameAliasReleased(it->second.alias_count);
+        return it->second.alias_count;
+    }
+    // The last view went. A frame whose platform unbind failed keeps its record
+    // with no views left, so the frame is never handed back to the store and the
+    // frame table still knows it is retained.
+    if (it->second.retained) {
+        it->second.alias_count = 0;
+        metrics_.RecordFrameAliasReleased(0);
+        return 0;
+    }
+    frames_.erase(it);
+    metrics_.RecordFrameAliasReleased(0);
+    return 0;
+}
+
+void XMemVirtualAllocator::MarkLingeringFrames(
+    std::vector<detail::XMemFrameOutcome>& outcomes) const {
+    for (detail::XMemFrameOutcome& outcome : outcomes) {
+        if (outcome.pfn == kXMemInvalidPfn) {
+            continue;
+        }
+        // A frame still in the table has another live view, or is retained
+        // because a platform unbind failed: the store must not take it back.
+        if (frames_.find(outcome.pfn) != frames_.end()) {
+            outcome.keep_allocated = true;
+        }
+    }
 }
 
 Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutcome* outcome) {
@@ -1150,13 +1285,16 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutc
         return Status::Error(StatusCode::NotFound, "The address is not mapped");
     }
     const Binding binding = it->second;
+    auto frame_it = frames_.find(binding.pfn);
+    const bool owned = frame_it != frames_.end() && frame_it->second.owned;
     if (outcome) {
         // Reported before the platform call so a failed unbind still tells the
         // caller whose frame is at stake.
         outcome->pfn = binding.pfn;
-        outcome->owned = binding.owned;
+        outcome->owned = owned;
         outcome->bound = true;
         outcome->unbound = false;
+        outcome->keep_allocated = false;
     }
     // The page goes out of the watch before the view goes: the frame the
     // watch would re-arm is no longer at this address. Restoring the page to
@@ -1191,7 +1329,7 @@ Status XMemVirtualAllocator::UnbindPage(uintptr_t address, detail::XMemFrameOutc
         outcome->unbound = true;
     }
     pages_.erase(it);
-    pfn_owners_.erase(binding.pfn);
+    DropFrameAlias(binding.pfn);
     InvalidateHostPermissionCache();
     return Status::Ok();
 }
@@ -1216,8 +1354,13 @@ void XMemVirtualAllocator::ForgetBinding(uintptr_t address) {
     // The frame is deliberately not handed back to anyone. This path is only
     // reached when the unbind failed, so a platform view of the frame may still
     // be mapped at this address; returning the frame to the store would let a
-    // second address alias it.
-    pfn_owners_.erase(binding.pfn);
+    // later bind take the same frame while that view is still mapped. The frame
+    // stays retained for every remaining view as well, not only for this one.
+    auto frame_it = frames_.find(binding.pfn);
+    if (frame_it != frames_.end()) {
+        frame_it->second.retained = true;
+        DropFrameAlias(binding.pfn);
+    }
     pages_.erase(it);
     InvalidateHostPermissionCache();
 }
@@ -1320,6 +1463,7 @@ Status XMemVirtualAllocator::Commit(void* va, size_t size, XMemPageSize page_siz
             // unbind failed is kept allocated instead of being handed to a
             // second address, and no frame that appears twice in the batch is
             // handed to the store, which would reject the whole batch.
+            MarkLingeringFrames(outcomes);
             const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
             if (!to_free.empty()) {
                 const Status freed = store_.FreePages(to_free);
@@ -1367,9 +1511,10 @@ Status XMemVirtualAllocator::Map(void* va, const std::vector<XMemPfn>& pfns) {
         const Status bound = BindPage(address + i * kXMemPageBytes, pfns[i], region->exact, false);
         if (!bound.ok()) {
             // The frames are caller-owned, so the rollback only has to drop the
-            // bindings it already made: the address must not report mapped
-            // pages for a call that failed, and detail::FramesToFree would free
-            // nothing for them.
+            // views it already bound: the address must not report mapped pages
+            // for a call that failed, and detail::FramesToFree would free
+            // nothing for them. A frame that already had another view keeps its
+            // alias count through DropFrameAlias.
             for (size_t j = 0; j < i; ++j) {
                 RollbackBinding(address + j * kXMemPageBytes);
             }
@@ -1387,8 +1532,8 @@ Status XMemVirtualAllocator::MapScatter(const std::vector<std::pair<void*, XMemP
     ScopedOpTimer timer(metrics_, XMemPageOp::Scatter);
 
     // Validate the whole request before anything is mapped, so a rejected
-    // scatter leaves no bindings behind. A PFN that appears twice is caught by
-    // the same check as a PFN that is already bound elsewhere.
+    // scatter leaves no bindings behind. One frame may appear at several
+    // entries: each entry is one more view and increments its alias count.
     std::vector<uintptr_t> addresses;
     addresses.reserve(entries.size());
     for (const auto& entry : entries) {
@@ -1474,6 +1619,7 @@ Status XMemVirtualAllocator::Unmap(void* va, size_t size) {
         }
         any = true;
     }
+    MarkLingeringFrames(outcomes);
     const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
     if (!to_free.empty()) {
         const Status freed = store_.FreePages(to_free);
@@ -1532,6 +1678,7 @@ Status XMemVirtualAllocator::Decommit(void* va, size_t size) {
             first_error = unbound;
         }
     }
+    MarkLingeringFrames(outcomes);
     const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
     if (!to_free.empty()) {
         const Status freed = store_.FreePages(to_free);
@@ -1603,6 +1750,7 @@ Status XMemVirtualAllocator::Release(void* va, size_t size) {
             }
             it = pages_.lower_bound(region.base);
         }
+        MarkLingeringFrames(outcomes);
         const std::vector<XMemPfn> to_free = detail::FramesToFree(outcomes);
         if (!to_free.empty()) {
             const Status freed = store_.FreePages(to_free);
@@ -2090,11 +2238,244 @@ XMemRangeServed XMemRangePolicy::Apply(const XMemRangeDescriptor& range) {
 }
 
 // ---------------------------------------------------------------------------
+// Issue #638 - routing guest XMem allocations through the range policy
+// ---------------------------------------------------------------------------
+
+bool XMemSwitchIsOn(const char* value) noexcept {
+    if (value == nullptr || value[0] == '\0') {
+        return false;
+    }
+    return !(value[0] == '0' && value[1] == '\0');
+}
+
+bool XMemOpenHeapSwitchIsOn(const char* value) noexcept {
+    return XMemSwitchIsOn(value);
+}
+
+XMemGuestHeapOpenFn MakeXMemLiveHeapOpener() {
+    return [](const XMemRangeDescriptor& range, XMemGuestHeapPlacement& out_placement) {
+        out_placement = {};
+        void* device = XMemProcessDevice();
+        if (!device) {
+            return XMemProbeOutcome::Skipped;
+        }
+        void* heap = nullptr;
+        const XMemProbeOutcome outcome = XMemOpenLiveExistingHeap(
+            device, reinterpret_cast<void*>(static_cast<uintptr_t>(range.base)), range.size,
+            &heap);
+        if (outcome != XMemProbeOutcome::Ok || !heap) {
+            return outcome == XMemProbeOutcome::Ok ? XMemProbeOutcome::Failed : outcome;
+        }
+        out_placement.base = range.base;
+        out_placement.size = range.size;
+        out_placement.heap = heap;
+        return XMemProbeOutcome::Ok;
+    };
+}
+
+const char* XMemGuestRouteActionName(XMemGuestRouteAction action) noexcept {
+    switch (action) {
+        case XMemGuestRouteAction::Unchanged: return "unchanged";
+        case XMemGuestRouteAction::OpenedHeap: return "opened-heap";
+        case XMemGuestRouteAction::CustomUmaHeap: return "custom-uma-heap";
+        case XMemGuestRouteAction::StagingCopy: return "staging-copy";
+        case XMemGuestRouteAction::Refused: return "refused";
+        case XMemGuestRouteAction::FellThrough: return "fell-through";
+    }
+    return "unknown";
+}
+
+XMemGuestAllocationRouter::XMemGuestAllocationRouter(XMemRangePolicy& policy)
+    : policy_(policy) {}
+
+void XMemGuestAllocationRouter::SetEnabled(bool enabled) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    enabled_ = enabled;
+}
+
+bool XMemGuestAllocationRouter::IsEnabled() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return enabled_;
+}
+
+void XMemGuestAllocationRouter::SetHeapOpener(XMemGuestHeapOpenFn opener) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    opener_ = std::move(opener);
+}
+
+bool XMemGuestAllocationRouter::HasHeapOpener() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return static_cast<bool>(opener_);
+}
+
+XMemGuestAllocationRoute XMemGuestAllocationRouter::Route(XMemRangeDescriptor range) {
+    XMemGuestAllocationRoute route;
+    XMemGuestHeapOpenFn opener;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!enabled_) {
+            // With the switch off nothing is observed, counted or called.
+            return route;
+        }
+        opener = opener_;
+    }
+
+    // A guest allocation is one whole allocation of its own; a caller that
+    // leaves both allocation fields zero states exactly that.
+    if (range.allocation_base == 0 && range.allocation_size == 0) {
+        range.allocation_base = range.base;
+        range.allocation_size = range.size;
+    }
+
+    route.observed = true;
+    // Issue #847: every observed call records a placement. Until an accepted
+    // rung 3 names a heap, the placement the page table honours is the range's
+    // own base and size.
+    route.placement.base = range.base;
+    route.placement.size = range.size;
+    route.placement.heap = nullptr;
+    route.served = policy_.Apply(range);
+    route.reason = route.served.reason;
+
+    Stats delta;
+    delta.observed = 1;
+    if (range.dirty_page_watch) {
+        ++delta.armed_dirty_page_watch;
+    }
+    if (range.file_backed_sections) {
+        ++delta.armed_file_backed;
+    }
+    bool registered_watch_range = false;
+    if (range.dirty_page_watch && range.base != 0 && range.size != 0) {
+        // An armed guest allocation registers its range with the process
+        // dirty-page watch even before a host view of the range exists.
+        registered_watch_range =
+            XMemDirtyPageWatch::Instance().RegisterRange(range.base, range.size).ok();
+    }
+
+    switch (route.served.rung) {
+        case XMemRung::OpenedHeap: {
+            route.placement.base = range.base;
+            route.placement.size = range.size;
+            route.placement.heap = nullptr;
+            if (opener) {
+                route.probe_outcome = opener(range, route.placement);
+            } else {
+                route.probe_outcome = XMemProbeOutcome::Skipped;
+            }
+            if (route.probe_outcome != XMemProbeOutcome::Ok) {
+                // The opened heap was not honoured: the page table serves the
+                // range unchanged, so the recorded placement is the range's.
+                route.placement.base = range.base;
+                route.placement.size = range.size;
+                route.placement.heap = nullptr;
+            }
+            switch (route.probe_outcome) {
+                case XMemProbeOutcome::Ok:
+                    ++delta.probe_ok;
+                    route.action = XMemGuestRouteAction::OpenedHeap;
+                    ++delta.opened_heap;
+                    delta.opened_heap_bytes = range.size;
+                    break;
+                case XMemProbeOutcome::Refused:
+                    ++delta.probe_refused;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += " probe=refused";
+                    break;
+                case XMemProbeOutcome::Unsupported:
+                    ++delta.probe_unsupported;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += " probe=unsupported";
+                    break;
+                case XMemProbeOutcome::Skipped:
+                    ++delta.probe_skipped;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += opener ? " probe=skipped" : " probe=missing";
+                    break;
+                case XMemProbeOutcome::Failed:
+                    ++delta.probe_failed;
+                    route.action = XMemGuestRouteAction::FellThrough;
+                    ++delta.fell_through;
+                    route.reason += " probe=failed";
+                    break;
+            }
+            break;
+        }
+        case XMemRung::CustomUmaHeap:
+            route.action = XMemGuestRouteAction::CustomUmaHeap;
+            ++delta.custom_uma_heap;
+            break;
+        case XMemRung::StagingCopy:
+            route.action = XMemGuestRouteAction::StagingCopy;
+            ++delta.staging_copy;
+            break;
+        case XMemRung::Refused:
+            route.action = XMemGuestRouteAction::Refused;
+            ++delta.refused;
+            break;
+    }
+    if (registered_watch_range) {
+        ++delta.watched_ranges;
+        delta.watched_range_bytes = range.size;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.observed += delta.observed;
+        stats_.opened_heap += delta.opened_heap;
+        stats_.custom_uma_heap += delta.custom_uma_heap;
+        stats_.staging_copy += delta.staging_copy;
+        stats_.refused += delta.refused;
+        stats_.fell_through += delta.fell_through;
+        stats_.opened_heap_bytes += delta.opened_heap_bytes;
+        stats_.probe_ok += delta.probe_ok;
+        stats_.probe_refused += delta.probe_refused;
+        stats_.probe_unsupported += delta.probe_unsupported;
+        stats_.probe_skipped += delta.probe_skipped;
+        stats_.probe_failed += delta.probe_failed;
+        stats_.armed_dirty_page_watch += delta.armed_dirty_page_watch;
+        stats_.armed_file_backed += delta.armed_file_backed;
+        stats_.watched_ranges += delta.watched_ranges;
+        stats_.watched_range_bytes += delta.watched_range_bytes;
+        if (registered_watch_range) {
+            watched_ranges_.emplace_back(range.base, range.size);
+        }
+    }
+    return route;
+}
+
+size_t XMemGuestAllocationRouter::WatchedRangeCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return watched_ranges_.size();
+}
+
+bool XMemGuestAllocationRouter::IsRangeWatched(uint64_t base, uint64_t size) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& entry : watched_ranges_) {
+        if (entry.first == base && entry.second == size) {
+            return true;
+        }
+    }
+    return false;
+}
+
+XMemGuestAllocationRouter::Stats XMemGuestAllocationRouter::GetStats() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stats_;
+}
+
+// ---------------------------------------------------------------------------
 // Runtime
 // ---------------------------------------------------------------------------
 
 XMemRuntime::XMemRuntime(uint64_t store_capacity_bytes)
-    : store_(store_capacity_bytes), allocator_(store_, metrics_), policy_(metrics_) {}
+    : store_(store_capacity_bytes),
+      allocator_(store_, metrics_),
+      policy_(metrics_),
+      guest_router_(policy_) {}
 
 Status XMemRuntime::Initialize(const XMemAdapterMemoryInfo& adapter) {
     adapter_ = adapter;
@@ -2604,8 +2985,12 @@ Status PlanAliasPoolPacking(const XMemPageRegistry& registry,
 }
 
 XMemPageRegistry& SharedXMemPageRegistry() {
-    static XMemPageRegistry registry;
-    return registry;
+    // Deliberately never destroyed: a shim module can still read the registry
+    // (the live run evidence session samples tracked GPU bytes) while the
+    // module unloads at process exit, after its function-local statics have
+    // been destroyed.
+    static XMemPageRegistry* registry = new XMemPageRegistry();
+    return *registry;
 }
 
 // ---------------------------------------------------------------------------

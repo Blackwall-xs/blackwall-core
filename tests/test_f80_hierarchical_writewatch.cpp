@@ -21,20 +21,31 @@
 //    did, with its pages striped over the 64 address shards, rejects both
 //    range wraparound guards and rolls a failed call back across shards
 //    without losing a watch that existed before the call;
-//  * a small GPU-owned shadow buffer is sub-allocated inside a 16 MiB slab,
-//    at the placement alignment, and the slack cap (`kept <= 2 * live +
-//    64 MiB`) turns a fragmented pool's next request to the standalone
-//    fallback and back;
+//  * Issue #765: the small shadow and streamed range wiring behind the single
+//    switch BLACKWALL_SHADOW_SLAB_ALLOCATOR: the switch is exact `1` and read
+//    fresh, ShadowSlabWiring carves small requests from bounded slabs and
+//    counts per-buffer fallbacks on an oversized request, a zero request and
+//    the retention cap, and StreamedRangeWiring wraps the streamed buffer
+//    range pool counting carves, fallbacks, slab creates and slab releases;
+//    the switch off path is the old per-buffer path;
 //  * a promotion pass moves the read-only spilled shadow buffers back oldest
 //    first, at most a frame's byte budget of them, and leaves the rest;
 //  * a retired resource is named by a poll only once the fence has run past
-//    its flights plus the fixed delay, in the order it was retired.
+//    its flights plus the fixed delay, in the order it was retired;
+//  * Issue #581: the deferred release wiring the D3D12.X shim drives: with a
+//    fake fence, the destroy actions run in retirement order once the fence
+//    passes, never while the submission lock is named held, a destroy action
+//    may retire another resource, DrainAll runs what is held at teardown, and
+//    the counters and the stats line carry queued, released and peak pending.
 #include "sx_check.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "blackwall/gpu/coherence.h"
@@ -323,138 +334,303 @@ void TestKernelWatchSharding() {
 }
 
 // ---------------------------------------------------------------------------
-// The placed shadow-buffer slabs
+// Issue #765: the small shadow and streamed range wiring behind one switch
 // ---------------------------------------------------------------------------
 
-void TestShadowSlabSubAllocation() {
-    gpu::ShadowSlabPool pool;
-    SX_REQUIRE(pool.slab_bytes() == gpu::kShadowSlabBytes);
-
-    // Sixteen 1 MiB blocks fill the first 16 MiB slab, each at a 64 KiB
-    // placement alignment.
-    std::vector<gpu::ShadowSlabPlacement> placed;
-    for (uint32_t i = 0; i < 16; ++i) {
-        gpu::ShadowSlabPlacement placement;
-        const gpu::ShadowSlabOutcome outcome = pool.Allocate(kMiB, placement);
-        SX_REQUIRE(outcome == gpu::ShadowSlabOutcome::Placed);
-        SX_REQUIRE(placement.slab == 0);
-        SX_REQUIRE(placement.offset == i * kMiB);
-        SX_REQUIRE(placement.bytes == kMiB);
-        placed.push_back(placement);
-    }
-    gpu::ShadowSlabStats stats = pool.GetStats();
-    SX_REQUIRE(stats.slabs == 1);
-    SX_REQUIRE(stats.kept_bytes == 16 * kMiB);
-    SX_REQUIRE(stats.live_bytes == 16 * kMiB);
-    SX_REQUIRE(stats.allocations == 16);
-
-    // The seventeenth opens a second slab: the cap is `2 * live + 64 MiB`,
-    // and 32 MiB of kept is far under it.
-    gpu::ShadowSlabPlacement seventeenth;
-    SX_REQUIRE(pool.Allocate(kMiB, seventeenth) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(seventeenth.slab == 1);
-    stats = pool.GetStats();
-    SX_REQUIRE(stats.slabs == 2);
-    SX_REQUIRE(stats.kept_bytes == 32 * kMiB);
-
-    // A release hands its bytes back and a same-size request reuses them.
-    SX_REQUIRE(pool.Release(placed[3]));
-    SX_REQUIRE(!pool.Release(placed[3]));  // a double release is refused
-    gpu::ShadowSlabPlacement reused;
-    SX_REQUIRE(pool.Allocate(kMiB, reused) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(reused.slab == 0);
-    SX_REQUIRE(reused.offset == 3 * kMiB);
-    SX_REQUIRE(pool.GetStats().reuses + pool.GetStats().allocations >= 18);
-
-    // Refusals: no bytes, or more than one block holds.
-    gpu::ShadowSlabPlacement refused;
-    SX_REQUIRE(pool.Allocate(0, refused) == gpu::ShadowSlabOutcome::Refused);
-    SX_REQUIRE(pool.Allocate(kMiB + 1, refused) == gpu::ShadowSlabOutcome::Refused);
-
-    // Trim gives back the whole-empty slabs; the ones with a live placement
-    // stay.
-    SX_REQUIRE(pool.Release(reused));
-    for (uint32_t i = 0; i < 16; ++i) {
-        if (i == 3) {
-            continue;  // given back above, handed out again as `reused`
+// Saves one environment variable and puts it back when this object leaves, so
+// a switch check cannot leak its spelling into another test in the process.
+class ScopedEnvVar {
+public:
+    explicit ScopedEnvVar(const char* name) : name_(name) {
+#if defined(_MSC_VER)
+        char* current = nullptr;
+        size_t current_bytes = 0;
+        if (_dupenv_s(&current, &current_bytes, name_) == 0 && current != nullptr) {
+            had_value_ = true;
+            value_ = current;
         }
-        SX_REQUIRE(pool.Release(placed[i]));
+        std::free(current);
+#else
+        const char* current = std::getenv(name_);
+        if (current != nullptr) {
+            had_value_ = true;
+            value_ = current;
+        }
+#endif
     }
-    SX_REQUIRE(pool.Release(seventeenth));
-    SX_REQUIRE(pool.GetStats().live_bytes == 0);
-    const uint64_t trimmed = pool.Trim();
-    SX_REQUIRE(trimmed == 32 * kMiB);
-    stats = pool.GetStats();
-    SX_REQUIRE(stats.slabs == 0);
-    SX_REQUIRE(stats.kept_bytes == 0);
-    SX_REQUIRE(stats.trimmed_slabs == 2);
-    // A slot a trim released is never reused: the next allocation opens a
-    // fresh one.
-    gpu::ShadowSlabPlacement after_trim;
-    SX_REQUIRE(pool.Allocate(kMiB, after_trim) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(after_trim.slab == 2);
-    SX_REQUIRE(pool.SlabSlots() == 3);
+    ~ScopedEnvVar() { Set(had_value_ ? value_.c_str() : nullptr); }
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+    void Set(const char* value) {
+#if defined(_WIN32)
+        _putenv_s(name_, value ? value : "");
+#else
+        if (value) {
+            setenv(name_, value, 1);
+        } else {
+            unsetenv(name_);
+        }
+#endif
+    }
+
+private:
+    const char* name_;
+    bool had_value_ = false;
+    std::string value_;
+};
+
+void TestShadowSlabAllocatorSwitch() {
+    ScopedEnvVar env("BLACKWALL_SHADOW_SLAB_ALLOCATOR");
+    env.Set(nullptr);
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
+    env.Set("");
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
+    env.Set("0");
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
+    env.Set("true");
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
+    env.Set("2");
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
+    env.Set("01");
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
+    env.Set("1 ");
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
+    // Exact `1` arms it, and the read is fresh every time.
+    env.Set("1");
+    SX_REQUIRE(gpu::ShadowSlabAllocatorEnabled());
+    env.Set(nullptr);
+    SX_REQUIRE(!gpu::ShadowSlabAllocatorEnabled());
 }
 
-void TestShadowSlabSlackCapFallback() {
-    // A small pool makes the fragmentation arithmetic readable: a 1 MiB slab,
-    // blocks up to 512 KiB, 64 KiB placement, and a slack floor of 1 MiB so
-    // the cap can be crossed by a pool of two slabs. The rule under test is
-    // the issue's own: `kept <= 2 * live + floor`.
-    gpu::ShadowSlabPool pool(1 * kMiB, 512 * kKiB, 64 * kKiB, 1 * kMiB);
-
-    // Fill the slab: 64 KiB, 448 KiB, 64 KiB, 448 KiB - 1 MiB live, one slab
-    // kept.
-    gpu::ShadowSlabPlacement a, b, c, d;
-    SX_REQUIRE(pool.Allocate(64 * kKiB, a) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(pool.Allocate(448 * kKiB, b) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(pool.Allocate(64 * kKiB, c) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(pool.Allocate(448 * kKiB, d) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(a.offset == 0);
-    SX_REQUIRE(b.offset == 64 * kKiB);
-    SX_REQUIRE(c.offset == 512 * kKiB);
-    SX_REQUIRE(d.offset == 576 * kKiB);
-    gpu::ShadowSlabStats stats = pool.GetStats();
-    SX_REQUIRE(stats.kept_bytes == 1 * kMiB);
-    SX_REQUIRE(stats.live_bytes == 1 * kMiB);
-
-    // Free the two 448 KiB blocks: two holes of 448 KiB each, 128 KiB live.
-    // No hole holds a 512 KiB block - that is the fragmentation - and the
-    // cap is `2 * 128 KiB + 1 MiB`, so a second 1 MiB slab would pass it:
-    // the request falls back to standalone and the accounting does not move.
-    SX_REQUIRE(pool.Release(b));
-    SX_REQUIRE(pool.Release(d));
-    stats = pool.GetStats();
-    SX_REQUIRE(stats.live_bytes == 128 * kKiB);
-    gpu::ShadowSlabPlacement standalone;
-    SX_REQUIRE(pool.Allocate(512 * kKiB, standalone) == gpu::ShadowSlabOutcome::Standalone);
-    SX_REQUIRE(standalone.outcome == gpu::ShadowSlabOutcome::Standalone);
-    SX_REQUIRE(standalone.slab == 0 && standalone.offset == 0 && standalone.bytes == 0);
-    stats = pool.GetStats();
-    SX_REQUIRE(stats.standalone == 1);
-    SX_REQUIRE(stats.kept_bytes == 1 * kMiB);
+void TestShadowSlabWiring() {
+    // Four small staging requests share one bounded 16 MiB slab at the 64 KiB
+    // staging alignment; no request is counted as a per-buffer fallback.
+    gpu::ShadowSlabWiring wiring;
+    constexpr size_t kSmall = 8 * 1024;
+    constexpr size_t kAlign = gpu::kShadowSlabStagingAlignmentBytes;
+    gpu::SlabAllocation placed[4];
+    for (int i = 0; i < 4; ++i) {
+        SX_REQUIRE(wiring.Allocate(kSmall, kAlign, placed[i]));
+        SX_REQUIRE(placed[i].kind == gpu::AllocationKind::SlabAllocation);
+        SX_REQUIRE(placed[i].slab_id == placed[0].slab_id);
+        SX_REQUIRE(placed[i].offset == static_cast<size_t>(i) * kAlign);
+    }
+    gpu::ShadowSlabWiringStats stats = wiring.Stats();
     SX_REQUIRE(stats.slabs == 1);
+    SX_REQUIRE(stats.slab_bytes == 16 * kMiB);
+    SX_REQUIRE(stats.live_bytes == 4 * kAlign);
+    SX_REQUIRE(stats.carves == 4);
+    SX_REQUIRE(stats.fallbacks == 0);
 
-    // A smaller request still takes a hole: the fallback is about this
-    // request, not about the pool being closed.
-    gpu::ShadowSlabPlacement small;
-    SX_REQUIRE(pool.Allocate(448 * kKiB, small) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(small.slab == 0);
+    // An oversized request and a zero request are refused and counted as
+    // per-buffer fallbacks; no carve is counted.
+    gpu::SlabAllocation refused;
+    SX_REQUIRE(!wiring.Allocate(gpu::kShadowSlabStagingMaxBytes + 1, kAlign, refused));
+    SX_REQUIRE(wiring.Stats().fallbacks == 1);
+    SX_REQUIRE(!wiring.Allocate(0, kAlign, refused));
+    SX_REQUIRE(wiring.Stats().fallbacks == 2);
+    SX_REQUIRE(wiring.Stats().carves == 4);
 
-    // Free everything: the holes coalesce, the cap widens as `live` falls,
-    // and a 512 KiB request is placed again.
-    SX_REQUIRE(pool.Release(small));
-    SX_REQUIRE(pool.Release(a));
-    SX_REQUIRE(pool.Release(c));
-    gpu::ShadowSlabPlacement again;
-    SX_REQUIRE(pool.Allocate(512 * kKiB, again) == gpu::ShadowSlabOutcome::Placed);
-    SX_REQUIRE(again.slab == 0);
-    SX_REQUIRE(again.offset == 0);
+    // A released block goes back to its slab and is reused at its old offset.
+    SX_REQUIRE(wiring.Free(placed[1]));
+    gpu::SlabAllocation reused;
+    SX_REQUIRE(wiring.Allocate(kSmall, kAlign, reused));
+    SX_REQUIRE(reused.slab_id == placed[0].slab_id);
+    SX_REQUIRE(reused.offset == placed[1].offset);
+    SX_REQUIRE(wiring.Stats().carves == 5);
+    SX_REQUIRE(wiring.Stats().fallbacks == 2);
 
-    // Trim drops the pool's own slack once nothing lives in it.
-    SX_REQUIRE(pool.Release(again));
-    SX_REQUIRE(pool.Trim() == 1 * kMiB);
-    SX_REQUIRE(pool.GetStats().kept_bytes == 0);
+    // Freeing everything empties the slab, RetireUnusedSlabs retires it, and
+    // the retired slab id no longer names a slab the allocator keeps.
+    SX_REQUIRE(wiring.HasSlab(placed[0].slab_id));
+    SX_REQUIRE(wiring.Free(reused));
+    SX_REQUIRE(wiring.Free(placed[0]));
+    SX_REQUIRE(wiring.Free(placed[2]));
+    SX_REQUIRE(wiring.Free(placed[3]));
+    SX_REQUIRE(wiring.Stats().live_bytes == 0);
+    SX_REQUIRE(wiring.RetireUnusedSlabs() == 1);
+    SX_REQUIRE(!wiring.HasSlab(placed[0].slab_id));
+    SX_REQUIRE(wiring.Stats().slabs == 0);
+    SX_REQUIRE(wiring.Stats().slab_bytes == 0);
+    // A second free that the allocator refuses is answered false.
+    SX_REQUIRE(!wiring.Free(placed[0]));
+}
+
+// Fills 73 one-mebibyte slabs with one 64 KiB live block each and a 960 KiB
+// hole, so the retained-slab cap (`kept <= 2 * live + 64 MiB`) refuses the next
+// slab and the allocator answers standalone; the wiring counts that as a
+// per-buffer fallback and its out carries no slab.
+void TestShadowSlabWiringCapFallback() {
+    constexpr size_t kSlab = 1 * kMiB;
+    constexpr size_t kBlock = 64 * kKiB;
+    constexpr int kSlabs = 73;
+    gpu::ShadowSlabWiring wiring(kSlab, kBlock);
+    std::vector<gpu::SlabAllocation> kept;
+    kept.reserve(kSlabs);
+    for (int slab_index = 0; slab_index < kSlabs; ++slab_index) {
+        // A 1 MiB request fits only a whole empty slab: open the next one.
+        gpu::SlabAllocation whole;
+        SX_REQUIRE(wiring.Allocate(kSlab, kBlock, whole));
+        SX_REQUIRE(whole.kind == gpu::AllocationKind::SlabAllocation);
+        SX_REQUIRE(wiring.Free(whole));
+        // First-fit fills every earlier slab's 960 KiB hole (fifteen 64 KiB
+        // blocks each) before it reaches the new slab, whose sixteen blocks
+        // follow. Keep the new slab's first block at offset 0 live and give
+        // the other blocks back, leaving one live block and one 960 KiB hole
+        // in every slab.
+        const int rest_count = 15 * slab_index + 16;
+        std::vector<gpu::SlabAllocation> blocks(rest_count);
+        for (int i = 0; i < rest_count; ++i) {
+            SX_REQUIRE(wiring.Allocate(kBlock, kBlock, blocks[i]));
+        }
+        bool kept_new = false;
+        for (int i = 0; i < rest_count; ++i) {
+            if (!kept_new && blocks[i].slab_id == whole.slab_id && blocks[i].offset == 0) {
+                kept.push_back(blocks[i]);
+                kept_new = true;
+                continue;
+            }
+            SX_REQUIRE(wiring.Free(blocks[i]));
+        }
+        SX_REQUIRE(kept_new);
+    }
+    const gpu::ShadowSlabWiringStats stats = wiring.Stats();
+    SX_REQUIRE(stats.slabs == kSlabs);
+    SX_REQUIRE(stats.fallbacks == 0);
+    SX_REQUIRE(stats.live_bytes == static_cast<uint64_t>(kSlabs) * kBlock);
+
+    // The next 1 MiB request passes the retention cap: standalone, counted.
+    gpu::SlabAllocation standalone;
+    SX_REQUIRE(!wiring.Allocate(kSlab, kBlock, standalone));
+    SX_REQUIRE(standalone.kind == gpu::AllocationKind::StandaloneCommit);
+    SX_REQUIRE(standalone.slab_id == gpu::kNullSlabId);
+    SX_REQUIRE(wiring.Stats().fallbacks == 1);
+    SX_REQUIRE(wiring.Stats().carves == stats.carves);
+
+    // A smaller request still carves from a hole: the fallback was about this
+    // request, not the lane being closed.
+    gpu::SlabAllocation small;
+    SX_REQUIRE(wiring.Allocate(kBlock, kBlock, small));
+    SX_REQUIRE(small.offset == kBlock);
+    SX_REQUIRE(wiring.Stats().carves == stats.carves + 1);
+    SX_REQUIRE(wiring.Stats().fallbacks == 1);
+
+    // Freeing every live carve empties all 73 slabs and retires them.
+    SX_REQUIRE(wiring.Free(small));
+    for (gpu::SlabAllocation& block : kept) {
+        SX_REQUIRE(wiring.Free(block));
+    }
+    SX_REQUIRE(wiring.Stats().live_bytes == 0);
+    SX_REQUIRE(wiring.RetireUnusedSlabs() == static_cast<uint64_t>(kSlabs));
+    SX_REQUIRE(wiring.Stats().slabs == 0);
+    SX_REQUIRE(wiring.Stats().slab_bytes == 0);
+}
+
+void TestStreamedRangeWiring() {
+    constexpr uint64_t kSlab = 64 * kKiB;
+    uint64_t created = 0;
+    uint64_t destroyed = 0;
+    std::vector<void*> released;
+
+    gpu::StreamedBufferPoolConfig config;
+    config.slab_size_bytes = kSlab;
+    config.default_alignment = 256;
+    config.max_slabs = 1;  // one slab makes exhaustion reachable
+    config.create_slab = [&](uint64_t slab_id, gpu::StreamedBufferSlabHandle& out) {
+        ++created;
+        out.resource = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1000 + slab_id));
+        out.gpu_va = 0x10000000ull + slab_id * kSlab;
+        out.size_bytes = kSlab;
+        return true;
+    };
+    config.destroy_slab = [&](const gpu::StreamedBufferSlabHandle& handle) {
+        ++destroyed;
+        released.push_back(handle.resource);
+    };
+
+    {
+        gpu::StreamedRangeWiring wiring(std::move(config));
+        gpu::StreamedBufferRange first;
+        gpu::StreamedBufferRange second;
+        SX_REQUIRE(wiring.Allocate(4096, 256, first).ok());
+        SX_REQUIRE(first.valid());
+        SX_REQUIRE(wiring.Allocate(4096, 256, second).ok());
+        SX_REQUIRE(second.valid());
+        SX_REQUIRE(second.offset >= first.offset + first.size_bytes);
+        gpu::StreamedRangeWiringStats stats = wiring.Stats();
+        SX_REQUIRE(stats.carves == 2);
+        SX_REQUIRE(stats.fallbacks == 0);
+        SX_REQUIRE(stats.slabs == 1);
+        SX_REQUIRE(stats.slab_bytes == kSlab);
+        SX_REQUIRE(stats.slab_creates == 1);
+        SX_REQUIRE(stats.slab_releases == 0);
+
+        // Oversized for a slab, zero and a non-power-of-two alignment are
+        // refused and counted as per-buffer fallbacks.
+        gpu::StreamedBufferRange refused;
+        SX_REQUIRE(!wiring.Allocate(kSlab + 1, 256, refused).ok());
+        SX_REQUIRE(!wiring.Allocate(0, 256, refused).ok());
+        SX_REQUIRE(!wiring.Allocate(64, 3, refused).ok());
+        SX_REQUIRE(wiring.Stats().fallbacks == 3);
+        SX_REQUIRE(wiring.Stats().carves == 2);
+
+        // Fill the one slab: 14 more 4 KiB ranges beside the first two.
+        for (int i = 0; i < 14; ++i) {
+            gpu::StreamedBufferRange range;
+            SX_REQUIRE(wiring.Allocate(4096, 256, range).ok());
+        }
+        SX_REQUIRE(wiring.Stats().carves == 16);
+        SX_REQUIRE(wiring.Stats().slabs == 1);
+
+        // Slab exhaustion: the ceiling is one slab, so a 17th range is a
+        // counted fallback and no second slab is created.
+        SX_REQUIRE(!wiring.Allocate(4096, 256, refused).ok());
+        SX_REQUIRE(wiring.Stats().fallbacks == 4);
+        SX_REQUIRE(wiring.Stats().slabs == 1);
+        SX_REQUIRE(wiring.Stats().slab_creates == 1);
+
+        // A range freed above the completed fence stays retired: the lane
+        // still answers exhaustion until the fence advances, then the same
+        // offset is carved again.
+        SX_REQUIRE(wiring.Free(first, 5).ok());
+        SX_REQUIRE(!wiring.Allocate(4096, 256, refused).ok());
+        SX_REQUIRE(wiring.Stats().fallbacks == 5);
+        wiring.RetireCompleted(5);
+        gpu::StreamedBufferRange reused;
+        SX_REQUIRE(wiring.Allocate(4096, 256, reused).ok());
+        SX_REQUIRE(reused.offset == first.offset);
+        SX_REQUIRE(wiring.Stats().carves == 17);
+        SX_REQUIRE(wiring.Stats().slab_releases == 0);
+    }
+    // The pool is destroyed with the wiring: its one slab is destroyed once.
+    SX_REQUIRE(created == 1);
+    SX_REQUIRE(destroyed == 1);
+    SX_REQUIRE(released.size() == 1);
+
+    // A slab factory that refuses is a per-request fallback, no slab is
+    // counted, and nothing is destroyed because nothing was created.
+    uint64_t calls = 0;
+    uint64_t destroys = 0;
+    gpu::StreamedBufferPoolConfig refusing;
+    refusing.slab_size_bytes = kSlab;
+    refusing.create_slab = [&](uint64_t, gpu::StreamedBufferSlabHandle&) {
+        ++calls;
+        return false;
+    };
+    refusing.destroy_slab = [&](const gpu::StreamedBufferSlabHandle&) { ++destroys; };
+    {
+        gpu::StreamedRangeWiring wiring(std::move(refusing));
+        gpu::StreamedBufferRange refused;
+        SX_REQUIRE(!wiring.Allocate(4096, 256, refused).ok());
+        SX_REQUIRE(wiring.Stats().fallbacks == 1);
+        SX_REQUIRE(wiring.Stats().carves == 0);
+        SX_REQUIRE(wiring.Stats().slab_creates == 0);
+        SX_REQUIRE(wiring.Stats().slabs == 0);
+        SX_REQUIRE(calls == 1);
+        SX_REQUIRE(destroys == 0);
+    }
+    SX_REQUIRE(destroys == 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -567,6 +743,126 @@ void TestDeferredRelease() {
     // fence and took nothing new, and each poll named its id once.
     SX_REQUIRE(stats.retired == 6);
     SX_REQUIRE(stats.released == 6);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #581: the deferred release wiring the D3D12.X shim drives
+// ---------------------------------------------------------------------------
+//
+// A fake fence stands in for the queue's own: `completed` is the value the test
+// advances by hand and the release fence is the queue's arithmetic (current +
+// flights + 64). The checks prove the order the destroy actions run in, that
+// nothing runs while the submission lock is named held, that a destroy action
+// may retire another resource (the wiring holds no lock while the actions
+// run), and that the counters carry queued, released and peak pending.
+
+void TestDeferredReleaseWiring() {
+    struct FakeFence {
+        uint64_t completed = 0;
+        void AdvanceTo(uint64_t value) { completed = value; }
+    };
+
+    // The switch: exact "1" only, read fresh, and off by default.
+    ScopedEnvVar env(gpu::kDeferredReleaseQueueEnvVar);
+    env.Set(nullptr);
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("0");
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("true");
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("1 ");
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+    env.Set("1");
+    SX_REQUIRE(gpu::DeferredReleaseQueueEnabled());
+    env.Set(nullptr);
+    SX_REQUIRE(!gpu::DeferredReleaseQueueEnabled());
+
+    gpu::DeferredReleaseWiring wiring;
+    FakeFence fence;
+    std::vector<uint64_t> destroyed;
+    auto retire_action = [&destroyed](uint64_t id) {
+        return gpu::DeferredReleaseWiring::DestroyAction(
+            [&destroyed, id]() { destroyed.push_back(id); });
+    };
+
+    // Retired at the fake fence's value 100 with four flights in flight: the
+    // queue's margin is 64, so the resource goes at 168.
+    const uint64_t id1 = wiring.Retire(retire_action(1), 100, 4);
+    SX_REQUIRE(id1 != 0);
+    SX_REQUIRE(wiring.PendingCount() == 1);
+
+    // Below the release fence nothing runs, and a poll while the submission
+    // lock is named held runs nothing either even once the fence has passed.
+    fence.AdvanceTo(167);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 0);
+    SX_REQUIRE(destroyed.empty());
+    fence.AdvanceTo(168);
+    SX_REQUIRE(wiring.Poll(fence.completed, /*under_submission_lock=*/true) == 0);
+    SX_REQUIRE(destroyed.empty());
+    SX_REQUIRE(wiring.PendingCount() == 1);
+    // Outside the submission lock the poll releases it, once.
+    SX_REQUIRE(wiring.Poll(fence.completed, /*under_submission_lock=*/false) == 1);
+    SX_REQUIRE(destroyed.size() == 1 && destroyed[0] == 1);
+    SX_REQUIRE(wiring.PendingCount() == 0);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 0);
+
+    // Three retirements at one fence leave in retirement order.
+    destroyed.clear();
+    wiring.Retire(retire_action(5), 200, 0);
+    wiring.Retire(retire_action(6), 200, 0);
+    wiring.Retire(retire_action(7), 200, 0);
+    fence.AdvanceTo(200 + gpu::kDeferredReleaseFenceDelay - 1);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 0);
+    fence.AdvanceTo(200 + gpu::kDeferredReleaseFenceDelay);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 3);
+    SX_REQUIRE(destroyed.size() == 3);
+    SX_REQUIRE(destroyed[0] == 5 && destroyed[1] == 6 && destroyed[2] == 7);
+
+    // A destroy action retires another resource: the wiring holds no lock of
+    // its own while the actions run, so the re-entrant retirement lands.
+    destroyed.clear();
+    const uint64_t reentrant =
+        wiring.Retire([&wiring, &destroyed]() {
+            destroyed.push_back(10);
+            wiring.Retire(gpu::DeferredReleaseWiring::DestroyAction(
+                              [&destroyed]() { destroyed.push_back(11); }),
+                          0, 0);
+        }, 300, 0);
+    SX_REQUIRE(reentrant != 0);
+    fence.AdvanceTo(300 + gpu::kDeferredReleaseFenceDelay);
+    SX_REQUIRE(wiring.Poll(fence.completed) == 1);
+    SX_REQUIRE(destroyed.size() == 1 && destroyed[0] == 10);
+    // The re-entrant retirement waits for its own fence (0 + 0 + 64).
+    SX_REQUIRE(wiring.PendingCount() == 1);
+    SX_REQUIRE(wiring.Poll(1000) == 1);
+    SX_REQUIRE(destroyed.size() == 2 && destroyed[1] == 11);
+
+    // DrainAll runs what is still held whatever its fence, in retirement
+    // order: the device teardown path, where no fence passes any more.
+    destroyed.clear();
+    wiring.Retire(retire_action(20), 100000, 0);
+    wiring.Retire(retire_action(21), 100000, 0);
+    SX_REQUIRE(wiring.DrainAll(/*under_submission_lock=*/true) == 0);
+    SX_REQUIRE(destroyed.empty());
+    SX_REQUIRE(wiring.DrainAll(/*under_submission_lock=*/false) == 2);
+    SX_REQUIRE(destroyed.size() == 2 && destroyed[0] == 20 && destroyed[1] == 21);
+    SX_REQUIRE(wiring.PendingCount() == 0);
+
+    // A null action retires nothing and answers 0.
+    SX_REQUIRE(wiring.Retire(gpu::DeferredReleaseWiring::DestroyAction(), 0, 0) == 0);
+
+    // The counters: eight resources were retired (1, 5, 6, 7, 10, 11, 20, 21),
+    // every one of them was released by a poll or the drain, and the most the
+    // wiring held at once was the three retired together at fence 200. With
+    // the switch off the wiring is never called and every counter stays zero.
+    const gpu::DeferredReleaseStats stats = wiring.GetStats();
+    SX_REQUIRE(stats.retired == 8);
+    SX_REQUIRE(stats.released == 8);
+    SX_REQUIRE(stats.pending_peak == 3);
+
+    // The stats line carries the three counts the switch promises.
+    SX_REQUIRE(gpu::FormatDeferredReleaseStats(stats) ==
+               "defrel_queued=8 defrel_released=8 defrel_peak_pending=3");
 }
 
 // ---------------------------------------------------------------------------
@@ -722,10 +1018,13 @@ int main() {
     TestKernelWatchOverflowRejection();
     TestKernelWatchRollbackClean();
     TestKernelWatchCrossShardRollback();
-    TestShadowSlabSubAllocation();
-    TestShadowSlabSlackCapFallback();
+    TestShadowSlabAllocatorSwitch();
+    TestShadowSlabWiring();
+    TestShadowSlabWiringCapFallback();
+    TestStreamedRangeWiring();
     TestSpillBackPromotion();
     TestDeferredRelease();
+    TestDeferredReleaseWiring();
     std::printf("f80 hierarchical write-watch: all checks passed\n");
     return 0;
 }

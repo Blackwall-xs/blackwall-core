@@ -17,11 +17,15 @@
 #if defined(_WIN32)
 #include <io.h>
 #include <process.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
 
+#include "blackwall/core/config.h"
 #include "blackwall/gdk/xgameruntime_abi.h"
+#include "blackwall/runtime/emulator.h"
+#include "blackwall/runtime/virtual_drive.h"
 
 #define CHECK(cond)                                                            \
   do {                                                                         \
@@ -546,6 +550,74 @@ int main() {
   CHECK(vmem != nullptr && (reinterpret_cast<uintptr_t>(vmem) & 0xFFFF) == 0);
   std::memset(vmem, 0x55, 0x10000);
   CHECK(XMemVirtualFree(vmem, 0, 0) == true);
+
+#if defined(_WIN32)
+  // Issue #843: a failed guest allocation is counted once, keeps the last
+  // host error, prints on stderr and never writes a relative file.
+  {
+    XMEM_VIRTUAL_ALLOC_STATS before{99u, 99u, 99u};
+    CHECK(BlackwallXMemVirtualAllocStats(&before) == XGR_S_OK);
+    CHECK(before.Reserved == 0u);
+    CHECK(BlackwallXMemVirtualAllocStats(nullptr) == XGR_E_POINTER);
+
+    const fs::path failure_dir =
+        fs::temp_directory_path() /
+        ("blackwall_test_xmem_alloc_failure_" + std::to_string(CurrentProcessId()));
+    const fs::path capture_path =
+        fs::temp_directory_path() /
+        ("blackwall_test_xmem_alloc_failure_stderr_" + std::to_string(CurrentProcessId()) +
+         ".txt");
+    std::error_code failure_ec;
+    fs::remove_all(failure_dir, failure_ec);
+    fs::create_directories(failure_dir, failure_ec);
+    CHECK(fs::exists(failure_dir));
+    const fs::path saved_cwd = fs::current_path();
+    fs::current_path(failure_dir);
+
+    uint32_t first_error = 0;
+    uint32_t second_error = 0;
+    std::string fail_log;
+    {
+      StderrCapture capture(capture_path.string().c_str());
+
+      // An unaligned, non-null commit address the host refuses: the general
+      // path fails once.
+      CHECK(XMemVirtualAlloc(reinterpret_cast<void *>(1), 0x1000, 0x1000, 0, 0x04) == nullptr);
+      XMEM_VIRTUAL_ALLOC_STATS after_first{};
+      CHECK(BlackwallXMemVirtualAllocStats(&after_first) == XGR_S_OK);
+      CHECK(after_first.Failures == before.Failures + 1u);
+      first_error = after_first.LastHostError;
+      CHECK(first_error != 0u);
+
+      // A 2 MiB page reservation past any host range: the aligned retry path
+      // fails once more, so the counter moves exactly once for this call too.
+      CHECK(XMemVirtualAlloc(nullptr, static_cast<size_t>(1) << 62,
+                             0x20000000u | 0x3000u, 1, 0x04) == nullptr);
+      XMEM_VIRTUAL_ALLOC_STATS after_second{};
+      CHECK(BlackwallXMemVirtualAllocStats(&after_second) == XGR_S_OK);
+      CHECK(after_second.Failures == before.Failures + 2u);
+      second_error = after_second.LastHostError;
+      CHECK(second_error != 0u);
+      fail_log = capture.Text();
+    }
+
+    // Both stderr lines printed and no file appeared in the test working
+    // directory.
+    CHECK(fail_log.find("XMemVirtualAlloc FAIL addr=") != std::string::npos);
+    CHECK(fail_log.find("XMemVirtualAlloc FAIL(aligned)") != std::string::npos);
+    size_t working_entries = 0;
+    for (const auto &entry : fs::directory_iterator(failure_dir)) {
+      (void)entry;
+      ++working_entries;
+    }
+    CHECK(working_entries == 0u);
+    CHECK(!fs::exists(failure_dir / "XMemVirtualAlloc_null.log"));
+
+    fs::current_path(saved_cwd);
+    fs::remove_all(failure_dir, failure_ec);
+    fs::remove(capture_path, failure_ec);
+  }
+#endif
 
   // 8. XThread
   CHECK(XThreadIsTimeSensitive() == false);
@@ -1093,8 +1165,16 @@ int main() {
     using FnPathSize = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t *);
     using FnPath = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t, char *, size_t *);
     using FnWriteStats = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, XPackageWriteStats *);
-    using FnUnimplemented = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uintptr_t, uintptr_t,
-                                                                  uintptr_t);
+    using FnInstall = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                            const XPackageChunkSelector *, uint32_t, bool,
+                                                            XTaskQueueHandle, uint64_t *);
+    using FnInstallAsync = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                                 const XPackageChunkSelector *, uint32_t,
+                                                                 bool, XAsyncBlock *);
+    using FnInstallResult = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, XAsyncBlock *, uint64_t *);
+    using FnUninstallChunks = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint32_t,
+                                                                    const XPackageChunkSelector *);
+    using FnUninstallPackage = bool(BLACKWALL_GDK_CALLBACK *)(void *, const char *);
 
     // The earlier id answers its own table, the same object on every ask.
     void *earlier = nullptr;
@@ -1240,32 +1320,153 @@ int main() {
 
     // Mount, the three mount shapes and the mount path (slots 24 to 28, 32),
     // then the write stats (slot 33).
-    uint64_t mount = 0;
-    CHECK(TableSlot<FnMount>(earlier, 24)(earlier, package_id, &mount) == XGR_S_OK &&
-          mount != 0ull);
-    size_t path_size = 0;
-    CHECK(TableSlot<FnPathSize>(earlier, 28)(earlier, mount, &path_size) == XGR_S_OK &&
-          path_size > 1u);
-    std::string mount_path(path_size, '\0');
-    size_t path_used = 0;
-    CHECK(TableSlot<FnPath>(earlier, 32)(earlier, mount, mount_path.size(), mount_path.data(),
-                                         &path_used) == XGR_S_OK);
-    CHECK(path_used == path_size && mount_path.back() == '\0');
-    char short_path[2] = {};
-    CHECK(TableSlot<FnPath>(earlier, 32)(earlier, mount, sizeof(short_path), short_path, nullptr) ==
-          kTooSmall);
-    CHECK(TableSlot<FnCloseMount>(earlier, 27)(earlier, mount));
-    CHECK(!TableSlot<FnCloseMount>(earlier, 27)(earlier, mount));
-    CHECK(TableSlot<FnPathSize>(earlier, 28)(earlier, mount, &path_size) == XGR_E_HANDLE);
+    auto get_env = [](const char *name) -> std::string {
+      const char *value = std::getenv(name);
+      return value != nullptr ? value : "";
+    };
+    auto set_env = [](const char *name, const std::string &value) {
+#if defined(_WIN32)
+      _putenv_s(name, value.c_str());
+#else
+      if (value.empty()) {
+        unsetenv(name);
+      } else {
+        setenv(name, value.c_str(), 1);
+      }
+#endif
+    };
+    const std::string saved_package_root = get_env("BLACKWALL_PACKAGE_ROOT");
+    const std::string saved_package_drive = get_env("BLACKWALL_PACKAGE_DRIVE");
+    auto read_mount_path = [&](void *table, int size_slot, int path_slot, uint64_t handle,
+                               std::string *out) -> bool {
+      size_t needed = 0;
+      if (TableSlot<FnPathSize>(table, size_slot)(table, handle, &needed) != XGR_S_OK ||
+          needed < 2u) {
+        return false;
+      }
+      std::string buffer(needed, '\0');
+      size_t used = 0;
+      if (TableSlot<FnPath>(table, path_slot)(table, handle, buffer.size(), buffer.data(),
+                                               &used) != XGR_S_OK) {
+        return false;
+      }
+      if (used != needed || buffer.back() != '\0') {
+        return false;
+      }
+      buffer.pop_back();
+      *out = buffer;
+      return true;
+    };
 
+    // Issue #745: the running package mounts at the mapped content root: the
+    // published package root when no drive was published, the published drive
+    // letter's root when one was. Both XPackage tables answer the same path
+    // through PackageMount and PackageGetMountPath, GetMountPathSize is the
+    // path length plus one, and a short buffer is refused.
+    constexpr XGameResult kMountNotInstalled = static_cast<XGameResult>(0x89245208u);
+    const char *unknown_package = "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe";
+    const std::string expected_root = "Z:/blackwall_package_content";
+    uint64_t mount = 0;
+    for (int table_index = 0; table_index < 2; ++table_index) {
+      void *table = table_index == 0 ? earlier : latest;
+      const int mount_slot = table_index == 0 ? 24 : 23;
+      const int close_slot = table_index == 0 ? 27 : 26;
+      const int size_slot = table_index == 0 ? 28 : 27;
+      const int path_slot = table_index == 0 ? 32 : 31;
+      set_env("BLACKWALL_PACKAGE_DRIVE", "");
+      set_env("BLACKWALL_PACKAGE_ROOT", "Z:/blackwall_package_content/");
+      uint64_t handle = 0;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, package_id, &handle) == XGR_S_OK &&
+            handle != 0ull);
+      std::string path;
+      CHECK(read_mount_path(table, size_slot, path_slot, handle, &path));
+      CHECK(path == expected_root);
+      size_t needed = 0;
+      CHECK(TableSlot<FnPathSize>(table, size_slot)(table, handle, &needed) == XGR_S_OK);
+      CHECK(needed == expected_root.size() + 1u);
+      char short_path[2] = {};
+      CHECK(TableSlot<FnPath>(table, path_slot)(table, handle, sizeof(short_path), short_path,
+                                               nullptr) == kTooSmall);
+
+      // The mapped drive letter wins over the package root, and a lower-case
+      // letter with a colon is accepted the way the boot publishes it.
+      set_env("BLACKWALL_PACKAGE_DRIVE", "q:");
+      uint64_t drive_handle = 0;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, package_id, &drive_handle) ==
+            XGR_S_OK && drive_handle != 0ull);
+      std::string drive_path;
+      CHECK(read_mount_path(table, size_slot, path_slot, drive_handle, &drive_path));
+      CHECK(drive_path == "Q:\\");
+      CHECK(TableSlot<FnPathSize>(table, size_slot)(table, drive_handle, &needed) == XGR_S_OK);
+      CHECK(needed == drive_path.size() + 1u);
+      CHECK(TableSlot<FnCloseMount>(table, close_slot)(table, drive_handle));
+
+      // With neither published, a call outside a boot, the synthetic
+      // packages/<identifier> directory stands in.
+      set_env("BLACKWALL_PACKAGE_DRIVE", "");
+      set_env("BLACKWALL_PACKAGE_ROOT", "");
+      uint64_t fallback_handle = 0;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, package_id, &fallback_handle) ==
+            XGR_S_OK && fallback_handle != 0ull);
+      std::string fallback_path;
+      CHECK(read_mount_path(table, size_slot, path_slot, fallback_handle, &fallback_path));
+      CHECK(fallback_path.find("packages") != std::string::npos);
+      const size_t id_length = std::strlen(package_id);
+      CHECK(fallback_path.size() > id_length &&
+            fallback_path.compare(fallback_path.size() - id_length, id_length, package_id) == 0);
+      CHECK(TableSlot<FnCloseMount>(table, close_slot)(table, fallback_handle));
+
+      CHECK(TableSlot<FnCloseMount>(table, close_slot)(table, handle));
+      CHECK(!TableSlot<FnCloseMount>(table, close_slot)(table, handle));
+      CHECK(TableSlot<FnPathSize>(table, size_slot)(table, handle, &needed) == XGR_E_HANDLE);
+
+      // An unknown identifier is refused with the documented not-installed
+      // code and hands back no mount handle; a null identifier is invalid
+      // arguments. Enumeration still reports no packages at all, the running
+      // main package included.
+      uint64_t missing_mount = 7ull;
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, unknown_package, &missing_mount) ==
+            kMountNotInstalled);
+      CHECK(missing_mount == 0ull);
+      CHECK(TableSlot<FnMount>(table, mount_slot)(table, nullptr, &missing_mount) ==
+            XGR_E_INVALIDARG);
+    }
+
+    set_env("BLACKWALL_PACKAGE_DRIVE", "");
+    set_env("BLACKWALL_PACKAGE_ROOT", "Z:/blackwall_package_content/");
     XAsyncBlock mount_async{};
     uint64_t async_mount = 0;
     CHECK(TableSlot<FnMountAsync>(earlier, 25)(earlier, package_id, &mount_async) == XGR_S_OK);
     CHECK(XAsyncGetStatus(&mount_async, true) == XGR_S_OK);
     CHECK(TableSlot<FnMountResult>(earlier, 26)(earlier, &mount_async, &async_mount) == XGR_S_OK);
     CHECK(async_mount != 0ull);
+    std::string async_path;
+    CHECK(read_mount_path(earlier, 28, 32, async_mount, &async_path));
+    CHECK(async_path == expected_root);
     CHECK(TableSlot<FnCloseMount>(earlier, 27)(earlier, async_mount));
+
+    XAsyncBlock missing_async{};
+    uint64_t missing_async_mount = 7ull;
+    CHECK(TableSlot<FnMountAsync>(earlier, 25)(earlier, unknown_package, &missing_async) ==
+          XGR_S_OK);
+    CHECK(XAsyncGetStatus(&missing_async, true) == kMountNotInstalled);
+    CHECK(TableSlot<FnMountResult>(earlier, 26)(earlier, &missing_async, &missing_async_mount) ==
+          kMountNotInstalled);
+    CHECK(missing_async_mount == 0ull);
     CHECK(TableSlot<FnMount>(earlier, 24)(earlier, nullptr, &mount) == XGR_E_INVALIDARG);
+
+    // The content-root resolver: drive root from a published letter, package
+    // root with a trailing separator trimmed, drive letter wins, empty when
+    // neither was published.
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("Q", "Z:/pkg") == "Q:\\");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("g:", "Z:/pkg") == "G:\\");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("", "Z:/pkg/") == "Z:/pkg");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("", "C:\\") == "C:\\");
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("", "").empty());
+    CHECK(blackwall::vfs::ResolvePackageContentRoot("not-a-letter", "Z:/pkg") == "Z:/pkg");
+
+    set_env("BLACKWALL_PACKAGE_ROOT", saved_package_root);
+    set_env("BLACKWALL_PACKAGE_DRIVE", saved_package_drive);
 
     XPackageWriteStats write_stats{};
     write_stats.bytesWritten = 7ull;
@@ -1274,48 +1475,189 @@ int main() {
     CHECK(write_stats.bytesWritten == 0ull && write_stats.writeCount == 0u);
     CHECK(TableSlot<FnWriteStats>(earlier, 33)(earlier, nullptr) == XGR_E_POINTER);
 
-    // The install and uninstall chunk slots (18, 19, 20, 34, 35) have no
-    // offline answer: they return E_NOTIMPL and name themselves in the log.
-    // The capture file name carries the process id so concurrent runs do not
-    // share one path.
+    // The install-chunk and uninstall slots (issue #636) answer from the same
+    // offline package model on both tables and none of them reaches E_NOTIMPL:
+    // latest 17, 18, 19, 33, 34 and earlier 18, 19, 20, 34, 35. The capture file
+    // name carries the process id so concurrent runs do not share one path.
     const std::filesystem::path capture_path =
         std::filesystem::temp_directory_path() /
         ("blackwall_test_xgameruntime_abi_stderr_" + std::to_string(CurrentProcessId()) +
          ".txt");
-    const std::pair<int, const char *> unimplemented[] = {
-        {18, "XPackageInstallChunks"},     {19, "XPackageInstallChunksAsync"},
-        {20, "XPackageInstallChunksResult"}, {34, "XPackageUninstallChunks"},
-        {35, "XPackageUninstallPackage"},
+    constexpr XGameResult kNoPackageId = static_cast<XGameResult>(0x89245208u);
+    const XPackageChunkSelector tag_selector{XPackageChunkSelectorType_Tag, 0u, "BigMaps"};
+    const XPackageChunkSelector language_selector{XPackageChunkSelectorType_Language, 0u, "en-US"};
+    const XPackageChunkSelector feature_selector{XPackageChunkSelectorType_Feature, 0u, "Coop"};
+    const XPackageChunkSelector chunk_id_selector{XPackageChunkSelectorType_ChunkId, 6000u, nullptr};
+    const XPackageChunkSelector empty_tag_selector{XPackageChunkSelectorType_Tag, 0u, ""};
+    const XPackageChunkSelector null_language_selector{XPackageChunkSelectorType_Language, 0u,
+                                                        nullptr};
+    const XPackageChunkSelector null_feature_selector{XPackageChunkSelectorType_Feature, 0u,
+                                                       nullptr};
+    const XPackageChunkSelector empty_language_selector{XPackageChunkSelectorType_Language, 0u, ""};
+    const char *other_package = "Blackwall.Other_1.0.0.0_x64__8wekyb3d8bbwe";
+    struct InstallTable {
+      void *table;
+      int install;
+      int install_async;
+      int install_result;
+      int uninstall_chunks;
+      int uninstall_package;
+      int progress;
+      int close_monitor;
     };
-    for (const auto &entry : unimplemented) {
+    const InstallTable install_tables[] = {
+        {latest, 17, 18, 19, 33, 34, 12, 15},
+        {earlier, 18, 19, 20, 34, 35, 13, 16},
+    };
+    {
       StderrCapture capture(capture_path.string().c_str());
-      CHECK(TableSlot<FnUnimplemented>(earlier, entry.first)(earlier, 0u, 0u, 0u) ==
-            static_cast<XGameResult>(0x80004001u));
-      const std::string log = capture.Text();
-      // The stderr capture assertions are Windows-only: StderrCapture redirects
-      // the CRT descriptor on Windows and captures nothing elsewhere, so a
-      // non-Windows run checks only the E_NOTIMPL return above, not the log
-      // line.
+      for (const InstallTable &t : install_tables) {
+        // Synchronous install of the running package: its chunk set is already
+        // held, so the call succeeds and hands back a monitor whose first read
+        // is complete and launchable.
+        uint64_t install_monitor = 0;
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, package_id, 1, &tag_selector, 1000u,
+                                                       false, nullptr, &install_monitor) == XGR_S_OK);
+        CHECK(install_monitor != 0ull);
+        XPackageInstallationProgress installed{};
+        CHECK(TableSlot<FnProgress>(t.table, t.progress)(t.table, install_monitor, &installed) ==
+              XGR_S_OK);
+        CHECK(installed.launchable == 1u && installed.totalChunks > 0u &&
+              installed.installedChunks == installed.totalChunks);
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, package_id, 1, &tag_selector, 1000u,
+                                                       false, nullptr, nullptr) == XGR_E_POINTER);
+        uint64_t no_id_monitor = 0;
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, nullptr, 1, &tag_selector, 1000u,
+                                                       false, nullptr, &no_id_monitor) ==
+              XGR_E_INVALIDARG);
+        CHECK(no_id_monitor == 0ull);
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, package_id, 1, nullptr, 1000u, false,
+                                                       nullptr, &no_id_monitor) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, "", 1, &tag_selector, 1000u, false,
+                                                       nullptr, &no_id_monitor) == XGR_E_INVALIDARG);
+        // A package that is not installed and cannot be downloaded completes
+        // with the documented not-installed result and no monitor.
+        uint64_t missing_monitor = 7ull;
+        CHECK(TableSlot<FnInstall>(t.table, t.install)(t.table, other_package, 1, &tag_selector,
+                                                       1000u, false, nullptr, &missing_monitor) ==
+              kNoPackageId);
+        CHECK(missing_monitor == 0ull);
+
+        // Async install of the running package: the begin call schedules
+        // (S_OK), the block completes S_OK with the monitor payload, and the
+        // result reads the monitor back, which the progress slot accepts.
+        XAsyncBlock install_async{};
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, package_id, 1,
+                                                                  &tag_selector, 1000u, false,
+                                                                  &install_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&install_async, true) == XGR_S_OK);
+        uint64_t async_monitor = 0;
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &install_async,
+                                                                    &async_monitor) == XGR_S_OK);
+        CHECK(async_monitor != 0ull);
+        XPackageInstallationProgress async_progress{};
+        CHECK(TableSlot<FnProgress>(t.table, t.progress)(t.table, async_monitor, &async_progress) ==
+              XGR_S_OK);
+        CHECK(async_progress.launchable == 1u &&
+              async_progress.installedChunks == async_progress.totalChunks);
+
+        // Async install of a package that is not installed: the begin call
+        // schedules, the completion carries the not-installed result, and the
+        // result reports it without a monitor.
+        XAsyncBlock missing_async{};
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, other_package, 1,
+                                                                  &tag_selector, 1000u, false,
+                                                                  &missing_async) == XGR_S_OK);
+        CHECK(XAsyncGetStatus(&missing_async, true) == kNoPackageId);
+        uint64_t missing_async_monitor = 7ull;
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &missing_async,
+                                                                    &missing_async_monitor) ==
+              kNoPackageId);
+        CHECK(missing_async_monitor == 0ull);
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, package_id, 1,
+                                                                  &tag_selector, 1000u, false,
+                                                                  nullptr) == XGR_E_INVALIDARG);
+        XAsyncBlock invalid_async{};
+        CHECK(TableSlot<FnInstallAsync>(t.table, t.install_async)(t.table, nullptr, 1, &tag_selector,
+                                                                  1000u, false, &invalid_async) ==
+              XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, nullptr,
+                                                                    &async_monitor) ==
+              XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnInstallResult>(t.table, t.install_result)(t.table, &install_async,
+                                                                    nullptr) == XGR_E_INVALIDARG);
+
+        // Uninstall chunks: E_INVALIDARG is the documented refusal for a
+        // selector that names only the integer chunk id (and for a tag,
+        // language or feature selector with no name string); an identifier
+        // that is not installed answers the not-installed result; a valid
+        // selector on the running package returns S_OK and removes nothing.
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &chunk_id_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &empty_tag_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &null_language_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &null_feature_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &empty_language_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, nullptr, 1, &tag_selector) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, nullptr) == XGR_E_INVALIDARG);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, other_package, 1, &tag_selector) == kNoPackageId);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &tag_selector) == XGR_S_OK);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &language_selector) == XGR_S_OK);
+        CHECK(TableSlot<FnUninstallChunks>(t.table, t.uninstall_chunks)(
+                  t.table, package_id, 1, &feature_selector) == XGR_S_OK);
+
+        // Uninstall package: the documented false, because the running package
+        // is in use and no other package is installed to remove.
+        CHECK(!TableSlot<FnUninstallPackage>(t.table, t.uninstall_package)(t.table, package_id));
+        CHECK(!TableSlot<FnUninstallPackage>(t.table, t.uninstall_package)(t.table, other_package));
+        CHECK(!TableSlot<FnUninstallPackage>(t.table, t.uninstall_package)(t.table, nullptr));
+
+        CHECK(TableSlot<FnCloseMonitor>(t.table, t.close_monitor)(t.table, install_monitor));
+        CHECK(TableSlot<FnCloseMonitor>(t.table, t.close_monitor)(t.table, async_monitor));
+      }
 #if defined(_WIN32)
-      CHECK(log.find(entry.second) != std::string::npos);
-      CHECK(log.find("ApiImpl{0B9D556E} slot " + std::to_string(entry.first)) !=
-            std::string::npos);
+      const std::string log = capture.Text();
+      CHECK(log.find("E_NOTIMPL") == std::string::npos);
 #else
-      (void)log;
+      // StderrCapture redirects the CRT stderr descriptor on Windows only, so
+      // the log line is checked there; the returned codes above are checked on
+      // every platform.
+      (void)capture;
 #endif
     }
     std::error_code capture_ec;
     std::filesystem::remove(capture_path, capture_ec);
 
-    // The latest table's answers are unchanged: identity, locale, enumeration,
-    // write stats, and its own install slot still on E_NOTIMPL.
+    // Nothing the uninstall calls touched the offline model: chunk availability
+    // is still Ready and the package still mounts and reports no add-on content.
+    uint32_t after_uninstall = 99u;
+    CHECK(TableSlot<FnFindChunk>(latest, 8)(latest, package_id, 0, nullptr, &after_uninstall) ==
+          XGR_S_OK);
+    CHECK(after_uninstall == XPackageChunkAvailability_Ready);
+    uint64_t after_mount = 0;
+    CHECK(TableSlot<FnMount>(latest, 23)(latest, package_id, &after_mount) == XGR_S_OK &&
+          after_mount != 0ull);
+    CHECK(TableSlot<FnCloseMount>(latest, 26)(latest, after_mount));
+    int after_calls = 0;
+    CHECK(TableSlot<FnEnumerate>(latest, 20)(latest, 1u, 1u, &after_calls, dummy_ptr) == XGR_S_OK);
+    CHECK(after_calls == 0);
+
+    // The latest table's other answers are unchanged: identity, locale,
+    // enumeration and write stats.
     CHECK(TableSlot<FnIsPackaged>(latest, 3)(latest, &packaged) == XGR_S_OK && packaged);
     CHECK(TableSlot<FnEnumerate>(latest, 20)(latest, 0u, 0u, nullptr, dummy_ptr) == XGR_S_OK);
     XPackageWriteStats latest_stats{};
     CHECK(TableSlot<FnWriteStats>(latest, 32)(latest, &latest_stats) == XGR_S_OK);
     CHECK(latest_stats.bytesWritten == 0ull && latest_stats.writeCount == 0u);
-    CHECK(TableSlot<FnUnimplemented>(latest, 17)(latest, 0u, 0u, 0u) ==
-          static_cast<XGameResult>(0x80004001u));
     // Ref counting still pairs AddRef with Release on both tables.
     using FnAddRef = uint32_t(BLACKWALL_GDK_CALLBACK *)(void *);
     const uint32_t earlier_refs = TableSlot<FnAddRef>(earlier, 1)(earlier);
@@ -1323,6 +1665,80 @@ int main() {
     const uint32_t latest_refs = TableSlot<FnAddRef>(latest, 1)(latest);
     CHECK(TableSlot<FnRelease>(latest, 2)(latest) == latest_refs - 1u);
   }
+
+#if defined(_WIN32)
+  // Issue #745: a synthetic boot whose preferred package drive letter is
+  // occupied (C: is always present on the host) falls back to another letter,
+  // publishes the chosen letter in BLACKWALL_PACKAGE_DRIVE, and the shim
+  // answers that letter's drive root for the running package.
+  {
+    auto get_env = [](const char *name) -> std::string {
+      const char *value = std::getenv(name);
+      return value != nullptr ? value : "";
+    };
+    auto set_env = [](const char *name, const std::string &value) {
+      _putenv_s(name, value.c_str());
+    };
+    const std::string saved_root = get_env("BLACKWALL_PACKAGE_ROOT");
+    const std::string saved_drive = get_env("BLACKWALL_PACKAGE_DRIVE");
+    char saved_cwd[MAX_PATH] = {};
+    const DWORD saved_cwd_len = GetCurrentDirectoryA(MAX_PATH, saved_cwd);
+    const std::filesystem::path package_dir =
+        std::filesystem::path(BLACKWALL_BINARY_DIR) / "packages" / "default_boot_probe";
+    CHECK(std::filesystem::exists(package_dir / "MicrosoftGame.Config"));
+    blackwall::EmulatorConfig config;
+    config.package_drive = 'C';  // occupied by the host system volume
+    blackwall::Emulator emulator(config);
+    const blackwall::Status boot_status = emulator.BootPackage(package_dir.string());
+    const blackwall::PackageDriveBootRecord record = emulator.LastBootPackageDrive();
+    if (saved_cwd_len > 0 && saved_cwd_len < MAX_PATH) {
+      SetCurrentDirectoryA(saved_cwd);
+    }
+    CHECK(boot_status.ok());
+    CHECK(record.mapped);
+    CHECK(record.collision);
+    CHECK(record.requested == 'C');
+    CHECK(record.chosen != 0 && record.chosen != 'C');
+    CHECK(record.published == record.chosen);
+
+    set_env("BLACKWALL_PACKAGE_DRIVE", std::string(1, record.published));
+    struct BootGuid {
+      uint32_t d1;
+      uint16_t d2;
+      uint16_t d3;
+      uint8_t d4[8];
+    };
+    constexpr BootGuid kApiPackage = {
+        0xAF406016u, 0xE850u, 0x4AA8u, {0xA8, 0x8D, 0x2F, 0x3D, 0xCB, 0x9D, 0xAC, 0x7E}};
+    constexpr BootGuid kIidPackageLater = {
+        0xF92D8712u, 0x2B27u, 0x4D8Au, {0xBF, 0x01, 0x11, 0xA6, 0xF8, 0xE3, 0xEB, 0x42}};
+    void *table = nullptr;
+    CHECK(QueryApiImpl(&kApiPackage, &kIidPackageLater, &table) == XGR_S_OK && table != nullptr);
+    using FnMount = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, const char *, uint64_t *);
+    using FnCloseMount = bool(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t);
+    using FnPathSize = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t *);
+    using FnPath = XGameResult(BLACKWALL_GDK_CALLBACK *)(void *, uint64_t, size_t, char *,
+                                                         size_t *);
+    const char kCurrentId[] = "Blackwall.Title_1.0.0.0_x64__8wekyb3d8bbwe";
+    const std::string expected = std::string(1, record.chosen) + ":\\";
+    uint64_t handle = 0;
+    CHECK(TableSlot<FnMount>(table, 23)(table, kCurrentId, &handle) == XGR_S_OK &&
+          handle != 0ull);
+    size_t size = 0;
+    CHECK(TableSlot<FnPathSize>(table, 27)(table, handle, &size) == XGR_S_OK);
+    CHECK(size == expected.size() + 1u);
+    std::string path(size, '\0');
+    size_t used = 0;
+    CHECK(TableSlot<FnPath>(table, 31)(table, handle, path.size(), path.data(), &used) ==
+          XGR_S_OK);
+    CHECK(used == size);
+    path.pop_back();
+    CHECK(path == expected);
+    CHECK(TableSlot<FnCloseMount>(table, 26)(table, handle));
+    set_env("BLACKWALL_PACKAGE_ROOT", saved_root);
+    set_env("BLACKWALL_PACKAGE_DRIVE", saved_drive);
+  }
+#endif
 
   // Cleanup
   XUserCloseHandle(user);

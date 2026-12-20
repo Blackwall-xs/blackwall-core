@@ -30,10 +30,15 @@
 // one and a blob handed straight to the library are each driven as well, and each
 // has to leave a working empty library rather than a failed boot. What the D3D12
 // debug layer stored is drained from ID3D12InfoQueue on both devices and asserted
-// empty.
+// empty. A live half this host cannot run (no D3D12 device, or a device whose
+// widest wave cannot compile a lifted 32-lane module) reports a skip through the
+// CTest skip contract (`tests/skip_report.h`, exit 77) and CTest lists the test
+// as Skipped.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -42,14 +47,18 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "blackwall/gpu/adapter_vendor.h"
 #include "blackwall/gpu/d3d12_core_probe.h"
 #include "blackwall/gpu/d3d12_xs_abi.h"
+#include "blackwall/gpu/drawn_pso_hotset.h"
 #include "blackwall/gpu/dxil_validator.h"
 #include "blackwall/gpu/pipeline_pool.h"
+#include "blackwall/gpu/pipeline_warmup.h"
 #include "blackwall/gpu/pso_guard_policy.h"
 #include "blackwall/gpu/pso_seh_guard.h"
 #include "blackwall/gpu/rdna2_lifter.h"
@@ -83,6 +92,29 @@
         }                                                                        \
     } while (0)
 
+// Issue #830: a counting allocator for the non-throwing trace helper test. The
+// helper must never allocate on its failure path, so the test arms this counter
+// around the helper call and requires zero C++ allocations. Everything else in
+// the test keeps working as before; the deletes free what malloc handed out.
+std::atomic<bool> g_count_allocations{false};
+std::atomic<uint64_t> g_allocation_count{0};
+
+void* CountedAllocate(std::size_t size) {
+    if (g_count_allocations.load(std::memory_order_relaxed)) {
+        g_allocation_count.fetch_add(1, std::memory_order_relaxed);
+    }
+    void* memory = std::malloc(size == 0 ? 1 : size);
+    if (memory == nullptr) throw std::bad_alloc();
+    return memory;
+}
+
+void* operator new(std::size_t size) { return CountedAllocate(size); }
+void* operator new[](std::size_t size) { return CountedAllocate(size); }
+void operator delete(void* memory) noexcept { std::free(memory); }
+void operator delete[](void* memory) noexcept { std::free(memory); }
+void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
+void operator delete[](void* memory, std::size_t) noexcept { std::free(memory); }
+
 namespace {
 
 using blackwall::rdna2::HwStage;
@@ -93,6 +125,22 @@ using blackwall::rdna2::LiftKey;
 using blackwall::rdna2::LiftOptions;
 using blackwall::rdna2::MakeLiftKey;
 using blackwall::rdna2::NativeProgram;
+
+// The reason the last skipped live half gave, so main prints one whole-test
+// skip line that names the reason the part lines named.
+std::string g_last_skip_reason;
+
+// A live half that cannot create its device skips instead of failing.
+#define SX_REQUIRE_DEVICE(call, part)                                              \
+    do {                                                                           \
+        if (!(call)) {                                                             \
+            g_last_skip_reason = "no D3D12 device could be created for the " part  \
+                                 " half on this host";                             \
+            blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", part,\
+                                                g_last_skip_reason);               \
+            return blackwall::test::kSkipReturnCode;                               \
+        }                                                                          \
+    } while (0)
 
 // ---------------------------------------------------------------------------
 // A temporary directory that removes itself, so a run leaves nothing behind.
@@ -130,6 +178,12 @@ public:
 private:
     std::filesystem::path dir_;
 };
+
+// Reads a whole file, so a trace check can compare its text.
+std::string ReadWholeFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
 
 // ---------------------------------------------------------------------------
 // A small RDNA2 compute program, and the helpers that write one.
@@ -1167,6 +1221,21 @@ int TestPsoResidency() {
 #if defined(_WIN32)
 namespace {
 
+struct FaultyCompute {
+    int* target = nullptr;
+    int32_t calls = 0;
+};
+
+// Issue #575: a body that raises the access-violation fault class the guard
+// contains, the same shape a driver compiler fault has: a write through a null
+// pointer the compile cannot check.
+extern "C" long BW_PSO_SEH_CALL FaultingComputeBody(void* context) {
+    auto* state = static_cast<FaultyCompute*>(context);
+    ++state->calls;
+    *state->target = 1;
+    return 0;
+}
+
 struct NonAccessFaultBody {
     int32_t called = 0;
 };
@@ -1405,6 +1474,461 @@ int TestPsoCompilerGuard() {
     return 0;
 }
 
+// Issue #575: the compute compiler containment. A driver compiler fault on a
+// lifted compute state that uses a spill arena or a descriptor table is recorded
+// with its compute shape beside the faulting module and the state and shader
+// digests, and is answered with the named refusal BW_PSO_SEH_E_COMPILE_FAULT
+// when the containment policy is armed; with the policy off the same call keeps
+// the E_FAIL answer it had. The device's bounded refusal table records a failed
+// state once and answers a repeat request without driving the compiler again.
+// Device free: the guard path is exercised with a faulting body.
+int TestComputeFaultContainment() {
+    using blackwall::gpu::ComputeFaultContainmentFromValue;
+    using blackwall::gpu::kDefaultPsoRefusalCap;
+    using blackwall::gpu::MakePsoRefusalRecord;
+    using blackwall::gpu::PsoRefusalRecord;
+    using blackwall::gpu::PsoRefusalTable;
+    using blackwall::gpu::PsoRefusalTableStats;
+
+    // ---- the containment switch is exact "1" only ----
+    SX_CHECK(!ComputeFaultContainmentFromValue(nullptr));
+    SX_CHECK(!ComputeFaultContainmentFromValue(""));
+    SX_CHECK(!ComputeFaultContainmentFromValue("0"));
+    SX_CHECK(!ComputeFaultContainmentFromValue("true"));
+    SX_CHECK(!ComputeFaultContainmentFromValue("yes"));
+    SX_CHECK(!ComputeFaultContainmentFromValue("1 "));
+    SX_CHECK(!ComputeFaultContainmentFromValue(" 1"));
+    SX_CHECK(ComputeFaultContainmentFromValue("1"));
+
+    // ---- the compute shape names, single bits and both ----
+    SX_CHECK_EQ(std::string(BwPsoComputeShapeName(BW_PSO_COMPUTE_SHAPE_PLAIN)),
+                std::string("plain"));
+    SX_CHECK_EQ(std::string(BwPsoComputeShapeName(BW_PSO_COMPUTE_SHAPE_SPILL_ARENA)),
+                std::string("spill-arena"));
+    SX_CHECK_EQ(std::string(BwPsoComputeShapeName(BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE)),
+                std::string("descriptor-table"));
+    const uint32_t both_shapes =
+        BW_PSO_COMPUTE_SHAPE_SPILL_ARENA | BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE;
+    SX_CHECK_EQ(std::string(BwPsoComputeShapeName(both_shapes)),
+                std::string("spill-arena+descriptor-table"));
+    // Bits outside the two shapes are ignored.
+    SX_CHECK_EQ(std::string(BwPsoComputeShapeName(0x40u | BW_PSO_COMPUTE_SHAPE_SPILL_ARENA)),
+                std::string("spill-arena"));
+
+    // ---- the refusal record carries the guard record's fields ----
+    BwPsoCompileFault fault{};
+    fault.handled = 1;
+    fault.code = 0xC0000005u;
+    fault.fault_address = 0x7FF81234ull;
+    fault.module_base = 0x7FF81000ull;
+    fault.module_rva = 0x234ull;
+    fault.state_digest = 0x1122334455667788ull;
+    fault.shader_hash = 0x99AABBCCDDEEFF00ull;
+    fault.compute_shape = both_shapes;
+    std::snprintf(fault.what, sizeof(fault.what), "%s", "CreateComputePipelineState");
+    std::snprintf(fault.module, sizeof(fault.module), "%s", "amdvlk64.dll");
+    {
+        const PsoRefusalRecord record = MakePsoRefusalRecord(0xCAFEull, fault);
+        SX_CHECK_EQ(record.key, uint64_t{0xCAFEull});
+        SX_CHECK_EQ(record.state_digest, fault.state_digest);
+        SX_CHECK_EQ(record.shader_hash, fault.shader_hash);
+        SX_CHECK_EQ(record.fault_address, fault.fault_address);
+        SX_CHECK_EQ(record.module_base, fault.module_base);
+        SX_CHECK_EQ(record.module_rva, fault.module_rva);
+        SX_CHECK_EQ(record.fault_code, fault.code);
+        SX_CHECK_EQ(record.compute_shape, both_shapes);
+        SX_CHECK_EQ(std::string(record.what), std::string("CreateComputePipelineState"));
+        SX_CHECK_EQ(std::string(record.module), std::string("amdvlk64.dll"));
+    }
+
+    // ---- the bounded refusal table: insert, duplicate, find, cap, reset ----
+    {
+        PsoRefusalTable table(2);
+        SX_CHECK_EQ(table.cap(), uint32_t{2});
+        SX_CHECK(table.Record(0x11, MakePsoRefusalRecord(0x11, fault)));
+        // The same state is recorded once, not once per request.
+        SX_CHECK(!table.Record(0x11, MakePsoRefusalRecord(0x11, fault)));
+        PsoRefusalTableStats stats = table.Stats();
+        SX_CHECK_EQ(stats.recorded, uint64_t{1});
+        SX_CHECK_EQ(stats.hits, uint64_t{0});
+        SX_CHECK_EQ(stats.evicted, uint64_t{0});
+        SX_CHECK_EQ(table.size(), uint32_t{1});
+        PsoRefusalRecord looked_up{};
+        SX_CHECK(!table.Find(0x22));
+        SX_CHECK(table.Find(0x11, &looked_up));
+        SX_CHECK_EQ(looked_up.key, uint64_t{0x11});
+        SX_CHECK_EQ(looked_up.state_digest, fault.state_digest);
+        SX_CHECK_EQ(looked_up.compute_shape, both_shapes);
+        SX_CHECK_EQ(std::string(looked_up.module), std::string("amdvlk64.dll"));
+        SX_CHECK_EQ(table.Stats().hits, uint64_t{1});
+        // A third key evicts the oldest one (0x11) at the cap of two.
+        SX_CHECK(table.Record(0x22, MakePsoRefusalRecord(0x22, fault)));
+        SX_CHECK(table.Record(0x33, MakePsoRefusalRecord(0x33, fault)));
+        SX_CHECK_EQ(table.size(), uint32_t{2});
+        SX_CHECK(!table.Find(0x11));
+        SX_CHECK(table.Find(0x22));
+        SX_CHECK(table.Find(0x33));
+        stats = table.Stats();
+        SX_CHECK_EQ(stats.recorded, uint64_t{3});
+        SX_CHECK_EQ(stats.evicted, uint64_t{1});
+        table.Reset();
+        SX_CHECK_EQ(table.size(), uint32_t{0});
+        SX_CHECK_EQ(table.Stats().recorded, uint64_t{0});
+        SX_CHECK_EQ(table.Stats().hits, uint64_t{0});
+        SX_CHECK_EQ(table.Stats().evicted, uint64_t{0});
+        SX_CHECK(!table.Find(0x22));
+    }
+    // A zero cap falls back to the default cap rather than storing nothing.
+    {
+        PsoRefusalTable defaulted(0);
+        SX_CHECK_EQ(defaulted.cap(), kDefaultPsoRefusalCap);
+        SX_CHECK(defaulted.Record(1, MakePsoRefusalRecord(1, fault)));
+        SX_CHECK(defaulted.Find(1));
+    }
+
+#if defined(_WIN32)
+    // ---- a contained compute fault: named refusal, shape and module recorded ----
+    {
+        BwPsoGuardResetFaults();
+        const uint64_t before = BwPsoGuardFaultCount();
+        FaultyCompute faulty;
+        BwPsoCompileFault fault_record{};
+        const long answer = BwPsoGuardedComputeCompile(
+            &FaultingComputeBody, &faulty, "CreateComputePipelineState",
+            static_cast<uint64_t>(0x1122334455667788ull),
+            static_cast<uint64_t>(0x99AABBCCDDEEFF00ull), BW_PSO_COMPUTE_SHAPE_SPILL_ARENA, 1,
+            &fault_record);
+        SX_CHECK_EQ(answer, static_cast<long>(BW_PSO_SEH_E_COMPILE_FAULT));
+        SX_CHECK_EQ(fault_record.handled, int32_t{1});
+        SX_CHECK_EQ(fault_record.code, uint32_t{0xC0000005u});
+        SX_CHECK_EQ(fault_record.compute_shape, uint32_t{BW_PSO_COMPUTE_SHAPE_SPILL_ARENA});
+        SX_CHECK_EQ(fault_record.state_digest, static_cast<uint64_t>(0x1122334455667788ull));
+        SX_CHECK_EQ(fault_record.shader_hash, static_cast<uint64_t>(0x99AABBCCDDEEFF00ull));
+        SX_CHECK_EQ(std::string(fault_record.what), std::string("CreateComputePipelineState"));
+        SX_CHECK(fault_record.module[0] != '\0');
+        SX_CHECK(fault_record.module_base != 0);
+        SX_CHECK_EQ(fault_record.module_rva,
+                    fault_record.fault_address - fault_record.module_base);
+        SX_CHECK(BwPsoGuardFaultCount() == before + 1);
+        BwPsoCompileFault recorded{};
+        SX_CHECK_EQ(BwPsoGuardFaultAt(0, &recorded), int32_t{0});
+        SX_CHECK_EQ(recorded.compute_shape, fault_record.compute_shape);
+        SX_CHECK_EQ(recorded.module_rva, fault_record.module_rva);
+        SX_CHECK_EQ(recorded.state_digest, fault_record.state_digest);
+        const PsoRefusalRecord refused = MakePsoRefusalRecord(0xABCDull, recorded);
+        SX_CHECK_EQ(refused.compute_shape, uint32_t{BW_PSO_COMPUTE_SHAPE_SPILL_ARENA});
+        SX_CHECK_EQ(refused.fault_code, uint32_t{0xC0000005u});
+        SX_CHECK_EQ(refused.module_rva, fault_record.module_rva);
+    }
+    // ---- the descriptor-table shape is recorded too ----
+    {
+        BwPsoGuardResetFaults();
+        FaultyCompute faulty;
+        BwPsoCompileFault fault_record{};
+        const long answer = BwPsoGuardedComputeCompile(
+            &FaultingComputeBody, &faulty, "CreateComputePipelineState", 2, 3,
+            BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE, 1, &fault_record);
+        SX_CHECK_EQ(answer, static_cast<long>(BW_PSO_SEH_E_COMPILE_FAULT));
+        SX_CHECK_EQ(fault_record.handled, int32_t{1});
+        SX_CHECK_EQ(fault_record.compute_shape,
+                    uint32_t{BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE});
+        BwPsoCompileFault recorded{};
+        SX_CHECK_EQ(BwPsoGuardFaultAt(0, &recorded), int32_t{0});
+        SX_CHECK_EQ(recorded.compute_shape, uint32_t{BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE});
+        SX_CHECK_EQ(std::string(BwPsoComputeShapeName(recorded.compute_shape)),
+                    std::string("descriptor-table"));
+    }
+    // ---- contain off keeps the E_FAIL answer and still records the shape ----
+    {
+        FaultyCompute faulty;
+        BwPsoCompileFault fault_record{};
+        const long answer = BwPsoGuardedComputeCompile(
+            &FaultingComputeBody, &faulty, "CreateComputePipelineState", 4, 5,
+            BW_PSO_COMPUTE_SHAPE_SPILL_ARENA, 0, &fault_record);
+        SX_CHECK_EQ(answer, static_cast<long>(BW_PSO_SEH_E_FAIL));
+        SX_CHECK_EQ(fault_record.handled, int32_t{1});
+        SX_CHECK_EQ(fault_record.compute_shape, uint32_t{BW_PSO_COMPUTE_SHAPE_SPILL_ARENA});
+    }
+    // ---- a clean compute compile keeps the body's own answer ----
+    {
+        struct CleanCompute {
+            long result = 0;
+        } clean;
+        clean.result = static_cast<long>(0x887A0001L);  // DXGI_ERROR_INVALID_CALL
+        BwPsoCompileFault fault_record{};
+        const long answer = BwPsoGuardedComputeCompile(
+            [](void* context) -> long {
+                return static_cast<CleanCompute*>(context)->result;
+            },
+            &clean, "CreateComputePipelineState", 6, 7,
+            BW_PSO_COMPUTE_SHAPE_SPILL_ARENA, 1, &fault_record);
+        SX_CHECK_EQ(answer, clean.result);
+        SX_CHECK_EQ(fault_record.handled, int32_t{0});
+    }
+    // ---- the shared entry point keeps E_FAIL and the plain shape ----
+    {
+        FaultyCompute faulty;
+        BwPsoCompileFault fault_record{};
+        const long answer =
+            BwPsoGuardedCompile(&FaultingComputeBody, &faulty, "CreateGraphicsPipelineState",
+                                8, 9, &fault_record);
+        SX_CHECK_EQ(answer, static_cast<long>(BW_PSO_SEH_E_FAIL));
+        SX_CHECK_EQ(fault_record.handled, int32_t{1});
+        SX_CHECK_EQ(fault_record.compute_shape, uint32_t{BW_PSO_COMPUTE_SHAPE_PLAIN});
+    }
+    // ---- a repeated request is answered by the refusal table, not the driver ----
+    {
+        PsoRefusalTable refused;
+        FaultyCompute faulty;
+        const auto request_state = [&refused, &faulty](uint64_t state_key, uint32_t shape,
+                                                       bool contain) -> long {
+            if (contain && refused.Find(state_key)) {
+                return static_cast<long>(BW_PSO_SEH_E_COMPILE_FAULT);
+            }
+            BwPsoCompileFault fault_record{};
+            const long answer = BwPsoGuardedComputeCompile(
+                &FaultingComputeBody, &faulty, "CreateComputePipelineState", state_key, 0x1234,
+                shape, contain ? 1 : 0, &fault_record);
+            if (contain && fault_record.handled != 0) {
+                refused.Record(state_key, MakePsoRefusalRecord(state_key, fault_record));
+            }
+            return answer;
+        };
+        SX_CHECK_EQ(request_state(0x575, BW_PSO_COMPUTE_SHAPE_SPILL_ARENA, true),
+                    static_cast<long>(BW_PSO_SEH_E_COMPILE_FAULT));
+        SX_CHECK_EQ(faulty.calls, int32_t{1});
+        SX_CHECK_EQ(refused.size(), uint32_t{1});
+        // The same state again: named refusal with no new compiler call.
+        SX_CHECK_EQ(request_state(0x575, BW_PSO_COMPUTE_SHAPE_SPILL_ARENA, true),
+                    static_cast<long>(BW_PSO_SEH_E_COMPILE_FAULT));
+        SX_CHECK_EQ(faulty.calls, int32_t{1});
+        SX_CHECK_EQ(refused.Stats().hits, uint64_t{1});
+        // A different state still reaches the compiler and is recorded.
+        SX_CHECK_EQ(request_state(0x576, BW_PSO_COMPUTE_SHAPE_DESCRIPTOR_TABLE, true),
+                    static_cast<long>(BW_PSO_SEH_E_COMPILE_FAULT));
+        SX_CHECK_EQ(faulty.calls, int32_t{2});
+        SX_CHECK_EQ(refused.Stats().recorded, uint64_t{2});
+    }
+    std::cout << "[test_d3d12_pipeline_library] issue #575 compute fault containment: a spilled "
+                 "or descriptor-table compute compile that faults is recorded with its shape, "
+                 "module and digests and answered with the named refusal, and the bounded "
+                 "refusal table answers a repeat request without another compiler call\n";
+#else
+    std::cout << "[test_d3d12_pipeline_library] issue #575 compute fault containment: no "
+                 "structured exceptions on this host, only the switch, shape and table halves "
+                 "are checked\n";
+#endif
+    return 0;
+}
+
+// Issue #830: the guest-call exception boundary and the non-throwing device-call
+// trace helper, device free. The trace helper writes the same line text with
+// snprintf into a fixed buffer and fputs, never touches a C++ stream, never
+// allocates, and stays silent-safe on a failing stream. The boundary contains a
+// std::exception and any other throw, counts each one once, logs one named line
+// and answers E_FAIL; a non-throwing call keeps its own answer and writes
+// nothing. The shipped tree before the change had neither the helper nor the
+// boundary, so the injected throwing step would have escaped (and the hex/dec
+// chain would have mutated std::cerr's flags): this test fails against that
+// tree and passes against this one.
+int TestGuestCallExceptionBoundary() {
+    using blackwall::gdk::FormatContainedHostExceptionStatsField;
+    using blackwall::gdk::kDeviceCallTraceLineMax;
+    using blackwall::gdk::kGuestCallFailureHresult;
+    using blackwall::gdk::LogDeviceCallTraceNoThrow;
+    using blackwall::gdk::RunGuestCallBoundary;
+
+    TempDirectory temp("bw-i830-boundary");
+
+    // ---- The trace helper writes the same text through fputs, touches no C++
+    // stream flag and allocates nothing ----
+    {
+        const std::string path = temp.child("trace.txt");
+        std::FILE* out = std::fopen(path.c_str(), "wb");
+        SX_CHECK(out != nullptr);
+        const std::ios_base::fmtflags cerr_flags = std::cerr.flags();
+        const std::streamsize cerr_precision = std::cerr.precision();
+        const std::ios_base::iostate cerr_state = std::cerr.rdstate();
+        g_allocation_count.store(0, std::memory_order_relaxed);
+        g_count_allocations.store(true, std::memory_order_release);
+        const bool wrote = LogDeviceCallTraceNoThrow(
+            out,
+            "[Blackwall][d3d12_xs] XboxID3D12Device::CreateComputePipelineState() -> 0x%x\n",
+            0x80004005u);
+        g_count_allocations.store(false, std::memory_order_release);
+        const uint64_t allocations = g_allocation_count.load(std::memory_order_relaxed);
+        std::fclose(out);
+        SX_CHECK(wrote);
+        SX_CHECK_EQ(allocations, uint64_t{0});
+        SX_CHECK(std::cerr.flags() == cerr_flags);
+        SX_CHECK(std::cerr.precision() == cerr_precision);
+        SX_CHECK(std::cerr.rdstate() == cerr_state);
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] "
+                                      "XboxID3D12Device::CreateComputePipelineState() -> "
+                                      "0x80004005\n"));
+    }
+
+    // ---- A line past the fixed buffer is truncated, null terminated and reported ----
+    {
+        const std::string path = temp.child("long.txt");
+        std::FILE* out = std::fopen(path.c_str(), "wb");
+        SX_CHECK(out != nullptr);
+        const std::string long_text(static_cast<size_t>(kDeviceCallTraceLineMax) + 64, 'x');
+        const bool wrote = LogDeviceCallTraceNoThrow(out, "%s", long_text.c_str());
+        std::fclose(out);
+        SX_CHECK(!wrote);
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text.size(), kDeviceCallTraceLineMax - 1);
+        SX_CHECK(text.find_first_not_of('x') == std::string::npos);
+    }
+
+    // ---- A failing stream answers false, allocates nothing and throws nothing ----
+    {
+        const std::string path = temp.child("read-only.txt");
+        std::FILE* make = std::fopen(path.c_str(), "wb");
+        SX_CHECK(make != nullptr);
+        std::fputs("seed", make);
+        std::fclose(make);
+        std::FILE* failing = std::fopen(path.c_str(), "rb");
+        SX_CHECK(failing != nullptr);
+        g_allocation_count.store(0, std::memory_order_relaxed);
+        g_count_allocations.store(true, std::memory_order_release);
+        const bool wrote = LogDeviceCallTraceNoThrow(failing, "probe %u\n", 7u);
+        g_count_allocations.store(false, std::memory_order_release);
+        const uint64_t allocations = g_allocation_count.load(std::memory_order_relaxed);
+        SX_CHECK(!wrote);
+        SX_CHECK_EQ(allocations, uint64_t{0});
+        SX_CHECK(std::ferror(failing) != 0);
+        std::fclose(failing);
+        SX_CHECK(!LogDeviceCallTraceNoThrow(nullptr, "x\n"));
+        SX_CHECK(!LogDeviceCallTraceNoThrow(stderr, static_cast<const char*>(nullptr)));
+    }
+
+    // ---- The boundary contains a std::exception, counts it and answers E_FAIL ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-std.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "InjectedStep", contained,
+            []() -> intptr_t { throw std::runtime_error("injected throwing step"); }, log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        SX_CHECK_EQ(static_cast<int32_t>(answer), static_cast<int32_t>(0x80004005u));
+        SX_CHECK_EQ(contained.load(), uint64_t{1});
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] host exception contained at "
+                                      "InjectedStep: injected throwing step\n"));
+        // A second throw through the same counter counts once more, and a null
+        // stream is accepted: the containment still answers E_FAIL.
+        const intptr_t again = RunGuestCallBoundary(
+            "SecondThrow", contained,
+            []() -> intptr_t { throw std::runtime_error("second line\ninjected\n"); },
+            nullptr);
+        SX_CHECK_EQ(again, kGuestCallFailureHresult);
+        SX_CHECK_EQ(contained.load(), uint64_t{2});
+    }
+
+    // ---- A non-std throw is caught by the catch-all, count and one named line ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-unknown.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "InjectedNonStdStep", contained, []() -> intptr_t { throw 42; }, log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        SX_CHECK_EQ(contained.load(), uint64_t{1});
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] host exception contained at "
+                                      "InjectedNonStdStep: unknown host exception\n"));
+    }
+
+    // ---- A newline in the message stays one physical line ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-multiline.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "MultilineStep", contained,
+            []() -> intptr_t { throw std::runtime_error("first line\nsecond line"); }, log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK_EQ(text, std::string("[Blackwall][d3d12_xs] host exception contained at "
+                                      "MultilineStep: first line second line\n"));
+    }
+
+    // ---- A failing stream around the boundary still answers E_FAIL and counts once ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-failing-stream.txt");
+        std::FILE* make = std::fopen(path.c_str(), "wb");
+        SX_CHECK(make != nullptr);
+        std::fputs("seed", make);
+        std::fclose(make);
+        std::FILE* failing = std::fopen(path.c_str(), "rb");
+        SX_CHECK(failing != nullptr);
+        const intptr_t answer = RunGuestCallBoundary(
+            "FailingStreamStep", contained,
+            []() -> intptr_t {
+                throw std::runtime_error("injected step with a failing stream");
+            },
+            failing);
+        SX_CHECK_EQ(answer, kGuestCallFailureHresult);
+        SX_CHECK_EQ(contained.load(), uint64_t{1});
+        std::fclose(failing);
+        // The process continued: the next statement runs with the count at one.
+    }
+
+    // ---- A non-throwing call returns its own answer, counts nothing and logs nothing ----
+    {
+        std::atomic<uint64_t> contained{0};
+        const std::string path = temp.child("boundary-clean.txt");
+        std::FILE* log = std::fopen(path.c_str(), "wb");
+        SX_CHECK(log != nullptr);
+        int calls = 0;
+        const intptr_t answer = RunGuestCallBoundary(
+            "CleanStep", contained,
+            [&calls]() -> intptr_t {
+                ++calls;
+                return 0x42;
+            },
+            log);
+        std::fclose(log);
+        SX_CHECK_EQ(answer, static_cast<intptr_t>(0x42));
+        SX_CHECK_EQ(calls, 1);
+        SX_CHECK_EQ(contained.load(), uint64_t{0});
+        const std::string text = ReadWholeFile(path);
+        SX_CHECK(text.empty());
+    }
+
+    // ---- The [STATS] field the shim prints names the same counter ----
+    {
+        char field[48] = {};
+        FormatContainedHostExceptionStatsField(field, sizeof(field), 0);
+        SX_CHECK_EQ(std::string(field), std::string("hostexc=0 "));
+        FormatContainedHostExceptionStatsField(field, sizeof(field), 7);
+        SX_CHECK_EQ(std::string(field), std::string("hostexc=7 "));
+        FormatContainedHostExceptionStatsField(field, sizeof(field), 1234567890123ull);
+        SX_CHECK_EQ(std::string(field), std::string("hostexc=1234567890123 "));
+        char tiny[4] = {};
+        FormatContainedHostExceptionStatsField(tiny, sizeof(tiny), 7);
+        SX_CHECK_EQ(std::string(tiny), std::string("hos"));
+        FormatContainedHostExceptionStatsField(nullptr, 0, 7);
+        SX_CHECK(true);
+    }
+
+    std::cout << "[test_d3d12_pipeline_library] i830 guest-call boundary: a throwing step is "
+                 "contained, counted once and answered with E_FAIL; the non-throwing trace "
+                 "helper keeps its text, allocates nothing and survives a failing stream\n";
+    return 0;
+}
+
 // ---------------------------------------------------------------------------
 // Part B: the live pipeline library and the PSO disk cache
 // ---------------------------------------------------------------------------
@@ -1596,7 +2120,7 @@ int TestLivePipelineLibrary() {
 
     // ---- The round trip: one device fills a library, another reloads it ----
     uint64_t device_a = 0;
-    SX_CHECK(CreateLiveDevice(&device_a));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device_a), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device_a, temp.path().c_str()), 0);
     {
         char reported[512] = {};
@@ -1670,7 +2194,7 @@ int TestLivePipelineLibrary() {
 
     // ---- A second device reads the file and gets both states back ----
     uint64_t device_b = 0;
-    SX_CHECK(CreateLiveDevice(&device_b));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device_b), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device_b, temp.path().c_str()), 0);
 
     void* library_b = nullptr;
@@ -1793,7 +2317,7 @@ int TestLivePipelineLibrary() {
     // These are deliberately broken inputs, so the device they run on is a third
     // one whose queue is reported rather than asserted.
     uint64_t device_c = 0;
-    SX_CHECK(CreateLiveDevice(&device_c));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device_c), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device_c, temp.path().c_str()), 0);
     {
         std::vector<uint8_t> file_bytes;
@@ -2045,6 +2569,137 @@ std::vector<uint8_t> ConsoleComputeCode() {
     return code;
 }
 
+// Issue #746: a built compute state recorded in the pipeline book is planned by
+// the offline warm-up: a dry run counts it in entries and unique and translates
+// nothing, and a non-dry run translates its one recorded shader blob into a
+// module dxil.dll accepts.
+int TestComputePipelineBookEntry() {
+    const std::vector<uint8_t> container = ConsoleDxbcWithXdat(5u, 0x60u, ConsoleComputeCode());
+    blackwall::ShaderTranslationResult translated{};
+    const blackwall::Status status = blackwall::TranslateXboxShaderToPc(container, translated);
+    if (!status.ok()) {
+        std::cerr << "[test_d3d12_pipeline_library] the compute container did not translate: "
+                  << status.message << "\n";
+        return 1;
+    }
+    SX_CHECK(translated.pc_bytecode.size() >= 32u);
+    if (!ValidateWithDxil(translated.pc_bytecode, "compute-book")) return 1;
+
+    TempDirectory temp("bw-compute-book");
+    const uint64_t key = 0x7460c0deull;
+    const uint64_t container_digest =
+        blackwall::HashShaderBytes(container.data(), container.size());
+    SX_CHECK(blackwall::gpu::RecordComputePipelineBookEntry(
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
+    // The same state recorded again is not appended twice.
+    SX_CHECK(!blackwall::gpu::RecordComputePipelineBookEntry(
+        temp.path(), key, container, container_digest, translated.pc_bytecode.size(), 0x5151ull));
+    const std::vector<blackwall::gpu::PipelineBookEntry> book =
+        blackwall::gpu::ReadPipelineBook(
+            temp.child(std::string(blackwall::gpu::kPipelineBookFileName)));
+    SX_CHECK_EQ(book.size(), size_t{1});
+    SX_CHECK(book[0].kind == "compute");
+    SX_CHECK_EQ(book[0].key, key);
+    SX_CHECK(!book[0].cs_blob.empty());
+    SX_CHECK(std::filesystem::exists(std::filesystem::path(temp.path()) / book[0].cs_blob));
+
+    // A dry run plans the compute entry and translates nothing.
+    blackwall::gpu::WarmupOptions dry;
+    dry.book_directory = temp.path();
+    dry.workers = 1;
+    dry.dry_run = true;
+    const blackwall::gpu::WarmupSummary plan = blackwall::gpu::WarmPipelineBook(dry);
+    SX_CHECK_EQ(plan.report.entries, uint64_t{1});
+    SX_CHECK_EQ(plan.report.unique, uint64_t{1});
+    SX_CHECK_EQ(plan.skipped_no_blob, uint64_t{0});
+    SX_CHECK_EQ(plan.shaders_translated, uint64_t{0});
+    SX_CHECK_EQ(plan.report.failed, uint64_t{0});
+
+    // The non-dry run translates the compute blob the entry names.
+    blackwall::gpu::WarmupOptions warm = dry;
+    warm.dry_run = false;
+    const blackwall::gpu::WarmupSummary ran = blackwall::gpu::WarmPipelineBook(warm);
+    SX_CHECK_EQ(ran.report.entries, uint64_t{1});
+    SX_CHECK_EQ(ran.report.unique, uint64_t{1});
+    SX_CHECK_EQ(ran.skipped_no_blob, uint64_t{0});
+    SX_CHECK_EQ(ran.shaders_translated, uint64_t{1});
+    SX_CHECK_EQ(ran.report.failed, uint64_t{0});
+    SX_CHECK_EQ(ran.report.warmed, uint64_t{1});
+    std::cout << "[test_d3d12_pipeline_library] Issue #746: a compute book entry planned and "
+                 "translated by the warm-up, dxil.dll-validated\n";
+    return 0;
+}
+
+// Issue #746: a compute state built once is served from the device PSO cache when
+// its handle is created again. That recreated handle still carries the digest the
+// pipeline book names the state by, so a dispatch through it records the state in
+// the drawn hot set under that same digest.
+int TestComputePipelineRecreatedHandleHotset(const std::string& hotset_dir,
+                                             const std::string& book_dir) {
+    std::vector<uint8_t> compute;
+    SX_CHECK(blackwall::CompileHlslToDxbc(kComputeSource, "main", "cs_5_0", compute).ok());
+
+    uint64_t device = 0;
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
+    uint64_t graphics_root = 0;
+    uint64_t compute_root = 0;
+    SX_CHECK(CreateConsoleRootSignatures(device, &graphics_root, &compute_root));
+
+    D3D12XBOX_COMPUTE_PSO_DESC desc{};
+    desc.RootSignatureHandle = compute_root;
+    desc.CS = {compute.data(), compute.size()};
+    uint64_t first = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &desc, &first), 0);
+    SX_CHECK_EQ(D3D12XboxDestroyPipelineState(device, first), 0);
+    uint64_t second = 0;
+    SX_CHECK_EQ(D3D12XboxCreateComputePipelineState(device, &desc, &second), 0);
+
+    D3D12XBOX_PIPELINE_CACHE_STATS stats{};
+    SX_CHECK_EQ(D3D12XboxGetPipelineCacheStats(device, &stats), 0);
+    // The second handle is the cached state, not a second compile.
+    SX_CHECK_EQ(stats.CacheMisses, uint64_t{1});
+    SX_CHECK_EQ(stats.CacheHits, uint64_t{1});
+
+    uint32_t values[16] = {};
+    const uint32_t constants[2] = {7u, 100u};
+    SX_CHECK_EQ(D3D12XboxDispatchCompute(device, second, 1, 1, 1, constants, 2, values,
+                                         sizeof(values)),
+                0);
+    SX_CHECK_EQ(values[3], 3u * 7u + 100u);
+    // The device destroy flushes the drawn hot set the dispatch recorded.
+    SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
+
+    // The pipeline book holds the one compute entry the build recorded, under the
+    // library digest of the state. The earlier device-free cases append kind
+    // shader entries to the same directory, so only the compute entries count.
+    const std::vector<blackwall::gpu::PipelineBookEntry> book =
+        blackwall::gpu::ReadPipelineBook(book_dir + "/" +
+                                         std::string(blackwall::gpu::kPipelineBookFileName));
+    std::vector<const blackwall::gpu::PipelineBookEntry*> compute_entries;
+    for (const auto& entry : book) {
+        if (entry.kind == "compute") compute_entries.push_back(&entry);
+    }
+    SX_CHECK_EQ(compute_entries.size(), size_t{1});
+    const blackwall::gpu::PipelineBookEntry& compute_entry = *compute_entries[0];
+    SX_CHECK(compute_entry.key != 0);
+
+    // The recreated handle's dispatch recorded that digest in the drawn hot set,
+    // with the manifest pipeline key beside it.
+    std::vector<blackwall::gpu::HotsetEntry> hotset;
+    std::uint64_t unparsed = 0;
+    SX_REQUIRE(blackwall::gpu::LoadDrawnHotsetFile(
+        hotset_dir + "/" + std::string(blackwall::gpu::kDrawnPipelinesFileName), &hotset,
+        &unparsed));
+    SX_CHECK_EQ(unparsed, uint64_t{0});
+    SX_REQUIRE(hotset.size() == size_t{1});
+    SX_CHECK(hotset[0].hash != 0);
+    SX_CHECK_EQ(hotset[0].hash, compute_entry.key);
+    SX_CHECK_EQ(hotset[0].manifest_key, compute_entry.key);
+    std::cout << "[test_d3d12_pipeline_library] Issue #746: a compute handle recreated from the "
+                 "PSO cache dispatched and recorded its library digest in the drawn hot set\n";
+    return 0;
+}
+
 // F29: one device compiles a state and writes its own blob, and a second device
 // pointed at the same cache directory asks for the same state again. What proves
 // the blob cache is that the second device's stats report a blob read and the
@@ -2067,7 +2722,7 @@ int TestLivePsoBlobCache() {
     // ---- The first run: two states compiled, two blobs written ----
     {
         uint64_t device = 0;
-        SX_CHECK(CreateLiveDevice(&device));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
         uint64_t graphics_root = 0;
         uint64_t compute_root = 0;
@@ -2095,7 +2750,7 @@ int TestLivePsoBlobCache() {
     // ---- The second run: the same two states, answered by their blobs ----
     {
         uint64_t device = 0;
-        SX_CHECK(CreateLiveDevice(&device));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
         uint64_t graphics_root = 0;
         uint64_t compute_root = 0;
@@ -2164,7 +2819,7 @@ int TestLivePsoBlobCache() {
             }
         }
         uint64_t device = 0;
-        SX_CHECK(CreateLiveDevice(&device));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
         uint64_t graphics_root = 0;
         uint64_t compute_root = 0;
@@ -2224,7 +2879,7 @@ int TestLivePsoEviction() {
                                     DXGI_FORMAT_R16G16B16A16_UNORM,
                                     DXGI_FORMAT_R32G32B32A32_FLOAT};
     uint64_t device = 0;
-    SX_CHECK(CreateLiveDevice(&device));
+    SX_REQUIRE_DEVICE(CreateLiveDevice(&device), "live");
     SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(device, temp.path().c_str()), 0);
     uint64_t graphics_root = 0;
     uint64_t compute_root = 0;
@@ -2271,7 +2926,7 @@ int TestLivePsoEviction() {
     // ---- A second run rebuilds from the blobs the first one left behind ----
     {
         uint64_t again = 0;
-        SX_CHECK(CreateLiveDevice(&again));
+        SX_REQUIRE_DEVICE(CreateLiveDevice(&again), "live");
         SX_CHECK_EQ(D3D12XboxSetPipelineCacheDirectory(again, temp.path().c_str()), 0);
         // The signature handles belong to the device that made them, but the state a
         // blob names is keyed by the signature's bytes, so the second device finds
@@ -2383,7 +3038,7 @@ int TestComPipelineStateFromXdat() {
     SX_CHECK(!blackwall::TranslateXboxShaderToPc(refused_container, refused).ok());
 
     uint64_t device = 0;
-    SX_CHECK(CreateComTestDevice(&device));
+    SX_REQUIRE_DEVICE(CreateComTestDevice(&device), "COM");
     const bool can_compile_lifted = CompilesLiftedModules(device);
     void* guest_device = nullptr;
     const int32_t guest_ok = D3D12XboxCreateGuestDevice(device, &guest_device);
@@ -2442,11 +3097,15 @@ int TestComPipelineStateFromXdat() {
     //    compute state is built from is one the host could not take directly, so a
     //    state built at all is a state built from a lifted module.
     if (!can_compile_lifted) {
-        std::cout << "[test_d3d12_pipeline_library] SKIP the lifted COM state creation: this "
-                     "device answers no 32-lane wave, so it refuses to compile one\n";
+        // The device answers no 32-lane wave, so the lifted COM state creation
+        // is skipped on this host; the rest of the live halves still run.
         CallComObject(guest_device, kGuestRelease);
         SX_CHECK_EQ(D3D12XboxDestroyDevice(device), 0);
-        return 0;
+        g_last_skip_reason =
+            "the lifted COM state creation needs a 32-lane wave this device does not answer";
+        blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "lifted COM state",
+                                           g_last_skip_reason);
+        return blackwall::test::kSkipReturnCode;
     }
 
     // The graphics state a title builds from its own DXBC stages still builds: the
@@ -2608,7 +3267,7 @@ uint4 main(float4 p : SV_Position) : SV_Target0 { return Tex.Load(int3(0, 0, 0))
     // under the guest's own signature are refused before anything compiles,
     // which is the refusal the title saw on every state it asked for.
     uint64_t device = 0;
-    SX_CHECK(CreateComTestDevice(&device));
+    SX_REQUIRE_DEVICE(CreateComTestDevice(&device), "COM");
     void* native_device = nullptr;
     SX_CHECK_EQ(D3D12XboxGetNativeDevice(device, &native_device), 0);
     SX_REQUIRE(native_device != nullptr);
@@ -2727,19 +3386,25 @@ uint4 main(float4 p : SV_Position) : SV_Target0 { return Tex.Load(int3(0, 0, 0))
 #else
 
 int TestComPipelineStateFromXdat() {
-    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the COM half is skipped\n";
-    return 0;
+    g_last_skip_reason = "no D3D12 on this host, the COM half is skipped";
+    blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "COM half",
+                                       g_last_skip_reason);
+    return blackwall::test::kSkipReturnCode;
 }
 
 int TestGraphicsStateConsoleRuntimeCoverage() {
-    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the console runtime "
-                 "coverage half is skipped\n";
-    return 0;
+    g_last_skip_reason =
+        "no D3D12 on this host, the console runtime coverage half is skipped";
+    blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "console runtime coverage",
+                                       g_last_skip_reason);
+    return blackwall::test::kSkipReturnCode;
 }
 
 int TestLivePipelineLibrary() {
-    std::cout << "[test_d3d12_pipeline_library] no D3D12 on this host, the live half is skipped\n";
-    return 0;
+    g_last_skip_reason = "no D3D12 on this host, the live half is skipped";
+    blackwall::test::ReportSkippedPart("test_d3d12_pipeline_library", "live half",
+                                       g_last_skip_reason);
+    return blackwall::test::kSkipReturnCode;
 }
 
 #endif  // defined(_WIN32)
@@ -2747,16 +3412,50 @@ int TestLivePipelineLibrary() {
 }  // namespace
 
 int main() {
+#if defined(_WIN32)
+    // Issue #746: the drawn hot set and pipeline book directories are read once
+    // per process by the shim, so the recreated-handle test names them before any
+    // live state is built. The scope removes both at the end of the run.
+    TempDirectory compute_hotset_scope("bw-compute-hotset");
+    const std::string hotset_dir = compute_hotset_scope.child("hotset");
+    const std::string book_dir = compute_hotset_scope.child("book");
+    std::error_code scope_ec;
+    std::filesystem::create_directories(hotset_dir, scope_ec);
+    std::filesystem::create_directories(book_dir, scope_ec);
+    _putenv_s("BLACKWALL_PSO_HOTSET_DIR", hotset_dir.c_str());
+    _putenv_s("BLACKWALL_PIPELINE_BOOK", book_dir.c_str());
+#endif
+    bool skipped = false;
+    const auto note = [&skipped](int rc) -> int {
+        if (rc == blackwall::test::kSkipReturnCode) {
+            skipped = true;
+            return 0;
+        }
+        return rc;
+    };
     if (TestLiftCache() != 0) return 1;
     if (TestF64SoftOpsAndNarrowRmw() != 0) return 1;
     if (TestPerPsoBlobCache() != 0) return 1;
     if (TestPsoResidency() != 0) return 1;
     if (TestPsoCompilerGuard() != 0) return 1;
-    if (TestComPipelineStateFromXdat() != 0) return 1;
-    if (TestGraphicsStateConsoleRuntimeCoverage() != 0) return 1;
-    if (TestLivePipelineLibrary() != 0) return 1;
-    if (TestLivePsoBlobCache() != 0) return 1;
-    if (TestLivePsoEviction() != 0) return 1;
+    if (TestComputeFaultContainment() != 0) return 1;
+    if (TestGuestCallExceptionBoundary() != 0) return 1;
+#if defined(_WIN32)
+    if (TestComputePipelineBookEntry() != 0) return 1;
+    if (note(TestComputePipelineRecreatedHandleHotset(hotset_dir, book_dir)) != 0) return 1;
+#endif
+    if (note(TestComPipelineStateFromXdat()) != 0) return 1;
+    if (note(TestGraphicsStateConsoleRuntimeCoverage()) != 0) return 1;
+    if (note(TestLivePipelineLibrary()) != 0) return 1;
+    if (note(TestLivePsoBlobCache()) != 0) return 1;
+    if (note(TestLivePsoEviction()) != 0) return 1;
+    if (skipped) {
+        return blackwall::test::ReportSkip(
+            "test_d3d12_pipeline_library",
+            g_last_skip_reason.empty()
+                ? "a live half was skipped on this host"
+                : g_last_skip_reason);
+    }
     std::cout << "[test_d3d12_pipeline_library] PASSED\n";
     return 0;
 }

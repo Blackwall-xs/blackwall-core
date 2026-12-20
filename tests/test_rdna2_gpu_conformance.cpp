@@ -26,9 +26,10 @@
 //                    `TrigPreopF64Bits` (the reference the f64 soft-op test
 //                    pins to hand-computed answers)
 //   lds_atomics      the group-shared RMW family (`ds_add_rtn_u32`,
-//                    `ds_cmpst_rtn_b32`, `ds_write_b32`, `ds_read_b32`)
+//                    `ds_cmpst_rtn_b32`, `ds_write_b32`, `ds_read_b32`) on a
+//                    slot each lane initializes, swaps and reads back
 //   global_atomic    a device atomic (`global_atomic_add`) read back after a
-//                    barrier
+//                    barrier through the one global UAV, four dwords per lane
 //   quad_swizzle     `ds_swizzle_b32` in quad-broadcast mode, the quad op the
 //                    console's derivative-free forms use
 //   crosslane_bpermute  `ds_bpermute_b32`, the cross-lane register permute
@@ -50,21 +51,36 @@
 // reason: an adapter without ShaderFloat64 refuses the f64 case's pipeline, a
 // host without a discrete adapter skips the hardware pass. What the runner
 // never does is fail a clean skip silently or let a skipped case count as a
-// pass.
+// pass. Each skipped part is also recorded with the `ReportSkippedPart` line of
+// the CTest skip contract (`tests/skip_report.h`), the run closes with the
+// machine-readable count summary, and a host where no adapter ran a live
+// dispatch (or dxil.dll is missing) returns exit code 77 so CTest lists the
+// target as Skipped.
 
 #include "sx_check.h"
+#include "skip_report.h"
 
+#include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "blackwall/gpu/conformance_findings.h"
+#include "blackwall/gpu/conformance_shapes.h"
 #include "blackwall/gpu/dxil_validator.h"
+#include "blackwall/gpu/rdna2_cfg.h"
+#include "blackwall/gpu/rdna2_ir.h"
 #include "blackwall/gpu/rdna2_isa.h"
 #include "blackwall/gpu/rdna2_lifter.h"
 #include "blackwall/gpu/rdna2_native.h"
+#include "blackwall/gpu/rdna2_wave.h"
 #include "blackwall/gpu/shader_ir.h"
+#include "rdna2_soft_oracle.h"
 
 #if defined(_WIN32)
 
@@ -75,12 +91,57 @@
 
 namespace {
 
+using blackwall::rdna2::GlobalAtomicCounter;
 using blackwall::rdna2::HwStage;
+using blackwall::rdna2::LdsAtomicsLaneDwords;
 using blackwall::rdna2::LiftOptions;
 using blackwall::rdna2::LiftReport;
 using blackwall::rdna2::NativeProgram;
 using blackwall::rdna2::RootKind;
 using blackwall::rdna2::TrigPreopF64Bits;
+
+using blackwall::test::ReportSkippedPart;
+using blackwall::test::ReportSkipSummary;
+
+constexpr const char* kTestName = "test_rdna2_gpu_conformance";
+
+namespace conf = blackwall::gpu::conformance;
+
+// Issue #857: the switches read by the findings baseline and triage mode. The
+// strict and dump switches keep their existing presence-based meaning.
+bool EnvStartsOne(const char* name) {
+    char* value = nullptr;
+    size_t length = 0;
+    bool on = false;
+    if (_dupenv_s(&value, &length, name) == 0 && value != nullptr) {
+        on = value[0] == '1';
+        free(value);
+    }
+    return on;
+}
+
+std::string BaselinePath() {
+    char* value = nullptr;
+    size_t length = 0;
+    std::string path;
+    if (_dupenv_s(&value, &length, "BLACKWALL_CONFORMANCE_BASELINE") == 0 && value != nullptr) {
+        if (value[0] != '\0') path = value;
+        free(value);
+    }
+    if (path.empty()) {
+        path = std::string(BLACKWALL_SOURCE_DIR) + "/tests/fixtures/conformance/baseline.json";
+    }
+    return path;
+}
+
+// The adapter name an identity line and a skip record both use.
+std::string AdapterPart(const std::string& description) {
+    return "adapter=\"" + description + "\"";
+}
+
+std::string CasePart(const std::string& description, const char* case_name) {
+    return "adapter=\"" + description + "\" case=" + case_name;
+}
 
 // --- GFX10 encoding ---------------------------------------------------------
 //
@@ -101,7 +162,6 @@ constexpr uint32_t kExec = 126u;
 constexpr uint32_t kVcc = 106u;
 
 // SOPP.
-constexpr uint32_t kSoppBranch = 0x002u;
 constexpr uint32_t kSoppCbranchScc0 = 0x004u;
 constexpr uint32_t kSoppCbranchScc1 = 0x005u;
 constexpr uint32_t kSoppCbranchExecz = 0x008u;
@@ -255,8 +315,8 @@ struct Asm {
 
     // A GLOBAL-family access: segment 2, so the address is the byte offset the
     // VGPR holds plus the 12-bit constant offset at the instruction's low
-    // bits, over the SRV (load) or UAV (store, atomic) the lift puts at
-    // register 0. `saddr` names no high half here.
+    // bits, over the one raw UAV the lift puts at register 0 for loads, stores
+    // and atomics alike. `saddr` names no high half here.
     void global(uint32_t op, uint32_t vdst, uint32_t vdata, uint32_t vaddr,
                 uint32_t byte_offset) {
         word((0x37u << 26) | (2u << 14) | (op << 18) | (byte_offset & 0xFFFu));
@@ -441,28 +501,39 @@ std::vector<uint8_t> TrigPreopProgram() {
 }
 
 // lds_atomics: the group-shared RMW family, every lane on its own slot so no
-// answer depends on the order the lanes ran in.
+// answer depends on the order the lanes ran in. Shared memory is not
+// zero-initialized between dispatches, so each lane writes its own number into
+// its slot first; the returning add and compare-exchange then see a known
+// value, and two read-backs (after the swap and after the write) plus the two
+// old values fill the lane's own four-dword slot.
 std::vector<uint8_t> LdsAtomicsProgram() {
     Asm a;
     a.lane_id(1u);                                       // v1 = lane
     LaneByteOffset(a, 2u, 1u);                           // v2 = lane * 4
+    a.ds(kDsWriteB32, 0u, 2u, 1u, 0u, 0u);               // lds[lane] = lane (initialize)
     MoveLiteral(a, 4u, 1u);                              // v4 = 1
     a.ds(kDsAddRtnU32, 3u, 2u, 4u, 0u, 0u);              // old = lds[lane]; lds[lane] += 1
+    a.vop2(kVop2AddNcU32, 9u, Vgpr(1u), Vgpr(4u));       // v9 = lane + 1
     MoveLiteral(a, 5u, 9u);                              // v5 = 9
-    a.ds(kDsCmpstRtnB32, 6u, 2u, 4u, 5u, 0u);            // lds[lane] == 1: swap in 9, old out
+    a.ds(kDsCmpstRtnB32, 6u, 2u, 9u, 5u, 0u);            // lds[lane] == lane + 1: swap in 9
+    a.ds(kDsReadB32, 7u, 2u, 0u, 0u, 0u);                // v7 = lds[lane] (9)
     a.ds(kDsWriteB32, 0u, 2u, 1u, 0u, 0u);               // lds[lane] = lane
-    a.ds(kDsReadB32, 7u, 2u, 0u, 0u, 0u);                // v7 = lds[lane]
-    a.vop2(kVop2LshlrevB32, 8u, Inline(4u), Vgpr(1u));   // v8 = lane * 16
-    a.global(kGlobalStoreDword, 0u, 3u, 8u, 0u);         // uav[+0] = the add's old
-    a.global(kGlobalStoreDword, 0u, 6u, 8u, 4u);         // uav[+1] = the compare-exchange's old
-    a.global(kGlobalStoreDword, 0u, 7u, 8u, 8u);         // uav[+2] = the read-back
+    a.ds(kDsReadB32, 10u, 2u, 0u, 0u, 0u);               // v10 = lds[lane] (lane)
+    a.vop2(kVop2LshlrevB32, 11u, Inline(4u), Vgpr(1u));  // v11 = lane * 16
+    a.global(kGlobalStoreDword, 0u, 3u, 11u, 0u);        // uav[+0] = the add's old
+    a.global(kGlobalStoreDword, 0u, 6u, 11u, 4u);        // uav[+1] = the compare-exchange's old
+    a.global(kGlobalStoreDword, 0u, 7u, 11u, 8u);        // uav[+2] = the read-back after the swap
+    a.global(kGlobalStoreDword, 0u, 10u, 11u, 12u);      // uav[+3] = the read-back after the write
     a.stop();
     return a.code;
 }
 
 // global_atomic: one device atomic per lane onto the same counter, with the
 // per-lane value lane + 1 so no two lanes issue the same atomic, a barrier,
-// and the counter read back by every lane.
+// the counter read back by every lane, and a second barrier before each lane
+// writes its own copy into all four dwords of its lane slot. The read-back
+// goes through the same global UAV the atomic wrote, and the second barrier
+// keeps lane 0's slot store from racing another lane's read of the counter.
 std::vector<uint8_t> GlobalAtomicProgram() {
     Asm a;
     a.lane_id(1u);                            // v1 = lane
@@ -472,8 +543,12 @@ std::vector<uint8_t> GlobalAtomicProgram() {
     a.global(kGlobalAtomicAdd, 0u, 2u, 3u, 0u);          // uav[0] += lane + 1
     a.barrier();
     a.global(kGlobalLoadDword, 5u, 0u, 3u, 0u);          // v5 = uav[0]
-    LaneByteOffset(a, 6u, 1u);                           // v6 = lane * 4
-    a.global(kGlobalStoreDword, 0u, 5u, 6u, 0u);         // uav[lane] = the counter
+    a.barrier();                                         // every lane has read the counter
+    a.vop2(kVop2LshlrevB32, 6u, Inline(4u), Vgpr(1u));   // v6 = lane * 16
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 0u);         // uav[lane*4+0] = the counter
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 4u);         // uav[lane*4+1] = the counter
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 8u);         // uav[lane*4+2] = the counter
+    a.global(kGlobalStoreDword, 0u, 5u, 6u, 12u);        // uav[lane*4+3] = the counter
     a.stop();
     return a.code;
 }
@@ -507,15 +582,34 @@ std::vector<uint8_t> BpermuteProgram() {
     return a.code;
 }
 
-// Writes the branch delta a `sopp` placeholder left behind, the way the BDD
-// test's `bind` does: word counts from the instruction after the branch.
-void BindBranch(Asm& a, size_t at, size_t target) {
+// A branch site a `sopp` placeholder left behind: the branch's own opcode and
+// where its word sits. The placeholder has to keep the opcode, because the
+// word that binds the target is opcode in bits 16..22 plus the signed dword
+// delta in bits 0..15; a binder that writes only the delta zeroes the opcode
+// field and the instruction decodes as SOPP opcode 0 (`s_nop`), so the loop or
+// the guarded region the program meant never exists in the IR at all. Issue
+// #573: that is what hid the whole-wave reduction loop and the saveexec
+// predicate from the two conformance programs below.
+struct BranchSite {
+    size_t at = 0;
+    uint32_t op = 0;
+};
+
+BranchSite Branch(Asm& a, uint32_t op) {
+    BranchSite site{a.pc(), op};
+    a.sopp(op);
+    return site;
+}
+
+// Writes the branch delta into the placeholder word, the way the BDD test's
+// `bind` does: word counts from the instruction after the branch.
+void BindBranch(Asm& a, const BranchSite& site, size_t target) {
     const int64_t delta =
-        (static_cast<int64_t>(target) - static_cast<int64_t>(at) - 4) / 4;
-    const uint32_t w =
-        (0x17Fu << 23) | (static_cast<uint32_t>(delta) & 0xFFFFu);
+        (static_cast<int64_t>(target) - static_cast<int64_t>(site.at) - 4) / 4;
+    const uint32_t w = (0x17Fu << 23) | ((site.op & 0x7Fu) << 16) |
+                       (static_cast<uint32_t>(delta) & 0xFFFFu);
     for (int i = 0; i < 4; ++i) {
-        a.code[at + static_cast<size_t>(i)] =
+        a.code[site.at + static_cast<size_t>(i)] =
             static_cast<uint8_t>((w >> (8 * i)) & 0xFFu);
     }
 }
@@ -532,15 +626,13 @@ std::vector<uint8_t> WaveReduceProgram() {
     a.vop2(kVop2AddNcU32, 0u, Vgpr(2u), Vgpr(4u));  // v0 = lane + 1
     const size_t header = a.pc();
     a.sopc(kSopcCmpLtU32, Sgpr(0u), Sgpr(1u));
-    const size_t leave_at = a.pc();
-    a.sopp(kSoppCbranchScc0);
+    const BranchSite leave_at = Branch(a, kSoppCbranchScc0);
     a.readlane(5u, Vgpr(0u), Sgpr(0u));     // s5 = v0 of lane s0
     a.vop1(kVop1MovB32, 1u, Sgpr(5u));      // v1 = s5
     a.vop2(kVop2AddNcU32, 0u, Vgpr(0u), Vgpr(1u));  // v0 = v0 + v1
     a.sop2(kSop2AddI32, 0u, Sgpr(0u), Inline(1u));  // s0 += 1
     a.sopc(kSopcCmpLtU32, Sgpr(0u), Sgpr(1u));
-    const size_t repeat_at = a.pc();
-    a.sopp(kSoppCbranchScc1);
+    const BranchSite repeat_at = Branch(a, kSoppCbranchScc1);
     const size_t exit = a.pc();
     LaneByteOffset(a, 3u, 2u);              // v3 = lane * 4
     a.global(kGlobalStoreDword, 0u, 0u, 3u, 0u);    // uav[lane] = the reduction
@@ -550,38 +642,47 @@ std::vector<uint8_t> WaveReduceProgram() {
     return a.code;
 }
 
-// cfg_divergence: two EXEC-guarded regions over one compare, converging at
-// the join. Lanes below the threshold store one marker, the rest the other.
-constexpr uint32_t kDivergenceThreshold = 16u;
+// cfg_divergence: two EXEC-masked regions over one compare. The first region
+// runs with EXEC = vcc (the lanes below the threshold) and stores the low
+// marker; the second runs with EXEC = saved & ~vcc (the rest of the wave) and
+// stores the high marker. Each region opens with `s_cbranch_execz`, the ISA's
+// guard for a region that has no active lane. Lanes below the threshold store
+// one marker, the rest the other, and every lane is written exactly once.
+//
+// The threshold is the constant buffer's first word (kCbv[0] = 7): the program
+// loads it with `s_load_dword` and the reference reads the same word, so the
+// two cannot disagree. Issue #573 fixed three things in this case: the
+// placeholder branch word lost its opcode and decoded as `s_nop`; the
+// reference used a separate constant of 16 while the program loaded 7; and an
+// unconditional `s_branch` after the first region jumped over the second, so
+// the second region was reachable only when the first region's EXEC was empty
+// and the wave's other lanes were never written. Seven also splits the wave
+// inside a quad (lanes 4 to 7), which is the split a per-quad bug would show.
+constexpr uint32_t kDivergenceThresholdWord = 0u;
 constexpr uint32_t kMarkerLow = 0x00C0FFEEu;
 constexpr uint32_t kMarkerHigh = 0x00F00D00u;
 
 std::vector<uint8_t> CfgDivergenceProgram() {
     Asm a;
     a.lane_id(1u);                          // v1 = lane
-    a.smem(kSmemLoadDword, 4u, 0u, 0u);     // s4 = the threshold
+    a.smem(kSmemLoadDword, 4u, 0u, kDivergenceThresholdWord * 4u);  // s4 = threshold
     a.vop1(kVop1MovB32, 5u, Sgpr(4u));      // v5 = the threshold
     a.vopc(kVopcCmpLtU32, Vgpr(1u), Vgpr(5u));    // vcc = lane < threshold
     a.sop1(kSop1AndSaveexecB32, 6u, Sgpr(kVcc));  // exec = vcc, s6 = the wave
-    const size_t else1_at = a.pc();
-    a.sopp(kSoppCbranchExecz);
+    const BranchSite skip_low_at = Branch(a, kSoppCbranchExecz);
     LaneByteOffset(a, 2u, 1u);
     MoveLiteral(a, 3u, kMarkerLow);
     a.global(kGlobalStoreDword, 0u, 3u, 2u, 0u);  // uav[lane] = the low marker
-    const size_t join1 = a.pc();
-    a.sopp(kSoppBranch);
-    const size_t else1 = a.pc();
+    const size_t second_region = a.pc();
     a.sop2(kSop2Andn2B32, kExec, Sgpr(6u), Sgpr(kVcc));  // exec = wave & ~vcc
-    const size_t else2_at = a.pc();
-    a.sopp(kSoppCbranchExecz);
+    const BranchSite skip_high_at = Branch(a, kSoppCbranchExecz);
     LaneByteOffset(a, 2u, 1u);
     MoveLiteral(a, 3u, kMarkerHigh);
     a.global(kGlobalStoreDword, 0u, 3u, 2u, 0u);  // uav[lane] = the high marker
-    const size_t join2 = a.pc();
+    const size_t done = a.pc();
     a.stop();
-    BindBranch(a, else1_at, else1);
-    BindBranch(a, join1, join2);
-    BindBranch(a, else2_at, join2);
+    BindBranch(a, skip_low_at, second_region);
+    BindBranch(a, skip_high_at, done);
     return a.code;
 }
 
@@ -661,8 +762,12 @@ void FillSrvWords(uint32_t* out) {
 //
 // Each reference fills the whole UAV the dispatch occupies (kUavDwords dwords,
 // zero where the program stores nothing) from the same constants the program
-// reads. Nothing here calls the lifter or the ISA helper the lowering shares,
-// except the one case the note below explains.
+// reads. Nothing here calls the lifter. Two sets of references call the rule
+// of record the ISA header declares: `TrigPreopF64Bits` for the 2/pi reduction
+// (pinned by `test_rdna2_f64_softops`), and `LdsAtomicsLaneDwords` and
+// `GlobalAtomicCounter` for the two atomics cases (pinned by
+// `test_rdna2_atomics_ref`), so each reference stands between the lowering and
+// the driver rather than being copied a second time.
 
 void RefAluI32(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     expected[0] = cbv[0] + cbv[4];                       // 7 + 9
@@ -715,10 +820,10 @@ void RefI64(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     expected[3] = static_cast<uint32_t>(mad >> 32);
 }
 
-// The one reference that calls an ISA helper: `TrigPreopF64Bits` is the CPU
-// reference of record for the 2/pi reduction, and `test_rdna2_f64_softops`
-// pins it to hand-computed answers, so it stands between the lowering and the
-// driver here rather than being copied a second time.
+// `TrigPreopF64Bits` is the CPU reference of record for the 2/pi reduction,
+// and `test_rdna2_f64_softops` pins it to hand-computed answers, so it stands
+// between the lowering and the driver here rather than being copied a second
+// time.
 void RefTrigPreop(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     const uint64_t angle = (static_cast<uint64_t>(cbv[17]) << 32) | cbv[16];
     const uint64_t answer = TrigPreopF64Bits(angle, cbv[18]);
@@ -726,20 +831,24 @@ void RefTrigPreop(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
     expected[1] = static_cast<uint32_t>(answer >> 32);
 }
 
+// The atomics reference rules are `LdsAtomicsLaneDwords` and
+// `GlobalAtomicCounter` in `rdna2_isa.h`, pinned to hand-computed answers by
+// `test_rdna2_atomics_ref`: every lane owns its four-dword slot, so one wrong
+// lane cannot hide behind another's answer.
 void RefLdsAtomics(const uint32_t*, const uint32_t*, uint32_t* expected) {
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
+        const std::array<uint32_t, kDwordsPerLane> dwords = LdsAtomicsLaneDwords(lane);
         uint32_t* slot = expected + lane * kDwordsPerLane;
-        slot[0] = 0u;      // the add's old value: the slot started at zero
-        slot[1] = 1u;      // the compare-exchange's old value: the add left 1
-        slot[2] = lane;    // the read-back: the write put the lane in
-        slot[3] = 0u;
+        for (uint32_t k = 0; k < kDwordsPerLane; ++k) slot[k] = dwords[k];
     }
 }
 
 void RefGlobalAtomic(const uint32_t*, const uint32_t*, uint32_t* expected) {
-    uint32_t sum = 0;
-    for (uint32_t lane = 0; lane < kLanes; ++lane) sum += lane + 1u;
-    for (uint32_t lane = 0; lane < kLanes; ++lane) expected[lane] = sum;
+    const uint32_t counter = GlobalAtomicCounter(kLanes);
+    for (uint32_t lane = 0; lane < kLanes; ++lane) {
+        uint32_t* slot = expected + lane * kDwordsPerLane;
+        for (uint32_t k = 0; k < kDwordsPerLane; ++k) slot[k] = counter;
+    }
 }
 
 void RefQuadSwizzle(const uint32_t*, const uint32_t*, uint32_t* expected) {
@@ -758,9 +867,11 @@ void RefWaveReduce(const uint32_t*, const uint32_t*, uint32_t* expected) {
     for (uint32_t lane = 0; lane < kLanes; ++lane) expected[lane] = sum;
 }
 
-void RefCfgDivergence(const uint32_t*, const uint32_t*, uint32_t* expected) {
+void RefCfgDivergence(const uint32_t* cbv, const uint32_t*, uint32_t* expected) {
+    // The threshold is the word the program's own `s_load_dword` reads.
+    const uint32_t threshold = cbv[kDivergenceThresholdWord];
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
-        expected[lane] = lane < kDivergenceThreshold ? kMarkerLow : kMarkerHigh;
+        expected[lane] = lane < threshold ? kMarkerLow : kMarkerHigh;
     }
 }
 
@@ -796,8 +907,8 @@ const Case kCases[] = {
      TrigPreopProgram, RefTrigPreop, 0u, true},
     {"lds_atomics", "LDS atomics", "ds_add_rtn_u32/ds_cmpst_rtn_b32/ds_write_b32/ds_read_b32",
      false, false, LdsAtomicsProgram, RefLdsAtomics, 1024u, true},
-    {"global_atomic", "LDS atomics", "global_atomic_add", false, false,
-     GlobalAtomicProgram, RefGlobalAtomic, 0u, true},
+    {"global_atomic", "LDS atomics", "global_atomic_add/global_load_dword/global_store_dword",
+     false, false, GlobalAtomicProgram, RefGlobalAtomic, 0u, true},
     {"quad_swizzle", "quad ops", "ds_swizzle_b32 (quad broadcast)", false, false,
      QuadSwizzleProgram, RefQuadSwizzle, 0u, true},
     {"crosslane_bpermute", "quad ops", "ds_bpermute_b32", false, false,
@@ -828,6 +939,16 @@ void SafeRelease(T*& object) {
 }
 
 enum class Outcome { kPass, kSkip, kFinding, kFail };
+
+conf::CaseOutcome RecordOutcome(Outcome outcome) {
+    switch (outcome) {
+        case Outcome::kPass: return conf::CaseOutcome::kPass;
+        case Outcome::kSkip: return conf::CaseOutcome::kSkip;
+        case Outcome::kFinding: return conf::CaseOutcome::kFinding;
+        case Outcome::kFail: return conf::CaseOutcome::kFail;
+    }
+    return conf::CaseOutcome::kFail;
+}
 
 std::string BlobText(ID3DBlob* blob) {
     if (blob == nullptr) return {};
@@ -881,7 +1002,8 @@ struct Adapter {
         is_warp = warp;
         IDXGIFactory4* factory = nullptr;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))) || factory == nullptr) {
-            std::cout << "[skip] adapter pass: CreateDXGIFactory1 failed\n";
+            ReportSkippedPart(kTestName, warp ? "adapter=WARP" : "adapter=hardware",
+                              "CreateDXGIFactory1 failed");
             return false;
         }
         IDXGIAdapter1* adapter = nullptr;
@@ -902,8 +1024,9 @@ struct Adapter {
         }
         if (adapter == nullptr) {
             factory->Release();
-            std::cout << "[skip] adapter pass: no " << (warp ? "WARP" : "hardware")
-                      << " adapter\n";
+            ReportSkippedPart(kTestName, warp ? "adapter=WARP" : "adapter=hardware",
+                              std::string("no ") + (warp ? "WARP" : "hardware") +
+                                  " adapter on this host");
             return false;
         }
         DXGI_ADAPTER_DESC1 desc{};
@@ -928,8 +1051,8 @@ struct Adapter {
         adapter->Release();
         factory->Release();
         if (FAILED(created) || device == nullptr) {
-            std::cout << "[skip] adapter pass: D3D12CreateDevice failed for \""
-                      << description << "\"\n";
+            ReportSkippedPart(kTestName, AdapterPart(description),
+                              "D3D12CreateDevice failed");
             return false;
         }
         if (FAILED(device->QueryInterface(IID_PPV_ARGS(&info_queue)))) info_queue = nullptr;
@@ -942,20 +1065,20 @@ struct Adapter {
             FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator,
                                              nullptr, IID_PPV_ARGS(&list))) ||
             FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
-            std::cout << "[skip] adapter pass: the command objects failed for \""
-                      << description << "\"\n";
+            ReportSkippedPart(kTestName, AdapterPart(description),
+                              "the command objects could not be created");
             Destroy();
             return false;
         }
         wait_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         if (wait_event == nullptr) {
-            std::cout << "[skip] adapter pass: CreateEvent failed\n";
+            ReportSkippedPart(kTestName, AdapterPart(description), "CreateEvent failed");
             Destroy();
             return false;
         }
         if (!MakeResources()) {
-            std::cout << "[skip] adapter pass: the case buffers failed for \""
-                      << description << "\"\n";
+            ReportSkippedPart(kTestName, AdapterPart(description),
+                              "the case buffers could not be created");
             Destroy();
             return false;
         }
@@ -1264,8 +1387,7 @@ struct Adapter {
         ID3D12RootSignature* signature = nullptr;
         std::string why;
         if (!MakeRootSignature(metadata, &signature, why)) {
-            std::cout << "[skip] adapter=\"" << description << "\" case=" << info.name
-                      << ": " << why << "\n";
+            ReportSkippedPart(kTestName, CasePart(description, info.name), why);
             return Outcome::kSkip;
         }
         D3D12_COMPUTE_PIPELINE_STATE_DESC pso_desc{};
@@ -1293,10 +1415,11 @@ struct Adapter {
                     fclose(f);
                 }
             }
-            std::cout << "[skip] adapter=\"" << description << "\" case=" << info.name
-                      << ": CreateComputePipelineState refused the lifted module (0x" << std::hex
-                      << static_cast<uint32_t>(compiled) << std::dec
-                      << "); the adapter cannot run this case\n";
+            std::ostringstream refused;
+            refused << "CreateComputePipelineState refused the lifted module (0x" << std::hex
+                    << static_cast<uint32_t>(compiled) << std::dec
+                    << "); the adapter cannot run this case";
+            ReportSkippedPart(kTestName, CasePart(description, info.name), refused.str());
             signature->Release();
             return Outcome::kSkip;
         }
@@ -1382,7 +1505,8 @@ struct Adapter {
 // conformance-check anything and is named here, before any adapter is asked
 // for a dispatch.
 Outcome LiftCase(const Case& info, std::vector<uint8_t>& out_dxbc, bool& validator_available,
-                 bool& validator_warned, uint32_t& out_reductions) {
+                 bool& validator_warned, uint32_t& out_reductions,
+                 uint32_t& out_reduction_back_edges) {
     NativeProgram prog = MakeProgram(info.program(), info.lds_bytes);
     if (info.metadata) FillDescriptorTableMetadata(prog);
     LiftReport report{};
@@ -1411,12 +1535,14 @@ Outcome LiftCase(const Case& info, std::vector<uint8_t>& out_dxbc, bool& validat
         return Outcome::kFail;
     }
     out_reductions += report.wave_reductions;
+    out_reduction_back_edges += report.wave_reduction_back_edges_elided;
     const blackwall::dxil::DxilValidationResult vr =
         blackwall::dxil::ValidateDxbcContainer(out_dxbc);
     if (!vr.available) {
         if (!validator_warned) {
-            std::cout << "[skip] dxil.dll not found (" << vr.error
-                      << "): the lift half is checked by inspection only\n";
+            ReportSkippedPart(kTestName, "lift half",
+                              "dxil.dll not found (" + vr.error +
+                                  "): the lift half is checked by inspection only");
             validator_warned = true;
         }
         validator_available = false;
@@ -1444,10 +1570,11 @@ Outcome CheckCapabilities(Adapter& adapter, const Case& info,
         const uint32_t device_model = static_cast<uint32_t>(model.HighestShaderModel);
         const uint32_t want = module.shader_model_major * 16u + module.shader_model_minor;
         if (device_model < want) {
-            std::cout << "[skip] adapter=\"" << adapter.description << "\" case=" << info.name
-                      << ": the adapter runs shader model " << device_model / 16u << "."
-                      << device_model % 16u << ", the lifted module asks for "
-                      << module.shader_model_major << "." << module.shader_model_minor << "\n";
+            std::ostringstream reason;
+            reason << "the adapter runs shader model " << device_model / 16u << "."
+                   << device_model % 16u << ", the lifted module asks for "
+                   << module.shader_model_major << "." << module.shader_model_minor;
+            ReportSkippedPart(kTestName, CasePart(adapter.description, info.name), reason.str());
             return Outcome::kSkip;
         }
     }
@@ -1455,10 +1582,11 @@ Outcome CheckCapabilities(Adapter& adapter, const Case& info,
     if (SUCCEEDED(adapter.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &options1,
                                                       sizeof(options1)))) {
         if (options1.WaveLaneCountMin > 32u) {
-            std::cout << "[skip] adapter=\"" << adapter.description << "\" case=" << info.name
-                      << ": the adapter's waves hold at least "
-                      << static_cast<uint32_t>(options1.WaveLaneCountMin)
-                      << " lanes, the module runs 32\n";
+            std::ostringstream reason;
+            reason << "the adapter's waves hold at least "
+                   << static_cast<uint32_t>(options1.WaveLaneCountMin)
+                   << " lanes, the module runs 32";
+            ReportSkippedPart(kTestName, CasePart(adapter.description, info.name), reason.str());
             return Outcome::kSkip;
         }
         // A driver without 64-bit float support answers the f64 case's
@@ -1467,6 +1595,154 @@ Outcome CheckCapabilities(Adapter& adapter, const Case& info,
         // ask here.
     }
     return Outcome::kPass;
+}
+
+// Issue #573: the device-free rules behind the two cases this fix is about,
+// pinned against hand-computed answers with no adapter in the loop.
+//
+//   * wave_reduce_u32 is the console's whole-wave reduction loop at the wave
+//     width this runner dispatches (one 32-lane wave per group): the recovery
+//     names one whole-wave unsigned sum on V0, its carried value is the header
+//     phi's entering value (lane + 1) and its result is the exit phi's, and the
+//     lift collapses the loop onto dx.op.waveActiveOp with the latch back edge
+//     elided. The sum of lane + 1 over lanes 0..31 is 528 (0x210), which the
+//     CPU reference RefWaveReduce pins too.
+//   * cfg_divergence is two s_and_saveexec_b32 regions over a runtime compare.
+//     The threshold is the constant buffer's first word (kCbv[0] = 7), so the
+//     first region's active-lane mask is lanes 0..6 = 0x0000007F and the
+//     second region's (saved EXEC & ~vcc) is lanes 7..31 = 0xFFFFFF80. The
+//     mask table has to leave every region symbolic and prove no branch: issue
+//     #573 was a mask walk that recorded a compare's VCC as a saved copy of
+//     EXEC and so proved the exec-zero branch away. The software reference
+//     oracle runs the same program over the same constants and must leave the
+//     hand-computed markers in the buffer.
+bool PinLiftRules() {
+    using blackwall::rdna2::AnalyzeControlFlow;
+    using blackwall::rdna2::BuildSsaIr;
+    using blackwall::rdna2::ControlFlow;
+    using blackwall::rdna2::IrProgram;
+    using blackwall::rdna2::MaskState;
+    using blackwall::rdna2::MaskStructurisation;
+    using blackwall::rdna2::RecoverWaveReductions;
+    using blackwall::rdna2::StructuriseMasks;
+    using blackwall::rdna2::WaveReductionKind;
+    using blackwall::rdna2::WaveReductionReport;
+    using blackwall::rdna2::WaveReductionShape;
+
+    {
+        const std::vector<uint8_t> code = WaveReduceProgram();
+        IrProgram ir;
+        ControlFlow flow;
+        MaskStructurisation masks;
+        WaveReductionReport reductions;
+        if (!BuildSsaIr(code.data(), code.size(), false, 32, ir).ok() ||
+            !AnalyzeControlFlow(ir, flow).ok() || !StructuriseMasks(ir, flow, masks).ok() ||
+            !RecoverWaveReductions(ir, flow, masks, reductions).ok()) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: wave_reduce_u32 analysis"
+                      << " did not run\n";
+            return false;
+        }
+        if (reductions.reductions.size() != 1u) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: wave_reduce_u32 names "
+                      << reductions.reductions.size() << " reductions, expected 1\n";
+            return false;
+        }
+        const blackwall::rdna2::WaveReduction& reduction = reductions.reductions[0];
+        const bool carried_is_phi = [&]() {
+            for (const auto& phi : ir.blocks[reduction.header].phis) {
+                if (phi.reg == reduction.accumulator && phi.value == reduction.carried) return true;
+            }
+            return false;
+        }();
+        const bool result_is_phi = [&]() {
+            for (const auto& phi : ir.blocks[reduction.exit].phis) {
+                if (phi.reg == reduction.accumulator && phi.value == reduction.result) return true;
+            }
+            return false;
+        }();
+        if (reduction.kind != WaveReductionKind::kSum ||
+            reduction.shape != WaveReductionShape::kWholeWave || reduction.is_float ||
+            reduction.is_signed || reduction.accumulator.kind != blackwall::rdna2::Reg::Kind::V ||
+            reduction.accumulator.index != 0u || !carried_is_phi || !result_is_phi) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: wave_reduce_u32 is not the"
+                      << " whole-wave unsigned sum of V0 carried out of the exit phi\n";
+            return false;
+        }
+        // Hand-computed: sum of lane + 1 over lanes 0..31 = 528 = 0x210.
+        uint32_t reference[kUavDwords] = {};
+        RefWaveReduce(nullptr, nullptr, reference);
+        if (reference[0] != 0x210u) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: the wave_reduce_u32 reference"
+                      << " is not 528 (0x210)\n";
+            return false;
+        }
+    }
+
+    {
+        const std::vector<uint8_t> code = CfgDivergenceProgram();
+        IrProgram ir;
+        ControlFlow flow;
+        MaskStructurisation masks;
+        if (!BuildSsaIr(code.data(), code.size(), false, 32, ir).ok() ||
+            !AnalyzeControlFlow(ir, flow).ok() || !StructuriseMasks(ir, flow, masks).ok()) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: cfg_divergence analysis did"
+                      << " not run\n";
+            return false;
+        }
+        if (masks.StateOf(0) != MaskState::kFull || !masks.branches.empty()) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: cfg_divergence proved "
+                      << masks.branches.size() << " branches; the runtime compare decides"
+                      << " none of them\n";
+            return false;
+        }
+        for (size_t b = 1; b < ir.blocks.size(); ++b) {
+            if (masks.StateOf(b) != MaskState::kSymbolic) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: cfg_divergence block " << b
+                          << " is not symbolic\n";
+                return false;
+            }
+        }
+        // Hand-computed active-lane masks for threshold kCbv[0] = 7: the first
+        // region holds lanes 0..6 (0x0000007F), the second holds the rest
+        // (0xFFFFFF80).
+        constexpr uint32_t threshold = kCbv[kDivergenceThresholdWord];
+        constexpr uint32_t low_mask = (1u << threshold) - 1u;
+        constexpr uint32_t high_mask = ~low_mask;
+        static_assert(low_mask == 0x0000007Fu && high_mask == 0xFFFFFF80u,
+                      "the hand-computed saveexec masks are 0x7F and 0xFFFFFF80");
+        blackwall::test::SoftOracleMemory memory;
+        memory.constants.assign(kCbv, kCbv + 16);
+        memory.global.assign(kLanes, 0u);
+        const blackwall::test::SoftOracleResult ran =
+            blackwall::test::RunSoftDispatch(MakeProgram(code), memory);
+        if (!ran.ok) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: the software oracle refused"
+                      << " cfg_divergence: " << ran.error << "\n";
+            return false;
+        }
+        uint32_t low_lanes = 0u;
+        uint32_t high_lanes = 0u;
+        for (uint32_t lane = 0; lane < kLanes; ++lane) {
+            if (memory.global[lane] == kMarkerLow) {
+                low_lanes |= (1u << lane);
+            } else if (memory.global[lane] == kMarkerHigh) {
+                high_lanes |= (1u << lane);
+            } else {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: the software oracle left"
+                          << " lane " << lane << " unwritten (0x" << std::hex
+                          << memory.global[lane] << std::dec << ")\n";
+                return false;
+            }
+        }
+        if (low_lanes != low_mask || high_lanes != high_mask) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: the software oracle's active"
+                      << " masks are 0x" << std::hex << low_lanes << " / 0x" << high_lanes
+                      << ", expected 0x" << low_mask << " / 0x" << high_mask << std::dec
+                      << "\n";
+            return false;
+        }
+    }
+    return true;
 }
 
 }  // namespace
@@ -1485,16 +1761,89 @@ int main() {
     bool validator_available = false;
     bool validator_warned = false;
     uint32_t lift_reductions = 0;
+    uint32_t lift_reduction_back_edges = 0;
     for (const Case& info : kCases) {
         std::vector<uint8_t> dxbc;
-        if (LiftCase(info, dxbc, validator_available, validator_warned, lift_reductions) !=
-            Outcome::kPass) {
+        if (LiftCase(info, dxbc, validator_available, validator_warned, lift_reductions,
+                     lift_reduction_back_edges) != Outcome::kPass) {
             return 1;
         }
     }
     if (validator_available) {
         std::cout << "[test_rdna2_gpu_conformance] lift half: " << kCaseCount
                   << " cases lifted and validated\n";
+    }
+    // Issue #573: the lift half is device-free and it pins the whole-wave
+    // reduction rule at the wave width this runner dispatches (one 32-lane
+    // wave per group): exactly one case, wave_reduce_u32, is a whole-wave
+    // reduction loop and is reported collapsed onto dx.op.waveActiveOp. A lift
+    // that loses the loop's branch to a binder, or a recovery that stops
+    // recognising the loop, drops this count to zero, and a collapse that
+    // leaves the loop running reports the reduction but not the elided back
+    // edge, so both counts are pinned.
+    if (lift_reductions != 1u) {
+        std::cerr << "[test_rdna2_gpu_conformance] FAILED: the lift half collapsed "
+                  << lift_reductions
+                  << " whole-wave reductions, expected 1 (wave_reduce_u32)\n";
+        return 1;
+    }
+    if (lift_reduction_back_edges != 1u) {
+        std::cerr << "[test_rdna2_gpu_conformance] FAILED: the lift half elided "
+                  << lift_reduction_back_edges
+                  << " whole-wave reduction back edges, expected 1\n";
+        return 1;
+    }
+    // Issue #573: the device-free rules behind the two cases, pinned against
+    // hand-computed answers before any adapter is asked for a dispatch.
+    if (!PinLiftRules()) return 1;
+
+    // Issue #592: the six hand-built driver-miscompile shapes take the same
+    // lift half, with no device: each container is built, inspected and
+    // judged by dxil.dll when the host has it, before any adapter is asked to
+    // dispatch it.
+    const std::vector<conf::Shape>& shapes = conf::DriverMiscompileShapes();
+    std::vector<std::vector<uint8_t>> shape_containers;
+    std::vector<std::vector<uint32_t>> shape_expected;
+    uint32_t shapes_lifted = 0;
+    for (const conf::Shape& shape : shapes) {
+        std::vector<uint8_t> dxbc = conf::BuildShapeContainer(shape);
+        blackwall::ShaderModuleInfo module{};
+        if (dxbc.empty() || !blackwall::InspectShaderContainer(dxbc, module).ok() ||
+            module.shader_model_major != 6u || module.shader_model_minor != 6u) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: shape " << shape.name
+                      << " container is not a readable SM 6.6 DXIL module\n";
+            return 1;
+        }
+        const blackwall::dxil::DxilValidationResult vr =
+            blackwall::dxil::ValidateDxbcContainer(dxbc);
+        if (!vr.available) {
+            if (!validator_warned) {
+                ReportSkippedPart(kTestName, "lift half",
+                                  "dxil.dll not found (" + vr.error +
+                                      "): the lift half is checked by inspection only");
+                validator_warned = true;
+            }
+            validator_available = false;
+        } else {
+            validator_available = true;
+            if (!vr.passed) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: dxil.dll refused shape "
+                          << shape.name << ": " << vr.error << "\n";
+                return 1;
+            }
+        }
+        std::vector<uint32_t> expected(conf::kShapeDwords, 0u);
+        shape.reference(expected.data());
+        shape_containers.push_back(std::move(dxbc));
+        shape_expected.push_back(std::move(expected));
+        ++shapes_lifted;
+    }
+    if (validator_available) {
+        std::cout << "[test_rdna2_gpu_conformance] lift half: " << shapes_lifted
+                  << " driver-miscompile shapes built and validated\n";
+    } else {
+        std::cout << "[test_rdna2_gpu_conformance] lift half: " << shapes_lifted
+                  << " driver-miscompile shapes built (dxil.dll unavailable)\n";
     }
 
     // 2. The live half: every case dispatches on the discrete adapter and on
@@ -1507,6 +1856,9 @@ int main() {
     uint32_t skips = 0;
     uint32_t findings = 0;
     uint32_t failures = 0;
+    const bool attribution_mode = EnvStartsOne("BLACKWALL_CONFORMANCE_ATTRIBUTE");
+    conf::AttributionTally attribution{};
+    conf::FindingsSummary summary;
     for (const bool warp : {false, true}) {
         Adapter adapter;
         adapter.debug_layer = debug_layer;
@@ -1516,16 +1868,22 @@ int main() {
         }
         adapter.PrintIdentity();
         if (adapter.info_queue == nullptr) {
-            std::cout << "[skip] adapter=\"" << adapter.description
-                      << "\": no debug layer on the device, the runs report the outputs only\n";
+            ReportSkippedPart(kTestName, AdapterPart(adapter.description),
+                              "no debug layer on the device, the runs report the outputs only");
         }
+        conf::AdapterRecord record;
+        record.vendor = conf::VendorIdText(adapter.vendor_id);
+        record.device_family_class =
+            conf::DeviceFamilyClass(adapter.is_warp, adapter.vendor_id, adapter.device_id);
+        record.driver_version_class = conf::DriverVersionClass(adapter.driver_version);
         for (const Case& info : kCases) {
             std::vector<uint8_t> dxbc;
-            const Outcome lifted =
-                LiftCase(info, dxbc, validator_available, validator_warned, lift_reductions);
+            const Outcome lifted = LiftCase(info, dxbc, validator_available, validator_warned,
+                                            lift_reductions, lift_reduction_back_edges);
             if (lifted != Outcome::kPass) {
                 std::cerr << "[test_rdna2_gpu_conformance] FAILED: case " << info.name
                           << " did not lift on the live pass\n";
+                record.cases.push_back({info.name, conf::CaseOutcome::kFail});
                 ++failures;
                 continue;
             }
@@ -1533,18 +1891,21 @@ int main() {
             if (!blackwall::InspectShaderContainer(dxbc, module).ok()) {
                 std::cerr << "[test_rdna2_gpu_conformance] FAILED: case " << info.name
                           << " container unreadable\n";
+                record.cases.push_back({info.name, conf::CaseOutcome::kFail});
                 ++failures;
                 continue;
             }
             if (!info.live) {
-                std::cout << "[skip] adapter=\"" << adapter.description << "\" case="
-                          << info.name << ": the live dispatch of this case faults the "
-                          << "process inside this host's driver; the lift half covers it\n";
+                ReportSkippedPart(kTestName, CasePart(adapter.description, info.name),
+                                  "the live dispatch of this case faults the process inside "
+                                  "this host's driver; the lift half covers it");
+                record.cases.push_back({info.name, conf::CaseOutcome::kSkip});
                 ++skips;
                 continue;
             }
             const Outcome capable = CheckCapabilities(adapter, info, module);
             if (capable != Outcome::kPass) {
+                record.cases.push_back({info.name, conf::CaseOutcome::kSkip});
                 ++skips;
                 continue;
             }
@@ -1552,6 +1913,7 @@ int main() {
             info.reference(cbv, srv, expected);
             adapter.ClearDebugMessages();
             const Outcome outcome = adapter.DispatchAndCompare(dxbc, info.metadata, expected, info);
+            record.cases.push_back({info.name, RecordOutcome(outcome)});
             if (outcome == Outcome::kPass) {
                 ++runs;
                 std::cout << "[pass] adapter=\"" << adapter.description << "\" case="
@@ -1564,10 +1926,77 @@ int main() {
                 ++failures;
             }
         }
+        // Issue #592: the six driver-miscompile shapes run on every adapter
+        // that came up, through the same default root signature and the same
+        // dword-for-dword comparison as the lifted cases. Their outcomes join
+        // the findings summary, and with BLACKWALL_CONFORMANCE_ATTRIBUTE=1
+        // each result also prints an attribution line naming the shape and
+        // whether the CPU reference matched.
+        for (size_t si = 0; si < shapes.size(); ++si) {
+            const conf::Shape& shape = shapes[si];
+            const Case shape_case{shape.name, shape.family, shape.pattern,
+                                  false, false, nullptr, nullptr, 0u, true};
+            blackwall::ShaderModuleInfo shape_module{};
+            if (!blackwall::InspectShaderContainer(shape_containers[si], shape_module).ok()) {
+                std::cerr << "[test_rdna2_gpu_conformance] FAILED: shape " << shape.name
+                          << " container unreadable on the live pass\n";
+                record.cases.push_back({shape.name, conf::CaseOutcome::kFail});
+                ++failures;
+                ++attribution.shapes;
+                ++attribution.failed;
+                if (attribution_mode) {
+                    std::cout << conf::AttributionLine(adapter.description, shape.name, "fail",
+                                                       conf::CpuReferenceLabel("fail"))
+                              << "\n";
+                }
+                continue;
+            }
+            Outcome outcome = CheckCapabilities(adapter, shape_case, shape_module);
+            if (outcome == Outcome::kPass) {
+                adapter.ClearDebugMessages();
+                outcome = adapter.DispatchAndCompare(shape_containers[si], false,
+                                                     shape_expected[si].data(), shape_case);
+            }
+            record.cases.push_back({shape.name, RecordOutcome(outcome)});
+            const char* result_name = "fail";
+            if (outcome == Outcome::kPass) {
+                ++runs;
+                result_name = "pass";
+                std::cout << "[pass] adapter=\"" << adapter.description << "\" case="
+                          << shape.name << "\n";
+            } else if (outcome == Outcome::kSkip) {
+                ++skips;
+                result_name = "skip";
+            } else if (outcome == Outcome::kFinding) {
+                ++findings;
+                result_name = "finding";
+            } else {
+                ++failures;
+            }
+            ++attribution.shapes;
+            if (outcome == Outcome::kPass) ++attribution.matched;
+            else if (outcome == Outcome::kFinding) ++attribution.mismatched;
+            else if (outcome == Outcome::kSkip) ++attribution.skipped;
+            else ++attribution.failed;
+            if (attribution_mode) {
+                std::cout << conf::AttributionLine(adapter.description, shape.name, result_name,
+                                                   conf::CpuReferenceLabel(result_name))
+                          << "\n";
+            }
+        }
+        ++attribution.adapters;
+        summary.adapters.push_back(std::move(record));
     }
 
     std::cout << "[test_rdna2_gpu_conformance] live half: " << runs << " ran, " << skips
               << " skipped, " << findings << " findings, " << failures << " failed\n";
+    ReportSkipSummary(kTestName, runs, skips);
+    if (attribution_mode) {
+        std::cout << conf::AttributionSummaryLine(attribution) << "\n";
+    }
+    // Issue #857: the machine-readable findings summary, one JSON line beside
+    // the human log, carrying the adapter class and the per-case outcome.
+    std::cout << "[blackwall-conformance-findings] " << conf::FindingsSummaryJson(summary) << "\n";
     // A live mismatch is a finding the run reports in full (the adapter, the
     // case, the pattern and every differing dword), not a silent pass and not
     // a skipped case. The exit stays 0 so the suite keeps measuring every
@@ -1583,9 +2012,46 @@ int main() {
         free(strict_env);
     }
     if (failures != 0u || (strict && findings != 0u)) return 1;
+    // Issue #857: triage mode compares the recorded outcomes with the
+    // checked-in baseline and fails on a new finding unless the allow-new
+    // switch is set. With the triage switch unset nothing below runs and the
+    // strict switch above keeps its meaning.
+    bool triage_failed = false;
+    if (EnvStartsOne("BLACKWALL_CONFORMANCE_TRIAGE")) {
+        std::ifstream file(BaselinePath(), std::ios::binary);
+        std::ostringstream text;
+        if (file) text << file.rdbuf();
+        conf::FindingsSummary baseline;
+        std::string error;
+        if (!file) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: conformance baseline cannot be "
+                         "opened\n";
+            return 1;
+        }
+        if (!conf::ParseFindingsSummary(text.str(), &baseline, &error)) {
+            std::cerr << "[test_rdna2_gpu_conformance] FAILED: conformance baseline: " << error
+                      << "\n";
+            return 1;
+        }
+        const conf::TriageReport report = conf::Triage(baseline, summary);
+        for (const conf::TriageEntry& entry : report.entries) {
+            std::cout << conf::TriageLine(entry) << "\n";
+        }
+        std::cout << conf::TriageSummaryLine(report) << "\n";
+        triage_failed = conf::TriageFails(report, EnvStartsOne("BLACKWALL_CONFORMANCE_ALLOW_NEW"));
+    }
+    if (triage_failed) return 1;
+    if (!validator_available) {
+        return blackwall::test::ReportSkip(
+            kTestName, "dxil.dll not found: the lifted modules were not validated");
+    }
     if (runs == 0u) {
-        std::cout << "[test_rdna2_gpu_conformance] no adapter ran a dispatch; the lift half "
-                     "is all this host could conformance-check\n";
+        // No adapter ran a live dispatch (no device, or every adapter refused
+        // the lifted modules), so the live half did not run at all.
+        return blackwall::test::ReportSkip(
+            kTestName,
+            "no adapter ran a live dispatch: the lift half is all this host could "
+            "conformance-check");
     }
     return 0;
 }
@@ -1593,8 +2059,7 @@ int main() {
 #else
 
 int main() {
-    std::printf("[test_rdna2_gpu_conformance] SKIPPED: not a Windows host\n");
-    return 0;
+    return blackwall::test::ReportSkip("test_rdna2_gpu_conformance", "not a Windows host");
 }
 
 #endif  // _WIN32

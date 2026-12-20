@@ -114,6 +114,12 @@ struct EmulatorConfig {
     std::string evidence_out_path;
     std::string evidence_tier;
     std::string evidence_memory_budget_bytes;
+    // Issue #836: the opt-in run evidence directory (--run-dir DIR, off by
+    // default). Empty leaves the boot unchanged and creates no file. When set,
+    // one boot writes its run artifacts under the run-evidence builder's exact
+    // names, arms the frame log, input and save producers into that directory
+    // for the duration of the boot, and writes run.json and memory.json itself.
+    std::string run_dir;
     std::string in_process_entry = "ScarlettGuestMain";
     std::string rt_dump_path;
     std::string raster_dump_path;
@@ -144,6 +150,12 @@ struct EmulatorConfig {
     // Issue #621: --require-drive refuses to boot when the preferred letter
     // cannot be mapped to the package folder instead of picking a free one.
     bool require_package_drive = false;
+    // Issue #588: the safe-mode override (--safe-mode / --no-safe-mode). Empty
+    // falls through to the process environment, then the title profile key
+    // `safe_mode`, then off; a set value is an explicit override and wins over
+    // both. When safe mode resolves on the runner turns off the enumerated
+    // class B mechanisms listed by SafeModeDisabledSwitches.
+    std::optional<bool> safe_mode;
 };
 
 }  // namespace blackwall

@@ -2,8 +2,11 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -13,6 +16,97 @@
 #endif
 
 namespace blackwall {
+
+namespace {
+
+constexpr uint64_t kLiveProbePageBytes = 64ull * 1024ull;
+
+struct LiveHeapRecord {
+    void* device = nullptr;
+    void* heap = nullptr;
+};
+
+struct LiveProbeState {
+    std::mutex mutex;
+    void* process_device = nullptr;
+    std::unordered_map<void*, XMemExistingHeapSupport> cache;
+    std::vector<LiveHeapRecord> heaps;
+    XMemLiveProbeStats stats{};
+};
+
+LiveProbeState& LiveProbe() {
+    static LiveProbeState* state = new LiveProbeState();
+    return *state;
+}
+
+#if defined(_WIN32)
+void ProbeSupportPlatform(void* device, XMemExistingHeapSupport& out) {
+    out = {};
+    auto* d3d_device = static_cast<ID3D12Device*>(device);
+    D3D12_FEATURE_DATA_EXISTING_HEAPS feature{};
+    const HRESULT feature_hr =
+        d3d_device->CheckFeatureSupport(D3D12_FEATURE_EXISTING_HEAPS, &feature, sizeof(feature));
+    out.feature_error = static_cast<long>(feature_hr);
+    out.feature_supported = SUCCEEDED(feature_hr) && feature.Supported != FALSE;
+    ID3D12Device3* device3 = nullptr;
+    const HRESULT device3_hr = d3d_device->QueryInterface(IID_PPV_ARGS(&device3));
+    out.device3_error = static_cast<long>(device3_hr);
+    out.has_device3 = SUCCEEDED(device3_hr) && device3 != nullptr;
+    if (device3) {
+        device3->Release();
+    }
+    out.outcome = (out.feature_supported && out.has_device3)
+                      ? XMemProbeOutcome::Ok
+                      : XMemProbeOutcome::Unsupported;
+}
+
+XMemProbeOutcome OpenHeapPlatform(void* device, void* address, uint64_t size, void** out_heap) {
+    *out_heap = nullptr;
+    if (!address || size == 0) {
+        return XMemProbeOutcome::Refused;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(address);
+    if (base % kLiveProbePageBytes != 0 || size % kLiveProbePageBytes != 0 ||
+        size > UINTPTR_MAX - base) {
+        return XMemProbeOutcome::Refused;
+    }
+    const uintptr_t end = base + static_cast<uintptr_t>(size);
+    MEMORY_BASIC_INFORMATION region{};
+    if (VirtualQuery(address, &region, sizeof(region)) == 0 || region.State != MEM_COMMIT) {
+        return XMemProbeOutcome::Refused;
+    }
+    const uintptr_t region_base = reinterpret_cast<uintptr_t>(region.BaseAddress);
+    const uintptr_t region_end = region_base + region.RegionSize;
+    if (base < region_base || end > region_end) {
+        return XMemProbeOutcome::Refused;
+    }
+    auto* d3d_device = static_cast<ID3D12Device*>(device);
+    ID3D12Device3* device3 = nullptr;
+    if (FAILED(d3d_device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+        return XMemProbeOutcome::Unsupported;
+    }
+    ID3D12Heap* heap = nullptr;
+    const HRESULT hr = device3->OpenExistingHeapFromAddress(address, IID_PPV_ARGS(&heap));
+    device3->Release();
+    if (FAILED(hr) || !heap) {
+        return XMemProbeOutcome::Refused;
+    }
+    *out_heap = heap;
+    return XMemProbeOutcome::Ok;
+}
+#else
+void ProbeSupportPlatform(void*, XMemExistingHeapSupport& out) {
+    out = {};
+    out.outcome = XMemProbeOutcome::Unsupported;
+}
+
+XMemProbeOutcome OpenHeapPlatform(void*, void*, uint64_t, void** out_heap) {
+    *out_heap = nullptr;
+    return XMemProbeOutcome::Unsupported;
+}
+#endif
+
+}  // namespace
 
 const char* XMemProbeOutcomeName(XMemProbeOutcome outcome) noexcept {
     switch (outcome) {
@@ -545,5 +639,143 @@ Status RunXMemExistingHeapProbe(void*, bool, XMemExistingHeapProbeReport& out) {
 }
 
 #endif
+
+void XMemSetProcessDevice(void* device) {
+    LiveProbeState& state = LiveProbe();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.process_device = device;
+}
+
+void XMemClearProcessDevice(void* device) {
+    std::vector<LiveHeapRecord> released;
+    {
+        LiveProbeState& state = LiveProbe();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (state.process_device == device) {
+            state.process_device = nullptr;
+        }
+        state.cache.erase(device);
+        for (auto it = state.heaps.begin(); it != state.heaps.end();) {
+            if (it->device == device) {
+                released.push_back(*it);
+                it = state.heaps.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        state.stats.devices = state.cache.size();
+        state.stats.heaps_owned = state.heaps.size();
+    }
+#if defined(_WIN32)
+    for (const LiveHeapRecord& record : released) {
+        if (record.heap) {
+            static_cast<ID3D12Heap*>(record.heap)->Release();
+        }
+    }
+#else
+    (void)released;
+#endif
+}
+
+void* XMemProcessDevice() {
+    LiveProbeState& state = LiveProbe();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    return state.process_device;
+}
+
+XMemProbeOutcome XMemProbeExistingHeapSupport(void* device, XMemExistingHeapSupport* out) {
+    if (out) {
+        *out = {};
+    }
+    if (!device) {
+        if (out) {
+            out->outcome = XMemProbeOutcome::Skipped;
+        }
+        return XMemProbeOutcome::Skipped;
+    }
+    LiveProbeState& state = LiveProbe();
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        auto found = state.cache.find(device);
+        if (found != state.cache.end()) {
+            state.stats.device_cache_hits += 1;
+            if (out) {
+                *out = found->second;
+            }
+            return found->second.outcome;
+        }
+    }
+    XMemExistingHeapSupport support{};
+    ProbeSupportPlatform(device, support);
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        auto inserted = state.cache.emplace(device, support);
+        if (inserted.second) {
+            state.stats.device_probes += 1;
+            state.stats.devices = state.cache.size();
+        } else {
+            state.stats.device_cache_hits += 1;
+            support = inserted.first->second;
+        }
+    }
+    if (out) {
+        *out = support;
+    }
+    return support.outcome;
+}
+
+XMemProbeOutcome XMemOpenLiveExistingHeap(void* device, void* address, uint64_t size,
+                                          void** out_heap) {
+    if (out_heap) {
+        *out_heap = nullptr;
+    }
+    if (!device || !out_heap) {
+        return XMemProbeOutcome::Skipped;
+    }
+    const XMemProbeOutcome support = XMemProbeExistingHeapSupport(device, nullptr);
+    if (support != XMemProbeOutcome::Ok) {
+        LiveProbeState& state = LiveProbe();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (support == XMemProbeOutcome::Refused) {
+            state.stats.opens_refused += 1;
+        } else {
+            state.stats.opens_unsupported += 1;
+        }
+        return support;
+    }
+    {
+        LiveProbeState& state = LiveProbe();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.stats.opens_attempted += 1;
+    }
+    void* heap = nullptr;
+    const XMemProbeOutcome outcome = OpenHeapPlatform(device, address, size, &heap);
+    LiveProbeState& state = LiveProbe();
+    {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        if (outcome == XMemProbeOutcome::Ok && heap) {
+            state.heaps.push_back(LiveHeapRecord{device, heap});
+            state.stats.opens_ok += 1;
+            state.stats.heaps_owned = state.heaps.size();
+        } else if (outcome == XMemProbeOutcome::Unsupported) {
+            state.stats.opens_unsupported += 1;
+        } else {
+            state.stats.opens_refused += 1;
+        }
+    }
+    if (outcome == XMemProbeOutcome::Ok) {
+        *out_heap = heap;
+    }
+    return outcome;
+}
+
+XMemLiveProbeStats XMemLiveProbeStatsSnapshot() {
+    LiveProbeState& state = LiveProbe();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    XMemLiveProbeStats stats = state.stats;
+    stats.devices = state.cache.size();
+    stats.heaps_owned = state.heaps.size();
+    return stats;
+}
 
 }  // namespace blackwall

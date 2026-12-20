@@ -7,6 +7,8 @@ title, an audio device, a thread or a host clock.
 
 - Header: [`../include/blackwall/audio/av_sync_harness.h`](../include/blackwall/audio/av_sync_harness.h)
 - Source: [`../src/runtime/av_sync_harness.cpp`](../src/runtime/av_sync_harness.cpp)
+- Live feed header: [`../include/blackwall/audio/av_sync_live.h`](../include/blackwall/audio/av_sync_live.h)
+- Live feed source: [`../src/runtime/av_sync_live.cpp`](../src/runtime/av_sync_live.cpp)
 - Tests: [`../tests/test_audio_video_sync.cpp`](../tests/test_audio_video_sync.cpp) (`test_audio_video_sync`, `cpu` label)
 
 ## Model
@@ -77,6 +79,44 @@ field reads, so the whole document can be used as the `audio` member of a
 ([TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.1). The verifier ignores
 unknown members, so the extra measurements travel with the evidence.
 
+## Live feed
+
+Issue [#619](https://github.com/Blackwall-xs/blackwall-core/issues/619). The
+harness is deterministic and synthetic; the live feed drives the same counters
+and failure shapes from the running pacer and the null XAudio2 output. It is
+behind one class B switch, off by default:
+
+| Switch | Value | Effect |
+| :--- | :--- | :--- |
+| `BLACKWALL_AV_SYNC_EVIDENCE` | a non-empty path | Arms the shared live accumulator; periodic checkpoints and the run-end write put one `blackwall.av-sync.evidence/1` document at that path. Unset or empty opens no file and changes nothing. |
+
+`LiveAvSyncFeed` accumulates the harness fields (frames presented, audio
+callbacks, samples produced, played, dropped and missing, underrun and overrun
+events, queue high water mark, worst drift and the fixed 64-entry failure cap)
+from events instead of a synthetic schedule:
+
+- `PresentPacer::EndFrame` reports each closed frame index and timestamp;
+  `SetLiveAvSyncRecorder` installs a direct recorder for tests and a pacer with
+  none follows the process-wide recorder.
+- The null XAudio2 output reports one typed `NullOutputStep` per 10 ms pass on
+  the same steady clock: the requested samples from the voice format and the
+  produced samples the title queued since the previous pass.
+- `NoteAudioFormat` takes the nominal rate pair from the active audio device
+  format before the first event; a later change is ignored so the timeline
+  keeps one rate pair.
+
+The live state lives in one page every module of the process maps, keyed by
+the process id, so the runner, the present pacer and the XAudio2 shim feed the
+same accumulator. `AvSyncLiveRecorder::FromEnvironment` answers the process-wide
+recorder or `nullptr`, read once per process; with the switch off the pacer and
+the output engine do one cached pointer check per frame or pass and read no
+extra clock. `AvSyncLiveRecorder::Finish` and
+`FinishAvSyncEvidenceFromEnvironment` write the final document at run end, and
+the pacer writes a periodic checkpoint every second of frame timestamps. The
+emitted document is the same `AvSyncEvidenceJson` shape, with `present: true`,
+so it drops into a playability record's `audio` member unchanged and passes
+`VerifyPlayabilityEvidence`'s `audio_present` criterion.
+
 ## What the tests cover
 
 `test_audio_video_sync` runs the harness with no device and no host time:
@@ -101,15 +141,46 @@ unknown members, so the extra measurements travel with the evidence.
   document works as the `audio` member of a playability evidence record that
   `VerifyPlayabilityEvidence` accepts, with the `audio_present` criterion
   passing.
+- **Live feed nominal and determinism**: the real `PresentPacer` schedule on an
+  injected clock and the null-output step function drive one `AvSyncLiveRecorder`
+  for 300 frames at 60 Hz and 48 kHz with 480-sample blocks; the run stays in
+  budget with no failures, a bounded drift, quiet underruns and overruns, and
+  two runs emit byte-identical evidence. `NoteAudioFormat` updates the nominal
+  rate pair before the first event and ignores a later change.
+- **Live feed skew**: `+2000` and `-2000` ppm audio clocks trip the 48-sample
+  drift budget through the live feed with the same failure shape the harness
+  asserts: every failure names the `audio` clock and its sample, with no
+  underruns or overruns.
+- **Live feed stall and overrun**: five zero-production null-output passes empty
+  the queue into one contiguous 2400-sample underrun at sample 4800 on the
+  `audio` clock (passing with an underrun budget of 1 and drift budget 3000); a
+  1441-sample pass against a 960-sample queue drops 481 samples at sample 3360
+  on the `audio` clock.
+- **Live feed evidence and checkpoints**: a run with an output path writes a
+  parseable `blackwall.av-sync.evidence/1` periodic checkpoint before the final
+  document, `Finish` is idempotent, the final text matches `EvidenceJson`, and
+  the document passes `VerifyPlayabilityEvidence`'s `audio_present` criterion
+  as the record's `audio` member.
+- **Live feed switch**: in an unarmed child process the recorder is null, the
+  switch off opens no file, `Finish` answers false and the pacer takes the same
+  number of injected clock calls as a run with no recorder. In an armed child
+  process (90 frames through the process-wide recorder and the emulator's
+  finish hook) the switch writes a valid document whose `audio` member passes
+  the playability verifier.
 
 ## Honest gaps
 
-- The harness is a synthetic model, not a capture: no retail title, no live
-  XAudio2 output and no host WASAPI device has been measured through it yet.
-- The live shims (`xaudio2_guest.cpp`, `xma2_decoder.cpp`) and the present pacer
-  are not modified; the pacer is exercised through its existing injected clock
-  and waits, and a live run still needs a real producer of frame timestamps and
-  audio callback fill counts.
+- The harness and the live feed are models, not captures: no retail title, no
+  guest XAudio2 output (`xaudio2_guest.cpp`, `xma2_decoder.cpp`) and no host
+  WASAPI device has been measured through them yet. Only the null XAudio2 output
+  engine feeds the live recorder; the guest path is out of scope for this
+  slice.
+- A live run on a host audio device is hardware gated. The live feed is proven
+  with injected clocks, the real `PresentPacer` and the null-output step
+  function, and a synthetic armed process, not with two real drifting clocks.
+- In a child-process boot the shim modules share their own process page, so a
+  periodic checkpoint is written from that process while the runner's own run
+  end document reports only the events its process observed.
 - The queue model consumes continuously at the skewed clock rate rather than
   modelling a host audio callback's own jitter; an underrun is one contiguous
   starvation stretch, not one per sampled event.

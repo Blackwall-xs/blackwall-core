@@ -487,6 +487,16 @@ std::optional<Term> BitcodeModule::Terminator(size_t block) const {
     return blocks_[block].term;
 }
 
+void BitcodeModule::MoveBody(size_t from, size_t to) {
+    if (from >= blocks_.size() || to >= blocks_.size() || from == to) return;
+    BlockDef& source = blocks_[from];
+    BlockDef& target = blocks_[to];
+    target.body.insert(target.body.end(), source.body.begin(), source.body.end());
+    target.term = source.term;
+    source.body.clear();
+    source.term.reset();
+}
+
 Md BitcodeModule::MdStr(const std::string& s) {
     const uint32_t id = static_cast<uint32_t>(mds_.size());
     MdDef d{};
@@ -1691,6 +1701,276 @@ size_t BitcodeModule::NormalizeLoopShape(LoopShapeReport* report) {
         }
     }
     return changes;
+}
+
+// ---------------------------------------------------------------------------
+// Issue #644: the RDNA 2 driver hazard gates that rewrite the module
+//
+// Two of the four gates change the bitcode the lifter writes. Neither runs
+// unless its gate bit is set, so every gate off leaves the module byte for byte
+// what the tree emitted before the gates existed.
+// ---------------------------------------------------------------------------
+
+size_t BitcodeModule::UnifyPixelDiscardExits() {
+    // The pixel program's null target lowers to `dx.op.discard(82, cond)`.
+    uint32_t discard_func = UINT32_MAX;
+    for (uint32_t f = 0; f < funcs_.size(); ++f) {
+        if (funcs_[f].name == "dx.op.discard") {
+            discard_func = f;
+            break;
+        }
+    }
+    if (discard_func == UINT32_MAX) return 0;
+    auto live = [&](size_t b) {
+        return b < blocks_.size() && (b >= dropped_.size() || dropped_[b] == 0u);
+    };
+    // A discard call is eligible when it is the last body instruction of a
+    // return block: nothing observable runs after it on that exit path.
+    std::vector<size_t> returns;
+    std::vector<std::pair<size_t, uint32_t>> sites;  // block, call instruction id
+    for (size_t b = 0; b < blocks_.size(); ++b) {
+        if (!live(b) || !blocks_[b].term.has_value() ||
+            blocks_[b].term->kind != Term::Kind::Ret) {
+            continue;
+        }
+        returns.push_back(b);
+        if (blocks_[b].body.empty()) continue;
+        const uint32_t last = blocks_[b].body.back();
+        if (last >= insts_.size()) continue;
+        const InstDef& in = insts_[last];
+        if (in.kind != InstDef::Kind::Call || in.u32 != discard_func || in.args.size() < 2u) {
+            continue;
+        }
+        sites.emplace_back(b, last);
+    }
+    if (returns.size() < 2u || sites.empty()) return 0;
+
+    func_bodies_ = FunctionBodies();
+    const size_t exit = NewBlock();
+    for (auto& [func, members] : func_bodies_) {
+        (void)func;
+        if (std::find(members.begin(), members.end(), returns.front()) != members.end()) {
+            members.push_back(exit);
+            break;
+        }
+    }
+
+    // The shared exit block's condition: one incoming per return block, the
+    // discard condition an eligible site hands over and false for a return path
+    // that discards nothing.
+    const V condition = EmitPhi(exit, Int(1));
+    std::vector<std::pair<V, size_t>> incoming;
+    for (const size_t b : returns) {
+        V value = Bool(false);
+        for (const auto& [site_block, call_id] : sites) {
+            if (site_block == b) {
+                value = insts_[call_id].args[1];
+                break;
+            }
+        }
+        incoming.emplace_back(value, b);
+    }
+    SetPhi(condition, std::move(incoming));
+
+    for (const auto& [site_block, call_id] : sites) {
+        (void)call_id;
+        blocks_[site_block].body.pop_back();
+    }
+    for (const size_t b : returns) Terminate(b, Term::Br(exit));
+    EmitCall(exit, V::Func(discard_func), {I32(82), condition});
+    Terminate(exit, Term::Ret());
+    return sites.size();
+}
+
+size_t BitcodeModule::FoldRepeatedCountTest() {
+    auto live = [&](size_t b) {
+        return b < blocks_.size() && (b >= dropped_.size() || dropped_[b] == 0u);
+    };
+    const size_t block_count = blocks_.size();
+
+    // Predecessors of every live block, each listed once.
+    std::vector<std::vector<size_t>> preds(block_count);
+    for (size_t b = 0; b < block_count; ++b) {
+        if (!live(b) || !blocks_[b].term.has_value()) continue;
+        const Term& t = *blocks_[b].term;
+        auto add = [&](size_t target) {
+            if (target >= block_count || !live(target)) return;
+            if (std::find(preds[target].begin(), preds[target].end(), b) == preds[target].end()) {
+                preds[target].push_back(b);
+            }
+        };
+        if (t.kind == Term::Kind::Br) {
+            add(t.target);
+        } else if (t.kind == Term::Kind::CondBr) {
+            add(t.target);
+            add(t.false_target);
+        }
+    }
+
+    auto int_const_of = [&](V v, uint64_t& out) -> bool {
+        if (v.kind != V::Kind::Const || v.id >= consts_.size()) return false;
+        const ConstDef& c = consts_[v.id];
+        if (c.kind != ConstDef::Kind::Int) return false;
+        if (types_[c.ty.id].kind != TypeDef::Kind::Int) return false;
+        out = static_cast<uint64_t>(c.iv);
+        return true;
+    };
+    const auto is_int_compare = [&](uint32_t id) -> bool {
+        if (id >= insts_.size()) return false;
+        const InstDef& in = insts_[id];
+        return in.kind == InstDef::Kind::Cmp && (in.sub == pred::kEq || in.sub == pred::kNe) &&
+               in.args.size() == 2u;
+    };
+
+    // Every integer compare against a constant that any live block holds, so a
+    // candidate join can ask whether the same test is made somewhere else.
+    std::vector<std::pair<uint32_t, uint64_t>> compares;
+    for (size_t b = 0; b < block_count; ++b) {
+        if (!live(b)) continue;
+        for (uint32_t id : blocks_[b].body) {
+            if (!is_int_compare(id)) continue;
+            uint64_t value = 0;
+            if (int_const_of(insts_[id].args[0], value) ||
+                int_const_of(insts_[id].args[1], value)) {
+                compares.emplace_back(id, value);
+            }
+        }
+    }
+
+    size_t folded = 0;
+    for (size_t j = 0; j < block_count; ++j) {
+        if (!live(j) || preds[j].size() < 2u) continue;
+        if (blocks_[j].body.size() != 1u || !blocks_[j].term.has_value()) continue;
+        const Term& term = *blocks_[j].term;
+        if (term.kind != Term::Kind::CondBr) continue;
+        if (term.target == term.false_target || term.target >= block_count ||
+            term.false_target >= block_count) {
+            continue;
+        }
+        const size_t compare_id = blocks_[j].body.front();
+        if (term.cond.kind != V::Kind::Inst || term.cond.id != compare_id) continue;
+        if (!is_int_compare(static_cast<uint32_t>(compare_id))) continue;
+        const InstDef& cmp = insts_[compare_id];
+        uint32_t phi_id = UINT32_MAX;
+        for (const V& arg : cmp.args) {
+            if (arg.kind != V::Kind::Inst) continue;
+            if (std::find(blocks_[j].phis.begin(), blocks_[j].phis.end(), arg.id) !=
+                blocks_[j].phis.end()) {
+                phi_id = arg.id;
+                    break;
+            }
+        }
+        if (phi_id == UINT32_MAX) continue;
+        // The constant the join compares the phi against is the other operand.
+        const V constant_operand = cmp.args[0].kind == V::Kind::Inst ? cmp.args[1] : cmp.args[0];
+        uint64_t constant = 0;
+        if (!int_const_of(constant_operand, constant)) continue;
+        // The repeated test: the module compares against the same constant
+        // somewhere other than this block.
+        bool repeated = false;
+        for (const auto& [other_id, other_value] : compares) {
+            if (other_id != compare_id && other_value == constant) {
+                repeated = true;
+                break;
+            }
+        }
+        if (!repeated) continue;
+        // No other block may read this join's phis: a bypassed edge must not
+        // leave an instruction naming a value its path no longer computes.
+        bool phi_escapes = false;
+        for (size_t b = 0; b < block_count && !phi_escapes; ++b) {
+            if (!live(b) || b == j) continue;
+            auto names_phi = [&](V v) {
+                return v.kind == V::Kind::Inst &&
+                       std::find(blocks_[j].phis.begin(), blocks_[j].phis.end(), v.id) !=
+                           blocks_[j].phis.end();
+            };
+            for (uint32_t id : blocks_[b].body) {
+                for (const V& a : insts_[id].args) {
+                    if (names_phi(a)) phi_escapes = true;
+                }
+            }
+            for (uint32_t pi : blocks_[b].phis) {
+                for (const auto& [v, pred] : insts_[pi].phi_in) {
+                    (void)pred;
+                    if (names_phi(v)) phi_escapes = true;
+                }
+            }
+            if (blocks_[b].term.has_value() && blocks_[b].term->kind == Term::Kind::CondBr &&
+                names_phi(blocks_[b].term->cond)) {
+                phi_escapes = true;
+            }
+        }
+        if (phi_escapes) continue;
+        const bool equal = cmp.sub == pred::kEq;
+
+        struct Edge {
+            size_t from = 0;
+            size_t to = 0;
+        };
+        std::vector<Edge> edges;
+        for (const size_t p : preds[j]) {
+            bool found = false;
+            V incoming{};
+            for (const auto& [v, pred_block] : insts_[phi_id].phi_in) {
+                if (pred_block == p) {
+                    incoming = v;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) continue;
+            uint64_t incoming_const = 0;
+            if (!int_const_of(incoming, incoming_const)) continue;
+            const bool outcome = equal ? (incoming_const == constant) : (incoming_const != constant);
+            const size_t destination = outcome ? term.target : term.false_target;
+            if (destination == j || !live(destination)) continue;
+            if (!blocks_[destination].phis.empty()) continue;
+            edges.push_back({p, destination});
+        }
+        if (edges.empty()) continue;
+        // The join has to stay reachable from what is left of it; bypassing
+        // every predecessor would leave a block nothing enters.
+        if (edges.size() >= preds[j].size()) continue;
+
+        for (const Edge& edge : edges) {
+            const size_t p = edge.from;
+            if (!blocks_[p].term.has_value()) continue;
+            const Term t = *blocks_[p].term;
+            if (t.kind == Term::Kind::Br) {
+                if (t.target == j) Terminate(p, Term::Br(edge.to));
+            } else if (t.kind == Term::Kind::CondBr) {
+                const bool a = t.target == j;
+                const bool b = t.false_target == j;
+                if (a && b) {
+                    Terminate(p, Term::Br(edge.to));
+                } else if (a) {
+                    if (edge.to == t.false_target) {
+                        Terminate(p, Term::Br(t.false_target));
+                    } else {
+                        Terminate(p, Term::CondBr(t.cond, edge.to, t.false_target));
+                    }
+                } else if (b) {
+                    if (edge.to == t.target) {
+                        Terminate(p, Term::Br(t.target));
+                    } else {
+                        Terminate(p, Term::CondBr(t.cond, t.target, edge.to));
+                    }
+                }
+            }
+            for (uint32_t pi : blocks_[j].phis) {
+                if (pi >= insts_.size()) continue;
+                auto& phi_in = insts_[pi].phi_in;
+                phi_in.erase(std::remove_if(phi_in.begin(), phi_in.end(),
+                                            [&](const std::pair<V, size_t>& entry) {
+                                                return entry.second == p;
+                                            }),
+                             phi_in.end());
+            }
+            ++folded;
+        }
+    }
+    return folded;
 }
 
 size_t BitcodeModule::SweepUnusedDeclarations() {

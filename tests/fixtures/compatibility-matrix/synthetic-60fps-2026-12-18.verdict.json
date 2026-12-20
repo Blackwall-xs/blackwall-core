@@ -1,0 +1,60 @@
+{
+  "schema": "blackwall.playability.verdict/1",
+  "passed": true,
+  "status": "pass",
+  "title_id": "synthetic-alpha",
+  "tier": "60fps",
+  "tier_floor_fps": 60.0,
+  "criteria": [
+    {
+      "name": "boot",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "first_frame",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "sustained_frame_rate",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "no_fatal_fault",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "input_present",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "audio_present",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "memory_headroom",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    },
+    {
+      "name": "evidence_completeness",
+      "passed": true,
+      "detail": "synthetic fixture criterion passed",
+      "missing_fields": []
+    }
+  ],
+  "missing_fields": [],
+  "summary": "synthetic fixture verdict pass"
+}

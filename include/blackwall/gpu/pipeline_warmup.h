@@ -19,6 +19,8 @@
 // C3), which is why the warm-up's job is to make that run's shader work cheap.
 
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 
 #include "blackwall/gpu/pipeline_pool.h"
@@ -56,6 +58,10 @@ struct WarmupOptions {
     // When non-empty, `prepare-shaders` writes FormatWarmCacheCoverageJson
     // of the verified manifest coverage to this path beside the manifest.
     std::string coverage_json_path;
+    // Issue #654: names a drawn hot set path explicitly. Empty means
+    // `prepare-shaders` looks for drawn-pipelines.txt in the book directory
+    // and measures the hot set coverage only when that file is present.
+    std::string hotset_path;
 };
 
 struct WarmupSummary {
@@ -85,5 +91,21 @@ struct WarmupSummary {
 // book is not an error: the summary reports no entries, which is what a first
 // run before any book was recorded looks like.
 WarmupSummary WarmPipelineBook(const WarmupOptions& options);
+
+// Issue #576: starts the in-run preload of the recorded pipeline book. Reads
+// the book in `book_directory` (`pipeline-book.jsonl`), builds the warm-start
+// preload ceiling from the published card-tenths and RAM-floor switches and
+// `memory_facts`, reads the bad set of `known_bad` without writing to it, and
+// submits the states the ceiling admits to the run's own preload pool (of
+// `workers` threads) through `PlanPipelinePreload` and `PipelinePreloadRun::Start`.
+// It never waits for a worker and never compiles anything itself: `compile` is
+// the caller's sink and runs on the preload pool's workers. A directory with no
+// book is an empty run and not an error. The returned run is never null.
+std::shared_ptr<PipelinePreloadRun> StartPipelineBookPreload(
+    const std::string& book_directory,
+    const PipelineWorkerPool& known_bad,
+    const std::function<Status(const PipelineBookEntry&)>& compile,
+    const PreloadMemoryFacts& memory_facts,
+    uint32_t workers = kDefaultPipelineWorkers);
 
 }  // namespace blackwall::gpu

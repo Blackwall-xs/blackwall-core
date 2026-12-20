@@ -949,7 +949,13 @@ BOOL WINAPI GuestVirtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD dwFreeType) 
             std::fputs(line, stderr);
             std::fflush(stderr);
         }
-        return real(lpAddress, dwSize, host_type);
+        const BOOL freed = real(lpAddress, dwSize, host_type);
+        // Issue #697: a plain release or decommit reshapes the range a region
+        // query reports; it used to return before the permission epoch moved.
+        if (freed) {
+            blackwall::console_insn::InvalidatePermissionCache();
+        }
+        return freed;
     }
     const BOOL decommitted = real(lpAddress, dwSize, MEM_DECOMMIT);
     {
@@ -1294,6 +1300,27 @@ bool DescribeModule(const void* address, ModuleDescription* out) {
     return true;
 }
 
+bool DescribeModuleFixed(const void* address, FixedModuleDescription* out) {
+    if (out == nullptr) return false;
+    *out = FixedModuleDescription{};
+    const auto* p = static_cast<const uint8_t*>(address);
+    std::unique_lock<std::mutex> lock(g_modules_mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const auto& m : g_modules) {
+        if (p >= m.base && p < m.base + m.size) {
+            out->base = m.base;
+            out->size = m.size;
+            out->is_exe = m.is_exe;
+            const size_t room = sizeof(out->path) - 1;
+            const size_t count = m.path.size() < room ? m.path.size() : room;
+            std::memcpy(out->path, m.path.data(), count);
+            out->path[count] = '\0';
+            return true;
+        }
+    }
+    return false;
+}
+
 size_t RegisteredModuleCount() {
     std::lock_guard<std::mutex> lock(g_modules_mutex);
     return g_modules.size();
@@ -1517,6 +1544,7 @@ void RemoveModuleUnwindTable(void*, void*) {}
 bool EnsureModuleUnwindRegistered(const void*) { return false; }
 void* FindModuleBase(const void*) { return nullptr; }
 bool DescribeModule(const void*, ModuleDescription*) { return false; }
+bool DescribeModuleFixed(const void*, FixedModuleDescription*) { return false; }
 void* LookupImportOverride(const std::string&, const std::string&) { return nullptr; }
 void* GuestTlsArrayForCurrentThread() { return nullptr; }
 void* FindExportInImage(const uint8_t*, size_t, const char*, uint16_t, bool) { return nullptr; }
