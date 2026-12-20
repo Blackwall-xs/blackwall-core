@@ -128,18 +128,20 @@ to reason for the shared Windows runner:
 | :--- | :--- |
 | `test_bcpack_gpu` | `software adapter (WARP)` |
 | `test_d3d12_pipeline_library` | `32-lane wave` |
-| `test_rdna2_gpu_conformance` | `no adapter ran a live dispatch` |
 
 An expected reason matches when its normalised text is a substring of the
 reported reason. The tool exits non-zero on an unexpected skip (naming the
 test and reason), a missing known skip, a changed skip reason, or a malformed
 or empty log, and `--report` writes a small JSON skip report. Changing the
 expected list is a deliberate edit to `EXPECTED_SKIPS` and this table in the
-same pull request. The shared runner skips these three targets because its WARP
-adapter answers a four-lane wave; the bring-up host with a hardware adapter
-runs the live half of `test_rdna2_gpu_conformance` and skips only the first two.
-The tool's `--partial` option reports a missing known skip without failing for
-such a host, or for the one-label-set repeat sweep.
+same pull request. The shared runner skips these two targets. Issue #565: WARP
+compiles the wave-free lifted containers, so `test_rdna2_gpu_conformance` now
+runs its live half on the shared runner (three passes, the `trig_preop_f64`
+finding and the six wave-range skips on WARP's four-lane wave, carried as a
+`[blackwall-skip-summary]` partial-skip line) instead of whole-test skipping. A
+host where no adapter runs a live dispatch still reports the whole-test skip
+`no adapter ran a live dispatch` and exits 77. The tool's `--partial` option
+reports a missing known skip without failing for a single-label repeat sweep.
 
 The `build-and-test` job runs both CTest calls with `--output-junit` and saves
 each run's `LastTest.log` as `ctest-cpu.log` and `ctest-gpu.log`. CTest places
