@@ -77,7 +77,13 @@ recorded); `within_budget` is the verdict. The document is valid JSON and its
 field reads, so the whole document can be used as the `audio` member of a
 `blackwall.playability.evidence/1` record
 ([TITLE_BRINGUP.md](TITLE_BRINGUP.md) section 10.1). The verifier ignores
-unknown members, so the extra measurements travel with the evidence.
+unknown members, so the extra measurements travel with the evidence, and it
+judges the quality members of issue
+[#948](https://github.com/Blackwall-xs/blackwall-core/issues/948): when the
+`audio` object carries `within_budget`, `failure_count`, `underrun_events` and
+`overrun_events`, `audio_present` requires `within_budget` true and
+`failure_count` zero and names the worst drift and the starvation counts in its
+detail. A legacy record with only `present` keeps the presence-only pass.
 
 ## Live feed
 

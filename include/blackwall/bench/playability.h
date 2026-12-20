@@ -24,7 +24,16 @@
 //   no_fatal_fault        exit class `clean` (the only class that passes this
 //                         criterion), no device loss, no fault recorded
 //   input_present         input evidence is present
-//   audio_present         audio evidence is present
+//   audio_present         audio evidence is present; when the `audio` object
+//                         also carries the AV-sync quality members
+//                         (`within_budget`, `failure_count`, `underrun_events`,
+//                         `overrun_events` and the optional
+//                         `worst_drift_samples`), `within_budget` is true and
+//                         `failure_count` is zero, and the detail names the
+//                         worst drift and the starvation counts. A legacy
+//                         record with only `present` keeps the presence-only
+//                         pass and names the absent quality fields in the
+//                         detail
 //   save_present          save evidence is present and both the read-back and
 //                         restart round-trip checks passed (`save.present`,
 //                         `save.readback_ok` and `save.restart_ok` true)
