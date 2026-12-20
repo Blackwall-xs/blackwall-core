@@ -654,6 +654,10 @@ Status Emulator::BootPackage(const std::string& package_dir) {
             // and save evidence producers for one boot and restores them here.
             saved.push_back({blackwall::kFrameLogSwitchName, false, {}});
             saved.push_back({blackwall::kFrameLogPathName, false, {}});
+            // Issue #649: the internal session metadata transport variable is
+            // published for one boot and restored here, so a later boot in the
+            // same process never inherits an earlier run's session line.
+            saved.push_back({blackwall::kFrameLogSessionEnvName, false, {}});
             saved.push_back({blackwall::input::kInputEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::save_evidence::kSaveEvidenceSwitchName, false, {}});
             saved.push_back({blackwall::kSafeModeEnvSwitchName, false, {}});
@@ -765,7 +769,12 @@ Status Emulator::BootPackage(const std::string& package_dir) {
     // Issue #649: hand the frame-log session metadata to the writer once, at
     // boot, after every switch the profile, safe mode and boot mode publish
     // and before the guest can close frame 0 (FrameLogWriter::FromEnvironment
-    // consumes the pending metadata on the first present). The line is written
+    // consumes the metadata on the first present). The publish below encodes
+    // the line into the internal BLACKWALL_FRAME_LOG_SESSION environment
+    // variable, which the d3d12_xs shim module and a child process both read,
+    // as well as the in-module store; the writer is reached before the
+    // CreateProcessA child spawn further down, so the child inherits the
+    // variable with the rest of the runner environment. The line is written
     // right after the version header, before frame 0.
     //   * build_id: kVersionBanner sanitized to the session charset.
     //   * adapter: the device probe description, or "unknown" when the probe

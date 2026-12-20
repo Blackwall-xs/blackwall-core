@@ -8,7 +8,19 @@
 
 #include "blackwall/runtime/frame_log_session.h"
 
+#include <cstdlib>
 #include <ctime>
+#include <string>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "blackwall/version.hpp"
 
@@ -55,6 +67,23 @@ std::string SanitizeValueChars(const std::string& value) {
 // is written and before frame 0. A set after the take is a no-op.
 FrameLogSessionMetadata g_pending_metadata{};
 bool g_metadata_taken = false;
+
+// Writes or clears the internal session transport variable. Both the Win32
+// environment block (inherited by a child process) and the C runtime copy
+// (read by getenv in every module of this process) are updated together, the
+// same way the runner publishes its other switches.
+void SetSessionEnvironmentValue(const std::string& value) noexcept {
+#if defined(_WIN32)
+    SetEnvironmentVariableA(kFrameLogSessionEnvName, value.empty() ? nullptr : value.c_str());
+    _putenv_s(kFrameLogSessionEnvName, value.c_str());
+#else
+    if (value.empty()) {
+        unsetenv(kFrameLogSessionEnvName);
+    } else {
+        setenv(kFrameLogSessionEnvName, value.c_str(), 1);
+    }
+#endif
+}
 
 }  // namespace
 
@@ -140,7 +169,18 @@ FrameLogSessionMetadata BuildSessionMetadataFromBoot(const FrameLogSessionBootIn
 
 void PublishBootSessionMetadata(bool enabled, const FrameLogSessionBootInput& input) noexcept {
     if (!enabled) return;
-    SetSessionMetadata(BuildSessionMetadataFromBoot(input));
+    const FrameLogSessionMetadata metadata = BuildSessionMetadataFromBoot(input);
+    SetSessionMetadata(metadata);
+    // Issue #649: the production writer runs in the d3d12_xs shim module (its
+    // own copy of the pending store) and, in a child-process boot, in another
+    // process, so the metadata also travels encoded as the exact session line
+    // in the internal runner environment variable. The writer reads and
+    // consumes that copy; the in-module store stays as the fallback for tests
+    // and for a same-module writer. Metadata that cannot be encoded publishes
+    // nothing, so the writer emits no session line.
+    const std::string encoded = FrameLogSessionHeaderLine(metadata);
+    if (encoded.empty()) return;
+    SetSessionEnvironmentValue(encoded);
 }
 
 void SetSessionMetadata(const FrameLogSessionMetadata& metadata) noexcept {
@@ -158,6 +198,9 @@ FrameLogSessionMetadata TakePendingSessionMetadata() noexcept {
 void ResetPendingSessionMetadataForTests() noexcept {
     g_pending_metadata = FrameLogSessionMetadata{};
     g_metadata_taken = false;
+    // A test starts from a clean state on both channels: the store and the
+    // internal environment variable a previous publish may have left behind.
+    SetSessionEnvironmentValue(std::string());
 }
 
 }  // namespace blackwall

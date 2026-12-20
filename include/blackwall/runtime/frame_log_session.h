@@ -75,7 +75,12 @@ FrameLogSessionMetadata BuildSessionMetadataFromBoot(const FrameLogSessionBootIn
 
 // The off-by-default class B gate: when `enabled` is false nothing is handed
 // to the writer, and the boot is byte-identical to one without the session
-// line; when it is true the boot metadata is published to the one-time store.
+// line; when it is true the boot metadata is published to the one-time store
+// and, encoded as the exact session line, to the internal runner environment
+// variable BLACKWALL_FRAME_LOG_SESSION (frame_log.h). The environment copy is
+// how the writer module (d3d12_xs) and a child-process writer receive it;
+// FrameLogWriter::FromEnvironment consumes it once, and metadata that cannot
+// be encoded publishes nothing.
 void PublishBootSessionMetadata(bool enabled, const FrameLogSessionBootInput& input) noexcept;
 
 // One-time session metadata store. SetSessionMetadata publishes the pending

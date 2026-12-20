@@ -53,6 +53,14 @@ inline constexpr char kFrameLogPathName[] = "BLACKWALL_FRAME_LOG_PATH";
 // GPU timestamp query pair the optional `gpu_us` field is fed from. Exact `1`
 // arms it; the frame log itself still needs BLACKWALL_FRAME_LOG=1.
 inline constexpr char kFrameLogGpuUsSwitchName[] = "BLACKWALL_FRAME_LOG_GPU_US";
+// Issue #649: internal runner channel that carries the encoded session
+// metadata line from the runner's publish site to the frame log writer. The
+// writer lives in the d3d12_xs shim module (a second copy of the library) and
+// in a child-process boot in another process, so the environment is the
+// channel both already share. The runner publishes it before the guest runs
+// and before a child process is spawned; FrameLogWriter::FromEnvironment
+// reads it once and consumes it, and a malformed value opens no log.
+inline constexpr char kFrameLogSessionEnvName[] = "BLACKWALL_FRAME_LOG_SESSION";
 
 // Default frame-period threshold above which a frame counts as a hitch: 50 ms,
 // the 20 frames-per-second line. The comparison tool and the statistics

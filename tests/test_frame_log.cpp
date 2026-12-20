@@ -815,14 +815,33 @@ void TestSessionGateOffAndOn() {
     input.cache_affecting_switches = {"BLACKWALL_PIXEL_LANE=64"};
     input.session_start_utc = "2026-12-17T12:00:00Z";
 
-    // Gate off: nothing pending, nothing written by the take.
+    // Gate off: nothing pending, nothing in the environment, nothing written
+    // by the take.
     ResetPendingSessionMetadataForTests();
     PublishBootSessionMetadata(false, input);
     CHECK(!TakePendingSessionMetadata().present);
+    {
+        const char* off_env = std::getenv(blackwall::kFrameLogSessionEnvName);
+        CHECK(off_env == nullptr || off_env[0] == '\0');
+    }
 
-    // Gate on: the metadata is published once and taken once.
+    // Gate on: the metadata is published once and taken once. The production
+    // publish also encodes the line into the internal environment variable the
+    // writer module and a child process read.
     ResetPendingSessionMetadataForTests();
     PublishBootSessionMetadata(true, input);
+    const char* published_env = std::getenv(blackwall::kFrameLogSessionEnvName);
+    CHECK(published_env != nullptr);
+    blackwall::FrameLogSessionMetadata from_env{};
+    CHECK(blackwall::ParseFrameLogSessionMetadata(published_env != nullptr ? published_env : "",
+                                                  &from_env));
+    CHECK(from_env.present);
+    CHECK(from_env.build_id == "cl-1234");
+    CHECK(from_env.adapter == "Gen9");
+    CHECK(from_env.resolution == "1920x1080");
+    CHECK(from_env.target_fps == 60);
+    CHECK(from_env.switches == "BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64");
+    CHECK(from_env.session_start_utc == "2026-12-17T12:00:00Z");
     const FrameLogSessionMetadata taken = TakePendingSessionMetadata();
     CHECK(taken.present);
     CHECK(taken.build_id == "cl-1234");
@@ -845,6 +864,8 @@ void TestSessionGateOffAndOn() {
     ResetPendingSessionMetadataForTests();
     PublishBootSessionMetadata(true, input);
     CHECK(TakePendingSessionMetadata().present);
+    // Leave the process environment and the store clean for the next test.
+    ResetPendingSessionMetadataForTests();
 }
 
 // A direct writer emits the header, then the session line, then frame 0, and
@@ -1024,6 +1045,102 @@ void TestSessionWriterOpenedBeforeMetadata() {
     CHECK(text.rfind("blackwall-frame-log v3\n", 0) == 0);
     CHECK(text.find("# blackwall-frame-log session") == std::string::npos);
     CHECK(text.find("frame=0 ") != std::string::npos);
+    std::remove(path.c_str());
+}
+
+// Cross-process transport: the parent publishes the boot metadata through the
+// production publish path (which encodes the session line into the internal
+// environment variable), then spawns a child that never sets or publishes any
+// metadata in its own module. Only the inherited environment carries the line;
+// the child closes frame 0 and frame 1 through the real present pacer, so the
+// writer must take the metadata from the variable, consume it and write the
+// header, then the session line, then frame 0.
+void TestSessionCrossProcessEnvironmentTransport() {
+    using blackwall::FrameLogSessionMetadata;
+    using blackwall::ParseFrameLogSessionMetadata;
+    using blackwall::ReadFrameLogFile;
+
+    const std::string path = TempPath("test_frame_log_session_env_transport.txt");
+    std::remove(path.c_str());
+    ResetPendingSessionMetadataForTests();
+
+    FrameLogSessionBootInput input;
+    input.build_id = "cl-1234";
+    input.adapter = "Gen 9 Adapter";
+    input.resolution.clear();
+    input.frame_cap = "60";
+    input.frame_log_switch = "1";
+    input.cache_affecting_switches = {"BLACKWALL_PIXEL_LANE=64",
+                                      "BLACKWALL_GPU_BACKEND=vulkan"};
+    input.session_start_utc = "2026-12-17T12:00:00Z";
+    PublishBootSessionMetadata(true, input);
+
+    const char* encoded = std::getenv(blackwall::kFrameLogSessionEnvName);
+    CHECK(encoded != nullptr);
+    FrameLogSessionMetadata published{};
+    CHECK(ParseFrameLogSessionMetadata(encoded != nullptr ? encoded : "", &published));
+    CHECK(published.present);
+    CHECK(published.build_id == "cl-1234");
+    CHECK(published.adapter == "Gen_9_Adapter");
+    CHECK(published.resolution == "unknown");
+    CHECK(published.target_fps == 60);
+    CHECK(published.switches ==
+          "BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64,BLACKWALL_GPU_BACKEND=vulkan");
+    CHECK(published.session_start_utc == "2026-12-17T12:00:00Z");
+
+    const int rc = RunTool(g_self_exe, {"--session-env-child", path});
+    // The child inherited a copy; the parent resets its own channels after the
+    // spawn so later tests start clean.
+    ResetPendingSessionMetadataForTests();
+    CHECK(rc == 0);
+
+    std::ifstream in(path, std::ios::binary);
+    const std::string text((std::istreambuf_iterator<char>(in)),
+                           std::istreambuf_iterator<char>());
+    const size_t header_end = text.find('\n');
+    CHECK(header_end != std::string::npos);
+    CHECK(text.rfind("blackwall-frame-log v3\n", 0) == 0);
+    const size_t session_end = text.find('\n', header_end + 1);
+    CHECK(session_end != std::string::npos);
+    const std::string session_line = text.substr(header_end + 1, session_end - header_end - 1);
+    FrameLogSessionMetadata parsed{};
+    CHECK(ParseFrameLogSessionMetadata(session_line, &parsed));
+    CHECK(parsed.present);
+    CHECK(parsed.schema_version == 1);
+    CHECK(parsed.build_id == "cl-1234");
+    CHECK(parsed.adapter == "Gen_9_Adapter");
+    CHECK(parsed.resolution == "unknown");
+    CHECK(parsed.target_fps == 60);
+    CHECK(parsed.switches ==
+          "BLACKWALL_FRAME_LOG=1,BLACKWALL_PIXEL_LANE=64,BLACKWALL_GPU_BACKEND=vulkan");
+    CHECK(parsed.session_start_utc == "2026-12-17T12:00:00Z");
+    // Frame 0 follows the session line, and the session line appears once.
+    const size_t frame0_pos = text.find("frame=0 ", session_end);
+    CHECK(frame0_pos != std::string::npos);
+    CHECK(frame0_pos > session_end);
+    CHECK(text.find("# blackwall-frame-log session", session_end + 1) == std::string::npos);
+
+    std::vector<FrameLogSample> samples;
+    FrameLogSessionMetadata out{};
+    std::string error;
+    CHECK(ReadFrameLogFile(path, &samples, &out, &error));
+    CHECK(error.empty());
+    CHECK(out.present);
+    CHECK(out.build_id == "cl-1234");
+    CHECK(!samples.empty() && samples[0].frame == 0);
+    std::remove(path.c_str());
+}
+
+// A malformed value in the internal session variable fails closed: the writer
+// opens no log at all (no header, no partial or made-up session line) and the
+// variable is consumed. The child process is fresh so the writer is not cached.
+void TestSessionMalformedEnvironmentFailsClosed() {
+    const std::string path = TempPath("test_frame_log_session_env_malformed.txt");
+    std::remove(path.c_str());
+    const int rc = RunTool(g_self_exe, {"--session-malformed-env-child", path});
+    CHECK(rc == 0);
+    std::ifstream in(path, std::ios::binary);
+    CHECK(!in.good());
     std::remove(path.c_str());
 }
 
@@ -2128,6 +2245,66 @@ int main(int argc, char** argv) {
         if (blackwall::FrameLogWriter::FromEnvironment() == nullptr) return 1;
         return 0;
     }
+    if (argc >= 3 && std::strcmp(argv[1], "--session-env-child") == 0) {
+        // Fresh process that never publishes or sets the session metadata in
+        // its own module: the only copy of the line is the internal environment
+        // variable the parent's production publish wrote, which this child
+        // inherited. Closing frame 0 and frame 1 through the real present pacer
+        // asks the writer for the log, which must take the metadata from the
+        // variable, write the line before frame 0 and consume the variable.
+        if (!SetEnv("BLACKWALL_FRAME_LOG", "1")) return 1;
+        if (!SetEnv("BLACKWALL_FRAME_LOG_PATH", argv[2])) return 1;
+        const char* inherited = std::getenv(blackwall::kFrameLogSessionEnvName);
+        if (inherited == nullptr || inherited[0] == '\0') return 3;
+        // The module-local store is empty in this process.
+        if (blackwall::TakePendingSessionMetadata().present) return 4;
+        using blackwall::gpu::PacingConfig;
+        using blackwall::gpu::PacingMode;
+        using blackwall::gpu::PresentPacer;
+        int64_t now_us = 0;
+        PresentPacer pacer;
+        pacer.SetClock([&now_us] { return now_us; });
+        pacer.SetTimerWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        pacer.SetSpinWait([&now_us](int64_t deadline_us) {
+            if (deadline_us > now_us) now_us = deadline_us;
+        });
+        PacingConfig config{};
+        config.interval_us = 16667;
+        config.mode = PacingMode::Even;
+        pacer.Configure(config);
+        pacer.BeginFrame();
+        now_us += 500;
+        pacer.EndFrame(true);
+        pacer.BeginFrame();
+        now_us += 500;
+        pacer.EndFrame(true);
+        if (blackwall::FrameLogWriter::FromEnvironment() == nullptr) return 2;
+        // The writer consumed the environment copy.
+        const char* left = std::getenv(blackwall::kFrameLogSessionEnvName);
+        if (left != nullptr && left[0] != '\0') return 5;
+        return 0;
+    }
+    if (argc >= 3 && std::strcmp(argv[1], "--session-malformed-env-child") == 0) {
+        // Fresh process with a malformed session value in the internal
+        // environment variable: the writer must fail closed, open no log and
+        // consume the variable.
+        if (!SetEnv("BLACKWALL_FRAME_LOG", "1")) return 1;
+        if (!SetEnv("BLACKWALL_FRAME_LOG_PATH", argv[2])) return 1;
+        if (!SetEnv(blackwall::kFrameLogSessionEnvName,
+                    "# blackwall-frame-log session schema=1 build_id=cl-1234 unknown_key=1")) {
+            return 1;
+        }
+        if (blackwall::FrameLogWriter::FromEnvironment() != nullptr) return 2;
+        const char* left = std::getenv(blackwall::kFrameLogSessionEnvName);
+        if (left != nullptr && left[0] != '\0') return 3;
+        if (std::FILE* file = std::fopen(argv[2], "rb")) {
+            std::fclose(file);
+            return 4;
+        }
+        return 0;
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--session-e2e-child") == 0) {
         // Fresh process: the boot path publishes the session metadata first,
         // then closing frame 0 and frame 1 through the present pacer asks the
@@ -2260,6 +2437,8 @@ int main(int argc, char** argv) {
     TestSessionMalformedMetadataRefused();
     TestSessionEndToEndThroughPacer();
     TestSessionWriterOpenedBeforeMetadata();
+    TestSessionCrossProcessEnvironmentTransport();
+    TestSessionMalformedEnvironmentFailsClosed();
     TestCompareExits3OnMismatch();
     TestGpuUsRecordAndSummary();
     TestFrameGpuTimestampPair();

@@ -355,6 +355,7 @@ const ExpectedType kExpectedTypes[] = {
     {"BLACKWALL_FRAME_LOG", "bool"},
     {"BLACKWALL_FRAME_LOG_GPU_US", "bool"},
     {"BLACKWALL_FRAME_LOG_PATH", "path"},
+    {"BLACKWALL_FRAME_LOG_SESSION", "string"},
     {"BLACKWALL_FRAME_STALL_GRACE_MS", "uint"},
     {"BLACKWALL_FRAME_STALL_MS", "uint"},
     {"BLACKWALL_FRAME_STALL_REPORT", "path"},

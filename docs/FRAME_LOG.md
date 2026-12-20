@@ -17,16 +17,19 @@ no title.
 
 ## Switches
 
-Both switches live in the runner switch table in
-[`ENV_SWITCHES.md`](ENV_SWITCHES.md). The environment is read only in
-`src/runtime/frame_log.cpp`; `src/gpu/present_pacing.cpp` asks that module for
-the cached writer (`FrameLogWriter::FromEnvironment()`).
+These switches live in the runner switch table in
+[`ENV_SWITCHES.md`](ENV_SWITCHES.md). The log switches and the internal session
+transport variable are read in `src/runtime/frame_log.cpp` (the transport
+variable is published by `src/runtime/frame_log_session.cpp`);
+`src/gpu/present_pacing.cpp` asks that module for the cached writer
+(`FrameLogWriter::FromEnvironment()`).
 
 | Name | Default | Effect |
 | :--- | :--- | :--- |
 | `BLACKWALL_FRAME_LOG` | off | Exact `1` arms the per-frame log. Absent, empty or any other value leaves it off and no file is opened. Read once per process. |
 | `BLACKWALL_FRAME_LOG_PATH` | unset (off) | File the log is written to when `BLACKWALL_FRAME_LOG=1`. An empty or unset path leaves the log off even with the switch on. |
 | `BLACKWALL_FRAME_LOG_GPU_US` | off | Exact `1` arms the bounded per-frame GPU timestamp query pair that feeds the optional `gpu_us` field (schema v3, issue #757). Absent, empty or any other value leaves the present path reading no GPU tick and writing no `gpu_us`. Read once per process. A record still needs `BLACKWALL_FRAME_LOG=1` to be written. Classified runtime-only: it changes no warm-cache identity or cached bytes. |
+| `BLACKWALL_FRAME_LOG_SESSION` | unset (off) | Internal runner channel for the session metadata line (issue #649), never set by a user: when `--frame-log-session` is on, the runner publishes the sanitized session line it built at boot here before the guest runs and before a child process is spawned; `FrameLogWriter::FromEnvironment` reads and consumes it once, opens no log on a malformed value, and falls back to the in-module one-time store when it is absent or empty. Read once per process. |
 
 Both log switches (and the GPU capture switch) are class B changes: with them
 off, `PresentPacer::EndFrame` writes nothing, no timestamp tick is read and the
@@ -218,9 +221,26 @@ safe mode and boot mode have published their switches and before the guest can
 close frame 0: `build_id` is the sanitized version banner, `adapter` comes from
 the device probe, `target_fps` and `switches` are read from the published
 environment (`BLACKWALL_FCAP`, `BLACKWALL_FRAME_LOG` and the cache-affecting
-warm-manifest entries), and `session_start_utc` is the system clock. With the
-switch off no probe runs, no metadata is handed in and the log is byte-identical
-to one written without it.
+warm-manifest entries), and `session_start_utc` is the system clock.
+
+**Transport to the writer.** The write itself runs inside the present pacer of
+the `d3d12_xs` shim module (a second copy of the library, with its own copy of
+the one-time store) and, in a child-process boot, in the child process. The
+built metadata therefore travels over the environment both already share: the
+runner encodes it as the exact session line in the internal variable
+`BLACKWALL_FRAME_LOG_SESSION` (as well as keeping it in the in-module store),
+set before an in-process guest reaches its first present and before the child
+`CreateProcessA` spawn, which inherits the runner environment. The
+`BootModeEnvironmentGuard` snapshots and restores the variable like the other
+runner switches, so a later boot in the same process never inherits an earlier
+session line. `FrameLogWriter::FromEnvironment` reads the variable when it opens
+the log, consumes it, and writes the header, then the session line, then frame
+0. A malformed value fails closed: the writer prints one named line to stderr
+and opens no log, so no header, no partial line and no made-up values are
+written. With the variable absent or empty the writer falls back to the
+in-module one-time store (tests and same-module callers). With the switch off
+no probe runs, nothing is published and the log is byte-identical to one
+written without it.
 
 The session line is one comment line whose tokens are `key=value` pairs split
 on single spaces. Values use a no-space charset: a value may not contain a
