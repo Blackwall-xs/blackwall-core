@@ -40,6 +40,8 @@
   "memory": {
     "measured": true,
     "peak_commit_bytes": 3435973836,
-    "budget_bytes": 8589934592
+    "budget_bytes": 8589934592,
+    "band": "10to16gib",
+    "budget_status": "pass"
   }
 }

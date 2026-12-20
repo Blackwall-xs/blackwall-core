@@ -6,10 +6,12 @@
 Standard library only: unittest + tempfile. No tracked files are mutated.
 """
 
+import fnmatch
 import json
 import os
 import pathlib
 import platform
+import posixpath
 import re
 import shutil
 import subprocess
@@ -21,6 +23,7 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOLS_DIR = os.path.join(REPO_ROOT, "tools")
 sys.path.insert(0, TOOLS_DIR)
 
+import check_ctest_skips  # noqa: E402
 import check_gates  # noqa: E402
 import generate_status  # noqa: E402
 import preflight_doctor  # noqa: E402
@@ -394,6 +397,359 @@ class TestSkipContract(unittest.TestCase):
         self.assertIn(
             'set_tests_properties(test_skip_contract PROPERTIES LABELS "win32;cpu")', text
         )
+
+
+class TestCtestSkipBudget(unittest.TestCase):
+    """Issue #858: the Windows CTest skip budget and duration evidence."""
+
+    MATCHING = (
+        (
+            "test_bcpack_gpu",
+            "[blackwall-skip] test=test_bcpack_gpu reason=software adapter (WARP): "
+            "BC decode and untile parity need a real hardware adapter",
+            4.0,
+        ),
+        (
+            "test_d3d12_pipeline_library",
+            "[blackwall-skip] test=test_d3d12_pipeline_library reason=the lifted COM "
+            "state creation needs a 32-lane wave this device does not answer",
+            8.0,
+        ),
+        (
+            "test_rdna2_gpu_conformance",
+            "[blackwall-skip-summary] test=test_rdna2_gpu_conformance ran=0 skipped=22\n"
+            "[blackwall-skip] test=test_rdna2_gpu_conformance reason=no adapter ran a "
+            "live dispatch: the lift half is all this host could conformance-check",
+            5.0,
+        ),
+        ("test_pass", "[test_pass] ok", 0.5),
+    )
+
+    @staticmethod
+    def _log(blocks):
+        lines = ["Start testing: today", "-" * 58]
+        total = len(blocks)
+        for index, (name, output, seconds) in enumerate(blocks, start=1):
+            lines += [
+                "%d/%d Testing: %s" % (index, total, name),
+                "%d/%d Test: %s" % (index, total, name),
+                "Output:",
+                "-" * 58,
+                output,
+                "<end of output>",
+                "Test time = %6.2f sec" % seconds,
+                "-" * 58,
+                "Test Passed.",
+                '"%s" time elapsed: 00:00:%02d' % (name, int(seconds)),
+                "-" * 58,
+            ]
+        return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _workflow_block(job_name):
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+        start = lines.index("  " + job_name + ":")
+        end = next(
+            (index for index in range(start + 1, len(lines))
+             if re.match(r"^  [a-z0-9-]+:$", lines[index])),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    def test_matching_skip_set_passes_and_writes_report(self):
+        report, summary = check_ctest_skips.check(
+            [("ctest.log", self._log(self.MATCHING))]
+        )
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(report["failures"], [])
+        self.assertEqual(
+            [entry["test"] for entry in report["skips"]],
+            ["test_bcpack_gpu", "test_d3d12_pipeline_library",
+             "test_rdna2_gpu_conformance"],
+        )
+        self.assertEqual(len(report["summaries"]), 1)
+        self.assertEqual(summary["count"], 4)
+        self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
+        with tempfile.TemporaryDirectory() as directory:
+            log = make_file(directory, "ctest.log", self._log(self.MATCHING))
+            report_path = os.path.join(directory, "skip-report.json")
+            result = subprocess.run(
+                [sys.executable, os.path.join(TOOLS_DIR, "check_ctest_skips.py"),
+                 "--log", log, "--report", report_path],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("ctest skips: PASS", result.stdout)
+            with open(report_path, "r", encoding="utf-8") as handle:
+                written = json.load(handle)
+        self.assertEqual(written["verdict"], "pass")
+        self.assertEqual(len(written["skips"]), 3)
+
+    def test_unexpected_skip_fails_with_test_name_and_reason(self):
+        blocks = self.MATCHING + (
+            ("test_new_skip",
+             "[blackwall-skip] test=test_new_skip reason=no adapter arrived", 1.0),
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            report["unexpected"],
+            [{"test": "test_new_skip", "reason": "no adapter arrived"}],
+        )
+        failure = [f for f in report["failures"] if "unexpected skip" in f][0]
+        self.assertIn("test_new_skip", failure)
+        self.assertIn("no adapter arrived", failure)
+
+    def test_removed_known_skip_fails(self):
+        blocks = tuple(
+            block for block in self.MATCHING
+            if block[0] != "test_d3d12_pipeline_library"
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            [entry["test"] for entry in report["missing"]],
+            ["test_d3d12_pipeline_library"],
+        )
+        self.assertTrue(
+            any("missing known skip: test_d3d12_pipeline_library" in f
+                for f in report["failures"])
+        )
+
+    def test_malformed_or_empty_log_fails_rather_than_passing(self):
+        for name, text, fragment in (
+            ("empty.log", "", "log is empty"),
+            ("blank.log", " \n\t\n", "log is empty"),
+            ("garbage.log", "not a ctest log\n", "malformed CTest log"),
+            ("missing.log", None, "log file missing or unreadable"),
+            ("bad_marker.log",
+             self._log((("test_pass", "[blackwall-skip] test=test_pass", 1.0),)),
+             "malformed skip marker"),
+            ("bad_summary.log",
+             self._log((("test_pass",
+                         "[blackwall-skip-summary] test=test_pass ran=x skipped=1",
+                         1.0),)),
+             "malformed skip summary"),
+        ):
+            with self.subTest(name=name):
+                report, _ = check_ctest_skips.check([(name, text)])
+                self.assertEqual(report["verdict"], "fail")
+                self.assertTrue(
+                    any(fragment in f for f in report["failures"]),
+                    report["failures"],
+                )
+
+    def test_changed_skip_reason_fails_and_partial_allows_missing_expected(self):
+        blocks = (
+            ("test_bcpack_gpu",
+             "[blackwall-skip] test=test_bcpack_gpu reason=no D3D12 device for the "
+             "compute decoders", 4.0),
+            self.MATCHING[1],
+        )
+        report, _ = check_ctest_skips.check([("ctest.log", self._log(blocks))])
+        self.assertEqual(report["verdict"], "fail")
+        self.assertEqual(
+            [entry["test"] for entry in report["reason_mismatches"]],
+            ["test_bcpack_gpu"],
+        )
+        cpu_only = (("test_pass", "[test_pass] ok", 0.5),)
+        partial, _ = check_ctest_skips.check(
+            [("cpu.log", self._log(cpu_only))], partial=True
+        )
+        self.assertEqual(partial["verdict"], "pass")
+        self.assertEqual(len(partial["missing"]), 3)
+        unexpected = cpu_only + (
+            ("test_extra",
+             "[blackwall-skip] test=test_extra reason=unexpected on cpu", 1.0),
+        )
+        failed, _ = check_ctest_skips.check(
+            [("cpu.log", self._log(unexpected))], partial=True
+        )
+        self.assertEqual(failed["verdict"], "fail")
+
+    def test_duration_summary_prints_slowest_and_flags_factor(self):
+        baseline = {"test_pass": 0.5, "test_d3d12_pipeline_library": 1.0}
+        report, summary = check_ctest_skips.check(
+            [("ctest.log", self._log(self.MATCHING))],
+            baseline=baseline, baseline_name="baseline.json",
+            factor=3.0, floor=5.0,
+        )
+        self.assertEqual(report["verdict"], "pass")
+        self.assertEqual(summary["slowest"][0]["test"], "test_d3d12_pipeline_library")
+        self.assertEqual(
+            [(entry["test"], entry["ratio"]) for entry in summary["regressions"]],
+            [("test_d3d12_pipeline_library", 8.0)],
+        )
+        text = check_ctest_skips.format_report(report, summary)
+        self.assertIn("duration flag: test_d3d12_pipeline_library", text)
+        self.assertIn("slowest", text)
+
+    @staticmethod
+    def _logical_commands(script):
+        commands = []
+        current = []
+        for raw in script.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.endswith("\\"):
+                current.append(line[:-1].strip())
+            else:
+                current.append(line)
+                commands.append(" ".join(current))
+                current = []
+        if current:
+            commands.append(" ".join(current))
+        return commands
+
+    @classmethod
+    def _upload_paths(cls, block):
+        lines = block.splitlines()
+        name_index = next(
+            (index for index, line in enumerate(lines)
+             if line.strip() == "name: windows-ctest-evidence"),
+            None,
+        )
+        if name_index is None:
+            return []
+        path_indent = None
+        paths = []
+        for line in lines[name_index + 1:]:
+            stripped = line.strip()
+            indent = len(line) - len(line.lstrip(" "))
+            if path_indent is None:
+                if stripped == "path: |":
+                    path_indent = indent
+                continue
+            if not stripped:
+                continue
+            if indent <= path_indent:
+                break
+            paths.append(stripped)
+        return paths
+
+    @classmethod
+    def _produced_evidence_paths(cls, block):
+        commands = cls._logical_commands(block)
+        copies = {}
+        for command in commands:
+            match = re.search(
+                r"(?:^|\s)cp\s+(\"[^\"]+\"|'[^']+'|\S+)\s+"
+                r"(\"[^\"]+\"|'[^']+'|\S+)",
+                command,
+            )
+            if match:
+                copies[match.group(1).strip("\"'")] = match.group(2).strip("\"'")
+        produced = []
+        for command in commands:
+            if not re.search(r"(?:^|[\s;&|])ctest\s", command):
+                continue
+            target_match = re.search(
+                r"--output-junit\s+(\"[^\"]+\"|'[^']+'|\S+)", command
+            )
+            if not target_match:
+                continue
+            target = target_match.group(1).strip("\"'")
+            testdir_match = re.search(
+                r"--test-dir\s+(\"[^\"]+\"|'[^']+'|\S+)", command
+            )
+            testdir = testdir_match.group(1).strip("\"'") if testdir_match else "."
+            if (target.startswith("/") or re.match(r"^[A-Za-z]:", target)
+                    or target.startswith("$")):
+                resolved = target
+            else:
+                resolved = posixpath.normpath(posixpath.join(testdir, target))
+            produced.append(copies.get(resolved, resolved))
+        return produced
+
+    def test_workflow_junit_evidence_resolves_to_uploaded_paths(self):
+        block = self._workflow_block("build-and-test")
+        uploads = self._upload_paths(block)
+        produced = [path for path in self._produced_evidence_paths(block)
+                    if path.endswith(".xml")]
+        self.assertIn("ctest-cpu.xml", produced)
+        self.assertIn("ctest-gpu.xml", produced)
+        self.assertIn("ctest-cpu-repeat-${run}.xml", produced)
+        for path in produced:
+            self.assertTrue(
+                any(fnmatch.fnmatchcase(path, glob) for glob in uploads),
+                "produced JUnit XML %r is not matched by the upload paths %r"
+                % (path, uploads),
+            )
+
+    def test_workflow_check_flags_junit_left_under_build(self):
+        # The pre-fix layout: a relative --output-junit resolves into build/
+        # and the uploader only looks at the workspace root. The resolver must
+        # report the mismatch instead of letting a substring check pass.
+        broken = (
+            "      - name: Run CTest\n"
+            "        run: |\n"
+            "          ctest --test-dir build -L cpu --output-on-failure "
+            "--output-junit ctest-cpu.xml\n"
+            "      - name: Keep the CTest evidence\n"
+            "        with:\n"
+            "          name: windows-ctest-evidence\n"
+            "          path: |\n"
+            "            ctest-cpu.xml\n"
+        )
+        uploads = self._upload_paths(broken)
+        produced = self._produced_evidence_paths(broken)
+        self.assertEqual(produced, ["build/ctest-cpu.xml"])
+        self.assertFalse(
+            any(fnmatch.fnmatchcase(path, glob)
+                for path in produced for glob in uploads)
+        )
+
+    def test_live_tree_registers_the_expected_skips_and_ci_keeps_evidence(self):
+        with open(os.path.join(REPO_ROOT, "CMakeLists.txt"), "r",
+                  encoding="utf-8") as handle:
+            cmake = handle.read()
+        match = re.search(
+            r"set_tests_properties\(([^)]*?)PROPERTIES\s+SKIP_RETURN_CODE\s+77\s*\)",
+            cmake, re.DOTALL,
+        )
+        self.assertIsNotNone(match)
+        registered = match.group(1).split()
+        for name in check_ctest_skips.EXPECTED_SKIPS:
+            self.assertIn(name, registered)
+        block = self._workflow_block("build-and-test")
+        for needle in (
+            "--output-junit ctest-cpu.xml",
+            "--output-junit ctest-gpu.xml",
+            "--report ctest-skip-report.json",
+            "--durations ctest-durations.json",
+            "name: windows-ctest-evidence",
+            "if: always()",
+            "ctest-cpu.xml",
+            "ctest-gpu.xml",
+            "ctest-skip-report.json",
+            "ctest-durations.json",
+            "inputs.ctest_repeat_sweep",
+            "--partial",
+            "ctest-durations.json",
+        ):
+            self.assertIn(needle, block)
+        with open(os.path.join(REPO_ROOT, ".github", "workflows", "ci.yml"),
+                  "r", encoding="utf-8") as handle:
+            workflow = handle.read()
+        self.assertIn("ctest_repeat_sweep:", workflow)
+        self.assertIn("default: false", workflow)
+        with open(os.path.join(REPO_ROOT, "docs", "TESTING.md"), "r",
+                  encoding="utf-8") as handle:
+            testing = handle.read()
+        for needle in (
+            "tools/check_ctest_skips.py",
+            "test_bcpack_gpu",
+            "test_d3d12_pipeline_library",
+            "windows-ctest-evidence",
+            "ctest_repeat_sweep",
+            "software adapter (WARP)",
+            "32-lane wave",
+            "no adapter ran a live dispatch",
+        ):
+            self.assertIn(needle, testing)
 
 
 class TestGateG4RegisteredTargets(unittest.TestCase):
@@ -1744,8 +2100,6 @@ class TestConformanceFindingsBaseline(unittest.TestCase):
                 "cfg_divergence",
                 "driver_nan_compare",
                 "driver_signed_zero",
-                "global_atomic",
-                "lds_atomics",
                 "trig_preop_f64",
                 "wave_reduce_u32",
             ],

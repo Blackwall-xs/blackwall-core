@@ -174,6 +174,7 @@ add_library(blackwall_core STATIC
     src/gpu/commit_headroom.cpp
     src/gpu/mip_dedup.cpp
     src/gpu/mip_residency_guard.cpp
+    src/gpu/residency_policy.cpp
     src/gpu/placed_shadow_slab_allocator.cpp
     src/gpu/texture_stream_pressure.cpp
     src/gpu/texture_pressure_wiring.cpp
@@ -1241,6 +1242,13 @@ blackwall_enable_warnings(test_placed_shadow_slab_allocator)
 blackwall_add_test(test_mip_residency_guard tests/test_mip_residency_guard.cpp)
 set_tests_properties(test_mip_residency_guard PROPERTIES LABELS "win32;cpu")
 blackwall_enable_warnings(test_mip_residency_guard)
+# Issue #578: the card-memory residency priority policy (class mapping, recorded
+# requested and applied priority, invalid input and the budget pressure decision
+# that protects the frame working set). Device-free and portable, so cpu lane.
+blackwall_add_test(test_i578_residency_policy tests/test_i578_residency_policy.cpp)
+set_tests_properties(test_i578_residency_policy PROPERTIES LABELS "win32;cpu")
+blackwall_enable_warnings(test_i578_residency_policy)
+blackwall_enable_warnings_for_source(src/gpu/residency_policy.cpp)
 # Issue #685: the streamed buffer range pool over abstract slab handles, with
 # first-fit coalescing, fence-deferred retirement and fail-closed allocation.
 # Device-free and deterministic, so it runs in the cpu lane.
@@ -2187,6 +2195,14 @@ set_tests_properties(test_conformance_triage PROPERTIES LABELS "win32;cpu")
 blackwall_add_test(test_conformance_shapes tests/test_conformance_shapes.cpp)
 blackwall_enable_warnings(test_conformance_shapes)
 set_tests_properties(test_conformance_shapes PROPERTIES LABELS "win32;cpu")
+# Issue #572: device-free test for the two atomics conformance reference rules
+# and the single global UAV binding both lowered kernels carry. It pins the
+# rules to hand-computed answers, lifts both programs, checks one binding each,
+# and validates both containers when dxil.dll is present; it passes without
+# dxil.dll and without any adapter.
+blackwall_add_test(test_rdna2_atomics_ref tests/test_rdna2_atomics_ref.cpp)
+blackwall_enable_warnings(test_rdna2_atomics_ref)
+set_tests_properties(test_rdna2_atomics_ref PROPERTIES LABELS "win32;cpu")
 
 # #346: the software RDNA2 compute reference oracle. The clean-room step
 # executor lives in tests/rdna2_soft_oracle.cpp; this target checks its answers
@@ -2364,6 +2380,8 @@ file(WRITE "${CMAKE_BINARY_DIR}/warmup-book/pipeline-book.jsonl"
 "{\"v\":1,\"key\":\"0000000000000001\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
 "
 "{\"v\":1,\"key\":\"0000000000000002\",\"kind\":\"graphics\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":28,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\"}
+"
+"{\"v\":1,\"key\":\"0000000000000003\",\"kind\":\"compute\",\"vs\":\"0\",\"ps\":\"0\",\"rs\":\"0\",\"bytes\":64,\"rtv\":0,\"samples\":1,\"vs_blob\":\"\",\"ps_blob\":\"\",\"cs\":\"0\",\"cs_blob\":\"\"}
 "
 )
 add_test(
