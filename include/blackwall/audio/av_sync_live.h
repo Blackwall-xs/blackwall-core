@@ -115,6 +115,12 @@ private:
     int64_t last_checkpoint_us_ = 0;
 };
 
+// Issue #625: the audio buffer health the diagnostic HUD shows, 0-100 percent,
+// read from the shared live sync page: the share of the queue budget the null
+// output's queue holds at this moment. Zero when no audio pass has been
+// recorded yet, so a HUD line is never printed for a value nobody measured.
+float LiveAudioBufferHealthPercent();
+
 // One 10 ms pass of the null output engine expressed for the live feed. The
 // output engine calls it once per pass; a test drives the same function with
 // a fake callback to replay the null-output timeline deterministically.

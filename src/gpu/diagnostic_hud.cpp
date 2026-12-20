@@ -117,6 +117,9 @@ std::vector<std::string> DiagnosticHud::FormatLines(const HudStats& stats) {
             "SHADERS %u FALLBACKS %u FAILED %u", stats.shader_translations, stats.shader_fallbacks,
             stats.pipeline_failures));
     }
+    if (stats.unsupported_opcodes != 0) {
+        lines.push_back(Format("UNSUPPORTED OPCODES %u", stats.unsupported_opcodes));
+    }
     if (stats.vram_used_bytes != 0 || stats.vram_budget_bytes != 0) {
         // Whole megabytes, rounded: a frame line does not need byte precision,
         // and the budget may be above 4 GiB.
@@ -134,6 +137,9 @@ std::vector<std::string> DiagnosticHud::FormatLines(const HudStats& stats) {
         const uint32_t percent =
             static_cast<uint32_t>(static_cast<uint64_t>(done) * 100u / stats.pso_warmup_total);
         lines.push_back(Format("PSO %u/%u %u%%", done, stats.pso_warmup_total, percent));
+    }
+    if (stats.pso_created != 0) {
+        lines.push_back(Format("PSO CREATED %u", stats.pso_created));
     }
     if (stats.pso_refusals != 0 || stats.pso_fallbacks != 0) {
         lines.push_back(Format("PSO REFUSED %u FALLBACKS %u", stats.pso_refusals,
