@@ -189,9 +189,12 @@ bool ResolveModeFlag(const std::optional<bool>& explicit_value, bool default_val
     return default_value;
 }
 
-// Issue #750: the console-parity class B profile keys, in the runner table
-// order of docs/ENV_SWITCHES.md. One table feeds the parser, the publisher and
-// the public key list, so the three cannot drift apart.
+// Issues #750 and #940: the class B profile keys, in the runner table order
+// of docs/ENV_SWITCHES.md. One table feeds the parser, the publisher and the
+// public key list, so the three cannot drift apart. The drift test in
+// tests/test_title_profile.cpp enumerates the boolean exact-1 switches from
+// the switch table and the settings catalog and fails when one of them has
+// neither a binding in this table nor an explicit exemption.
 struct ClassBProfileBinding {
     const char* profile_key;
     const char* env_switch;
@@ -199,18 +202,31 @@ struct ClassBProfileBinding {
 };
 
 constexpr ClassBProfileBinding kClassBProfileBindings[] = {
+    {"capture_frames", "BLACKWALL_CAPTURE_FRAMES", &TitleProfile::capture_frames},
     {"d3d12x_extended_slots", "BLACKWALL_D3D12X_EXTENDED_SLOTS", &TitleProfile::d3d12x_extended_slots},
     {"d3d12x_format_parity", "BLACKWALL_D3D12X_FORMAT_PARITY", &TitleProfile::d3d12x_format_parity},
     {"d3d12x_translate", "BLACKWALL_D3D12X_TRANSLATE", &TitleProfile::d3d12x_translate},
+    {"deferred_cmd_lists", "BLACKWALL_DEFERRED_CMD_LISTS", &TitleProfile::deferred_cmd_lists},
+    {"deferred_release_queue", "BLACKWALL_DEFERRED_RELEASE_QUEUE", &TitleProfile::deferred_release_queue},
     {"descriptor_mirror", "BLACKWALL_DESCRIPTOR_MIRROR", &TitleProfile::descriptor_mirror},
+    {"frame_log_gpu_us", "BLACKWALL_FRAME_LOG_GPU_US", &TitleProfile::frame_log_gpu_us},
     {"gpu_state_shadow", "BLACKWALL_GPU_STATE_SHADOW", &TitleProfile::gpu_state_shadow},
+    {"hud", "BLACKWALL_HUD", &TitleProfile::hud},
+    {"input_device_slots", "BLACKWALL_INPUT_DEVICE_SLOTS", &TitleProfile::input_device_slots},
+    {"mip_residency_guard", "BLACKWALL_MIP_RESIDENCY_GUARD", &TitleProfile::mip_residency_guard},
+    {"net_host_sockets", "BLACKWALL_NET_HOST_SOCKETS", &TitleProfile::net_host_sockets},
+    {"pipeline_faulted_list", "BLACKWALL_PIPELINE_FAULTED_LIST", &TitleProfile::pipeline_faulted_list},
     {"pso_evict", "BLACKWALL_PSO_EVICT", &TitleProfile::pso_evict},
+    {"residency_priority_policy", "BLACKWALL_RESIDENCY_PRIORITY_POLICY", &TitleProfile::residency_priority_policy},
     {"shader_heap_ceiling", "BLACKWALL_SHADER_HEAP_CEILING", &TitleProfile::shader_heap_ceiling},
     {"spill_arena", "BLACKWALL_SPILL_ARENA", &TitleProfile::spill_arena},
     {"split_submissions", "BLACKWALL_SPLIT_SUBMISSIONS", &TitleProfile::split_submissions},
     {"thread_placement", "BLACKWALL_THREAD_PLACEMENT", &TitleProfile::thread_placement},
+    {"trim_spare_heap", "BLACKWALL_TRIM_SPARE_HEAP", &TitleProfile::trim_spare_heap},
     {"vram_slabs", "BLACKWALL_VRAM_SLABS", &TitleProfile::vram_slabs},
+    {"xmem_filebacked", "BLACKWALL_XMEM_FILEBACKED", &TitleProfile::xmem_filebacked},
     {"xmem_open_heap", "BLACKWALL_XMEM_OPEN_HEAP", &TitleProfile::xmem_open_heap},
+    {"xmem_veh_watch", "BLACKWALL_XMEM_VEH_WATCH", &TitleProfile::xmem_veh_watch},
 };
 
 // Applies one key of the version 1 schema. An unknown key is refused by name;

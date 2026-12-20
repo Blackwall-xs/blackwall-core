@@ -254,7 +254,7 @@ its first `key=value` line, rather than in a JSON `schema` member.
 | `blackwall.warm-cache-hotset-coverage/1` | `prepare-shaders --coverage-json <path>` with a hot set, `FormatHotsetCoverageJson` | [`WARM_CACHE.md`](WARM_CACHE.md) | `schema` first, then `drawn_states`, `covered_drawn_states`, `uncovered_drawn_states`, `absent_drawn_states`, `corrupt_drawn_states`, `missing_drawn_states`, `key_mismatch_drawn_states`, `coverage_pct`, `uncovered_hashes`. |
 | `blackwall.memory_hotspots/1` | `--diag-mcp` `memory_hotspots` tool, `MemoryHotspotsJson` | [`include/blackwall/core/memory_hotspots.h`](../include/blackwall/core/memory_hotspots.h) | `schema` first, then `elapsed_ms`, `dirty_pages_total`, `dirty_takes_total`, `dirty_regions_tracked`, `dirty_regions_dropped`, `top_dirty_regions`, `copy`, `stalls`. |
 | `blackwall.run-report.v1` | `blackwall boot --run-report <path>`, `WriteRunReportJson` | [`ARCHITECTURE.md`](ARCHITECTURE.md), [`include/blackwall/loader/import_router.h`](../include/blackwall/loader/import_router.h) | `schema` first, then `import_routing`, `stub_calls`, `stub_hits_total`. |
-| `blackwall.title-profile/1` | user-supplied `profiles/<title_id>.json`, read by `LoadTitleProfile` (no emitter; valid example `tests/fixtures/title-profile/valid-v1.json`) | [`SCHEMAS.md`](SCHEMAS.md) section 10, [`include/blackwall/runtime/title_profile.h`](../include/blackwall/runtime/title_profile.h) | `version` first, then `prefer_warp`, `gpu_backend`, `shader_override_dir`, `skip_bink`, `frame_rate`, `hdr10`, `present_vsync`, `in_process`, `import_routing`, `tls_slot0_redirect`, `headless`, `guest_cpu_topology`, `package_drive`, `require_drive`, `safe_mode`, `d3d12x_extended_slots`, `d3d12x_format_parity`, `d3d12x_translate`, `descriptor_mirror`, `gpu_state_shadow`, `pso_evict`, `shader_heap_ceiling`, `spill_arena`, `split_submissions`, `thread_placement`, `vram_slabs`, `xmem_open_heap`; every key is optional. |
+| `blackwall.title-profile/1` | user-supplied `profiles/<title_id>.json`, read by `LoadTitleProfile` (no emitter; valid example `tests/fixtures/title-profile/valid-v1.json`) | [`SCHEMAS.md`](SCHEMAS.md) section 10, [`include/blackwall/runtime/title_profile.h`](../include/blackwall/runtime/title_profile.h) | `version` first, then `prefer_warp`, `gpu_backend`, `shader_override_dir`, `skip_bink`, `frame_rate`, `hdr10`, `present_vsync`, `in_process`, `import_routing`, `tls_slot0_redirect`, `headless`, `guest_cpu_topology`, `package_drive`, `require_drive`, `safe_mode`, `capture_frames`, `d3d12x_extended_slots`, `d3d12x_format_parity`, `d3d12x_translate`, `deferred_cmd_lists`, `deferred_release_queue`, `descriptor_mirror`, `frame_log_gpu_us`, `gpu_state_shadow`, `hud`, `input_device_slots`, `mip_residency_guard`, `net_host_sockets`, `pipeline_faulted_list`, `pso_evict`, `residency_priority_policy`, `shader_heap_ceiling`, `spill_arena`, `split_submissions`, `thread_placement`, `trim_spare_heap`, `vram_slabs`, `xmem_filebacked`, `xmem_open_heap`, `xmem_veh_watch`; every key is optional. |
 | `blackwall.conformance-findings/1` | `tests/test_rdna2_gpu_conformance.cpp`, `FindingsSummaryJson` | [`SCHEMAS.md`](SCHEMAS.md) section 11, [`include/blackwall/gpu/conformance_findings.h`](../include/blackwall/gpu/conformance_findings.h), `ParseFindingsSummary` | `schema` first, then `adapters`. |
 | `blackwall.ctest-skip-report/1` | `tools/check_ctest_skips.py --report <path>`, `check` | [`TESTING.md`](TESTING.md) section "The CTest skip budget and evidence (issue #858)" | `schema` first, then `logs`, `expected`, `blocks`, `skip_parts`, `skips`, `summaries`, `unexpected`, `missing`, `reason_mismatches`, `failures`, `verdict`. |
 | `blackwall.ctest-duration-summary/1` | `tools/check_ctest_skips.py --durations <path>`, `build_duration_summary` | [`TESTING.md`](TESTING.md) section "The CTest skip budget and evidence (issue #858)" | `schema` first, then `factor`, `floor_seconds`, `count`, `tests`, `slowest`, `baseline`, `regressions`. |
@@ -566,22 +566,40 @@ The version 1 key list, in parser declared order:
 | `package_drive` | string | `G` | The preferred package drive letter: one letter A to Z, optionally followed by a colon, in either case; publishes `BLACKWALL_PACKAGE_DRIVE`. |
 | `require_drive` | boolean | off | Refuses to boot with a named failure when the preferred drive letter cannot be mapped (the `--require-drive` flag sets the same value). |
 | `safe_mode` | boolean | off | The safe-mode key; publishes `BLACKWALL_SAFE_MODE` and turns off the documented safe-mode set. |
+| `capture_frames` | boolean | off | Count switch `BLACKWALL_CAPTURE_FRAMES`: `true` publishes `1` (the first command-list submission), `false` publishes `0`. |
 | `d3d12x_extended_slots` | boolean | off | Publishes `BLACKWALL_D3D12X_EXTENDED_SLOTS`. |
 | `d3d12x_format_parity` | boolean | off | Publishes `BLACKWALL_D3D12X_FORMAT_PARITY`. |
 | `d3d12x_translate` | boolean | off | Publishes `BLACKWALL_D3D12X_TRANSLATE`. |
+| `deferred_cmd_lists` | boolean | off | Publishes `BLACKWALL_DEFERRED_CMD_LISTS`. |
+| `deferred_release_queue` | boolean | off | Publishes `BLACKWALL_DEFERRED_RELEASE_QUEUE`. |
 | `descriptor_mirror` | boolean | off | Publishes `BLACKWALL_DESCRIPTOR_MIRROR`. |
+| `frame_log_gpu_us` | boolean | off | Publishes `BLACKWALL_FRAME_LOG_GPU_US`. |
 | `gpu_state_shadow` | boolean | off | Publishes `BLACKWALL_GPU_STATE_SHADOW`. |
+| `hud` | boolean | off | Count switch `BLACKWALL_HUD`: `true` publishes `1` (every frame), `false` publishes `0`. |
+| `input_device_slots` | boolean | off | Publishes `BLACKWALL_INPUT_DEVICE_SLOTS`. |
+| `mip_residency_guard` | boolean | off | Publishes `BLACKWALL_MIP_RESIDENCY_GUARD`. |
+| `net_host_sockets` | boolean | off | Publishes `BLACKWALL_NET_HOST_SOCKETS`. |
+| `pipeline_faulted_list` | boolean | off | Publishes `BLACKWALL_PIPELINE_FAULTED_LIST`. |
 | `pso_evict` | boolean | off | Publishes `BLACKWALL_PSO_EVICT`. |
+| `residency_priority_policy` | boolean | off | Publishes `BLACKWALL_RESIDENCY_PRIORITY_POLICY`. |
 | `shader_heap_ceiling` | boolean | off | Publishes `BLACKWALL_SHADER_HEAP_CEILING`. |
 | `spill_arena` | boolean | off | Publishes `BLACKWALL_SPILL_ARENA`. |
 | `split_submissions` | boolean | off | Publishes `BLACKWALL_SPLIT_SUBMISSIONS`. |
 | `thread_placement` | boolean | off | Publishes `BLACKWALL_THREAD_PLACEMENT`. |
+| `trim_spare_heap` | boolean | off | Publishes `BLACKWALL_TRIM_SPARE_HEAP`. |
 | `vram_slabs` | boolean | off | Publishes `BLACKWALL_VRAM_SLABS`. |
+| `xmem_filebacked` | boolean | off | Publishes `BLACKWALL_XMEM_FILEBACKED`. |
 | `xmem_open_heap` | boolean | off | Publishes `BLACKWALL_XMEM_OPEN_HEAP`. |
+| `xmem_veh_watch` | boolean | off | Publishes `BLACKWALL_XMEM_VEH_WATCH`. |
 
 Each class B key publishes `1` or `0` to its switch only when the environment
 does not already set it, and safe mode overrides a class B key that arms a
-switch in its disabled set. `docs/ENV_SWITCHES.md` is the source of the switch
+switch in its disabled set. The two count switches (`capture_frames`,
+`hud`) publish `1` or `0` the same way: `true` arms the switch at its smallest
+count, and an environment value keeps precedence. The drift test in
+`tests/test_title_profile.cpp` enumerates the boolean exact-1 switches from the
+switch table and the settings catalog and fails when one has neither a binding
+nor an explicit exemption. `docs/ENV_SWITCHES.md` is the source of the switch
 effects and defaults.
 
 **Checked-in examples and drift test (issue #860).**

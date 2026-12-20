@@ -8,6 +8,8 @@
 
 #include "sx_check.h"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -25,6 +27,7 @@
 #include <unistd.h>
 #endif
 
+#include "blackwall/runtime/settings_catalog.h"
 #include "blackwall/runtime/title_profile.h"
 
 namespace {
@@ -73,6 +76,174 @@ std::string ReadEnvVar(const char* name) {
     const char* value = std::getenv(name);
     return value != nullptr ? std::string(value) : std::string();
 #endif
+}
+
+// Issue #940: the class B drift check helpers. A class B boolean exact-1
+// switch is a runner switch whose settings catalog row is type "bool",
+// default "off" and whose accepted text opens with "Exact 1", and whose
+// docs/ENV_SWITCHES.md runner row states its effect as exact 1. Every such
+// switch needs a class B profile binding or an explicit exemption that names
+// why it has none.
+struct ClassBProfileExemption {
+    const char* env_switch;
+    const char* reason;
+};
+
+constexpr ClassBProfileExemption kClassBProfileExemptions[] = {
+    {"BLACKWALL_AV_TRACE", "diagnostic access-violation trace, not a title behaviour"},
+    {"BLACKWALL_BDD_NEWEST_AT_ROOT", "shader translation option, armed through its environment switch"},
+    {"BLACKWALL_COMMIT_VALVE", "runner memory smoother, armed through its environment switch"},
+    {"BLACKWALL_COMPUTE_FAULT_CONTAINMENT", "driver fault containment, armed through its environment switch"},
+    {"BLACKWALL_CONSOLE_RESERVATION", "resolved at process entry, not from the boot profile, and in the safe-mode set"},
+    {"BLACKWALL_CONSOLE_SAMPLER_DECODE", "translation option, armed through its environment switch"},
+    {"BLACKWALL_FRAME_LOG", "diagnostic frame log; its companion frame_log_gpu_us key is bound"},
+    {"BLACKWALL_GPU_BARRIER_SCOPE", "shader translation option, armed through its environment switch"},
+    {"BLACKWALL_GPU_BCPACK", "codec path, armed through its environment switch"},
+    {"BLACKWALL_IMPACT_STATS", "per-call impact statistics, not a title behaviour"},
+    {"BLACKWALL_LOOP_PHI_WIRING", "shader translation option, armed through its environment switch"},
+    {"BLACKWALL_LOOP_REPORT", "shader translation report, not a title behaviour"},
+    {"BLACKWALL_LOOP_SHAPE", "shader translation option, armed through its environment switch"},
+    {"BLACKWALL_PIPELINE_FAMILY_PREFETCH", "warm-cache pre-request policy, armed through its environment switch"},
+    {"BLACKWALL_PIPELINE_WARMUP", "warm-cache preload policy, armed through its environment switch"},
+    {"BLACKWALL_PIX3_EVENTS", "PIX3 marker emission, not a title behaviour"},
+    {"BLACKWALL_PIX3_TIMING", "PIX3 marker emission, not a title behaviour"},
+    {"BLACKWALL_PSO_BLOB_ASYNC", "blob cache I/O policy, armed through its environment switch"},
+    {"BLACKWALL_PSO_BLOB_PREFETCH", "blob cache I/O policy, armed through its environment switch"},
+    {"BLACKWALL_RESIDENCY_HEARTBEAT", "residency wait policy, armed through its environment switch"},
+    {"BLACKWALL_SHADER_MODE_TRAPS", "shader translation option, armed through its environment switch"},
+    {"BLACKWALL_SHADOW_SLAB_ALLOCATOR", "memory allocation policy, armed through its environment switch"},
+    {"BLACKWALL_SHARED_MEMORY_SPILL_GUARD", "memory allocation policy, armed through its environment switch"},
+    {"BLACKWALL_SYNC_TRACE", "diagnostic trace, not a title behaviour"},
+    {"BLACKWALL_TABLE_INDIRECTION_METADATA", "translation option, armed through its environment switch"},
+    {"BLACKWALL_TEXTURE_STREAM_PRESSURE", "texture streaming policy, armed through its environment switch"},
+    {"BLACKWALL_TRIM_DRIVER_CACHE", "host driver shader cache worker, not a title behaviour"},
+};
+
+std::string ReadTextFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+std::string TrimCopy(std::string_view text) {
+    size_t start = 0;
+    while (start < text.size() && std::isspace(static_cast<unsigned char>(text[start]))) ++start;
+    size_t end = text.size();
+    while (end > start && std::isspace(static_cast<unsigned char>(text[end - 1]))) --end;
+    return std::string(text.substr(start, end - start));
+}
+
+std::string EnvSwitchDocPath() {
+    return (std::filesystem::path(BLACKWALL_SOURCE_DIR) / "docs" / "ENV_SWITCHES.md").string();
+}
+
+struct DocSwitchRow {
+    std::string name;
+    std::string effect;
+};
+
+// The runner switch table: lines between "## Runner switches" and "## Test and
+// synthetic-title switches" that start with "| `BLACKWALL_". Each row has the
+// name, the default, the effect and the reader site, so the name and effect
+// columns are read as two cells.
+std::vector<DocSwitchRow> ParseRunnerSwitchRows(const std::string& doc) {
+    const size_t runner_at = doc.find("## Runner switches");
+    const size_t test_at = doc.find("## Test and synthetic-title switches");
+    SX_REQUIRE(runner_at != std::string::npos);
+    SX_REQUIRE(test_at != std::string::npos && test_at > runner_at);
+    const std::string section = doc.substr(runner_at, test_at - runner_at);
+    std::vector<DocSwitchRow> rows;
+    size_t pos = 0;
+    while (pos < section.size()) {
+        const size_t nl = section.find('\n', pos);
+        const std::string line =
+            (nl == std::string::npos) ? section.substr(pos) : section.substr(pos, nl - pos);
+        pos = (nl == std::string::npos) ? section.size() : nl + 1;
+        const std::string trimmed = TrimCopy(line);
+        const std::string prefix = "| `BLACKWALL_";
+        if (trimmed.rfind(prefix, 0) != 0) continue;
+        const size_t close = trimmed.find('`', 3);
+        SX_REQUIRE(close != std::string::npos);
+        const size_t name_cell_end = trimmed.find('|', close + 1);
+        SX_REQUIRE(name_cell_end != std::string::npos);
+        const size_t default_end = trimmed.find('|', name_cell_end + 1);
+        SX_REQUIRE(default_end != std::string::npos);
+        const size_t effect_start = default_end + 1;
+        const size_t effect_end = trimmed.find('|', effect_start);
+        SX_REQUIRE(effect_end != std::string::npos);
+        rows.push_back({trimmed.substr(3, close - 3),
+                        TrimCopy(trimmed.substr(effect_start, effect_end - effect_start))});
+    }
+    return rows;
+}
+
+bool DocsEffectIsExactOne(const std::string& effect) {
+    return effect.rfind("Exact 1", 0) == 0 || effect.rfind("Exact `1`", 0) == 0;
+}
+
+bool CatalogRowIsBooleanExactOne(const blackwall::SettingsCatalogRow& row) {
+    if (row.type != "bool") return false;
+    if (row.default_value != "off") return false;
+    return row.accepted.rfind("Exact 1", 0) == 0;
+}
+
+std::vector<std::string> SortedUnique(std::vector<std::string> names) {
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
+}
+
+struct ClassBDriftAudit {
+    // Catalog exact-1 switches with neither a profile binding nor an exemption.
+    std::vector<std::string> unbound;
+    // Documented exact-1 switches the catalog does not enumerate as exact 1.
+    std::vector<std::string> docs_only;
+    // Catalog exact-1 switches the switch table does not document as exact 1.
+    std::vector<std::string> catalog_only;
+};
+
+// The check itself, kept separate from the live tree so the synthetic cases
+// below run the same comparison the live tree runs.
+ClassBDriftAudit AuditClassBProfileDrift(
+    const std::vector<blackwall::SettingsCatalogRow>& catalog_rows,
+    const std::vector<std::string>& docs_exact_one,
+    const std::vector<blackwall::ClassBProfileKey>& bound_keys,
+    const std::vector<std::string>& exempt_switches) {
+    ClassBDriftAudit audit;
+    std::vector<std::string> catalog_exact_one;
+    for (const blackwall::SettingsCatalogRow& row : catalog_rows) {
+        if (CatalogRowIsBooleanExactOne(row)) catalog_exact_one.push_back(row.name);
+    }
+    const std::vector<std::string> catalog_sorted = SortedUnique(catalog_exact_one);
+    const std::vector<std::string> docs_sorted = SortedUnique(docs_exact_one);
+    for (const std::string& name : catalog_sorted) {
+        if (!std::binary_search(docs_sorted.begin(), docs_sorted.end(), name)) {
+            audit.catalog_only.push_back(name);
+        }
+    }
+    for (const std::string& name : docs_sorted) {
+        if (!std::binary_search(catalog_sorted.begin(), catalog_sorted.end(), name)) {
+            audit.docs_only.push_back(name);
+        }
+    }
+    for (const std::string& name : catalog_sorted) {
+        bool bound = false;
+        for (const blackwall::ClassBProfileKey& key : bound_keys) {
+            if (name == key.env_switch) {
+                bound = true;
+                break;
+            }
+        }
+        bool exempt = false;
+        for (const std::string& item : exempt_switches) {
+            if (name == item) {
+                exempt = true;
+                break;
+            }
+        }
+        if (!bound && !exempt) audit.unbound.push_back(name);
+    }
+    return audit;
 }
 
 // Issue #860: the checked-in title profile examples.
@@ -242,6 +413,148 @@ void TestProfileValidateThroughRunner() {
     }
 }
 #endif
+
+// Issue #940: the class B profile drift test. The switch table of
+// docs/ENV_SWITCHES.md and the settings catalog enumerate the class B boolean
+// exact-1 switches; every one of them must carry a class B profile binding or
+// an explicit exemption. The synthetic cases prove the audit fails on an
+// unbound switch and passes on the live tree.
+void TestClassBProfileDrift() {
+    const std::string doc = ReadTextFile(EnvSwitchDocPath());
+    SX_REQUIRE(!doc.empty());
+    const std::vector<DocSwitchRow> rows = ParseRunnerSwitchRows(doc);
+    SX_REQUIRE(!rows.empty());
+    std::vector<std::string> docs_exact_one;
+    for (const DocSwitchRow& row : rows) {
+        if (DocsEffectIsExactOne(row.effect)) docs_exact_one.push_back(row.name);
+    }
+
+    const std::vector<blackwall::SettingsCatalogRow>& catalog = blackwall::SettingsCatalog::Rows();
+    const std::vector<blackwall::ClassBProfileKey>& bound = blackwall::ClassBProfileKeys();
+    std::vector<std::string> exemptions;
+    for (const ClassBProfileExemption& item : kClassBProfileExemptions) {
+        SX_REQUIRE(item.reason != nullptr && item.reason[0] != '\0');
+        exemptions.push_back(item.env_switch);
+    }
+
+    const ClassBDriftAudit live =
+        AuditClassBProfileDrift(catalog, docs_exact_one, bound, exemptions);
+    if (!live.unbound.empty()) {
+        std::fprintf(stderr,
+                     "[test_title_profile] class B switch without a profile binding or "
+                     "exemption: %s\n",
+                     live.unbound.front().c_str());
+    }
+    SX_REQUIRE(live.unbound.empty());
+    SX_REQUIRE(live.docs_only.empty());
+    SX_REQUIRE(live.catalog_only.empty());
+    // The live tree really carries a large exact-1 class B set, so an emptied
+    // switch table or catalog cannot make this check pass silently.
+    SX_REQUIRE(docs_exact_one.size() >= 30);
+
+    // Every binding names a documented runner switch and lowers its switch
+    // name to the profile key.
+    for (const blackwall::ClassBProfileKey& key : bound) {
+        const std::string env_name = key.env_switch;
+        bool documented = false;
+        for (const DocSwitchRow& row : rows) {
+            if (row.name == env_name) {
+                documented = true;
+                break;
+            }
+        }
+        if (!documented) {
+            std::fprintf(stderr, "[test_title_profile] profile binding is not a runner switch row: %s\n",
+                         env_name.c_str());
+        }
+        SX_REQUIRE(documented);
+        SX_REQUIRE(env_name.rfind("BLACKWALL_", 0) == 0);
+        std::string expected = env_name.substr(10);
+        for (char& c : expected) {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        SX_REQUIRE(expected == key.profile_key);
+    }
+
+    // Every exemption names an exact-1 switch no binding covers, exactly once,
+    // so an exemption can never shadow a binding or go stale.
+    for (const std::string& exempt : exemptions) {
+        bool exact_one = false;
+        for (const std::string& name : docs_exact_one) {
+            if (name == exempt) {
+                exact_one = true;
+                break;
+            }
+        }
+        if (!exact_one) {
+            std::fprintf(stderr, "[test_title_profile] exemption is not an exact-1 switch: %s\n",
+                         exempt.c_str());
+        }
+        SX_REQUIRE(exact_one);
+        for (const blackwall::ClassBProfileKey& key : bound) {
+            SX_REQUIRE(exempt != key.env_switch);
+        }
+    }
+    SX_REQUIRE(SortedUnique(exemptions).size() == exemptions.size());
+
+    // Synthetic unbound switch: a new exact-1 boolean switch in the catalog
+    // and the switch table with no binding and no exemption must fail.
+    {
+        std::vector<blackwall::SettingsCatalogRow> synthetic = catalog;
+        synthetic.push_back({"BLACKWALL_SYNTHETIC_UNBOUND_SWITCH", "bool", "off",
+                             "Exact 1 arms a synthetic class B switch.", "none",
+                             "read at use", "src/synthetic.cpp"});
+        std::vector<std::string> docs_synthetic = docs_exact_one;
+        docs_synthetic.push_back("BLACKWALL_SYNTHETIC_UNBOUND_SWITCH");
+        const ClassBDriftAudit audit =
+            AuditClassBProfileDrift(synthetic, docs_synthetic, bound, exemptions);
+        SX_REQUIRE(audit.unbound.size() == 1);
+        SX_REQUIRE(audit.unbound[0] == "BLACKWALL_SYNTHETIC_UNBOUND_SWITCH");
+        SX_REQUIRE(audit.docs_only.empty());
+        SX_REQUIRE(audit.catalog_only.empty());
+
+        // Adding an explicit exemption clears the finding.
+        std::vector<std::string> exempt_synthetic = exemptions;
+        exempt_synthetic.push_back("BLACKWALL_SYNTHETIC_UNBOUND_SWITCH");
+        const ClassBDriftAudit cleared =
+            AuditClassBProfileDrift(synthetic, docs_synthetic, bound, exempt_synthetic);
+        SX_REQUIRE(cleared.unbound.empty());
+
+        // A documented exact-1 switch the catalog does not enumerate is caught
+        // too, and the catalog side reports the same gap in reverse.
+        const ClassBDriftAudit docs_side =
+            AuditClassBProfileDrift(catalog, docs_synthetic, bound, exemptions);
+        SX_REQUIRE(docs_side.unbound.empty());
+        SX_REQUIRE(docs_side.docs_only.size() == 1);
+        SX_REQUIRE(docs_side.docs_only[0] == "BLACKWALL_SYNTHETIC_UNBOUND_SWITCH");
+        const ClassBDriftAudit catalog_side =
+            AuditClassBProfileDrift(synthetic, docs_exact_one, bound, exemptions);
+        SX_REQUIRE(catalog_side.unbound.size() == 1);
+        SX_REQUIRE(catalog_side.catalog_only.size() == 1);
+        SX_REQUIRE(catalog_side.catalog_only[0] == "BLACKWALL_SYNTHETIC_UNBOUND_SWITCH");
+    }
+
+    // Synthetic non-candidates: another type, another default or another
+    // accepted spelling is not a boolean exact-1 reader and needs no binding.
+    {
+        const std::vector<blackwall::SettingsCatalogRow> non_candidates = {
+            {"BLACKWALL_SYNTHETIC_COUNT", "uint", "0 (off)",
+             "A plain positive decimal arms a synthetic count.", "none", "read at use",
+             "src/synthetic.cpp"},
+            {"BLACKWALL_SYNTHETIC_DEFAULT_ON", "bool", "on",
+             "Exact 1 leaves a synthetic default-on switch on.", "none", "read at use",
+             "src/synthetic.cpp"},
+            {"BLACKWALL_SYNTHETIC_ANY", "bool", "off",
+             "A non-empty value not exactly 0 arms a synthetic switch.", "none", "read at use",
+             "src/synthetic.cpp"},
+        };
+        const ClassBDriftAudit audit = AuditClassBProfileDrift(
+            non_candidates, std::vector<std::string>(), bound, exemptions);
+        SX_REQUIRE(audit.unbound.empty());
+        SX_REQUIRE(audit.docs_only.empty());
+        SX_REQUIRE(audit.catalog_only.empty());
+    }
+}
 
 }  // namespace
 
@@ -469,43 +782,145 @@ int main() {
         RemoveProfile(path);
     }
 
-    // --- Issue #750: the console-parity class B profile keys parse ---
+    // --- Issues #750 and #940: the class B profile keys parse ---
     {
         const std::string path = TempProfilePath("CLASSB");
         WriteProfile(path, R"({
   "version": 1,
+  "capture_frames": true,
   "d3d12x_translate": true,
   "d3d12x_extended_slots": false,
   "d3d12x_format_parity": true,
+  "deferred_cmd_lists": true,
+  "deferred_release_queue": false,
   "descriptor_mirror": false,
+  "frame_log_gpu_us": true,
   "gpu_state_shadow": true,
+  "hud": false,
+  "input_device_slots": true,
+  "mip_residency_guard": false,
+  "net_host_sockets": true,
+  "pipeline_faulted_list": false,
   "pso_evict": false,
+  "residency_priority_policy": true,
   "shader_heap_ceiling": true,
   "spill_arena": false,
   "split_submissions": true,
   "thread_placement": false,
+  "trim_spare_heap": false,
   "vram_slabs": true,
-  "xmem_open_heap": false
+  "xmem_filebacked": true,
+  "xmem_open_heap": false,
+  "xmem_veh_watch": false
 })");
         blackwall::TitleProfile profile;
         auto st = blackwall::LoadTitleProfile(path, profile);
         SX_REQUIRE(st.ok());
         SX_REQUIRE(profile.schema_version == blackwall::kTitleProfileVersion);
+        SX_REQUIRE(profile.capture_frames.has_value() && *profile.capture_frames == true);
         SX_REQUIRE(profile.d3d12x_translate.has_value() && *profile.d3d12x_translate == true);
         SX_REQUIRE(profile.d3d12x_extended_slots.has_value() &&
                    *profile.d3d12x_extended_slots == false);
         SX_REQUIRE(profile.d3d12x_format_parity.has_value() &&
                    *profile.d3d12x_format_parity == true);
+        SX_REQUIRE(profile.deferred_cmd_lists.has_value() && *profile.deferred_cmd_lists == true);
+        SX_REQUIRE(profile.deferred_release_queue.has_value() &&
+                   *profile.deferred_release_queue == false);
         SX_REQUIRE(profile.descriptor_mirror.has_value() && *profile.descriptor_mirror == false);
+        SX_REQUIRE(profile.frame_log_gpu_us.has_value() && *profile.frame_log_gpu_us == true);
         SX_REQUIRE(profile.gpu_state_shadow.has_value() && *profile.gpu_state_shadow == true);
+        SX_REQUIRE(profile.hud.has_value() && *profile.hud == false);
+        SX_REQUIRE(profile.input_device_slots.has_value() && *profile.input_device_slots == true);
+        SX_REQUIRE(profile.mip_residency_guard.has_value() && *profile.mip_residency_guard == false);
+        SX_REQUIRE(profile.net_host_sockets.has_value() && *profile.net_host_sockets == true);
+        SX_REQUIRE(profile.pipeline_faulted_list.has_value() &&
+                   *profile.pipeline_faulted_list == false);
         SX_REQUIRE(profile.pso_evict.has_value() && *profile.pso_evict == false);
+        SX_REQUIRE(profile.residency_priority_policy.has_value() &&
+                   *profile.residency_priority_policy == true);
         SX_REQUIRE(profile.shader_heap_ceiling.has_value() &&
                    *profile.shader_heap_ceiling == true);
         SX_REQUIRE(profile.spill_arena.has_value() && *profile.spill_arena == false);
         SX_REQUIRE(profile.split_submissions.has_value() && *profile.split_submissions == true);
         SX_REQUIRE(profile.thread_placement.has_value() && *profile.thread_placement == false);
+        SX_REQUIRE(profile.trim_spare_heap.has_value() && *profile.trim_spare_heap == false);
         SX_REQUIRE(profile.vram_slabs.has_value() && *profile.vram_slabs == true);
+        SX_REQUIRE(profile.xmem_filebacked.has_value() && *profile.xmem_filebacked == true);
         SX_REQUIRE(profile.xmem_open_heap.has_value() && *profile.xmem_open_heap == false);
+        SX_REQUIRE(profile.xmem_veh_watch.has_value() && *profile.xmem_veh_watch == false);
+        RemoveProfile(path);
+    }
+
+    // --- Issue #940: the input device slots key, environment precedence and refusal ---
+    {
+        const char* kEnv = "BLACKWALL_INPUT_DEVICE_SLOTS";
+        UnsetEnvVar(kEnv);
+        const std::string path = TempProfilePath("INPUTSLOTS940");
+        WriteProfile(path, "{\"version\": 1, \"input_device_slots\": true}");
+        blackwall::TitleProfile profile;
+        SX_REQUIRE(blackwall::LoadTitleProfile(path, profile).ok());
+        SX_REQUIRE(profile.input_device_slots.has_value() &&
+                   *profile.input_device_slots == true);
+
+        // The key publishes 1 to the switch when the environment is unset.
+        blackwall::PublishProfileEnvironment(profile);
+        SX_REQUIRE(ReadEnvVar(kEnv) == "1");
+
+        // An existing environment value beats the profile key on publication
+        // and in the resolver (CLI > environment > profile > default).
+        UnsetEnvVar(kEnv);
+        SetEnvVar(kEnv, "0");
+        blackwall::PublishProfileEnvironment(profile);
+        SX_REQUIRE(ReadEnvVar(kEnv) == "0");
+        SX_REQUIRE(!blackwall::ResolveClassBSwitch(std::nullopt, profile.input_device_slots,
+                                                   kEnv, false));
+        UnsetEnvVar(kEnv);
+        SX_REQUIRE(blackwall::ResolveClassBSwitch(std::nullopt, profile.input_device_slots,
+                                                  kEnv, false));
+
+        // A non-boolean value is refused by key.
+        WriteProfile(path, "{\"version\": 1, \"input_device_slots\": \"maybe\"}");
+        blackwall::TitleProfile refused;
+        auto st = blackwall::LoadTitleProfile(path, refused);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("invalid title profile value for key 'input_device_slots'") !=
+                   std::string::npos);
+        WriteProfile(path, "{\"version\": 1, \"input_device_slots\": 5}");
+        st = blackwall::LoadTitleProfile(path, refused);
+        SX_REQUIRE(!st.ok());
+        SX_REQUIRE(st.message.find("invalid title profile value for key 'input_device_slots'") !=
+                   std::string::npos);
+        RemoveProfile(path);
+        UnsetEnvVar(kEnv);
+    }
+
+    // --- Issue #940: the two count switches publish 1 or 0 from a boolean key ---
+    {
+        const std::string path = TempProfilePath("COUNTKEYS940");
+        UnsetEnvVar("BLACKWALL_CAPTURE_FRAMES");
+        UnsetEnvVar("BLACKWALL_HUD");
+        WriteProfile(path, "{\"version\": 1, \"capture_frames\": true, \"hud\": true}");
+        blackwall::TitleProfile profile;
+        SX_REQUIRE(blackwall::LoadTitleProfile(path, profile).ok());
+        blackwall::PublishProfileEnvironment(profile);
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_CAPTURE_FRAMES") == "1");
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_HUD") == "1");
+        UnsetEnvVar("BLACKWALL_CAPTURE_FRAMES");
+        UnsetEnvVar("BLACKWALL_HUD");
+        WriteProfile(path, "{\"version\": 1, \"capture_frames\": false, \"hud\": false}");
+        blackwall::TitleProfile off;
+        SX_REQUIRE(blackwall::LoadTitleProfile(path, off).ok());
+        blackwall::PublishProfileEnvironment(off);
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_CAPTURE_FRAMES") == "0");
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_HUD") == "0");
+        // A larger count in the environment keeps precedence over the key.
+        UnsetEnvVar("BLACKWALL_CAPTURE_FRAMES");
+        UnsetEnvVar("BLACKWALL_HUD");
+        SetEnvVar("BLACKWALL_HUD", "30");
+        blackwall::PublishProfileEnvironment(profile);
+        SX_REQUIRE(ReadEnvVar("BLACKWALL_HUD") == "30");
+        UnsetEnvVar("BLACKWALL_CAPTURE_FRAMES");
+        UnsetEnvVar("BLACKWALL_HUD");
         RemoveProfile(path);
     }
 
@@ -534,7 +949,7 @@ int main() {
     // --- Issue #750: every class B key publishes to its switch when the environment is unset ---
     {
         const std::vector<blackwall::ClassBProfileKey>& keys = blackwall::ClassBProfileKeys();
-        SX_REQUIRE(keys.size() == 12);
+        SX_REQUIRE(keys.size() == 25);
         for (const blackwall::ClassBProfileKey& key : keys) {
             SX_REQUIRE(std::string(key.env_switch).rfind("BLACKWALL_", 0) == 0);
             UnsetEnvVar(key.env_switch);
@@ -735,6 +1150,8 @@ int main() {
 #if defined(_WIN32)
     TestProfileValidateThroughRunner();
 #endif
+
+    TestClassBProfileDrift();
 
     std::cout << "[test_title_profile] PASSED\n";
     return 0;
